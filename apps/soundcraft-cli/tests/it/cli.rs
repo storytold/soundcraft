@@ -405,7 +405,9 @@ fn mcp_roots_that_hold_the_settings_folder_keep_plugin_marks() {
     let (success, stderr, replies) =
         mcp_session_with(None, &[("SOUNDCRAFT_CONFIG_DIR", s)], &["--automation-read-root", s, "--automation-write-root", s], &calls);
     assert!(success, "{stderr}");
-    assert!(text(&replies[0]).contains("compressor"), "{}", text(&replies[0]));
+    let listed: Value = serde_json::from_str(text(&replies[0])).unwrap();
+    let favorites: Vec<&str> = listed["plugins"].as_array().unwrap().iter().filter_map(|p| p["id"].as_str()).collect();
+    assert_eq!(favorites, ["compressor"], "{listed}");
     let set: Value = serde_json::from_str(text(&replies[1])).unwrap();
     assert_eq!(set["saved"], true, "{set}");
     assert!(std::fs::read_to_string(settings.join("plugins.json")).unwrap().contains("room_reverb"));

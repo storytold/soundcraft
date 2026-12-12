@@ -44,11 +44,16 @@ pub fn specs() -> Vec<CommandSpec> {
 
 fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     const ID: &str = "plugins.list";
-    let format = match str_param(p, "format") {
+    // Left out (or null), a filter doesn't filter; given, it must be a string naming one.
+    let named = |key: &str| match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => v.as_str().map(Some).ok_or_else(|| bad(ID, format!("`{key}` must be a string"))),
+    };
+    let format = match named("format")? {
         Some(f) => Some(Format::parse(f).ok_or_else(|| bad(ID, format!("unknown format `{f}` (builtin, clap, vst3 or au)")))?),
         None => None,
     };
-    let kind = match str_param(p, "kind") {
+    let kind = match named("kind")? {
         Some(k) => Some(Kind::parse(k).ok_or_else(|| bad(ID, format!("unknown kind `{k}` (effect or instrument)")))?),
         None => None,
     };
@@ -403,8 +408,11 @@ mod tests {
         let mut want = hidden;
         want.sort();
         assert_eq!(got, want, "no hidden plugin lost to the other thread's saves");
-        let left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
-        assert_eq!(left, vec![std::ffi::OsString::from(crate::plugin_catalog::PREFS_FILE)], "no lock or part files left behind");
+        // The lock file stays (its lock ended with each save); nothing half-written does.
+        let mut left: Vec<_> = std::fs::read_dir(&dir).unwrap().filter_map(|e| e.ok()).map(|e| e.file_name()).collect();
+        left.sort();
+        let want = [crate::plugin_catalog::PREFS_FILE, crate::plugin_catalog::LOCK_FILE].map(std::ffi::OsString::from);
+        assert_eq!(left, want, "no part files left behind");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -466,53 +474,99 @@ mod tests {
         assert_eq!(known_in("clap:com.example.gone", Some(&listed), None), Known::Unknown);
     }
 
-    /// Keeps `path` from being deleted for as long as the returned guard lives.
-    #[cfg(windows)]
-    fn undeletable(path: &std::path::Path) -> Option<std::fs::File> {
-        use std::os::windows::fs::OpenOptionsExt;
-        // Shared for reading and writing but not deleting.
-        std::fs::OpenOptions::new().read(true).write(true).share_mode(0x1 | 0x2).open(path).ok()
-    }
-
-    #[cfg(unix)]
-    fn undeletable(path: &std::path::Path) -> Option<impl Drop> {
-        use std::os::unix::fs::PermissionsExt;
-        struct Writable(PathBuf);
-        impl Drop for Writable {
-            fn drop(&mut self) {
-                let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o755));
-            }
-        }
-        let dir = path.parent()?.to_path_buf();
-        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).ok()?;
-        let guard = Writable(dir.clone());
-        // Someone who may write anywhere (root) could still delete it: nothing to test then.
-        std::fs::write(dir.join("probe"), b"").is_err().then_some(guard)
+    /// Holds the save lock as another run would, until the returned file is dropped.
+    fn held_lock(dir: &std::path::Path) -> std::fs::File {
+        let file =
+            std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(dir.join(crate::plugin_catalog::LOCK_FILE)).unwrap();
+        file.try_lock().unwrap();
+        file
     }
 
     #[test]
-    fn a_stale_lock_that_cannot_be_removed_gives_up_in_time() {
-        let dir = settings_dir("stuck-lock");
-        let lock = dir.join(crate::plugin_catalog::LOCK_FILE);
-        let file = std::fs::File::create(&lock).unwrap();
-        // Left long ago by a run that stopped, so it counts as stale.
-        file.set_modified(std::time::SystemTime::now() - std::time::Duration::from_secs(3600)).unwrap();
-        drop(file);
-        let Some(guard) = undeletable(&lock) else {
-            let _ = std::fs::remove_dir_all(&dir);
-            return;
-        };
+    fn a_save_waits_for_a_held_lock_then_keeps_its_mark_for_this_run() {
+        let dir = settings_dir("held-lock");
+        let held = held_lock(&dir);
         let mut e = Engine::default();
         e.set_settings_dir(&dir);
         let plugin = list(&mut Engine::default(), json!({}))[0].clone();
         let started = std::time::Instant::now();
         let r = e.execute("plugins.set_favorite", &json!({"plugin": plugin, "value": true})).unwrap();
         let took = started.elapsed();
-        drop(guard);
         assert_eq!(r["saved"], false, "{r}");
         assert_eq!(r["favorite"], true, "the mark still holds for this run");
         assert!(took < crate::plugin_catalog::LOCK_WAIT * 10, "gave up after {took:?}, not long past the wait");
+        assert!(!dir.join(crate::plugin_catalog::PREFS_FILE).exists(), "nothing written past the lock");
+        // Once the other run lets go, the next change saves.
+        drop(held);
+        let r = e.execute("plugins.set_hidden", &json!({"plugin": plugin, "value": true})).unwrap();
+        assert_eq!(r["saved"], true, "{r}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_lock_file_left_by_a_stopped_run_does_not_block_saves() {
+        // A run that stopped mid-save leaves the file, but the system's lock ended with it.
+        let dir = settings_dir("left-lock");
+        std::fs::write(dir.join(crate::plugin_catalog::LOCK_FILE), b"").unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert_eq!(r["saved"], true, "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_new_file_of_the_same_size_and_time_is_read() {
+        let dir = settings_dir("same-stamp");
+        let path = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&path, r#"{"favorites":["compressor"]}"#).unwrap();
+        let at = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        assert_eq!(list(&mut e, json!({"favorites": true})), vec!["compressor".to_string()]);
+        // Restored from a backup: other marks, the same length, the same time of change.
+        let other = r#"{"favorites":["chorus"]    }"#;
+        assert_eq!(other.len(), r#"{"favorites":["compressor"]}"#.len());
+        std::fs::write(&path, other).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(at).unwrap();
+        assert_eq!(list(&mut e, json!({"favorites": true})), vec!["chorus".to_string()], "the new contents are read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_second_broken_file_never_replaces_the_first_one_kept_aside() {
+        let dir = settings_dir("two-broken");
+        let path = dir.join(crate::plugin_catalog::PREFS_FILE);
+        let first = dir.join(format!("{}.unreadable", crate::plugin_catalog::PREFS_FILE));
+        std::fs::write(&first, b"the first copy kept").unwrap();
+        std::fs::write(&path, b"{ broken again").unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        list(&mut e, json!({}));
+        assert_eq!(std::fs::read(&first).unwrap(), b"the first copy kept");
+        let kept: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|d| d.ok())
+            .filter(|d| {
+                d.path() != first && d.file_name().to_string_lossy().starts_with(&format!("{}.unreadable", crate::plugin_catalog::PREFS_FILE))
+            })
+            .map(|d| std::fs::read(d.path()).unwrap())
+            .collect();
+        assert_eq!(kept, vec![b"{ broken again".to_vec()], "the second one is kept under another name");
+        assert!(e.messages.iter().any(|m| m.contains("kept as")), "{:?}", e.messages);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn filters_of_the_wrong_type_are_refused_not_ignored() {
+        let mut e = Engine::default();
+        for p in [json!({"format": 42}), json!({"kind": true}), json!({"format": ["clap"]})] {
+            assert!(e.execute("plugins.list", &p).is_err(), "{p}");
+        }
+        assert!(e.execute("plugins.list", &json!({"format": "builtin", "kind": "effect"})).is_ok());
+        for left_out in [json!({}), json!({"format": null, "kind": null})] {
+            assert!(e.execute("plugins.list", &left_out).is_ok(), "left out, they don't filter: {left_out}");
+        }
     }
 
     #[test]
@@ -548,10 +602,11 @@ mod tests {
         let path = dir.join(crate::plugin_catalog::PREFS_FILE);
         std::fs::write(&path, b"{ not json").unwrap();
         // A save in another run, holding the lock right now.
-        std::fs::write(dir.join(crate::plugin_catalog::LOCK_FILE), b"").unwrap();
+        let held = held_lock(&dir);
         let mut e = Engine::default();
         e.set_settings_dir(&dir);
         list(&mut e, json!({}));
+        drop(held);
         assert!(path.exists(), "the file stays where the other save may be replacing it");
         assert!(e.messages.iter().any(|m| m.contains("plugin favorites not read")), "{:?}", e.messages);
         let _ = std::fs::remove_dir_all(&dir);

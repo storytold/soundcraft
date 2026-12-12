@@ -10,13 +10,12 @@ use std::path::{Path, PathBuf};
 pub const PREFS_FILE: &str = "plugins.json";
 /// A larger file isn't read: no real list of marks comes near it.
 pub(crate) const MAX_PREFS_BYTES: u64 = 4 * 1024 * 1024;
-/// Held while one engine reads, changes and writes the file, so two (the app and the CLI) never
-/// save over each other.
+/// The operating system's lock on this file is held while one engine reads, changes and writes
+/// the marks, so two (the app and the CLI) never save over each other. The file stays; the lock
+/// ends with the save, or with its process.
 pub(crate) const LOCK_FILE: &str = "plugins.json.lock";
 /// How long a save waits for another to finish before keeping its change for this run only.
 pub(crate) const LOCK_WAIT: std::time::Duration = std::time::Duration::from_secs(2);
-/// A lock older than this was left by a run that stopped mid-save; saves take it over.
-const STALE_LOCK: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Where a plugin comes from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -201,9 +200,9 @@ pub enum Mark {
 pub struct PluginMarks {
     /// The settings folder; `None` keeps the marks for this run only.
     dir: Option<PathBuf>,
-    /// The file's marks as last read, and the size and time of change they were read at.
+    /// The file's marks as last read, and a hash of the bytes they were read from.
     disk: SavedMarks,
-    stamp: Option<(u64, std::time::SystemTime)>,
+    content: Option<u64>,
     /// Could the last call read the settings folder? Its marks show only when it could.
     readable: bool,
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
@@ -217,14 +216,16 @@ impl PluginMarks {
         Self { dir: Some(dir.to_path_buf()), ..Self::default() }
     }
 
-    /// Reads the file again if it changed since it was last read (always, with `force`). A
-    /// missing file has no marks. A file that can't be used (too large, not JSON) is moved aside
-    /// as `plugins.json.unreadable`, unread when too large, so the next save doesn't lose what the
-    /// user had; the reason comes back to tell them. `held` says the caller holds the save lock.
+    /// Reads the file (at most [`MAX_PREFS_BYTES`]) and takes its marks when its contents changed
+    /// since they were last read (always, with `force`). A missing file has no marks. A file that
+    /// can't be used (too large, not JSON) is moved aside as `plugins.json.unreadable` (or the next
+    /// free name), unread when too large, so the next save doesn't lose what the user had; the
+    /// reason comes back to tell them.
     pub fn refresh(&mut self, force: bool) -> Option<String> {
         self.read(force, false)
     }
 
+    /// `held` says the caller holds the save lock.
     fn read(&mut self, force: bool, held: bool) -> Option<String> {
         self.readable = false;
         let dir = self.dir.clone()?;
@@ -236,36 +237,33 @@ impl PluginMarks {
             Err(e) => return Some(format!("plugin favorites not read: {e}")),
         };
         let Some((len, _)) = stamp else {
-            (self.disk, self.stamp, self.readable) = (SavedMarks::default(), None, true);
+            (self.disk, self.content, self.readable) = (SavedMarks::default(), None, true);
             return None;
         };
-        if !force && self.stamp == stamp {
+        // The size skips a file already known to be too large; the bounded read catches one that grew.
+        let bytes = if len > MAX_PREFS_BYTES { Err(too_large()) } else { read_capped(&path) };
+        let content = bytes.as_ref().ok().map(|b| hash(b));
+        if !force && content.is_some() && self.content == content {
             self.readable = true;
             return None;
         }
-        let parsed = if len > MAX_PREFS_BYTES {
-            Err(format!("larger than {MAX_PREFS_BYTES} bytes"))
-        } else {
-            crate::io::read_file(&path).map_err(|e| e.to_string()).and_then(|b| serde_json::from_slice::<SavedMarks>(&b).map_err(|e| e.to_string()))
-        };
-        match parsed {
+        match bytes.and_then(|b| serde_json::from_slice::<SavedMarks>(&b).map_err(|e| e.to_string())) {
             Ok(marks) => {
-                (self.disk, self.stamp, self.readable) = (marks, stamp, true);
+                (self.disk, self.content, self.readable) = (marks, content, true);
                 None
             }
             Err(e) => {
-                (self.disk, self.stamp) = (SavedMarks::default(), None);
+                (self.disk, self.content) = (SavedMarks::default(), None);
                 // Moved aside under the save lock, and only if it is still unusable then: a save
                 // that replaced it meanwhile is never moved out of the way.
                 let lock = if held { None } else { SaveLock::take(&dir).ok() };
-                let kept = if (held || lock.is_some()) && unusable(&path) {
-                    let aside = dir.join(format!("{PREFS_FILE}.unreadable"));
-                    match crate::io::rename_path(&path, &aside) {
+                let aside = if held || lock.is_some() { free_aside_name(&dir) } else { None };
+                let kept = match aside {
+                    Some(aside) if unusable(&path) => match crate::io::rename_path(&path, &aside) {
                         Ok(()) => format!("; kept as {}", aside.display()),
                         Err(_) => String::new(),
-                    }
-                } else {
-                    String::new()
+                    },
+                    _ => String::new(),
                 };
                 drop(lock);
                 Some(format!("plugin favorites not read: {}: {e}{kept}", path.display()))
@@ -348,7 +346,7 @@ impl PluginMarks {
         let tmp = dir.join(format!("{PREFS_FILE}.{}.{n}.tmp", std::process::id()));
         crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         self.disk = next;
-        self.stamp = crate::io::file_stamp(&path).ok().flatten();
+        self.content = Some(hash(text.as_bytes()));
         Ok(value)
     }
 }
@@ -367,45 +365,65 @@ enum Refusal {
     NotSaved(String),
 }
 
+fn too_large() -> String {
+    format!("larger than {MAX_PREFS_BYTES} bytes")
+}
+
+/// The file's bytes, read no further than one byte past [`MAX_PREFS_BYTES`].
+fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
+    let bytes = crate::io::read_file_capped(path, MAX_PREFS_BYTES).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MAX_PREFS_BYTES { Err(too_large()) } else { Ok(bytes) }
+}
+
+/// Tells one file's contents from another's within this run.
+fn hash(bytes: &[u8]) -> u64 {
+    use std::hash::{Hash as _, Hasher as _};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    bytes.hash(&mut h);
+    h.finish()
+}
+
 /// Is the file at `path` still one a reader can't use (too large, or not the marks' JSON)?
 fn unusable(path: &Path) -> bool {
     match crate::io::file_stamp(path) {
         Ok(Some((len, _))) if len > MAX_PREFS_BYTES => true,
-        Ok(Some(_)) => crate::io::read_file(path).map_or(true, |b| serde_json::from_slice::<SavedMarks>(&b).is_err()),
+        Ok(Some(_)) => read_capped(path).map_or(true, |b| serde_json::from_slice::<SavedMarks>(&b).is_err()),
         _ => false,
     }
 }
 
-/// The lock file, held from the read to the write of one change; removed when dropped.
-struct SaveLock(PathBuf);
+/// Where a broken file is moved: `plugins.json.unreadable`, or when an earlier one is kept there,
+/// the first free `plugins.json.unreadable.N`, so no earlier copy is ever replaced.
+fn free_aside_name(dir: &Path) -> Option<PathBuf> {
+    (1..=100u32)
+        .map(|n| if n == 1 { dir.join(format!("{PREFS_FILE}.unreadable")) } else { dir.join(format!("{PREFS_FILE}.unreadable.{n}")) })
+        .find(|p| matches!(crate::io::file_stamp(p), Ok(None)))
+}
+
+/// The operating system's lock on [`LOCK_FILE`], held from the read to the write of one change.
+/// Released when dropped, or when its process ends; the file is never deleted, so nothing can
+/// remove a lock someone else holds.
+struct SaveLock {
+    _held: crate::io::FileLock,
+}
 
 impl SaveLock {
-    /// Waits up to [`LOCK_WAIT`] for another save to finish; a lock left by a run that stopped
-    /// mid-save ([`STALE_LOCK`]) is taken over.
+    /// Tries for the lock until [`LOCK_WAIT`] runs out, waiting a little longer between tries.
     fn take(dir: &Path) -> Result<Self, String> {
         crate::io::make_dir(dir).map_err(|e| e.to_string())?;
         let path = dir.join(LOCK_FILE);
         let deadline = std::time::Instant::now() + LOCK_WAIT;
+        let mut pause = std::time::Duration::from_millis(2);
         loop {
-            if crate::io::create_lock(&path).map_err(|e| e.to_string())? {
-                return Ok(Self(path));
-            }
-            let stale = crate::io::file_stamp(&path).ok().flatten().is_some_and(|(_, at)| at.elapsed().is_ok_and(|age| age > STALE_LOCK));
-            if stale {
-                // Tried again after the wait below; one that can't be removed runs out the clock.
-                let _ = crate::io::remove_path(&path);
+            if let Some(held) = crate::io::try_lock_file(&path).map_err(|e| e.to_string())? {
+                return Ok(Self { _held: held });
             }
             if std::time::Instant::now() >= deadline {
                 return Err(format!("another save holds {}", path.display()));
             }
-            std::thread::sleep(std::time::Duration::from_millis(5));
+            std::thread::sleep(pause);
+            pause = (pause * 2).min(std::time::Duration::from_millis(50));
         }
-    }
-}
-
-impl Drop for SaveLock {
-    fn drop(&mut self) {
-        let _ = crate::io::remove_path(&self.0);
     }
 }
 

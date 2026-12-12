@@ -259,24 +259,37 @@ pub(crate) fn file_stamp(path: impl AsRef<Path>) -> Result<Option<(u64, std::tim
     }
 }
 
-/// Creates the empty file `path` as a lock, inside the automation write root when there is one:
-/// `Ok(false)` when it exists already (someone else holds the lock). An existing entry is never
-/// opened or replaced.
-pub(crate) fn create_lock(path: impl AsRef<Path>) -> Result<bool> {
+/// Takes the operating system's exclusive lock on the file `path` (created empty if missing,
+/// never truncated), inside the automation write root when there is one, without waiting:
+/// `Ok(None)` when someone else holds it. The lock lasts as long as the returned file and dies
+/// with its process, so a run that stops mid-save leaves no lock behind; the file itself stays.
+pub(crate) fn try_lock_file(path: impl AsRef<Path>) -> Result<Option<FileLock>> {
     let path = path.as_ref();
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(_) => Ok(true),
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
-        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(err)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock { _held: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(err(e)),
     }
 }
 
-/// Removes the file at `path`, inside the automation write root when there is one.
-pub(crate) fn remove_path(path: impl AsRef<Path>) -> Result<()> {
+/// A lock [`try_lock_file`] took; let go when dropped.
+pub(crate) struct FileLock {
+    _held: std::fs::File,
+}
+
+/// Reads the file at `path`, inside the automation read root when there is one, but never more
+/// than `limit` + 1 bytes: a result longer than `limit` means the file is larger, however it grew.
+pub(crate) fn read_file_capped(path: impl AsRef<Path>, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read as _;
     let path = path.as_ref();
-    crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let mut data = Vec::new();
+    std::fs::File::open(path).map_err(err)?.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(err)?;
+    Ok(data)
 }
 
 /// Moves the file at `from` to `to` (replacing it), both inside the automation write root when
