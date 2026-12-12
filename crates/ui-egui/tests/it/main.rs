@@ -46,6 +46,7 @@ mod palette;
 mod plugin_default_reset;
 mod plugin_fine_sliders;
 mod plugin_window;
+mod plugin_window_reuse;
 mod pro_tools_keys;
 mod record_hint;
 mod rename_dialog;
