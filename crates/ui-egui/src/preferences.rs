@@ -1223,8 +1223,8 @@ fn text_matches(text: &str, search: &str) -> bool {
     if search.is_empty() {
         return false;
     }
-    let text = text.to_lowercase();
-    search.split_whitespace().all(|term| text.contains(&term.to_lowercase()))
+    let text = crate::localization::fold_case(text);
+    search.split_whitespace().all(|term| text.contains(&crate::localization::fold_case(term)))
 }
 
 #[cfg(test)]
@@ -1662,6 +1662,14 @@ mod tests {
     fn empty_search_does_not_highlight_everything() {
         assert!(!text_matches("Display", ""));
         assert!(!text_matches("Display", "   "));
+    }
+
+    /// Search matches Turkish labels containing `'İ'` when queried with lowercase `'i'`.
+    #[test]
+    fn search_matches_turkish_dotted_i() {
+        assert!(text_matches("İptal", "iptal"));
+        assert!(text_matches("İşlem", "işlem"));
+        assert!(text_matches("iptal", "İptal"));
     }
 
     /// Page shortcuts accept only the documented primary modifier for each platform.

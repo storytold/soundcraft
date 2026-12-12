@@ -6,6 +6,8 @@ mod es;
 mod fr;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
+#[path = "../locales/tr/mod.rs"]
+mod tr;
 #[path = "../locales/zh-Hans/mod.rs"]
 mod zh_hans;
 
@@ -29,11 +31,13 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "tr")]
+    Turkish,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 5] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese];
+    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Turkish];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -43,6 +47,7 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::Turkish => "tr",
         }
     }
 
@@ -54,6 +59,7 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::Turkish => "Turkish",
         }
     }
 
@@ -65,7 +71,7 @@ impl Language {
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
             Self::English => number.to_owned(),
-            Self::PortugueseBrazil | Self::French | Self::Spanish => number.replace('.', ","),
+            Self::PortugueseBrazil | Self::French | Self::Spanish | Self::Turkish => number.replace('.', ","),
             Self::SimplifiedChinese => number.to_owned(),
         }
     }
@@ -78,6 +84,7 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::Turkish => tr::translate(source).unwrap_or(source),
         }
     }
 }
@@ -98,6 +105,14 @@ pub fn text(source: &str) -> &str {
     current_language().text(source)
 }
 
+/// Case-folds text for UI search, stripping the combining dot (`U+0307`) that Unicode
+/// `to_lowercase()` appends after Turkish `'İ'` so `"İptal"` matches `"iptal"`.
+pub fn fold_case(s: &str) -> String {
+    let mut folded = s.to_lowercase();
+    folded.retain(|c| c != '\u{0307}');
+    folded
+}
+
 /// Translates an engine error message for display. Messages are matched against the catalog's
 /// error templates and their embedded values are carried over; text that matches no template is
 /// returned unchanged, so low-level library errors stay in English.
@@ -114,6 +129,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::Turkish => tr::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -382,12 +398,15 @@ mod tests {
         assert_eq!(Language::parse(" FR "), Some(Language::French));
         assert_eq!(Language::parse("de"), None);
         assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
+        assert_eq!(Language::parse(" TR "), Some(Language::Turkish));
     }
 
     #[test]
     fn language_translations_fall_back_to_the_english_source() {
         assert_ne!(Language::PortugueseBrazil.text("Appearance"), "Appearance");
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
+        assert_ne!(Language::Turkish.text("Appearance"), "Appearance");
+        assert_eq!(Language::Turkish.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
         for language in [Language::French, Language::Spanish] {
@@ -417,7 +436,12 @@ mod tests {
             .map(str::trim)
             .filter(|label| !label.is_empty())
             .collect();
-        for (locale, lookup) in [("zh-Hans", super::zh_hans::translate as Lookup), ("pt-BR", super::pt_br::translate), ("es", super::es::translate)] {
+        for (locale, lookup) in [
+            ("zh-Hans", super::zh_hans::translate as Lookup),
+            ("pt-BR", super::pt_br::translate),
+            ("es", super::es::translate),
+            ("tr", super::tr::translate),
+        ] {
             let missing: Vec<&str> = labels.iter().copied().filter(|label| lookup(label).is_none()).collect();
             assert!(missing.len() < labels.len(), "{locale}: the catalog translates none of the {} menu labels", labels.len());
             if !missing.is_empty() {
@@ -524,10 +548,11 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 3] = [
+    const CATALOGS: [(&str, &str, Lookup); 4] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
+        ("tr", include_str!("../locales/tr/mod.rs"), super::tr::translate),
     ];
 
     /// Every `"source" => "translation"` pair of a catalog, read from its source file.
