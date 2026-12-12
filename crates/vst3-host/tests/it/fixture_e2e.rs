@@ -125,6 +125,25 @@ fn gain_processes_audio_and_follows_params() {
     p.process(&mut io, 8);
 }
 
+/// A stopped parameter edit reaches the component before the latency indicator reads it.
+#[test]
+fn pending_parameter_changes_refresh_latency_without_an_audio_block() {
+    let id = id_of("Fixture Gain");
+    let mut plugin = soundcraft_vst3_host::create(&id).unwrap();
+    plugin.prepare(48_000.0, 128, 2);
+    let original = plugin.latency();
+    assert!(plugin.set_param("3", 2.0));
+    assert_eq!(plugin.latency(), original, "the parameter is queued until flushed");
+    assert!(plugin.set_param("7", 0.75));
+    assert!(plugin.refresh_latency() > original);
+    let state = plugin.save_state().unwrap();
+    let mut restored = soundcraft_vst3_host::create(&id).unwrap();
+    assert!(restored.load_state(&state));
+    assert_eq!(restored.param("7"), Some(0.75), "the component received the queued value without rendering");
+    assert!(plugin.set_param("3", 0.0));
+    assert_eq!(plugin.refresh_latency(), original);
+}
+
 #[test]
 fn synth_plays_notes_at_their_offsets() {
     let id = id_of("Fixture Synth");

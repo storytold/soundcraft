@@ -193,6 +193,76 @@ fn a_spike_rendered_while_the_ui_holds_the_meters_arrives_later() {
     assert!(ui.tracks[&t].peak[0] > 0.85, "{:?}", ui.tracks[&t]);
 }
 
+/// Stopped status survives meter contention and follows latency automation at each locate.
+#[test]
+fn delay_overload_status_retries_after_meter_lock_contention() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+
+    struct Latent(Box<dyn Plugin>);
+    impl Plugin for Latent {
+        fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+            self.0.info()
+        }
+        fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+            self.0.prepare(sr, mb, ch);
+        }
+        fn reset(&mut self) {
+            self.0.reset();
+        }
+        fn set_param(&mut self, id: &str, value: f32) -> bool {
+            self.0.set_param(id, value)
+        }
+        fn param(&self, id: &str) -> Option<f32> {
+            self.0.param(id)
+        }
+        fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+            self.0.process(io, frames);
+        }
+        fn latency(&self) -> usize {
+            if self.0.param("gain").unwrap_or(0.0) >= 0.0 { usize::MAX } else { 0 }
+        }
+    }
+
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let mut state = AudioState::new(rx, Arc::clone(&shared), Arc::new(Session::default()), 48_000.0, channel().0);
+    let mut session = Session::default();
+    session.edit.delay_compensation = true;
+    let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    session.track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.latent"));
+    session.track_mut(track).unwrap().mixer.inserts[0].as_mut().unwrap().params.insert("gain".into(), 0.0);
+    let automation = session.track_mut(track).unwrap().lane_mut(&soundcraft_model::AutoParam::Plugin { slot: 0, param: "gain".into() });
+    automation.set_point(0, 1.0);
+    automation.set_point(1024, -1.0);
+    let mut gain = soundcraft_dsp::create("gain").unwrap();
+    gain.prepare(48_000.0, BLOCK, 1);
+    let instance = PreparedInstance { track, slot: 0, id: "clap:test.latent".into(), ch: 1, plugin: Box::new(Latent(gain)) };
+    tx.send(Cmd::Session(Arc::new(session), vec![instance])).unwrap();
+    let mut output = vec![0.0; BLOCK * 2];
+    {
+        let _held = shared.meters.lock().unwrap();
+        state.fill(&mut output, 2);
+        assert!(state.unsent.delay_compensation_overloaded);
+    }
+    state.fill(&mut output, 2);
+    let mut ui = MeterSnapshot::default();
+    take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+    assert!(ui.delay_compensation_overloaded);
+    for (at, overloaded) in [(1024, false), (0, true)] {
+        tx.send(Cmd::Locate(at)).unwrap();
+        state.fill(&mut output, 2);
+        take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+        assert_eq!(ui.delay_compensation_overloaded, overloaded, "stopped automation at {at}");
+        assert!(output.iter().all(|sample| *sample == 0.0), "status refresh does not render audio");
+    }
+}
+
 #[test]
 fn stopping_zeroes_meters_in_place_and_removed_tracks_are_pruned() {
     let (shared, mut st, tx, t) = spike_session(100);

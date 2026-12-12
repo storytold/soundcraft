@@ -72,6 +72,8 @@ pub(crate) struct Strip {
     clipbuf: Vec<Vec<f32>>,
     /// Total latency of the active inserts (samples).
     pub(crate) latency: usize,
+    /// At least one insert chain reported more latency than compensation can retain.
+    pub(crate) latency_overloaded: bool,
     /// Sample ages of the selected send taps after their actual applied alignment.
     pub(crate) send_pre_age: SignalAge,
     pub(crate) send_post_age: SignalAge,
@@ -174,6 +176,7 @@ impl Strip {
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
             latency: 0,
+            latency_overloaded: false,
             send_pre_age: SignalAge::Known(0),
             send_post_age: SignalAge::Known(0),
             align: DelayLine::default(),
@@ -450,6 +453,7 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         }
     }
     strip.gr = gr;
+    strip.latency_overloaded = latency > MAX_LATENCY;
     strip.latency = latency.min(MAX_LATENCY);
     strip.send_pre_age = send_age;
     strip.send_post_age = send_age;
@@ -569,15 +573,22 @@ pub(crate) fn strip_format(t: &Track, n: usize) -> ChannelFormat {
 
 /// Record insert latency without processing audio, so this block can compensate for it.
 pub(crate) fn note_insert_latency(t: &Track, strip: &mut Strip, pos: Samples) {
-    let mut latency = 0usize;
+    let mut latency = match (&t.instrument, strip.instrument.as_mut()) {
+        (Some(insert), Some(slot)) if insert.active && !insert.bypass && !slot.failed => {
+            apply_params(slot, insert, t, INSTRUMENT_SLOT, pos);
+            slot.plugin.refresh_latency()
+        }
+        _ => 0,
+    };
     for (i, ins) in t.mixer.inserts.iter().enumerate() {
         let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i)) else { continue };
         if !ins.active || ins.bypass || slot.failed {
             continue;
         }
         apply_params(slot, ins, t, i, pos);
-        latency = latency.saturating_add(slot.plugin.latency());
+        latency = latency.saturating_add(slot.plugin.refresh_latency());
     }
+    strip.latency_overloaded = latency > MAX_LATENCY;
     strip.latency = latency.min(MAX_LATENCY);
 }
 

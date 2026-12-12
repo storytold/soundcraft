@@ -1440,3 +1440,46 @@ automation	trim	微调
 	Multichannel	多声道
 	Unspecified	未指定
 	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源
+
+# Counter/status English source fallbacks; translation is pending.
+counter-status English fallback	All audio clips and referenced movies are available.	All audio clips and referenced movies are available.
+counter-status English fallback	Checks loaded audio and referenced movie files, not signal levels, plugins or routing.	Checks loaded audio and referenced movie files, not signal levels, plugins or routing.
+counter-status English fallback	Cursor	Cursor
+counter-status English fallback	Cursor position	Cursor position
+counter-status English fallback	Cursor value	Cursor value
+counter-status English fallback	Dismiss	Dismiss
+counter-status English fallback	Hidden	Hidden
+counter-status English fallback	Importing audio…	Importing audio…
+counter-status English fallback	Last task failed: {error}	Last task failed: {error}
+counter-status English fallback	Main	Main
+counter-status English fallback	Main counter format	Main counter format
+counter-status English fallback	Renders and offline processing run to completion before returning.	Renders and offline processing run to completion before returning.
+counter-status English fallback	Session Media Health	Session Media Health
+counter-status English fallback	Sub counter format	Sub counter format
+
+# Existing upstream translations retained when regenerating the catalog.
+upstream catalog	Expanded folder. Clips are shown on their tracks.	文件夹已展开。片段显示在各自的轨道上。
+upstream catalog	Collapsed folder. No clips on the active playlists.	文件夹已折叠。当前播放列表中没有片段。
+upstream catalog	Collapsed folder. No clips in view.	文件夹已折叠。当前视图中没有片段。
+upstream catalog	From {start} to {end}.	从 {start} 到 {end}。
+upstream catalog	Collapsed folder. Clips play at these times. {times}	文件夹已折叠。片段在以下时间段播放。{times}
+upstream catalog	{name} clip preview	{name} 片段预览
+upstream catalog	Marker	标记
+upstream catalog	Color	颜色
+upstream catalog	No color	无颜色
+upstream catalog	Original color	原始颜色
+upstream catalog	Ruler	标尺
+upstream catalog	Red	红色
+upstream catalog	Orange	橙色
+upstream catalog	Yellow	黄色
+upstream catalog	Green	绿色
+upstream catalog	Teal	青色
+upstream catalog	Blue	蓝色
+upstream catalog	Purple	紫色
+upstream catalog	Pink	粉色
+upstream catalog	Another memory location already has this number.	另一个记忆位置已使用此编号。
+upstream catalog	The start is not a position.	起点不是有效位置。
+upstream catalog	The end is not a position.	终点不是有效位置。
+upstream catalog	The end is before the start.	终点在起点之前。
+upstream catalog	{} folder	{} 文件夹
+upstream catalog	{} folder: {}	{} 文件夹：{}

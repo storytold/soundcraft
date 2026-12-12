@@ -3,7 +3,10 @@
 
 use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, Shape, epaint::ClippedShape, pos2, vec2};
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{By, Queryable},
+};
 use serde_json::json;
 use soundcraft_model::{MarkerKind, MemoryLocation};
 use soundcraft_time::Range;
@@ -430,9 +433,10 @@ fn toggling_type_keeps_an_existing_selections_range() {
     assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, 10_000, 30_000), "its own range, not the timeline's");
 }
 
-/// Replaces the text of the field labelled `label` with `text`, as typed.
+/// Replaces the text of the memory-location dialog's field labelled `label`, as typed.
 fn retype(h: &mut Harness<'_, SoundApp>, label: &str, text: &str) {
-    h.get_by_role_and_label(Role::TextInput, label).focus();
+    // The toolbar also exposes Start and End inputs: address the field in its own window.
+    h.get(By::new().role(Role::Window).label_contains("Memory Location")).get_by_role_and_label(Role::TextInput, label).focus();
     h.run_steps(1);
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.run_steps(1);

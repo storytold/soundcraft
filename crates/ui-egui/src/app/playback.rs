@@ -424,6 +424,27 @@ impl SoundApp {
         }
     }
 
+    /// Cues a running stream before locating, and also forwards stopped locations for status refresh.
+    fn locate_transport(&mut self, at: Samples) {
+        if self.is_playing() {
+            if self.player.is_some() {
+                // One round for both places, so the loop start keeps the destination's cue.
+                match self.play_loop.filter(|looped| looped.start != at) {
+                    Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                    None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+                }
+            }
+            if let Some(sim) = &mut self.sim {
+                sim.0 = at;
+            }
+            self.last_write_at = i64::MIN;
+        }
+        if let Some(p) = &self.player {
+            p.locate(at);
+        }
+        self.engine.transport.position = at;
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
@@ -494,23 +515,7 @@ impl SoundApp {
                         self.start_recording();
                     }
                 }
-                TransportRequest::Locate(at) => {
-                    if self.is_playing() {
-                        if let Some(p) = &self.player {
-                            // One round for both places, so the loop start keeps the destination's cue.
-                            match self.play_loop.filter(|looped| looped.start != at) {
-                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
-                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
-                            }
-                            p.locate(at);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            sim.0 = at;
-                        }
-                        self.last_write_at = i64::MIN;
-                    }
-                    self.engine.transport.position = at;
-                }
+                TransportRequest::Locate(at) => self.locate_transport(at),
                 TransportRequest::PlaySelection => {
                     // A range plays once and stops at its end; an insertion point plays on from
                     // there, as Play does.

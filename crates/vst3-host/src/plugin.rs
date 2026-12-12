@@ -389,6 +389,33 @@ impl Plugin for Vst3Plugin {
         self.latency
     }
 
+    /// Flushes queued parameters in a zero-sample block while preserving notes and transport.
+    fn refresh_latency(&mut self) -> usize {
+        if !self.inst.is_active() || self.max_block == 0 {
+            return self.latency;
+        }
+        if !self.pending.is_empty() {
+            let result = self.inst.process(ProcessInput {
+                frames: 0,
+                inputs: &mut self.inputs,
+                outputs: &mut self.outputs,
+                params: &self.pending,
+                controls: &[],
+                notes: &[],
+                offset: 0,
+                project_time: self.position,
+                transport: self.transport.as_ref(),
+            });
+            match result {
+                Ok(()) => self.pending.clear(),
+                Err(error) => log::debug!("{}: {error}", self.info.id),
+            }
+        }
+        self.inst.host().latency_changed.store(false, Ordering::Relaxed);
+        self.latency = self.inst.latency() as usize;
+        self.latency
+    }
+
     fn idle(&mut self) {
         // A new latency is announced with `restartComponent(kLatencyChanged)`, which some plugins
         // send from a timer of their own, long after they started using it (LSP): ask instead.

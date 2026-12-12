@@ -453,7 +453,8 @@ impl Instance {
         if !self.active {
             return Err(Vst3Error::Process("not active".into()));
         }
-        if frames == 0 || frames > self.max_frames || frames > inputs.frames || frames > outputs.frames {
+        // A zero-sample block flushes parameter changes without advancing the processor clock.
+        if frames > self.max_frames || frames > inputs.frames || frames > outputs.frames {
             return Err(Vst3Error::Process("block larger than the configured size".into()));
         }
         let p = self.processor.clone().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?;

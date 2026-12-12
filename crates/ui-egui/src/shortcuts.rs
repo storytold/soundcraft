@@ -74,7 +74,8 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    if crate::framework::widget_has_keyboard(ctx) || dialog_open(app) {
+    let counter_editing = app.counter_edit.is_some();
+    if (!counter_editing && crate::framework::widget_has_keyboard(ctx)) || dialog_open(app) {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -88,7 +89,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             .iter()
             .enumerate()
             .filter_map(|(index, e)| match e {
-                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
+                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers }
+                    if !counter_editing || shortcut_allowed_during_counter(*modifiers) =>
+                {
                     Some((*key, *physical_key, *modifiers, *repeat && !scripted.contains(&index)))
                 }
                 _ => None,
@@ -164,6 +167,11 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
 /// these chords must keep the two paths in agreement.
 fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
     zoom_key(key, mods, mac).or_else(|| command_for(key, mods, mac).map(|id| (id, json!({})))).filter(|(id, _)| REPEATING.contains(id))
+}
+
+/// Counter entry owns plain and Shift-only keys, while global modified chords remain available.
+fn shortcut_allowed_during_counter(modifiers: Modifiers) -> bool {
+    modifiers.command || modifiers.ctrl || modifiers.alt
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
@@ -605,7 +613,7 @@ mod label_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::{command_for, mods_match, parse, search_chord};
+    use super::{command_for, mods_match, parse, search_chord, shortcut_allowed_during_counter};
     use egui::{Key, Modifiers};
 
     /// Ctrl held on Windows or Linux, as egui reports it.
@@ -642,6 +650,16 @@ mod tests {
         assert_eq!(command_for(Key::K, Modifiers { shift: true, ..MAC_CMD }, true), Some("file.export_clips"));
         assert_eq!(command_for(Key::K, Modifiers { shift: true, ..PC_CTRL }, false), Some("file.export_clips"));
         assert!(crate::dialogs::takes_path("file.export_clips"));
+    }
+
+    #[test]
+    /// Counter entry leaves modified application shortcuts available.
+    fn counter_entry_only_blocks_unmodified_and_shift_only_shortcuts() {
+        assert!(!shortcut_allowed_during_counter(Modifiers::NONE));
+        assert!(!shortcut_allowed_during_counter(Modifiers::SHIFT));
+        assert!(shortcut_allowed_during_counter(PC_CTRL));
+        assert!(shortcut_allowed_during_counter(MAC_CMD));
+        assert!(shortcut_allowed_during_counter(Modifiers::ALT));
     }
 
     fn app_with_selection() -> crate::SoundApp {

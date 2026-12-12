@@ -157,6 +157,12 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             t.ruler_text,
         );
         let fmt = TimeFormat::from_id(id);
+        if let Some(format) = fmt {
+            let response = ui.interact(lab, ui.scope_id().with(("ruler_timebase", id.as_str())), Sense::click());
+            if response.on_hover_text("Use this ruler for the Main Counter").clicked() {
+                let _ = app.run("view.main_counter", json!({"format": format.id()}));
+            }
+        }
         match id.as_str() {
             "tempo" => {
                 painter.rect_filled(row.shrink2(vec2(0.0, 1.0)), 0.0, t.tempo_ruler);
@@ -329,6 +335,22 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
     ui.painter().line_segment([pos2(area.min.x, area.max.y - 1.0), pos2(area.max.x, area.max.y - 1.0)], Stroke::new(1.0, t.border));
 }
 
+/// Keeps a ruler label inside the visible row while leaving a small gap after its tick.
+fn ruler_label_left(mark_x: f32, row: Rect, label_width: f32) -> f32 {
+    let left = row.min.x + 3.0;
+    let right = (row.max.x - label_width - 3.0).max(left);
+    (mark_x + 3.0).clamp(left, right)
+}
+
+/// Keeps a single readable ruler label inside the row, shortening it when necessary.
+fn ruler_label_galley(painter: &egui::Painter, row: Rect, label: String, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut job = egui::text::LayoutJob::simple(label, regular(11.0), color, (row.width() - 6.0).max(1.0));
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    job.wrap.overflow_character = Some('…');
+    painter.layout_job(job)
+}
+
 /// Where a timebase ruler sits: the timeline, its row and the visible range, and whether it is the bottom ruler.
 #[derive(Clone, Copy)]
 struct RulerRow {
@@ -426,7 +448,9 @@ fn timebase_ruler(painter: &egui::Painter, s: &Session, place: &RulerRow, f: Tim
                 }
                 _ => format_position(at, f, sr, &s.tempo, rate, s.timecode_start, s.feet_frames_start()),
             };
-            painter.text(pos2(x + 3.0, row.center().y), Align2::LEFT_CENTER, label, regular(11.0), t.ruler_text);
+            let galley = ruler_label_galley(painter, row, label, t.ruler_text);
+            let left = ruler_label_left(x, row, galley.size().x);
+            painter.galley(pos2(left, row.center().y - galley.size().y * 0.5), galley, t.ruler_text);
         } else {
             painter.line_segment([pos2(x, row.max.y - 4.0), pos2(x, row.max.y)], Stroke::new(1.0, t.ruler_tick));
         }
@@ -479,4 +503,32 @@ pub(super) fn views_button(app: &mut SoundApp, ui: &mut Ui, rulers: Rect) {
             let _ = app.run("view.edit_minimal", json!({}));
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A long sample position is elided instead of extending beyond a narrow ruler.
+    #[test]
+    fn long_labels_are_shortened_to_the_visible_ruler_width() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let row = Rect::from_min_size(pos2(100.0, 0.0), vec2(40.0, RULER_H));
+            let galley = ruler_label_galley(ui.painter(), row, "3001976512".into(), Color32::WHITE);
+            assert!(galley.elided);
+            let bounds = Rect::from_min_size(pos2(ruler_label_left(row.min.x, row, galley.size().x), row.min.y), galley.size());
+            assert!(row.contains_rect(bounds));
+        });
+        output.textures_delta.clear();
+    }
+
+    /// Labels at either edge remain wholly inside the ruler row.
+    #[test]
+    fn first_ruler_label_stays_inside_the_visible_row() {
+        let row = Rect::from_min_max(pos2(100.0, 0.0), pos2(300.0, 20.0));
+        assert_eq!(ruler_label_left(80.0, row, 70.0), 103.0);
+        assert_eq!(ruler_label_left(290.0, row, 70.0), 227.0);
+        assert_eq!(ruler_label_left(150.0, row, 70.0), 153.0);
+    }
 }

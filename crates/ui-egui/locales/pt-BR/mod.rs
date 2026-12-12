@@ -1,6 +1,23 @@
 /// Returns the Brazilian Portuguese translation for a source-language UI string.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        // English source fallback for the counter/status additions; translation is pending.
+        "All audio clips and referenced movies are available." => "All audio clips and referenced movies are available.",
+        "Checks loaded audio and referenced movie files, not signal levels, plugins or routing." => {
+            "Checks loaded audio and referenced movie files, not signal levels, plugins or routing."
+        }
+        "Cursor" => "Cursor",
+        "Cursor position" => "Cursor position",
+        "Cursor value" => "Cursor value",
+        "Dismiss" => "Dismiss",
+        "Hidden" => "Hidden",
+        "Importing audio…" => "Importing audio…",
+        "Last task failed: {error}" => "Last task failed: {error}",
+        "Main" => "Main",
+        "Main counter format" => "Main counter format",
+        "Renders and offline processing run to completion before returning." => "Renders and offline processing run to completion before returning.",
+        "Session Media Health" => "Session Media Health",
+        "Sub counter format" => "Sub counter format",
         "AAF with embedded audio" => "AAF com áudio incorporado",
         "Type: AAF • external PCM WAV" => "Tipo: AAF • WAV PCM externo",
         "Cannot import: {}" => "Não é possível importar: {}",

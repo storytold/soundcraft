@@ -48,6 +48,9 @@ impl Imports {
 /// Imports the audio file `params["path"]` names (the `file.import_audio` params) in the
 /// background; several `paths` queue one import each. Anything else (no path, the browser) runs the command now.
 pub fn start(app: &mut SoundApp, params: Value) {
+    if !app.imports.busy() {
+        app.task_error = None;
+    }
     // Several picked files: one queue entry each, so they decode one at a time and the app stays responsive.
     if !cfg!(target_arch = "wasm32")
         && params.get("path").is_none()
@@ -141,7 +144,10 @@ fn finish(app: &mut SoundApp) {
             }
             app.engine.drop_offered_imports();
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => {
+            app.task_error = Some(e.clone());
+            app.ui.status = e;
+        }
     }
 }
 
@@ -150,6 +156,7 @@ fn run_now(app: &mut SoundApp, params: Value) -> bool {
     match app.run("file.import_audio", params) {
         Ok(_) => true,
         Err(e) => {
+            app.task_error = Some(e.clone());
             app.ui.status = e;
             false
         }
@@ -178,6 +185,14 @@ mod tests {
     use super::*;
     use crate::{Services, SoundApp};
     use serde_json::json;
+
+    /// Failed imports remain available to the background-task indicator and its details window.
+    #[test]
+    fn failed_imports_are_retained_for_task_details() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        assert!(!run_now(&mut app, json!({})));
+        assert!(app.task_error.as_ref().is_some_and(|error| !error.is_empty()));
+    }
 
     fn tone_wav(name: &str) -> String {
         let dir = std::env::temp_dir().join(format!("sc-ui-import-{}", std::process::id()));

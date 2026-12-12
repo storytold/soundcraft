@@ -210,6 +210,11 @@ pub trait Plugin: Send {
     fn latency(&self) -> usize {
         0
     }
+    /// Applies pending control changes without advancing audio, then reports current latency.
+    /// Hosts that queue parameter updates override this on the audio thread.
+    fn refresh_latency(&mut self) -> usize {
+        self.latency()
+    }
     /// Main-thread time between blocks, for hosted plugins: runs the callbacks the plugin asked
     /// for, restarts it when it asked to, and reads its latency again (some plugins only know it
     /// once they have processed). Offline renders call it after every block; the realtime audio
