@@ -280,11 +280,32 @@ fn create_asks_to_save_unsaved_changes_and_keeps_the_session_until_answered() {
     assert!(h.state().engine.is_dirty(), "the session has unsaved changes");
     let before = h.state().engine.session().name.clone();
     type_over(&mut h, "Fresh");
+    let opened_at = match &h.state().dialogs.open {
+        Some(Dialog::NewSession { sample_rate, .. }) => *sample_rate,
+        other => panic!("New Session is not open: {other:?}"),
+    };
+    tab_to(&mut h, "Sample Rate");
+    press(&mut h, Key::Enter);
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::Enter);
+    let picked = match &h.state().dialogs.open {
+        Some(Dialog::NewSession { sample_rate, .. }) => *sample_rate,
+        other => panic!("New Session closed early: {other:?}"),
+    };
+    assert_ne!(picked, opened_at, "another rate was picked");
     tab_to(&mut h, "Create");
     press(&mut h, Key::Enter);
     assert_eq!(h.state().dialogs.open_name(), Some("save_changes"), "Create asks to save the unsaved changes first");
     assert_eq!(h.state().engine.session().name, before, "the open session stays until the question is answered");
     assert_eq!(score_setup(h.state_mut())["title"], "Unsaved", "with its changes");
+
+    // Don't Save: the new session is made with what the form held.
+    h.get_by_label("Don't Save").click();
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), None, "the question is answered");
+    let s = h.state().engine.session();
+    assert_eq!(s.name, "Fresh", "the new session has the typed name");
+    assert_eq!(s.sample_rate.hz(), picked, "and the picked rate");
 }
 
 #[test]
@@ -297,4 +318,20 @@ fn a_host_client_cancelling_a_setup_form_closes_it() {
     h.run_steps(4);
     assert_eq!(h.state().dialogs.open_name(), None, "the cancel closes Score Setup");
     assert!(h.state().framework_dialogs.open_dialogs().iter().all(|d| d.key.as_deref() != Some("file.score_setup")), "and it does not reopen");
+}
+
+#[test]
+fn a_setup_form_opened_after_a_host_cancel_of_another_stays_open() {
+    for (cmd, path, name) in [("session.new", "File > New Session...", "new_session"), ("file.score_setup", "File > Score Setup...", "score_setup")] {
+        let mut h = harness(|app| menus::invoke_menu(app, "file.score_setup", "File > Score Setup..."));
+        let id =
+            h.state().framework_dialogs.open_dialogs().iter().find(|d| d.key.as_deref() == Some("file.score_setup")).expect("Score Setup is open").id;
+        let ctx = h.ctx.clone();
+        // Between passes: a host client cancels Score Setup, then a menu opens a setup form in its place.
+        assert!(h.state_mut().framework_dialogs.cancel_by_id(&ctx, id));
+        menus::invoke_menu(h.state_mut(), cmd, path);
+        h.run_steps(4);
+        assert_eq!(h.state().dialogs.open_name(), Some(name), "{cmd} opened after the cancel stays open");
+        assert!(h.state().framework_dialogs.open_dialogs().iter().any(|d| d.key.as_deref() == Some(cmd)), "{cmd} is on the dialog host");
+    }
 }

@@ -192,7 +192,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
 /// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
 /// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
 pub(crate) fn finish(app: &mut SoundApp) {
-    let Some(Hosted(id, _)) = app.dialogs.hosted else { return };
+    let Some(Hosted(id, key)) = app.dialogs.hosted else { return };
     let answer = match app.framework_dialogs.take_by_id::<HostedParamDialog>(id) {
         Some(answer) => Some(answer),
         // A host client closed it without an answer.
@@ -200,7 +200,13 @@ pub(crate) fn finish(app: &mut SoundApp) {
         None => return,
     };
     app.dialogs.hosted = None;
-    let Some(mut d) = app.dialogs.open.take_if(|d| handles(d)) else { return };
+    // The answer is for the form that was shown: a setup form set in its place since (another one, or the same one
+    // opened again) is not drawn yet, keeps its `Dialog`, and opens its own form in this pass.
+    let answered = |d: &Dialog| handles(d) && command(d) == key;
+    if !app.dialogs.shown {
+        return;
+    }
+    let Some(mut d) = app.dialogs.open.take_if(|d| answered(d)) else { return };
     let Some(DialogResult::Ok(result)) = answer else { return };
     store(&mut d, &result.fields);
     let Some((cmd, params)) = action(&d) else { return };
