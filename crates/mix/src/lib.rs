@@ -80,7 +80,10 @@ mod strip;
 mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
-pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
+pub use instances::{
+    INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, hosted_slot_identity, instance_specs,
+    is_third_party,
+};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
 use midi::sync_sample;
@@ -224,8 +227,13 @@ impl MixEngine {
 
     /// Takes instances created off the audio thread; the next render's `sync` places them.
     /// An earlier instance waiting for the same slot is retired.
-    pub fn adopt(&mut self, instances: Vec<PreparedInstance>) {
-        for p in instances {
+    pub fn adopt(&mut self, mut instances: Vec<PreparedInstance>) {
+        self.adopt_from(&mut instances);
+    }
+
+    /// Adopt prepared instances without freeing the caller's vector allocation.
+    pub fn adopt_from(&mut self, instances: &mut Vec<PreparedInstance>) {
+        for p in instances.drain(..) {
             if let Some(old) = self.adopt.insert((p.track, p.slot), p) {
                 self.retired.push(old.plugin);
             }

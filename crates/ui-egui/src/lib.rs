@@ -413,6 +413,7 @@ pub struct SoundApp {
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take starts that much earlier: MIDI is placed where it was heard.
     record_heard_lag: Samples,
+    record_waits_for_play: bool,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
@@ -552,7 +553,7 @@ pub struct SoundApp {
     /// frames, not layout passes or hidden logic ticks.
     last_rendered_tick: Option<web_time::Instant>,
     /// An insert just picked from its menu, opened once the audio engine has its instance.
-    pub(crate) pending_open: Option<(TrackId, usize)>,
+    pub(crate) pending_open: Option<(TrackId, usize, String)>,
     last_rev: u64,
     fonts_ready: bool,
     fonts_installed: bool,
