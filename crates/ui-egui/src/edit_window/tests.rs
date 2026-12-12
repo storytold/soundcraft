@@ -2976,3 +2976,15 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
 }
+
+#[test]
+fn the_status_line_is_announced_when_it_changes() {
+    use egui_kittest::kittest::NodeT;
+
+    let mut h = harness(1);
+    let message = "The sampler's sample isn't in this session: load kick.wav again";
+    h.state_mut().ui.status = message.into();
+    h.run_steps(2);
+    let said = h.get_by(|n| n.value().is_some_and(|l| l.contains(message)));
+    assert_eq!(said.accesskit_node().live(), egui::accesskit::Live::Polite, "a status set away from focus is read out");
+}
