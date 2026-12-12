@@ -252,3 +252,154 @@ fn a_long_comment_scrolls_inside_its_box() {
     assert!(clip.contains_rect(row), "the last line {row:?} is cut off by {clip:?}");
     assert!(row.min.y >= plate.max.y && row.max.y <= band.min.y, "the last line {row:?} shows outside {plate:?}..{band:?}");
 }
+
+/// The painted rows of the Keys strip's comment `text`, placed on screen, and the rect they are clipped to.
+fn painted_rows(h: &Harness<'_, SoundApp>, text: &str) -> (Vec<(String, Rect)>, Rect, bool) {
+    h.output()
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text == text => {
+                Some((t.galley.rows.iter().map(|row| (row.text(), row.rect().translate(t.pos.to_vec2()))).collect(), s.clip_rect, t.galley.elided))
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("the comment {text:?} is not painted"))
+}
+
+/// At every interface scale, where each painted line is rounded to whole pixels, the box still shows six whole lines
+/// of a longer comment.
+#[test]
+fn six_whole_lines_show_at_every_interface_scale() {
+    for scale in [0.75_f32, 0.8, 0.9, 1.1, 1.25, 1.5] {
+        // Tall enough that the strip's foot stays on screen when the interface is scaled up.
+        let mut h = mix_sized(Views::Comments, 900.0 * scale.max(1.0));
+        h.state_mut().extra.ui_scale = scale;
+        h.run_steps(8);
+        let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+        let long: String = (1..=7).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        h.state_mut().run("track.comments", json!({"track": keys, "comments": long})).unwrap();
+        h.run_steps(4);
+        let field = rect_of(&h, "Comments for Keys");
+        let (rows, clip, _) = painted_rows(&h, &long);
+        assert_eq!(rows.len(), 6, "scale {scale}: six lines show: {rows:?}");
+        for (line, row) in &rows {
+            assert!(field.contains_rect(*row) && clip.contains_rect(*row), "scale {scale}: {line:?} at {row:?} is cut by {field:?} / {clip:?}");
+        }
+    }
+}
+
+/// The box shows six whole lines of a comment, in wide and narrow strips; a longer comment ends in an ellipsis on
+/// the sixth line, and the strip still stacks with the fader above the footer.
+#[test]
+fn the_comments_box_shows_six_lines_and_an_ellipsis_past_them() {
+    for narrow in [false, true] {
+        let mut h = mix(Views::Comments);
+        if narrow {
+            h.state_mut().ui.narrow_mix = true;
+            h.run_steps(6);
+        }
+        let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+        let six: String = (1..=6).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+        let long: String = (1..=10).map(|n| format!("line {n}\n")).collect();
+        for (text, cut) in [(six, false), (long, true)] {
+            h.state_mut().run("track.comments", json!({"track": keys, "comments": text})).unwrap();
+            h.run_steps(4);
+            let field = rect_of(&h, "Comments for Keys");
+            let (rows, clip, elided) = painted_rows(&h, &text);
+            assert_eq!(rows.len(), 6, "narrow {narrow}: six lines show of {text:?}: {rows:?}");
+            for (line, row) in &rows {
+                assert!(field.contains_rect(*row) && clip.contains_rect(*row), "narrow {narrow}: {line:?} at {row:?} is cut by {field:?} / {clip:?}");
+            }
+            let last = &rows[5].0;
+            assert_eq!(elided, cut, "narrow {narrow}: only a comment past six lines is shortened");
+            assert_eq!(last.ends_with('…'), cut, "narrow {narrow}: the sixth line {last:?}");
+            assert!(rows[0].0.starts_with("line 1"), "the comment shows from its first line");
+        }
+        if !narrow {
+            assert_strip_stacks(&h, "Keys", true);
+        }
+    }
+}
+
+/// Clicking a shortened comment's sixth line, just past its ellipsis, puts the caret at the end of that line, as
+/// the whole text is laid out once the box is being edited: what is typed goes there, not into the hidden seventh.
+#[test]
+fn a_click_past_the_ellipsis_types_at_the_end_of_the_sixth_line() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    let long: String = (1..=7).map(|n| format!("line {n}")).collect::<Vec<_>>().join("\n");
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": long})).unwrap();
+    h.run_steps(4);
+    let (rows, _, elided) = painted_rows(&h, &long);
+    assert!(elided, "the comment is shortened to six lines");
+    let at = egui::pos2(rows[5].1.max.x + 3.0, rows[5].1.center().y);
+    assert!(rect_of(&h, "Comments for Keys").contains(at), "the click lands in the box");
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    h.event(egui::Event::Text("X".into()));
+    h.run_steps(2);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
+    let lines: Vec<&str> = saved.lines().collect();
+    assert_eq!(lines.get(5).copied(), Some("line 6X"), "typed after the sixth line: {saved:?}");
+    assert_eq!(lines.get(6).copied(), Some("line 7"), "the seventh line is untouched: {saved:?}");
+}
+
+/// A Shift-click into a comments box that is not being edited selects from the caret it had to the point clicked,
+/// so typing replaces the selection.
+#[test]
+fn a_shift_click_into_the_box_selects_from_the_caret() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": "alpha beta"})).unwrap();
+    h.run_steps(4);
+    let (rows, _, _) = painted_rows(&h, "alpha beta");
+    // The caret goes before the first letter, then the box lets go of focus.
+    click(&mut h, egui::pos2(rows[0].1.min.x + 0.5, rows[0].1.center().y), Modifiers::NONE);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    click(&mut h, egui::pos2(rows[0].1.max.x + 3.0, rows[0].1.center().y), Modifiers::SHIFT);
+    h.event(egui::Event::Text("Z".into()));
+    h.run_steps(2);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
+    assert_eq!(saved, "Z", "the typing replaced the Shift-click selection");
+}
+
+#[test]
+fn a_shift_click_into_the_box_moves_the_clicked_end() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": "alpha beta"})).unwrap();
+    h.run_steps(4);
+    let (rows, _, _) = painted_rows(&h, "alpha beta");
+    // The caret goes after the last letter, the box lets go of focus, and a Shift-click selects back to the start.
+    click(&mut h, egui::pos2(rows[0].1.max.x + 3.0, rows[0].1.center().y), Modifiers::NONE);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    click(&mut h, egui::pos2(rows[0].1.min.x + 0.5, rows[0].1.center().y), Modifiers::SHIFT);
+    // Shift+Right moves the end that was clicked, leaving the old caret where it was.
+    h.key_press_modifiers(Modifiers::SHIFT, Key::ArrowRight);
+    h.run_steps(1);
+    h.event(egui::Event::Text("Z".into()));
+    h.run_steps(2);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
+    assert_eq!(saved, "aZ", "Shift+Right moved the clicked end and kept the old caret as the anchor");
+}
+
+/// Clicks at `at` with `modifiers` held, letting the box settle after.
+fn click(h: &mut Harness<'_, SoundApp>, at: egui::Pos2, modifiers: Modifiers) {
+    h.event(egui::Event::ModifiersChanged(modifiers));
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    for pressed in [true, false] {
+        h.event(egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers });
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    h.event(egui::Event::ModifiersChanged(Modifiers::NONE));
+}
