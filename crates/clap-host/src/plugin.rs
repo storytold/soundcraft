@@ -2,7 +2,7 @@
 
 use crate::ffi::{EVENT_CAP, Event, GuiLink, Instance, NotePort, PortBuffers, ProcessInput};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
+use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -16,6 +16,9 @@ const MAX_CHANNELS: usize = 64;
 /// parameter changes, note-ons or other MIDI filled still has room to release every held key on
 /// a reset (#1464).
 const RELEASE_RESERVE: usize = 128;
+/// A burst of parameters cannot occupy these non-release slots ahead of the block's note-ons.
+/// Notes and other MIDI can use them; releases still get their own reserve.
+const NOTE_HEADROOM: usize = 128;
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum NoteMode {
@@ -105,6 +108,21 @@ fn push_event(queue: &mut Vec<Event>, e: Event, release: bool) -> bool {
     let pos = queue.iter().rposition(|q| q.time() <= e.time()).map_or(0, |i| i + 1);
     queue.insert(pos, e);
     true
+}
+
+/// A newer value for the same queued parameter is admitted even at capacity.
+fn queue_param(queue: &mut Vec<Event>, cid: u32, value: f64) -> ParamAdmission {
+    if let Some(Event::Param { value: pending, .. }) = queue.iter_mut().find(|e| matches!(e, Event::Param { id, .. } if *id == cid)) {
+        *pending = value;
+        return ParamAdmission::Accepted;
+    }
+    if queue.len() < queue.capacity().saturating_sub(RELEASE_RESERVE + NOTE_HEADROOM)
+        && push_event(queue, Event::Param { time: 0, id: cid, value }, false)
+    {
+        ParamAdmission::Accepted
+    } else {
+        ParamAdmission::Retry
+    }
 }
 
 /// Queues the release of `key` at `time`. The key stays held when the queue has no room, so a
@@ -292,19 +310,23 @@ impl Plugin for ClapPlugin {
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
-        let (Some(pi), Some(&cid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
-        let v = pi.clamp(value);
-        // Coalesce a pending change even when the non-release queue has no room.
-        if let Some(Event::Param { value, .. }) = self.queue.iter_mut().find(|e| matches!(e, Event::Param { id, .. } if *id == cid)) {
-            *value = f64::from(v);
-        } else if !push_event(&mut self.queue, Event::Param { time: 0, id: cid, value: f64::from(v) }, false) {
-            return false;
+        self.admit_param(id, value) == ParamAdmission::Accepted
+    }
+
+    fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
+        let (Some(pi), Some(&cid), Some(slot)) = (self.info.params.get(i), self.ids.get(i), self.values.get_mut(i)) else {
+            return ParamAdmission::Rejected;
+        };
+        if cid == u32::MAX {
+            return ParamAdmission::Rejected; // CLAP_INVALID_ID, also used for malformed IDs.
         }
-        if let Some(slot) = self.values.get_mut(i) {
+        let v = pi.clamp(value);
+        let admission = queue_param(&mut self.queue, cid, f64::from(v));
+        if admission == ParamAdmission::Accepted {
             *slot = v;
         }
-        true
+        admission
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -501,6 +523,40 @@ impl PluginEditor for ClapEditor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_bursts_leave_room_for_note_ons_and_releases() {
+        for notes in [NoteMode::Clap, NoteMode::Midi] {
+            let mut queue = Vec::with_capacity(EVENT_CAP);
+            let mut deferred = Vec::new();
+            for id in 0..EVENT_CAP as u32 {
+                if queue_param(&mut queue, id, 0.125) == ParamAdmission::Retry {
+                    deferred.push(id);
+                }
+            }
+            assert!(!deferred.is_empty());
+            assert_eq!(queue.len(), EVENT_CAP - RELEASE_RESERVE - NOTE_HEADROOM);
+            for key in 0..NOTE_HEADROOM as u8 {
+                let e = if notes == NoteMode::Clap {
+                    Event::NoteOn { time: 1, key, velocity: 1.0 }
+                } else {
+                    Event::Midi { time: 1, data: [0x90, key, 127] }
+                };
+                assert!(push_event(&mut queue, e, false), "{notes:?}: note {key} survives the parameter burst");
+            }
+            for key in 0..RELEASE_RESERVE as u8 {
+                assert!(push_event(&mut queue, release_event(notes, 2, key).unwrap(), true), "{notes:?}: release {key}");
+            }
+            assert_eq!(queue.len(), EVENT_CAP);
+            assert_eq!(queue_param(&mut queue, 0, 0.75), ParamAdmission::Accepted);
+            assert_eq!(queue.iter().filter(|e| matches!(e, Event::Param { id: 0, .. })).count(), 1);
+            assert!(queue.contains(&Event::Param { time: 0, id: 0, value: 0.75 }));
+            queue.clear(); // A processing block drains this queue.
+            for id in deferred {
+                assert_eq!(queue_param(&mut queue, id, 0.125), ParamAdmission::Accepted);
+            }
+        }
+    }
 
     /// A reset keeps parameter changes and one release per key, at the start of the next block,
     /// and drops note-ons and other MIDI.

@@ -2,7 +2,7 @@
 
 use crate::Vst3Error;
 use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport, Unit};
+use soundcraft_dsp::{ParamAdmission, Plugin, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -259,6 +259,19 @@ fn read_output(outputs: &BusBuffers, port: usize, io: &mut [Vec<f32>], ch: usize
     }
 }
 
+/// The process callback drains this queue. A bad mapping is not backpressure.
+fn queue_param(pending: &mut Vec<(u32, f64)>, id: u32, normalized: Option<f64>) -> ParamAdmission {
+    let Some(n) = normalized.filter(|v| v.is_finite()) else { return ParamAdmission::Rejected };
+    if let Some((_, queued)) = pending.iter_mut().find(|(pid, _)| *pid == id) {
+        *queued = n;
+    } else if pending.len() < pending.capacity() {
+        pending.push((id, n));
+    } else {
+        return ParamAdmission::Retry;
+    }
+    ParamAdmission::Accepted
+}
+
 impl Plugin for Vst3Plugin {
     fn info(&self) -> &'static PluginInfo {
         self.info
@@ -304,24 +317,24 @@ impl Plugin for Vst3Plugin {
     }
 
     fn set_param(&mut self, id: &str, value: f32) -> bool {
-        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return false };
-        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return false };
+        self.admit_param(id, value) == ParamAdmission::Accepted
+    }
+
+    fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        let Some(i) = self.info.params.iter().position(|p| p.id == id) else { return ParamAdmission::Rejected };
+        let (Some(pi), Some(&vid)) = (self.info.params.get(i), self.ids.get(i)) else { return ParamAdmission::Rejected };
         let v = pi.clamp(value);
-        let Some(n) = self.normalized_from_plain(i, v) else { return false };
-        if let Some(e) = self.pending.iter_mut().find(|(pid, _)| *pid == vid) {
-            e.1 = n;
-        } else if self.pending.len() < self.pending.capacity() {
-            self.pending.push((vid, n));
-        } else {
-            return false;
+        let normalized = self.normalized_from_plain(i, v);
+        let admission = queue_param(&mut self.pending, vid, normalized);
+        if admission == ParamAdmission::Accepted {
+            if let Some(slot) = self.values.get_mut(i) {
+                *slot = v;
+            }
+            if let (Some(u), Some(n)) = (self.unsynced.get(i), normalized) {
+                u.store(n.to_bits(), Ordering::Relaxed);
+            }
         }
-        if let Some(slot) = self.values.get_mut(i) {
-            *slot = v;
-        }
-        if let Some(u) = self.unsynced.get(i) {
-            u.store(n.to_bits(), Ordering::Relaxed);
-        }
-        true
+        admission
     }
 
     fn param(&self, id: &str) -> Option<f32> {
@@ -599,6 +612,26 @@ impl PluginEditor for Vst3Editor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn normalized_targets_distinguish_an_invalid_mapping_from_a_full_queue() {
+        let mut queue = Vec::with_capacity(PARAM_QUEUE_CAP);
+        for id in 0..queue.capacity() as u32 {
+            assert_eq!(queue_param(&mut queue, id, Some(0.25)), ParamAdmission::Accepted);
+        }
+        let next = queue.capacity() as u32;
+        assert_eq!(queue_param(&mut queue, next, None), ParamAdmission::Rejected);
+        assert_eq!(queue_param(&mut queue, 0, Some(f64::NAN)), ParamAdmission::Rejected);
+        assert!(queue.contains(&(0, 0.25)), "a malformed target must not overwrite valid queued data");
+        assert_eq!(queue_param(&mut queue, next, Some(0.5)), ParamAdmission::Retry);
+        assert_eq!(queue_param(&mut queue, 0, Some(0.75)), ParamAdmission::Accepted);
+        assert!(queue.contains(&(0, 0.75)), "same-ID targets coalesce at capacity");
+        assert_eq!(queue.len(), queue.capacity());
+
+        queue.clear();
+        assert_eq!(queue_param(&mut queue, next, Some(0.5)), ParamAdmission::Accepted);
+        assert_eq!(queue, [(next, 0.5)]);
+    }
 
     /// A queue full of releases still has room to release every held key after a reset.
     #[test]

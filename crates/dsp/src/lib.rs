@@ -187,6 +187,17 @@ pub struct Transport {
     pub bar: i64,
 }
 
+/// Whether a parameter target was admitted by the plugin setter.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ParamAdmission {
+    /// Accepted now or queued for later processing.
+    Accepted,
+    /// This target is valid, but the host's queue is temporarily full.
+    Retry,
+    /// This ID/target cannot be admitted. Retry only after a new target or instance.
+    Rejected,
+}
+
 /// A realtime audio processor or instrument.
 ///
 /// Contract: `process` never allocates or panics. It processes `min(frames, io[c].len())` frames
@@ -205,6 +216,11 @@ pub trait Plugin: Send {
     /// Returns `false` if the ID is unknown or the setter refuses the target.
     /// Acceptance does not mean later processing has consumed the target.
     fn set_param(&mut self, id: &str, value: f32) -> bool;
+    /// Setters with bounded queues override this to tell backpressure from rejection.
+    /// Synchronous setters (including Audio Units) have no host queue to drain.
+    fn admit_param(&mut self, id: &str, value: f32) -> ParamAdmission {
+        if self.set_param(id, value) { ParamAdmission::Accepted } else { ParamAdmission::Rejected }
+    }
     fn param(&self, id: &str) -> Option<f32>;
     /// In-place processing of `channels` planar buffers each `frames` long.
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize);
