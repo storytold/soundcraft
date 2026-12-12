@@ -104,12 +104,16 @@ impl IPlugFrameTrait for PlugFrame {
             if self.sizer.attached() != view {
                 return sb::kResultFalse;
             }
-            self.sizer.set_last(w, h);
             // SAFETY: the plugin passes its own live view (checked against the attached one above).
-            if let Some(v) = unsafe { vst3::ComRef::from_raw(view) } {
-                // SAFETY: valid view; `r` is the plugin's own writable rect.
-                unsafe { v.onSize(r) };
+            let Some(v) = (unsafe { vst3::ComRef::from_raw(view) }) else { return sb::kInvalidArgument };
+            // SAFETY: valid view; `r` is the plugin's own writable rect.
+            let answer = unsafe { v.onSize(r) };
+            // Remembered only once the view took it (as for user resizes): a size it refused is
+            // offered again by the next user resize to it.
+            if answer != sb::kResultOk {
+                return sb::kResultFalse;
             }
+            self.sizer.set_last(w, h);
             sb::kResultOk
         })
     }
@@ -252,14 +256,19 @@ impl EditorLink {
         // negotiates only once it has the view).
         win.set_resizable(resizable);
         // The user may have closed the window while `attached` ran (a plugin pumping a nested
-        // event loop): the view then stays away from resizes, the window stays hidden, and the
-        // next `idle` tears the editor down like any user-closed one.
-        if sizer.attach_view(view.clone(), resizable) {
-            win.raise();
-        }
+        // event loop): the view stays away from resizes and the editor is torn down now, the
+        // plugin's call having returned.
+        let opened = sizer.attach_view(view.clone(), resizable);
         g.view = Some(view);
         g.frame = Some(frame);
         g.window = Some(win);
+        if !opened {
+            EditorLink::teardown(&mut g);
+            return Err("the editor was closed while it opened".into());
+        }
+        if let Some(w) = &g.window {
+            w.raise();
+        }
         Ok(())
     }
 
