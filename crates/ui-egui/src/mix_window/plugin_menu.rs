@@ -26,13 +26,13 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
     }
     let mut cats: Vec<soundcraft_dsp::Category> = Vec::new();
     for p in soundcraft_dsp::plugins() {
-        if !p.is_instrument && !marks.hidden.contains(p.id) && !cats.contains(&p.category) {
+        if !p.is_instrument && !marks.hidden(p.id) && !cats.contains(&p.category) {
             cats.push(p.category);
         }
     }
     for c in cats {
         ui.menu_button(format!("{c:?}"), |ui| {
-            for p in soundcraft_dsp::plugins().iter().filter(|p| p.category == c && !p.is_instrument && !marks.hidden.contains(p.id)) {
+            for p in soundcraft_dsp::plugins().iter().filter(|p| p.category == c && !p.is_instrument && !marks.hidden(p.id)) {
                 if ui.button(p.name).clicked() {
                     pick_insert(app, ui, id, slot, p.id);
                 }
@@ -44,58 +44,118 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
     }
 }
 
-/// The user's favorite and hidden plugins as the menus use them: read from `plugins.list` when a menu opens, then
-/// kept while it stays open. Hidden plugins are left out of the menus' lists but still found by their search.
-#[derive(Clone, Default)]
+/// The user's favorite and hidden plugins as the menus use them, looked up by id from the engine's marks each frame
+/// (so plugins a scan finds later, and marks an agent changes meanwhile, are honoured), and the hosts' plugin lists as
+/// they were when the menu opened or a host finished its first scan. Hidden plugins are left out of the menus'
+/// lists but still found by their search.
 pub(super) struct MenuMarks {
-    favorites: std::collections::HashSet<String>,
-    hidden: std::collections::HashSet<String>,
+    marks: soundcraft_engine::plugin_catalog::SavedMarks,
+    hosts: std::sync::Arc<HostLists>,
+}
+
+/// A hosted plugin as the menus list it.
+#[derive(Clone)]
+struct Hosted {
+    id: String,
+    name: String,
+    vendor: String,
+    instrument: bool,
+    format: &'static str,
+}
+
+/// The hosts' plugin lists for an open menu; `None` for a host that hasn't scanned yet.
+#[derive(Default)]
+struct HostLists {
+    clap: Option<Vec<Hosted>>,
+    vst3: Option<Vec<Hosted>>,
+    au: Vec<Hosted>,
+}
+
+impl HostLists {
+    fn clap() -> Option<Vec<Hosted>> {
+        soundcraft_clap_host::cached().map(|l| {
+            l.into_iter().map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor, instrument: d.is_instrument, format: "CLAP" }).collect()
+        })
+    }
+
+    fn vst3() -> Option<Vec<Hosted>> {
+        soundcraft_vst3_host::cached().map(|l| {
+            l.into_iter().map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor, instrument: d.is_instrument, format: "VST3" }).collect()
+        })
+    }
+
+    fn read() -> Self {
+        let au = if cfg!(target_os = "macos") {
+            soundcraft_au_host::scan()
+                .into_iter()
+                .map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor, instrument: d.is_instrument, format: "AU" })
+                .collect()
+        } else {
+            Vec::new()
+        };
+        Self { clap: Self::clap(), vst3: Self::vst3(), au }
+    }
+
+    /// Every hosted plugin listed so far.
+    fn all(&self) -> impl Iterator<Item = &Hosted> {
+        self.clap.iter().flatten().chain(self.vst3.iter().flatten()).chain(&self.au)
+    }
 }
 
 impl MenuMarks {
-    fn read(app: &mut SoundApp) -> Self {
-        let mut marks = Self::default();
-        for params in [json!({}), json!({"hidden": true})] {
-            let Ok(v) = app.engine.execute("plugins.list", &params) else { continue };
-            for p in v["plugins"].as_array().into_iter().flatten() {
-                let Some(id) = p["id"].as_str() else { continue };
-                if p["favorite"] == true {
-                    marks.favorites.insert(id.to_string());
-                }
-                if p["hidden"] == true {
-                    marks.hidden.insert(id.to_string());
+    /// The marks for the menu whose search is `id`. When it has just opened the marks file is read again (through
+    /// `plugins.list`, so the automation roots apply) and the hosts' lists are taken; a host that had not scanned
+    /// then is checked again each frame until it has, which costs one lock and no copy while it hasn't.
+    fn for_menu(app: &mut SoundApp, ui: &Ui, id: egui::Id, opened: bool) -> Self {
+        let key = id.with("hosts");
+        let kept = if opened { None } else { ui.data(|d| d.get_temp::<std::sync::Arc<HostLists>>(key)) };
+        let hosts = match kept {
+            Some(h) if h.clap.is_some() && h.vst3.is_some() => h,
+            Some(h) => {
+                let clap = if h.clap.is_none() { HostLists::clap() } else { None };
+                let vst3 = if h.vst3.is_none() { HostLists::vst3() } else { None };
+                if clap.is_none() && vst3.is_none() {
+                    h
+                } else {
+                    let (clap, vst3) = (clap.or_else(|| h.clap.clone()), vst3.or_else(|| h.vst3.clone()));
+                    let h = std::sync::Arc::new(HostLists { clap, vst3, au: h.au.clone() });
+                    ui.data_mut(|d| d.insert_temp(key, h.clone()));
+                    h
                 }
             }
-        }
-        marks
+            None => {
+                let _ = app.engine.execute("plugins.list", &json!({}));
+                let h = std::sync::Arc::new(HostLists::read());
+                ui.data_mut(|d| d.insert_temp(key, h.clone()));
+                h
+            }
+        };
+        Self { marks: app.engine.plugin_marks(), hosts }
     }
 
-    /// The marks for the menu whose search is `id`: read afresh when it has just opened.
-    fn for_menu(app: &mut SoundApp, ui: &Ui, id: egui::Id, opened: bool) -> Self {
-        let key = id.with("marks");
-        if !opened && let Some(kept) = ui.data(|d| d.get_temp::<Self>(key)) {
-            return kept;
-        }
-        let marks = Self::read(app);
-        ui.data_mut(|d| d.insert_temp(key, marks.clone()));
-        marks
+    fn favorite(&self, id: &str) -> bool {
+        self.marks.is_favorite(id)
+    }
+
+    fn hidden(&self, id: &str) -> bool {
+        self.marks.is_hidden(id)
     }
 
     /// Leaves hidden plugins out, unless `searching`, and puts favorites first, keeping the order otherwise.
     fn arrange<T>(&self, items: &mut Vec<T>, id: impl Fn(&T) -> &str, searching: bool) {
         if !searching {
-            items.retain(|x| !self.hidden.contains(id(x)));
+            items.retain(|x| !self.hidden(id(x)));
         }
-        items.sort_by_key(|x| !self.favorites.contains(id(x)));
+        items.sort_by_key(|x| !self.favorite(id(x)));
     }
 
     /// The name a search lists `name` under: with its marks said in words, so they are read out too.
     fn label(&self, id: &str, name: &str) -> String {
         let mut label = name.to_string();
-        if self.favorites.contains(id) {
+        if self.favorite(id) {
             label = crate::localized_format!("{name}, favorite", name = label);
         }
-        if self.hidden.contains(id) {
+        if self.hidden(id) {
             label = crate::localized_format!("{name}, hidden", name = label);
         }
         label
@@ -105,19 +165,10 @@ impl MenuMarks {
 /// The favorite effects (or instruments) at the top of a menu, built-in and from the hosts' last scans, under a
 /// heading; returns the one picked.
 fn favorites(ui: &mut Ui, marks: &MenuMarks, instruments: bool) -> Option<String> {
-    let mut list: Vec<(String, String)> = soundcraft_dsp::plugins()
-        .iter()
-        .filter(|p| p.is_instrument == instruments && marks.favorites.contains(p.id) && !marks.hidden.contains(p.id))
-        .map(|p| (p.id.to_string(), p.name.to_string()))
-        .collect();
-    let (clap, vst3) = (soundcraft_clap_host::cached(), soundcraft_vst3_host::cached());
-    let hosted =
-        clap.iter().flatten().map(|d| (&d.id, &d.name, d.is_instrument)).chain(vst3.iter().flatten().map(|d| (&d.id, &d.name, d.is_instrument)));
-    for (id, name, instrument) in hosted {
-        if instrument == instruments && marks.favorites.contains(id) && !marks.hidden.contains(id) {
-            list.push((id.clone(), name.clone()));
-        }
-    }
+    let wanted = |id: &str, instrument: bool| instrument == instruments && marks.favorite(id) && !marks.hidden(id);
+    let mut list: Vec<(String, String)> =
+        soundcraft_dsp::plugins().iter().filter(|p| wanted(p.id, p.is_instrument)).map(|p| (p.id.to_string(), p.name.to_string())).collect();
+    list.extend(marks.hosts.all().filter(|d| wanted(&d.id, d.instrument)).map(|d| (d.id.clone(), d.name.clone())));
     if list.is_empty() {
         return None;
     }
@@ -176,7 +227,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     }
     let mut picked = favorites(ui, &marks, true);
     ui.menu_button(crate::localization::text("Built-in"), |ui| {
-        for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument && !marks.hidden.contains(p.id)) {
+        for p in soundcraft_dsp::plugins().iter().filter(|p| p.is_instrument && !marks.hidden(p.id)) {
             if ui.button(p.name).clicked() {
                 picked = Some(p.id.to_string());
             }
@@ -217,25 +268,18 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool, marks: &Me
     built_in.sort_by_cached_key(|p| p.name.to_lowercase());
     // Hidden plugins stay findable here, marked; favorites come first.
     marks.arrange(&mut built_in, |p| p.id, true);
-    let (clap, vst3) = (soundcraft_clap_host::cached(), soundcraft_vst3_host::cached());
-    let mut hosted: Vec<(MenuPlugin, &str)> = Vec::new();
-    for d in clap.iter().flatten().filter(|d| d.is_instrument == instruments) {
-        hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "CLAP"));
-    }
-    for d in vst3.iter().flatten().filter(|d| d.is_instrument == instruments) {
-        hosted.push((MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, "VST3"));
-    }
-    for d in soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments) {
-        hosted.push((MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }, "AU"));
-    }
+    let mut hosted: Vec<(MenuPlugin, &str)> = marks
+        .hosts
+        .all()
+        .filter(|d| d.instrument == instruments)
+        .map(|d| (MenuPlugin { id: d.id.clone(), name: d.name.clone(), vendor: d.vendor.clone() }, d.format))
+        .collect();
     hosted.retain(|(p, _)| search.matches(&p.name) || search.matches(&p.vendor));
     hosted.sort_by_cached_key(|(p, format)| (p.name.to_lowercase(), *format));
     marks.arrange(&mut hosted, |(p, _)| p.id.as_str(), true);
     // A favorite of either kind leads the whole list.
-    let (fav_built_in, fav_hosted) = (
-        built_in.iter().take_while(|p| marks.favorites.contains(p.id)).count(),
-        hosted.iter().take_while(|(p, _)| marks.favorites.contains(&p.id)).count(),
-    );
+    let (fav_built_in, fav_hosted) =
+        (built_in.iter().take_while(|p| marks.favorite(p.id)).count(), hosted.iter().take_while(|(p, _)| marks.favorite(&p.id)).count());
     let order: Vec<(bool, usize)> = (0..fav_built_in)
         .map(|i| (true, i))
         .chain((0..fav_hosted).map(|i| (false, i)))
@@ -254,6 +298,8 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool, marks: &Me
     if n == 0 {
         ui.weak(crate::localization::text("No matches"));
     }
+    // A scan started here shows its plugins from the next frame: the menu's host lists notice it.
+    let (clap, vst3) = (&marks.hosts.clap, &marks.hosts.vst3);
     if clap.is_none() || vst3.is_none() {
         ui.separator();
         ui.horizontal(|ui| {
@@ -373,20 +419,20 @@ struct MenuPlugin {
 fn hosted_menus(ui: &mut Ui, instruments: bool, marks: &MenuMarks) -> Option<String> {
     let mut picked = None;
     ui.menu_button(crate::localization::text("CLAP"), |ui| {
-        let list = soundcraft_clap_host::scan().into_iter().filter(|d| d.is_instrument == instruments && !marks.hidden.contains(&d.id));
+        let list = soundcraft_clap_host::scan().into_iter().filter(|d| d.is_instrument == instruments && !marks.hidden(&d.id));
         if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No CLAP plugins found") {
             picked = Some(p);
         }
     });
     ui.menu_button(crate::localization::text("VST3"), |ui| {
-        let list = soundcraft_vst3_host::scan().into_iter().filter(|d| d.is_instrument == instruments && !marks.hidden.contains(&d.id));
+        let list = soundcraft_vst3_host::scan().into_iter().filter(|d| d.is_instrument == instruments && !marks.hidden(&d.id));
         if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found") {
             picked = Some(p);
         }
     });
     if cfg!(target_os = "macos") {
         ui.menu_button(crate::localization::text("Audio Units"), |ui| {
-            let list = soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments && !marks.hidden.contains(&d.id));
+            let list = soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments && !marks.hidden(&d.id));
             if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No Audio Units found")
             {
                 picked = Some(p);

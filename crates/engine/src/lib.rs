@@ -623,6 +623,12 @@ impl Engine {
         }
     }
 
+    /// The plugin marks in force, as last read from the settings folder plus this run's unsaved
+    /// changes. Nothing is read from disk: `plugins.list` and the mark commands do that.
+    pub fn plugin_marks(&self) -> plugin_catalog::SavedMarks {
+        self.plugin_marks.current()
+    }
+
     /// A count that grows by one per message queued, for [`Engine::messages_since`].
     pub fn messages_total(&self) -> u64 {
         self.messages_total

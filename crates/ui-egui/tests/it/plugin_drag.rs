@@ -150,7 +150,9 @@ fn the_insert_menu_lists_favorites_first_and_leaves_hidden_plugins_out() {
     e.execute("plugins.set_hidden", &json!({"plugin": hid.id, "value": true})).unwrap();
     let mut h = harness(e, MainWindow::Mix);
     let top = insert_menu(&mut h);
-    assert!(top.iter().any(|l| l == fav.name), "the favorite is on the menu's first level: {top:?}");
+    let at = |label: &str| top.iter().position(|l| l == label);
+    let (favorite, first_category) = (at(fav.name), at("Eq").or(at("Dynamics")));
+    assert!(favorite.is_some() && favorite < first_category, "the favorite leads the menu, before the categories: {top:?}");
     // Its category's submenu holds every other effect of that category, not the hidden one.
     let category = format!("{:?}", hid.category);
     h.get_by_label(&category).click();
@@ -193,4 +195,72 @@ fn a_favorite_leads_the_menu_search_results() {
     h.run_steps(3);
     let first = h.state().engine.session().tracks[0].mixer.inserts[0].clone().map(|i| i.plugin);
     assert_eq!(first, Some(last.id.to_string()), "Enter picks the first match, which is the favorite");
+}
+
+#[test]
+fn a_plugin_dropped_on_a_mix_strip_name_goes_into_its_first_free_insert() {
+    let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
+    let p = built_in(false);
+    h.state_mut().engine.execute("mix.insert", &json!({"track": 1, "slot": 0, "plugin": p.id})).unwrap();
+    browse(&mut h, p.name);
+    let from = centre(&h, &format!("{}, ", p.name));
+    // The name sits in the strip's foot, below the fader and just above the window's bottom edge.
+    let fader = h.get_by_role_and_label(Role::Slider, "Voice level").accesskit_node().bounding_box().unwrap();
+    let to = egui::pos2(((fader.x0 + fader.x1) / 2.0) as f32 + 18.0, 1400.0 - 25.0);
+    assert!(f64::from(to.y) > fader.y1, "below the fader");
+    drag(&mut h, from, to);
+    let inserts = h.state().engine.session().tracks[0].mixer.inserts.clone();
+    let note = h.state().plugin_browser.note.clone();
+    assert_eq!(inserts.get(1).cloned().flatten().map(|i| i.plugin), Some(p.id.to_string()), "the first free insert: {inserts:?} ({note})");
+}
+
+/// Builds the test CLAP plugins and adds their folder to the CLAP host's search, which scans it now.
+fn install_clap_fixture() {
+    use std::path::Path;
+    let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
+    let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-target");
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    let built = std::process::Command::new(cargo)
+        .args(["build", "--quiet", "--manifest-path"])
+        .arg(&manifest)
+        .arg("--target-dir")
+        .arg(&target)
+        .env_remove("RUSTFLAGS")
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let lib = if cfg!(target_os = "macos") {
+        "libclap_fixture.dylib"
+    } else if cfg!(windows) {
+        "clap_fixture.dll"
+    } else {
+        "libclap_fixture.so"
+    };
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("ui-clap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
+    assert!(soundcraft_clap_host::add_search_dir(&dir) > 0);
+}
+
+/// A CLAP plugin hidden in an earlier run, and found by a scan only after the menu opened, stays out of the menu.
+#[test]
+fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
+    let dir = std::env::temp_dir().join(format!("sc-plugin-drag-hidden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("plugins.json"), br#"{"hidden": ["clap:org.soundcraft.test.gain"]}"#).unwrap();
+    let mut e = engine_with(&[("Voice", "audio")]);
+    e.set_settings_dir(&dir);
+    let mut h = harness(e, MainWindow::Mix);
+    h.get_by_label("Insert A for Voice").click();
+    h.run_steps(3);
+    install_clap_fixture();
+    h.get_by_label("CLAP").click();
+    h.run_steps(3);
+    h.get_by_label("SoundCraft tests").click();
+    h.run_steps(3);
+    let names: Vec<String> = h.get_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
+    assert!(names.iter().any(|l| l == "Fixture Synth" || l.starts_with("Fixture Wide")), "the scan's plugins are listed: {names:?}");
+    assert!(!names.iter().any(|l| l == "Fixture Gain"), "but not the hidden one: {names:?}");
 }
