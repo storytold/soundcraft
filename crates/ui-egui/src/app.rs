@@ -76,6 +76,7 @@ impl SoundApp {
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             focus_mix: false,
+            video_window: video_window::SeparateState::default(),
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
             synthetic: Vec::new(),

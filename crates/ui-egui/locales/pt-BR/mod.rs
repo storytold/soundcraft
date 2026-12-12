@@ -17,6 +17,11 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Collapsed folder. No clips in view." => "Pasta recolhida. Nenhum clipe à vista.",
         "From {start} to {end}." => "De {start} a {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Pasta recolhida. Os clipes são reproduzidos nestes intervalos. {times}",
+        "Full Screen" => "Tela cheia",
+        "Show the picture in its own window, e.g. full screen on a second monitor" => {
+            "Mostrar a imagem em uma janela própria, por exemplo, em tela cheia em um segundo monitor"
+        }
+        "Video in Separate Window" => "Vídeo em janela separada",
         "{name} clip preview" => "{name}, prévia dos clipes",
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",

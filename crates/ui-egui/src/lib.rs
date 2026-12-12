@@ -181,6 +181,11 @@ pub struct UiState {
     pub show_video: bool,
     pub show_video_universe: bool,
     pub video_burn_in: bool,
+    /// The Video window is an OS window of its own (Window › Video in Separate Window), full screen or not,
+    /// at the place it was last left: `[x, y, width, height]` in points.
+    pub video_separate: bool,
+    pub video_fullscreen: bool,
+    pub video_window_rect: Option<[f32; 4]>,
     pub workspace_dir: String,
     pub configurations: Vec<(String, Value)>,
     /// Interface language (`ui.language`).
@@ -258,6 +263,9 @@ impl Default for UiState {
             show_video: false,
             show_video_universe: false,
             video_burn_in: false,
+            video_separate: false,
+            video_fullscreen: false,
+            video_window_rect: None,
             workspace_dir: String::new(),
             configurations: Vec::new(),
             language: localization::Language::default(),
@@ -470,6 +478,7 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    pub(crate) video_window: video_window::SeparateState,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,

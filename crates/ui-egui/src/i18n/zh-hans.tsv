@@ -214,6 +214,7 @@
 	Flatten Performance...	展平演奏...
 	Folder Lines	文件夹连线
 	Freeze	冻结
+	Full Screen	全屏
 	Gain	增益
 	Get Info...	获取信息...
 	Get Preferences	获取首选项
@@ -410,6 +411,7 @@
 	S-Curve...	S 曲线...
 	Scroll Into View	滚动到可见位置
 	Set Preferences	设置首选项
+	Show the picture in its own window, e.g. full screen on a second monitor	在独立窗口中显示画面，例如在第二台显示器上全屏显示
 	Show volume automation	显示音量自动化
 	SIP (Solo In Place)	就地独奏 (SIP)
 	Samples	采样
@@ -544,6 +546,7 @@
 	Video Sync Offset...	视频同步偏移...
 	Video Track Online	视频轨联机
 	Video Universe	视频总览
+	Video in Separate Window	在单独窗口中显示视频
 	Video...	视频...
 	View	视图
 	Waveforms	波形
