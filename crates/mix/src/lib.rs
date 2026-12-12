@@ -81,7 +81,7 @@ mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
-pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
+pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, instrument_live_while_stopped, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
 use midi::sync_sample;
 pub use offline::{
@@ -220,6 +220,21 @@ impl MixEngine {
     /// Offline render (a bounce): plugins created from now on are told they render offline.
     pub fn set_offline(&mut self, on: bool) {
         self.offline = on;
+    }
+
+    /// Whether a track of `s` has a hosted instrument that keeps processing while stopped
+    /// ([`instrument_live_while_stopped`]) and a working instance of it in place. A stored
+    /// instrument without one (a plugin that is not installed, or one that failed) has nothing to
+    /// keep running, so it does not keep a stopped engine awake. Does not allocate.
+    pub fn hosted_instrument_live(&self, s: &Session) -> bool {
+        s.tracks.iter().any(|t| {
+            instrument_live_while_stopped(t)
+                && self
+                    .strips
+                    .get(&t.id)
+                    .and_then(|st| st.instrument.as_ref())
+                    .is_some_and(|i| !i.failed && t.instrument.as_ref().is_some_and(|w| w.plugin == i.id))
+        })
     }
 
     /// Takes instances created off the audio thread; the next render's `sync` places them.

@@ -368,6 +368,10 @@ impl AudioState {
                     self.playing = false;
                     self.end = None;
                     self.looped = None;
+                    // Drop unread playback audio: monitor-only rendering keeps the output
+                    // alive now, so leftovers in `pending` would play out after stopping.
+                    self.pending_len = 0;
+                    self.read = 0.0;
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
@@ -822,9 +826,15 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
-        let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
+        let monitoring = midi_live
+            || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm))
+            || self.mix.hosted_instrument_live(&self.session);
         if !self.playing && !monitoring {
             self.drop_midi();
+            // What was rendered for a live instrument and not yet read is stale by the time
+            // anything renders again: drop it, so it is not heard first then.
+            self.pending_len = 0;
+            self.read = 0.0;
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();

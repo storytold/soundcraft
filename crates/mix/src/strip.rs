@@ -1,7 +1,7 @@
 use super::automation::{Level, apply_gain, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party};
-use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
+use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, instrument_live_while_stopped, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::routing::solo_muted;
@@ -511,8 +511,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
         TrackKind::Audio if live.monitor_only => {}
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
-        // doing so, to release its notes).
-        TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
+        // doing so, to release its notes). A hosted instrument keeps processing too, so its own
+        // keyboard plays and its editor responds (#1600); the clips stay silent either way.
+        TrackKind::Instrument | TrackKind::Midi
+            if live.monitor_only && !midi_thru(t) && !strip.live.touched() && !instrument_live_while_stopped(t) => {}
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
