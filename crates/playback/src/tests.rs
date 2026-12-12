@@ -760,6 +760,56 @@ fn armed_tracks_are_heard_and_metered_after_playback_stops() {
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
 }
 
+/// The punch range the player sends reaches the mix: an armed track plays its clip before and
+/// after it and hears its input inside it. The pass that follows, with no range, hears the input
+/// throughout.
+#[test]
+fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
+    use soundcraft_model::{ChannelFormat, Clip, Route, SourceAudio, SourceId, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 48_000]] })));
+    let id = s.new_clip_id();
+    let track = s.track_mut(t).unwrap();
+    track.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(6), 0, 0, 48_000));
+    track.mixer.record_arm = true;
+    track.mixer.input = Route::Hardware("In 1".into());
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    let ring = record::InputRing::new(1, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    let (clip, input) = (0.2 * std::f32::consts::FRAC_1_SQRT_2, 0.6 * std::f32::consts::FRAC_1_SQRT_2);
+    let mut out = vec![0.0f32; 2 * 2048];
+    // As the app starts a punch: the pass, its range, then the transport.
+    let punch = Range::new(700, 1300);
+    tx.send(Cmd::Recording(true, 1)).unwrap();
+    tx.send(Cmd::Punch(Some(punch))).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    ring.push(&[0.6; 4096]);
+    st.fill(&mut out, 2);
+    for (at, x) in out.iter().step_by(2).enumerate() {
+        let want = if punch.contains(at as i64) { input } else { clip };
+        assert!((x - want).abs() < 1e-3, "punched pass, sample {at}: {x}, want {want}");
+    }
+    // The pass ends; the next has no range and hears the input from its first sample.
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Recording(false, 1)).unwrap();
+    tx.send(Cmd::Recording(true, 2)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    ring.push(&[0.6; 4096]);
+    st.fill(&mut out, 2);
+    for (at, x) in out.iter().step_by(2).enumerate() {
+        assert!((x - input).abs() < 1e-3, "pass with no range, sample {at}: {x}, want {input}");
+    }
+}
+
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.
 fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>, soundcraft_model::Session, TrackId) {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
