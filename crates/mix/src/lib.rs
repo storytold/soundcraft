@@ -119,6 +119,12 @@ pub fn main_channels(s: &Session) -> usize {
     s.main_format().channels().clamp(MAIN_CHANNELS, MAX_CHANNELS)
 }
 
+/// The channel format a track's strip, and every insert on it, processes, given the main mix's
+/// width ([`main_channels`]): a mono instrument renders in stereo, the master at the main width.
+pub fn strip_processing_format(t: &Track, main_ch: usize) -> ChannelFormat {
+    strip::strip_format(t, strip::strip_channels(t, main_ch))
+}
+
 /// Renders sessions. Keep one per playback stream; plugin state persists across blocks.
 pub struct MixEngine {
     sample_rate: f32,
