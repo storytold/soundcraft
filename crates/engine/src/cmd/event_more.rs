@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Identify Beat...",
             ["Event"],
             Some("Cmd+I"),
-            "{start?, end?, bars?: 1, beats?: 0, numerator?, denominator?} — sets the tempo so the selection lasts that many bars; a meter writes a meter event on the selection's bar first",
+            "{start?, end?, bars?: 1, beats?: 0, numerator?, denominator?} — sets the tempo so the selection lasts that many bars; a meter writes a meter event on the selection's bar first, with an omitted half kept from the selection's meter",
             has_range,
             identify_beat
         ),
@@ -736,8 +736,9 @@ fn identify_beat(e: &mut Engine, p: &Value) -> Result<Value> {
     // meter changes live): Pro Tools' Identify Beat writes meter and tempo together, and
     // the tempo below is computed in that meter.
     if p.get("numerator").is_some() || p.get("denominator").is_some() {
-        let num = i64_or(p, "numerator", 4).clamp(1, 64) as u32;
-        let den = i64_or(p, "denominator", 4).clamp(1, 64) as u32;
+        let active = e.session().tempo.meter_at_tick(t0);
+        let num = i64_or(p, "numerator", i64::from(active.numerator)).clamp(1, 64) as u32;
+        let den = i64_or(p, "denominator", i64::from(active.denominator)).clamp(1, 64) as u32;
         let snap = if t0 <= 0 { 0 } else { e.session().tempo.bar_start_tick(e.session().tempo.bar_beat_at_tick(t0).bar) };
         e.session_mut().tempo.set_meter(t0, num, den).map_err(|err| bad(id, err.to_string()))?;
         // set_meter re-anchors later meter changes at their bar numbers under the new meter; one
@@ -1014,6 +1015,21 @@ mod tests {
         let mut e = Engine::default();
         e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 0, "beats": 4})).unwrap();
         assert!((e.session().tempo.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn identify_beat_completes_a_partial_meter_from_the_selection_meter() {
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, 6, 8).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 1, "numerator": 7})).unwrap();
+        assert!((e.session().tempo.tempo_at_tick(0) - 105.0).abs() < 1e-9);
+        assert_eq!((e.session().tempo.meter_at_tick(0).numerator, e.session().tempo.meter_at_tick(0).denominator), (7, 8));
+
+        let mut e = Engine::default();
+        e.session_mut().tempo.set_meter(0, 5, 4).unwrap();
+        e.execute("event.identify_beat", &json!({"start": 0, "end": 96_000, "bars": 1, "denominator": 8})).unwrap();
+        assert!((e.session().tempo.tempo_at_tick(0) - 75.0).abs() < 1e-9);
+        assert_eq!((e.session().tempo.meter_at_tick(0).numerator, e.session().tempo.meter_at_tick(0).denominator), (5, 8));
     }
 
     #[test]
