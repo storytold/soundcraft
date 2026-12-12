@@ -1,0 +1,342 @@
+//! Audio files dragged in from outside the app (a file manager, a sound library): while they
+//! hover over the Edit window a ghost clip shows where the first one would land, and releasing
+//! them places them there. Over an audio track's lane that is on that track at the pointer;
+//! below the last track it is on new tracks at the pointer. Anywhere else the drop is left to the
+//! shell, which imports at the edit selection as before.
+
+use super::drag::drag_snap;
+use super::layout::{sample_at, x_of};
+use crate::SoundApp;
+use crate::import::Prepared;
+use crate::theme::{Tokens, regular};
+use egui::{Align2, Pos2, Rect, Stroke, StrokeKind, pos2};
+use serde_json::json;
+use soundcraft_engine::io::DecodedImport;
+use soundcraft_model::{Track, TrackId, TrackKind};
+use soundcraft_time::Samples;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Receiver;
+
+/// The height of the ghost of a clip that would make a new track.
+const NEW_TRACK_GHOST_H: f32 = 56.0;
+/// The ghost's width while the file's length is not known yet.
+const UNKNOWN_LENGTH_W: f32 = 64.0;
+
+/// Where files dragged in from outside can land, and the file hovering now.
+#[derive(Default)]
+pub struct FileDrops {
+    /// This frame's timeline rect, when the Edit window is drawn.
+    tl: Option<Rect>,
+    /// This frame's audio lanes: where the pointer counts as over the track, the track, and the lane its active
+    /// playlist is drawn in, which is where a file lands and so where its ghost is shown.
+    lanes: Vec<(Rect, TrackId, Rect)>,
+    /// The bottom of the lowest lane of any kind.
+    bottom: f32,
+    /// A file of this drop already went onto the lane under the pointer: the rest make tracks.
+    lane_used: bool,
+    /// Where the pointer was last reported while files hovered: where the ghost is. `None` while nothing hovers,
+    /// and on a system that reports no pointer during a file drag, where egui's own position is the one from
+    /// before the drag.
+    pointer: Option<Pos2>,
+    /// The time under `pointer` when the ghost was last drawn, before snapping; `None` while no ghost is shown.
+    shown_time: Option<Samples>,
+    /// Where the files waiting to be routed were released ([`FileDrops::released`]).
+    release: Option<Pos2>,
+    /// The time the ghost stood for at the release, before snapping, when the files were released on their ghost.
+    /// They land there even if the timeline scrolled since (playback turning the page in the pass of the release),
+    /// when the same point on screen has become another time.
+    release_time: Option<Samples>,
+    hover: Option<Hover>,
+    /// Held by the worker decoding a hovering file for as long as it runs: one at a time, however often files
+    /// are dragged in and out.
+    decoding: std::sync::Arc<()>,
+    /// How many hover decodes were started.
+    #[cfg(test)]
+    pub(crate) hover_starts: usize,
+}
+
+/// The first hovering audio file, decoded in the background for its length. A drop that comes
+/// after the decode places that audio at once instead of reading the file again.
+struct Hover {
+    path: PathBuf,
+    rate: u32,
+    /// The worker's answer to come; `None` once it came (or the worker is gone).
+    rx: Option<Receiver<Result<DecodedImport, String>>>,
+    decoded: Option<DecodedImport>,
+}
+
+/// Whether the pointer's position was reported in this pass (not carried over from an earlier one).
+fn pointer_reported(i: &egui::InputState) -> bool {
+    i.events.iter().any(|e| matches!(e, egui::Event::PointerMoved(_)))
+}
+
+impl FileDrops {
+    /// Files were released in this pass. Where: where their ghost was last shown, so that they land where the
+    /// preview said, or else the pointer if this pass reports it. Neither known, they are not placed at a point:
+    /// a position from before the drag says nothing of where they were let go, and the shell imports them as
+    /// before.
+    pub(crate) fn released(&mut self, i: &egui::InputState) {
+        self.release = self.pointer.or_else(|| i.pointer.latest_pos().filter(|_| pointer_reported(i)));
+        self.release_time = self.pointer.and(self.shown_time);
+    }
+
+    /// The session on screen was replaced: a time shown in the last one means nothing in this one.
+    pub(crate) fn forget_times(&mut self) {
+        self.shown_time = None;
+        self.release_time = None;
+    }
+
+    /// Where the files being routed were released, if that is known.
+    pub(crate) fn release_point(&self) -> Option<Pos2> {
+        self.release
+    }
+}
+
+/// Where a file released at the pointer goes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct Landing {
+    /// The audio track under the pointer and the lane of its active playlist; `None` below the last track (new
+    /// tracks).
+    pub(crate) track: Option<(TrackId, Rect)>,
+    pub(crate) at: Samples,
+}
+
+impl FileDrops {
+    /// Forget last frame's lanes.
+    pub(crate) fn begin_frame(&mut self) {
+        self.tl = None;
+        self.lanes.clear();
+        self.bottom = f32::NEG_INFINITY;
+        self.lane_used = false;
+    }
+
+    /// The Edit window's timeline is drawn in `tl` this frame.
+    pub(super) fn timeline(&mut self, tl: Rect) {
+        self.tl = Some(tl);
+        self.bottom = self.bottom.max(tl.min.y);
+    }
+
+    /// `track`'s lane is drawn at `lane` this frame.
+    pub(super) fn lane(&mut self, track: &Track, lane: Rect) {
+        self.bottom = self.bottom.max(lane.max.y);
+        if track.kind == TrackKind::Audio {
+            self.lanes.push((lane, track.id, lane));
+        }
+    }
+
+    /// One of `track`'s alternate playlists is drawn at `lane` this frame. A file released there lands on the
+    /// track, which means on its active playlist: the import has no other. So the ghost and the outline are
+    /// shown on the active playlist's lane, where the file will be and where a clip already there would give way.
+    pub(super) fn alternate_lane(&mut self, track: &Track, lane: Rect) {
+        self.bottom = self.bottom.max(lane.max.y);
+        if let Some(active) = self.lanes.iter().find(|(_, id, _)| *id == track.id).map(|(.., active)| *active) {
+            self.lanes.push((lane, track.id, active));
+        }
+    }
+}
+
+#[cfg(test)]
+impl FileDrops {
+    /// The length of the hovering file, once it is known.
+    pub(crate) fn hover_frames(&self) -> Option<usize> {
+        self.hover.as_ref().and_then(|h| h.decoded.as_ref()).map(DecodedImport::frames)
+    }
+
+    /// Stands in for a hover decode that is still running, until the returned value is dropped.
+    pub(crate) fn hold_decoder(&self) -> std::sync::Arc<()> {
+        self.decoding.clone()
+    }
+}
+
+/// Whether something lies over the Edit window at `p`: a modal, a dialog, a floating window or a menu. A file
+/// released there was not aimed at the track underneath.
+fn covered(app: &SoundApp, ctx: &egui::Context, p: Pos2) -> bool {
+    crate::framework::overlay_open(app, ctx) || ctx.layer_id_at(p).is_some_and(|layer| layer.order != egui::Order::Background)
+}
+
+/// Where a file released at `p` would land, if the Edit window takes it there. `flip` reverses
+/// grid snapping, as Command/Ctrl does for other drags.
+pub(crate) fn landing(app: &SoundApp, p: Pos2, flip: bool) -> Option<Landing> {
+    landing_at(app, p, None, flip)
+}
+
+/// [`landing`], with the time `p` stands for given by `time` (before snapping) when it is known from an earlier
+/// frame, instead of read from the timeline as it is scrolled now.
+fn landing_at(app: &SoundApp, p: Pos2, time: Option<Samples>, flip: bool) -> Option<Landing> {
+    let d = &app.file_drops;
+    let tl = d.tl.filter(|tl| tl.contains(p))?;
+    let s = app.engine.session();
+    let at = drag_snap(s, time.unwrap_or_else(|| sample_at(s, tl, p.x)).max(0), flip);
+    if let Some((_, track, active)) = d.lanes.iter().rev().find(|(over, ..)| over.contains(p)) {
+        return Some(Landing { track: Some((*track, *active)), at });
+    }
+    (p.y >= d.bottom).then_some(Landing { track: None, at })
+}
+
+/// Containers that usually hold a picture: the shell decides what a dropped one is, so that a movie is not
+/// taken for its soundtrack (the audio decoder reads these too).
+const MOVIE_CONTAINERS: [&str; 5] = ["mp4", "mov", "m4v", "mkv", "webm"];
+
+/// A file this app can place from its path: audio by its name, named in full. Movies are left to the shell.
+fn placeable(path: &Path) -> bool {
+    let movie = path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| MOVIE_CONTAINERS.iter().any(|m| e.eq_ignore_ascii_case(m)));
+    path.is_absolute() && !movie && crate::sampler_window::is_audio_name(path)
+}
+
+/// Place the dropped audio file at `path`, released at `pos`, where [`landing`] says. False when
+/// the Edit window does not take it there: the shell imports it as before.
+pub(crate) fn take(app: &mut SoundApp, ctx: &egui::Context, path: &Path, pos: Option<Pos2>, flip: bool) -> bool {
+    if !placeable(path) {
+        return false;
+    }
+    let shown = app.file_drops.release_time;
+    let Some(land) = pos.filter(|p| !covered(app, ctx, *p)).and_then(|p| landing_at(app, p, shown, flip)) else { return false };
+    let Ok(text) = crate::dialogs::unicode(path) else { return false };
+    let mut params = json!({"path": text, "at": land.at});
+    // Several files dropped on a lane: the first goes on that track, the others beside it.
+    if let Some((track, _)) = land.track.filter(|_| !app.file_drops.lane_used)
+        && let Some(o) = params.as_object_mut()
+    {
+        o.insert("track".into(), json!(track.0));
+        o.insert("new_tracks".into(), json!(false));
+        app.file_drops.lane_used = true;
+    }
+    let rate = app.engine.session().sample_rate.hz();
+    // What hovering already has of this file: its audio, or the decode under way, which the import waits for.
+    let prepared = match app.file_drops.hover.take() {
+        Some(mut h) if h.path == path && h.rate == rate => {
+            h.poll();
+            match (h.decoded, h.rx) {
+                (Some(decoded), _) => Prepared::Ready(decoded),
+                #[cfg(not(target_arch = "wasm32"))]
+                (None, Some(rx)) => Prepared::Decoding { rate, rx },
+                _ => Prepared::No,
+            }
+        }
+        _ => Prepared::No,
+    };
+    crate::import::place(app, params, prepared);
+    true
+}
+
+impl Hover {
+    #[cfg(not(target_arch = "wasm32"))]
+    /// Starts decoding `path` on a worker that holds `running` until it is done.
+    fn start(path: &Path, rate: u32, ctx: &egui::Context, running: std::sync::Arc<()>) -> Option<Hover> {
+        let text = crate::dialogs::unicode(path).ok()?.to_string();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let ctx = ctx.clone();
+        let work = move || {
+            let _ = tx.send(soundcraft_engine::io::decode_import(&text, rate).map_err(|e| e.to_string()));
+            drop(running);
+            ctx.request_repaint();
+        };
+        std::thread::Builder::new().name("audio-hover".into()).spawn(work).ok()?;
+        Some(Hover { path: path.to_path_buf(), rate, rx: Some(rx), decoded: None })
+    }
+
+    #[cfg(target_arch = "wasm32")]
+    fn start(_: &Path, _: u32, _: &egui::Context, _: std::sync::Arc<()>) -> Option<Hover> {
+        None
+    }
+
+    fn poll(&mut self) {
+        let Some(rx) = &self.rx else { return };
+        match rx.try_recv() {
+            Ok(done) => {
+                self.decoded = done.ok();
+                self.rx = None;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => self.rx = None,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+    }
+}
+
+/// Draw the ghost of the file hovering over the Edit window, and keep its length ready. Call it
+/// once a frame, after the drops of the frame were routed.
+pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    let (path, reported, flip) = ctx.input(|i| {
+        let path = i.raw.hovered_files.iter().filter_map(|f| f.path.clone()).find(|p| placeable(p));
+        (path, i.pointer.latest_pos().filter(|_| pointer_reported(i)), i.modifiers.command)
+    });
+    let Some(path) = path else {
+        app.file_drops.pointer = None;
+        app.file_drops.shown_time = None;
+        // Nothing hovers any more (dropped or taken away). Audio that is ready is let go; a decode still running
+        // is kept until it ends, so the same file dragged back in does not start another.
+        if let Some(h) = &mut app.file_drops.hover {
+            h.poll();
+            if h.rx.is_none() {
+                app.file_drops.hover = None;
+            }
+        }
+        return;
+    };
+    // Only a position reported during the drag: no ghost at a place the pointer left before it.
+    if reported.is_some() {
+        app.file_drops.pointer = reported;
+    }
+    let p = app.file_drops.pointer;
+    let rate = app.engine.session().sample_rate.hz();
+    if app.file_drops.hover.as_ref().is_some_and(|h| h.path != path || h.rate != rate) {
+        // Another file: a decode of the last one ends unheard, and this one's waits for it.
+        app.file_drops.hover = None;
+    }
+    let land = p.filter(|p| !covered(app, ctx, *p)).and_then(|p| landing(app, p, flip));
+    // What the ghost drawn below stands for, kept for the release.
+    app.file_drops.shown_time = match (land, p, app.file_drops.tl) {
+        (Some(_), Some(p), Some(tl)) => Some(sample_at(app.engine.session(), tl, p.x)),
+        _ => None,
+    };
+    // Decoded only over a place that would take it, and one file at a time.
+    if land.is_some() && app.file_drops.hover.is_none() && std::sync::Arc::strong_count(&app.file_drops.decoding) == 1 {
+        app.file_drops.hover = Hover::start(&path, rate, ctx, app.file_drops.decoding.clone());
+        #[cfg(test)]
+        if app.file_drops.hover.is_some() {
+            app.file_drops.hover_starts += 1;
+        }
+    }
+    let frames = app.file_drops.hover.as_mut().and_then(|h| {
+        h.poll();
+        h.decoded.as_ref().map(DecodedImport::frames)
+    });
+    let Some(land) = land else { return };
+    let Some(tl) = app.file_drops.tl else { return };
+    let s = app.engine.session();
+    let t = Tokens::current();
+    let row = match land.track {
+        Some((_, lane)) => lane,
+        None => Rect::from_min_max(pos2(tl.min.x, app.file_drops.bottom), pos2(tl.max.x, app.file_drops.bottom + NEW_TRACK_GHOST_H)),
+    };
+    let x0 = x_of(s, tl, land.at);
+    let x1 = frames.map_or(x0 + UNKNOWN_LENGTH_W, |n| x_of(s, tl, land.at + Samples::try_from(n).unwrap_or(Samples::MAX)));
+    let ghost = Rect::from_min_max(pos2(x0, row.min.y), pos2(x1.max(x0 + 2.0), row.max.y)).intersect(tl);
+    let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("file_drop_ghost"))).with_clip_rect(tl);
+    if land.track.is_some() {
+        painter.rect_stroke(row.intersect(tl), 0.0, Stroke::new(2.0, t.accent), StrokeKind::Inside);
+    }
+    painter.rect_filled(ghost, 3.0, t.accent.gamma_multiply(0.35));
+    painter.rect_stroke(ghost, 3.0, Stroke::new(1.0, t.accent), StrokeKind::Inside);
+    if let Some(name) = path.file_stem().and_then(std::ffi::OsStr::to_str) {
+        painter.with_clip_rect(ghost).text(pos2(ghost.min.x + 4.0, ghost.min.y + 3.0), Align2::LEFT_TOP, name, regular(10.0), t.text);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::placeable;
+    use std::path::Path;
+
+    #[test]
+    fn audio_is_placed_at_the_pointer_and_movies_are_left_to_the_shell() {
+        let root = if cfg!(windows) { "C:\\drops\\" } else { "/drops/" };
+        for name in ["door.wav", "door.AIF", "door.flac", "door.m4a"] {
+            assert!(placeable(Path::new(&format!("{root}{name}"))), "{name}");
+        }
+        for name in ["reel.mp4", "reel.MOV", "reel.m4v", "reel.mkv", "reel.webm", "notes.txt"] {
+            assert!(!placeable(Path::new(&format!("{root}{name}"))), "{name}");
+        }
+        assert!(!placeable(Path::new("door.wav")), "a bare name cannot be read");
+    }
+}

@@ -16,6 +16,7 @@ use std::sync::Arc;
 mod automation;
 mod clips;
 mod drag;
+pub(crate) mod file_drop;
 mod gain_line;
 mod header;
 mod input;
@@ -154,6 +155,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let hw = head_w + cols.iter().map(|c| c.3).sum::<f32>();
     let header = Rect::from_min_max(full.min, pos2(full.min.x + hw, full.max.y - hscroll_h));
     let tl = Rect::from_min_max(pos2(full.min.x + hw, full.min.y + rulers_h), pos2(full.max.x - 12.0, full.max.y - hscroll_h));
+    app.file_drops.timeline(tl);
     let rulers_rect = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(full.max.x, full.min.y + rulers_h));
     app.edit_layout.timeline = [tl.min.x, tl.min.y, tl.max.x, tl.max.y];
     follow_zoom_toggle(app);

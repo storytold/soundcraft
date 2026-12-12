@@ -92,6 +92,7 @@ impl SoundApp {
             pointer_down: false,
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
+            file_drops: Default::default(),
             pending_drops: Vec::new(),
             host_drops: Vec::new(),
             sample_reads: Vec::new(),
@@ -314,6 +315,9 @@ impl SoundApp {
         // laid-out pass, and a forced hidden paint handles them like any other.
         let dropped: Vec<(egui::DroppedFileHandle, Option<egui::Pos2>)> = ctx.input_mut(|i| {
             let pos = i.pointer.latest_pos();
+            if !i.raw.dropped_files.is_empty() {
+                self.file_drops.released(i);
+            }
             i.raw.dropped_files.drain(..).map(|f| (f, pos)).collect()
         });
         self.pending_drops.extend(dropped);
@@ -382,6 +386,7 @@ impl SoundApp {
         let received_synthetic = self.pass_received_synthetic(&ctx);
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
+        self.file_drops.begin_frame();
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }
@@ -407,7 +412,10 @@ impl SoundApp {
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
-        self.route_dropped_files();
+        // Command/Ctrl held at the release reverses grid snapping, as for other drags.
+        self.route_dropped_files(&ctx, ctx.input(|i| i.modifiers.command));
+        // After the drop was routed: a file still hovering shows where it would land.
+        edit_window::file_drop::show(self, &ctx);
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
         crate::control::injected_settled(self, &ctx);
         // The pass that actually received the injected events has already dispatched their widget

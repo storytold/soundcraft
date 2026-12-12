@@ -1814,3 +1814,308 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
 }
+
+/// A short stereo tone on disk for the file-drop tests.
+fn drop_tone(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sc-ui-file-drop-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let tone: Vec<f32> = (0..9_600).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+    let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone(), tone] };
+    let path = dir.join(name);
+    std::fs::write(&path, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+    path
+}
+
+/// One laid-out frame of the Edit window with `events` and the files `hovering` and `dropped`.
+fn drop_frame(app: &mut super::SoundApp, ctx: &egui::Context, at: Option<egui::Pos2>, hovering: &[&std::path::Path], dropped: &[&std::path::Path]) {
+    let mut r = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+    r.events.extend(at.map(egui::Event::PointerMoved));
+    r.hovered_files.extend(hovering.iter().map(|p| egui::HoveredFile { path: Some(p.to_path_buf()), ..Default::default() }));
+    r.dropped_files.extend(dropped.iter().map(|p| std::sync::Arc::new(TestDrop(p.to_path_buf())) as egui::DroppedFileHandle));
+    app.raw_input_hook(ctx, &mut r);
+    let mut out = ctx.run_ui(r, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    });
+    out.textures_delta.clear();
+}
+
+/// An app showing the Edit window with one stereo audio track and one aux, laid out.
+fn drop_app() -> (egui::Context, super::SoundApp, soundcraft_model::TrackId) {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.run("track.new", serde_json::json!({"kind": "audio", "format": "stereo", "name": "FX"})).unwrap();
+    app.run("track.new", serde_json::json!({"kind": "aux", "format": "stereo", "name": "Verb"})).unwrap();
+    let audio = app.engine.session().tracks.iter().find(|t| t.name == "FX").unwrap().id;
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+    }
+    (ctx, app, audio)
+}
+
+/// Frames until the import queue is empty.
+fn drop_settle(app: &mut super::SoundApp, ctx: &egui::Context) {
+    for _ in 0..2_000 {
+        drop_frame(app, ctx, None, &[], &[]);
+        if !app.imports.busy() {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    panic!("import never finished");
+}
+
+/// Issue #2234: an audio file released over an audio track's lane lands on that track at the
+/// pointer, not on a new track at the edit selection.
+#[test]
+fn an_audio_file_dropped_on_a_lane_lands_on_that_track_at_the_pointer() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("on-lane.wav");
+    // Somewhere over the track's lane, well to the right of the session start.
+    let lane = (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_some_and(|(t, _)| t == audio) && l.at > 48_000));
+    let p = lane.expect("the audio track's lane takes files");
+    let land = landing(&app, p, false).unwrap();
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty(), "the Edit window took the file: the shell does not import it again");
+    drop_settle(&mut app, &ctx);
+    let s = app.engine.session();
+    assert_eq!(s.tracks.len(), 2, "no track was made");
+    let clips = s.track(audio).unwrap().clips();
+    assert_eq!(clips.iter().map(|c| c.start).collect::<Vec<_>>(), vec![land.at]);
+}
+
+/// Released below the last track, the file makes its own track and still lands at the pointer;
+/// released over a track that takes no audio, it is left to the shell as before.
+#[test]
+fn an_audio_file_dropped_below_the_tracks_makes_a_track_at_the_pointer() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, _) = drop_app();
+    let wav = drop_tone("below.wav");
+    let points = || (0..1400).step_by(20).flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)));
+    let below = points().find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_none() && l.at > 48_000)).expect("room below the tracks");
+    // Between the audio lane and the room below lies the aux track's lane, which takes no file.
+    let on_audio = points().find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_some())).unwrap();
+    let on_aux = (on_audio.y as i32..below.y as i32).map(|y| egui::pos2(below.x, y as f32)).find(|p| landing(&app, *p, false).is_none());
+    drop_frame(&mut app, &ctx, Some(on_aux.expect("the aux lane")), &[], &[&wav]);
+    assert_eq!(app.take_dropped_files().len(), 1, "left to the shell");
+    let land = landing(&app, below, false).unwrap();
+    drop_frame(&mut app, &ctx, Some(below), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty());
+    drop_settle(&mut app, &ctx);
+    let s = app.engine.session();
+    assert_eq!(s.tracks.len(), 3, "the file made a track");
+    let made = s.tracks.iter().find(|t| !t.clips().is_empty()).unwrap();
+    assert!(made.name != "FX" && made.clips()[0].start == land.at, "{} at {}", made.name, made.clips()[0].start);
+}
+
+/// While a file hovers its length is worked out in the background for the ghost clip, and the
+/// drop that follows places that audio at once.
+#[test]
+fn a_hovering_file_is_measured_and_its_drop_lands_without_a_second_read() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("hover.wav");
+    let p = (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_some()))
+        .unwrap();
+    let mut frames = None;
+    for _ in 0..2_000 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+        frames = app.file_drops.hover_frames();
+        if frames.is_some() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    assert_eq!(frames, Some(9_600));
+    assert!(app.engine.session().track(audio).unwrap().clips().is_empty(), "hovering places nothing");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(!app.imports.busy(), "the audio was ready: nothing is queued to be read again");
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().len(), 1);
+    // Taking the file away instead forgets it.
+    drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    drop_frame(&mut app, &ctx, Some(p), &[], &[]);
+    assert_eq!(app.file_drops.hover_frames(), None);
+}
+
+/// A point over the audio track's lane of [`drop_app`].
+fn drop_lane_point(app: &super::SoundApp, audio: soundcraft_model::TrackId) -> egui::Pos2 {
+    use crate::edit_window::file_drop::landing;
+    (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(app, *p, false).is_some_and(|l| l.track.is_some_and(|(t, _)| t == audio) && l.at > 48_000))
+        .expect("the audio track's lane takes files")
+}
+
+/// A file released over a dialog that covers a lane was not aimed at the track underneath: it is left to the shell,
+/// and no ghost decode starts for it.
+#[test]
+fn a_file_dropped_on_a_window_over_a_lane_is_left_to_the_shell() {
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("covered.wav");
+    let p = drop_lane_point(&app, audio);
+    app.ui.show_preferences = true;
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0, "nothing would land here: nothing is decoded");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert_eq!(app.take_dropped_files().len(), 1, "left to the shell");
+    assert!(!app.imports.busy());
+    assert!(app.engine.session().track(audio).unwrap().clips().is_empty());
+}
+
+/// A file dropped on a track is not placed in another session opened before its audio was read, even when that
+/// session has a track with the same id.
+#[test]
+fn a_file_dropped_on_a_track_is_not_placed_in_a_session_opened_meanwhile() {
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("other-session.wav");
+    let p = drop_lane_point(&app, audio);
+    // Queued, not read yet: the route runs after this frame's imports were stepped.
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty());
+    assert!(app.imports.busy());
+    app.document_replaced();
+    drop_settle(&mut app, &ctx);
+    assert!(app.engine.session().track(audio).unwrap().clips().is_empty(), "the track of the session now open is untouched");
+    assert_eq!(app.imports.spawned, 0, "and the file was not read for it");
+}
+
+/// Hovering decodes one file at a time and only where the file would land; a drop made while that decode runs waits
+/// for it instead of reading the file again.
+#[test]
+fn hover_decodes_are_bounded_and_a_drop_waits_for_the_one_under_way() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("bounded.wav");
+    let p = drop_lane_point(&app, audio);
+    // Over the aux lane no file lands, so none is decoded.
+    let below = (0..900).map(|y| egui::pos2(p.x, y as f32)).find(|q| landing(&app, *q, false).is_some_and(|l| l.track.is_none())).unwrap();
+    let aux = (p.y as i32..below.y as i32).map(|y| egui::pos2(p.x, y as f32)).find(|q| landing(&app, *q, false).is_none()).expect("the aux lane");
+    drop_frame(&mut app, &ctx, Some(aux), &[&wav], &[]);
+    assert_eq!(app.file_drops.hover_starts, 0);
+    // While an earlier decode still runs, dragging in and out starts no other.
+    let earlier = app.file_drops.hold_decoder();
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+        drop_frame(&mut app, &ctx, Some(p), &[], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0);
+    drop(earlier);
+    drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    assert_eq!(app.file_drops.hover_starts, 1);
+    // Released at once: ready or not, the hover's decode is the only read of the file.
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().len(), 1);
+    assert_eq!((app.file_drops.hover_starts, app.imports.spawned), (1, 0));
+}
+
+/// A file lands where its ghost was last shown, whatever the pointer does around the release; and a pointer
+/// position from before the drag (a system that reports none while files are dragged) places nothing: no ghost,
+/// and the drop is left to the shell.
+#[test]
+fn a_drop_lands_where_the_ghost_was_and_never_at_a_position_from_before_the_drag() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("release-point.wav");
+    let on_lane = |app: &super::SoundApp, from: i64| {
+        (0..1400)
+            .step_by(20)
+            .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+            .find(|p| landing(app, *p, false).is_some_and(|l| l.track.is_some_and(|(t, _)| t == audio) && l.at > from))
+            .unwrap()
+    };
+    let shown = on_lane(&app, 48_000);
+    let shown_at = landing(&app, shown, false).unwrap().at;
+    let later = on_lane(&app, shown_at + 48_000);
+    // The ghost is at `shown`; the pointer has moved on by the time the release is handled.
+    drop_frame(&mut app, &ctx, Some(shown), &[&wav], &[]);
+    drop_frame(&mut app, &ctx, Some(later), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty());
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().iter().map(|c| c.start).collect::<Vec<_>>(), vec![shown_at]);
+
+    // The pointer was over the lane before the drag, and nothing reports it during the drag.
+    let (ctx, mut app, audio) = drop_app();
+    let before = on_lane(&app, 48_000);
+    drop_frame(&mut app, &ctx, Some(before), &[], &[]);
+    for _ in 0..3 {
+        drop_frame(&mut app, &ctx, None, &[&wav], &[]);
+    }
+    assert_eq!(app.file_drops.hover_starts, 0, "no ghost, so nothing is decoded for one");
+    drop_frame(&mut app, &ctx, None, &[], &[&wav]);
+    assert_eq!(app.take_dropped_files().len(), 1, "left to the shell");
+    assert!(app.engine.session().track(audio).unwrap().clips().is_empty());
+}
+
+/// Playback can turn the timeline's page in the very pass that handles the release, after the last ghost was drawn.
+/// The file still lands at the time its ghost showed, not at what the same point on screen has become.
+#[test]
+fn a_drop_lands_at_the_ghosts_time_when_the_timeline_scrolls_as_it_is_released() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, audio) = drop_app();
+    let wav = drop_tone("scrolled-release.wav");
+    let p = (0..1400)
+        .step_by(20)
+        .flat_map(|x| (0..900).step_by(8).map(move |y| egui::pos2(x as f32, y as f32)))
+        .find(|p| landing(&app, *p, false).is_some_and(|l| l.track.is_some_and(|(t, _)| t == audio) && l.at > 48_000))
+        .unwrap();
+    let shown_at = landing(&app, p, false).unwrap().at;
+    drop_frame(&mut app, &ctx, Some(p), &[&wav], &[]);
+    app.engine.execute("view.scroll", &serde_json::json!({"to": 480_000})).unwrap();
+    assert_ne!(landing(&app, p, false).unwrap().at, shown_at, "the same point is another time now");
+    drop_frame(&mut app, &ctx, Some(p), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty());
+    drop_settle(&mut app, &ctx);
+    assert_eq!(app.engine.session().track(audio).unwrap().clips().iter().map(|c| c.start).collect::<Vec<_>>(), vec![shown_at]);
+}
+
+/// In playlists view the alternate lanes belong to their track: a file released on one lands on that track, not on
+/// a new one. It lands on the active playlist, so that is the lane the ghost is shown on, not the one under the
+/// pointer.
+#[test]
+fn a_file_dropped_on_an_alternate_playlist_lane_lands_on_its_track() {
+    use crate::edit_window::file_drop::landing;
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, super::Services::default());
+    app.run("track.new", serde_json::json!({"kind": "audio", "format": "stereo", "name": "FX"})).unwrap();
+    let audio = app.engine.session().tracks[0].id;
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+    }
+    let on_track = |app: &super::SoundApp| {
+        (0..900).filter(|y| landing(app, egui::pos2(700.0, *y as f32), false).is_some_and(|l| l.track.is_some_and(|(t, _)| t == audio))).count()
+    };
+    let main_only = on_track(&app);
+    let track = app.engine.session_mut().tracks.first_mut().unwrap();
+    track.view = "playlists".into();
+    track.playlists.push(soundcraft_model::Playlist::new("alt"));
+    for _ in 0..4 {
+        drop_frame(&mut app, &ctx, None, &[], &[]);
+    }
+    assert!(on_track(&app) > main_only, "the alternate lane takes files for its track: {} rows, {main_only} before", on_track(&app));
+    // The lowest row of the track is the alternate lane.
+    let y = (0..900).rev().find(|y| landing(&app, egui::pos2(700.0, *y as f32), false).is_some_and(|l| l.track.is_some())).unwrap();
+    let over_alternate = landing(&app, egui::pos2(700.0, y as f32), false).unwrap().track.unwrap().1;
+    let top = (0..900).find(|y| landing(&app, egui::pos2(700.0, *y as f32), false).is_some_and(|l| l.track.is_some())).unwrap();
+    let over_active = landing(&app, egui::pos2(700.0, top as f32), false).unwrap().track.unwrap().1;
+    assert!(over_active.contains(egui::pos2(700.0, top as f32)) && !over_active.contains(egui::pos2(700.0, y as f32)));
+    assert_eq!(over_alternate, over_active, "the ghost is drawn where the file will land");
+    let wav = drop_tone("alt-lane.wav");
+    drop_frame(&mut app, &ctx, Some(egui::pos2(700.0, y as f32)), &[], &[&wav]);
+    assert!(app.take_dropped_files().is_empty());
+    drop_settle(&mut app, &ctx);
+    let s = app.engine.session();
+    assert_eq!((s.tracks.len(), s.track(audio).unwrap().clips().len()), (1, 1));
+}

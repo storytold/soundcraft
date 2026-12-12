@@ -11,10 +11,37 @@ use std::collections::VecDeque;
 /// Imports waiting and the one decoding now. One file decodes at a time: each can take gigabytes.
 #[derive(Default)]
 pub struct Imports {
-    queue: VecDeque<Value>,
+    queue: VecDeque<Queued>,
     #[cfg(not(target_arch = "wasm32"))]
     running: Option<Running>,
+    /// How many files this queue started reading itself.
+    #[cfg(test)]
+    pub(crate) spawned: usize,
 }
+
+/// One import waiting its turn.
+struct Queued {
+    params: Value,
+    /// The document (`SoundApp::doc_epoch`) the import was aimed at, when it names a place in it (a track a file
+    /// was dropped on): it is dropped rather than placed in a session opened meanwhile, whose tracks can have
+    /// the same ids. `None` goes to whichever session is open, as a picked file always did.
+    doc: Option<u64>,
+}
+
+/// What a caller of [`place`] already has of the file.
+pub(crate) enum Prepared {
+    /// Nothing: the file is read in its turn.
+    No,
+    /// The audio, decoded for this session's rate.
+    Ready(soundcraft_engine::io::DecodedImport),
+    /// A worker that is decoding it for `rate` and will send it here.
+    #[cfg(not(target_arch = "wasm32"))]
+    Decoding { rate: u32, rx: Decoding },
+}
+
+/// Where a worker sends the file it decoded.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) type Decoding = std::sync::mpsc::Receiver<Result<soundcraft_engine::io::DecodedImport, String>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct Running {
@@ -22,7 +49,8 @@ struct Running {
     name: String,
     /// The session rate the audio is decoded for.
     rate: u32,
-    rx: std::sync::mpsc::Receiver<Result<soundcraft_engine::io::DecodedImport, String>>,
+    rx: Decoding,
+    doc: Option<u64>,
 }
 
 impl Imports {
@@ -53,7 +81,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
         && params.get("path").is_none()
         && let Some(paths) = params.get("paths").and_then(Value::as_array)
     {
-        let singles: Vec<Value> = paths
+        let singles: Vec<Queued> = paths
             .iter()
             .filter_map(Value::as_str)
             .map(|p| {
@@ -62,7 +90,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
                     o.remove("paths");
                     o.insert("path".into(), Value::from(p));
                 }
-                one
+                Queued { params: one, doc: None }
             })
             .collect();
         if !singles.is_empty() {
@@ -74,7 +102,42 @@ pub fn start(app: &mut SoundApp, params: Value) {
         run_now(app, params);
         return;
     }
-    app.imports.queue.push_back(params);
+    app.imports.queue.push_back(Queued { params, doc: None });
+}
+
+fn file_name(params: &Value) -> String {
+    let path = params.get("path").and_then(Value::as_str).unwrap_or_default();
+    std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Imports the file of `params` at a place in the open session (a track, a position under the pointer), using what
+/// is `prepared` of it: audio that is ready is placed now, a decode under way is waited for instead of starting
+/// another, and otherwise the file is read in its turn. If another session is opened before the audio is placed,
+/// the import is dropped.
+pub(crate) fn place(app: &mut SoundApp, params: Value, prepared: Prepared) {
+    let doc = Some(app.doc_epoch);
+    let decoded = match prepared {
+        Prepared::Ready(decoded) => decoded,
+        #[cfg(not(target_arch = "wasm32"))]
+        Prepared::Decoding { rate, rx } if app.imports.running.is_none() && params.get("path").and_then(Value::as_str).is_some() => {
+            app.imports.running = Some(Running { name: file_name(&params), params, rate, rx, doc });
+            return;
+        }
+        _ if cfg!(target_arch = "wasm32") || params.get("path").and_then(Value::as_str).is_none() => {
+            run_now(app, params);
+            return;
+        }
+        _ => {
+            app.imports.queue.push_back(Queued { params, doc });
+            return;
+        }
+    };
+    let name = file_name(&params);
+    app.engine.offer_import(decoded);
+    if run_now(app, params) {
+        app.ui.status = crate::localized_format!("Imported {name}", name = name);
+    }
+    app.engine.drop_offered_imports();
 }
 
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
@@ -82,25 +145,33 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
     {
         finish(app);
+        // An import aimed at a session that is no longer open is not read at all.
+        let open = app.doc_epoch;
+        app.imports.queue.retain(|q| q.doc.is_none_or(|doc| doc == open));
         if app.imports.running.is_none()
-            && let Some(params) = app.imports.queue.pop_front()
+            && let Some(next) = app.imports.queue.pop_front()
         {
-            spawn(app, params, ctx);
+            spawn(app, next, ctx);
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        while let Some(params) = app.imports.queue.pop_front() {
-            run_now(app, params);
+        while let Some(next) = app.imports.queue.pop_front() {
+            run_now(app, next.params);
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
+fn spawn(app: &mut SoundApp, next: Queued, ctx: &egui::Context) {
+    let Queued { params, doc } = next;
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
-    let name = std::path::Path::new(&path).file_name().map_or_else(|| path.clone(), |n| n.to_string_lossy().into_owned());
+    let name = file_name(&params);
+    #[cfg(test)]
+    {
+        app.imports.spawned += 1;
+    }
     let rate = app.engine.session().sample_rate.hz();
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
@@ -111,7 +182,7 @@ fn spawn(app: &mut SoundApp, params: Value, ctx: &egui::Context) {
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { params, name, rate, rx }),
+        Ok(_) => app.imports.running = Some(Running { params, name, rate, rx, doc }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
             run_now(app, params);
@@ -127,10 +198,14 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { params, name, rate, .. }) = app.imports.running.take() else { return };
+    let Some(Running { params, name, rate, doc, .. }) = app.imports.running.take() else { return };
+    // Aimed at a place in a session that is no longer open: not placed in the one that is.
+    if doc.is_some_and(|doc| doc != app.doc_epoch) {
+        return;
+    }
     // The session changed rate meanwhile (another session was opened): decode again for it.
     if rate != app.engine.session().sample_rate.hz() {
-        app.imports.queue.push_front(params);
+        app.imports.queue.push_front(Queued { params, doc });
         return;
     }
     match done {
