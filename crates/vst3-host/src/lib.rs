@@ -51,6 +51,8 @@ mod editor_keys;
 #[allow(unsafe_code)]
 mod ffi;
 #[cfg(not(target_arch = "wasm32"))]
+pub mod isolated;
+#[cfg(not(target_arch = "wasm32"))]
 mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
 mod registry;
@@ -118,7 +120,7 @@ pub enum Vst3Error {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, Vst3Descriptor, Vst3Error, ffi, registry};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
@@ -129,17 +131,8 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
     }
-    pub fn seed(list: Vec<Vst3Descriptor>) {
-        registry::seed(list)
-    }
-    pub fn rescan_in_background(done: impl FnOnce(Vec<Vst3Descriptor>) + Send + 'static) -> std::io::Result<()> {
-        registry::rescan_in_background(done)
-    }
-    pub fn scan_progress() -> Option<crate::ScanProgress> {
-        registry::scan_progress()
-    }
-    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
-        super::editor_keys::take().map(|(shift, command)| super::EditorTransportKey { shift, command })
+    pub fn scan_in_background() -> ScanState {
+        registry::scan_in_background()
     }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
@@ -167,7 +160,7 @@ mod api {
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, Vst3Descriptor, Vst3Error};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
@@ -178,16 +171,8 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
-    pub fn seed(_list: Vec<Vst3Descriptor>) {}
-    pub fn rescan_in_background(done: impl FnOnce(Vec<Vst3Descriptor>) + Send + 'static) -> std::io::Result<()> {
-        done(Vec::new());
-        Ok(())
-    }
-    pub fn scan_progress() -> Option<crate::ScanProgress> {
-        None
-    }
-    pub fn take_editor_transport_key() -> Option<super::EditorTransportKey> {
-        None
+    pub fn scan_in_background() -> ScanState {
+        ScanState::Ready(Vec::new())
     }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
@@ -221,59 +206,20 @@ pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
 }
 
-/// How far a scan has got (see [`scan_progress`]).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScanProgress {
-    /// Bundles finished so far.
-    pub done: usize,
-    /// Bundles this scan will look at.
-    pub total: usize,
-    /// The bundle being loaded now (its file name without `.vst3`).
-    pub current: String,
-    /// Time since the scan started.
-    pub elapsed: std::time::Duration,
+/// Where [`scan_in_background`] got to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanState {
+    /// The scan is done: every plugin found.
+    Ready(Vec<Vst3Descriptor>),
+    /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
+    Scanning { done: usize, total: usize },
 }
 
-/// The scan in progress (by [`scan`] or [`rescan`], on any thread), or `None` when none is
-/// running. Never waits for the scan, so a UI can poll it every frame.
-pub fn scan_progress() -> Option<ScanProgress> {
-    api::scan_progress()
-}
-
-/// A Space press made while a plugin's editor window had the keyboard.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct EditorTransportKey {
-    pub shift: bool,
-    /// Ctrl (Windows, Linux) or Cmd (macOS).
-    pub command: bool,
-}
-
-/// The Space press waiting from a plugin editor window, if any; each press is returned once. The
-/// app maps it to the same transport command as Space in its own window. Only Windows editors
-/// report keys so far; elsewhere this is always `None`.
-pub fn take_editor_transport_key() -> Option<EditorTransportKey> {
-    api::take_editor_transport_key()
-}
-
-/// Scans in a new thread and calls `done` with the list when it ends. The scan counts as running
-/// at once, before this returns: [`scan_progress`] reports it, and a plugin looked up meanwhile
-/// waits for the scan instead of starting a second one.
-pub fn rescan_in_background(done: impl FnOnce(Vec<Vst3Descriptor>) + Send + 'static) -> std::io::Result<()> {
-    api::rescan_in_background(done)
-}
-
-/// Hides the app's windows (Windows only; elsewhere nothing happens). Called at exit before plugins
-/// are unloaded, which can take seconds: the window disappears at once instead of showing "Not
-/// responding" until the process ends. Call it on the thread that owns the windows.
-pub fn hide_windows_for_exit() {
-    api::hide_windows_for_exit()
-}
-
-/// Fills the scan cache from an earlier run's list, so [`scan`] answers at once instead of loading
-/// every plugin. Does nothing once a scan has happened. The list is not checked against the disk;
-/// call [`rescan`] to refresh it.
-pub fn seed(list: Vec<Vst3Descriptor>) {
-    api::seed(list)
+/// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting
+/// on a plugin. With helper processes ([`isolated::enable`]) the first call starts the scan on a
+/// background thread; without them it scans here, like [`scan`].
+pub fn scan_in_background() -> ScanState {
+    api::scan_in_background()
 }
 
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many
