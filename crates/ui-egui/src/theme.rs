@@ -714,25 +714,68 @@ mod tests {
         let ctx = egui::Context::default();
         crate::framework::install_headless(&ctx);
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        for light in [false, true] {
-            apply(&ctx, light);
+        // What one box paints, alone in the window, a frame at a time as the app runs: the root, then `logic`.
+        let paint = |app: &mut SoundApp, on: bool| {
             let mut painted = Vec::new();
             // The first passes measure; the last one's shapes are what the window shows.
             for _ in 0..3 {
                 app.before_input(&ctx);
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
-                    let (mut on, mut off) = (true, false);
-                    craft_ui::choice::Checkbox::new(Bind::bound(&mut on)).label("Loop".to_owned()).show(ui);
-                    craft_ui::choice::Checkbox::new(Bind::bound(&mut off)).label("Pre-roll".to_owned()).show(ui);
+                    app.logic(ui.ctx());
+                    ui.push_id(on, |ui| {
+                        let mut value = on;
+                        craft_ui::choice::Checkbox::new(Bind::bound(&mut value)).label("Loop".to_owned()).show(ui);
+                    });
                 });
                 output.textures_delta.clear();
                 painted.clear();
                 output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut painted));
             }
+            painted
+        };
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            app.ui.theme = mode;
+            let checked = paint(&mut app, true);
+            let empty = paint(&mut app, false);
             let t = Tokens::current();
-            for (what, color) in [("label", t.text), ("checked fill", t.accent), ("empty well", t.slot_bg)] {
-                assert!(painted.contains(&color), "the {what} must be SoundCraft's {color:?} (light: {light}); painted {painted:?}");
+            assert_eq!(is_light(), mode == ThemeMode::Light);
+            for (what, painted) in [("checked", &checked), ("empty", &empty)] {
+                assert!(painted.contains(&t.text), "the {what} box's label must be SoundCraft's text ({mode:?}); painted {painted:?}");
             }
+            assert!(checked.contains(&t.accent), "the checked box must fill with SoundCraft's accent ({mode:?}); painted {checked:?}");
+            assert!(!checked.contains(&t.slot_bg), "the checked box must not show the empty well ({mode:?}); painted {checked:?}");
+            assert!(empty.contains(&t.slot_bg), "the empty box must show SoundCraft's well ({mode:?}); painted {empty:?}");
+            assert!(!empty.contains(&t.accent), "the empty box must not fill with the accent ({mode:?}); painted {empty:?}");
+        }
+    }
+
+    #[test]
+    fn craft_ui_chrome_switches_mode_in_the_frame_soundcrafts_painting_does() {
+        // The root is built in the raw-input hook, before `logic` applies a new palette: it must name the palette that
+        // frame applies, not the last frame's, or craft-ui's chrome lags SoundCraft's own painting by a frame.
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let frame = |app: &mut SoundApp| {
+            app.before_input(&ctx);
+            let mut panel = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.logic(ui.ctx());
+                panel = Some(craft_ui::runtime::env::Env::of(ui).tokens.color.get(ColorToken::SurfacePanel));
+            });
+            output.textures_delta.clear();
+            panel
+        };
+        for (from, to) in [(ThemeMode::Dark, ThemeMode::Light), (ThemeMode::Light, ThemeMode::Dark)] {
+            app.ui.theme = from;
+            frame(&mut app);
+            frame(&mut app);
+            // As `ui.theme` sets it: the next frame is the first that shows the new mode.
+            app.ui.theme = to;
+            let panel = frame(&mut app);
+            assert_eq!(panel, Some(to_rgba(Tokens::current().panel_bg)), "craft-ui's panel must switch with SoundCraft's ({from:?} to {to:?})");
+            assert_eq!(is_light(), to == ThemeMode::Light);
         }
     }
 

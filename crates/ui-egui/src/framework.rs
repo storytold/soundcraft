@@ -100,14 +100,17 @@ impl SoundApp {
     /// gathered since the last frame and gives the coming passes the root values (theme and its mode, interface scale).
     pub fn before_input(&mut self, ctx: &egui::Context) {
         let mac = ctx.os().is_mac();
-        embed::before_input(ctx, |output| self.frame_input(output, mac));
+        // The palette `logic` applies after this hook, decided as it decides it: `is_light()` still names the last
+        // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting.
+        let light = crate::theme::wants_light(ctx, self.ui.theme);
+        embed::before_input(ctx, |output| self.frame_input(output, mac, light));
     }
 
     /// The root values of this frame. SoundCraft registers its commands with the runtime only for the command palette
     /// (keys stay SoundCraft's own) and lets it toggle no chrome, so the output carries nothing it acts on. The interface scale is the one SoundCraft applied last
     /// (`extra_windows`), so the runtime's zoom and SoundCraft's agree.
-    fn frame_input(&mut self, _output: FrameOutput, mac: bool) -> FrameInput {
-        let mode = if crate::theme::is_light() { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
+    fn frame_input(&mut self, _output: FrameOutput, mac: bool, light: bool) -> FrameInput {
+        let mode = if light { craft_theme::Mode::Light } else { craft_theme::Mode::Dark };
         // SoundCraft zooms with Cmd/Ctrl+scroll itself, so a smooth Ctrl+wheel stays a wheel event. craft-ui's widgets
         // take SoundCraft's own theme, so they draw with its colours in both modes.
         let root = RootEnv::new()
