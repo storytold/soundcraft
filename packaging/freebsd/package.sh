@@ -11,9 +11,9 @@
 #
 # Usage: packaging/freebsd/package.sh [--skip-build]
 #
-# Needs: bash, cargo and the build dependencies listed in .github/workflows/freebsd.yml (alsa-lib for
-# cpal's audio I/O; at runtime alsa-plugins-oss routes ALSA to FreeBSD's OSS sound(4)). FreeBSD's
-# install(1) has no -D, so directories are created first.
+# Build with bash, cargo and the dependencies in .github/workflows/freebsd.yml.
+# CPAL uses a Rust PulseAudio client on FreeBSD. Audio needs a reachable PulseAudio-compatible
+# server (see docs/releasing.md). FreeBSD's install(1) has no -D, so directories are created first.
 set -euo pipefail
 # shellcheck source=../env.sh
 . "$(dirname "${BASH_SOURCE[0]}")/../env.sh"
