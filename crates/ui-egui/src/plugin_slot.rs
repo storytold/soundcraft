@@ -97,6 +97,13 @@ impl SlotPanel {
     }
 
     /// Open the panel aimed at `slot`, or at none (an insert then goes on the selected track's first free slot).
+    /// The document was replaced: the slot aimed at belongs to the old session.
+    pub fn forget_target(&mut self) {
+        self.slot = None;
+        self.selected = None;
+        self.selected_preset = None;
+    }
+
     pub fn open(app: &mut SoundApp, slot: Option<(TrackId, usize)>) {
         let s = &mut app.plugin_slot;
         s.slot = slot;
@@ -151,7 +158,7 @@ fn sections(s: &SlotPanel, plugins: &[Plugin], recent: &[String], presets: &std:
         } else {
             presets.get(&p.id).into_iter().flatten().filter(|n| n.to_lowercase().contains(&needle)).cloned().collect()
         };
-        if needle.is_empty() || p.haystack.contains(&needle) || !matched.is_empty() {
+        if needle.is_empty() || p.matches(&needle) || !matched.is_empty() {
             kept.push((i, matched));
         }
     }
@@ -671,7 +678,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
                     app.plugin_browser.note =
                         crate::localized_format!("Insert {slot} is no longer empty: a pick goes on the selected track", slot = slot_letter(slot));
                 } else {
-                    app.plugin_browser.open_for(Target::Insert(track, slot));
+                    app.plugin_browser.open_for_empty(Target::Insert(track, slot));
                 }
             } else {
                 app.plugin_browser.target = None;

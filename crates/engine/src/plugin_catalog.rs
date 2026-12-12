@@ -124,6 +124,9 @@ pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry>
             path: None,
         })
         .collect();
+    if scan_clap || scan_vst3 {
+        guard_hosts();
+    }
     let clap = if scan_clap { soundcraft_clap_host::scan() } else { soundcraft_clap_host::cached().unwrap_or_default() };
     out.extend(clap.into_iter().map(|d| PluginEntry {
         id: d.id,
@@ -199,7 +202,7 @@ impl SavedMarks {
 
     /// Is the format switched on? Built-in plugins always are.
     pub fn format_on(&self, format: Format) -> bool {
-        !self.formats_off.contains(format.id())
+        format == Format::Builtin || !self.formats_off.contains(format.id())
     }
 
     /// The folders added for a format, in the order they sort.
@@ -287,8 +290,9 @@ pub struct PluginMarks {
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
     /// laid over the file's marks for the rest of the run.
     unsaved: Vec<(Mark, String, bool)>,
-    /// The recent list as this run has it, when the last insert couldn't be saved to the file.
-    unsaved_recent: Option<Vec<String>>,
+    /// The inserts this run couldn't save to the recent list, newest first: laid over the file's list, and merged
+    /// into it at the next save (only these, never a stale copy of the whole list).
+    unsaved_recent: Vec<String>,
     /// Counts the changes made through this engine (marks, settings, recent inserts, scans), so a window can tell
     /// that a command from elsewhere changed what it shows.
     changes: u64,
@@ -347,6 +351,10 @@ impl PluginMarks {
         }
         match bytes.and_then(|b| serde_json::from_slice::<SavedMarks>(&b).map_err(|e| e.to_string())) {
             Ok(marks) => {
+                // Another window or the CLI changed them: what this engine shows changed too.
+                if marks != self.disk {
+                    self.changes += 1;
+                }
                 (self.disk, self.content, self.readable) = (marks, content, true);
                 (None, true)
             }
@@ -380,9 +388,7 @@ impl PluginMarks {
         for change in &self.unsaved {
             marks.apply(change);
         }
-        if let Some(recent) = &self.unsaved_recent {
-            marks.recent.clone_from(recent);
-        }
+        merge_recent(&mut marks.recent, &self.unsaved_recent);
         marks
     }
 
@@ -408,29 +414,27 @@ impl PluginMarks {
 
     /// [`Self::saved`], for a call that could (`readable`) or could not read the folder.
     pub fn saved_as(&self, readable: bool) -> bool {
-        self.dir.is_some() && readable && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_none()
+        self.dir.is_some() && readable && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_empty()
     }
 
-    /// Puts a plugin first in the recent list and saves it, holding the lock file; when the file can't be written
-    /// the list still holds for this run, and the reason comes back.
+    /// Puts a plugin first in the recent list and saves it, holding the lock file but never waiting for it (an
+    /// insert doesn't wait on another window's save); when the file can't be written now the insert still holds for
+    /// this run, is saved with the next one, and the reason comes back.
     pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
         self.changes += 1;
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
-            let _lock = SaveLock::take(&dir)?;
-            if let (Some(note), _) = self.read(true, true) {
+            let _lock = SaveLock::try_take(&dir)?;
+            let (note, readable) = self.read(true, true);
+            if let Some(note) = note {
                 return Err(note);
             }
-            if !self.readable {
+            if !readable {
                 return Err(format!("{} is outside the folders this session may use", dir.display()));
             }
             let mut next = self.disk.clone();
             // Inserts this run couldn't save come first, as they did when made, then the file's.
-            if let Some(unsaved) = &self.unsaved_recent {
-                let mut recent = unsaved.clone();
-                recent.extend(next.recent.iter().filter(|r| !unsaved.contains(r)).cloned());
-                next.recent = recent;
-            }
+            merge_recent(&mut next.recent, &self.unsaved_recent);
             next.note_recent(id);
             self.write(&dir, next).map_err(|r| match r {
                 Refusal::NotSaved(why) => why,
@@ -438,11 +442,11 @@ impl PluginMarks {
             })
         })();
         match &saved {
-            Ok(()) => self.unsaved_recent = None,
+            Ok(()) => self.unsaved_recent.clear(),
             Err(_) => {
-                let mut now = self.current();
-                now.note_recent(id);
-                self.unsaved_recent = Some(now.recent);
+                self.unsaved_recent.retain(|r| r != id);
+                self.unsaved_recent.insert(0, id.to_string());
+                self.unsaved_recent.truncate(RECENT_CAP);
             }
         }
         saved
@@ -512,7 +516,8 @@ impl PluginMarks {
     /// off). When the file can't be written the changes still hold for this run, and the reason comes back.
     pub fn set_changes(&mut self, mark: Mark, changes: &[(String, bool)]) -> Result<(), String> {
         self.changes += 1;
-        self.unsaved.retain(|(m, i, _)| !(*m == mark && changes.iter().any(|(id, _)| id == i)));
+        let ids: std::collections::HashSet<&str> = changes.iter().map(|(id, _)| id.as_str()).collect();
+        self.unsaved.retain(|(m, i, _)| !(*m == mark && ids.contains(i.as_str())));
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::take(&dir)?;
@@ -616,7 +621,28 @@ struct SaveLock {
     _held: crate::io::FileLock,
 }
 
+/// Puts this run's unsaved inserts (newest first) ahead of `recent`, each once, within the cap.
+fn merge_recent(recent: &mut Vec<String>, unsaved: &[String]) {
+    if unsaved.is_empty() {
+        return;
+    }
+    let mut merged = unsaved.to_vec();
+    merged.extend(recent.iter().filter(|r| !unsaved.contains(r)).cloned());
+    merged.truncate(RECENT_CAP);
+    *recent = merged;
+}
+
 impl SaveLock {
+    /// The lock if it is free now, without waiting.
+    fn try_take(dir: &Path) -> Result<Self, String> {
+        crate::io::make_dir(dir).map_err(|e| e.to_string())?;
+        let path = dir.join(LOCK_FILE);
+        match crate::io::try_lock_file(&path).map_err(|e| e.to_string())? {
+            Some(held) => Ok(Self { _held: held }),
+            None => Err(format!("another save holds {}", path.display())),
+        }
+    }
+
     /// Tries for the lock until [`LOCK_WAIT`] runs out, waiting a little longer between tries.
     fn take(dir: &Path) -> Result<Self, String> {
         crate::io::make_dir(dir).map_err(|e| e.to_string())?;
@@ -636,11 +662,19 @@ impl SaveLock {
     }
 }
 
-/// Gives the CLAP and VST3 hosts the folders the user added. Nothing is scanned unless a host has scanned before
-/// (then a new folder is scanned and a removed one's plugins leave the list).
+/// Gives the CLAP and VST3 hosts the folders the user added. Nothing is scanned or loaded: the next scan reads them.
 pub fn sync_hosts(marks: &SavedMarks) {
+    guard_hosts();
     soundcraft_clap_host::set_search_dirs(marks.folders(Format::Clap));
     soundcraft_vst3_host::set_search_dirs(marks.folders(Format::Vst3));
+}
+
+/// Has the hosts' scans of the user's folders (and of each plugin file in them, links followed) take the automation
+/// roots in force on the scanning thread: an agent's scan never walks or loads one outside them. The standard plugin
+/// folders are fixed locations, not agent paths, and stay unchecked.
+pub fn guard_hosts() {
+    soundcraft_clap_host::set_user_path_check(|p| crate::file_access::check_read(p).is_ok());
+    soundcraft_vst3_host::set_user_path_check(|p| crate::file_access::check_read(p).is_ok());
 }
 
 /// How sure the catalog is of a plugin id.

@@ -140,6 +140,65 @@ fn rescanning_one_plugin_of_a_format_switched_off_is_refused() {
     let err = e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})).unwrap_err();
     assert!(err.to_string().contains("off"), "{err}");
     e.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
-    assert!(e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})).is_ok(), "with the format on it scans");
+    let v = e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})).expect("with the format on it scans");
+    assert!(v["scanned"].as_u64().unwrap_or(0) > 0 && v["failures"] == 0, "and reads the fixture: {v}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A folder that is scanned holds `junk.clap` (no plugin), so a scan that walks it reports that file as a failure.
+fn folder_with_junk(name: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sc-clap-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("junk.clap"), b"not a plugin").unwrap();
+    dir
+}
+
+fn walked(dir: &Path) -> bool {
+    soundcraft_clap_host::scan_failures().iter().any(|(p, _)| p.starts_with(dir))
+}
+
+/// Reading or setting marks never scans: a folder the settings name (saved by another window) is only read by the
+/// next scan, so commands that promise not to load plugins don't.
+#[test]
+fn marks_and_settings_commands_never_scan_the_saved_folders() {
+    install_fixture();
+    soundcraft_clap_host::scan();
+    let settings = std::env::temp_dir().join(format!("sc-clap-no-scan-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&settings);
+    std::fs::create_dir_all(&settings).unwrap();
+    let saved = folder_with_junk("no-scan");
+    let mut other = Engine::default();
+    other.set_settings_dir(&settings);
+    other.execute("plugins.set_format", &json!({"format": "clap", "on": false})).unwrap();
+    other.execute("plugins.add_folder", &json!({"format": "clap", "path": saved.display().to_string()})).unwrap();
+    other.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
+    let mut e = Engine::default();
+    e.set_settings_dir(&settings);
+    e.execute("plugins.settings", &json!({})).unwrap();
+    e.execute("plugins.set_favorite", &json!({"plugin": "clap:org.soundcraft.test.gain", "value": true})).unwrap();
+    assert!(!walked(&saved), "the saved folder isn't scanned by reading the marks");
+    let _ = std::fs::remove_dir_all(&saved);
+    let _ = std::fs::remove_dir_all(&settings);
+}
+
+/// An agent's scan doesn't walk a saved folder outside its roots, though the settings it may read name it.
+#[test]
+fn an_agents_scan_skips_saved_folders_outside_its_roots() {
+    install_fixture();
+    soundcraft_clap_host::scan();
+    let settings = std::env::temp_dir().join(format!("sc-clap-roots-settings-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&settings);
+    std::fs::create_dir_all(&settings).unwrap();
+    let outside = folder_with_junk("outside-roots");
+    let mut e = Engine::default();
+    e.set_settings_dir(&settings);
+    e.execute("plugins.set_format", &json!({"format": "clap", "on": false})).unwrap();
+    e.execute("plugins.add_folder", &json!({"format": "clap", "path": outside.display().to_string()})).unwrap();
+    e.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
+    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[settings.as_path()], &[settings.as_path()]).unwrap().unwrap();
+    soundcraft_engine::file_access::confine(Some(&roots), || e.execute("plugins.scan", &json!({"mode": "all"}))).unwrap();
+    assert!(!walked(&outside), "the folder outside the roots isn't walked");
+    let _ = std::fs::remove_dir_all(&outside);
+    let _ = std::fs::remove_dir_all(&settings);
 }

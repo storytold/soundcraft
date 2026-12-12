@@ -55,6 +55,12 @@ pub(crate) struct Plugin {
 }
 
 impl Plugin {
+    /// Whether a lower-cased search matches: name, maker or category, the category as shown in the interface language
+    /// too (which can change while the window is open).
+    pub(crate) fn matches(&self, needle: &str) -> bool {
+        self.haystack.contains(needle) || crate::localization::text(category_label(&self.category)).to_lowercase().contains(needle)
+    }
+
     fn from_value(v: &Value) -> Option<Self> {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         let id = v["id"].as_str()?.to_string();
@@ -154,6 +160,14 @@ pub struct PluginBrowser {
     /// The slot the browser was opened for: what is picked goes there rather than to the selected track's first free
     /// insert.
     pub target: Option<Target>,
+    /// The target was an empty slot when handed over (the slot panel's Full browser): a pick fills it only while it
+    /// is still empty, never replacing what an agent or the quick menu put there meanwhile.
+    pub(crate) empty_only: bool,
+    /// The engine's count of catalog changes when the list was last read: a command from elsewhere (an agent, the
+    /// quick menu) that moves it has the list read again.
+    changes_read: u64,
+    /// Opened on request while docked behind another tab: the dock brings it to the front once.
+    pub(crate) reveal: bool,
     /// The name typed for a preset being saved or renamed (and the preset being renamed).
     preset_name: String,
     renaming: Option<String>,
@@ -170,6 +184,7 @@ impl PluginBrowser {
     /// The browser was opened from a slot: what is picked goes into it, and the list follows the slot.
     pub fn open_for(&mut self, target: Target) {
         self.target = Some(target);
+        self.empty_only = false;
         if matches!(target, Target::Instrument(_)) {
             self.side = Side::Instruments;
         } else if matches!(self.side, Side::Instruments) {
@@ -181,7 +196,21 @@ impl PluginBrowser {
     /// The window was opened: read the list afresh and put the keyboard in the search field.
     pub fn opened(&mut self) {
         self.stale = true;
+        self.reveal = true;
         self.focus.anywhere();
+    }
+
+    /// Opened for an empty slot: what is picked fills it only while it is still empty.
+    pub fn open_for_empty(&mut self, target: Target) {
+        self.open_for(target);
+        self.empty_only = true;
+    }
+
+    /// The document was replaced: a slot aimed at belongs to the old session (the new one can reuse its track ids).
+    pub fn forget_targets(&mut self) {
+        self.target = None;
+        self.empty_only = false;
+        self.selected_preset = None;
     }
 
     /// How many times the window has read `plugins.list`.
@@ -312,6 +341,9 @@ fn drag_label(ctx: &egui::Context) {
 
 /// Read the plugins, the recent list and the user's preset names when the list went stale.
 pub(crate) fn refresh(app: &mut SoundApp) {
+    if app.engine.plugin_changes() != app.plugin_browser.changes_read {
+        app.plugin_browser.stale = true;
+    }
     if !app.plugin_browser.stale {
         return;
     }
@@ -342,6 +374,8 @@ pub(crate) fn refresh(app: &mut SoundApp) {
         }
     }
     let b = &mut app.plugin_browser;
+    // Counted after this read, so the read itself doesn't start another.
+    b.changes_read = app.engine.plugin_changes();
     b.plugins = Arc::new(plugins);
     b.recent = Arc::new(recent);
     b.presets = Arc::new(presets);
@@ -350,6 +384,10 @@ pub(crate) fn refresh(app: &mut SoundApp) {
 /// The names of the user's presets for a plugin, sorted; none where the app keeps no presets folder (the web build).
 fn user_presets(app: &SoundApp, plugin: &str) -> Vec<String> {
     let Some(dir) = crate::panels::preset_dir(app, plugin) else { return Vec::new() };
+    // Not a linked folder, nor one the automation roots in force leave out.
+    if crate::panels::preset_folder_ok(&dir, false).is_err() {
+        return Vec::new();
+    }
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .map(|rd| {
             rd.flatten()
@@ -388,7 +426,7 @@ fn lines(b: &PluginBrowser) -> Vec<Line> {
         } else {
             b.presets.get(&p.id).into_iter().flatten().filter(|n| n.to_lowercase().contains(&needle)).collect()
         };
-        if needle.is_empty() || p.haystack.contains(&needle) || !presets.is_empty() {
+        if needle.is_empty() || p.matches(&needle) || !presets.is_empty() {
             out.push(Line { plugin: i, preset: None });
             out.extend(presets.into_iter().map(|n| Line { plugin: i, preset: Some(n.clone()) }));
         }
@@ -425,6 +463,16 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         app.plugin_browser.note =
             crate::localization::text("Presets for instruments aren't supported yet: the engine applies presets to inserts only.").to_string();
         return false;
+    }
+    // Handed over as an empty slot: filled meanwhile, a pick would replace what is there now.
+    if let (Some(Target::Insert(t, slot)), false, true) = (app.plugin_browser.target, instrument, app.plugin_browser.empty_only) {
+        let filled = app.engine.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).is_some_and(Option::is_some);
+        if filled {
+            app.plugin_browser.note =
+                crate::localized_format!("{plugin} not inserted: insert {slot} is no longer empty", plugin = plugin.name, slot = slot_letter(slot));
+            app.ui.status.clone_from(&app.plugin_browser.note);
+            return false;
+        }
     }
     let command = if instrument { "mix.instrument" } else { "mix.insert" };
     let params = match (app.plugin_browser.target, instrument) {
@@ -470,6 +518,7 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
     app.plugin_browser.note = note;
     // The slot is filled: the next pick goes to the selected track again.
     app.plugin_browser.target = None;
+    app.plugin_browser.empty_only = false;
     // Recent changed.
     app.plugin_browser.stale = true;
     true
@@ -492,9 +541,17 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
         info.params.iter().map(|p| (p.id.to_string(), json!(p.default))).collect()
     } else {
         let dir = crate::panels::preset_dir(app, plugin).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
-        let text = std::fs::read_to_string(dir.join(format!("{name}.json"))).map_err(|e| e.to_string())?;
+        let file = crate::panels::preset_file(&dir, name, false).map_err(|e| e.to_string())?;
+        let text = std::fs::read_to_string(file).map_err(|e| e.to_string())?;
         let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
-        v.get("params").and_then(Value::as_object).cloned().unwrap_or_default()
+        // A file with no settings in it is not loaded as if it were (an empty settings object is).
+        let params =
+            v.get("params").and_then(Value::as_object).cloned().ok_or_else(|| crate::localization::text("the preset has no settings").to_string())?;
+        // Old presets may carry settings a built-in plugin no longer has: those are left out so the rest still apply.
+        match soundcraft_dsp::plugins().iter().find(|p| p.id == plugin) {
+            Some(info) => params.into_iter().filter(|(k, _)| info.params.iter().any(|pi| pi.id == k.as_str())).collect(),
+            None => params,
+        }
     };
     app.run("mix.insert_params", json!({"track": track.0, "slot": slot, "params": params, "preset": name}))
         .map(|_| ())
@@ -590,13 +647,15 @@ fn sidebar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens) {
         }
     }
     entries.push((None, crate::localization::text("Makers").to_string(), 0));
-    let mut makers: Vec<&str> = b.plugins.iter().filter(|p| !p.hidden && !p.vendor.is_empty()).map(|p| p.vendor.as_str()).collect();
-    makers.sort_by_cached_key(|m| m.to_lowercase());
-    makers.dedup();
-    for m in makers {
-        let side = Side::Maker(m.to_string());
-        let n = count(&side);
-        entries.push((Some(side), m.to_string(), n));
+    // Each maker's count in one pass over the catalog, not one pass per maker.
+    let mut makers: std::collections::BTreeMap<&str, usize> = std::collections::BTreeMap::new();
+    for p in b.plugins.iter().filter(|p| !p.hidden && !p.vendor.is_empty()) {
+        *makers.entry(p.vendor.as_str()).or_default() += 1;
+    }
+    let mut makers: Vec<(&str, usize)> = makers.into_iter().collect();
+    makers.sort_by_cached_key(|(m, _)| m.to_lowercase());
+    for (m, n) in makers {
+        entries.push((Some(Side::Maker(m.to_string())), m.to_string(), n));
     }
     entries.push((None, String::new(), 0));
     entries.push((Some(Side::Hidden), crate::localization::text("Hidden").to_string(), count(&Side::Hidden)));
@@ -738,108 +797,110 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
         asks.push(Ask::Select(l.plugin, l.preset.clone()));
     }
 
-    egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-list").auto_shrink([false, false]).show_rows(
-        ui,
-        ROW,
-        lines.len(),
-        |ui, range| {
-            ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
-            for i in range {
-                let l = &lines[i];
-                let p = &plugins[l.plugin];
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
-                // A plugin's line also drags out onto a slot or a track; a preset line only clicks.
-                let sense = if l.preset.is_none() { Sense::click_and_drag() } else { Sense::click() };
-                let resp = ui.interact(r, line_id(&p.id, l.preset.as_deref()), sense);
-                if l.preset.is_none() {
-                    resp.dnd_set_drag_payload(PluginDrag { plugin: p.id.clone(), name: p.name.clone(), instrument: p.instrument() });
-                }
-                if want == Some(i) {
-                    resp.request_focus();
-                    resp.scroll_to_me(None);
-                }
-                let on = Some(i) == selected_at;
-                let (fg, dim) = if on { (t.on_selection, t.on_selection) } else { (t.text, t.text_dim) };
-                if on {
-                    ui.painter().rect_filled(r, 0.0, t.accent);
-                } else if resp.hovered() {
-                    ui.painter().rect_filled(r, 0.0, t.button_hi);
-                }
-                ui.painter().hline(r.x_range(), r.max.y - 0.5, egui::Stroke::new(1.0, t.border));
-                if resp.has_focus() {
-                    ui.painter().rect_stroke(
-                        r.shrink(1.0),
-                        2.0,
-                        egui::Stroke::new(1.5, if on { t.on_selection } else { t.accent }),
-                        egui::StrokeKind::Inside,
-                    );
-                }
-                let painter = ui.painter().with_clip_rect(r);
-                let star = Rect::from_center_size(pos2(r.min.x + STAR / 2.0, r.center().y), vec2(STAR, ROW));
-                if l.preset.is_none() {
-                    let colour = if p.favorite && !on { t.meter_yellow } else { dim };
-                    painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(14.0), colour);
-                }
-                let swatch = Rect::from_center_size(pos2(name_x + 5.0, r.center().y), vec2(10.0, 10.0));
-                painter.rect_filled(swatch, 2.0, tint(t, &p.category));
-                let name_clip = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(maker_x - 8.0, r.max.y)));
-                let name_rect = name_clip.text(pos2(swatch.max.x + 8.0, r.center().y), egui::Align2::LEFT_CENTER, &p.name, bold(12.0), fg);
-                if let Some(preset) = &l.preset {
-                    let sub = crate::localized_format!("· preset: {preset}", preset = preset);
-                    name_clip.text(pos2(name_rect.max.x + 8.0, r.center().y), egui::Align2::LEFT_CENTER, sub, regular(11.5), dim);
-                }
-                if with_maker {
-                    ui.painter().with_clip_rect(Rect::from_min_max(pos2(maker_x, r.min.y), pos2(format_x - 6.0, r.max.y))).text(
-                        pos2(maker_x, r.center().y),
-                        egui::Align2::LEFT_CENTER,
-                        &p.vendor,
-                        regular(12.0),
-                        fg,
-                    );
-                }
-                painter.text(
-                    pos2(format_x, r.center().y),
+    // Rows touch: the spacing `show_rows` measures with is the one they are drawn with.
+    ui.spacing_mut().item_spacing.y = 0.0;
+    let mut area = egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-list").auto_shrink([false, false]);
+    if let Some(i) = want {
+        // The line the keyboard goes to may be scrolled away, where `show_rows` wouldn't draw it to take the focus.
+        area = area.vertical_scroll_offset(i as f32 * ROW);
+    }
+    area.show_rows(ui, ROW, lines.len(), |ui, range| {
+        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        for i in range {
+            let l = &lines[i];
+            let p = &plugins[l.plugin];
+            let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), ROW), Sense::hover());
+            // A plugin's line also drags out onto a slot or a track; a preset line only clicks.
+            let sense = if l.preset.is_none() { Sense::click_and_drag() } else { Sense::click() };
+            let resp = ui.interact(r, line_id(&p.id, l.preset.as_deref()), sense);
+            if l.preset.is_none() {
+                resp.dnd_set_drag_payload(PluginDrag { plugin: p.id.clone(), name: p.name.clone(), instrument: p.instrument() });
+            }
+            if want == Some(i) {
+                resp.request_focus();
+                resp.scroll_to_me(None);
+            }
+            let on = Some(i) == selected_at;
+            let (fg, dim) = if on { (t.on_selection, t.on_selection) } else { (t.text, t.text_dim) };
+            if on {
+                ui.painter().rect_filled(r, 0.0, t.accent);
+            } else if resp.hovered() {
+                ui.painter().rect_filled(r, 0.0, t.button_hi);
+            }
+            ui.painter().hline(r.x_range(), r.max.y - 0.5, egui::Stroke::new(1.0, t.border));
+            if resp.has_focus() {
+                ui.painter().rect_stroke(
+                    r.shrink(1.0),
+                    2.0,
+                    egui::Stroke::new(1.5, if on { t.on_selection } else { t.accent }),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let painter = ui.painter().with_clip_rect(r);
+            let star = Rect::from_center_size(pos2(r.min.x + STAR / 2.0, r.center().y), vec2(STAR, ROW));
+            if l.preset.is_none() {
+                let colour = if p.favorite && !on { t.meter_yellow } else { dim };
+                painter.text(star.center(), egui::Align2::CENTER_CENTER, if p.favorite { "★" } else { "☆" }, regular(14.0), colour);
+            }
+            let swatch = Rect::from_center_size(pos2(name_x + 5.0, r.center().y), vec2(10.0, 10.0));
+            painter.rect_filled(swatch, 2.0, tint(t, &p.category));
+            let name_clip = ui.painter().with_clip_rect(Rect::from_min_max(r.min, pos2(maker_x - 8.0, r.max.y)));
+            let name_rect = name_clip.text(pos2(swatch.max.x + 8.0, r.center().y), egui::Align2::LEFT_CENTER, &p.name, bold(12.0), fg);
+            if let Some(preset) = &l.preset {
+                let sub = crate::localized_format!("· preset: {preset}", preset = preset);
+                name_clip.text(pos2(name_rect.max.x + 8.0, r.center().y), egui::Align2::LEFT_CENTER, sub, regular(11.5), dim);
+            }
+            if with_maker {
+                ui.painter().with_clip_rect(Rect::from_min_max(pos2(maker_x, r.min.y), pos2(format_x - 6.0, r.max.y))).text(
+                    pos2(maker_x, r.center().y),
                     egui::Align2::LEFT_CENTER,
-                    crate::localization::text(format_label(&p.format)).to_uppercase(),
-                    bold(10.5),
+                    &p.vendor,
+                    regular(12.0),
                     fg,
                 );
-                let spoken = match &l.preset {
-                    Some(preset) => {
-                        crate::localized_format!("{plugin} preset {preset}, {details}", plugin = p.name, preset = preset, details = p.details())
-                    }
-                    None if p.favorite => crate::localized_format!("{plugin}, {details}, favorite", plugin = p.name, details = p.details()),
-                    None => crate::localized_format!("{plugin}, {details}", plugin = p.name, details = p.details()),
-                };
-                resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, &spoken));
-                // The star is its own click target on plugin lines.
-                let star_hit = l.preset.is_none() && resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| star.contains(pos));
-                if star_hit {
-                    asks.push(Ask::Mark(l.plugin, "plugins.set_favorite"));
-                } else if resp.double_clicked() {
-                    asks.push(Ask::Insert(l.plugin, l.preset.clone()));
-                } else if resp.clicked() {
-                    asks.push(Ask::Select(l.plugin, l.preset.clone()));
-                }
-                resp.context_menu(|ui| {
-                    if ui.button(crate::localization::text("Insert")).clicked() {
-                        asks.push(Ask::Insert(l.plugin, l.preset.clone()));
-                        ui.close();
-                    }
-                    let fav = if p.favorite { "Remove from Favorites" } else { "Add to Favorites" };
-                    if ui.button(crate::localization::text(fav)).clicked() {
-                        asks.push(Ask::Mark(l.plugin, "plugins.set_favorite"));
-                        ui.close();
-                    }
-                    let hide = if p.hidden { "Show" } else { "Hide" };
-                    if ui.button(crate::localization::text(hide)).clicked() {
-                        asks.push(Ask::Mark(l.plugin, "plugins.set_hidden"));
-                        ui.close();
-                    }
-                });
             }
-        },
-    );
+            painter.text(
+                pos2(format_x, r.center().y),
+                egui::Align2::LEFT_CENTER,
+                crate::localization::text(format_label(&p.format)).to_uppercase(),
+                bold(10.5),
+                fg,
+            );
+            let spoken = match &l.preset {
+                Some(preset) => {
+                    crate::localized_format!("{plugin} preset {preset}, {details}", plugin = p.name, preset = preset, details = p.details())
+                }
+                None if p.favorite => crate::localized_format!("{plugin}, {details}, favorite", plugin = p.name, details = p.details()),
+                None => crate::localized_format!("{plugin}, {details}", plugin = p.name, details = p.details()),
+            };
+            resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, on, &spoken));
+            // The star is its own click target on plugin lines.
+            let star_hit = l.preset.is_none() && resp.clicked() && resp.interact_pointer_pos().is_some_and(|pos| star.contains(pos));
+            if star_hit {
+                asks.push(Ask::Mark(l.plugin, "plugins.set_favorite"));
+            } else if resp.double_clicked() {
+                asks.push(Ask::Insert(l.plugin, l.preset.clone()));
+            } else if resp.clicked() {
+                asks.push(Ask::Select(l.plugin, l.preset.clone()));
+            }
+            resp.context_menu(|ui| {
+                if ui.button(crate::localization::text("Insert")).clicked() {
+                    asks.push(Ask::Insert(l.plugin, l.preset.clone()));
+                    ui.close();
+                }
+                let fav = if p.favorite { "Remove from Favorites" } else { "Add to Favorites" };
+                if ui.button(crate::localization::text(fav)).clicked() {
+                    asks.push(Ask::Mark(l.plugin, "plugins.set_favorite"));
+                    ui.close();
+                }
+                let hide = if p.hidden { "Show" } else { "Hide" };
+                if ui.button(crate::localization::text(hide)).clicked() {
+                    asks.push(Ask::Mark(l.plugin, "plugins.set_hidden"));
+                    ui.close();
+                }
+            });
+        }
+    });
 }
 
 /// The right pane: the selected plugin's tile, details, Insert and favorite buttons, and its presets.
@@ -1016,11 +1077,12 @@ fn act(app: &mut SoundApp, ask: Ask) {
             let to = soundcraft_engine::io::sanitize_name(&to);
             let done =
                 crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("no presets folder").to_string()).and_then(|dir| {
+                    let source = crate::panels::preset_file(&dir, &from, true).map_err(|e| e.to_string())?;
                     let target = dir.join(format!("{to}.json"));
-                    if target.exists() {
+                    if std::fs::symlink_metadata(&target).is_ok() {
                         return Err(crate::localized_format!("{preset} already exists", preset = to));
                     }
-                    std::fs::rename(dir.join(format!("{from}.json")), target).map_err(|e| e.to_string())
+                    std::fs::rename(source, target).map_err(|e| e.to_string())
                 });
             app.plugin_browser.note = match &done {
                 Ok(()) => crate::localized_format!("{from} renamed to {to}", from = from, to = to),
@@ -1038,12 +1100,14 @@ fn act(app: &mut SoundApp, ask: Ask) {
             let Some(p) = plugins.get(i) else { return };
             let done = crate::panels::preset_dir(app, &p.id)
                 .ok_or_else(|| crate::localization::text("no presets folder").to_string())
-                .and_then(|dir| std::fs::remove_file(dir.join(format!("{name}.json"))).map_err(|e| e.to_string()));
-            app.plugin_browser.note = match done {
+                .and_then(|dir| crate::panels::preset_file(&dir, &name, true).map_err(|e| e.to_string()))
+                .and_then(|file| std::fs::remove_file(file).map_err(|e| e.to_string()));
+            app.plugin_browser.note = match &done {
                 Ok(()) => crate::localized_format!("{preset} deleted", preset = name),
                 Err(e) => crate::localized_format!("Could not delete the preset: {e}", e = e),
             };
-            if app.plugin_browser.selected_preset.as_deref() == Some(name.as_str()) {
+            // Only a preset that is gone leaves the selection: one that couldn't be deleted is still what Insert applies.
+            if done.is_ok() && app.plugin_browser.selected_preset.as_deref() == Some(name.as_str()) {
                 app.plugin_browser.selected_preset = None;
             }
             app.plugin_browser.renaming = None;
