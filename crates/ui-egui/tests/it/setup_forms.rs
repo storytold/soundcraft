@@ -242,3 +242,31 @@ fn escape_closes_new_session_and_keeps_the_open_session() {
     let s = h.state().engine.session();
     assert_eq!((s.name.as_str(), s.tracks.len()), (name.as_str(), tracks), "the open session is untouched");
 }
+
+#[test]
+fn opening_a_setup_form_again_while_it_is_open_keeps_it_open_with_its_edits() {
+    for (cmd, path, name, title) in [
+        ("setup.session", "Setup > Session", "session", "Session Setup"),
+        ("file.score_setup", "File > Score Setup...", "score_setup", "Score Setup"),
+        ("session.new", "File > New Session...", "new_session", "New Session"),
+    ] {
+        let mut h = harness(|app| menus::invoke_menu(app, cmd, path));
+        let typed = matches!(h.state().dialogs.open, Some(Dialog::ScoreSetup { .. } | Dialog::NewSession { .. }));
+        if typed {
+            type_over(&mut h, "Kept");
+        }
+        menus::invoke_menu(h.state_mut(), cmd, path);
+        h.run_steps(6);
+        assert_eq!(h.state().dialogs.open_name(), Some(name), "{title} is still open after it was opened again");
+        assert!(h.state().framework_dialogs.open_dialogs().iter().any(|d| d.key.as_deref() == Some(cmd)), "{title} is still on the dialog host");
+        assert!(!names_under(&h, title).is_empty(), "{title} is still drawn");
+        if typed {
+            let kept = match &h.state().dialogs.open {
+                Some(Dialog::ScoreSetup { title, .. }) => title.clone(),
+                Some(Dialog::NewSession { name, .. }) => name.clone(),
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(kept, "Kept", "{title} kept what was typed");
+        }
+    }
+}

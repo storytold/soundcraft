@@ -28,7 +28,7 @@ pub mod new_tracks;
 pub mod ops_windows;
 pub(super) mod recent;
 pub mod recovery;
-mod setup_forms;
+pub(crate) mod setup_forms;
 pub mod spot;
 mod value_forms;
 use value_forms::HiddenWhen as _;
@@ -572,8 +572,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     // setup forms run on the app's dialog host.
     let shared = value_forms::handles(&d) || setup_forms::handles(&d);
     if shared {
-        let outcome =
-            if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title, first_frame) } else { value_forms::show(ui, &mut d, &title) };
+        let outcome = if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title) } else { value_forms::show(ui, &mut d, &title) };
         match outcome {
             value_forms::Outcome::Open => {}
             value_forms::Outcome::Cancelled => keep = false,

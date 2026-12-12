@@ -11,9 +11,9 @@ use craft_ui::dialog::{DialogId, DialogResult};
 use craft_ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDialog, Param, ParamDialog, ParamKind};
 use serde_json::{Value, json};
 
-/// The setup form open on the dialog host, by its host id.
+/// The setup form open on the dialog host: its host id and its command, the key it was opened with.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct Hosted(DialogId);
+pub(crate) struct Hosted(DialogId, &'static str);
 
 /// Whether `d` is shown here rather than in `dialogs::show`'s own window.
 pub(super) fn handles(d: &Dialog) -> bool {
@@ -163,39 +163,48 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str) -> HostedParamDialog {
     .modeless()
 }
 
-/// One pass of the setup form `d`, titled `title`: opens it on the host on its `first_frame`, copies the host's fields
-/// into `d`, and reports OK or Cancel once the host has them.
-pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, title: &str, first_frame: bool) -> Outcome {
-    let Some(Hosted(id)) = app.dialogs.hosted.filter(|_| !first_frame) else {
-        // A form set in place of another (or of itself) opens afresh with the values `d` holds.
-        if let Some(Hosted(old)) = app.dialogs.hosted.take() {
-            app.framework_dialogs.close_by_id(old);
-        }
-        app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(hosted(ctx, d, title))));
-        return Outcome::Open;
-    };
-    // The host keeps a finished form's answer, off its stack, until it is taken.
-    match app.framework_dialogs.take_by_id::<HostedParamDialog>(id) {
-        Some(DialogResult::Ok(result)) => {
-            app.dialogs.hosted = None;
-            store(d, &result.fields);
-            action(d).map_or(Outcome::Cancelled, |(cmd, params)| Outcome::Accepted(cmd, params))
-        }
-        Some(_) => {
-            app.dialogs.hosted = None;
-            Outcome::Cancelled
-        }
-        None => match app.framework_dialogs.get_by_id::<HostedParamDialog>(id) {
-            Some(form) => {
+/// One pass of the setup form `d`, titled `title`: opens it on the host when it is not open there yet, and copies the
+/// host's fields into `d`. The host's OK or Cancel is applied by [`finish`], in the same pass, once the host has run.
+pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, title: &str) -> Outcome {
+    let key = command(d);
+    let open = app.dialogs.hosted.filter(|h| app.framework_dialogs.get_by_id::<HostedParamDialog>(h.0).is_some());
+    match open {
+        // Already open, opened again from a menu or set in its own place: it stays as it is, with its edits. Opening it
+        // anew would replace it under the same host id, which a close of the old one would then cancel.
+        Some(Hosted(id, open_key)) if open_key == key => {
+            if let Some(form) = app.framework_dialogs.get_by_id::<HostedParamDialog>(id) {
                 store(d, form.fields());
-                Outcome::Open
             }
-            // A host client closed it without an answer.
-            None => {
-                app.dialogs.hosted = None;
-                Outcome::Cancelled
+        }
+        // Another setup form took its place: close that one (its own host id), and open this one.
+        _ => {
+            if let Some(Hosted(old, _)) = app.dialogs.hosted.take() {
+                app.framework_dialogs.close_by_id(old);
             }
-        },
+            app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(hosted(ctx, d, title)), key));
+        }
+    }
+    Outcome::Open
+}
+
+/// Applies the answer the host has for the open setup form, right after the host ran, so OK's command runs in the pass
+/// that pressed it: a control client that sent Enter reads the applied values in its next query.
+pub(crate) fn finish(app: &mut SoundApp) {
+    let Some(Hosted(id, _)) = app.dialogs.hosted else { return };
+    let answer = match app.framework_dialogs.take_by_id::<HostedParamDialog>(id) {
+        Some(answer) => Some(answer),
+        // A host client closed it without an answer.
+        None if app.framework_dialogs.get_by_id::<HostedParamDialog>(id).is_none() => None,
+        None => return,
+    };
+    app.dialogs.hosted = None;
+    let Some(mut d) = app.dialogs.open.take_if(|d| handles(d)) else { return };
+    let Some(DialogResult::Ok(result)) = answer else { return };
+    store(&mut d, &result.fields);
+    if let Some((cmd, params)) = action(&d)
+        && let Err(e) = super::run_then(app, &cmd, params)
+    {
+        app.ui.status = e;
     }
 }
 
@@ -204,7 +213,7 @@ pub(super) fn close_stale(app: &mut SoundApp) {
     if app.dialogs.open.as_ref().is_some_and(handles) {
         return;
     }
-    if let Some(Hosted(id)) = app.dialogs.hosted.take() {
+    if let Some(Hosted(id, _)) = app.dialogs.hosted.take() {
         app.framework_dialogs.close_by_id(id);
     }
 }
