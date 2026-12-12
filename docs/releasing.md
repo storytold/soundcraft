@@ -160,7 +160,11 @@ Debian's zsh reads instead.
 - **Flatpak**: the `flatpak` job runs `packaging/linux/flatpak-bundle.sh` on the Linux job's
   tarball (no Rust build) with `flatpak/ai.storyteller.soundcraft.bundle.yml`, then installs the
   bundle and runs `soundcraft-cli --version` in the sandbox. Install with
-  `flatpak install --user soundcraft-<v>-linux-<arch>.flatpak`. Both manifests use the freedesktop
+  `flatpak install --user soundcraft-<v>-linux-<arch>.flatpak`. A bundle can't give its origin
+  the ArtCraft OCI signature lookaside, so a stable bundle installed by hand fails its first update
+  with `no valid signatures` until it is set once (the Launcher does this itself):
+  `flatpak remote-modify --user --signature-lookaside=https://getartcraft.com/signatures "$(flatpak info --user --show-origin ai.storyteller.soundcraft)"`.
+  Both manifests use the freedesktop
   25.08 runtime with Wayland/X11, `dri`, PulseAudio and `xdg-music`; other files go through the
   portals. For the VST3 and CLAP hosts they grant `~/.vst3` and `~/.clap` read-only and mount
   Flathub's `org.freedesktop.LinuxAudio.Plugins` extensions (pointed to by `VST3_PATH` and
