@@ -55,6 +55,11 @@ pub(super) fn fade_curve_drag_value(fade: soundcraft_model::Fade, anchor: (f32, 
     fade.curvature_for_midpoint_gain(anchor.1 + (anchor.0 - y) / height.max(1.0))
 }
 
+fn drag_track_at(rows: &[(u64, [f32; 4])], y: f32) -> Option<TrackId> {
+    let gap = |r: &[f32; 4]| (r[1] - y).max(y - r[3]).max(0.0);
+    rows.iter().min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1))).map(|(id, _)| TrackId(*id))
+}
+
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -67,7 +72,8 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(p) = p {
             super::gain_line::drive(app, &s, tl, p, sample_at(&s, tl, p.x).max(0));
         }
-        finish_drag(app, &s, tl, p);
+        let primary_released = ctx.input(|i| i.pointer.button_released(egui::PointerButton::Primary));
+        finish_drag(app, &s, tl, p, primary_released);
         return;
     }
     let Some(p) = p else { return };
@@ -77,8 +83,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
     let rows = &app.edit_layout.rows;
-    let gap = |r: &[f32; 4]| (r[1] - inside.y).max(inside.y - r[3]).max(0.0);
-    let to_track = rows.iter().min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1))).map(|(i, _)| TrackId(*i));
+    let to_track = drag_track_at(rows, inside.y);
     let mut invalid_fade = false;
     match &mut app.gesture {
         Some(Gesture::Select { track, tracks, .. }) => {
@@ -186,9 +191,14 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
+fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>, primary_released: bool) {
     match app.gesture.take() {
-        Some(Gesture::MoveClips(drag)) => drop_clips(app, &drag.plan, drag.delta, drag.from, drag.to),
+        Some(Gesture::MoveClips(drag)) => {
+            let released_on_target = drag.plan.dest.is_none()
+                && primary_released
+                && p.and_then(|p| drag_track_at(&app.edit_layout.rows, p.y.clamp(tl.min.y, tl.max.y))) == Some(drag.to);
+            drop_clips(app, &drag.plan, drag.delta, drag.from, drag.to, released_on_target);
+        }
         Some(Gesture::Fade { clip, fade_in, to, .. }) => {
             let to = p.map_or(to, |p| sample_at(s, tl, p.x).max(0));
             if let Some(fade) = s.find_clip(clip).and_then(|(_, c)| fade_drag_preview(c, fade_in, to)) {
@@ -254,6 +264,7 @@ pub(super) fn trim_drag_snap(s: &Session, clip: ClipId, at: Samples, start: bool
 /// The resolved clip move shared by the held gesture, its ghost and the drop.
 #[derive(Debug)]
 pub(super) struct DragPlan {
+    revision: u64,
     pub(super) dest: Option<Vec<(TrackId, TrackId)>>,
     pub(super) groups: Vec<(TrackId, Samples, Vec<Samples>)>,
     pub(super) moving: Vec<MovingClip>,
@@ -344,7 +355,7 @@ fn drag_plan(
     let moving_ids = moving.iter().map(|c| c.id).collect();
     let mine: Vec<&Clip> = s.track(from).map(|t| t.clips().iter().filter(movable).collect()).unwrap_or_default();
     let grabbed = mine.iter().rev().find(|c| c.range().contains(grab_at)).or_else(|| mine.iter().min_by_key(|c| c.start)).map(|c| (*c).clone());
-    let plan = Arc::new(DragPlan { dest, groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, moving_ids, grabbed });
+    let plan = Arc::new(DragPlan { revision, dest, groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, moving_ids, grabbed });
     ctx.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&plan))));
     plan
 }
@@ -381,12 +392,19 @@ fn grabbed_first(s: &Session, clips: &[ClipId], from: TrackId) -> Vec<ClipId> {
     v
 }
 
-fn drop_clips(app: &mut SoundApp, plan: &DragPlan, delta: Samples, from: TrackId, to: TrackId) {
+fn drop_clips(app: &mut SoundApp, plan: &DragPlan, delta: Samples, from: TrackId, to: TrackId, released_on_target: bool) {
     let s = app.engine.session();
     // Treat a structural change as a cancelled drag. The engine skips missing or locked
     // clips, so letting this command run on an invalid plan could move only part of it.
     // Group membership does not matter here: the ghost already showed the resolved IDs.
-    let Some(dest) = &plan.dest else { return };
+    let Some(dest) = &plan.dest else {
+        // Report only a release on the same held, still-current invalid destination.
+        if released_on_target && plan.revision == app.engine.revision && plan.grabbed.is_some() && s.track(to).is_some_and(|t| ops::shown(s, t)) {
+            let error = soundcraft_engine::cmd::bad("edit.move_clips", ops::INVALID_CLIP_DESTINATION);
+            let _ = app.report_command_error("edit.move_clips", &error);
+        }
+        return;
+    };
     let ids = plan.clips.iter().copied().collect();
     if plan.mode != s.edit.edit_mode
         || !movable_clips(s, &ids).eq(plan.moving.iter().copied())

@@ -859,6 +859,7 @@ fn grouped_grabber_cancels_the_whole_preview_if_a_companion_locks_before_release
     assert!(h.state().gesture.is_none());
     assert_eq!(clip_starts(&h, clips), baseline);
     assert_eq!(h.state().engine.undo_history().len(), history, "no partial Move Clips step");
+    assert!(h.state().ui.status.is_empty(), "a structural cancellation stays silent");
 }
 
 #[test]
@@ -869,13 +870,124 @@ fn grouped_grabber_cross_track_move_still_leaves_the_companion() {
     let target = row_ids(&h)[2];
     let grab = grouped_grab_point(&h);
     let to = pos2(grab.x + 200.0, row(&h, 2).center().y);
+    let history = h.state().engine.undo_history().len();
     quick_drag(&mut h, grab, to);
+    assert!(h.state().ui.status.is_empty());
+    assert_eq!(h.state().engine.undo_history().len(), history + 1);
     let (landed_track, clip) = h.state().engine.session().find_clip(a).unwrap();
     assert_eq!(landed_track, target);
     assert!(clip.start > baseline[0]);
     assert_eq!(clip_starts(&h, clips)[1..], baseline[1..]);
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(clip_starts(&h, clips), baseline);
+}
+
+#[test]
+fn grabber_reports_an_incompatible_or_out_of_range_drop_without_editing() {
+    use crate::localization::Language;
+    use soundcraft_model::{ChannelFormat, FileFormat, Source, SourceId};
+
+    for (selected_pair, language, expected) in [
+        (
+            false,
+            Language::English,
+            "bad parameters for `edit.move_clips`: the clips can't land there: past the last track, or on a track that can't hold them",
+        ),
+        (
+            true,
+            Language::Spanish,
+            concat!(
+                "parámetros no válidos para `edit.move_clips`: los clips no pueden ir ahí: ",
+                "más allá de la última pista o en una pista que no puede contenerlos",
+            ),
+        ),
+    ] {
+        let mut s = Session::default();
+        let first = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("First"));
+        let midi = s.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("MIDI"));
+        let second = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Second"));
+        let last = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Last"));
+        let source = SourceId(s.alloc());
+        s.sources.push(Source {
+            id: source,
+            name: "Synthetic".into(),
+            path: "synthetic.wav".into(),
+            channels: 1,
+            frames: 144_000,
+            sample_rate: 48_000,
+            format: FileFormat::Wav,
+            time_reference: 0,
+            unsaved: false,
+        });
+        let clips = [first, second].map(|track| {
+            let id = s.new_clip_id();
+            s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "Clip", source, 0, 40_000, 32_000));
+            id
+        });
+        let mut engine = soundcraft_engine::Engine::new(s);
+        engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+        engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+        engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+        if selected_pair {
+            engine.execute("edit.select", &json!({"clips": [clips[0].0, clips[1].0]})).unwrap();
+        }
+        let mut h = harness_with(engine);
+        h.state_mut().ui.language = language;
+
+        // Moving First to Last with both clips selected would put Second past the end.
+        let target = if selected_pair { last } else { midi };
+        let row_for = |id| row(&h, row_ids(&h).iter().position(|track| *track == id).unwrap());
+        let from = pos2(clip_x(&h, 56_000), row_for(first).center().y);
+        let to = pos2(from.x + 80.0, row_for(target).center().y);
+        let different_target = pos2(to.x, row_for(second).center().y);
+        hold_drag(&mut h, from, to);
+        assert!(matches!(&h.state().gesture, Some(Gesture::MoveClips(drag)) if drag.plan.dest.is_none()));
+        assert!(h.state().ui.status.is_empty(), "hover alone does not report an error");
+        let before = h.state().engine.session_arc();
+        let history = h.state().engine.undo_history().len();
+        h.drop_at(to);
+        h.step();
+        assert!(h.state().gesture.is_none());
+        assert_eq!(h.state().ui.status, expected);
+        assert!(Arc::ptr_eq(&before, &h.state().engine.session_arc()), "an invalid release makes no document edit");
+        assert_eq!(h.state().engine.undo_history().len(), history);
+
+        if !selected_pair {
+            h.state_mut().ui.status.clear();
+            hold_drag(&mut h, from, to);
+            assert!(matches!(&h.state().gesture, Some(Gesture::MoveClips(drag)) if drag.plan.dest.is_none()));
+            // Release directly on another row, with no held-pointer frame there.
+            h.event(egui::Event::PointerButton {
+                pos: different_target,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            h.step();
+            assert!(h.state().gesture.is_none());
+            assert!(h.state().ui.status.is_empty(), "the rejected preview was for a different track");
+            assert!(Arc::ptr_eq(&before, &h.state().engine.session_arc()));
+            assert_eq!(h.state().engine.undo_history().len(), history);
+        }
+    }
+}
+
+#[test]
+fn grabber_returned_to_its_start_releases_without_status_or_undo() {
+    let (mut h, clips, _) = grouped_grabber();
+    let start = grouped_grab_point(&h);
+    let baseline = clip_starts(&h, clips);
+    let history = h.state().engine.undo_history().len();
+    hold_drag(&mut h, start, start + vec2(80.0, 0.0));
+    h.hover_at(start);
+    h.step();
+    assert!(matches!(&h.state().gesture, Some(Gesture::MoveClips(drag)) if drag.delta == 0 && drag.plan.dest.is_some()));
+    h.drop_at(start);
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert!(h.state().ui.status.is_empty());
+    assert_eq!(clip_starts(&h, clips), baseline);
+    assert_eq!(h.state().engine.undo_history().len(), history);
 }
 
 #[test]
