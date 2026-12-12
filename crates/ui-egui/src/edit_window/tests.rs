@@ -65,12 +65,12 @@ fn repeated_track_controls_are_named_and_valued_per_track() {
         let mode_label = format!("Automation mode for {name}");
         let mode = h.query_by_role_and_label(Role::ComboBox, &mode_label).unwrap_or_else(|| panic!("missing mix automation mode for {name}"));
         assert_eq!(mode.value().as_deref(), Some("auto read"), "mix automation value for {name}");
-        for label in ["Input", "Output", "Group", "Record enable", "Input monitoring", "Solo", "Mute", "Insert A", "Send A"] {
+        for label in ["Input", "Output", "Group", "Record enable", "Input monitoring", "Solo", "Mute", "Insert A", "a, Send A"] {
             assert!(h.query_by_label(&format!("{label} for {name}")).is_some(), "missing mix {label} for {name}");
         }
     }
     // A used send's level is another per-track control; it must name its track too.
-    assert!(h.query_by_label("Send A level for Snare").is_some(), "missing mix send A level for Snare");
+    assert!(h.query_by_label_contains(", Send A level for Snare").is_some(), "missing mix send A level for Snare");
 }
 
 /// Every track's comments editor carries its own name, so label queries and screen readers can
@@ -670,6 +670,165 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     quick_drag(&mut h, grab, grab + vec2(40.0, 0.0));
     let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
     assert_eq!(after.start - clip.start, by, "the clip trails the pointer");
+}
+
+fn grouped_grabber() -> (Harness<'static, SoundApp>, [ClipId; 6], u64) {
+    use soundcraft_model::ChannelFormat;
+    let mut session = Session::default();
+    let target = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Target"));
+    let member = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Member"));
+    let other = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Other"));
+    let locked = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Locked"));
+    let hidden = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Hidden"));
+    let mut add_clip = |track, at, len| {
+        let id = session.new_clip_id();
+        let clip = Clip::midi(id, "Notes", at, len, soundcraft_midi::Sequence::default());
+        session.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        id
+    };
+    let a = add_clip(target, 40_000, 32_000);
+    let b = add_clip(member, 42_000, 28_000);
+    let later = add_clip(member, 110_000, 12_000);
+    let c = add_clip(other, 40_000, 32_000);
+    let d = add_clip(locked, 40_000, 32_000);
+    let e = add_clip(hidden, 40_000, 32_000);
+    session.find_clip_mut(d).unwrap().edit_locked = true;
+    session.track_mut(hidden).unwrap().hidden = true;
+    let mut engine = soundcraft_engine::Engine::new(session);
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
+    engine.execute("view.zoom_set", &json!({"samples_per_px": 200})).unwrap();
+    let group = engine
+        .execute("track.group", &json!({"tracks": [target.0, member.0, locked.0, hidden.0], "name": "Pair", "edit": true, "mix": false}))
+        .unwrap()["group"]
+        .as_u64()
+        .unwrap();
+    (harness_with(engine), [a, b, later, c, d, e], group)
+}
+
+fn clip_starts<const N: usize>(h: &Harness<SoundApp>, clips: [ClipId; N]) -> [Samples; N] {
+    clips.map(|id| h.state().engine.session().find_clip(id).unwrap().1.start)
+}
+
+fn grouped_grab_point(h: &Harness<SoundApp>) -> Pos2 {
+    pos2(x_of(h.state().engine.session(), timeline(h), 56_000), row(h, 0).center().y)
+}
+
+fn group_is_active(h: &Harness<SoundApp>, group: u64) -> bool {
+    h.state().engine.session().groups.iter().find(|g| g.id.0 == group).unwrap().active
+}
+
+#[test]
+fn grabber_moves_the_in_range_edit_group_companion_and_undoes_the_pair() {
+    let (mut h, clips, group) = grouped_grabber();
+    let [a, _, _, c, _, _] = clips;
+    let target = row_ids(&h)[0];
+    let baseline = clip_starts(&h, clips);
+    for (active, selection, moves) in [
+        (true, vec![], [true, true, false, false, false, false]),
+        (false, vec![], [true, false, false, false, false, false]),
+        (true, vec![a.0], [true, false, false, false, false, false]),
+        (true, vec![a.0, c.0], [true, false, false, true, false, false]),
+    ] {
+        if group_is_active(&h, group) != active {
+            h.state_mut().run("track.group_toggle", json!({"group": group})).unwrap();
+        }
+        h.state_mut().run("edit.select", json!({"tracks": [target.0], "clips": selection, "exact": true})).unwrap();
+        assert_eq!(h.state().engine.session().edit.selected_clips.iter().map(|c| c.0).collect::<Vec<_>>(), selection);
+        h.run_steps(2);
+        let tl = timeline(&h);
+        let s = h.state().engine.session();
+        let grab = grouped_grab_point(&h);
+        let by = sample_at(s, tl, grab.x + 60.0) - sample_at(s, tl, grab.x);
+        quick_drag(&mut h, grab, grab + vec2(60.0, 0.0));
+        assert_eq!(clip_starts(&h, clips), std::array::from_fn(|i| baseline[i] + if moves[i] { by } else { 0 }));
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(clip_starts(&h, clips), baseline);
+    }
+}
+
+fn held_grouped_drag(h: &mut Harness<SoundApp>) -> (Pos2, Samples) {
+    let grab = grouped_grab_point(h);
+    let to = grab + vec2(60.0, 0.0);
+    h.hover_at(grab);
+    h.drag_at(grab);
+    h.hover_at(grab + vec2(25.0, 0.0));
+    h.hover_at(to);
+    h.step();
+    let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("expected a held clip drag") };
+    assert!(drag.delta > 0, "the preview must show a move");
+    (to, drag.delta)
+}
+
+fn has_move_ghost(h: &Harness<SoundApp>, clip: ClipId, delta: Samples) -> bool {
+    let s = h.state().engine.session();
+    let (track, clip) = s.find_clip(clip).unwrap();
+    let row = rect(h.state().edit_layout.rows.iter().find(|(id, _)| *id == track.0).unwrap().1);
+    let tl = timeline(h);
+    let expected = Rect::from_min_max(pos2(x_of(s, tl, clip.start + delta), row.min.y + 1.0), pos2(x_of(s, tl, clip.end() + delta), row.max.y - 1.0));
+    h.output().shapes.iter().any(|shape| matches!(&shape.shape, Shape::Rect(r) if r.stroke == Stroke::new(2.0, Color32::WHITE) && r.rect == expected))
+}
+
+#[test]
+fn grouped_grabber_commits_the_painted_preview_when_the_group_toggles_before_release() {
+    for (mode, active) in [("slip", true), ("slip", false), ("grid", true)] {
+        let (mut h, clips, group) = grouped_grabber();
+        h.state_mut().run("edit.mode", json!({"mode": mode})).unwrap();
+        h.run_steps(2);
+        let [a, b, ..] = clips;
+        let baseline = clip_starts(&h, clips);
+        if !active {
+            h.state_mut().run("track.group_toggle", json!({"group": group})).unwrap();
+        }
+        let (to, delta) = held_grouped_drag(&mut h);
+        assert!(has_move_ghost(&h, a, delta));
+        assert_eq!(has_move_ghost(&h, b, delta), active);
+        h.state_mut().run("track.group_toggle", json!({"group": group})).unwrap();
+        let history = h.state().engine.undo_history().len();
+        // No held frame lands between the group command and this release.
+        h.drop_at(to);
+        h.step();
+        assert_eq!(clip_starts(&h, clips), std::array::from_fn(|i| baseline[i] + if i == 0 || i == 1 && active { delta } else { 0 }));
+        assert_eq!(h.state().engine.undo_history().len(), history + 1, "one Move Clips step");
+        h.state_mut().run("edit.undo", json!({})).unwrap();
+        assert_eq!(clip_starts(&h, clips), baseline);
+        assert_eq!(group_is_active(&h, group), !active, "Undo only reverses the move");
+    }
+}
+
+#[test]
+fn grouped_grabber_cancels_the_whole_preview_if_a_companion_locks_before_release() {
+    let (mut h, clips, _) = grouped_grabber();
+    let [a, b, ..] = clips;
+    let baseline = clip_starts(&h, clips);
+    let (to, delta) = held_grouped_drag(&mut h);
+    assert!(has_move_ghost(&h, a, delta));
+    assert!(has_move_ghost(&h, b, delta));
+    h.state_mut().run("clip.edit_lock", json!({"clips": [b.0]})).unwrap();
+    assert!(h.state().engine.session().find_clip(b).unwrap().1.edit_locked);
+    let history = h.state().engine.undo_history().len();
+    h.drop_at(to);
+    h.step();
+    assert!(h.state().gesture.is_none());
+    assert_eq!(clip_starts(&h, clips), baseline);
+    assert_eq!(h.state().engine.undo_history().len(), history, "no partial Move Clips step");
+}
+
+#[test]
+fn grouped_grabber_cross_track_move_still_leaves_the_companion() {
+    let (mut h, clips, _) = grouped_grabber();
+    let [a, _, ..] = clips;
+    let baseline = clip_starts(&h, clips);
+    let target = row_ids(&h)[2];
+    let grab = grouped_grab_point(&h);
+    let to = pos2(grab.x + 200.0, row(&h, 2).center().y);
+    quick_drag(&mut h, grab, to);
+    let (landed_track, clip) = h.state().engine.session().find_clip(a).unwrap();
+    assert_eq!(landed_track, target);
+    assert!(clip.start > baseline[0]);
+    assert_eq!(clip_starts(&h, clips)[1..], baseline[1..]);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(clip_starts(&h, clips), baseline);
 }
 
 #[test]
@@ -2582,6 +2741,9 @@ fn trim_harness(mode: &str, a_len: Samples) -> (Harness<'static, SoundApp>, Clip
         frames: 480_000,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: false,
     });
@@ -2816,4 +2978,72 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+/// #2018: a folder track's header takes the folder-tab outline and is named as a folder track;
+/// the track inside it keeps a plain header and its own name.
+#[test]
+fn folder_headers_take_the_tab_shape_and_say_they_are_folders() {
+    let mut h = harness(1);
+    let child = row_ids(&h)[0];
+    let folder =
+        TrackId(h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [child.0]})).unwrap()["folder"].as_u64().unwrap());
+    h.run_steps(2);
+    let ids = row_ids(&h);
+    let folder_row = ids.iter().position(|id| *id == folder).unwrap();
+    // A folder-tab outline: closed, with upright sides, a flat tab top and a lower, flat body top.
+    let is_tab = |shape: &Shape| match shape {
+        Shape::Path(p) if p.closed && p.points.len() == 6 => {
+            let q = &p.points;
+            q[0].x == q[1].x && q[1].y == q[2].y && q[3].y == q[4].y && q[4].x == q[5].x && q[4].y > q[2].y && q[4].x > q[2].x
+        }
+        _ => false,
+    };
+    let tabbed = painted_rows(&h, |shape| is_tab(shape).then(|| shape.visual_bounding_rect().center().y));
+    assert_eq!(tabbed, [folder_row], "only the folder's header is drawn with the tab outline");
+    // The cut corner right of the tab is what makes the shape: nothing painted after the outline
+    // may cover it, short of the meter that starts at the header's right end.
+    let shapes = &h.output().shapes;
+    let (at, path) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Path(p) if is_tab(&c.shape) => Some((i, p)),
+            _ => None,
+        })
+        .unwrap();
+    let meter_x = path.points[1].x - 0.5 + layout::HEADER_W - layout::METER_W;
+    let corner = Rect::from_min_max(pos2(path.points[3].x, path.points[2].y + 1.0), pos2(meter_x - 1.0, path.points[4].y - 1.0));
+    assert!(corner.width() > 5.0 && corner.height() > 5.0, "the cut corner is big enough to see");
+    let covering: Vec<_> =
+        shapes[at + 1..].iter().filter(|c| c.shape.visual_bounding_rect().intersect(c.clip_rect).intersects(corner)).map(|c| &c.shape).collect();
+    assert!(covering.is_empty(), "the folder's cut corner is covered by {covering:?}");
+    let head = row(&h, folder_row);
+    let outline = tracks::folder_outline(head);
+    assert!(outline.iter().all(|p| head.contains(*p)), "the outline stays inside the header");
+    let s = h.state().engine.session();
+    let (folder_name, child_name) = (s.track(folder).unwrap().name.clone(), s.track(child).unwrap().name.clone());
+    let folder_label = format!("{folder_name}, folder track");
+    let node = h.get_by_label(&folder_label);
+    assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&node).role(), Role::Button);
+    assert!(h.query_by_label(&format!("{child_name}, folder track")).is_none(), "a normal track is not named as a folder");
+    assert!(head.contains(node.rect().center()), "the folder-track name belongs to the folder's header");
+}
+
+/// Delete in a track's context menu (the name, header, Track options and Mix strip menus) asks first: it opens the
+/// Delete Track dialog for that track and deletes nothing until the answer.
+#[test]
+fn context_menu_delete_opens_the_delete_track_dialog() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let tracks = app.engine.session().tracks.len();
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| crate::fonts::install(ctx, true))
+        .build_ui_state(|ui, app: &mut SoundApp| track_context_menu(app, ui, kick), app);
+    h.run();
+    h.get_by_role_and_label(Role::Button, "Delete").click();
+    h.run();
+    assert_eq!(h.state().dialogs.open_name(), Some("delete_tracks"));
+    assert!(h.state().engine.session().track(kick).is_some(), "the menu must not delete before the answer");
+    assert_eq!(h.state().engine.session().tracks.len(), tracks);
 }
