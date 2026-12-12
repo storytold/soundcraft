@@ -195,7 +195,12 @@ fn place_import(
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
-            let t = s.add_track(TrackKind::Audio, ChannelFormat::for_channels(channels), Some(&stem));
+            // 7.1.4 is the only 12-channel layout in the registry.
+            let format = match channels {
+                12 => ChannelFormat::Atmos714,
+                _ => ChannelFormat::for_channels(channels),
+            };
+            let t = s.add_track(TrackKind::Audio, format, Some(&stem));
             crate::no_input::assign_first_input(s, t)
         }
     };

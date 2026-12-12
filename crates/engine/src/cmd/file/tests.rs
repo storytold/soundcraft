@@ -407,26 +407,40 @@ fn midi_export_keeps_controllers_and_honours_tracks() {
 
 #[test]
 fn import_surround_creates_a_matching_track() {
-    let channels: Vec<Vec<f32>> = (0..6).map(|ch| vec![0.1 * (ch as f32 + 1.0); 32]).collect();
-    let buf = AudioBuffer { sample_rate: 48_000, channels };
-    let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).unwrap();
-    let mut e = Engine::default();
-    let v = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
-    assert_eq!(v["channels"], 6);
-    assert_eq!(e.session().tracks.len(), 1);
-    assert_eq!(e.session().tracks[0].format, ChannelFormat::Surround51);
-    let src = e.session().sources[0].id;
-    let audio = e.session().pool.get(src).unwrap();
-    assert_eq!(audio.buffer.channels.len(), 6);
-    assert!((audio.buffer.channels[5][0] - 0.6).abs() < 1e-3);
+    for (channel_count, auto_format, target_format) in
+        [(6, ChannelFormat::Surround51, ChannelFormat::Surround51), (12, ChannelFormat::Atmos714, ChannelFormat::Stereo)]
+    {
+        let channels = (1..=channel_count).map(|ch| vec![0.05 * ch as f32; 32]).collect();
+        let buf = AudioBuffer { sample_rate: 48_000, channels };
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).unwrap();
 
-    let mut e = Engine::default();
-    e.execute("track.new", &json!({"name": "Bed", "format": "5.1"})).unwrap();
-    let id = e.session().tracks[0].id;
-    crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, Some(id), 0).unwrap();
-    assert_eq!(e.session().tracks.len(), 1);
-    assert_eq!(e.session().tracks[0].format, ChannelFormat::Surround51);
-    assert_eq!(e.session().tracks[0].clips().len(), 1);
+        for explicit_format in [None, Some(target_format)] {
+            let mut e = Engine::default();
+            let target = explicit_format.map(|format| {
+                e.execute("track.new", &json!({"name": "Bed", "format": format.label()})).unwrap();
+                e.session().tracks[0].id
+            });
+            let imported = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, target, 0).unwrap();
+            let session = e.session();
+            assert_eq!(session.tracks.len(), 1);
+            let track = &session.tracks[0];
+            assert_eq!(track.format, explicit_format.unwrap_or(auto_format));
+            assert_eq!(imported["track"], track.id.0);
+            if let Some(target) = target {
+                assert_eq!(track.id, target);
+            }
+            assert_eq!(track.clips().len(), 1);
+
+            assert_eq!(imported["channels"], channel_count);
+            assert_eq!(session.sources.len(), 1);
+            let audio = session.pool.get(session.sources[0].id).unwrap();
+            assert_eq!(audio.buffer.channels.len(), buf.channels.len());
+            for (actual, expected) in audio.buffer.channels.iter().zip(&buf.channels) {
+                assert_eq!(actual.len(), expected.len());
+                assert!(actual.iter().zip(expected).all(|(actual, expected)| (actual - expected).abs() < 1e-3));
+            }
+        }
+    }
 }
 
 #[test]
