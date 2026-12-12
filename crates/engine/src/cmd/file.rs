@@ -106,8 +106,16 @@ pub fn specs() -> Vec<CommandSpec> {
             |e, p| {
                 let path = str_param(p, "path").ok_or_else(|| bad("file.import_video", "`path` required"))?.to_string();
                 let at = position_param(e, "file.import_video", p, "at")?.unwrap_or(0).max(0);
-                let bytes = crate::io::read_file(&path)?;
-                crate::io::import_video_bytes(e, &path, bytes, at)
+                // A movie the app prepared on a worker thread (`Engine::offer_movie`) is only placed here; the
+                // path is checked the same way either way.
+                crate::file_access::check_read(std::path::Path::new(&path)).map_err(crate::EngineError::Io)?;
+                match e.take_movie(std::path::Path::new(&path)) {
+                    Some(movie) => crate::io::place_movie(e, &path, movie, at),
+                    None => {
+                        let bytes = crate::io::read_file(&path)?;
+                        crate::io::import_video_bytes(e, &path, bytes, at)
+                    }
+                }
             }
         ),
         cmd!(noundo "file.bounce_mix", "Bounce Mix...", ["File"], Some("Cmd+Alt+B"), "{path, format?: wav|aiff|flac, bit_depth?: 16|24|32f, start?, end?, source?: main|bus name, normalize?: false, dither?: true, fold_down?: stereo}", always, bounce),

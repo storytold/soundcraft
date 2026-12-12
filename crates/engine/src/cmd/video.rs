@@ -191,4 +191,37 @@ mod tests {
         assert_eq!(e4.session().tracks.len(), before);
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    /// Issue #2252: a movie prepared off the UI thread and offered is placed without being read again, once, and
+    /// only at the session rate it was prepared for.
+    #[test]
+    fn import_video_places_an_offered_movie_without_reading_the_file_again() {
+        let dir = std::env::temp_dir().join(format!("sc-video-offer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let movie = dir.join("offered.mp4");
+        std::fs::write(&movie, soundcraft_video::synth::h264_mp4(30, 10).unwrap()).unwrap();
+        let path = movie.to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        let rate = e.session().sample_rate.hz();
+        let prepared = crate::io::prepare_movie(&path, rate).unwrap();
+        assert!(!prepared.is_empty());
+        // What is on disk now is no movie: only the offer can import a picture.
+        std::fs::write(&movie, b"not a movie at all").unwrap();
+        e.offer_movie(prepared.clone());
+        let r = e.execute("file.import_video", &json!({"path": path, "at": 4800})).unwrap();
+        assert_eq!(r["video"]["length"], 60_000);
+        assert_eq!(e.session().tracks[0].clips()[0].start, 4800);
+        // The offer is used up: the next import reads the file, which is junk now.
+        assert!(e.execute("file.import_video", &json!({"path": path})).is_err());
+        // An offer made for another rate is not used.
+        let mut other = Engine::default();
+        let mut for_44k = prepared;
+        for_44k.rate = 44_100;
+        assert_ne!(rate, 44_100);
+        other.offer_movie(for_44k);
+        assert!(other.execute("file.import_video", &json!({"path": path})).is_err());
+        other.drop_offered_imports();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }
