@@ -65,6 +65,13 @@ impl Cache {
 
 type View = RwLock<Vec<(u64, Block)>>;
 
+type MonoRead = Box<dyn Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync>;
+
+enum Backing {
+    Audio { file: Arc<dyn craft_audio::ByteSource + Send + Sync>, ext: Option<String> },
+    Mono(MonoRead),
+}
+
 /// A PCM file played from disk: blocks are read on demand into a bounded cache, and a worker
 /// thread reads ahead of what the audio thread plays, so the audio thread never waits on a file.
 pub struct StreamedAudio {
@@ -72,8 +79,8 @@ pub struct StreamedAudio {
     /// The file as opened when the take was registered. Every read (playback blocks, whole-file
     /// and span decodes) goes through this handle with positional reads, so a file replaced at the
     /// same path later does not mix its audio with what plays.
-    file: Arc<std::fs::File>,
-    ext: Option<String>,
+    backing: Backing,
+    rate: u32,
     channels: usize,
     frames: u64,
     reader: Mutex<Option<Decoder<'static>>>,
@@ -178,12 +185,16 @@ impl StreamedAudio {
     }
 
     fn open_decoder(&self) -> Result<Decoder<'static>, String> {
-        Decoder::open(Arc::clone(&self.file), self.ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())
+        let Backing::Audio { file, ext } = &self.backing else { return Err("not a decoder-backed stream".into()) };
+        Decoder::open(Arc::clone(file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())
     }
 
     fn read_block(&self, idx: u64) -> Option<Block> {
         let start = idx.checked_mul(STREAM_BLOCK as u64).filter(|&s| s < self.frames)?;
         let len = usize::try_from((self.frames - start).min(STREAM_BLOCK as u64)).ok()?;
+        if let Backing::Mono(read) = &self.backing {
+            return read(start, len).ok().filter(|b| b.len() == len).map(|b| Arc::new(vec![b]));
+        }
         let mut reader = lock(&self.reader);
         if reader.is_none() {
             *reader = self.open_decoder().ok();
@@ -383,16 +394,20 @@ impl StreamedAudio {
     /// The whole file decoded into memory.
     pub fn decode_whole(&self) -> Result<AudioBuffer, String> {
         let len = usize::try_from(self.frames).map_err(|e| e.to_string())?;
-        let mut dec = self.open_decoder()?;
-        let channels = read_frames(&mut dec, 0, len, self.channels).ok_or_else(|| format!("{}: could not be read", self.path.display()))?;
-        let rate = dec.info().sample_rate;
-        Ok(AudioBuffer { sample_rate: rate, channels })
+        Ok(AudioBuffer { sample_rate: self.rate, channels: self.decode_span(0, len)? })
     }
 
     /// `len` frames from `start`, read from the file.
     pub fn decode_span(&self, start: u64, len: usize) -> Result<Vec<Vec<f32>>, String> {
         let start = start.min(self.frames);
         let len = len.min(usize::try_from(self.frames - start).unwrap_or(usize::MAX));
+        if let Backing::Mono(read) = &self.backing {
+            let samples = read(start, len)?;
+            if samples.len() != len {
+                return Err("incomplete mono recording".into());
+            }
+            return Ok(vec![samples]);
+        }
         let mut dec = self.open_decoder()?;
         read_frames(&mut dec, start, len, self.channels).ok_or_else(|| format!("{}: could not be read", self.path.display()))
     }
@@ -710,20 +725,73 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
         return Ok(None);
     }
     let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
-    let mut dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
+    let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
+    open_streamed_audio(path, rate, min_samples, file, ext, dec)
+}
+
+/// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
+pub fn open_streamed_audio(
+    path: &Path,
+    rate: u32,
+    min_samples: u64,
+    file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
+    ext: Option<String>,
+    dec: Decoder<'static>,
+) -> Result<Option<Arc<SourceAudio>>, String> {
     let info = dec.info().clone();
     let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
     let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
     if !pcm || !big || !dec.length_known() || info.sample_rate != rate || info.channels == 0 || info.channels > MAX_STREAM_CHANNELS {
         return Ok(None);
     }
-    let channels = usize::from(info.channels);
+    register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames)
+}
+
+/// Play a mono PCM recording through the same waveform, cue and cache paths as WAV and AIFF.
+pub fn open_streamed_mono(
+    path: &Path,
+    rate: u32,
+    frames: u64,
+    read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
+) -> Result<Arc<SourceAudio>, String> {
+    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames)?.ok_or_else(|| "could not start playback from disk".to_string())
+}
+
+fn register(
+    path: &Path,
+    rate: u32,
+    channels: usize,
+    backing: Backing,
+    mut decoder: Option<Decoder<'static>>,
+    length: u64,
+) -> Result<Option<Arc<SourceAudio>>, String> {
+    if length == 0 {
+        return Ok(None);
+    }
     let mut overview: Vec<Vec<(f32, f32)>> = (0..channels).map(|_| Vec::new()).collect();
     let mut run = vec![(f32::INFINITY, f32::NEG_INFINITY); channels];
     let mut power: Vec<Vec<f32>> = (0..channels).map(|_| Vec::new()).collect();
     let mut squares = vec![0f64; channels];
     let (mut frames, mut filled) = (0u64, 0usize);
-    while let Some(b) = dec.next_block().map_err(|e| e.to_string())? {
+    loop {
+        let b = match &backing {
+            Backing::Mono(read) => {
+                if frames >= length {
+                    break;
+                }
+                let n = (length - frames).min(STREAM_BLOCK as u64) as usize;
+                let samples = read(frames, n)?;
+                if samples.len() != n {
+                    return Err("incomplete mono recording".into());
+                }
+                AudioBuffer { sample_rate: rate, channels: vec![samples] }
+            }
+            Backing::Audio { .. } => {
+                let dec = decoder.as_mut().ok_or("missing audio decoder")?;
+                let Some(b) = dec.next_block().map_err(|e| e.to_string())? else { break };
+                b
+            }
+        };
         if b.channels.len() != channels {
             return Ok(None);
         }
@@ -749,14 +817,17 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
             p.push((*sq / filled as f64) as f32);
         }
     }
+    if frames == 0 {
+        return Ok(None);
+    }
     let stub = Arc::new(SourceAudio { buffer: AudioBuffer { sample_rate: rate, channels: vec![Vec::new(); channels] }, peaks: Vec::new() });
     let st = Arc::new(StreamedAudio {
         path: path.to_path_buf(),
-        file,
-        ext,
+        backing,
+        rate,
         channels,
         frames,
-        reader: Mutex::new(Some(dec)),
+        reader: Mutex::new(decoder),
         cache: Mutex::new(Cache { blocks: Vec::with_capacity(STREAM_CACHE_BLOCKS + 1), tick: 0 }),
         view: std::array::from_fn(|_| RwLock::new(Vec::with_capacity(STREAM_CACHE_BLOCKS + 1))),
         front: AtomicUsize::new(0),

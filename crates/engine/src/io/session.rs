@@ -29,6 +29,9 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
     for src in s.sources.clone() {
+        if linked(&src) {
+            continue;
+        }
         let Some(st) = s.pool.get(src.id).and_then(|a| soundcraft_mix::streamed(a)) else { continue };
         let Ok(abs) = stored_path(&src.path, saved) else { continue };
         // A save that left the media where it was keeps the take that was opened, even when
@@ -151,7 +154,7 @@ impl SourceReader {
             if let Some((_, found)) = self.recordings.get(&key).and_then(|r| r.iter().find(|(x, _)| same(x))) {
                 return found.clone();
             }
-            let found = self.find_recording(src, &identity, saved);
+            let found = self.find_recording(src, &identity, saved, whole);
             self.recordings.entry(key).or_default().push((src.clone(), found.clone()));
             return found;
         }
@@ -163,10 +166,16 @@ impl SourceReader {
     /// A recording is played from where it was saved while it is there, and from the Media Folders
     /// when it isn't.
     #[cfg(any(unix, windows))]
-    fn find_recording(&mut self, src: &Source, identity: &soundcraft_model::MediaIdentity, saved: std::result::Result<PathBuf, String>) -> Found {
+    fn find_recording(
+        &mut self,
+        src: &Source,
+        identity: &soundcraft_model::MediaIdentity,
+        saved: std::result::Result<PathBuf, String>,
+        whole: bool,
+    ) -> Found {
         use super::managed::load_source;
         let why = match saved {
-            Ok(path) => match load_source(src, identity, &path, self.rate) {
+            Ok(path) => match load_source(src, identity, &path, self.rate, whole) {
                 Ok(loaded) => return Ok((path, loaded.audio)),
                 Err(err) => err.to_string(),
             },
@@ -176,7 +185,7 @@ impl SourceReader {
             return Err(why);
         }
         let (path, _) = self.finder.find(identity, src.reference.digest).map_err(|err| format!("{why}; {err}"))?;
-        let loaded = load_source(src, identity, &path, self.rate).map_err(|err| format!("{why}; {err}"))?;
+        let loaded = load_source(src, identity, &path, self.rate, whole).map_err(|err| format!("{why}; {err}"))?;
         Ok((path, loaded.audio))
     }
 }
@@ -209,7 +218,7 @@ thread_local! {
     static TEST_STREAM_MIN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-fn stream_min_samples() -> u64 {
+pub(super) fn stream_min_samples() -> u64 {
     #[cfg(test)]
     if let Some(n) = TEST_STREAM_MIN.with(std::cell::Cell::get) {
         return n;
@@ -597,6 +606,58 @@ mod save_tests {
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
         assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
     }
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn identified_pcm_streams_on_link_reopen_and_recovery() {
+        use craft_audio::{BwfInfo, BwfUmid, EncodeOptions};
+        use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
+        let frames = 4 * soundcraft_mix::STREAM_BLOCK + 51;
+        let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([9; 16])));
+        let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; frames]] }, &opts).unwrap();
+        let ids = PackageIds::from_seed("stream", "Dialogue");
+        let opts = OpAtomPcm { sample_rate: 48_000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
+        let mxf = write_opatom_pcm(&opts, &vec![1_000_000; frames]).unwrap();
+        for (name, bytes) in [("voice.wav", wav), ("boom.mxf", mxf)] {
+            let dir = Scratch::new(name);
+            let file = dir.0.join(name);
+            let session = dir.0.join("Mix.scraft");
+            let moved = dir.0.join(format!("copy-{name}"));
+            std::fs::write(&file, &bytes).unwrap();
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled":true,"folders":[dir.0]})).unwrap();
+            let _threshold = StreamThreshold::set(1 << 15);
+            let linked = e.execute("file.import_audio", &json!({"link":true,"path":file})).unwrap();
+            assert_eq!(linked["imported"][0]["frames"], frames);
+            let check = |e: &Engine| {
+                let src = &e.session().sources[0];
+                assert!(src.media_identity.is_some());
+                let audio = e.session().pool.get(src.id).unwrap();
+                let disk = soundcraft_mix::streamed(audio).expect("identified take should stream");
+                assert_eq!(disk.frames(), frames as u64);
+                assert!(disk.decode_span(frames as u64 - 8, 8).unwrap()[0].iter().all(|x| *x > 0.1));
+                soundcraft_mix::render_range(e.session(), Range::new(0, 4096), 128)
+            };
+            let expected = check(&e);
+            assert!(expected[0].iter().any(|x| *x > 0.01));
+            e.execute("session.save", &json!({"path":session})).unwrap();
+            e.execute("session.open", &json!({"path":session})).unwrap();
+            assert_eq!(check(&e), expected);
+            std::fs::rename(&file, &moved).unwrap();
+            e.execute("session.open", &json!({"path":session})).unwrap();
+            e.execute("media.refresh", &json!({})).unwrap();
+            assert_eq!(check(&e), expected);
+            std::fs::write(&file, b"another file").unwrap();
+            e.execute("session.save", &json!({})).unwrap();
+            assert_eq!(check(&e), expected);
+            let disk = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
+            assert_eq!(disk.path(), moved);
+            let mut changed = bytes;
+            changed[2000] ^= 1;
+            std::fs::write(&moved, changed).unwrap();
+            assert!(disk.decode_span(0, 100).is_err(), "changed bytes must not play");
+        }
+    }
+
     #[test]
     fn a_linked_take_streams_and_stays_where_it_is() {
         let dir = Scratch::new("stream-linked");

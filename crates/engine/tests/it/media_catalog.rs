@@ -244,3 +244,92 @@ fn media_folders_are_checked_before_they_are_used() {
         assert!(!e.media_catalog.enabled);
     }
 }
+
+#[test]
+fn refresh_shares_equivalent_sources_and_restores_cleared_audio_on_undo() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let path = media.join("take.wav");
+    let bytes = wave(Some([3; 16]), 0.25);
+    fs::write(&path, &bytes).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    link(&mut e, &path);
+    link(&mut e, &path);
+    let session = dir.join("Song.scraft");
+    run(&mut e, "session.save", json!({"path":session}));
+    fs::remove_file(&path).unwrap();
+    run(&mut e, "session.open", json!({"path":session}));
+    assert!(!online(&e));
+    fs::write(&path, &bytes).unwrap();
+    let result = Refresh::new(&e).unwrap().run(|| false).unwrap();
+    let ids: Vec<_> = e.session().sources.iter().map(|s| s.id).collect();
+    run(&mut e, "clip.clear", json!({"sources":ids,"with_clips":true}));
+    assert!(result.apply(&mut e).is_empty());
+    assert!(e.session().sources.is_empty());
+    run(&mut e, "edit.undo", json!({}));
+    assert!(online(&e));
+    let pool = &e.session().pool;
+    assert!(std::sync::Arc::ptr_eq(pool.get(ids[0]).unwrap(), pool.get(ids[1]).unwrap()));
+    assert!(!e.is_dirty());
+}
+
+#[test]
+fn a_worker_keeps_the_callers_folder_scope() {
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    fs::write(media.join("take.wav"), wave(Some([1; 16]), 0.25)).unwrap();
+    let e = engine(&dir, &[&media]);
+    let roots = AutomationRoots::new(&[&media], &[]).unwrap().unwrap();
+    let refresh = confine(Some(&roots), || Refresh::new(&e)).unwrap();
+    let result = std::thread::spawn(move || refresh.run(|| false)).join().unwrap().unwrap();
+    assert_eq!(result.files.len(), 1);
+    assert!(!dir.join("index.sqlite").exists(), "confined scans use an in-memory index");
+}
+
+#[cfg(unix)]
+#[test]
+fn linking_refuses_a_path_that_would_reopen_a_different_file() {
+    let (_tmp, dir) = scratch();
+    let selected = dir.join(r"audio\take.wav");
+    fs::write(&selected, wave(None, 0.5)).unwrap();
+    fs::write(folder(&dir, "audio").join("take.wav"), wave(None, -0.5)).unwrap();
+    let mut e = Engine::default();
+    assert!(e.execute("file.import_audio", &json!({"path":selected,"link":true})).is_err());
+    assert!(e.session().sources.is_empty());
+}
+
+#[test]
+fn save_as_from_a_relative_session_keeps_the_original_link() {
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let old = Path::new(temp.path().file_name().unwrap()).join("Old");
+    fs::create_dir(&old).unwrap();
+    let take = old.join("take.wav");
+    fs::write(&take, wave(None, 0.25)).unwrap();
+    let mut e = Engine::default();
+    link(&mut e, &take);
+    e.session_mut().sources[0].path = "take.wav".into();
+    e.session_mut().folder = Some(old.clone());
+    let song = old.join("Mix.scraft");
+    run(&mut e, "session.save", json!({"path":song}));
+    run(&mut e, "session.open", json!({"path":song}));
+    assert_eq!(e.session().sources[0].path, "take.wav");
+    let new = temp.path().join("New/Mix.scraft");
+    run(&mut e, "session.save", json!({"path":new}));
+    run(&mut e, "session.open", json!({"path":new}));
+    assert!(online(&e));
+    assert_eq!(Path::new(&e.session().sources[0].path).canonicalize().unwrap(), take.canonicalize().unwrap());
+}
+
+#[test]
+fn an_empty_identified_wave_cannot_place_a_clip() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let path = media.join("empty.wav");
+    let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([6; 16])));
+    let bytes = encode(&AudioBuffer { sample_rate: 48000, channels: vec![vec![]] }, &opts).unwrap();
+    fs::write(&path, bytes).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    assert!(e.execute("file.import_audio", &json!({"path":path,"link":true})).is_err());
+    assert!(e.session().sources.is_empty());
+}

@@ -95,7 +95,7 @@ fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: 
         name: stem.clone(),
         path: stored,
         channels: audio.buffer.num_channels(),
-        frames: audio.frames() as u64,
+        frames: soundcraft_mix::source_frames(&audio) as u64,
         sample_rate: s.sample_rate.hz(),
         format,
         media_identity: None,
@@ -156,7 +156,7 @@ impl Link {
 impl DecodedImport {
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
-        self.audio.frames()
+        soundcraft_mix::source_frames(&self.audio)
     }
 }
 
@@ -175,10 +175,14 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
 pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) -> Result<DecodedImport> {
     let full = std::path::absolute(path).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     let stored = full.to_str().ok_or_else(|| EngineError::Io(format!("{path}: its name isn't valid Unicode")))?.to_owned();
+    crate::file_access::check_read(&full).map_err(EngineError::Io)?;
+    if stored_path(&stored, &full).as_deref() != Ok(full.as_path()) {
+        return Err(EngineError::Io(format!("{path}: the session cannot preserve this linked path")));
+    }
     let Some(identity) = super::managed::identify(&full, folders) else {
         return Ok(DecodedImport { link: Some(Link { path: stored, identity: None }), ..decode_import(path, rate)? });
     };
-    let loaded = super::managed::load(&full, &identity, None, rate)?;
+    let loaded = super::managed::load(&full, &identity, None, rate, false)?;
     Ok(DecodedImport {
         key: file_key(&full),
         rate,

@@ -3,7 +3,10 @@
 
 use craft_audio::{AudioBuffer, BwfInfo, BwfUmid, EncodeOptions, encode};
 use egui::vec2;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs::Dialog, preferences::PreferencesPage};
@@ -186,4 +189,56 @@ fn import_audio_links_its_file_only_when_asked() {
         settle(&mut h, "import", |app| app.engine.session().sources.len() > before);
         assert_eq!(h.state().engine.session().sources[before].reference.external, link, "each import is asked anew");
     }
+}
+
+#[test]
+fn accepting_a_preference_keeps_a_folder_added_by_automation() {
+    let dir = Scratch::new("concurrent");
+    let mut h = harness(Services::default());
+    configure(&mut h, &dir.media());
+    h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+    h.state_mut().ui.show_preferences = true;
+    h.run_steps(3);
+    let label = format!("Prefer {}", dir.media().display());
+    h.get_by_label(&label).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(&label).focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    let second = dir.0.join("Other");
+    std::fs::create_dir(&second).unwrap();
+    h.state_mut().run("media.configure", json!({"enabled":true,"folders":[dir.media(),second]})).unwrap();
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    let settings = &h.state().engine.media_catalog;
+    assert_eq!(settings.folders, vec![dir.media(), second]);
+    assert_eq!(settings.preferred, Some(dir.media()));
+}
+
+#[test]
+fn keyboard_reaches_recordings_on_another_page() {
+    let dir = Scratch::new("pages");
+    for i in 0..9 {
+        dir.take(&format!("take{i}.wav"));
+    }
+    let mut h = harness(Services::default());
+    configure(&mut h, &dir.media());
+    h.run_steps(2);
+    h.get_by_label("Linked Media").click();
+    h.run_steps(5);
+    h.get_by_label("Scan Media Folders").click();
+    h.run_steps(1);
+    settle(&mut h, "scan", |app| !app.media.scanning());
+    h.get_by_role_and_label(egui::accesskit::Role::Status, &h.state().ui.status);
+    assert!(h.query_by_label("Link take8.wav").is_none());
+    for label in ["Next page", "Link take8.wav"] {
+        h.get_by_label(label).focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+    }
+    settle(&mut h, "link", |app| !app.imports.busy() && !app.engine.session().sources.is_empty());
+    assert!(h.state().engine.session().sources[0].path.ends_with("take8.wav"));
 }
