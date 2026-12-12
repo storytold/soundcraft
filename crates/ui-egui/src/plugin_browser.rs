@@ -3,7 +3,7 @@
 //! the window and an agent see the same state. The list is read when the window opens, when a filter changes and
 //! after a mark, never every frame.
 //!
-//! Keyboard: the search field has focus when the window opens. Down moves into the list, which is one Tab stop (the
+//! Keyboard: the search field has focus when the window opens. Down or Enter moves into the list, which is one Tab stop (the
 //! highlighted row); Up and Down move egui's focus from row to row, Enter inserts on the selected track, F marks a
 //! favorite, H hides, and Escape returns to the search. Results and engine warnings go to a live region.
 
@@ -60,13 +60,16 @@ struct Row {
     category: String,
     favorite: bool,
     hidden: bool,
+    /// The accessible name and the details line, made once per read rather than every frame.
+    spoken: String,
+    details: String,
 }
 
 impl Row {
     fn from_value(v: &Value) -> Option<Self> {
         let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
         let id = v["id"].as_str()?.to_string();
-        Some(Self {
+        let mut row = Self {
             id,
             name: s("name"),
             vendor: s("vendor"),
@@ -75,7 +78,20 @@ impl Row {
             category: s("category"),
             favorite: v["favorite"] == true,
             hidden: v["hidden"] == true,
-        })
+            spoken: String::new(),
+            details: String::new(),
+        };
+        row.spoken = row.spoken();
+        row.details = crate::localized_format!(
+            "{vendor} · {format} · {category}",
+            vendor = row.vendor,
+            format = crate::localization::text(format_label(&row.format)),
+            category = row.category
+        );
+        if row.hidden {
+            row.details = crate::localized_format!("{details} · hidden", details = row.details);
+        }
+        Some(row)
     }
 
     /// The row's accessible name: the plugin name first, as on screen, then its details and marks.
@@ -109,7 +125,10 @@ enum Focus {
 #[derive(Debug, Clone, Default)]
 pub struct PluginBrowser {
     pub filters: Filters,
-    rows: Vec<Row>,
+    /// Shared with each frame's drawing, so a frame copies no rows.
+    rows: std::rc::Rc<Vec<Row>>,
+    /// Whether the CLAP and VST3 hosts had scanned when the list was read.
+    scanned: bool,
     /// The filters `rows` were read with; `None` until the first read.
     listed: Option<Filters>,
     /// Read the list again on the next frame (a mark changed, or the window opened).
@@ -125,6 +144,8 @@ pub struct PluginBrowser {
     focused_row: Option<String>,
     /// The last result or warning, shown in the window's live region.
     pub note: String,
+    /// The next read asks the hosts to scan.
+    scan_next: bool,
 }
 
 impl PluginBrowser {
@@ -132,6 +153,12 @@ impl PluginBrowser {
     pub fn opened(&mut self) {
         self.stale = true;
         self.focus = Some(Focus::Search);
+    }
+
+    /// Scan for plugins (hosts that haven't scanned yet scan now) and list what they found.
+    pub fn scan(&mut self) {
+        self.scan_next = true;
+        self.stale = true;
     }
 
     /// The ids of the rows listed now.
@@ -166,7 +193,7 @@ fn format_label(format: &str) -> &'static str {
 }
 
 /// Run a command and put any warning the engine queued meanwhile in the status line and the window.
-fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, String> {
+fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, String>, Vec<String>) {
     let before = app.engine.messages_total();
     let r = app.run(id, params);
     let warnings: Vec<String> = app.engine.messages_since(before).to_vec();
@@ -174,7 +201,7 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> Result<Value, Strin
         app.ui.status.clone_from(last);
         app.plugin_browser.note = warnings.join(" ");
     }
-    r
+    (r, warnings)
 }
 
 /// Read the list when the filters changed or it went stale.
@@ -184,20 +211,30 @@ fn refresh(app: &mut SoundApp) {
         return;
     }
     let filters = b.filters.clone();
+    let scan = std::mem::take(&mut app.plugin_browser.scan_next);
     app.plugin_browser.stale = false;
     app.plugin_browser.listed = Some(filters.clone());
     app.plugin_browser.reads += 1;
-    match run_noted(app, "plugins.list", filters.params()) {
+    let mut params = filters.params();
+    if scan {
+        params["scan"] = json!(true);
+    }
+    match run_noted(app, "plugins.list", params).0 {
         Ok(v) => {
             let b = &mut app.plugin_browser;
-            b.rows = v["plugins"].as_array().map(|a| a.iter().filter_map(Row::from_value).collect()).unwrap_or_default();
+            b.rows = std::rc::Rc::new(v["plugins"].as_array().map(|a| a.iter().filter_map(Row::from_value).collect()).unwrap_or_default());
             b.saved = v["saved"] == true;
+            // The same check the insert menus make: a host that never scanned lists nothing yet.
+            b.scanned = soundcraft_clap_host::cached().is_some() && soundcraft_vst3_host::cached().is_some();
+            if scan {
+                b.note = crate::localized_format!("Scan finished: {count} plugins listed", count = b.rows.len());
+            }
             if b.highlighted.as_ref().is_some_and(|h| !b.rows.iter().any(|r| &r.id == h)) {
                 b.highlighted = None;
             }
         }
         Err(e) => {
-            app.plugin_browser.rows.clear();
+            app.plugin_browser.rows = std::rc::Rc::default();
             app.plugin_browser.note = e;
         }
     }
@@ -207,7 +244,7 @@ fn refresh(app: &mut SoundApp) {
 /// track's instrument. The result, or why not, goes to the live region and the status line.
 fn insert(app: &mut SoundApp, row: &Row) {
     let command = if row.kind == "instrument" { "mix.instrument" } else { "mix.insert" };
-    match run_noted(app, command, json!({"plugin": row.id})) {
+    match run_noted(app, command, json!({"plugin": row.id})).0 {
         Ok(v) => {
             let track = v["track"]
                 .as_u64()
@@ -228,16 +265,26 @@ fn insert(app: &mut SoundApp, row: &Row) {
 
 /// Toggle a mark and read the list again.
 fn mark(app: &mut SoundApp, row: &Row, command: &str) {
-    if let Err(e) = run_noted(app, command, json!({"plugin": row.id})) {
-        app.plugin_browser.note = crate::localization::error_text(&e);
-        return;
-    }
+    let (result, warnings) = run_noted(app, command, json!({"plugin": row.id}));
+    let saved = match result {
+        Ok(v) => v["saved"] == true,
+        Err(e) => {
+            app.plugin_browser.note = crate::localization::error_text(&e);
+            return;
+        }
+    };
     let b = &mut app.plugin_browser;
-    b.note = match (command, row.favorite, row.hidden) {
+    let done = match (command, row.favorite, row.hidden) {
         ("plugins.set_favorite", false, _) => crate::localized_format!("{plugin} is a favorite", plugin = row.name),
         ("plugins.set_favorite", true, _) => crate::localized_format!("{plugin} is no longer a favorite", plugin = row.name),
         (_, _, false) => crate::localized_format!("{plugin} hidden", plugin = row.name),
         _ => crate::localized_format!("{plugin} shown", plugin = row.name),
+    };
+    // An unsaved mark says so in the same announcement, with the engine's reason, so neither hides the other.
+    b.note = match (saved, warnings.is_empty()) {
+        (true, _) => done,
+        (false, true) => crate::localized_format!("{done} for this session only", done = done),
+        (false, false) => crate::localized_format!("{done} for this session only: {reason}", done = done, reason = warnings.join(" ")),
     };
     // A plugin that leaves the list hands the highlight to its neighbour.
     let at = b.rows.iter().position(|r| r.id == row.id);
@@ -274,10 +321,10 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     }
     let (down, enter) = ui.input(|i| (i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter)));
     let mut wanted = None;
-    if search.has_focus() && down {
+    // Down, or Enter (which ends the edit), moves into the list; only Enter on a row inserts.
+    if (search.has_focus() && down) || (search.lost_focus() && enter) {
         wanted = app.plugin_browser.highlighted.clone().or_else(|| app.plugin_browser.rows.first().map(|r| r.id.clone()));
     }
-    let insert_from_search = search.lost_focus() && enter;
 
     ui.horizontal_wrapped(|ui| {
         for (value, label) in
@@ -292,6 +339,10 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
         }
         crate::widgets::checkbox(ui, &mut filters.favorites, crate::localization::text("Favorites only"));
         crate::widgets::checkbox(ui, &mut filters.hidden, crate::localization::text("Show hidden"));
+        // Hosts scan once per run, when first asked; this asks now. It can take a while: every plugin is loaded.
+        if ui.button(crate::localization::text("Scan for Plugins")).clicked() {
+            app.plugin_browser.scan();
+        }
     });
     app.plugin_browser.filters = filters;
 
@@ -303,29 +354,46 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     }
     ui.separator();
 
-    let rows = app.plugin_browser.rows.clone();
+    let rows = std::rc::Rc::clone(&app.plugin_browser.rows);
+    let hosted = matches!(app.plugin_browser.filters.format.as_deref(), None | Some("clap" | "vst3"));
+    if !app.plugin_browser.scanned && hosted {
+        ui.label(
+            egui::RichText::new(crate::localization::text(
+                "No CLAP or VST3 scan has run yet, so only plugins already found are listed. Scan for Plugins finds the rest.",
+            ))
+            .color(t.text_dim),
+        );
+    }
     if rows.is_empty() {
         ui.label(egui::RichText::new(crate::localization::text("No plugins match.")).color(t.text_dim));
-    }
-    // The list's Tab stop: the highlighted row, or the first.
-    let stop = app.plugin_browser.highlighted.clone().filter(|h| rows.iter().any(|r| &r.id == h)).or_else(|| rows.first().map(|r| r.id.clone()));
-    if insert_from_search && let Some(row) = stop.as_ref().and_then(|s| rows.iter().find(|r| &r.id == s)) {
-        insert(app, row);
     }
     // Focus moves on the next frame, so the key that asked for it isn't read again by the row it lands on.
     let pending = match focus {
         Some(Focus::Row(id)) => Some(id),
         _ => None,
     };
+    let pending_at = pending.as_ref().and_then(|p| rows.iter().position(|r| &r.id == p));
+    let highlighted_at = app.plugin_browser.highlighted.as_ref().and_then(|h| rows.iter().position(|r| &r.id == h));
     let mut focused_row = None;
     let mut action: Option<(usize, RowAction)> = None;
+    let mut pending_unseen = false;
+    let colors = RowColors::new(&t, ui.visuals());
+    let spacing = ui.spacing().item_spacing.y;
     let builder = egui::UiBuilder::new().id_salt("soundcraft-plugin-browser-list").sense(Sense::hover());
     let list = ui.scope_builder(builder, |ui| {
-        egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            for (i, row) in rows.iter().enumerate() {
-                let is_stop = stop.as_deref() == Some(row.id.as_str());
-                let highlighted = app.plugin_browser.highlighted.as_deref() == Some(row.id.as_str());
-                if let Some(a) = row_ui(ui, &t, row, is_stop, highlighted, pending.as_deref() == Some(row.id.as_str())) {
+        // Only the rows in view are laid out and drawn.
+        egui::ScrollArea::vertical().auto_shrink([false, false]).show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
+            // The list's one Tab stop: the highlighted row when it is in view, else the first row in view.
+            let stop = highlighted_at.filter(|i| range.contains(i)).unwrap_or(range.start);
+            if let Some(at) = pending_at.filter(|i| !range.contains(i)) {
+                // Focus is going to a row out of view: bring it into view and focus it next frame.
+                let top = ui.max_rect().top() + (at as f32 - range.start as f32) * (ROW_HEIGHT + spacing);
+                ui.scroll_to_rect(egui::Rect::from_min_size(egui::pos2(ui.max_rect().left(), top), vec2(1.0, ROW_HEIGHT)), None);
+                pending_unseen = true;
+            }
+            for i in range {
+                let row = &rows[i];
+                if let Some(a) = row_ui(ui, &colors, row, i == stop, highlighted_at == Some(i), pending_at == Some(i)) {
                     action = Some((i, a));
                 }
                 if ui.memory(|m| m.has_focus(row_id(&row.id))) {
@@ -334,6 +402,9 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
             }
         })
     });
+    if pending_unseen && app.plugin_browser.focus.is_none() {
+        app.plugin_browser.focus = pending.map(Focus::Row);
+    }
     list.response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBox, true, crate::localization::text("Plugins")));
     if let Some(id) = wanted {
         app.plugin_browser.highlighted = Some(id.clone());
@@ -390,6 +461,32 @@ fn readable_on(bg: egui::Color32, a: egui::Color32, b: egui::Color32) -> egui::C
     if contrast(a) >= contrast(b) { a } else { b }
 }
 
+/// A row's height, the same for every row so only the rows in view need laying out.
+const ROW_HEIGHT: f32 = 22.0;
+
+/// The colours rows are drawn in, worked out once a frame.
+struct RowColors {
+    accent: egui::Color32,
+    highlight: egui::Color32,
+    on_highlight: egui::Color32,
+    hover: egui::Color32,
+    text: egui::Color32,
+    dim: egui::Color32,
+}
+
+impl RowColors {
+    fn new(t: &Tokens, visuals: &egui::Visuals) -> Self {
+        Self {
+            accent: t.accent,
+            highlight: t.accent_dark,
+            on_highlight: highlight_text(t),
+            hover: visuals.widgets.hovered.weak_bg_fill,
+            text: t.text,
+            dim: t.text_dim,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum RowAction {
     Highlight,
@@ -401,15 +498,15 @@ enum RowAction {
 
 /// One list row: a star that marks a favorite by pointer, then the plugin's name and details. The row itself is
 /// focusable only when it is the list's Tab stop; keys act on the row that has focus.
-fn row_ui(ui: &mut Ui, t: &Tokens, row: &Row, is_stop: bool, highlighted: bool, take_focus: bool) -> Option<RowAction> {
+fn row_ui(ui: &mut Ui, c: &RowColors, row: &Row, is_stop: bool, highlighted: bool, take_focus: bool) -> Option<RowAction> {
     let mut action = None;
-    let height = 22.0;
+    let height = ROW_HEIGHT;
     ui.horizontal(|ui| {
         // The star is a pointer convenience: F does the same from the keyboard, and the row's name says the mark.
         let (star_rect, star) = ui.allocate_exact_size(vec2(height, height), Sense::CLICK);
         let star_label = crate::localized_format!("Favorite {plugin}", plugin = row.name);
         star.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, row.favorite, &star_label));
-        let star_color = if row.favorite { t.accent } else { t.text_dim };
+        let star_color = if row.favorite { c.accent } else { c.dim };
         ui.painter().text(star_rect.center(), egui::Align2::CENTER_CENTER, if row.favorite { "★" } else { "☆" }, regular(14.0), star_color);
         if star.clicked() {
             action = Some(RowAction::Favorite);
@@ -419,38 +516,30 @@ fn row_ui(ui: &mut Ui, t: &Tokens, row: &Row, is_stop: bool, highlighted: bool, 
         let (rect, _) = ui.allocate_exact_size(vec2(width, height), Sense::hover());
         let sense = if is_stop { Sense::click() } else { Sense::CLICK };
         let resp = ui.interact(rect, row_id(&row.id), sense);
-        let spoken = row.spoken();
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::ListBoxOption, true, highlighted, &spoken));
+        resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, true, &row.spoken));
+        // A list option is selected or not; egui's `WidgetInfo::selected` would say toggled instead.
+        ui.ctx().accesskit_node_builder(resp.id, |node| {
+            node.clear_toggled();
+            node.set_selected(highlighted);
+        });
         if take_focus {
             resp.request_focus();
             resp.scroll_to_me(None);
         }
-        let visuals = ui.visuals();
         if highlighted {
-            ui.painter().rect_filled(rect, 2.0, t.accent_dark);
+            ui.painter().rect_filled(rect, 2.0, c.highlight);
         } else if resp.hovered() {
-            ui.painter().rect_filled(rect, 2.0, visuals.widgets.hovered.weak_bg_fill);
+            ui.painter().rect_filled(rect, 2.0, c.hover);
         }
-        let on_highlight = highlight_text(t);
         if resp.has_focus() {
-            let ring = if highlighted { on_highlight } else { t.accent };
+            let ring = if highlighted { c.on_highlight } else { c.accent };
             ui.painter().rect_stroke(rect.shrink(1.0), 2.0, egui::Stroke::new(1.5, ring), egui::StrokeKind::Inside);
         }
-        let text = if highlighted { on_highlight } else { t.text };
-        let dim = if highlighted { on_highlight } else { t.text_dim };
+        let text = if highlighted { c.on_highlight } else { c.text };
+        let dim = if highlighted { c.on_highlight } else { c.dim };
         let y = rect.center().y;
         let name = ui.painter().text(egui::pos2(rect.min.x + 6.0, y), egui::Align2::LEFT_CENTER, &row.name, regular(12.0), text);
-        let details = crate::localized_format!(
-            "{vendor} · {format} · {category}",
-            vendor = row.vendor,
-            format = crate::localization::text(format_label(&row.format)),
-            category = row.category
-        );
-        let mut details = details;
-        if row.hidden {
-            details = crate::localized_format!("{details} · hidden", details = details);
-        }
-        ui.painter().text(egui::pos2(name.max.x + 12.0, y), egui::Align2::LEFT_CENTER, details, regular(11.0), dim);
+        ui.painter().text(egui::pos2(name.max.x + 12.0, y), egui::Align2::LEFT_CENTER, &row.details, regular(11.0), dim);
 
         if resp.double_clicked() {
             action = Some(RowAction::Insert);

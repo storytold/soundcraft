@@ -166,7 +166,8 @@ fn engine_warnings_show_in_the_window_and_the_status_line() {
 fn the_list_is_one_tab_stop() {
     let mut h = opened(true);
     let first = effects_and_instruments_first(&mut h);
-    h.get_by_role_and_label(egui::accesskit::Role::CheckBox, "Show hidden").focus();
+    // The last control before the list.
+    h.get_by_role_and_label(egui::accesskit::Role::Button, "Scan for Plugins").focus();
     h.run_steps(2);
     press(&mut h, Key::Tab);
     assert_eq!(focused(&h), Some(plugin_browser::row_id(&first)), "Tab from the filters lands on the list's first row");
@@ -179,4 +180,67 @@ fn the_list_is_one_tab_stop() {
 fn effects_and_instruments_first(h: &mut Harness<'_, SoundApp>) -> String {
     let v = h.state_mut().engine.execute("plugins.list", &json!({})).unwrap();
     v["plugins"][0]["id"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn enter_in_the_search_moves_into_the_list_and_inserts_nothing() {
+    let mut h = opened(true);
+    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
+    h.run_steps(3);
+    let (id, _) = effects()[0].clone();
+    press(&mut h, Key::Enter);
+    let inserted = |h: &Harness<'_, SoundApp>| {
+        let s = h.state().engine.session();
+        s.tracks.iter().find(|t| t.name == "Voice").unwrap().mixer.inserts.iter().flatten().count()
+    };
+    assert_eq!(inserted(&h), 0, "Enter in the search field inserts nothing");
+    assert_eq!(focused(&h), Some(plugin_browser::row_id(&id)), "it moves focus to the first result");
+    press(&mut h, Key::Enter);
+    assert_eq!(inserted(&h), 1, "Enter on the row inserts it");
+}
+
+#[test]
+fn a_mark_that_could_not_be_saved_says_why_in_the_live_region() {
+    // A settings folder that can't be made: its path runs through a file.
+    let base = std::env::temp_dir().join(format!("soundcraft-browser-unsaved-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).unwrap();
+    std::fs::write(base.join("a-file"), b"").unwrap();
+    let mut h = opened(true);
+    h.state_mut().engine.set_settings_dir(&base.join("a-file").join("settings"));
+    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
+    h.run_steps(3);
+    let (_, name) = effects()[0].clone();
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::F);
+    let note = h.state().plugin_browser.note.clone();
+    assert!(note.starts_with(&name) && note.contains("for this session only"), "{note}");
+    assert!(note.contains("not saved"), "the engine's reason is in the same announcement: {note}");
+    assert!(h.query_by_label_contains("for this session only").is_some(), "and it is on screen");
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn the_highlighted_row_is_selected_for_screen_readers_not_toggled() {
+    let mut h = opened(true);
+    h.state_mut().plugin_browser.filters.kind = Some("effect".into());
+    h.run_steps(3);
+    let list = effects();
+    press(&mut h, Key::ArrowDown);
+    press(&mut h, Key::ArrowDown);
+    let node = |h: &Harness<'_, SoundApp>, name: &str| {
+        let label = format!("{name}, ");
+        let n = h.get_by_label_contains(&label);
+        let n = n.accesskit_node();
+        (n.is_selected(), n.toggled())
+    };
+    assert_eq!(node(&h, &list[1].1), (Some(true), None), "the highlighted option is selected");
+    assert_eq!(node(&h, &list[0].1), (Some(false), None), "the others are not");
+}
+
+#[test]
+fn scan_for_plugins_is_a_named_button_in_the_tab_order() {
+    let h = opened(true);
+    let button = h.get_by_role_and_label(egui::accesskit::Role::Button, "Scan for Plugins");
+    assert!(button.accesskit_node().data().supports_action(egui::accesskit::Action::Focus), "reachable by keyboard");
 }
