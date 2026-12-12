@@ -53,3 +53,64 @@ fn groups_list_rows_are_named_and_report_whether_the_group_is_active() {
     assert!(h.state().engine.session().groups.iter().all(|g| !g.active));
     assert_eq!(h.get_by_role_and_label(Role::CheckBox, "Rhythm").accesskit_node().toggled(), Some(Toggled::False));
 }
+
+#[test]
+fn a_focused_group_row_suspends_and_resumes_its_group_from_the_keyboard() {
+    let mut h = harness();
+    let active = |h: &Harness<'static, SoundApp>| h.state().engine.session().groups.iter().any(|g| g.active);
+    assert!(active(&h));
+    for (key, want) in [(egui::Key::Enter, false), (egui::Key::Space, true)] {
+        h.get_by_role_and_label(Role::CheckBox, "Rhythm").focus();
+        h.run_steps(2);
+        h.key_press(key);
+        h.run_steps(2);
+        assert_eq!(active(&h), want, "{key:?}");
+        let row = h.get_by_role_and_label(Role::CheckBox, "Rhythm");
+        assert_eq!(row.accesskit_node().toggled(), Some(if want { Toggled::True } else { Toggled::False }), "{key:?}");
+        assert!(row.accesskit_node().is_focused(), "{key:?}: focus stays on the row");
+        assert!(ringed(&h, row.rect()), "{key:?}: the focused row shows a focus ring");
+        assert!(!h.state().engine.transport.playing, "{key:?} on the row is for the row, not the transport");
+    }
+}
+
+/// Whether this frame painted the selected-row fill under the centre of `row`.
+fn highlighted(h: &Harness<'static, SoundApp>, row: egui::Rect) -> bool {
+    fn walk(shape: &egui::Shape, fill: egui::Color32, at: egui::Pos2) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| walk(s, fill, at)),
+            egui::Shape::Rect(r) => r.fill == fill && r.rect.contains(at),
+            _ => false,
+        }
+    }
+    let fill = soundcraft_ui_egui::theme::Tokens::current().row_selected;
+    h.output().shapes.iter().any(|s| walk(&s.shape, fill, row.center()))
+}
+
+/// Whether this frame outlined `row` in the text colour, the Groups list's focus ring.
+fn ringed(h: &Harness<'static, SoundApp>, row: egui::Rect) -> bool {
+    fn walk(shape: &egui::Shape, ink: egui::Color32, row: egui::Rect) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| walk(s, ink, row)),
+            egui::Shape::Rect(r) => {
+                r.stroke.color == ink && r.stroke.width > 0.0 && r.rect.contains_rect(row.shrink(1.0)) && row.contains_rect(r.rect)
+            }
+            _ => false,
+        }
+    }
+    let ink = soundcraft_ui_egui::theme::Tokens::current().text;
+    h.output().shapes.iter().any(|s| walk(&s.shape, ink, row))
+}
+
+#[test]
+fn an_active_group_row_is_highlighted_like_a_selected_row_until_it_is_suspended() {
+    let mut h = harness();
+    let row = h.get_by_role_and_label(Role::CheckBox, "Rhythm").rect();
+    assert!(highlighted(&h, row), "the active group's row is highlighted");
+    h.get_by_role_and_label(Role::CheckBox, "Rhythm").click();
+    h.run_steps(2);
+    assert!(h.state().engine.session().groups.iter().all(|g| !g.active));
+    assert!(!highlighted(&h, row), "the suspended group's row is not");
+    h.get_by_role_and_label(Role::CheckBox, "Rhythm").click();
+    h.run_steps(2);
+    assert!(highlighted(&h, row), "turned back on, it is highlighted again");
+}
