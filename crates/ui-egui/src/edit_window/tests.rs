@@ -2988,3 +2988,18 @@ fn the_status_line_is_announced_when_it_changes() {
     let said = h.get_by(|n| n.value().is_some_and(|l| l.contains(message)));
     assert_eq!(said.accesskit_node().live(), egui::accesskit::Live::Polite, "a status set away from focus is read out");
 }
+
+#[test]
+fn the_same_status_again_is_announced_again() {
+    let mut h = harness(1);
+    let message = "The sampler's sample isn't in this session: load kick.wav again";
+    let shown = |h: &Harness<SoundApp>| h.query_by(|n| n.value().is_some_and(|v| v.contains(message))).is_some();
+    h.state_mut().ui.say(message.into());
+    h.run_steps(2);
+    assert!(shown(&h), "the status line has the message");
+    h.state_mut().ui.say(message.into());
+    h.step();
+    assert!(!shown(&h), "the same message again leaves the live region for a frame, so it changes");
+    h.run_steps(2);
+    assert!(shown(&h), "and then is there again to be read");
+}

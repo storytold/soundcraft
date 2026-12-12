@@ -910,7 +910,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 // A preset whose sampler sample isn't in this session says which to load again.
                 Ok(ref v) if let Some(missing) = v["missing_samples"].as_array().filter(|m| !m.is_empty()) => {
                     let names = missing.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ");
-                    app.ui.status = crate::localized_format!("The sampler's sample isn't in this session: load {} again", names);
+                    app.ui.say(crate::localized_format!("The sampler's sample isn't in this session: load {} again", names));
                 }
                 Ok(_) => {}
                 Err(e) => app.ui.status = e,

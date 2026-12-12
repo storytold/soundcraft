@@ -117,7 +117,12 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let shown = ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, left, regular(11.0), t.text_dim);
     // The status is often set away from focus (a command's warning or error), so a screen reader is told.
     let said = ui.interact(shown, ui.scope_id().with("status"), egui::Sense::hover());
-    said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &app.ui.status));
+    // The same message again is left out for a frame, so the live region changes and says it again.
+    let repeat = std::mem::take(&mut app.ui.status_repeat);
+    if repeat {
+        ui.ctx().request_repaint();
+    }
+    said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, if repeat { "" } else { app.ui.status.as_str() }));
     ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
     ui.painter().text(
