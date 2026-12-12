@@ -154,3 +154,12 @@ fn preferences_is_greyed_out_while_unsaved_work_is_offered() {
     });
     assert!(!preferences(&app), "Recover Unsaved Work is modal");
 }
+
+#[test]
+fn preferences_is_greyed_out_while_a_framework_dialog_is_open() {
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let preferences = |app: &soundcraft_ui_egui::SoundApp| menus::item_state(app, "Setup > Preferences...", Some("setup.preferences")).0;
+    assert!(preferences(&app));
+    app.framework_dialogs.open(craft_update::stack_dialogs::UpdateCheckDialog::new("0.0.0"));
+    assert!(!preferences(&app), "the update check's dialog is modal");
+}

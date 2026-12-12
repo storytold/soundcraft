@@ -451,7 +451,12 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
 /// another Preferences, nor Recover Unsaved Work, which `app.leftovers` holds): the menu bar's ⌘, reaches it past the
 /// dialog's window.
 fn preferences_menu_enabled(app: &SoundApp) -> bool {
-    !app.ui.show_preferences && app.dialogs.open.is_none() && app.leftovers.is_empty() && !app.is_playing() && !app.engine.transport.recording
+    !app.ui.show_preferences
+        && app.dialogs.open.is_none()
+        && app.framework_dialogs.is_empty()
+        && app.leftovers.is_empty()
+        && !app.is_playing()
+        && !app.engine.transport.recording
 }
 
 fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
