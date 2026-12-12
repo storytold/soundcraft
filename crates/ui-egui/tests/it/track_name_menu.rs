@@ -84,7 +84,7 @@ fn open_activation_menu(h: &mut Harness<SoundApp>, context_track: Option<TrackId
     };
     let at = match h.state().ui.window {
         MainWindow::Edit => {
-            let (_, row) = h.state().edit_layout.rows.iter().find(|(track, _)| *track == id).unwrap();
+            let (_, row) = h.state().edit_layout.rows.iter().find(|(track, _)| *track == id.0).unwrap();
             pos2(row[0] + 60.0, row[1] + 10.0)
         }
         MainWindow::Mix => {
