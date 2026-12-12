@@ -183,6 +183,7 @@
 	EQ3 7-Band	EQ3 七段
 	Edit	编辑
 	Edit Lock/Unlock	编辑锁定/解锁
+	Edit locked	编辑已锁定
 	Edit Window Scrolling	编辑窗口滚动
 	Edit Window Views	编辑窗口视图
 	Edit/Tool Mode Keyboard Lock	编辑/工具模式键盘锁定
@@ -498,6 +499,7 @@
 	Tile Vertical	垂直平铺
 	Time Compression Expansion	时间压缩扩展
 	Time Lock/Unlock	时间锁定/解锁
+	Time locked	时间已锁定
 	Time Operations	时间操作
 	Time Operations Window	时间操作窗口
 	Time Shift	时间偏移
