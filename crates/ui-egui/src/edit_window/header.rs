@@ -5,8 +5,8 @@ use super::{
     bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
 
-/// Draw one track header: resize edge, selection and context menu, folder/options control, automation-lane toggle,
-/// name and the remaining track controls.
+/// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
+/// a folder's open/close button, name and the remaining track controls.
 pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool, head_bg: Color32) {
     let id = track.id;
     // Click on header background selects the track.
@@ -100,14 +100,10 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     let round = at(2.0, 2.0, 10.0, 10.0);
     let rresp = ui.interact(round, ui.scope_id().with(("options", id.0)), Sense::click());
     ui.painter().circle_filled(round.center(), 5.0, shade(strip, if rresp.hovered() { 0.6 } else { 0.45 }));
-    arrow(ui.painter(), round.center(), !track.is_folder() || track.folder_open, ink);
-    if track.is_folder() {
-        if rresp.on_hover_text(crate::localization::text(if track.folder_open { "Close folder" } else { "Open folder" })).clicked() {
-            let _ = app.run("track.folder_toggle", json!({"track": id.0}));
-        }
-    } else {
-        egui::Popup::menu(&rresp.on_hover_text(crate::localization::text("Track options"))).show(|ui| track_context_menu(app, ui, id));
-    }
+    // Every track's round button, a folder's too, opens the track options; a folder opens and
+    // closes with the folder button beside its name.
+    arrow(ui.painter(), round.center(), true, ink);
+    egui::Popup::menu(&rresp.on_hover_text(crate::localization::text("Track options"))).show(|ui| track_context_menu(app, ui, id));
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
         let aresp = ui.interact(ar, ui.scope_id().with(("auto_lane", id.0)), Sense::click());
@@ -136,7 +132,12 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     let id = track.id;
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     let indent = folder_depth(app.engine.session(), track) as f32 * 10.0;
-    let name_r = at(16.0 + indent, 1.5, 97.0 - indent, 15.0);
+    // A folder's name starts after its folder button.
+    let button = if track.is_folder() { FOLDER_BUTTON_W } else { 0.0 };
+    if track.is_folder() {
+        folder_button(app, ui, track, at(16.0 + indent, 1.5, FOLDER_BUTTON_W - 1.0, 15.0));
+    }
+    let name_r = at(16.0 + indent + button, 1.5, 97.0 - indent - button, 15.0);
     if selected {
         ui.painter().rect_filled(name_r, 2.0, t.name_field_sel);
     }
@@ -456,6 +457,50 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
                 });
             }
         }
+    }
+}
+
+/// Width of a folder's open/close button, left of its name.
+const FOLDER_BUTTON_W: f32 = 17.0;
+
+/// A folder's open/close button: a folder icon in the folder's colour, drawn open while the
+/// folder shows its members and shut while it hides them. Like the Tracks list's folder arrow it
+/// is named for what it does, with the folder's name as its description, and reports whether
+/// the folder is expanded.
+fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
+    let t = Tokens::current();
+    let open = track.folder_open;
+    let resp = ui.interact(r, ui.scope_id().with(("folder_button", track.id.0)), Sense::click());
+    let what = crate::localization::text(if open { "Close folder" } else { "Open folder" });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), what));
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_description(track.name.clone());
+        node.set_expanded(open);
+    });
+    let lit = resp.hovered() || resp.has_focus();
+    folder_icon(ui.painter(), r.center(), open, rgb(track.color), if lit { t.text } else { t.text.lerp_to_gamma(t.text_dim, 0.4) });
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+    }
+    if resp.on_hover_text(what).clicked() {
+        let _ = app.run("track.folder_toggle", json!({"track": track.id.0, "open": !open}));
+    }
+}
+
+/// A folder icon centred on `c`, filled with `fill` and outlined with `ink`: a shut folder, or an
+/// open one with its front leaf dropped forward.
+fn folder_icon(p: &egui::Painter, c: Pos2, open: bool, fill: Color32, ink: Color32) {
+    let edge = Stroke::new(1.0, ink);
+    let (x0, x1, y0, y1) = (c.x - 6.5, c.x + 6.5, c.y - 5.0, c.y + 5.0);
+    let tab = vec![pos2(x0, y0 + 2.0), pos2(x0 + 1.0, y0), pos2(x0 + 5.0, y0), pos2(x0 + 6.0, y0 + 2.0)];
+    p.add(Shape::convex_polygon(tab, fill, edge));
+    let back = Rect::from_min_max(pos2(x0, y0 + 2.0), pos2(x1, y1));
+    if open {
+        p.rect(back, 0.5, shade(fill, -0.45), edge, StrokeKind::Middle);
+        let leaf = vec![pos2(x0 + 2.5, y0 + 4.5), pos2(x1 + 1.5, y0 + 4.5), pos2(x1 - 1.0, y1), pos2(x0, y1)];
+        p.add(Shape::convex_polygon(leaf, fill, edge));
+    } else {
+        p.rect(back, 0.5, fill, edge, StrokeKind::Middle);
     }
 }
 
