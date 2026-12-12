@@ -104,7 +104,8 @@ pub(super) fn hit(gl: &GainLane<'_>, p: Pos2) -> Option<GainHit> {
         let Some(b) = gl.body(c).filter(|b| b.expand(POINT_GRAB).contains(p)) else { continue };
         // As in `clip_at`, a later clip in the playlist is drawn over an earlier one and hides its points.
         let later = clips.get(i + 1..).unwrap_or_default();
-        for &(at, db) in &c.gain_env {
+        // Breakpoints a trim has left past the clip's edges are not drawn, so they cannot be grabbed.
+        for &(at, db) in c.gain_env.iter().filter(|(at, _)| (0..=c.length).contains(at)) {
             let pos = c.start.saturating_add(at);
             let d = pos2(x_of(gl.s, gl.tl, pos), gain_y(b, c.gain_db + db)).distance(p);
             // Distance first, so only a point that would win scans the later clips.
@@ -283,6 +284,19 @@ mod tests {
         });
         let p = pos2(400.5, gain_y(super::clip_rect(&s, TL, LANE, &s.track(t).unwrap().clips()[1]), 0.0));
         assert_eq!(press(&s, t, p), Some(GainHit::Line { clip: ClipId(902) }), "the boundary point belongs to the clip drawn over it");
+    }
+
+    #[test]
+    fn a_point_a_trim_left_past_the_clips_end_cannot_be_grabbed() {
+        // A runs 0..10 000; its point at 10 040 lies 4 points past the end, where nothing is drawn.
+        let (s, t) = lane(|base| {
+            let mut a = clip(base, 901, 0, 10_000);
+            a.gain_env = vec![(10_040, 0.0)];
+            vec![a]
+        });
+        let body = super::clip_rect(&s, TL, LANE, &s.track(t).unwrap().clips()[0]);
+        let p = pos2(1004.0, gain_y(body, 0.0));
+        assert!(!matches!(press(&s, t, p), Some(GainHit::Point { .. })), "the hidden point is not grabbed");
     }
 
     #[test]

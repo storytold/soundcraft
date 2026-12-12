@@ -1,6 +1,6 @@
 use super::automation::{automation_id, breakpoint_at, plugin_range, shown_automation};
 use super::clips::fade_control_position;
-use super::drag::{drag_snap, fade_curve_drag_value, fade_drag_range, spot_or_run};
+use super::drag::{ClipDrag, drag_snap, fade_curve_drag_value, fade_drag_range, spot_or_run};
 use super::gain_line::{self, GainHit, GainLane};
 use super::layout::{sample_at, x_of};
 use super::{
@@ -312,10 +312,7 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     } else if resp.drag_started() {
         app.gesture = match eff {
             Tool::Selector | Tool::Smart => Some(Gesture::Select { track: track.id, anchor: snap(s, at_origin), tracks: vec![track.id] }),
-            Tool::Grabber => hit.as_ref().map(|c| {
-                let clips = if s.edit.selected_clips.contains(&c.id) { s.edit.selected_clips.clone() } else { vec![c.id] };
-                Gesture::MoveClips { clips, grab_at: at_origin, delta: 0, from_track: track.id, to_track: track.id }
-            }),
+            Tool::Grabber => hit.as_ref().map(|c| Gesture::MoveClips(ClipDrag::new(ui.ctx(), s, app.engine.revision, c.id, track.id, at_origin))),
             Tool::Trim => hit.as_ref().map(|c| match near_edge(inp, c) {
                 Some(false) => Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() },
                 _ if at_origin - c.start < c.end() - at_origin => Gesture::TrimStart { clip: c.id, track: track.id, to: c.start },

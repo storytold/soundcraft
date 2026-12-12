@@ -1,11 +1,11 @@
 use super::automation::draw_automation;
-use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence};
+use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
 use super::{
-    Align2, AutoParam, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops, pos2, regular,
-    rgb, vec2,
+    Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
+    pos2, regular, rgb, vec2,
 };
 
 pub(super) fn in_edit_window(s: &Session, t: &Track) -> bool {
@@ -72,6 +72,41 @@ fn paint_strip(ui: &Ui, s: &Session, track: &Track, head: Rect) {
         ui.painter().vline(band.max.x - 0.5, head.y_range(), Stroke::new(1.0, t.border));
     }
     ui.painter().rect_filled(strip_rect(s, track, head), 0.0, rgb(track.color));
+}
+
+/// How far a folder header's body sits below its tab: the height of the name row, so the tab holds
+/// the name. A short header keeps the same proportion.
+const FOLDER_TAB_H: f32 = 16.0;
+
+/// How wide the slanted end of a folder header's tab is.
+const FOLDER_TAB_SLANT: f32 = 5.0;
+
+/// Where a folder header's tab ends: at the right end of the name plate, so the name sits on the tab.
+const FOLDER_TAB_END: f32 = 113.0;
+
+/// The outline of a folder track's header, clockwise from its bottom-left corner: a raised tab over
+/// the colour strip and name, then a body whose top edge sits lower. The shape, not only a colour,
+/// tells a folder from other tracks.
+pub(super) fn folder_outline(head: Rect) -> [Pos2; 6] {
+    let tab_end = (head.min.x + FOLDER_TAB_END).min(head.max.x - 2.0 * FOLDER_TAB_SLANT);
+    let (left, right, top, bottom) = (head.min.x + 0.5, head.max.x - 0.5, head.min.y + 0.5, head.max.y - 0.5);
+    let body = top + FOLDER_TAB_H.min(head.height() * 0.3);
+    [pos2(left, bottom), pos2(left, top), pos2(tab_end, top), pos2(tab_end + FOLDER_TAB_SLANT, body), pos2(right, body), pos2(right, bottom)]
+}
+
+/// Draw a folder header's tab shape: the tab, right of the colour strip, a shade lighter than the
+/// body; the corner right of the tab in the row border's colour, so the tab stands above the body;
+/// and the outline in the name's ink.
+fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Color32) {
+    let t = Tokens::current();
+    let outline = folder_outline(head);
+    let (tab_end, body) = (outline[2].x, outline[4].y);
+    let tab = vec![pos2(strip_right, head.min.y), pos2(tab_end, head.min.y), outline[3], pos2(strip_right, body)];
+    ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, 0.12), Stroke::NONE));
+    let corner = vec![pos2(tab_end, head.min.y), pos2(head.max.x, head.min.y), pos2(head.max.x, body), outline[3]];
+    ui.painter().add(egui::Shape::convex_polygon(corner, t.border, Stroke::NONE));
+    let ink = t.text.lerp_to_gamma(t.text_dim, 0.4);
+    ui.painter().add(egui::Shape::closed_line(outline.to_vec(), Stroke::new(1.0, ink)));
 }
 
 /// Pro Tools' track-name click: Shift adds the tracks up to the nearest selected one, Cmd/Ctrl adds or removes one.
@@ -233,6 +268,9 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
     ui.painter().hline(strip_rect(&s, track, head).max.x..=head.max.x, head.min.y + 0.5, Stroke::new(1.0, t.edge_light));
+    if track.is_folder() {
+        paint_folder_shape(ui, head, strip_rect(&s, track, head).max.x, head_bg);
+    }
     track_header(app, ui, track, head, selected, head_bg);
     // Lane.
     ui.painter().vline(tl.min.x - 0.5, row.y_range(), Stroke::new(1.0, t.border));
@@ -251,16 +289,35 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         describe_folder_preview(ui, &s, track, ranges, tl, painter.clip_rect());
     }
     let auto_view = AutoParam::parse(&track.view);
-    let sorted = track.clips().is_sorted_by_key(|c| c.start);
-    let cut_of = clip_cuts(track.clips());
-    for clip in track.clips() {
-        if !clip.range().overlaps(&view) {
-            continue;
+    // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
+    // place, and in Shuffle an extended clip over the neighbours the release will push along.
+    let preview = trim_lane_preview(app, &s, track);
+    let mut clips: Vec<&Clip> = track.clips().iter().collect();
+    let mut on_top = None;
+    if let Some((p, top)) = &preview {
+        if let Some(slot) = clips.iter_mut().find(|c| c.id == p.id) {
+            *slot = p;
         }
-        draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, clip, cut_of(clip), auto_view.is_some());
+        // As the playlist sorts on release, so clips that come to share a start keep their order.
+        clips.sort_by_key(|c| (c.start, c.id.0));
+        on_top = top.then_some(p.id);
+    }
+    let sorted = clips.is_sorted_by_key(|c| c.start);
+    let cut_of = clip_cuts(&clips);
+    // Stacking order: the lane's order, with a promoted clip moved to the end.
+    let mut drawn: Vec<&Clip> = clips.iter().copied().filter(|c| c.range().overlaps(&view)).collect();
+    if let Some(top) = on_top
+        && let Some(i) = drawn.iter().position(|c| c.id == top)
+    {
+        let c = drawn.remove(i);
+        drawn.push(c);
+    }
+    let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane };
+    for clip in &drawn {
+        draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
-    crate::video_track::draw_lane(app, &painter, &s, track, tl, lane);
+    crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
     if s.edit.grid_lines {
         grid.draw(&painter, lane);
     }
@@ -304,11 +361,12 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         ui.painter().rect_filled(lane, 0.0, t.playlist_lane);
         ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
-        let sorted = track.clips().is_sorted_by_key(|c| c.start);
+        let sorted = pl.clips.is_sorted_by_key(|c| c.start);
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
         let cut_of = clip_cuts(&pl.clips);
+        let clips: Vec<&Clip> = pl.clips.iter().collect();
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
-            draw_clip(&ClipLane { app, painter: &painter, s: &s, track, sorted, tl, lane }, c, cut_of(c), false);
+            draw_clip(&ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane }, c, cut_of(c), false);
         }
         let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
         if resp.clicked()
@@ -396,6 +454,8 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, o
                 let tracks: Vec<TrackId> = selection.iter().copied().map(TrackId).collect();
                 app.dialogs.open_group(&app.engine, &tracks);
                 app.dialogs.return_focus_to(opener);
+            } else if cmd == "track.delete" {
+                app.dialogs.open_delete_tracks(&app.engine, selection.iter().map(|&t| TrackId(t)).collect());
             } else {
                 let _ = app.run(cmd, json!({"tracks": selection}));
             }

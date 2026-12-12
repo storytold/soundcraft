@@ -164,6 +164,29 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
     }
 }
 
+/// Play Edit (`transport.play_selection`) plays a range once, and plays on from an insertion
+/// point instead of playing a single sample and stopping.
+#[test]
+fn play_selection_plays_on_from_an_insertion_point() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut session = app.engine.session().clone();
+    session.edit.selection = soundcraft_time::Range::new(48_000, 48_000);
+    app.engine.replace_session(session);
+    app.run("transport.play_selection", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((48_000, None, None)), "an insertion point plays on");
+    app.handle_transport(0.25);
+    assert!(app.is_playing(), "still playing after a quarter second");
+
+    app.stop_play();
+    let mut session = app.engine.session().clone();
+    session.edit.selection = soundcraft_time::Range::new(12_000, 24_000);
+    app.engine.replace_session(session);
+    app.run("transport.play_selection", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((12_000, Some(24_000), None)), "a range plays once to its end");
+}
+
 #[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -191,6 +214,70 @@ fn clear_all_clip_indicators_clears_every_meter() {
     app.main_meter.clip = true;
     app.run("track.clear_clip_indicators", json!({})).unwrap();
     assert!(!app.meters[&kick].clip && !app.main_meter.clip);
+}
+
+/// The demo session in the Edit window, with Kick's and Snare's clip lights lit; returns their ids.
+fn clipped_kick_and_snare() -> (egui_kittest::Harness<'static, SoundApp>, TrackId, TrackId) {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        assert!(h.get_by_label("Kick clip light").accesskit_node().is_disabled(), "an unlit light takes no press");
+    }
+    for t in [kick, snare] {
+        h.state_mut().meters.entry(t).or_default().clip = true;
+    }
+    h.run_steps(2);
+    (h, kick, snare)
+}
+
+/// A lit clip light is a button: pressing it clears the clip lights, as Clear All Clip Indicators does. Screen readers
+/// hear which meter it belongs to and whether it is lit; an unlit light can't be pressed.
+#[test]
+fn clicking_a_lit_clip_light_clears_the_clip_lights() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let (mut h, kick, snare) = clipped_kick_and_snare();
+    let light = h.get_by_label("Kick clip light");
+    assert!(!light.accesskit_node().is_disabled());
+    assert_eq!(light.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the light says it is lit");
+    light.click();
+    h.run_steps(2);
+    assert!(!h.state().meters[&kick].clip && !h.state().meters[&snare].clip, "the press clears every clip light");
+    assert_ne!(h.get_by_label("Kick clip light").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+}
+
+/// Pressing a focused clip light by keyboard clears it and leaves the focus on it, now dark, so the screen reader hears
+/// the change on the focused control and Tab carries on from the light instead of from the top of the window.
+#[test]
+fn pressing_a_clip_light_by_keyboard_keeps_the_focus_on_it() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let (mut h, kick, snare) = clipped_kick_and_snare();
+    h.get_by_label("Kick clip light").focus();
+    h.run_steps(2);
+    assert!(h.get_by_label("Kick clip light").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(!h.state().meters[&kick].clip && !h.state().meters[&snare].clip, "Enter clears the clip lights");
+    let light = h.get_by_label("Kick clip light");
+    assert!(light.is_focused(), "the focus stays on the light it pressed");
+    assert!(!light.accesskit_node().is_disabled(), "the focused light is not reported as disabled");
+    assert_ne!(light.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the focused light says it is dark");
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    assert!(!h.get_by_label("Kick clip light").is_focused());
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "Tab moves on to another control");
+    h.run_steps(2);
+    assert!(h.get_by_label("Kick clip light").accesskit_node().is_disabled(), "once the focus leaves, the dark light is inert again");
 }
 
 #[test]
@@ -904,8 +991,8 @@ fn holding_a_zoom_chord_keeps_zooming() {
     assert_eq!(app.engine.session().edit.zoom.waveform_zoom, waveform * 8.0, "Cmd+Alt+] and two repeats raise the waveform three steps");
 }
 
-/// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once and a held
-/// `fixed` key (Enter) still adds one marker.
+/// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once, and a held
+/// `fixed` key (Enter) opens the new-marker dialog once without its repeats pressing OK.
 #[test]
 fn holding_cmd_z_or_enter_still_runs_once() {
     let (ctx, mut app) = app_for_keys();
@@ -917,7 +1004,21 @@ fn holding_cmd_z_or_enter_still_runs_once() {
     assert_eq!(app.engine.undo_history().len(), depth - 1, "auto-repeats of Cmd+Z are ignored");
     let markers = app.engine.session().markers.len();
     hold_key(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::NONE);
-    assert_eq!(app.engine.session().markers.len(), markers + 1, "auto-repeats of Enter are ignored");
+    assert_eq!(app.dialogs.open_name(), Some("new_memory_location"), "Enter opens the new-marker dialog");
+    assert_eq!(app.engine.session().markers.len(), markers, "auto-repeats of Enter do not press its OK");
+    key_pass(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    key_pass(&ctx, &mut app, Vec::new());
+    assert_eq!(app.engine.session().markers.len(), markers + 1, "a fresh Enter presses OK once");
 }
 
 /// A fresh physical Cmd+Z and an identical scripted Cmd+Z in one frame are distinct actions.
