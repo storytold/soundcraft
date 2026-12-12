@@ -73,7 +73,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 // scrolled to, until a typed value applies.
                 let refusal_id = egui::Id::unique(("plugin_refused", tid.0, slot));
                 if let Some(said) = ui.data(|d| d.get_temp::<String>(refusal_id)) {
-                    ui.colored_label(ui.visuals().error_fg_color, said);
+                    // In the theme's text colour, which reads in every theme; the words say it is a refusal.
+                    ui.label(egui::RichText::new(said).color(Tokens::current().text).strong());
                 }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
