@@ -591,26 +591,103 @@ mod tests {
         assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
         assert_eq!(app.run("ui.language", json!({"language": "pt-BR"})), Ok(json!({"language": "pt-BR"})));
         assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
-        assert!(app.run("ui.language", json!({"language": "xx"})).is_err());
-        assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
+        if crate::fonts::has_hebrew_font(true) {
+            assert_eq!(app.run("ui.language", json!({"language": "he"})), Ok(json!({"language": "he"})));
+            assert_eq!(app.ui.language, crate::localization::Language::Hebrew);
+            assert_eq!(app.run("ui.language", json!({"language": "iw"})), Ok(json!({"language": "he"})));
+            assert_eq!(app.ui.language, crate::localization::Language::Hebrew);
+        }
+        let xx_err = app.run("ui.language", json!({"language": "xx"})).expect_err("unknown language fails");
+        assert!(xx_err.contains("he"), "{xx_err}");
+        let expected =
+            if crate::fonts::has_hebrew_font(true) { crate::localization::Language::Hebrew } else { crate::localization::Language::PortugueseBrazil };
+        assert_eq!(app.ui.language, expected);
         assert!(crate::menus::UI_COMMANDS.iter().any(|command| command.0 == "ui.language"));
         assert_eq!(app.run("ui.language", json!({"language": "zh-Hans"})), Ok(json!({"language": "zh-Hans"})));
         assert_eq!(app.ui.language, crate::localization::Language::SimplifiedChinese);
     }
 
     #[test]
+    fn hebrew_requires_hebrew_system_font_and_falls_back_to_english() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.set_system_fonts(false);
+        assert!(app.run("ui.language", json!({"language": "he"})).is_err());
+        assert_eq!(app.ui.language, crate::localization::Language::English);
+        assert!(app.run("ui.set", json!({"language": "he"})).is_err());
+        assert_eq!(app.ui.language, crate::localization::Language::English);
+        assert!(app.run("ui.set", json!({"show_preferences": false})).is_ok());
+        // Simulate loading a persisted Hebrew preference when system fonts are disabled: the saved
+        // preference is preserved while the active UI falls back to English with a status notice.
+        app.ui.language = crate::localization::Language::Hebrew;
+        let ctx = egui::Context::default();
+        app.logic(&ctx);
+        assert_eq!(app.ui.language, crate::localization::Language::Hebrew);
+        assert_eq!(app.effective_language(), crate::localization::Language::English);
+        assert_eq!(app.run("ui.language", json!({})), Ok(json!({"language": "en"})));
+        assert!(app.ui.status.contains("Hebrew"), "expected fallback notice in status, got {:?}", app.ui.status);
+        assert!(!ctx.global_style().right_to_left);
+
+        // Appearance language picker shows the effective language (English) and a fallback note.
+        app.extra.show_ui_customization = true;
+        ctx.enable_accesskit();
+        let mut a11y_texts = Vec::new();
+        for _ in 0..2 {
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                crate::panels::extra_windows::show(&mut app, &ctx);
+            });
+            out.textures_delta.clear();
+            if let Some(update) = out.platform_output.accesskit_update {
+                a11y_texts = update.nodes.into_iter().filter_map(|(_, node)| node.label().or_else(|| node.value()).map(str::to_owned)).collect();
+            }
+        }
+        assert!(a11y_texts.iter().any(|s| s == "English"), "picker should reflect effective English language: {a11y_texts:?}");
+        assert!(!a11y_texts.iter().any(|s| s == "עברית"), "picker should not show Hebrew while falling back to English");
+        assert!(
+            a11y_texts.iter().any(|s| s.contains("Saved Hebrew preference is unavailable")),
+            "expected fallback note in Appearance window: {a11y_texts:?}"
+        );
+    }
+
+    #[test]
+    fn hebrew_selection_applies_rtl_direction_and_english_restores_ltr() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        if !crate::fonts::has_hebrew_font(true) {
+            eprintln!("skipping: no Hebrew system font");
+            return;
+        }
+        let ctx = egui::Context::default();
+        assert_eq!(app.run("ui.language", json!({"language": "he"})), Ok(json!({"language": "he"})));
+        app.logic(&ctx);
+        assert!(ctx.global_style().right_to_left);
+
+        assert_eq!(app.run("ui.language", json!({"language": "en"})), Ok(json!({"language": "en"})));
+        app.logic(&ctx);
+        assert!(!ctx.global_style().right_to_left);
+
+        assert!(app.run("ui.set", json!({"language": "he"})).is_ok());
+        assert_eq!(app.ui.language, crate::localization::Language::Hebrew);
+    }
+
+    #[test]
     fn language_survives_state_round_trip_and_configuration_recall() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-        let _ = app.run("ui.language", json!({"language": "pt-BR"}));
+        let chosen = if crate::fonts::has_hebrew_font(true) {
+            ("he", crate::localization::Language::Hebrew)
+        } else {
+            ("pt-BR", crate::localization::Language::PortugueseBrazil)
+        };
+        assert_eq!(app.run("ui.language", json!({"language": chosen.0})), Ok(json!({"language": chosen.0})));
         let saved = serde_json::to_value(&app.ui).unwrap_or_default();
-        assert_eq!(saved["language"], "pt-BR");
+        assert_eq!(saved["language"], chosen.0);
         let restored: crate::UiState = serde_json::from_value(saved.clone()).unwrap_or_default();
-        assert_eq!(restored.language, crate::localization::Language::PortugueseBrazil);
+        assert_eq!(restored.language, chosen.1);
         // Language is a global preference like the theme: a saved configuration never changes it.
         let mut snapshot = saved;
         snapshot["language"] = json!("en");
         assert_eq!(crate::panels::windows::recall_configuration(&mut app, &snapshot), Ok(()));
-        assert_eq!(app.ui.language, crate::localization::Language::PortugueseBrazil);
+        assert_eq!(app.ui.language, chosen.1);
     }
 
     #[test]

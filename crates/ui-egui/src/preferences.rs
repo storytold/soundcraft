@@ -1280,11 +1280,13 @@ mod tests {
 
     #[test]
     fn preference_search_matches_both_languages() {
-        let _scope = crate::localization::enter(crate::localization::Language::PortugueseBrazil);
-        let control = Control::Check("Auto Backup");
-        assert!(text_matches(&control.search_text(), crate::localization::Language::PortugueseBrazil.text("Auto Backup")));
-        assert!(text_matches(&control.search_text(), "auto backup"));
-        assert!(!text_matches(&control.search_text(), "mixagem"));
+        for language in [crate::localization::Language::PortugueseBrazil, crate::localization::Language::Hebrew] {
+            let _scope = crate::localization::enter(language);
+            let control = Control::Check("Auto Backup");
+            assert!(text_matches(&control.search_text(), language.text("Auto Backup")), "{}", language.id());
+            assert!(text_matches(&control.search_text(), "auto backup"), "{}", language.id());
+            assert!(!text_matches(&control.search_text(), "mixagem"), "{}", language.id());
+        }
     }
 
     #[test]

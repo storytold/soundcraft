@@ -165,7 +165,7 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    let language = app.ui.language;
+    let language = app.effective_language();
     egui::Window::new(egui::RichText::new(crate::localization::text("Appearance")).font(bold(13.0)))
         .id(egui::Id::unique("Appearance"))
         .open(&mut open)
@@ -198,7 +198,7 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
             egui::ComboBox::from_label(crate::localization::text("Language"))
                 .selected_text(crate::localization::text(language.native_name()))
                 .show_ui(ui, |ui| {
-                    for choice in crate::localization::Language::ALL {
+                    for choice in crate::localization::Language::supported_for(app.system_fonts()) {
                         if ui.selectable_label(language == choice, crate::localization::text(choice.native_name())).clicked() {
                             selected_language = Some(choice);
                         }
@@ -206,6 +206,14 @@ fn ui_customization(app: &mut SoundApp, ctx: &egui::Context) {
                 });
             if let Some(choice) = selected_language {
                 let _ = app.run("ui.language", json!({"language": choice.id()}));
+            }
+            if language != app.ui.language {
+                let t = Tokens::current();
+                ui.label(
+                    egui::RichText::new("Saved Hebrew preference is unavailable without a Hebrew system font; showing English.")
+                        .small()
+                        .color(t.text_dim),
+                );
             }
             let mut chosen = None;
             egui::ComboBox::from_label(crate::localization::text("Theme")).selected_text(crate::localization::text(app.ui.theme.label())).show_ui(

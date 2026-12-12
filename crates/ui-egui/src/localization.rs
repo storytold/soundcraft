@@ -4,6 +4,8 @@
 mod es;
 #[path = "../locales/fr/mod.rs"]
 mod fr;
+#[path = "../locales/he/mod.rs"]
+mod he;
 #[path = "../locales/pt-BR/mod.rs"]
 mod pt_br;
 #[path = "../locales/zh-Hans/mod.rs"]
@@ -29,11 +31,13 @@ pub enum Language {
     Spanish,
     #[serde(rename = "zh-Hans")]
     SimplifiedChinese,
+    #[serde(rename = "he")]
+    Hebrew,
 }
 
 impl Language {
     /// All supported languages, in the order they are shown in the language menu.
-    pub const ALL: [Self; 5] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese];
+    pub const ALL: [Self; 6] = [Self::English, Self::PortugueseBrazil, Self::French, Self::Spanish, Self::SimplifiedChinese, Self::Hebrew];
 
     /// Stable language tag used in preferences and control commands.
     pub const fn id(self) -> &'static str {
@@ -43,6 +47,7 @@ impl Language {
             Self::French => "fr",
             Self::Spanish => "es",
             Self::SimplifiedChinese => "zh-Hans",
+            Self::Hebrew => "he",
         }
     }
 
@@ -54,19 +59,73 @@ impl Language {
             Self::French => "French",
             Self::Spanish => "Spanish",
             Self::SimplifiedChinese => "Simplified Chinese",
+            Self::Hebrew => "Hebrew",
         }
     }
 
+    /// Whether this language has the glyphs it needs when `hebrew_font` indicates a Hebrew-capable
+    /// face is available in the active font set.
+    ///
+    /// Bundled egui fonts cover Latin and Cyrillic only, so Hebrew is offered only when a Hebrew
+    /// system font is loaded (never on WebAssembly or when system fonts lack Hebrew).
+    pub const fn supported_with(self, hebrew_font: bool) -> bool {
+        hebrew_font || !matches!(self, Self::Hebrew)
+    }
+
+    /// Whether this language is available on the current target with system fonts enabled.
+    pub fn is_supported(self) -> bool {
+        self.supported_with(crate::fonts::has_hebrew_font(true))
+    }
+
+    /// Whether this language is available given whether system fonts are enabled.
+    pub fn is_supported_with_system_fonts(self, system_fonts: bool) -> bool {
+        self.supported_with(crate::fonts::has_hebrew_font(system_fonts))
+    }
+
+    /// Languages selectable in the UI when system fonts are enabled or disabled.
+    pub fn supported_for(system_fonts: bool) -> impl Iterator<Item = Self> {
+        let hebrew_font = crate::fonts::has_hebrew_font(system_fonts);
+        Self::ALL.into_iter().filter(move |language| language.supported_with(hebrew_font))
+    }
+
+    /// Languages selectable in the UI on the current target with system fonts enabled.
+    pub fn supported() -> impl Iterator<Item = Self> {
+        Self::supported_for(true)
+    }
+
+    /// Parses a language tag without checking font availability.
+    pub fn parse_any(tag: &str) -> Option<Self> {
+        let trimmed = tag.trim();
+        let primary = trimmed.split(['-', '_', '.', '@']).next().unwrap_or("");
+        if primary.eq_ignore_ascii_case("iw") || primary.eq_ignore_ascii_case("he") {
+            Some(Self::Hebrew)
+        } else {
+            Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(trimmed))
+        }
+    }
+
+    /// Parses a language tag, filtering by whether a Hebrew-capable font is available.
+    pub fn parse_for(tag: &str, hebrew_font: bool) -> Option<Self> {
+        Self::parse_any(tag).filter(|language| language.supported_with(hebrew_font))
+    }
+
     pub fn parse(tag: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|language| language.id().eq_ignore_ascii_case(tag.trim()))
+        Self::parse_for(tag, crate::fonts::has_hebrew_font(true))
     }
 
     /// Rewrites the decimal point of a rendered number for this language.
     pub fn localize_decimal(self, number: &str) -> String {
         match self {
-            Self::English => number.to_owned(),
+            Self::English | Self::SimplifiedChinese | Self::Hebrew => number.to_owned(),
             Self::PortugueseBrazil | Self::French | Self::Spanish => number.replace('.', ","),
-            Self::SimplifiedChinese => number.to_owned(),
+        }
+    }
+
+    /// Writing direction of the language; layouts mirror when this is `Direction::Rtl`.
+    pub const fn direction(self) -> craft_ui::runtime::env::Direction {
+        match self {
+            Self::English | Self::PortugueseBrazil | Self::French | Self::Spanish | Self::SimplifiedChinese => craft_ui::runtime::env::Direction::Ltr,
+            Self::Hebrew => craft_ui::runtime::env::Direction::Rtl,
         }
     }
 
@@ -78,6 +137,15 @@ impl Language {
             Self::French => fr::translate(source).unwrap_or(source),
             Self::Spanish => es::translate(source).unwrap_or(source),
             Self::SimplifiedChinese => zh_hans::translate(source).unwrap_or(source),
+            Self::Hebrew => he::translate(source).unwrap_or(source),
+        }
+    }
+
+    /// Returns a language-specific plural unit override for relative age strings when `n != 1`.
+    pub(crate) fn plural_time_unit(self, unit: &str) -> Option<&'static str> {
+        match self {
+            Self::Hebrew => he::plural_time_unit(unit),
+            _ => None,
         }
     }
 }
@@ -114,6 +182,7 @@ fn error_text_in(language: Language, message: &str, depth: usize) -> String {
         Language::French => fr::ERROR_TEMPLATES,
         Language::Spanish => es::ERROR_TEMPLATES,
         Language::SimplifiedChinese => zh_hans::ERROR_TEMPLATES,
+        Language::Hebrew => he::ERROR_TEMPLATES,
     };
     let mut best: Option<(usize, &str, Vec<(String, String)>)> = None;
     for (template, translation) in templates {
@@ -373,21 +442,57 @@ mod tests {
     #[test]
     fn language_tags_are_stable_and_round_trip() {
         for language in Language::ALL {
-            assert_eq!(Language::parse(language.id()), Some(language));
+            assert_eq!(Language::parse_any(language.id()), Some(language));
             let encoded = serde_json::to_value(language).unwrap_or_default();
             let decoded: Language = serde_json::from_value(encoded).unwrap_or_default();
             assert_eq!(decoded, language);
         }
-        assert_eq!(Language::parse(" PT-br "), Some(Language::PortugueseBrazil));
-        assert_eq!(Language::parse(" FR "), Some(Language::French));
+        assert_eq!(Language::parse_any(" PT-br "), Some(Language::PortugueseBrazil));
+        assert_eq!(Language::parse_any(" he "), Some(Language::Hebrew));
+        assert_eq!(Language::parse_any("he-IL"), Some(Language::Hebrew));
+        assert_eq!(Language::parse_any("iw"), Some(Language::Hebrew));
+        assert_eq!(Language::parse_any("iw-IL"), Some(Language::Hebrew));
+        assert_eq!(Language::parse_any("iw_IL.UTF-8"), Some(Language::Hebrew));
+        assert_eq!(Language::parse_any(" FR "), Some(Language::French));
+        assert_eq!(Language::parse_any("de"), None);
+        assert_eq!(Language::parse_any(" ZH-hans "), Some(Language::SimplifiedChinese));
         assert_eq!(Language::parse("de"), None);
-        assert_eq!(Language::parse(" ZH-hans "), Some(Language::SimplifiedChinese));
+    }
+
+    #[test]
+    fn hebrew_is_excluded_without_a_hebrew_font() {
+        assert!(Language::English.supported_with(false));
+        assert!(Language::PortugueseBrazil.supported_with(false));
+        assert!(!Language::Hebrew.supported_with(false));
+        assert!(Language::Hebrew.supported_with(true));
+        assert!(!Language::Hebrew.is_supported_with_system_fonts(false));
+        assert!(Language::English.is_supported_with_system_fonts(false));
+        assert!(Language::PortugueseBrazil.is_supported_with_system_fonts(false));
+        assert!(!Language::supported_for(false).any(|language| language == Language::Hebrew));
+        assert_eq!(Language::parse_for("he", false), None);
+        assert_eq!(Language::parse_for("iw", false), None);
+        assert_eq!(Language::parse_for("he", true), Some(Language::Hebrew));
+        assert_eq!(Language::parse_for("iw", true), Some(Language::Hebrew));
+        assert_eq!(Language::parse_for("pt-BR", false), Some(Language::PortugueseBrazil));
+        assert_eq!(Language::Hebrew.is_supported(), crate::fonts::has_hebrew_font(true));
+    }
+
+    #[test]
+    fn language_direction_marks_hebrew_as_rtl() {
+        assert_eq!(Language::English.direction(), craft_ui::runtime::env::Direction::Ltr);
+        assert_eq!(Language::PortugueseBrazil.direction(), craft_ui::runtime::env::Direction::Ltr);
+        assert_eq!(Language::French.direction(), craft_ui::runtime::env::Direction::Ltr);
+        assert_eq!(Language::Spanish.direction(), craft_ui::runtime::env::Direction::Ltr);
+        assert_eq!(Language::SimplifiedChinese.direction(), craft_ui::runtime::env::Direction::Ltr);
+        assert_eq!(Language::Hebrew.direction(), craft_ui::runtime::env::Direction::Rtl);
     }
 
     #[test]
     fn language_translations_fall_back_to_the_english_source() {
         assert_ne!(Language::PortugueseBrazil.text("Appearance"), "Appearance");
         assert_eq!(Language::PortugueseBrazil.text("A source string with no catalog entry"), "A source string with no catalog entry");
+        assert_ne!(Language::Hebrew.text("Appearance"), "Appearance");
+        assert_eq!(Language::Hebrew.text("A source string with no catalog entry"), "A source string with no catalog entry");
         assert_ne!(Language::SimplifiedChinese.text("Appearance"), "Appearance");
         assert_eq!(Language::English.text("Appearance"), "Appearance");
         for language in [Language::French, Language::Spanish] {
@@ -452,14 +557,25 @@ mod tests {
     #[test]
     fn engine_errors_are_translated_with_their_values() {
         assert_eq!(error_text("select a clip"), "select a clip");
-        let _scope = enter(Language::PortugueseBrazil);
+        {
+            let _scope = enter(Language::PortugueseBrazil);
+            assert_ne!(error_text("select a clip"), "select a clip");
+            assert_ne!(error_text("no track"), "no track");
+            let wrapped = error_text("bad parameters for `track.new`: `name` required");
+            assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{wrapped}");
+            assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{wrapped}");
+            let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
+            assert!(ratio.contains("12,500"), "{ratio}");
+            assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
+        }
+        let _scope = enter(Language::Hebrew);
         assert_ne!(error_text("select a clip"), "select a clip");
         assert_ne!(error_text("no track"), "no track");
         let wrapped = error_text("bad parameters for `track.new`: `name` required");
         assert!(wrapped.contains("`track.new`") && wrapped.contains("`name`"), "{wrapped}");
         assert!(!wrapped.contains("bad parameters") && !wrapped.contains("required"), "{wrapped}");
         let ratio = error_text("stretch ratio 12.500 is outside 0.1..10");
-        assert!(ratio.contains("12,500"), "{ratio}");
+        assert!(ratio.contains("12.500"), "{ratio}");
         assert_eq!(error_text("some unknown library failure"), "some unknown library failure");
     }
 
@@ -524,10 +640,11 @@ mod tests {
     type Lookup = fn(&str) -> Option<&'static str>;
 
     /// Every catalog: its tag, source file and lookup.
-    const CATALOGS: [(&str, &str, Lookup); 3] = [
+    const CATALOGS: [(&str, &str, Lookup); 4] = [
         ("pt-BR", include_str!("../locales/pt-BR/mod.rs"), super::pt_br::translate),
         ("fr", include_str!("../locales/fr/mod.rs"), super::fr::translate),
         ("es", include_str!("../locales/es/mod.rs"), super::es::translate),
+        ("he", include_str!("../locales/he/mod.rs"), super::he::translate),
     ];
 
     /// Every `"source" => "translation"` pair of a catalog, read from its source file.

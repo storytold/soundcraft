@@ -470,6 +470,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "硬件...",
         "Harmonic" => "谐波",
         "Heal Separation" => "修复分离",
+        "Hebrew" => "希伯来语",
         "Hide All Floating Windows" => "隐藏全部浮动窗口",
         "Hide Track" => "隐藏轨道",
         "Hide automation" => "隐藏自动化",
