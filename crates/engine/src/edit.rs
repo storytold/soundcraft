@@ -66,7 +66,7 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
 }
 
 /// Trim a MIDI clip's start: drop notes before the new start and re-anchor the rest.
-fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<'_>) {
+pub(crate) fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<'_>) {
     let delta = t.ticks(clip.start) - t.ticks(old_start);
     if let ClipContent::Midi { sequence } = &mut clip.content {
         if delta == 0 {

@@ -1,0 +1,113 @@
+# Selection Duplicate and Repeat
+
+Last reviewed: 2026-12-11. Last updated: 2026-12-11.
+
+`edit.duplicate`, `edit.repeat` and `edit.duplicate_extend` capture an arrangement selection
+once and prepare a bounded immutable plan before changing the document. Each repetition uses
+the original material and automation; it never reads a copy placed by an earlier iteration.
+The clipboard is not used as temporary repeat state.
+
+## Placement and selection
+
+Targets are audio, MIDI or instrument tracks in supported arrangement views (for MIDI: notes,
+blocks or regions), using their active playlists. Track targets are deduplicated; selected tracks of a kind that
+cannot hold clips, such as folders, auxes and VCAs, are skipped, and the edit is refused when no
+selected track is of a kind that holds clips. An audio, MIDI or instrument track with no clips is
+still a target. Repeat accepts an integer count from 1 through 999; integral JSON floats are accepted,
+and the Repeat dialog only offers whole counts in that range. Invalid types,
+fractions and out-of-range counts are rejected before document mutation.
+
+In Slip, the entire destination time range is replaced, including copied silence. Existing
+destination material cannot remain inside the selection's leading, interior or trailing gaps.
+Outside material is retained when it can be represented safely.
+
+In Shuffle, the original selection end is one insertion point. Later material on selected tracks
+moves once by the aggregate inserted duration, up to the first locked barrier. That barrier and
+all later material stay fixed. The complete insertion must fit before the barrier, and an insertion
+point inside a crossfade is refused. A crossing plain-audio clip is split when safe. Unselected
+tracks and alternate playlists are preserved.
+
+Duplicate selects the copied range and its new clip IDs. Duplicate and Extend includes the
+original range and the copy, retaining surviving selected IDs and adding copied IDs. Repeat
+preserves the previous edit selection and surviving selected IDs. A selected ID whose clip an
+earlier edit removed is dropped from the selection rather than refusing the operation. Linked timeline selection
+follows the resulting edit selection. A successful operation is one Undo/Redo step.
+
+## Automation and clip identity
+
+With Automation Follows Edit enabled, each nonempty automation lane is captured from its original
+curve. Copies include the start and final included sample values and interior breakpoints.
+Boundary anchors preserve surrounding curves; Mute and SendMute retain stepped interpolation.
+Shuffle also moves later automation points before the locked barrier. Original points at or after
+the barrier stay fixed, with an anchor preserving the original curve from that boundary onward.
+A preceding point that would move to or beyond the barrier is refused before mutation. The moved
+curve is pinned just before the barrier at the value it had there before it moved, so moved material
+hears the same automation it heard before, instead of a ramp squeezed toward the barrier. Empty lanes
+stay empty (and cost nothing toward the event limit), and lane enabled states are retained. With the option disabled, automation lane objects
+remain unchanged in either edit mode.
+
+Whole valid clips preserve their stored audio/MIDI content, gain, fades, envelopes, stretch and
+presentation metadata. Copies receive fresh IDs and recognized per-clip effect, elastic,
+pitch/tempo/length metadata and original MIDI performances. Metadata matches complete IDs so a
+similarly named ID or another playlist is not mistaken for the copied clip. This preserves stored
+settings rather than a running effect's internal state. New IDs are reserved above known document
+identities within the plan, without changing the live session during preflight. A cursor overlapping
+existing clip, per-clip processing or live loop identities is refused.
+
+A selection or destination edge that cuts through a clip copies or keeps the piece the way Copy
+does: the source offset, stretch, gain line and MIDI follow the trim, a fade on a kept clip edge
+stays, and a fade at the cut is dropped. MIDI notes, controllers and SysEx that start at or after the
+piece's end stay with the part left behind, as those before it do. At the piece's end, an event
+stays in the piece when the sample it plays at in the source is before that end, so neither
+rounding to ticks nor where the copy lands changes which events it holds there. At the piece's
+start, events are cut as Copy cuts them, by the edge rounded to ticks, so an event within a tick of
+a cut start edge can land on either side of it. A whole MIDI clip is copied with all its events,
+including any a trim left hidden past its end; any other piece, one that ends at the clip end
+included, leaves those hidden events behind. A piece of a clip that carries per-clip effect, elastic,
+pitch/tempo settings or a saved MIDI performance is refused, because those settings describe the
+whole clip. Locked or grouped material that would be copied, split or moved, and touched loop identities are
+refused atomically. Loop identities are not copied or split because that would change the meaning
+of a later Unloop operation. Invalid timing, processing values, identities and unsupported
+destination fragments are also rejected.
+
+A refused operation preserves the document Arc, revision, dirty state, Undo/Redo, journal and
+clipboard. General Cut, Paste, Clear, note-only editing and global song-time insertion use their
+existing paths.
+
+## Musical placement
+
+`timebase: "samples"` selects exact sample spacing; `timebase: "ticks"` requests musical
+placement. With no timebase the placement is in samples, as it was before this command took a
+timebase, whatever the main counter shows.
+
+Musical copies are placed from absolute original tick boundaries. The supported case has one
+constant tempo, exactly round-tripping selection boundaries and equal sample widths at every
+iteration. Fractional-width or variable-tempo mappings are rejected before mutation. MIDI notes
+and controllers must start inside their clip; a note may run past the clip end, which stops it. Note-index
+selection and MIDI Grabber merging require a separate policy.
+
+## Bounds and verification
+
+Planning limits include 4,096 tracks/targets, 100,000 clips/playlists, 1,000,000 aggregate
+automation/MIDI/envelope events, 65,536 metadata entries, 128 MiB of estimated document payload (MIDI SysEx payloads included),
+and two million clip/metadata comparisons per planning phase. Repeated deep data and destination
+fragments count toward the limits. Timeline placement, IDs and reservations use checked arithmetic.
+These limits bound the proposed document plan; they do not bound total process memory, the
+original session or the engine's copy-on-write snapshot.
+
+Synthetic regressions exercise copied silence, Slip/Shuffle placement, automation curves and
+follows-edit settings, selection/history, whole MIDI performances, processing metadata, invalid
+inputs and musical boundaries. Audio oracles compare source samples and independent expected
+mixer output. Mixer control timing remains the existing engine policy.
+
+This contribution changes arrangement duplication only. It adds no mix/playback runtime,
+originals store, file-delivery path, repository-wide contributor rule or UI implementation.
+
+## Revision history
+
+- 2026-12-11 (fifth round): Sample-based event ownership is described for the piece's end only; the start edge follows Copy's tick-rounded trim.
+- 2026-12-11 (fourth round): A piece picks MIDI events by the sample they play at in the source, and a piece that ends at the clip end leaves hidden events behind; skipped tracks are described by kind.
+- 2026-12-11 (third round): Hidden MIDI events no longer block a copy and pieces pick events at the source; folders in the selection are skipped; MIDI Regions view allowed; empty lanes cost no events; the Repeat dialog takes whole counts.
+- 2026-12-11 (second round): A MIDI piece drops events after its end; Shuffle keeps the automation moved material hears; SysEx counts toward the plan limits.
+- 2026-12-11: Samples by default; pieces of faded, stretched, gain-lined and MIDI clips copy like Copy; removed selected clips no longer block Repeat.
+- 2026-10-14: Document immutable arrangement duplication, supported material and bounded refusal policies.
