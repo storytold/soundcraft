@@ -891,57 +891,48 @@ pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], holds: &[f32], labels: &[St
     }
 }
 
-/// egui's checkbox, plus drag-to-set (#399): press one box and drag over its neighbours, and each
-/// box the pointer passes takes the state the first one switched to. A click toggles one box.
-pub fn checkbox(ui: &mut Ui, on: &mut bool, label: impl Into<egui::WidgetText>) -> Response {
-    // egui's own toggle works on a copy: `drag_toggle` decides clicks and drags alike.
-    let mut copy = *on;
-    let mut resp = ui.checkbox(&mut copy, label.into()).interact(Sense::drag());
-    if drag_toggle(ui, &resp, on) {
-        resp.mark_changed();
-    }
-    resp
+/// A check box with its label after it, drawn by craft-ui's `Checkbox`. `label` is already translated: it is shown
+/// as given and is the box's accessible name.
+///
+/// Drag-to-set (#399) is craft-ui's toggle sweep: press one box and drag over its neighbours in the same layout, and
+/// each box the pointer passes takes the state the first one switched to. A click, Space or Enter toggles one box.
+/// The response is changed in the pass the box's value changed, by any of these.
+///
+/// The sweep stays within one `Ui`: a box wrapped in its own scope (`add_enabled_ui`, `horizontal`) is out of reach
+/// of a drag from its neighbours. Disable a box with [`checkbox_enabled`] rather than a scope of its own.
+pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
+    checkbox_enabled(ui, true, on, label)
 }
 
-/// The new state lives in the egui context from the first box's drag start until the button is
-/// released. Returns whether `on` changed.
-fn drag_toggle(ui: &Ui, resp: &Response, on: &mut bool) -> bool {
-    let ctx = ui.ctx();
-    let key = egui::Id::unique("soundcraft-checkbox-drag-target");
-    if !ctx.input(|i| i.pointer.primary_down()) {
-        ctx.data_mut(|d| d.remove::<bool>(key));
-    }
-    if resp.drag_started_by(egui::PointerButton::Primary) {
-        *on = !*on;
-        ctx.data_mut(|d| d.insert_temp(key, *on));
-        return true;
-    }
-    if resp.clicked() {
-        *on = !*on;
-        return true;
-    }
-    let Some(target) = ctx.data(|d| d.get_temp::<bool>(key)) else { return false };
-    // Clipped and layer-aware: rows scrolled out of view or under another window stay as they are.
-    if ui.rect_contains_pointer(resp.rect) && *on != target {
-        *on = target;
-        return true;
-    }
-    false
+/// A [`checkbox`] that is disabled unless `enabled`, in the caller's own `Ui`, so a drag from its neighbours still
+/// reaches it (and passes over it without changing it while disabled).
+pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) -> Response {
+    use craft_ui::contract::{Bind, Props as _, Show as _};
+    craft_ui::choice::Checkbox::new(Bind::bound(on)).label(label.to_owned()).enabled(enabled).show(ui).response
 }
 
 #[cfg(test)]
 mod tests {
     use super::{clip_gain_from_pos, clip_gain_to_pos};
+    use egui::accesskit::{Role, Toggled};
     use egui::{Event, Modifiers, PointerButton, Pos2};
-    use egui_kittest::{Harness, kittest::Queryable};
+    use egui_kittest::{
+        Harness,
+        kittest::{NodeT, Queryable},
+    };
 
-    fn press(h: &mut Harness<'_, [bool; 4]>, pos: Pos2, pressed: bool) {
+    fn press<S>(h: &mut Harness<'_, S>, pos: Pos2, pressed: bool) {
         h.event(Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE });
         h.run_steps(2);
     }
 
+    /// A harness with the craft-ui runtime installed, as the app has it: the check boxes are craft-ui components.
+    fn runtime<'a, S>(app: impl FnMut(&mut egui::Ui, &mut S) + 'a, state: S) -> Harness<'a, S> {
+        Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(app, state)
+    }
+
     fn boxes() -> (Harness<'static, [bool; 4]>, Vec<Pos2>) {
-        let mut h = Harness::new_ui_state(
+        let mut h = runtime(
             |ui, s: &mut [bool; 4]| {
                 ui.vertical(|ui| {
                     for b in s.iter_mut() {
@@ -988,6 +979,71 @@ mod tests {
         assert!(h.query_by_role_and_label(egui::accesskit::Role::ComboBox, "t/l").is_none(), "the abbreviation is not the name");
     }
 
+    /// A check box is a check box named by its visible label, with its state in the accessibility tree;
+    /// a click toggles it and the response reports the change in that pass.
+    #[test]
+    fn a_checkbox_is_named_by_its_label_and_shows_its_state() {
+        let mut h = runtime(
+            |ui, (on, changes): &mut (bool, u32)| {
+                if super::checkbox(ui, on, "Normalize to -0.1 dBFS").changed() {
+                    *changes += 1;
+                }
+            },
+            (false, 0),
+        );
+        h.run();
+        let node = h.get_by_role_and_label(Role::CheckBox, "Normalize to -0.1 dBFS");
+        assert_eq!(node.accesskit_node().toggled(), Some(Toggled::False));
+        node.click();
+        h.run();
+        assert_eq!(*h.state(), (true, 1), "one click checks the box and reports one change");
+        let node = h.get_by_role_and_label(Role::CheckBox, "Normalize to -0.1 dBFS");
+        assert_eq!(node.accesskit_node().toggled(), Some(Toggled::True), "the tree follows the value");
+    }
+
+    /// Keyboard: Space toggles the focused box, and Tab moves egui's focus to the next box.
+    #[test]
+    fn space_toggles_the_focused_checkbox_and_tab_moves_on() {
+        let mut h = runtime(
+            |ui, s: &mut [bool; 2]| {
+                ui.vertical(|ui| {
+                    super::checkbox(ui, &mut s[0], "First");
+                    super::checkbox(ui, &mut s[1], "Second");
+                });
+            },
+            [false; 2],
+        );
+        h.run();
+        h.get_by_role_and_label(Role::CheckBox, "First").focus();
+        h.run();
+        h.key_press(egui::Key::Space);
+        h.run();
+        assert_eq!(*h.state(), [true, false], "Space toggles the focused box only");
+        h.key_press(egui::Key::Tab);
+        h.run();
+        assert!(h.get_by_role_and_label(Role::CheckBox, "Second").accesskit_node().is_focused(), "Tab reaches the next box");
+        h.key_press(egui::Key::Space);
+        h.run();
+        assert_eq!(*h.state(), [true, true]);
+    }
+
+    /// A box in a disabled scope (Dither while the bit depth is 32-bit float) ignores clicks and says it is disabled.
+    #[test]
+    fn a_checkbox_in_a_disabled_scope_does_not_toggle() {
+        let mut h = runtime(
+            |ui, on: &mut bool| {
+                ui.add_enabled_ui(false, |ui| super::checkbox(ui, on, "Dither (TPDF)"));
+            },
+            false,
+        );
+        h.run();
+        let node = h.get_by_role_and_label(Role::CheckBox, "Dither (TPDF)");
+        assert!(node.accesskit_node().is_disabled(), "the tree says the box is disabled");
+        node.click();
+        h.run();
+        assert!(!*h.state(), "a disabled box keeps its value");
+    }
+
     /// #399: pressing a box and dragging over its neighbours sets them all to the state the first
     /// one switched to; the box past the drag stays as it was.
     #[test]
@@ -1022,29 +1078,37 @@ mod tests {
         assert_eq!(*h.state(), [true, false, false, true]);
     }
 
-    /// A row scrolled out of view isn't set when the drag passes over the place it would be.
+    /// A row scrolled out of view isn't set when the drag passes over the place it would be: a drag from the first
+    /// box to below the scroll area sets the first box and leaves every box the scroll area hides as it was.
     #[test]
     fn dragging_past_a_scroll_area_leaves_hidden_rows_alone() {
-        let mut h = Harness::new_ui_state(
-            |ui, s: &mut [bool; 4]| {
+        let mut h = runtime(
+            |ui, s: &mut [bool; 6]| {
                 egui::ScrollArea::vertical().max_height(30.0).show(ui, |ui| {
                     for b in s.iter_mut() {
                         super::checkbox(ui, b, "Box");
                     }
                 });
             },
-            [false; 4],
+            [false; 6],
         );
         h.run();
-        let at: Vec<Pos2> = h.get_all_by_label("Box").map(|n| n.rect().center()).collect();
-        assert_eq!(at.len(), 4);
-        h.event(Event::PointerMoved(at[0]));
+        // The tree clips each box to the scroll area: a hidden box has no height left.
+        let rects: Vec<egui::Rect> = h.get_all_by_label("Box").map(|n| n.rect()).collect();
+        assert_eq!(rects.len(), 6);
+        let hidden: Vec<usize> = (0..rects.len()).filter(|&i| rects[i].height() <= 0.0).collect();
+        assert!(!hidden.is_empty(), "the scroll area hides some boxes, or the test proves nothing");
+        let below = rects[*hidden.last().unwrap_or(&5)].center() + egui::vec2(0.0, 40.0);
+        h.event(Event::PointerMoved(rects[0].center()));
         h.run_steps(1);
-        press(&mut h, at[0], true);
-        h.event(Event::PointerMoved(at[3]));
+        press(&mut h, rects[0].center(), true);
+        h.event(Event::PointerMoved(below));
         h.run_steps(2);
-        press(&mut h, at[3], false);
-        assert_eq!(*h.state(), [true, false, false, false]);
+        press(&mut h, below, false);
+        assert!(h.state()[0], "the pressed box takes the new state");
+        for i in hidden {
+            assert!(!h.state()[i], "box {i}, scrolled out of view, keeps its value");
+        }
     }
 
     /// A click still toggles just the one box, once.
