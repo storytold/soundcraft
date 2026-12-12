@@ -673,7 +673,19 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
     let add = ui.input(|i| i.modifiers.shift);
     let ptr = LanePointer { held, released, press, at, add };
-    let Some((targets, values)) = app.midi.velocity_gesture(&sequence.notes, |t| g.x_of(t), vel, ptr) else { return };
+    velocity_lane_input(app, cid, |t| g.x_of(t), vel, ptr);
+}
+
+/// Runs one frame of the velocity lane's gesture and sends the edit. It checks the drag against
+/// the clip's notes as they are now, not the copy the panel drew from: a key handled earlier in
+/// the same frame (Delete, an arrow) may already have removed or moved notes.
+fn velocity_lane_input(app: &mut SoundApp, cid: ClipId, x_of: impl Fn(i64) -> f32, vel: Rect, ptr: LanePointer) {
+    let session = app.engine.session_arc();
+    let Some(ClipContent::Midi { sequence }) = session.find_clip(cid).map(|(_, c)| &c.content) else {
+        app.midi.vel_drag = None;
+        return;
+    };
+    let Some((targets, values)) = app.midi.velocity_gesture(&sequence.notes, x_of, vel, ptr) else { return };
     let params = json!({"clip": cid.0, "indices": targets, "values": values});
     if let Ok(reply) = app.engine.execute_merged("midi.notes_velocity", &params, &format!("vel:{}", cid.0)) {
         app.midi.follow_moves(&reply);
@@ -987,6 +999,36 @@ mod tests {
         }
         assert_eq!(notes[0].velocity, 50, "the note that moved into place keeps its velocity");
         assert!(drag.targets.is_empty(), "the drag has ended");
+    }
+
+    #[test]
+    fn a_release_in_the_frame_notes_are_deleted_leaves_the_other_notes_alone() {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        let mut e = soundcraft_engine::Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].clone();
+        for (start, v) in [(0, 100), (480, 50)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": start, "velocity": v})).unwrap();
+        }
+        let cid = ClipId(clip.as_u64().unwrap() as _);
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
+        let x_of = |t: i64| t as f32 / 10.0;
+        let press = pos2(0.0, 60.0);
+        let frame = |held, released, y| LanePointer { held, released, press, at: pos2(0.0, y), add: false };
+        let velocities = |app: &SoundApp| match app.engine.session().find_clip(cid).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| n.velocity).collect::<Vec<_>>(),
+            _ => Vec::new(),
+        };
+        velocity_lane_input(&mut app, cid, x_of, vel, frame(true, false, 60.0));
+        velocity_lane_input(&mut app, cid, x_of, vel, frame(true, false, 50.0));
+        assert!(velocities(&app)[0] > 100, "the drag raises the pressed note");
+        // Delete is handled first in the frame the button comes up, as `note_keys` does it.
+        app.run("midi.note_delete", json!({"clip": cid.0, "indices": app.midi.selected})).unwrap();
+        app.midi.selected.clear();
+        velocity_lane_input(&mut app, cid, x_of, vel, frame(false, true, 40.0));
+        assert_eq!(velocities(&app), [50], "the note left at that index keeps its velocity");
+        assert!(app.midi.vel_drag.is_none(), "and the drag is over");
     }
 
     #[test]
