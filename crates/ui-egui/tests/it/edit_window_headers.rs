@@ -148,7 +148,7 @@ fn a_long_param_submenu_scrolls_to_its_last_item() {
     app.run("view.edit_inserts_ae", json!({})).unwrap();
     app.run("track.height", json!({"tracks": ["Kick"], "height": "medium"})).unwrap();
     let id = app.engine.session().track_by_name("Kick").unwrap().id;
-    let mut h = Harness::builder().with_size(size).build_ui_state(
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
         |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
             app.logic(&ctx);
