@@ -182,12 +182,18 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
                 |p| crate::localized_format!("{} @ {} Hz", p.device_name, p.device_rate)
             )
         ));
-        let plugins: usize = app.engine.session().tracks.iter().map(|t| t.mixer.inserts.iter().flatten().count()).sum();
+        let plugins = active_plugin_instances(app.engine.session());
         ui.label(crate::localized_format!("Active plugin instances: {plugins}", plugins = plugins));
         ui.label(crate::localized_format!("Tracks: {}", app.engine.session().tracks.len()));
         ui.label(crate::localized_format!("Undo steps: {}", app.engine.undo_history().len()));
     });
     app.ui.show_system_usage = open;
+}
+
+/// The plugins a session runs: every insert, plus each instrument track's hosted or built-in
+/// instrument, which runs as a plugin too.
+fn active_plugin_instances(session: &soundcraft_model::Session) -> usize {
+    session.tracks.iter().map(|t| t.mixer.inserts.iter().flatten().count() + usize::from(t.instrument.is_some())).sum()
 }
 
 fn task_manager(app: &mut SoundApp, ctx: &egui::Context) {
@@ -1053,6 +1059,24 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
         });
     });
     app.ui.show_clip_effects = open;
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod active_plugin_tests {
+    use serde_json::json;
+
+    #[test]
+    fn an_instrument_counts_as_an_active_plugin_instance() {
+        let mut e = soundcraft_engine::Engine::default();
+        e.execute("track.new", &json!({})).unwrap();
+        let audio = e.session().tracks[0].id;
+        assert_eq!(super::active_plugin_instances(e.session()), 0);
+        e.execute("mix.insert", &json!({"track": audio.0, "slot": 0, "plugin": "eq_7band"})).unwrap();
+        assert_eq!(super::active_plugin_instances(e.session()), 1);
+        e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+        assert_eq!(super::active_plugin_instances(e.session()), 2, "the instrument track's instrument counts");
+    }
 }
 
 #[cfg(test)]
