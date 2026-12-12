@@ -57,9 +57,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         if current.as_ref().is_some_and(|i| !soundcraft_mix::is_third_party(&i.plugin))
             && ui.button(crate::localization::text("Edit Parameters…")).clicked()
         {
-            if !app.ui.plugin_windows.contains(&(id, slot)) {
-                app.ui.plugin_windows.push((id, slot));
-            }
+            app.show_plugin_window((id, slot), false);
             ui.close();
         }
         if let Some(p) = &app.player
