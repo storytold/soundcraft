@@ -1,0 +1,268 @@
+//! Mix-engine verification harness, phase 1 (G-07 part).
+//!
+//! These cases compare the engine with an independent f64 oracle or an analytic law. They are
+//! deliberately small and synthetic: no Pro Tools, no audio hardware, no hosted plugins.
+
+use craft_audio::AudioBuffer;
+use soundcraft_dsp::pan::PanLaw;
+use soundcraft_mix::{MixEngine, render_range};
+use soundcraft_model::{ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackKind};
+use soundcraft_time::Range;
+use std::sync::{Arc, Mutex};
+
+const SR: u32 = 48_000;
+const FRAMES: usize = 9_600;
+const SETTLE: usize = 2_048;
+const DEFAULT_LAW: PanLaw = PanLaw::Minus3;
+static REPORT: Mutex<()> = Mutex::new(());
+
+fn session() -> Session {
+    let mut session = Session::default();
+    session.edit.click = false;
+    session.edit.delay_compensation = true;
+    session
+}
+
+fn add_mono_track(session: &mut Session, name: &str, signal: Vec<f32>, volume_db: f32, pan: f32) -> soundcraft_model::TrackId {
+    let source = SourceId(session.alloc());
+    session.pool.insert(source, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: SR, channels: vec![signal] })));
+    let clip = session.new_clip_id();
+    let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, Some(name));
+    let state = session.track_mut(track).unwrap();
+    state.mixer.volume_db = volume_db;
+    if let Some(panner) = state.mixer.pan.first_mut() {
+        *panner = pan;
+    }
+    state.playlist_mut().unwrap().clips.push(Clip::audio(clip, name, source, 0, 0, FRAMES as i64));
+    track
+}
+
+fn dc(level: f32) -> Vec<f32> {
+    vec![level; FRAMES]
+}
+
+fn noise(seed: u32, amplitude: f32) -> Vec<f32> {
+    let mut state = seed;
+    (0..FRAMES)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let unit = (state >> 8) as f32 / (u32::MAX >> 8) as f32 * 2.0 - 1.0;
+            unit * amplitude
+        })
+        .collect()
+}
+
+fn sine(level: f32, hz: f32) -> Vec<f32> {
+    (0..FRAMES).map(|frame| level * (std::f32::consts::TAU * hz * frame as f32 / SR as f32).sin()).collect()
+}
+
+/// Pan gains from the documented law, implemented independently of the engine.
+fn pan_gains(pan: f64, law: PanLaw) -> (f64, f64) {
+    let pan = if pan.is_nan() { 0.0 } else { pan.clamp(-1.0, 1.0) };
+    if law == PanLaw::Zero {
+        return ((1.0 - pan).min(1.0), (1.0 + pan).min(1.0));
+    }
+    let theta = (pan + 1.0) * std::f64::consts::FRAC_PI_4;
+    let (left, right) = (theta.cos().max(0.0), theta.sin().max(0.0));
+    let exponent = f64::from(law.center_db()) / -3.010_3;
+    let left = if pan <= -1.0 { 1.0 } else { left.powf(exponent) };
+    let right = if pan >= 1.0 { 1.0 } else { right.powf(exponent) };
+    (left, right)
+}
+
+fn db_gain(db: f64) -> f64 {
+    10f64.powf(db / 20.0)
+}
+
+fn residual_db(actual: &[Vec<f32>], expected: &[Vec<f64>], from: usize) -> f64 {
+    let mut squares = 0.0;
+    let mut count = 0usize;
+    for (actual, expected) in actual.iter().zip(expected) {
+        for (a, e) in actual.iter().skip(from).zip(expected.iter().skip(from)) {
+            let difference = f64::from(*a) - e;
+            squares += difference * difference;
+            count += 1;
+        }
+    }
+    if count == 0 {
+        return f64::NEG_INFINITY;
+    }
+    let rms = (squares / count as f64).sqrt();
+    if rms > 0.0 { 20.0 * rms.log10() } else { f64::NEG_INFINITY }
+}
+
+fn report(name: &str, expected: f64, actual: f64, tolerance: f64, pass: bool) {
+    println!(
+        "| {name} | {expected:.6} | {actual:.6} | {:.2e} | {tolerance:.2e} | {} |",
+        (actual - expected).abs(),
+        if pass { "pass" } else { "FAIL" }
+    );
+}
+
+fn report_residual(name: &str, actual_db: f64, limit_db: f64) {
+    println!(
+        "| {name} | ≤ {limit_db:.1} dBFS | {actual_db:.1} dBFS | {:.1} dB | {} |",
+        actual_db - limit_db,
+        if actual_db <= limit_db { "pass" } else { "FAIL" }
+    );
+}
+
+fn sum_expected(tracks: &[(Vec<f32>, f32, f32)], law: PanLaw) -> Vec<Vec<f64>> {
+    let mut left = vec![0.0; FRAMES];
+    let mut right = vec![0.0; FRAMES];
+    for (signal, volume_db, pan) in tracks {
+        let (gl, gr) = pan_gains(f64::from(*pan), law);
+        let gain = db_gain(f64::from(*volume_db));
+        for (i, sample) in signal.iter().enumerate() {
+            let value = f64::from(*sample) * gain;
+            left[i] += value * gl;
+            right[i] += value * gr;
+        }
+    }
+    vec![left, right]
+}
+
+fn summing_case(name: &str, signals: Vec<Vec<f32>>, law: PanLaw, limit_db: f64) {
+    let mut session = session();
+    let mut tracks = Vec::new();
+    for (i, signal) in signals.iter().enumerate() {
+        add_mono_track(&mut session, &format!("{name} {i}"), signal.clone(), 0.0, 0.0);
+        tracks.push((signal.clone(), 0.0, 0.0));
+    }
+    let actual = render_range(&session, Range::new(0, FRAMES as i64), 512);
+    let expected = sum_expected(&tracks, law);
+    let residual = residual_db(&actual, &expected, SETTLE);
+    report_residual(name, residual, limit_db);
+    assert!(residual <= limit_db, "{name}: residual {residual:.1} dBFS");
+}
+
+fn render_with_law(session: &Session, law: PanLaw, block: usize) -> Vec<Vec<f32>> {
+    let mut engine = MixEngine::new(f64::from(SR) as f32, block);
+    engine.pan_law = law;
+    let mut out = vec![vec![0.0; FRAMES]; 2];
+    let mut pos = 0usize;
+    while pos < FRAMES {
+        let frames = (FRAMES - pos).min(block);
+        let mut chunk = vec![vec![0.0; frames]; 2];
+        engine.render(session, pos as i64, frames, &mut chunk);
+        for (o, c) in out.iter_mut().zip(chunk.iter()) {
+            o[pos..pos + frames].copy_from_slice(c);
+        }
+        pos += frames;
+    }
+    out
+}
+
+struct PanResult {
+    expected: [f64; 2],
+    actual: [f64; 2],
+    pass: bool,
+}
+
+fn pan_result(render_law: PanLaw, expected_law: PanLaw, pan: f32) -> PanResult {
+    let mut session = session();
+    add_mono_track(&mut session, "pan", dc(0.25), 0.0, pan);
+    let actual = render_with_law(&session, render_law, 512);
+    let (gl, gr) = pan_gains(f64::from(pan), expected_law);
+    let expected = [0.25 * gl, 0.25 * gr];
+    let actual = [f64::from(actual[0][FRAMES - 1]), f64::from(actual[1][FRAMES - 1])];
+    let tolerance = 1e-4;
+    let pass = (actual[0] - expected[0]).abs() <= tolerance && (actual[1] - expected[1]).abs() <= tolerance;
+    PanResult { expected, actual, pass }
+}
+
+fn pan_case(name: &str, render_law: PanLaw, expected_law: PanLaw, pan: f32) -> bool {
+    let result = pan_result(render_law, expected_law, pan);
+    let tolerance = 1e-4;
+    report(name, result.expected[0], result.actual[0], tolerance, result.pass);
+    report(&format!("{name} R"), result.expected[1], result.actual[1], tolerance, result.pass);
+    result.pass
+}
+
+fn fader_case(name: &str, volume_db: f32) -> bool {
+    let mut session = session();
+    add_mono_track(&mut session, name, dc(0.25), volume_db, 0.0);
+    let actual = render_range(&session, Range::new(0, FRAMES as i64), 512);
+    let (gl, gr) = pan_gains(0.0, DEFAULT_LAW);
+    let gain = 0.25 * db_gain(f64::from(volume_db));
+    let expected = [gain * gl, gain * gr];
+    let actual_last = [f64::from(actual[0][FRAMES - 1]), f64::from(actual[1][FRAMES - 1])];
+    let tolerance = 1e-4;
+    let pass = (actual_last[0] - expected[0]).abs() <= tolerance && (actual_last[1] - expected[1]).abs() <= tolerance;
+    report(name, expected[0], actual_last[0], tolerance, pass);
+    pass
+}
+
+#[test]
+fn summing_matches_the_f64_reference() {
+    let _report = REPORT.lock().unwrap();
+    println!("| case | limit | residual | margin | result |");
+    println!("|---|---:|---:|---:|---|");
+    summing_case("sum 1 correlated", vec![dc(0.1)], DEFAULT_LAW, -110.0);
+    summing_case("sum 10 correlated", vec![dc(0.1); 10], DEFAULT_LAW, -105.0);
+    summing_case("sum 50 correlated", vec![dc(0.02); 50], DEFAULT_LAW, -100.0);
+    summing_case("sum 100 correlated", vec![dc(0.01); 100], DEFAULT_LAW, -100.0);
+    summing_case("sum 10 uncorrelated", (0..10).map(|seed| noise(0x1000 + seed, 0.1)).collect(), DEFAULT_LAW, -100.0);
+    summing_case("sum 100 uncorrelated", (0..100).map(|seed| noise(0x2000 + seed, 0.02)).collect(), DEFAULT_LAW, -95.0);
+}
+
+#[test]
+fn pan_laws_match_the_documented_gains() {
+    let _report = REPORT.lock().unwrap();
+    println!("| case | expected | actual | delta | tolerance | result |");
+    println!("|---|---:|---:|---:|---:|---|");
+    let mut pass = true;
+    for law in [PanLaw::Minus3, PanLaw::Minus4_5, PanLaw::Minus6, PanLaw::Zero] {
+        for pan in [-1.0f32, -0.5, 0.0, 0.5, 1.0] {
+            pass &= pan_case(&format!("pan {law:?} {pan:+.1}"), law, law, pan);
+        }
+    }
+    assert!(pass);
+}
+
+#[test]
+fn fader_law_matches_db_to_gain() {
+    let _report = REPORT.lock().unwrap();
+    println!("| case | expected | actual | delta | tolerance | result |");
+    println!("|---|---:|---:|---:|---:|---|");
+    let mut pass = true;
+    for db in [0.0f32, -6.0, -12.0, -20.0, -60.0] {
+        pass &= fader_case(&format!("fader {db:+.0} dB"), db);
+    }
+    assert!(pass);
+}
+
+#[test]
+fn block_size_does_not_change_a_static_mix() {
+    let _report = REPORT.lock().unwrap();
+    println!("| case | expected | actual | delta | tolerance | result |");
+    println!("|---|---:|---:|---:|---:|---|");
+    let mut session = session();
+    add_mono_track(&mut session, "sine", sine(0.2, 440.0), 0.0, -0.5);
+    add_mono_track(&mut session, "noise", noise(0x3333, 0.1), -3.0, 0.0);
+    add_mono_track(&mut session, "dc", dc(0.05), -6.0, 0.5);
+    let reference = render_range(&session, Range::new(0, FRAMES as i64), 1024);
+    for block in [64usize, 128, 512] {
+        let other = render_range(&session, Range::new(0, FRAMES as i64), block);
+        let difference = reference
+            .iter()
+            .zip(&other)
+            .flat_map(|(a, b)| a.iter().zip(b).map(|(x, y)| (f64::from(*x) - f64::from(*y)).abs()))
+            .fold(0.0f64, f64::max);
+        println!("| block {block} | 0 | {difference:.2e} | 1e-6 | {} |", if difference <= 1e-6 { "pass" } else { "FAIL" });
+        assert!(difference <= 1e-6, "block {block}: max difference {difference}");
+    }
+}
+
+#[test]
+fn the_harness_catches_a_wrong_pan_law() {
+    let _report = REPORT.lock().unwrap();
+    // The engine renders -6 dB at center; the case expects -3 dB. It must be caught.
+    let result = pan_result(PanLaw::Minus6, PanLaw::Minus3, 0.0);
+    println!(
+        "| known bad pan law | expected FAIL | caught | {:.2e} | 1.00e-4 | {} |",
+        (result.actual[0] - result.expected[0]).abs(),
+        if result.pass { "MISSED" } else { "pass" }
+    );
+    assert!(!result.pass);
+}
