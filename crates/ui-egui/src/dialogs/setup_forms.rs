@@ -158,12 +158,24 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str) -> HostedParamDialog {
     let ok = crate::localization::text(ok_word(d)).to_owned();
     let cancel = crate::localization::text("Cancel").to_owned();
     let (held, n) = (matches!(d, Dialog::MemoryLocation(_)), instance(d));
+    let verdict = if let Dialog::MemoryLocation(l) = d { Some(l.verdict()) } else { None };
     // Modal on purpose: craft-ui holds a key over (its repeats answer nothing) only when a modal layer opens, so a
     // modeless form would let the repeats of a held Enter that opened it press its OK. The host holds the form's values
     // until OK, so one Escape cancels it even from a text field.
     let form = HostedParamDialog::command(ctx, key, fields(d), move |values| {
-        ParamDialog::command(key.to_owned(), title.clone(), params.clone())
-            .values(Bind::bound(values))
+        // The memory-location dialog's OK is off, with the reason, while the values are those its last pass found a
+        // problem with. Values a host client changed since leave OK on, for `finish` to check exactly what OK filed; a
+        // cached readiness would drop that client's OK.
+        let refused = verdict.as_ref().and_then(|v| {
+            let v = v.lock().ok()?;
+            v.1.clone().filter(|_| v.0 == super::memory_location::snapshot(values))
+        });
+        let form = ParamDialog::command(key.to_owned(), title.clone(), params.clone());
+        let form = match refused {
+            Some(reason) => form.ok_enabled(false).ok_reason(reason.into()),
+            None => form,
+        };
+        form.values(Bind::bound(values))
             .ok_label(ok.clone().into())
             .cancel_label(cancel.clone().into())
             // Alt does not turn Cancel into Reset: SoundCraft's dialogs never had it, and Alt-click must still cancel.
@@ -247,12 +259,10 @@ pub(crate) fn finish(app: &mut SoundApp) {
 /// its rows; otherwise it closes and its command runs, as one undo step.
 fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
     let Some(Dialog::MemoryLocation(l)) = app.dialogs.open.as_mut() else { return };
-    let answer = l.answer(app.engine.session(), fields);
-    let command = match answer {
+    let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) else { return };
+    let command = match l.answer(app.engine.session(), fields, form) {
         Err(reason) => {
-            if let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) {
-                form.answer_ok(Err(crate::localization::text(reason).to_owned().into()));
-            }
+            form.answer_ok(Err(crate::localization::text(reason).to_owned().into()));
             return;
         }
         Ok(command) => command,

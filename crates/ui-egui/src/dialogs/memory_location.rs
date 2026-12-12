@@ -61,7 +61,16 @@ pub struct Location {
     refused: Option<Value>,
     /// Tells this dialog apart from every other memory-location dialog, so its form on the dialog host is its own.
     serial: u64,
+    /// The form's Color is not a colour (a component outside 0 to 255, say, set through the dialog host): refused, as
+    /// the command refuses it, and the location keeps `color`.
+    bad_color: bool,
+    /// Why OK can't be pressed, and the form's values that holds for, so the form's OK follows the values it has: a
+    /// value changed since (by a host client, before the next pass) leaves OK to the check of the values OK files.
+    verdict: Verdict,
 }
+
+/// Why OK can't be pressed, if it can't, and the form's values that holds for; shared with the form's OK.
+pub(super) type Verdict = std::sync::Arc<std::sync::Mutex<(Value, Option<String>)>>;
 
 /// An existing location's values when its dialog opened.
 #[derive(Debug, Clone)]
@@ -99,6 +108,8 @@ impl Location {
             before_take: None,
             refused: None,
             serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            bad_color: false,
+            verdict: Verdict::default(),
         }
     }
 
@@ -209,6 +220,9 @@ impl Location {
     /// The start and end OK would save and which of kind, start and end it sends, or why OK can't be
     /// pressed yet. Only what OK sends is checked, so an edit is not held up by a field it leaves alone.
     fn checked(&self, s: &Session) -> Result<(Samples, Samples, [bool; 3]), &'static str> {
+        if self.bad_color {
+            return Err("The color must be three whole numbers from 0 to 255.");
+        }
         let renumbered = self.was.as_ref().is_none_or(|w| w.number != self.number);
         if renumbered && s.markers.iter().any(|m| m.number == self.number && Some(m.id) != self.id) {
             return Err("Another memory location already has this number.");
@@ -292,16 +306,26 @@ fn kind_id(kind: MarkerKind) -> &'static str {
 
 /// The colour a form's `color` value holds: `[r, g, b]`, or none.
 fn color_of(fields: &DialogFields) -> Option<[u8; 3]> {
-    let Some(FieldValue::Json(Value::Array(rgb))) = fields.get("color") else { return None };
+    color_in(fields).ok().flatten()
+}
+
+/// The form's Color: `[r, g, b]` with each from 0 to 255, or null (or no value) for no colour. Anything else is not a
+/// colour, as the command reads its `color`.
+fn color_in(fields: &DialogFields) -> Result<Option<[u8; 3]>, ()> {
+    let rgb = match fields.get("color") {
+        None | Some(FieldValue::Json(Value::Null)) => return Ok(None),
+        Some(FieldValue::Json(Value::Array(rgb))) if rgb.len() == 3 => rgb,
+        Some(_) => return Err(()),
+    };
     let mut c = [0u8; 3];
     for (slot, v) in c.iter_mut().zip(rgb) {
-        *slot = u8::try_from(v.as_u64()?).ok()?;
+        *slot = v.as_u64().and_then(|v| u8::try_from(v).ok()).ok_or(())?;
     }
-    (rgb.len() == 3).then_some(c)
+    Ok(Some(c))
 }
 
 /// `fields` as a value to compare: what the form showed when its OK was refused.
-fn snapshot(fields: &DialogFields) -> Value {
+pub(super) fn snapshot(fields: &DialogFields) -> Value {
     serde_json::to_value(fields).unwrap_or(Value::Null)
 }
 
@@ -385,7 +409,10 @@ impl Location {
         if let Some(r) = fields.text("ruler").and_then(|r| r.parse().ok()).filter(|r| self.rulers.contains(r)) {
             self.ruler = r;
         }
-        self.color = color_of(fields);
+        match color_in(fields) {
+            Ok(c) => (self.color, self.bad_color) = (c, false),
+            Err(()) => self.bad_color = true,
+        }
         let was = self.kind;
         if let Some(k) = fields.text("kind").and_then(|id| KINDS.iter().find(|k| k.1 == id)) {
             self.kind = k.0;
@@ -410,27 +437,39 @@ impl Location {
             form.set_field("start", FieldValue::Text(self.start.clone()));
             form.set_field("end", FieldValue::Text(self.end.clone()));
         }
-        match self.problem(s) {
-            Some(p) => {
-                let reason = crate::localization::text(p).to_owned();
-                form.set_ready(Err(reason.clone().into()));
-                form.set_notes(if self.refused.is_some() { Vec::new() } else { vec![reason.into()] });
-            }
-            None => {
-                form.set_ready(Ok(()));
-                form.set_notes(Vec::new());
-            }
+        let reason = self.problem(s).map(|p| crate::localization::text(p).to_owned());
+        form.set_notes(match &reason {
+            Some(r) if self.refused.is_none() => vec![r.clone().into()],
+            _ => Vec::new(),
+        });
+        if let Ok(mut v) = self.verdict.lock() {
+            *v = (snapshot(form.fields()), reason);
         }
+    }
+
+    /// Why OK can't be pressed and the values that holds for, for the form's OK to follow.
+    pub(super) fn verdict(&self) -> Verdict {
+        self.verdict.clone()
     }
 }
 
 impl Location {
     /// The answer to the OK the form filed with `fields`: why it can't be pressed yet, or the command to run, none for an
     /// edit that changed nothing, which closes like Cancel so it leaves no empty undo step.
-    pub(super) fn answer(&mut self, s: &Session, fields: &DialogFields) -> Result<Option<(String, Value)>, &'static str> {
-        self.store(s, fields);
+    /// A Start and End a change of Type moved go back into `form`, also when OK is refused, so fixing what it was refused
+    /// for keeps the range it took.
+    pub(super) fn answer(
+        &mut self,
+        s: &Session,
+        fields: &DialogFields,
+        form: &mut HostedParamDialog,
+    ) -> Result<Option<(String, Value)>, &'static str> {
+        if self.store(s, fields) {
+            form.set_field("start", FieldValue::Text(self.start.clone()));
+            form.set_field("end", FieldValue::Text(self.end.clone()));
+        }
         if let Some(p) = self.problem(s) {
-            self.refused = Some(snapshot(fields));
+            self.refused = Some(snapshot(form.fields()));
             return Err(p);
         }
         Ok(self.command(s).filter(|(_, p)| p.as_object().is_none_or(|o| o.len() > 1)))

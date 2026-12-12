@@ -678,3 +678,70 @@ fn an_edit_set_in_the_place_of_another_shows_its_own_location() {
     let names: Vec<_> = markers(&h).iter().map(|m| m.name.clone()).collect();
     assert_eq!(names, ["Verse", "Chorus"], "OK on the unchanged edit renames nothing");
 }
+
+/// The new-location dialog opened by its menu, on the dialog host, and its host id.
+fn hosted_new(app: SoundApp) -> (Harness<'static, SoundApp>, craft_ui::dialog::DialogId) {
+    let mut app = app;
+    soundcraft_ui_egui::menus::invoke_shortcut_dialog(&mut app, "markers.add");
+    let h = harness(app);
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("markers.add")).expect("the dialog is on the dialog host").id;
+    (h, id)
+}
+
+#[test]
+fn a_selection_a_host_client_switched_to_keeps_its_range_through_a_refused_ok() {
+    let mut engine = engine();
+    engine.session_mut().edit.selection = Range::new(10_000, 30_000);
+    let (mut h, id) = hosted_new(SoundApp::new(engine, None, Services::default()));
+    let taken = named(&h, "Verse").number;
+    let ctx = h.ctx.clone();
+    // Between two passes: Type to Selection, which takes the timeline selection, and a taken number, then OK.
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "kind", json!("selection")).unwrap();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(markers(&h).len(), 1, "the taken number is refused");
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken + 1)).unwrap();
+    h.run_steps(2);
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    let m = markers(&h).into_iter().find(|m| m.name != "Verse").expect("added once the number is free");
+    assert_eq!((m.kind, m.start, m.end), (MarkerKind::Selection, 10_000, 30_000), "with the range the switch took");
+}
+
+#[test]
+fn a_host_clients_ok_right_after_it_fixes_the_number_is_taken() {
+    let (mut h, id) = hosted_new(SoundApp::new(engine(), None, Services::default()));
+    let taken = named(&h, "Verse").number;
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken)).unwrap();
+    h.run_steps(2);
+    assert!(h.query_by_role_and_label(Role::Label, "Another memory location already has this number.").is_some(), "the form shows why OK is off");
+    // The client fixes the number and presses OK before a pass has shown the fix.
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken + 1)).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "the client's OK closes the dialog");
+    assert!(markers(&h).iter().any(|m| m.number == taken + 1), "and adds the location");
+}
+
+#[test]
+fn a_color_out_of_range_from_a_host_client_is_refused_and_keeps_the_color() {
+    let mut engine = engine();
+    engine.execute("markers.edit", &json!({"number": 1, "color": [200, 40, 40]})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let verse = app.engine.session().markers[0].id;
+    assert!(app.dialogs.open_edit_marker(&app.engine, verse));
+    let mut h = harness(app);
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("markers.edit")).expect("the dialog is on the dialog host").id;
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "color", json!([256, 0, 0])).unwrap();
+    h.run_steps(2);
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("edit_memory_location"), "the dialog stays open");
+    assert_eq!(named(&h, "Verse").color, Some([200, 40, 40]), "the location keeps its colour");
+    assert!(h.query_by_role_and_label(Role::Label, "The color must be three whole numbers from 0 to 255.").is_some(), "it says why");
+}
