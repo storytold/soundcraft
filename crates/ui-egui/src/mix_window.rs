@@ -378,23 +378,32 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     (column, needed)
 }
 
-/// Input gain stage ahead of the inserts (the track's trim).
+/// Input gain stage ahead of the inserts (the track's trim). Only audio tracks have an input to trim:
+/// instrument and MIDI tracks take MIDI in. Other strips keep the row's height, empty, so sections line up.
 fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
-    let has_input = matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
     if cx.shows("mic_preamps") {
-        // Input gain stage ahead of the inserts (the track's trim).
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        section_label(ui, sec, "PREAMP", narrow);
-        if has_input {
-            let kr = Rect::from_min_size(pos2(x0 + 6.0, sec.min.y + 15.0), vec2(inner_w - 12.0, 16.0));
+        if track.kind == TrackKind::Audio {
+            section_label(ui, sec, "PREAMP", narrow);
+            // The row of the strip's other sections, drawn as the volume readout: the value in the
+            // readout colour on its dark box. It still drags, and a click types a value.
+            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            inset(ui.painter(), kr, t.counter_bg);
             let mut db = track.mixer.trim_db;
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
+            readout_style(c.style_mut(), t.counter_text);
             let resp = c
                 .add_sized(kr.size(), egui::DragValue::new(&mut db).range(-24.0..=24.0).speed(0.1).suffix(" dB").max_decimals(1))
-                .accessible_name(crate::localization::text("Input trim (dB)"));
+                // Starts with the row's visible label, in the interface language.
+                .accessible_name(format!(
+                    "{}, {}, {} (dB)",
+                    crate::localization::text("PREAMP"),
+                    crate::localization::text("Input Trim"),
+                    track.name
+                ));
             if resp.changed() {
                 let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
             }
@@ -405,6 +414,21 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
         y = sec.max.y + 4.0;
     }
     y
+}
+
+/// A value widget drawn on a readout box: no fill of its own in any state, so the box shows through,
+/// the value in `text` in the readout's font. Hover and focus keep egui's outline, so the keyboard
+/// focus stays visible.
+fn readout_style(style: &mut egui::Style, text: Color32) {
+    style.override_font_id = Some(regular(9.0));
+    style.visuals.override_text_color = Some(text);
+    let w = &mut style.visuals.widgets;
+    for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        state.bg_fill = Color32::TRANSPARENT;
+        state.weak_bg_fill = Color32::TRANSPARENT;
+    }
+    w.inactive.bg_stroke = Stroke::NONE;
+    style.visuals.extreme_bg_color = Color32::TRANSPARENT;
 }
 
 /// The instrument slot.
