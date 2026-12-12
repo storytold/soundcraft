@@ -6,10 +6,11 @@ use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::System::Threading::GetCurrentThreadId;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetFocus, GetKeyState, VK_CONTROL, VK_SHIFT, VK_SPACE};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
-    GWL_STYLE, GetWindowLongPtrW, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW,
-    SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER, SetForegroundWindow, SetWindowPos, ShowWindow, WM_CLOSE, WM_QUIT, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
+    AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumThreadWindows, GA_ROOT, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetWindowLongPtrW, IDC_ARROW, IsWindow, IsWindowVisible,
+    LoadCursorW, MSG, PM_REMOVE, PeekMessageW, PostQuitMessage, RegisterClassExW, SW_HIDE, SW_SHOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOZORDER,
+    SetForegroundWindow, SetWindowPos, SetWindowsHookExW, ShowWindow, WH_KEYBOARD, WM_CLOSE, WM_QUIT, WM_TIMER, WNDCLASSEXW, WS_CAPTION,
+    WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU,
 };
 
 pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeHWND);
@@ -332,4 +333,16 @@ mod tests {
             .join()
             .expect("join");
     }
+}
+
+/// Hides every top-level window of the calling thread: the app's own window and any plugin editor
+/// windows. Used at exit, so the windows vanish at once while plugins are still being unloaded.
+pub(crate) fn hide_thread_windows() {
+    unsafe extern "system" fn hide(hwnd: HWND, _: LPARAM) -> i32 {
+        // SAFETY: `hwnd` is a window handle Windows just handed to this callback.
+        unsafe { ShowWindow(hwnd, SW_HIDE) };
+        1
+    }
+    // SAFETY: the callback only hides the windows it is given and does not outlive the call.
+    unsafe { EnumThreadWindows(GetCurrentThreadId(), Some(hide), 0) };
 }

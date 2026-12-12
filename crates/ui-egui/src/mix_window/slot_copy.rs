@@ -82,28 +82,82 @@ fn alt_pressed(ui: &Ui) -> bool {
     })
 }
 
-/// Makes `resp`'s slot (the one at `r`) a drop target for copies of its `kind`: it is outlined while
-/// a copy is held over it, and a drop runs the copy command. Plugin states are read first, so the
-/// copy has the settings the plugin has now.
-pub(super) fn drop_target(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, r: Rect, kind: SlotKind, track: TrackId, slot: usize) {
-    if let Some(drag) = resp.dnd_hover_payload::<SlotDrag>()
-        && drag.kind == kind
-        && copy_request(*drag, track, slot).is_some()
-    {
-        let t = Tokens::current();
-        ui.painter().rect_stroke(r.expand(1.0), 2.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Copy);
+/// Makes the slot at `r` a drop target for copies of its `kind`: it is outlined while a copy is
+/// held over it, and a drop runs the copy. The whole slot takes the drop, including a send's level
+/// icon, which has a response of its own.
+pub(super) fn drop_target(app: &mut SoundApp, ui: &Ui, r: Rect, kind: SlotKind, track: TrackId, slot: usize) {
+    let ctx = ui.ctx();
+    let Some(drag) = egui::DragAndDrop::payload::<SlotDrag>(ctx).filter(|d| d.kind == kind) else { return };
+    if copy_request(*drag, track, slot).is_none() || !ui.rect_contains_pointer(r) {
+        return;
     }
-    if let Some(drag) = resp.dnd_release_payload::<SlotDrag>()
-        && drag.kind == kind
-        && let Some((id, params)) = copy_request(*drag, track, slot)
+    let t = Tokens::current();
+    ui.painter().rect_stroke(r.expand(1.0), 2.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+    ctx.set_cursor_icon(egui::CursorIcon::Copy);
+    if ui.input(|i| i.pointer.any_released()) {
+        let drag = *drag;
+        egui::DragAndDrop::clear_payload(ctx);
+        copy_to(app, drag, track, slot);
+    }
+}
+
+/// Runs the copy of `drag` onto slot `slot` of `track`. Plugin states are read first, so the copy
+/// has the settings the plugin has now.
+fn copy_to(app: &mut SoundApp, drag: SlotDrag, track: TrackId, slot: usize) {
+    let Some((id, params)) = copy_request(drag, track, slot) else { return };
+    if drag.kind == SlotKind::Insert {
+        app.capture_plugin_states();
+    }
+    if let Err(e) = app.run(id, params) {
+        app.ui.status = e;
+    }
+}
+
+/// What Alt+C and Alt+V do on the slot that has keyboard focus.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum KeyAction {
+    /// Remember this slot as the one to copy.
+    Take(SlotDrag),
+    /// Copy the remembered slot onto this one.
+    Put(SlotDrag),
+}
+
+/// The action for a slot that has focus (`focused`) when Alt+C (`copy`) or Alt+V (`paste`) is
+/// pressed, given the slot taken earlier (`taken`). Alt+C only takes a slot that holds something;
+/// Alt+V only puts a slot of the same kind, and never back where it came from.
+pub(super) fn key_action(focused: bool, copy: bool, paste: bool, filled: bool, here: SlotDrag, taken: Option<SlotDrag>) -> Option<KeyAction> {
+    if !focused {
+        return None;
+    }
+    if copy && filled {
+        return Some(KeyAction::Take(here));
+    }
+    if paste
+        && let Some(t) = taken.filter(|t| t.kind == here.kind)
+        && copy_request(t, here.track, here.slot).is_some()
     {
-        if kind == SlotKind::Insert {
-            app.capture_plugin_states();
+        return Some(KeyAction::Put(t));
+    }
+    None
+}
+
+/// The keyboard way to copy, for a slot that has keyboard focus (Tab reaches it): Alt+C takes the
+/// slot, Alt+V puts a copy of the one taken onto this slot.
+pub(super) fn keyboard(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, kind: SlotKind, track: TrackId, slot: usize, name: Option<&str>) {
+    let ctx = ui.ctx();
+    let taken_id = egui::Id::NULL.with("slot_copy_taken");
+    let (copy, paste) = ui.input_mut(|i| (i.consume_key(egui::Modifiers::ALT, egui::Key::C), i.consume_key(egui::Modifiers::ALT, egui::Key::V)));
+    let here = SlotDrag { kind, track, slot };
+    let taken = ctx.data(|d| d.get_temp::<SlotDrag>(taken_id));
+    match key_action(resp.has_focus(), copy, paste, name.is_some(), here, taken) {
+        Some(KeyAction::Take(d)) => {
+            ctx.data_mut(|data| data.insert_temp(taken_id, d));
+            if let Some(name) = name {
+                app.ui.status = crate::localized_format!("Copied {name}: Alt+V on another slot pastes it", name = name);
+            }
         }
-        if let Err(e) = app.run(id, params) {
-            app.ui.status = e;
-        }
+        Some(KeyAction::Put(d)) => copy_to(app, d, track, slot),
+        None => {}
     }
 }
 
@@ -124,6 +178,21 @@ mod tests {
             assert_eq!((params["track"].as_u64(), params["from"].as_u64()), (Some(1), Some(2)));
             assert_eq!((params["to_track"].as_u64(), params["to"].as_u64()), (Some(5), Some(0)));
         }
+    }
+
+    /// Alt+C takes a filled slot, Alt+V puts it on another slot of its kind, and neither does
+    /// anything without focus, on an empty slot, across kinds, or back where the copy came from.
+    #[test]
+    fn the_keys_take_a_filled_slot_and_put_it_on_another_slot_of_its_kind() {
+        let here = SlotDrag { kind: SlotKind::Insert, track: TrackId(2), slot: 1 };
+        let taken = drag(SlotKind::Insert);
+        assert_eq!(key_action(true, true, false, true, here, None), Some(KeyAction::Take(here)));
+        assert_eq!(key_action(true, true, false, false, here, None), None, "an empty slot has nothing to take");
+        assert_eq!(key_action(false, true, false, true, here, None), None, "a slot without focus is not touched");
+        assert_eq!(key_action(true, false, true, false, here, Some(taken)), Some(KeyAction::Put(taken)));
+        assert_eq!(key_action(true, false, true, true, taken, Some(taken)), None, "not back onto the slot it came from");
+        assert_eq!(key_action(true, false, true, true, here, Some(drag(SlotKind::Send))), None, "a send is not put on an insert");
+        assert_eq!(key_action(true, false, false, true, here, Some(taken)), None, "no key, no action");
     }
 
     #[test]

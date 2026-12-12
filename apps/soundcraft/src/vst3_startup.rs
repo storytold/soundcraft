@@ -46,27 +46,49 @@ pub(crate) fn start(env: &Env) -> Option<String> {
             marker.display()
         ));
     }
+    // The marker goes down before the scan starts and comes up when it ends, however it ends: a
+    // scan that crashes the process never gets there, which is what the marker is there to catch.
     let marker = dir.map(|d| d.join(SCAN_MARKER));
-    // Not named "main": the host then loads the plugin binaries on its own module thread.
-    let spawned = std::thread::Builder::new().name("vst3-startup-scan".into()).spawn(move || {
-        if let Some(m) = &marker {
-            let _ = std::fs::write(m, b"");
-        }
-        let found = soundcraft_vst3_host::rescan();
+    if let Some(m) = &marker {
+        let _ = std::fs::write(m, b"");
+        let _ = SCAN_MARKER_PATH.set(m.clone());
+    }
+    let release = MarkerRelease(marker);
+    let spawned = soundcraft_vst3_host::rescan_in_background(move |found| {
         if let Some(path) = &cache
             && let Err(e) = save_cache(path, &found)
         {
             log::warn!("VST3: cannot save the plugin list to {}: {e}", path.display());
         }
-        if let Some(m) = &marker {
-            let _ = std::fs::remove_file(m);
-        }
         log::info!("VST3: scan finished, {} plugins", found.len());
+        drop(release);
     });
     if let Err(e) = spawned {
         log::warn!("VST3: cannot start the scan: {e}");
     }
     None
+}
+
+/// Where the marker of the scan running now is, for [`release_marker`].
+static SCAN_MARKER_PATH: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
+/// Removes the scan marker. The app calls it as it exits: a scan that is still going then is cut
+/// short by a normal exit, not by a crashing plugin, so the next launch may scan again.
+pub(crate) fn release_marker() {
+    if let Some(m) = SCAN_MARKER_PATH.get() {
+        let _ = std::fs::remove_file(m);
+    }
+}
+
+/// Removes the marker when dropped: the scan ended, also by unwinding.
+struct MarkerRelease(Option<PathBuf>);
+
+impl Drop for MarkerRelease {
+    fn drop(&mut self) {
+        if let Some(m) = &self.0 {
+            let _ = std::fs::remove_file(m);
+        }
+    }
 }
 
 /// False while the marker of an unfinished scan is present.

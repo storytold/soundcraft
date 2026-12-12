@@ -1,6 +1,6 @@
 use super::modifiers::OPEN_EXTRA_WINDOW;
 use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu};
-use super::slot_copy::{SlotKind, drag_source, drop_target};
+use super::slot_copy::{SlotKind, drag_source, drop_target, keyboard};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 
 /// An instrument track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
@@ -121,7 +121,8 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     if ins.is_some() {
         drag_source(ui, &resp, SlotKind::Insert, id, slot, name);
     }
-    drop_target(app, ui, &resp, r, SlotKind::Insert, id, slot);
+    drop_target(app, ui, r, SlotKind::Insert, id, slot);
+    keyboard(app, ui, &resp, SlotKind::Insert, id, slot, ins.is_some().then_some(name));
     match &ins {
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
         Some(i) => {
@@ -142,7 +143,9 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         }
     }
     let cmd = if ui.ctx().os().is_mac() { "⌘" } else { "Ctrl+" };
-    let tip = format!("{name}: click to open or close · Shift-click to keep an extra window · {cmd}click to bypass · Alt-drag to copy · right-click to change");
+    let tip = format!(
+        "{name}: click to open or close · Shift-click to keep an extra window · {cmd}click to bypass · Alt-drag (or Alt+C, Alt+V) to copy · right-click to change"
+    );
     let menu_resp = if ins.is_none() { resp.clone() } else { resp.clone().on_hover_text(tip) };
     let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);

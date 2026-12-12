@@ -114,6 +114,8 @@ impl eframe::App for App {
         // Unloading plugins below can take seconds on this thread, during which the window would
         // read "Not responding": it goes first, the process ends when the plugins are gone.
         soundcraft_vst3_host::hide_windows_for_exit();
+        // A scan still running is cut short by this exit, not by a plugin crashing it.
+        vst3_startup::release_marker();
         if let Some(logger) = self.1 {
             logger.report_audio_thread();
         }
@@ -446,7 +448,7 @@ fn main() -> eframe::Result {
             app.set_system_fonts(env.system_fonts());
             app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
             // When app starts scan for plugins
-            
+
             app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
             app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
             app.extra.ui_scale = prefs.ui_scale;

@@ -69,6 +69,17 @@ pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
 const BAND_H: f32 = 18.0;
 /// The least height of a strip's body, folder bands aside, before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
+
+/// How tall a strip's body is: what the last frame measured, never under [`MIN_STRIP_H`].
+fn body_height(measured: Option<f32>) -> f32 {
+    measured.unwrap_or(MIN_STRIP_H).max(MIN_STRIP_H)
+}
+
+/// Whether the strips are taller than the window, so the Mix scrolls down rather than cutting the
+/// bottom of a strip (or the lowest folder band) off.
+fn scrolls_down(view_h: f32, body: f32, bands_h: f32) -> bool {
+    view_h < body + bands_h
+}
 /// The most band rows drawn: folders nested deeper still close and open from the Edit window.
 const MAX_BAND_ROWS: usize = 8;
 
@@ -105,8 +116,8 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     // How tall a strip's body must be depends on the sections the Mix shows, so it is measured as the strips
     // are drawn and used from the next frame on.
     let body_id = ui.scope_id().with("mix_strip_body");
-    let body = ui.ctx().data(|d| d.get_temp::<f32>(body_id)).unwrap_or(MIN_STRIP_H).max(MIN_STRIP_H);
-    let tall = ui.available_height() < body + rows as f32 * BAND_H;
+    let body = body_height(ui.ctx().data(|d| d.get_temp::<f32>(body_id)));
+    let tall = scrolls_down(ui.available_height(), body, rows as f32 * BAND_H);
     egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).show(ui, |ui| {
         let fill = if tall { 0.0 } else { ui.available_height() };
         ui.horizontal_top(|ui| {
@@ -957,16 +968,16 @@ mod tests {
 mod strip_height_tests {
     use super::*;
 
-    /// A strip never gets shorter than the window, than its sections need, or than the least
-    /// height, and the area scrolls down exactly when the window is shorter than the strip.
+    /// A strip's body never goes under the least height, and the area scrolls down exactly when
+    /// the window is shorter than the body and its folder bands together.
     #[test]
-    fn strips_grow_to_fit_their_sections_and_the_area_scrolls_when_the_window_is_shorter() {
-        for (view, needed) in [(900.0, 400.0), (700.0, 760.0), (300.0, 0.0), (1200.0, 1500.0)] {
-            let h = strip_height(view, needed);
-            assert!(h >= view && h >= needed && h >= MIN_STRIP_H, "{view} {needed} -> {h}");
-            assert_eq!(scrolls_down(view, needed), h > view);
-        }
-        assert!(!scrolls_down(900.0, 600.0), "a window with room for the sections does not scroll down");
-        assert!(scrolls_down(700.0, 760.0), "sections taller than the window scroll");
+    fn strips_keep_their_least_height_and_the_area_scrolls_when_the_window_is_shorter() {
+        assert_eq!(body_height(None), MIN_STRIP_H, "nothing measured yet");
+        assert_eq!(body_height(Some(MIN_STRIP_H - 200.0)), MIN_STRIP_H, "a short measurement does not shrink a strip");
+        assert_eq!(body_height(Some(MIN_STRIP_H + 140.0)), MIN_STRIP_H + 140.0, "taller sections make a taller strip");
+        assert!(!scrolls_down(900.0, 600.0, 0.0), "a window with room for the strips does not scroll down");
+        assert!(scrolls_down(700.0, 760.0, 0.0), "strips taller than the window scroll");
+        assert!(!scrolls_down(700.0, 690.0, 0.0), "strips that just fit do not scroll");
+        assert!(scrolls_down(700.0, 690.0, BAND_H * 3.0), "folder bands take height from the strips");
     }
 }

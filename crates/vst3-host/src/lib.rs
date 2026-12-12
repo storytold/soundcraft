@@ -132,6 +132,9 @@ mod api {
     pub fn seed(list: Vec<Vst3Descriptor>) {
         registry::seed(list)
     }
+    pub fn rescan_in_background(done: impl FnOnce(Vec<Vst3Descriptor>) + Send + 'static) -> std::io::Result<()> {
+        registry::rescan_in_background(done)
+    }
     pub fn scan_progress() -> Option<crate::ScanProgress> {
         registry::scan_progress()
     }
@@ -176,6 +179,10 @@ mod api {
         Vec::new()
     }
     pub fn seed(_list: Vec<Vst3Descriptor>) {}
+    pub fn rescan_in_background(done: impl FnOnce(Vec<Vst3Descriptor>) + Send + 'static) -> std::io::Result<()> {
+        done(Vec::new());
+        Ok(())
+    }
     pub fn scan_progress() -> Option<crate::ScanProgress> {
         None
     }
@@ -246,6 +253,13 @@ pub struct EditorTransportKey {
 /// report keys so far; elsewhere this is always `None`.
 pub fn take_editor_transport_key() -> Option<EditorTransportKey> {
     api::take_editor_transport_key()
+}
+
+/// Scans in a new thread and calls `done` with the list when it ends. The scan counts as running
+/// at once, before this returns: [`scan_progress`] reports it, and a plugin looked up meanwhile
+/// waits for the scan instead of starting a second one.
+pub fn rescan_in_background(done: impl FnOnce(Vec<Vst3Descriptor>) + Send + 'static) -> std::io::Result<()> {
+    api::rescan_in_background(done)
 }
 
 /// Hides the app's windows (Windows only; elsewhere nothing happens). Called at exit before plugins

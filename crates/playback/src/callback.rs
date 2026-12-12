@@ -1135,6 +1135,10 @@ fn out_sample(v: f32) -> f32 {
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// The state each live instance is known to have: what it was created with, then whatever was
+    /// last read from it. A slot whose stored state is another one (a plugin copied onto the same
+    /// plugin, an undo) gets a new instance made from that state.
+    pub(crate) known_state: HashMap<(TrackId, usize), Option<Vec<u8>>>,
     /// Session sample rate the instances were prepared for.
     rate: f32,
     /// Editor handles of the live instances.
@@ -1154,6 +1158,7 @@ impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
+            known_state: HashMap::new(),
             rate,
             editors: HashMap::new(),
             states: BTreeMap::new(),
@@ -1194,6 +1199,7 @@ impl Side {
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
         self.shadow.remove(&key);
+        self.known_state.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
@@ -1224,7 +1230,22 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
 
 impl Side {
     pub(crate) fn capture_states(&mut self) -> PluginStates {
-        self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)).filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?))).collect()
+        let states: PluginStates = self
+            .states
+            .iter_mut()
+            .filter(|(k, _)| !self.refused.contains(*k))
+            .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
+            .collect();
+        self.note_states(&states);
+        states
+    }
+
+    /// Records states just read from live instances: the session stores them next, so they are
+    /// what those instances already have, not a change to apply.
+    fn note_states(&mut self, states: &PluginStates) {
+        for (t, slot, data) in states {
+            self.known_state.insert((*t, *slot), Some(data.clone()));
+        }
     }
 
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
@@ -1232,11 +1253,14 @@ impl Side {
     }
 
     pub(crate) fn capture_states_of(&mut self, slots: &[(TrackId, usize)]) -> PluginStates {
-        self.states
+        let states: PluginStates = self
+            .states
             .iter_mut()
             .filter(|(k, _)| !self.refused.contains(*k) && slots.contains(k))
             .filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?)))
-            .collect()
+            .collect();
+        self.note_states(&states);
+        states
     }
 
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
@@ -1272,13 +1296,19 @@ impl Side {
         let mut out = Vec::new();
         for spec in specs {
             let key = (spec.track, spec.slot);
-            if self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch) {
+            let same = self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch);
+            // A stored state that is not the one this instance has was set from outside (an insert
+            // copied onto the same plugin): only a new instance carries it. An instance that was
+            // never given a state keeps running while the session still has none for it.
+            let state_kept = self.known_state.get(&key).is_none_or(|k| *k == spec.state);
+            if same && state_kept {
                 continue;
             }
             self.forget(key);
             let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));
+            self.known_state.insert(key, spec.state.clone());
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {
                 if let Some(e) = plugin.editor() {
                     self.add_editor(key, e);

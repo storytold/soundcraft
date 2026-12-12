@@ -51,11 +51,14 @@ fn card(ctx: &egui::Context, progress: &ScanProgress) {
                     ui.label(egui::RichText::new(crate::localization::text("Scanning plug-ins")).strong().size(16.0).color(t.text));
                     ui.add_space(4.0);
                     // The plugin on its own line, so a long name doesn't move the bar; the count
-                    // below says the same thing as the bar for anyone who can't see its colour.
+                    // under the bar, on the card's own background where its colour reads, says the
+                    // same thing as the bar for anyone who can't see the fill.
                     ui.add(egui::Label::new(egui::RichText::new(&progress.current).color(t.text_dim)).truncate());
                     ui.add_space(8.0);
                     let count = crate::localized_format!("{done} of {total}", done = progress.done, total = progress.total);
-                    ui.add(egui::ProgressBar::new(fraction(progress)).desired_width(CARD_WIDTH).fill(t.accent).text(count));
+                    ui.add(egui::ProgressBar::new(fraction(progress)).desired_width(CARD_WIDTH).fill(t.accent));
+                    ui.add_space(4.0);
+                    ui.label(egui::RichText::new(count).color(t.text_dim));
                 });
         });
 }
@@ -99,5 +102,6 @@ mod tests {
         let named = |name: &str| names.iter().any(|n| n == name);
         assert!(named("Plugin"), "the plugin's name is exposed");
         assert!(named("Scanning plug-ins"), "the heading is exposed");
+        assert!(named("3 of 10"), "the count is exposed");
     }
 }
