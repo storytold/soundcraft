@@ -1,12 +1,12 @@
-use super::modifiers::{self, BypassClick, BypassDrag};
+use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
 use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
 
-/// An instrument track's INSTRUMENT row: click opens a hosted instrument's plugin window,
-/// right-click (or click, when none is set) picks another instrument. A built-in's parameters
-/// open from that menu. Dropping an audio file on it loads the sampler.
+/// An instrument track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
+/// insert's click does (see `insert_slot`); right-click (or click, when none is set) picks another
+/// instrument. Dropping an audio file on it loads the sampler.
 pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let t = Tokens::current();
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
@@ -18,15 +18,21 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         Some(info) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
         None => empty_slot(ui.painter(), r, resp.hovered(), Mark::Dot),
     }
-    let hosted = ins.is_some_and(|i| soundcraft_mix::is_third_party(&i.plugin));
-    if resp.clicked() && hosted && !app.ui.plugin_windows.contains(&(id, slot)) {
-        app.ui.plugin_windows.push((id, slot));
+    let used = ins.is_some();
+    if used {
+        crate::plugin_windows::slot_drawn(app, &resp);
+    }
+    if resp.clicked() && used {
+        let keep = OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers));
+        crate::plugin_windows::slot_click(app, (id, slot), keep, resp.id);
     }
     let menu_resp =
-        if hosted { resp.clone().on_hover_text(crate::localization::text("Click: open instrument · right-click: change")) } else { resp.clone() };
-    let popup = if hosted { egui::Popup::context_menu(&menu_resp) } else { egui::Popup::menu(&menu_resp) };
+        if used { resp.clone().on_hover_text(crate::localization::text("Click: open instrument · right-click: change")) } else { resp.clone() };
+    let popup = if used { egui::Popup::context_menu(&menu_resp) } else { egui::Popup::menu(&menu_resp) };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    popup.show(|ui| instrument_menu(app, ui, id));
+    if popup.show(|ui| instrument_menu(app, ui, id)).is_some() {
+        app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
+    }
     crate::sampler_window::drop_target(app, ui.ctx(), r, id);
 }
 
@@ -101,8 +107,8 @@ pub(super) fn level_icon(r: Rect) -> Rect {
     Rect::from_min_max(pos2(outer.max.x - 9.0, outer.min.y + 2.0), pos2(outer.max.x - 4.0, outer.max.y - 2.0))
 }
 
-/// Draw one insert slot. A click on a used slot opens its plugin window; with the keys in
-/// [`modifiers::BYPASS`] a click, a drag or Enter bypasses plugins instead.
+/// Draw one insert slot. A plain click toggles the reusable plugin window; Shift-click keeps an extra one.
+/// With the keys in [modifiers::BYPASS] a click, a drag or Enter bypasses plugins instead.
 pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
@@ -126,6 +132,9 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         }
     }
     let used = ins.is_some();
+    if used {
+        crate::plugin_windows::slot_drawn(app, &resp);
+    }
     note_slot(ui, id, slot, r, used);
     // Whether a bypass gesture takes this click, so it neither opens the plugin nor the insert menu.
     let mut bypass_owns_click = false;
@@ -138,14 +147,14 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
                     bypass_owns_click = true;
                     run_bypass_click(app, ui.ctx(), id, slot, g.click);
                 }
-                _ if used => open_plugin_window(app, id, slot),
+                _ if used => crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id),
                 _ => {}
             }
         } else if mouse_gesture_owns_press(ui.ctx()) {
             bypass_owns_click = true;
         } else if used {
-            // A press without bypass keys is a plain click, whatever is held at the release.
-            open_plugin_window(app, id, slot);
+            // A non-bypass press follows the standard plugin window click behavior.
+            crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id);
         }
     }
     let mac = ui.ctx().os().is_mac();
@@ -161,7 +170,9 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         popup = popup.open_memory(None);
     }
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
+    if popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some())).is_some() {
+        app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
+    }
 }
 
 /// The tooltip of a used insert slot: every way to open it, change it and bypass it.
@@ -178,12 +189,6 @@ fn slot_tip(name: &str, mac: bool) -> String {
 
 fn slot_letter(slot: usize) -> char {
     (b'A' + slot.min(25) as u8) as char
-}
-
-fn open_plugin_window(app: &mut SoundApp, track: TrackId, slot: usize) {
-    if !app.ui.plugin_windows.contains(&(track, slot)) {
-        app.ui.plugin_windows.push((track, slot));
-    }
 }
 
 /// A press on a used slot with bypass keys held, noted while the slots are drawn. Its place and

@@ -303,3 +303,27 @@ fn enter_on_a_focused_combo_box_opens_it_and_keeps_the_dialog_open() {
     assert_eq!(h.state().dialogs.open_name(), Some("session"));
     assert!(h.query_by_label("47.952").is_some(), "the Timecode Rate list is open");
 }
+
+/// Only the Delete Track question ignores a held Enter on its focused OK (#1978). Every other dialog's OK, such as
+/// Group's, still answers a repeated Enter when it has the focus, as before.
+#[test]
+fn a_held_enter_still_presses_another_dialogs_focused_ok() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let groups = app.engine.session().groups.len();
+    app.run("edit.select", json!({"tracks": ["Kick"]})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = harness(app);
+    assert_eq!(h.state().dialogs.open_name(), Some("group"));
+    // Enter goes down on a checkbox, which leaves the dialog open, and stays held while the focus moves to OK.
+    h.get_by_role_and_label(Role::CheckBox, "Mix group").focus();
+    h.run_steps(2);
+    h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    assert_eq!(h.state().dialogs.open_name(), Some("group"), "Enter on a checkbox leaves the dialog open");
+    h.get_by_role_and_label(Role::Button, "OK").focus();
+    h.run_steps(2);
+    h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), None, "the repeated Enter pressed OK");
+    assert_eq!(h.state().engine.session().groups.len(), groups + 1);
+}

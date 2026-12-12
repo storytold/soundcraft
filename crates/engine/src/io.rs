@@ -29,6 +29,7 @@ pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };
 pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
+pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
@@ -338,6 +339,10 @@ pub struct Bounce {
     /// The file has an integer bit depth, so the encoder clips to full scale (a float file keeps its headroom).
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
+    reads: Vec<(soundcraft_model::SourceId, u64)>,
+    /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
+    /// missing the block that failed.
+    failed: Option<EngineError>,
 }
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
@@ -394,6 +399,7 @@ impl Bounce {
             EngineError::Io(format!("{}: {err}", path.display()))
         })?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
+        let reads = soundcraft_mix::read_failures_by_source(&s);
         let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
         Ok(Bounce {
             session: s,
@@ -412,6 +418,8 @@ impl Bounce {
             meter,
             enc: Some(enc),
             integer: opts.bit_depth != craft_audio::BitDepth::Float32,
+            reads,
+            failed: None,
         })
     }
 
@@ -434,12 +442,28 @@ impl Bounce {
     }
 
     /// Renders blocks until `more` returns false (at least one per call). Returns the finished
-    /// bounce once its file is complete.
-    pub fn step(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+    /// bounce once its file is complete. After an error every later call returns that error.
+    pub fn step(&mut self, more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        let out = self.render_blocks(more);
+        if let Err(err) = &out {
+            self.failed = Some(err.clone());
+        }
+        out
+    }
+
+    fn render_blocks(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
                     fill(&mut self.block, chunk, n, self.fold, self.gain);
+                    // Over what was rendered, not only the range: a plugin's latency flush reads past
+                    // its end, and those samples shape the audio inside it.
+                    if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
+                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
+                    }
                     self.done += n;
                     if !self.measuring {
                         // The encoder clips an integer file to full scale and maps a float file's NaN to 0 and
@@ -648,7 +672,7 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
     let mut names = ClipNames::default();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
-        let audio = soundcraft_mix::render_clips(s, t, c.range());
+        let audio = render_track_checked(s, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).map_err(|err| EngineError::Io(err.to_string()))?;
         let stem = sanitize_name(&c.name);
@@ -801,6 +825,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     for (stem, audio, sources) in &pending {
         make_dir(&audio_dir)?;
         let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+        let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
         let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
         let (name, new) = store_wav(&audio_dir, stem, &bytes)?;
         for &i in sources {
