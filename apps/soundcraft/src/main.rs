@@ -27,6 +27,7 @@ mod native_menu;
 mod nightly_session;
 mod process_identity;
 mod switch;
+mod vst3_startup;
 
 use env::Env;
 use soundcraft_engine::Engine;
@@ -107,16 +108,27 @@ impl eframe::App for App {
         self.0.guarded(|app| app.ui(ui));
     }
     fn on_exit(&mut self) {
+        let started = std::time::Instant::now();
         self.0.close_autosave();
         save_prefs(&self.2, &self.0.ui);
+        // Unloading plugins below can take seconds on this thread, during which the window would
+        // read "Not responding": it goes first, the process ends when the plugins are gone.
+        soundcraft_vst3_host::hide_windows_for_exit();
         if let Some(logger) = self.1 {
             logger.report_audio_thread();
         }
         // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
         // returns: release the player's plugin instances and shut plugin hosting down here, and
         // start the helper of an update that waits for the app to close.
+        let unloading = std::time::Instant::now();
         self.0.player = None;
+        let player_stopped = unloading.elapsed();
         soundcraft_engine::shutdown_plugin_hosts();
+        log::info!(
+            "exit: saved in {:?}, player and plugin instances released in {player_stopped:?}, plugin modules unloaded in {:?}",
+            unloading.duration_since(started),
+            unloading.elapsed().saturating_sub(player_stopped)
+        );
         self.0.start_pending_update();
         // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
         // process from inside AppKit's terminate, so this is that channel's only exit path.
@@ -364,6 +376,9 @@ fn main() -> eframe::Result {
 
     let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
     let prefs = load_prefs(&env).unwrap_or_default();
+    // Early, so the scan has a head start: the saved plugin list is usable at once and a background
+    // scan refreshes it.
+    let vst3_notice = vst3_startup::start(&env);
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(os_window::name_for(os_window::identity()))
@@ -430,6 +445,8 @@ fn main() -> eframe::Result {
             app.set_startup_update_check(!launch_profile::current().is_nightly());
             app.set_system_fonts(env.system_fonts());
             app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
+            // When app starts scan for plugins
+            
             app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
             app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
             app.extra.ui_scale = prefs.ui_scale;
@@ -453,6 +470,9 @@ fn main() -> eframe::Result {
                     "SoundCraft Nightly could not record session health in its private profile; abnormal-exit detection is unavailable.".to_owned()
                 };
                 notice_shown_in_callback.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
+            }
+            if let Some(notice) = vst3_notice.filter(|_| app.ui.status.is_empty()) {
+                app.ui.status = notice;
             }
             #[cfg(target_os = "macos")]
             {

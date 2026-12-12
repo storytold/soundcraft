@@ -1,5 +1,6 @@
 use super::plugin_menu::{MenuSearch, menu_row};
 use super::routing::route_name;
+use super::slot_copy::{SlotKind, drag_source, drop_target};
 use super::slots::{COMPACT_SLOT, Mark, empty_slot, level_icon, used_slot};
 use super::{
     Align2, Rect, Route, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackId, TrackKind, Ui, db_text, fader, json, pan_knob, pan_text, pos2,
@@ -22,7 +23,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let icon_r = level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y);
     let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + LETTER_WIDTH) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
-    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click());
+    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click_and_drag());
     let (letter, which) = ((b'a' + slot as u8) as char, (b'A' + slot as u8) as char);
     // Each control's name starts with the text it shows: the letter, and the destination's name.
     // A short track's square shows neither.
@@ -38,6 +39,8 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     match &snd {
         Some(s) => {
             let name = route_name(app, &s.target);
+            drag_source(ui, &route_resp, SlotKind::Send, id, slot, &name);
+            let _ = route_resp.clone().on_hover_text(crate::localization::text("Click: change destination · Alt-drag: copy this send"));
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
             let color = if s.mute { t.mute } else { t.text };
             used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
@@ -84,6 +87,7 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
+    drop_target(app, ui, &route_resp, r, SlotKind::Send, id, slot);
     let route_resp = if snd.is_some() && !compact {
         route_resp.on_hover_text(crate::localization::text("Click to change or remove the send"))
     } else {

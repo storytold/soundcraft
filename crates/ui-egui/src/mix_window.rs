@@ -15,6 +15,7 @@ mod output;
 mod plugin_menu;
 mod routing;
 mod sends;
+mod slot_copy;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
@@ -949,5 +950,23 @@ mod tests {
         }
         frame(vec![], true);
         assert_eq!(frame(vec![], true), (true, None), "hidden, the field lost focus, so the readout is back");
+    }
+}
+
+#[cfg(test)]
+mod strip_height_tests {
+    use super::*;
+
+    /// A strip never gets shorter than the window, than its sections need, or than the least
+    /// height, and the area scrolls down exactly when the window is shorter than the strip.
+    #[test]
+    fn strips_grow_to_fit_their_sections_and_the_area_scrolls_when_the_window_is_shorter() {
+        for (view, needed) in [(900.0, 400.0), (700.0, 760.0), (300.0, 0.0), (1200.0, 1500.0)] {
+            let h = strip_height(view, needed);
+            assert!(h >= view && h >= needed && h >= MIN_STRIP_H, "{view} {needed} -> {h}");
+            assert_eq!(scrolls_down(view, needed), h > view);
+        }
+        assert!(!scrolls_down(900.0, 600.0), "a window with room for the sections does not scroll down");
+        assert!(scrolls_down(700.0, 760.0), "sections taller than the window scroll");
     }
 }

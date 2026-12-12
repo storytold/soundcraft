@@ -3,7 +3,7 @@
 use crate::ffi::{Bundle, Instance, PARAM_BYPASS, PARAM_HIDDEN, PARAM_READ_ONLY, RawParam};
 use crate::plugin::Vst3Plugin;
 use crate::scan as paths;
-use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
+use crate::{AUDIO_MODULE_CLASS, ScanProgress, Vst3Descriptor, Vst3Error, parse_id};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -53,11 +53,65 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
         .collect())
 }
 
+struct Running {
+    started: std::time::Instant,
+    done: usize,
+    total: usize,
+    current: String,
+}
+
+fn progress_slot() -> &'static Mutex<Option<Running>> {
+    static P: OnceLock<Mutex<Option<Running>>> = OnceLock::new();
+    P.get_or_init(|| Mutex::new(None))
+}
+
+/// The scan in progress, or `None` when no scan is running. Cheap and never waits for a scan, so
+/// a UI can poll it every frame.
+pub fn scan_progress() -> Option<ScanProgress> {
+    let slot = progress_slot().lock().unwrap_or_else(PoisonError::into_inner);
+    slot.as_ref().map(|r| ScanProgress { done: r.done, total: r.total, current: r.current.clone(), elapsed: r.started.elapsed() })
+}
+
+/// Marks a scan as running; clears the mark when dropped, also if the scan unwinds.
+struct ProgressGuard;
+
+impl ProgressGuard {
+    fn start() -> ProgressGuard {
+        *progress_slot().lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(Running { started: std::time::Instant::now(), done: 0, total: 0, current: String::new() });
+        ProgressGuard
+    }
+
+    fn set(&self, done: usize, total: usize, current: &Path) {
+        if let Some(r) = progress_slot().lock().unwrap_or_else(PoisonError::into_inner).as_mut() {
+            r.done = done;
+            r.total = total;
+            r.current = current.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        }
+    }
+}
+
+impl Drop for ProgressGuard {
+    fn drop(&mut self) {
+        *progress_slot().lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+}
+
 /// Scans `dirs` (uncached). Unloadable files are logged and skipped; the first plugin with a
 /// given id wins.
 pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
+    scan_dirs(dirs, None)
+}
+
+/// [`scan_paths`], reporting through `progress` (see [`scan_progress`]) when it is given.
+fn scan_dirs(dirs: &[PathBuf], progress: Option<&ProgressGuard>) -> Vec<Vst3Descriptor> {
     let mut out: Vec<Vst3Descriptor> = Vec::new();
-    for path in paths::find_bundles(dirs) {
+    let bundles = paths::find_bundles(dirs);
+    let total = bundles.len();
+    for (i, path) in bundles.into_iter().enumerate() {
+        if let Some(p) = progress {
+            p.set(i, total, &path);
+        }
         match load_bundle(&path) {
             Ok(ds) => {
                 for d in ds {
@@ -77,7 +131,8 @@ fn ensure_scanned(r: &mut Registry) -> &Vec<Vst3Descriptor> {
     if r.scanned.is_none() {
         let mut dirs = paths::default_search_paths();
         dirs.extend(r.extra_dirs.iter().cloned());
-        r.scanned = Some(scan_paths(&dirs));
+        let guard = ProgressGuard::start();
+        r.scanned = Some(scan_dirs(&dirs, Some(&guard)));
     }
     r.scanned.get_or_insert_with(Vec::new)
 }
@@ -92,10 +147,28 @@ pub fn cached() -> Option<Vec<Vst3Descriptor>> {
 }
 
 pub fn rescan() -> Vec<Vst3Descriptor> {
+    let dirs = {
+        let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+        r.failed.clear();
+        let mut dirs = paths::default_search_paths();
+        dirs.extend(r.extra_dirs.iter().cloned());
+        dirs
+    };
+    // Loading every plugin is slow: scan without the lock, so lookups meanwhile see the previous list.
+    let found = {
+        let guard = ProgressGuard::start();
+        scan_dirs(&dirs, Some(&guard))
+    };
+    registry().lock().unwrap_or_else(PoisonError::into_inner).scanned = Some(found.clone());
+    found
+}
+
+/// Fills the cache from an earlier run's list. Does nothing once a scan has happened.
+pub fn seed(list: Vec<Vst3Descriptor>) {
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    r.scanned = None;
-    r.failed.clear();
-    ensure_scanned(&mut r).clone()
+    if r.scanned.is_none() {
+        r.scanned = Some(list);
+    }
 }
 
 pub fn add_search_dir(dir: &Path) -> usize {
@@ -257,6 +330,29 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A scan reports the bundles it has been through and the plugin it is on, and reports nothing
+    /// once it is over, even though the broken bundles were skipped.
+    #[test]
+    fn a_scan_reports_progress_only_while_it_runs() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-vst3-progress-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["Alpha", "Beta", "Gamma"] {
+            std::fs::write(dir.join(format!("{name}.vst3")), b"not a plugin").unwrap();
+        }
+        assert!(scan_progress().is_none(), "nothing is scanning yet");
+        let guard = ProgressGuard::start();
+        assert!(scan_progress().is_some(), "a started scan is reported");
+        scan_dirs(std::slice::from_ref(&dir), Some(&guard));
+        let p = scan_progress().unwrap();
+        assert_eq!(p.total, 3);
+        assert!(p.done < p.total, "the last bundle is still the current one");
+        assert!(!p.current.is_empty());
+        drop(guard);
+        assert!(scan_progress().is_none(), "a finished scan is not reported");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn unit_labels_map() {

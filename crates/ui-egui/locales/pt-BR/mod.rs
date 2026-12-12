@@ -88,6 +88,10 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Clear Recent" => "Limpar recentes",
         "Clear…" => "Limpar…",
         "Click" => "Clique",
+        "Click: change destination · Alt-drag: copy this send" => "Clique: mudar destino · Alt-arrastar: copiar este envio",
+        "Copy {name}" => "Copiar {name}",
+        "Scanning plug-ins" => "Procurando plug-ins",
+        "{done} of {total}" => "{done} de {total}",
         "Click a take (or the selection) to promote it to the main playlist" => {
             "Clique em uma tomada (ou na seleção) para promovê-la à playlist principal"
         }
