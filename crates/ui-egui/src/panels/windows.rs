@@ -901,24 +901,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_io_setup;
     win(ctx, &mut open, "I/O Setup", vec2(420.0, 300.0), |ui| {
         ui.label(egui::RichText::new(crate::localization::text("Busses")).strong());
-        let busses: Vec<(String, String)> = app.engine.session().busses.iter().map(|b| (b.name.clone(), b.format.label().to_string())).collect();
-        egui::Grid::new("busses").num_columns(3).striped(true).show(ui, |ui| {
-            for (name, fmt) in busses {
-                let key = egui::Id::unique(("bus_name", name.clone()));
-                let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
-                let r =
-                    crate::widgets::named_text_field(ui.text_edit_singleline(&mut edit), &crate::localized_format!("Bus name: {name}", name = name));
-                ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
-                if r.lost_focus() && edit != name {
-                    let _ = app.run("setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
-                }
-                ui.label(fmt);
-                if ui.small_button(crate::localization::text("Delete")).clicked() {
-                    let _ = app.run("setup.io", json!({"action": "delete_bus", "name": name}));
-                }
-                ui.end_row();
-            }
-        });
+        bus_rows(app, ui);
         if ui.button(crate::localization::text("New Bus")).clicked() {
             let n = app.engine.session().busses.len() + 1;
             let _ = app.run("mix.new_bus", json!({"name": format!("Bus {n}")}));
@@ -945,6 +928,46 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
         }
     });
     app.ui.show_io_setup = open;
+}
+
+fn bus_rows(app: &mut SoundApp, ui: &mut egui::Ui) {
+    use egui_extras::{Column, TableBuilder};
+
+    let busses: Vec<_> = app.engine.session().busses.iter().map(|bus| (bus.name.clone(), bus.format)).collect();
+    let row_height = ui.spacing().interact_size.y.max(ui.text_style_height(&egui::TextStyle::Body));
+    let min_name_width = ui.spacing().interact_size.x;
+    TableBuilder::new(ui)
+        .id_salt("busses")
+        .striped(true)
+        .vscroll(false)
+        .cell_layout(egui::Layout::left_to_right(egui::Align::Center))
+        .column(Column::remainder().at_least(min_name_width).clip(true))
+        .column(Column::auto())
+        .column(Column::auto())
+        .body(|mut body| {
+            for (name, format) in busses {
+                body.row(row_height, |mut row| {
+                    row.col(|ui| {
+                        let key = egui::Id::unique(("bus_name", name.clone()));
+                        let mut edit: String = ui.ctx().memory(|m| m.data.get_temp(key)).unwrap_or_else(|| name.clone());
+                        let response = ui.add(egui::TextEdit::singleline(&mut edit).desired_width(f32::INFINITY));
+                        let response = crate::widgets::named_text_field(response, &crate::localized_format!("Bus name: {name}", name = name));
+                        ui.ctx().memory_mut(|m| m.data.insert_temp(key, edit.clone()));
+                        if response.lost_focus() && edit != name {
+                            let _ = app.run("setup.io", json!({"action": "rename_bus", "name": name, "new_name": edit}));
+                        }
+                    });
+                    row.col(|ui| {
+                        ui.label(format.label());
+                    });
+                    row.col(|ui| {
+                        if ui.small_button(crate::localization::text("Delete")).clicked() {
+                            let _ = app.run("setup.io", json!({"action": "delete_bus", "name": name}));
+                        }
+                    });
+                });
+            }
+        });
 }
 
 /// Setup › Keyboard Shortcuts.
@@ -1078,5 +1101,34 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+mod io_setup_tests {
+    use super::*;
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::{NodeT, Queryable};
+
+    #[test]
+    fn widening_bus_rows_gives_the_name_editors_the_spare_space() {
+        let names = ["A", "Long Destination - Parallel Guitar Room Return"];
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        for name in names {
+            assert!(app.run("setup.io", json!({"action": "create_bus", "name": name})).is_ok());
+        }
+        let mut harness = Harness::builder().with_size(vec2(420.0, 200.0)).build_ui_state(|ui, app| bus_rows(app, ui), app);
+        harness.run_steps(4);
+        let narrow = names.map(|name| harness.get_by_label(&format!("Bus name: {name}")).rect());
+        harness.set_size(vec2(740.0, 200.0));
+        harness.run_steps(4);
+        let wide = names.map(|name| harness.get_by_label(&format!("Bus name: {name}")).rect());
+        let formats: Vec<_> = harness.get_all_by_label("Stereo").map(|node| node.rect()).collect();
+        let deletes: Vec<_> = harness.get_all_by_label("Delete").map(|node| node.rect()).collect();
+        assert_eq!((formats.len(), deletes.len()), (names.len(), names.len()));
+        for i in 0..names.len() {
+            assert!(wide[i].width() > narrow[i].width());
+            assert!(wide[i].right() <= formats[i].left() && formats[i].right() <= deletes[i].left());
+        }
     }
 }
