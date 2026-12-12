@@ -645,11 +645,16 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
 }
 
 /// Keyboard shortcut for a dialog command, or one that would close a modified session: open its
-/// dialog. Returns true when handled.
+/// dialog. Returns true when handled; false for a command that must wait for the take being recorded.
 pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
     if id == "file.import_aaf" {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
+    }
+    // A command that waits for the take is greyed out in its menu; its shortcut runs it so the engine refuses it
+    // with the reason, and never reaches the save question, which would stop the take.
+    if app.engine.blocked_while_recording(id) {
+        return false;
     }
     (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || crate::dialogs::ask_to_save(app, id, &json!({}))
 }

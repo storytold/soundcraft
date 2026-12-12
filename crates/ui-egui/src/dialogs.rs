@@ -1805,4 +1805,40 @@ mod tests {
         app.run("edit.undo", json!({})).unwrap();
         assert!(app.engine.session().tracks.is_empty(), "then the track");
     }
+
+    /// A shortcut for a command that waits for the take (New Session, Open Session, New Tracks) is
+    /// refused during the pass, as its greyed-out menu item is: the take goes on, no dialog or
+    /// save question opens, and the status line says why. After Stop the shortcut opens its dialog.
+    #[test]
+    fn a_blocked_shortcut_during_a_pass_leaves_the_take_running() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        crate::fonts::install(&ctx, true);
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.handle_transport(0.5);
+        let cmd = egui::Modifiers { command: true, mac_cmd: true, ..Default::default() };
+        let cmd_shift = egui::Modifiers { shift: true, ..cmd };
+        for (k, mods, id) in [(egui::Key::N, cmd, "session.new"), (egui::Key::O, cmd, "session.open"), (egui::Key::N, cmd_shift, "track.new")] {
+            app.ui.status.clear();
+            let release = egui::Event::Key { key: k, physical_key: None, pressed: false, repeat: false, modifiers: mods };
+            dialog_frame(&ctx, &mut app, vec![key(k, mods), release]);
+            assert!(app.engine.transport.recording, "{id}: the take goes on");
+            assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
+            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+        }
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        assert!(app.engine.session().track(keys).is_some_and(|t| t.clips().is_empty()), "the take is not placed yet");
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::N, cmd)]);
+        assert!(matches!(app.dialogs.open, Some(Dialog::NewSession { .. })), "after Stop Cmd+N opens New Session");
+    }
 }
