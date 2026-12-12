@@ -26,6 +26,7 @@ mod mix;
 mod more_util;
 mod options;
 mod plugin_state;
+mod plugins;
 mod query;
 mod room_tone;
 pub(crate) mod sampler;
@@ -162,6 +163,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(vst3::specs());
         v.extend(surround::specs());
         v.extend(plugin_state::specs());
+        v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
         v.extend(video::specs());

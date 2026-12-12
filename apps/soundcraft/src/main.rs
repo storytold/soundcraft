@@ -362,7 +362,12 @@ fn main() -> eframe::Result {
         }
     }
 
-    let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    // Plugin favorites and hidden plugins are kept per user, beside `ui.json`; with saved
+    // preferences turned off they last for this run only.
+    if let Some(dir) = env.config_dir.as_ref().filter(|_| env.prefs_enabled()) {
+        engine.set_settings_dir(dir);
+    }
     let prefs = load_prefs(&env).unwrap_or_default();
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
