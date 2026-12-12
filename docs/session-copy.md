@@ -1,0 +1,6 @@
+# Save Session Copy In
+Use **File → Save Session Copy In** to package the open session's audio without retargeting the working document. A copy refuses missing or inconsistent audio instead of exporting a session that depends on absent files. This is separate from ordinary Save, Save As and recovery, which can keep references that you want to restore later. The native writer re-encodes the associated audio into Float32 WAV, checking existing candidates by content before reusing them. Disk-backed takes are decoded and written a block at a time, including copies in the same folder. The web build downloads a session bundle.
+
+The command **session.save_copy_preview** returns audio readiness, the missing or invalid source counts, a bounded list of issues and the count of video references. It does not read the destination or write files. Disk-backed audio is checked against its opened metadata in the preview and decoded on export; a later read failure still fails the copy. **session.save_copy** repeats the preflight before writing. A successful result applies only to session audio: external video and plugin assets are not checked or packaged.
+
+On desktop, available live plugin state is applied only to the copy, not to the open session. Copy does not change the open session’s dirty state, undo history or path.

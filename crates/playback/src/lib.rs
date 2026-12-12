@@ -484,6 +484,12 @@ impl Player {
         self.side().capture_states()
     }
 
+    /// Reads only live plugin states that still match a slot in this session. The model can be
+    /// newer than the player when multiple control commands run in one UI pass.
+    pub fn capture_states_for_session(&self, session: &Session) -> PluginStates {
+        self.side().capture_states_for_session(session)
+    }
+
     /// The plugins that said their state changed since the last call, so the session can keep
     /// changes made only in plugin editors.
     pub fn changed_states(&self) -> Vec<(TrackId, usize)> {
