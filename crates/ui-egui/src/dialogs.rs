@@ -360,6 +360,20 @@ impl Dialogs {
     }
 }
 
+fn group_dialog_command(id: Option<GroupId>, duplicate_of: Option<GroupId>, params: &mut Value) -> &'static str {
+    match (id, duplicate_of) {
+        (Some(group), _) => {
+            params["group"] = json!(group.0);
+            "track.group_modify"
+        }
+        (None, Some(source)) => {
+            params["group"] = json!(source.0);
+            "track.group_duplicate"
+        }
+        (None, None) => "track.group",
+    }
+}
+
 /// Whether every track the Delete Track question named is still in the session under the name it showed.
 fn delete_tracks_unchanged(s: &Session, tracks: &[TrackId], names: &[String]) -> bool {
     tracks.len() == names.len() && tracks.iter().zip(names).all(|(id, name)| s.track(*id).is_some_and(|t| &t.name == name))
@@ -853,19 +867,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
                     if buttons_enabled(ui, "OK", enter, !ids.is_empty()) {
                         let mut params = json!({"name": name, "edit": edit, "mix": mix, "tracks": ids});
-                        let cmd = match id {
-                            Some(g) => {
-                                params["group"] = json!(g.0);
-                                "track.group_modify"
-                            }
-                            None => match app.dialogs.duplicate_of {
-                                Some(source) => {
-                                    params["group"] = json!(source.0);
-                                    "track.group_duplicate"
-                                }
-                                None => "track.group",
-                            },
-                        };
+                        let cmd = group_dialog_command(*id, app.dialogs.duplicate_of, &mut params);
                         action = Some((cmd.into(), params));
                     }
                 }
