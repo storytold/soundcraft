@@ -269,6 +269,8 @@
 	MIDI Input Display	MIDI 输入显示
 	MIDI Input Filter...	MIDI 输入过滤器...
 	MIDI Keyboard	MIDI 键盘
+	MIDI Keyboard keys	MIDI 键盘琴键
+	MIDI Keyboard window	MIDI 键盘窗口
 	MIDI Live Mode	MIDI 实时模式
 	MIDI Operations	MIDI 操作
 	MIDI Operations Window	MIDI 操作窗口
@@ -594,7 +596,7 @@
 	Clear Recent	清除最近记录
 	Clear…	清除…
 	Click a take (or the selection) to promote it to the main playlist	单击一个版本（或选区）将其提升为主播放列表
-	Click keys to step-enter notes into the selected MIDI clip at the insertion point.	单击琴键以步进方式在插入点向所选 MIDI 片段输入音符。
+	Click and hold keys to play the record-enabled or monitored instruments; outside a record pass, a click also step-enters the note into the selected MIDI clip at the insertion point.	单击并按住琴键可演奏已启用录音或正在监听的乐器；不在录音过程中时，单击还会在插入点向所选 MIDI 片段步进输入该音符。
 	Click: open instrument · right-click: change	单击：打开乐器 · 右键单击：更换
 	Clip effects gain (dB)	片段效果增益（dB）
 	Clip end pad ms	片段结尾留白毫秒

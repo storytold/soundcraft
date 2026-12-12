@@ -66,6 +66,13 @@ the track's instrument, with the transport stopped or running.
   let go, and each has its own sustain pedal.
 - Taking the track out of record, or switching its monitor off, ends the notes that are held.
 
+Without a keyboard, **Window › MIDI Keyboard** plays the same way: click and hold a key, or slide
+across the keys. While it is open it counts as a MIDI input, listed as *MIDI Keyboard* (its id is
+`soundcraft:midi-keyboard`, which no device takes), so the instrument is heard and a record pass
+takes what it plays even when no device is connected.
+Closing the window ends the notes it holds. A device whose own port is called *MIDI Keyboard*
+stays a separate input; the track input menu then lists the window as *MIDI Keyboard window*.
+
 ## 4. Record
 
 Record-enable one or more MIDI or instrument tracks and record as usual (**Record**, then
