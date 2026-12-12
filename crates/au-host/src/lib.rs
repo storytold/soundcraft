@@ -33,6 +33,9 @@
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+// Used by `ffi`; built on every OS for its tests.
+#[cfg(any(target_os = "macos", test))]
+mod channel_layout;
 #[cfg(target_os = "macos")]
 #[allow(unsafe_code)]
 mod ffi;
