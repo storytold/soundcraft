@@ -1,0 +1,283 @@
+//! The plugin catalog (`plugins.list`) and the user's marks on it (`plugins.set_favorite`,
+//! `plugins.set_hidden`), so the Plugins window and an agent see and change the same list.
+//!
+//! The marks are user settings, not session edits: like `mix.insert_state`, the commands that set
+//! them take no undo step and stay out of the command journal, so replaying a recorded macro
+//! never changes someone's favorites.
+use super::{CommandSpec, always, bad, str_param};
+
+use crate::plugin_catalog::{self, Format, Kind, PluginEntry};
+use crate::{Engine, Result, cmd};
+use serde_json::{Value, json};
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            query "plugins.list",
+            "List Plugin Catalog",
+            [],
+            None,
+            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, favorite, hidden}], saved: bool} — favorites first; hidden plugins only with hidden: true; scan: true scans hosts that haven't yet",
+            always,
+            list
+        ),
+        cmd!(
+            query "plugins.set_favorite",
+            "Set Favorite Plugin",
+            [],
+            None,
+            "{plugin, value?: bool} — toggles without value; kept per user, not in the session → {plugin, favorite, saved}",
+            always,
+            |e, p| set_mark(e, p, Mark::Favorite)
+        ),
+        cmd!(
+            query "plugins.set_hidden",
+            "Set Hidden Plugin",
+            [],
+            None,
+            "{plugin, value?: bool} — toggles without value; kept per user, not in the session → {plugin, hidden, saved}",
+            always,
+            |e, p| set_mark(e, p, Mark::Hidden)
+        ),
+    ]
+}
+
+fn list(e: &mut Engine, p: &Value) -> Result<Value> {
+    const ID: &str = "plugins.list";
+    let format = match str_param(p, "format") {
+        Some(f) => Some(Format::parse(f).ok_or_else(|| bad(ID, format!("unknown format `{f}` (builtin, clap, vst3 or au)")))?),
+        None => None,
+    };
+    let kind = match str_param(p, "kind") {
+        Some(k) => Some(Kind::parse(k).ok_or_else(|| bad(ID, format!("unknown kind `{k}` (effect or instrument)")))?),
+        None => None,
+    };
+    let lower = |key| str_param(p, key).map(str::to_lowercase).filter(|s| !s.is_empty());
+    let (search, category, vendor) = (lower("search"), lower("category"), lower("vendor"));
+    let favorites_only = p.get("favorites").and_then(Value::as_bool).unwrap_or(false);
+    let hidden_only = p.get("hidden").and_then(Value::as_bool).unwrap_or(false);
+    let scan = p.get("scan").and_then(Value::as_bool).unwrap_or(false);
+    let marks = &e.plugin_marks;
+    let mut found: Vec<(bool, PluginEntry)> = plugin_catalog::entries(scan)
+        .into_iter()
+        .filter(|x| marks.is_hidden(&x.id) == hidden_only)
+        .filter(|x| !favorites_only || marks.is_favorite(&x.id))
+        .filter(|x| format.is_none_or(|f| x.format == f) && kind.is_none_or(|k| x.kind == k))
+        .filter(|x| category.as_deref().is_none_or(|c| x.category == c))
+        .filter(|x| vendor.as_deref().is_none_or(|v| x.vendor.to_lowercase() == v))
+        .filter(|x| search.as_deref().is_none_or(|s| [x.name.as_str(), x.vendor.as_str(), x.category].iter().any(|f| f.to_lowercase().contains(s))))
+        .map(|x| (marks.is_favorite(&x.id), x))
+        .collect();
+    // Favorites first, then by name; the id breaks ties so the order never changes between calls.
+    found.sort_by(|(fa, a), (fb, b)| fb.cmp(fa).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.id.cmp(&b.id)));
+    let plugins: Vec<Value> = found
+        .into_iter()
+        .map(|(favorite, x)| {
+            let hidden = marks.is_hidden(&x.id);
+            let mut v = json!(x);
+            v["favorite"] = json!(favorite);
+            v["hidden"] = json!(hidden);
+            v
+        })
+        .collect();
+    Ok(json!({"plugins": plugins, "saved": marks.dir().is_some()}))
+}
+
+#[derive(Clone, Copy)]
+enum Mark {
+    Favorite,
+    Hidden,
+}
+
+/// Sets or toggles one mark and saves the marks when there is a settings folder. Marking needs a
+/// plugin the engine knows; unmarking doesn't, so a plugin that has gone can still be cleared.
+fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
+    let (id, key) = match mark {
+        Mark::Favorite => ("plugins.set_favorite", "favorite"),
+        Mark::Hidden => ("plugins.set_hidden", "hidden"),
+    };
+    let plugin = str_param(p, "plugin").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`plugin` required"))?.to_string();
+    let now = match mark {
+        Mark::Favorite => e.plugin_marks.is_favorite(&plugin),
+        Mark::Hidden => e.plugin_marks.is_hidden(&plugin),
+    };
+    let value = match p.get("value") {
+        None | Some(Value::Null) => !now,
+        Some(v) => v.as_bool().ok_or_else(|| bad(id, "`value` must be true or false"))?,
+    };
+    if value && super::clap::plugin_info(&plugin).is_none() {
+        return Err(bad(id, format!("unknown plugin `{plugin}` (plugins.list)")));
+    }
+    match mark {
+        Mark::Favorite => e.plugin_marks.set_favorite(&plugin, value),
+        Mark::Hidden => e.plugin_marks.set_hidden(&plugin, value),
+    };
+    // Saved even when nothing changed, so `saved` is never left over from an earlier failure.
+    let saved = match e.plugin_marks.save() {
+        Ok(s) => s,
+        Err(why) => {
+            e.messages.push(format!("plugin favorites not saved: {why}"));
+            false
+        }
+    };
+    Ok(json!({"plugin": plugin, key: value, "saved": saved}))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use serde_json::{Value, json};
+    use std::path::PathBuf;
+
+    fn ids(v: &Value) -> Vec<String> {
+        v["plugins"].as_array().expect("plugins array").iter().map(|p| p["id"].as_str().unwrap_or_default().to_string()).collect()
+    }
+
+    fn list(e: &mut Engine, p: Value) -> Vec<String> {
+        ids(&e.execute("plugins.list", &p).expect("plugins.list"))
+    }
+
+    /// A fresh folder for one test's settings.
+    fn settings_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("sc-plugin-prefs-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        dir
+    }
+
+    #[test]
+    fn lists_built_in_plugins_with_their_details() {
+        let mut e = Engine::default();
+        let v = e.execute("plugins.list", &json!({})).unwrap();
+        let comp = v["plugins"].as_array().unwrap().iter().find(|p| p["id"] == "compressor").expect("compressor listed").clone();
+        assert_eq!(comp["format"], "builtin");
+        assert_eq!(comp["kind"], "effect");
+        assert_eq!(comp["category"], "dynamics");
+        assert!(!comp["name"].as_str().unwrap_or_default().is_empty());
+        assert!(list(&mut e, json!({})).contains(&"sampler".to_string()), "instruments are listed too");
+    }
+
+    #[test]
+    fn filters_narrow_and_combine() {
+        let mut e = Engine::default();
+        let all = list(&mut e, json!({}));
+        let instruments = list(&mut e, json!({"kind": "instrument"}));
+        let effects = list(&mut e, json!({"kind": "effect"}));
+        assert!(!instruments.is_empty() && !effects.is_empty());
+        assert!(instruments.iter().all(|i| !effects.contains(i)), "a plugin is an effect or an instrument");
+        assert_eq!(instruments.len() + effects.len(), all.len());
+        let reverbs = list(&mut e, json!({"category": "reverb"}));
+        assert!(reverbs.contains(&"room_reverb".to_string()) && !reverbs.contains(&"compressor".to_string()));
+        // Search is case-insensitive, and a second filter only narrows it.
+        let searched = list(&mut e, json!({"search": "REVERB"}));
+        assert!(searched.contains(&"room_reverb".to_string()));
+        let narrowed = list(&mut e, json!({"search": "reverb", "format": "clap"}));
+        assert!(narrowed.iter().all(|i| searched.contains(i)) && !narrowed.contains(&"room_reverb".to_string()));
+    }
+
+    #[test]
+    fn unknown_filter_values_are_errors_not_empty_lists() {
+        let mut e = Engine::default();
+        assert!(e.execute("plugins.list", &json!({"format": "vst9"})).is_err());
+        assert!(e.execute("plugins.list", &json!({"kind": "both"})).is_err());
+    }
+
+    #[test]
+    fn favorites_come_first_and_can_be_listed_alone() {
+        let mut e = Engine::default();
+        let before = list(&mut e, json!({}));
+        let last = before.last().expect("plugins").clone();
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": last, "value": true})).unwrap();
+        assert_eq!(r["favorite"], true);
+        let after = list(&mut e, json!({}));
+        assert_eq!(after.first(), Some(&last), "a favorite leads the list");
+        assert_eq!(list(&mut e, json!({"favorites": true})), vec![last.clone()]);
+        // Without value it toggles back.
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": last})).unwrap();
+        assert_eq!(r["favorite"], false);
+        assert!(list(&mut e, json!({"favorites": true})).is_empty());
+    }
+
+    #[test]
+    fn hidden_plugins_leave_the_list_but_can_be_listed_and_shown_again() {
+        let mut e = Engine::default();
+        e.execute("plugins.set_hidden", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert!(!list(&mut e, json!({})).contains(&"compressor".to_string()));
+        assert_eq!(list(&mut e, json!({"hidden": true})), vec!["compressor".to_string()]);
+        e.execute("plugins.set_hidden", &json!({"plugin": "compressor", "value": false})).unwrap();
+        assert!(list(&mut e, json!({})).contains(&"compressor".to_string()));
+    }
+
+    #[test]
+    fn marking_an_unknown_plugin_is_an_error() {
+        let mut e = Engine::default();
+        assert!(e.execute("plugins.set_favorite", &json!({"plugin": "clap:no.such.plugin", "value": true})).is_err());
+        assert!(e.execute("plugins.set_hidden", &json!({"plugin": "clap:no.such.plugin", "value": true})).is_err());
+        assert!(e.execute("plugins.set_favorite", &json!({})).is_err());
+    }
+
+    #[test]
+    fn marks_leave_the_session_and_undo_alone() {
+        let mut e = Engine::default();
+        let rev = e.revision;
+        e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        e.execute("plugins.set_hidden", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+        assert!(!e.is_dirty());
+        assert!(!e.can_undo());
+        assert_eq!(e.revision, rev);
+        assert!(e.journal.is_empty(), "a recorded macro never replays someone's favorites");
+    }
+
+    #[test]
+    fn without_a_settings_folder_nothing_claims_to_be_saved() {
+        let mut e = Engine::default();
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert_eq!(r["saved"], false);
+        assert_eq!(e.execute("plugins.list", &json!({})).unwrap()["saved"], false);
+    }
+
+    #[test]
+    fn marks_are_kept_per_user_across_engines() {
+        let dir = settings_dir("keep");
+        let mut a = Engine::default();
+        a.set_settings_dir(&dir);
+        let r = a.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert_eq!(r["saved"], true);
+        a.execute("plugins.set_hidden", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+        // A new session in a new engine (another run of the app) finds the same marks.
+        let mut b = Engine::default();
+        b.set_settings_dir(&dir);
+        assert_eq!(list(&mut b, json!({"favorites": true})), vec!["compressor".to_string()]);
+        assert_eq!(list(&mut b, json!({"hidden": true})), vec!["room_reverb".to_string()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn marks_of_a_plugin_missing_this_run_are_kept() {
+        let dir = settings_dir("missing");
+        std::fs::write(dir.join(crate::plugin_catalog::PREFS_FILE), r#"{"favorites": ["clap:gone.for.now"], "hidden": []}"#).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        let text = std::fs::read_to_string(dir.join(crate::plugin_catalog::PREFS_FILE)).unwrap();
+        assert!(text.contains("clap:gone.for.now") && text.contains("compressor"));
+        // And it can still be unmarked, though it isn't installed.
+        assert!(e.execute("plugins.set_favorite", &json!({"plugin": "clap:gone.for.now", "value": false})).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_file_starts_empty_and_is_kept_aside() {
+        let dir = settings_dir("corrupt");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, "{not json").unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        assert!(e.messages.iter().any(|m| m.contains("plugin favorites")), "the user is told");
+        assert!(list(&mut e, json!({"favorites": true})).is_empty());
+        e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        let aside = std::fs::read_to_string(dir.join(format!("{}.unreadable", crate::plugin_catalog::PREFS_FILE))).unwrap();
+        assert_eq!(aside, "{not json", "the old file isn't overwritten");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

@@ -19,6 +19,7 @@ pub mod file_access;
 pub mod inspect;
 pub mod io;
 pub mod no_input;
+pub mod plugin_catalog;
 pub mod score;
 
 use serde_json::{Value, json};
@@ -237,6 +238,9 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// The user's favorite and hidden plugins (`plugins.*`), kept beside the other per-user
+    /// settings rather than in the session.
+    pub(crate) plugin_marks: plugin_catalog::PluginMarks,
 }
 
 impl Default for Engine {
@@ -278,7 +282,18 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
+            plugin_marks: plugin_catalog::PluginMarks::default(),
         }
+    }
+
+    /// Points the per-user settings the engine keeps itself (the plugin favorites and hidden
+    /// plugins of `plugins.*`) at `dir`, the app's settings folder, and reads them from there.
+    /// Without a folder they last for this run only. A file that can't be read is reported in
+    /// [`Engine::messages`].
+    pub fn set_settings_dir(&mut self, dir: &std::path::Path) {
+        let (marks, note) = plugin_catalog::PluginMarks::load(dir);
+        self.plugin_marks = marks;
+        self.messages.extend(note);
     }
 
     /// Hands over audio [`io::decode_import`] made off the UI thread: the next `file.import_audio`

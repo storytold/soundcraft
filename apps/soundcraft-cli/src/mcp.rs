@@ -50,14 +50,27 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     } else if let Some(config_dir) = live {
         // Every call looks for the open window first; a headless session on the way is confined
         // per call (to the agent folders while agents are let in), never the whole process.
-        let mut cfg = LiveConfig::new(config_dir, Box::new(|| Ok(Headless::new(Engine::default()))));
+        let settings = config_dir.clone();
+        let mut cfg = LiveConfig::new(
+            config_dir,
+            Box::new(move || {
+                let mut e = Engine::default();
+                e.set_settings_dir(&settings);
+                Ok(Headless::new(e))
+            }),
+        );
         cfg.when_closed = args.when_closed;
         cfg.launch = agents::launcher();
         let mut s = Server::new(agents::live(cfg));
         s.serve(stdin.lock(), stdout.lock())
     } else {
         // `--demo` is the operator's own choice, made before the roots come into force.
-        let e = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+        let mut e = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+        // Under automation roots nothing outside them is touched, the settings folder included:
+        // plugin favorites then last for this run only.
+        if roots.is_none() {
+            super::session::with_user_settings(&mut e, err);
+        }
         let mut h = Headless::new(e);
         if let Some(roots) = roots {
             // Every thread of this process, not only the server's: nothing reaches past the roots.
