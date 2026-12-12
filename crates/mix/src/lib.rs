@@ -78,6 +78,7 @@ mod stream;
 mod stream;
 mod strip;
 mod threads;
+pub mod track_bounce;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};

@@ -66,6 +66,10 @@ pub(crate) struct Strip {
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
+    /// Source-only bounce tail: keep processors running without admitting new source material.
+    pub(crate) bounce_skip_source: bool,
+    /// Source-only bounce with volume disabled: keep the fader/VCA gain out, not their mutes.
+    pub(crate) bounce_skip_fader: bool,
     pub(crate) gr: f32,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
@@ -170,6 +174,8 @@ impl Strip {
             restore_controllers: false,
             clips_played: false,
             muted: false,
+            bounce_skip_source: false,
+            bounce_skip_fader: false,
             gr: 0.0,
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
@@ -376,7 +382,9 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
         }
-        if !live.monitor_only {
+        if strip.bounce_skip_source {
+            // Keep processing the instrument release without scheduling later clip notes.
+        } else if !live.monitor_only {
             schedule_notes(s, t, pos, frames, inst, &mut strip.held, &mut strip.live, chase);
             strip.clips_played = true;
         } else {
@@ -458,6 +466,13 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
 /// Fader gain (volume, trim and VCA automation), read at every sample of the block.
 fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
+    // Resolve mute independently of fader gain: a muted VCA still mutes a
+    // member even when Track Bounce omits volume, trim automation and VCA gain.
+    let vca = t.mixer.vca.and_then(|id| s.tracks.iter().find(|x| x.id.0 == id && x.kind == TrackKind::Vca));
+    strip.muted |= vca.is_some_and(|vca| vca.mixer.mute);
+    if strip.bounce_skip_fader && !strip.muted {
+        return;
+    }
     // Trim automation (an offset on top of the volume curve).
     let trim = t
         .automation
@@ -465,16 +480,7 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
         .find(|l| matches!(&l.param, AutoParam::Plugin { slot: u8::MAX, param } if param == "trim"))
         .filter(|l| !l.points.is_empty())
         .map_or(Level::Fixed(0.0), |l| Level::Lane(l, 0.0));
-    // VCA master: its fader offsets the member's, and its mute mutes the member.
-    let mut vca_level = Level::Fixed(0.0);
-    if let Some(vid) = t.mixer.vca
-        && let Some(vca) = s.tracks.iter().find(|x| x.id.0 == vid && x.kind == TrackKind::Vca)
-    {
-        vca_level = volume_level(vca);
-        if vca.mixer.mute {
-            strip.muted = true;
-        }
-    }
+    let vca_level = vca.map_or(Level::Fixed(0.0), volume_level);
     let levels = if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume_level(t), trim, vca_level] };
     apply_gain(&levels, pos, frames, 12.0, &mut strip.buf);
 }
@@ -506,6 +512,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
+        TrackKind::Audio if strip.bounce_skip_source => {}
         TrackKind::Audio if !live.input.is_empty() && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording))) => {
             monitor_input(t, strip, live, frames);
         }
@@ -536,6 +543,8 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             d.extend_from_slice(src.get(..frames).unwrap_or(&[]));
         }
     }
+    // The insert chain above always processes audio. Only this gain stage
+    // consults the bounce volume option.
     apply_fader(s, t, strip, blk);
     gate_mute_automation(t, strip, blk);
 }

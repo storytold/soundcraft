@@ -39,6 +39,7 @@ pub mod preferences;
 pub mod shortcuts;
 pub mod theme;
 pub mod toolbar;
+mod track_bounce;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
@@ -598,6 +599,8 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    #[cfg(not(target_arch = "wasm32"))]
+    track_bounce: Option<track_bounce::Running>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted

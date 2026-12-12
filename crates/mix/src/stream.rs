@@ -1110,6 +1110,29 @@ mod tests {
     }
 
     #[test]
+    fn track_bounce_refuses_failed_source_reads_instead_of_delivering_silence() {
+        use crate::track_bounce::{Options, plan, render};
+
+        let dir = Scratch::new("track-bounce-read-fail");
+        let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);
+        let stub = open_streamed(&path, 48_000, 0).unwrap().unwrap();
+        let (mut s, track) = session(Arc::clone(&stub));
+        // The generic stream fixture also makes intentionally beyond-EOF clips.
+        // Keep a valid source so export can reach the simulated disk-read failure.
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.truncate(1);
+        let start = STREAM_BLOCK as i64;
+        let end = start + 4096;
+        let p = plan(&s, track, Range::new(start, end), end, Options { volume: false, pan: false }).unwrap();
+
+        let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        file.set_len(4096).unwrap();
+        let st = streamed(&stub).unwrap();
+        clear_cache(&st);
+        *lock(&st.reader) = None;
+        assert!(render(&s, &p).unwrap_err().contains("could not read a source file"));
+    }
+
+    #[test]
     fn closed_sessions_streams_are_released_by_the_worker_without_another_open() {
         let dir = Scratch::new("reap");
         let (path, _) = write_wav(&dir.0, BitDepth::Int24, "wav", EncodeFormat::Wav);

@@ -34,6 +34,7 @@ mod strip_silence;
 mod surround;
 mod tab;
 pub(crate) mod track;
+mod track_bounce;
 mod track_more;
 mod transport;
 mod video;
@@ -69,6 +70,7 @@ pub use file::bounce_job;
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
+pub use track_bounce::{TrackBounceJob, track_bounce_job};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -140,6 +142,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(edit_more::specs());
         v.extend(view::specs());
         v.extend(track::specs());
+        v.extend(track_bounce::specs());
         v.extend(clip::specs());
         v.extend(event::specs());
         v.extend(mix::specs());
