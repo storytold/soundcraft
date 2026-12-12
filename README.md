@@ -328,6 +328,16 @@ Remove-Item Env:WGPU_BACKEND                     # restore the default for later
 An explicit `gl` override can bring the driver crash back on affected systems. The macOS, Linux
 and web backend defaults are unchanged.
 
+**If SoundCraft is slow and keeps the processor busy on Windows:** a graphics card without a
+DirectX 12 driver leaves only Windows' software renderer ("Microsoft Basic Render Driver"), which
+draws every frame on the CPU. At start, SoundCraft lists the DirectX 12 adapters (without setting
+any of them up), and when only that software renderer is there it draws with OpenGL on the graphics
+card's own driver instead. `soundcraft.log` names the renderer it picked and why. If OpenGL can't
+start either, SoundCraft stays on the software renderer and says so in the status line; updating
+the graphics driver should fix it. Setting `WGPU_BACKEND` skips the check. In v0.21.0 and earlier,
+which always use DirectX 12, start SoundCraft with `$env:WGPU_BACKEND = "gl"` as in the example
+above to get the same result.
+
 DirectX 12 shaders are compiled with FXC, which is part of Windows, so no `dxcompiler.dll` or
 `dxil.dll` is needed ("Parent device is lost" at start, #185). `$env:WGPU_DX12_COMPILER = "dxc"`
 (or `"auto"`) selects wgpu's DXC handling again for troubleshooting.
