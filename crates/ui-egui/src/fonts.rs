@@ -79,7 +79,7 @@ const MAX_FONT_BYTES: u64 = 64 << 20;
 /// glyph set; regenerate it with `docs/i18n/tools/subset_web_font.py`. See `assets/fonts/OFL.txt`
 /// and `ATTRIBUTION.md`. Native builds never embed it: the include is compiled out of them
 /// (`test` keeps it available to the glyph-coverage tests).
-#[cfg(any(target_arch = "wasm32", test))]
+#[cfg(any(target_arch = "wasm32", feature = "bundled-han", test))]
 const BUNDLED_HAN: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/NotoSansSC-SoundCraftSubset.ttf"));
 
 /// Asks fontconfig for the desktop's font matching `pattern`. Only TrueType/OpenType results are
@@ -140,7 +140,7 @@ fn load(cands: &[(&str, u32)], pattern: &str, lang: Option<&str>, system_fonts: 
 }
 
 /// The web build has no operating-system fonts: the bundled subset is the CJK fallback.
-#[cfg(target_arch = "wasm32")]
+#[cfg(any(target_arch = "wasm32", feature = "bundled-han"))]
 fn bundled_han() -> FontData {
     FontData::from_static(BUNDLED_HAN)
 }
@@ -167,8 +167,8 @@ fn han_before_hangul(language: &str) -> bool {
 }
 
 /// The font set: egui's bundled defaults, the operating system's faces where present and when
-/// `system_fonts` is true, and (web only) the bundled Han face as the last fallback of every
-/// family. The interface language decides the order of the two CJK fallbacks.
+/// `system_fonts` is true, and (web, or native with the `bundled-han` feature and no system fonts) the bundled Han face as the last
+/// fallback of every family. The interface language decides the order of the two CJK fallbacks.
 pub fn definitions(system_fonts: bool) -> FontDefinitions {
     let mut fonts = FontDefinitions::default();
     let base: Vec<String> = fonts.families.get(&FontFamily::Proportional).cloned().unwrap_or_default();
@@ -202,6 +202,14 @@ pub fn definitions(system_fonts: bool) -> FontDefinitions {
         for (name, font) in ordered {
             if let Some(font) = font {
                 add_fallback(&mut fonts, name, font);
+            }
+        }
+        // A build that asks for it (`bundled-han`) and runs without the system's fonts has no Han face at all: the bundled one is the
+        // last fallback, so a Chinese interface and Chinese session, track and clip names do not draw boxes.
+        #[cfg(feature = "bundled-han")]
+        {
+            if !system_fonts {
+                add_fallback(&mut fonts, "bundled-han", bundled_han());
             }
         }
     }
@@ -286,6 +294,21 @@ mod tests {
                 let font = egui::FontId::new(14.0, family.clone());
                 assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "Check for Updates")), "{family:?} has no Latin face (system fonts {system_fonts})");
             }
+        }
+    }
+
+    /// With the `bundled-han` feature and no system fonts, Chinese draws in every family, not as boxes.
+    #[cfg(feature = "bundled-han")]
+    #[test]
+    fn bundled_han_covers_chinese_without_system_fonts() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        install(&ctx, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |_| {});
+        output.textures_delta.clear();
+        for family in [FontFamily::Proportional, FontFamily::Monospace, FontFamily::Name("bold".into())] {
+            let font = egui::FontId::new(13.0, family.clone());
+            assert!(ctx.fonts_mut(|f| f.has_glyphs(&font, "轨道中文")), "{family:?} draws boxes for Chinese");
         }
     }
 
