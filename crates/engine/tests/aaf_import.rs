@@ -158,6 +158,77 @@ fn import_confines_the_plans_media_to_the_media_folder_again() {
     assert_eq!(e.session().to_json().unwrap(), before);
     assert!(e.undo_label().is_none());
 }
+/// On a volume that ignores case, the media folder may be spelt in another case at import than in
+/// the plan preview handed back.
+#[cfg(windows)]
+#[test]
+fn a_plan_imports_with_the_media_folder_spelt_in_another_case() {
+    let f = Fixture::new();
+    let mut p = f.params.clone();
+    p["plan"]["sources"][0]["path"] = json!(std::path::absolute(&f.dir).unwrap().join("Source á with spaces.wav"));
+    p["media_dir"] = json!(f.dir.with_file_name(f.dir.file_name().unwrap().to_string_lossy().to_uppercase()));
+    existing().execute("file.import_aaf", &p).unwrap();
+}
+
+/// A link to `target` at `link`; `false` where links can't be made (Windows without the right).
+fn folder_link(target: &std::path::Path, link: &std::path::Path) -> bool {
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(target, link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_dir(target, link);
+    made.map_err(|e| eprintln!("skipped: cannot link {}: {e}", link.display())).is_ok()
+}
+
+fn remove_link(link: &std::path::Path) {
+    let _ = std::fs::remove_file(link).or_else(|_| std::fs::remove_dir(link));
+}
+
+/// The plan may name the media folder through a link to it, or the import may: either way it is
+/// the same folder.
+#[test]
+fn a_plan_imports_when_its_media_folder_is_named_through_a_link() {
+    let f = Fixture::new();
+    let link = f.dir.with_extension("link");
+    if !folder_link(&f.dir, &link) {
+        return;
+    }
+    let name = "Source á with spaces.wav";
+    let tries = [(link.join(name), f.dir.clone()), (std::path::absolute(&f.dir).unwrap().join(name), link.clone())];
+    let results: Vec<_> = tries
+        .iter()
+        .map(|(source, media_dir)| {
+            let mut p = f.params.clone();
+            p["plan"]["sources"][0]["path"] = json!(source);
+            p["media_dir"] = json!(media_dir);
+            existing().execute("file.import_aaf", &p).map(|_| ())
+        })
+        .collect();
+    remove_link(&link);
+    for (result, (source, media_dir)) in results.into_iter().zip(&tries) {
+        assert!(result.is_ok(), "{} in {}: {result:?}", source.display(), media_dir.display());
+    }
+}
+
+/// A media folder given as `…/link/..` is the folder above the link's target, as the system reads
+/// it, both when preview looks for the files and when import reads them.
+#[cfg(unix)]
+#[test]
+fn a_media_folder_given_through_a_link_and_dot_dot_previews_and_imports() {
+    let f = AafFolder::new();
+    std::fs::create_dir(f.dir.join("child")).unwrap();
+    let other = f.dir.with_extension("other");
+    std::fs::create_dir(&other).unwrap();
+    std::os::unix::fs::symlink(f.dir.join("child"), other.join("l")).unwrap();
+    let media_dir = other.join("l").join("..");
+    let mut e = Engine::default();
+    let result = e
+        .execute("file.preview_aaf", &json!({"path": f.dir.join("Montaje sintético.aaf"), "media_dir": media_dir}))
+        .and_then(|preview| e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": media_dir, "selected": [0, 1]})));
+    let _ = std::fs::remove_dir_all(&other);
+    result.unwrap();
+    assert_eq!(e.session().tracks.len(), 2);
+}
+
 #[test]
 fn playing_import_cannot_bypass_the_transport_guard_with_target_params() {
     let f = Fixture::new();
