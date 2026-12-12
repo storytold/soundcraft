@@ -10,8 +10,13 @@ use soundcraft_ui_egui::{Services, SoundApp};
 
 /// The app with three new tracks to undo and the Undo History window open.
 fn harness() -> Harness<'static, SoundApp> {
+    harness_with(3)
+}
+
+/// The app with `tracks` new tracks to undo and the Undo History window open.
+fn harness_with(tracks: usize) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-    for _ in 0..3 {
+    for _ in 0..tracks {
         app.run("track.new", json!({})).unwrap();
     }
     app.ui.show_undo_history = true;
@@ -67,4 +72,23 @@ fn enter_on_the_keyboard_lead_undoes_back_to_that_step() {
     press(&mut h, Key::ArrowUp);
     press(&mut h, Key::Enter);
     assert_eq!(steps(&h), 2, "Up then Enter undoes the latest step only");
+}
+
+/// In a history longer than the window, moving the keyboard lead to a step out of view scrolls the window to it, so
+/// Enter never undoes back to a step the user cannot see.
+#[test]
+fn moving_the_keyboard_lead_in_a_long_history_scrolls_the_window_to_it() {
+    let mut h = harness_with(64);
+    let n = steps(&h);
+    let (first, target) = (row(&h, 1), row(&h, n - 1));
+    assert!(h.query_by_label(&target).is_none(), "the window opens at the top, with the newer steps out of view");
+    h.get_by_label(&first).focus();
+    h.run_steps(2);
+    press(&mut h, Key::End);
+    press(&mut h, Key::ArrowUp);
+    let lead = h.query_by_label(&target).expect("the window scrolled to the step the keyboard is on");
+    assert!(lead.accesskit_node().is_focused());
+    assert!(h.query_by_label(&first).is_none(), "the oldest steps scrolled out of view");
+    press(&mut h, Key::Enter);
+    assert_eq!(steps(&h), n - 1, "Enter undoes back to the step in view");
 }
