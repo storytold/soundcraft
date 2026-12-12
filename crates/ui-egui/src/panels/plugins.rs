@@ -69,6 +69,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 if info.id == "eq_7band" || info.id == "eq_1band" {
                     eq_curve(ui, info.id, &ins);
                 }
+                // The window's last refused entry, above the list so it shows wherever the list is
+                // scrolled to, until a typed value applies.
+                let refusal_id = egui::Id::unique(("plugin_refused", tid.0, slot));
+                if let Some(said) = ui.data(|d| d.get_temp::<String>(refusal_id)) {
+                    // In the theme's text colour, which reads in every theme; the words say it is a refusal.
+                    ui.label(egui::RichText::new(said).color(Tokens::current().text).strong());
+                }
                 egui::ScrollArea::vertical().show(ui, |ui| {
                     egui::Grid::new(("pg", tid.0, slot)).num_columns(3).show(ui, |ui| {
                         // Built-in parameters are translated; a third-party plugin supplies its own names.
@@ -115,6 +122,30 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             // The grid cell's painted label is not an accesskit name; tie the
                             // combo box or slider to it so screen readers and label queries find it.
                             let resp = resp.labelled_by(label.id);
+                            // A built-in continuous parameter's value takes typed text. A third-party
+                            // plugin's keeps the plugin's own readout, and so does a whole-number one
+                            // (the sampler's notes, read by name, and velocities), which takes no fraction.
+                            let whole = instrument && crate::sampler_window::whole_number(&ins.plugin, p.id);
+                            let typed = p.choices.is_empty() && p.unit != soundcraft_dsp::Unit::Toggle && localize_params && !whole;
+                            // A typed value is an undo step of its own, apart from a drag before or after it;
+                            // a drag stays one step, as its frames merge.
+                            let mut fence = false;
+                            if typed {
+                                match value_field(ui, label_text, p, x) {
+                                    Entry::Value(entered) => {
+                                        ui.data_mut(|d| d.remove::<String>(refusal_id));
+                                        if (entered - v).abs() > f32::EPSILON {
+                                            x = entered;
+                                            fence = true;
+                                            app.engine.end_merge();
+                                        }
+                                    }
+                                    Entry::Refused(said) => {
+                                        ui.data_mut(|d| d.insert_temp(refusal_id, said));
+                                    }
+                                    Entry::None => {}
+                                }
+                            }
                             if (x - v).abs() > f32::EPSILON && instrument {
                                 let _ = app.engine.execute_merged(
                                     "mix.instrument_param",
@@ -133,12 +164,17 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 }
                             }
                             let _ = resp;
-                            let shown = if instrument {
-                                crate::sampler_window::format_param(&ins.plugin, p, x)
-                            } else {
-                                app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
-                            };
-                            ui.label(egui::RichText::new(shown).font(mono(11.0)));
+                            if fence {
+                                app.engine.end_merge();
+                            }
+                            if !typed {
+                                let shown = if instrument {
+                                    crate::sampler_window::format_param(&ins.plugin, p, x)
+                                } else {
+                                    app.player.as_ref().and_then(|pl| pl.editor_value_text(tid, slot, p.id, x)).unwrap_or_else(|| p.format(x))
+                                };
+                                ui.label(egui::RichText::new(shown).font(mono(11.0)));
+                            }
                             ui.end_row();
                         }
                     });
@@ -155,6 +191,67 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         }
     }
     app.ui.plugin_windows = keep;
+}
+
+/// What a [`value_field`] did this pass.
+enum Entry {
+    /// Nothing was entered.
+    None,
+    /// A value was entered, held to the parameter's range.
+    Value(f32),
+    /// The entry was refused (blank, or text that is no value); the text says so.
+    Refused(String),
+}
+
+/// A parameter's value as a field that takes typed text, with or without its unit ("-6 dB", "2.5k"):
+/// Enter applies it and Escape leaves the value as it was. Text that is no value, blank text
+/// included, is refused and said so through the live region.
+fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -> Entry {
+    use craft_ui::contract::{Bind, Show as _};
+    use soundcraft_dsp::Unit;
+    let (unit, most, least) = match p.unit {
+        Unit::Db => (Some("dB"), 1, 1),
+        Unit::Hz => (Some("Hz"), 1, 0),
+        Unit::Ms => (Some("ms"), 1, 1),
+        Unit::Percent => (Some("%"), 0, 0),
+        Unit::Ratio => (Some(":1"), 1, 1),
+        Unit::Semitones => (Some("st"), 0, 0),
+        Unit::Cents => (Some("ct"), 0, 0),
+        Unit::Seconds => (Some("s"), 2, 2),
+        _ => (None, 2, 2),
+    };
+    let reader = craft_ui::runtime::env::Env::of(ui).units().reader(None);
+    let parse = p.clone();
+    let codec = craft_behavior::NumberCodec::new(reader, most).at_least(least).parse_with(move |text| parse.parse(text).map(f64::from));
+    // An arrow press moves the value by a round step near a hundredth of the range.
+    let step = 10f64.powf((f64::from(p.max - p.min) / 100.0).log10().floor());
+    let mut field = craft_ui::text::NumberField::named(name.to_string(), Bind::given(f64::from(x)))
+        .codec(codec)
+        .range(f64::from(p.min)..=f64::from(p.max))
+        .step(step)
+        .commit_typed(true)
+        .submits()
+        .cancel_rejected_submit()
+        .select_on_focus();
+    if let Some(unit) = unit {
+        field = field.unit(unit);
+    }
+    let out = field.show(ui);
+    if out.edit.escaped {
+        return Entry::None;
+    }
+    // The value is a plain number, which blank text is not, so the field refuses blank text too.
+    if out.edit.rejected {
+        return refused(ui, name);
+    }
+    out.edit.events.landed().map_or(Entry::None, |v| Entry::Value(p.clamp(*v as f32)))
+}
+
+/// Says that the entry in `name`'s field was refused, through the live region.
+fn refused(ui: &Ui, name: &str) -> Entry {
+    let said = format!("{name}: {}", crate::localization::text("Not a value for this parameter"));
+    craft_ui::runtime::access::announce(ui.ctx(), said.clone(), craft_ui::runtime::access::Politeness::Polite);
+    Entry::Refused(said)
 }
 
 fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
