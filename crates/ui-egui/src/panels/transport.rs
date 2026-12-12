@@ -74,6 +74,11 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                             .font(mono(11.0)),
                     );
                     ui.end_row();
+                    ui.label(crate::localization::text("Length"));
+                    let length =
+                        soundcraft_time::format_length(e.selection.start, e.selection.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
+                    ui.label(egui::RichText::new(length).font(mono(11.0)));
+                    ui.end_row();
                 });
             }
             if flags.contains("view.transport.midi_controls") || expanded {
@@ -125,4 +130,77 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
             ui.painter().text(r.center(), Align2::CENTER_CENTER, txt, mono((r.height() * 0.6).clamp(20.0, 120.0)), t.counter_text);
         });
     app.ui.show_big_counter = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use soundcraft_model::Session;
+    use soundcraft_time::{Range, SampleRate, TICKS_PER_QUARTER, TimeFormat};
+
+    fn assert_readout(h: &Harness<'_, SoundApp>, name: &str, value: &str) {
+        let label = h.get_by_label(name).rect();
+        assert!(
+            h.query_all_by_label(value).any(|node| {
+                let value = node.rect();
+                value.min.x >= label.max.x && (value.center().y - label.center().y).abs() < 4.0
+            }),
+            "{name} should be followed by {value}"
+        );
+    }
+
+    #[test]
+    fn expanded_transport_shows_edit_length_and_preserves_rolls() {
+        let mut session = Session::new("Transport readouts", SampleRate::HZ_48000);
+        session.tempo.set_tempo(0, 120.0).unwrap();
+        session.tempo.set_tempo(4 * TICKS_PER_QUARTER, 60.0).unwrap();
+        let selection = Range::new(72_000, 192_000); // One beat at 120 BPM, then two at 60 BPM.
+        session.edit.selection = selection;
+        session.edit.timeline_selection = Range::new(24_000, 48_000);
+        session.edit.link_timeline_edit = false;
+        session.edit.main_counter = TimeFormat::Samples;
+        session.edit.pre_roll = 24_000;
+        session.edit.post_roll = 72_000;
+        session.edit.pre_post_roll = false;
+        session.edit.flags.insert("view.transport.expanded".into());
+
+        let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+        app.ui.show_transport = true;
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1200.0, 850.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+
+        assert_readout(&h, "Start", "72000");
+        assert_readout(&h, "End", "192000");
+        assert_readout(&h, "Length", "120000");
+        assert_readout(&h, "Pre-roll", "0.50 s");
+        assert_readout(&h, "Post-roll", "1.50 s");
+        h.get_by_label("Pre/Post").click();
+        h.run_steps(3);
+        assert!(h.state().engine.session().edit.pre_post_roll);
+
+        h.state_mut().engine.session_mut().edit.selection = Range::point(selection.start);
+        h.run_steps(3);
+        assert_readout(&h, "Length", "0");
+
+        let edit = &mut h.state_mut().engine.session_mut().edit;
+        edit.selection = selection;
+        edit.main_counter = TimeFormat::BarsBeats;
+        h.run_steps(3);
+        assert_readout(&h, "Length", "0| 3| 000");
+        assert_readout(&h, "Pre-roll", "0.50 s");
+        assert_readout(&h, "Post-roll", "1.50 s");
+
+        h.state_mut().run("view.transport_expanded", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_label("Length").is_none());
+        assert!(h.query_by_label("0| 3| 000").is_none());
+    }
 }
