@@ -14,6 +14,10 @@ impl SoundApp {
             // Third-party plugins keep state the session can't see: store it first.
             self.capture_plugin_states();
         }
+        let mut params = params;
+        if id == "view.zoom_toggle" {
+            crate::edit_window::leave_room_for_gutters(self.engine.session(), &mut params);
+        }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         match self.engine.execute(id, &params) {
             Ok(v) => {

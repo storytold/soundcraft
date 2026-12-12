@@ -59,6 +59,7 @@ pub use rulers::ruler_height;
 #[cfg(test)]
 use rulers::{arrow_half, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};
+pub(crate) use scroll::leave_room_for_gutters;
 pub use scroll::zoom_toggle;
 #[cfg(test)]
 use scroll::{FollowFrame, follow_update};

@@ -3051,6 +3051,29 @@ fn zoom_toggle_fits_selected_folders_with_their_wide_gutters_inside_the_track_ar
 }
 
 #[test]
+fn zoom_toggle_through_the_control_channel_also_leaves_room_for_folder_gutters() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    for id in &ids {
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [id.0]})).unwrap();
+    }
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    let tl = timeline(&h);
+    let (req, reply) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "view.zoom_toggle", "params": {"width_px": tl.width(), "height_px": tl.height()}}),
+    );
+    let ctx = h.ctx.clone();
+    crate::control::run_request(h.state_mut(), &ctx, &req);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    h.run_steps(3);
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the height asked for: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
 fn zoom_toggle_lands_its_track_at_the_top_when_a_ruler_arrives_in_the_same_frame() {
     let mut h = harness(3);
     let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();

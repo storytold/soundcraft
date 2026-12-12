@@ -94,14 +94,20 @@ pub fn zoom_toggle(app: &mut SoundApp) {
         return;
     }
     let [x0, y0, x1, y1] = app.edit_layout.timeline;
-    // The engine fits the selected tracks with a one-point gap between them; the gutters wider
-    // than that, below each selected row but the last, come out of the height first.
-    let s = app.engine.session();
+    let _ = app.run("view.zoom_toggle", json!({"width_px": x1 - x0, "height_px": y1 - y0}));
+}
+
+/// The engine fits the tracks Zoom Toggle selects with a one-point gap between them. The Edit
+/// window's gutters wider than that, below each selected row but the last, come out of a
+/// supplied `height_px` first, so every caller of [`SoundApp::run`] (shortcut, toolbar, control
+/// channel) gets the selection inside the height it asked for.
+pub(crate) fn leave_room_for_gutters(s: &soundcraft_model::Session, params: &mut serde_json::Value) {
+    let Some(height) = params.get("height_px").and_then(serde_json::Value::as_f64) else { return };
     let (rows, _) = content_rows(s);
     let mut picked: Vec<f32> = rows.iter().filter(|(t, ..)| s.edit.selected_tracks.contains(&t.id)).map(|(_, _, gutter)| gutter - GUTTER).collect();
     picked.pop();
     let wider: f32 = picked.iter().sum();
-    let _ = app.run("view.zoom_toggle", json!({"width_px": x1 - x0, "height_px": y1 - y0 - wider}));
+    params["height_px"] = json!(height - f64::from(wider));
 }
 
 /// Zoom Toggle scrolls the first track it fitted to the top, and back when it turns off.
