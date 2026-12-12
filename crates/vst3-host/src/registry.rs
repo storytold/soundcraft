@@ -73,8 +73,20 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
     out
 }
 
+/// Bumped each time the cached list changes: a scan, a rescan or an added folder.
+static GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn changed() {
+    GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn generation() -> u64 {
+    GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 fn ensure_scanned(r: &mut Registry) -> &Vec<Vst3Descriptor> {
     if r.scanned.is_none() {
+        changed();
         let mut dirs = paths::default_search_paths();
         dirs.extend(r.extra_dirs.iter().cloned());
         r.scanned = Some(scan_paths(&dirs));
@@ -105,6 +117,7 @@ pub fn add_search_dir(dir: &Path) -> usize {
     }
     let found = scan_paths(&[dir.to_path_buf()]);
     let n = found.len();
+    changed();
     let list = r.scanned.get_or_insert_with(Vec::new);
     for d in found {
         if !list.iter().any(|o| o.id == d.id) {

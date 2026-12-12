@@ -121,6 +121,9 @@ mod api {
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
     }
+    pub fn generation() -> u64 {
+        registry::generation()
+    }
     pub fn scan() -> Vec<Vst3Descriptor> {
         registry::scan()
     }
@@ -153,6 +156,9 @@ mod api {
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
+    }
+    pub fn generation() -> u64 {
+        0
     }
     pub fn scan() -> Vec<Vst3Descriptor> {
         Vec::new()
@@ -204,6 +210,12 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     api::cached()
+}
+
+/// A number that changes whenever [`cached`] would return a different list (a scan, a rescan or
+/// an added folder): a cheap way to notice a new scan without copying the list.
+pub fn generation() -> u64 {
+    api::generation()
 }
 
 /// Shuts plugin hosting down: runs the module exit of every loaded binary that has no live

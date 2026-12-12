@@ -62,11 +62,14 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     let favorites_only = p.get("favorites").and_then(Value::as_bool).unwrap_or(false);
     let hidden_only = p.get("hidden").and_then(Value::as_bool).unwrap_or(false);
     let scan = p.get("scan").and_then(Value::as_bool).unwrap_or(false);
-    if let Some(note) = e.plugin_marks.refresh(false) {
+    // A call kept out of the settings folder sees no saved marks, without changing what the
+    // engine holds for everyone else.
+    let (note, readable) = e.plugin_marks.refresh(false);
+    if let Some(note) = note {
         e.message(note);
     }
-    let saved = e.plugin_marks.saved();
-    let marks = &e.plugin_marks.current();
+    let saved = e.plugin_marks.saved_as(readable);
+    let marks = &e.plugin_marks.current_as(readable);
     let mut found: Vec<(bool, PluginEntry)> = plugin_catalog::entries(scan)
         .into_iter()
         .filter(|x| marks.is_hidden(&x.id) == hidden_only)
@@ -104,7 +107,7 @@ fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_bool().ok_or_else(|| bad(id, "`value` must be true or false"))?),
     };
-    if let Some(note) = e.plugin_marks.refresh(false) {
+    if let Some(note) = e.plugin_marks.refresh(false).0 {
         e.message(note);
     }
     // Checked against the built-in plugins and the hosts' last scans only: marking never scans
@@ -330,6 +333,29 @@ mod tests {
         fresh.set_settings_dir(&dir);
         confine(Some(&roots), || fresh.execute("plugins.list", &json!({})).unwrap());
         assert!(file.exists() && !dir.join(format!("{}.unreadable", crate::plugin_catalog::PREFS_FILE)).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    #[test]
+    fn a_list_kept_out_of_the_settings_folder_leaves_the_engines_marks_as_they_were() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("shared");
+        let agent = settings_dir("shared-agent");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, r#"{"favorites": ["compressor"], "hidden": ["room_reverb"]}"#).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        // The open window reads them.
+        assert_eq!(list(&mut e, json!({"favorites": true})), vec!["compressor".to_string()]);
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        confine(Some(&roots), || {
+            let v = e.execute("plugins.list", &json!({"favorites": true})).unwrap();
+            assert!(ids(&v).is_empty(), "the agent's call can't see them");
+            assert_eq!(v["saved"], false, "and says so");
+        });
+        let marks = e.plugin_marks();
+        assert!(marks.is_favorite("compressor") && marks.is_hidden("room_reverb"), "the engine still holds them for the window");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&agent);
     }

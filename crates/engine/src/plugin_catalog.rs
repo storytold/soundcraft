@@ -221,39 +221,53 @@ impl PluginMarks {
     /// can't be used (too large, not JSON) is moved aside as `plugins.json.unreadable` (or the next
     /// free name), unread when too large, so the next save doesn't lose what the user had; the
     /// reason comes back to tell them.
-    pub fn refresh(&mut self, force: bool) -> Option<String> {
+    ///
+    /// Also returns whether this call could read the folder. A call the automation roots keep out
+    /// of it reads nothing and changes nothing here: the marks last read stay in force for
+    /// everyone else (the open window), and only that call is told it could not read them.
+    pub fn refresh(&mut self, force: bool) -> (Option<String>, bool) {
         self.read(force, false)
     }
 
     /// `held` says the caller holds the save lock.
-    fn read(&mut self, force: bool, held: bool) -> Option<String> {
-        self.readable = false;
-        let dir = self.dir.clone()?;
+    fn read(&mut self, force: bool, held: bool) -> (Option<String>, bool) {
+        let (note, readable) = self.read_inner(force, held);
+        (note, readable && self.readable)
+    }
+
+    fn read_inner(&mut self, force: bool, held: bool) -> (Option<String>, bool) {
+        let Some(dir) = self.dir.clone() else {
+            self.readable = false;
+            return (None, false);
+        };
         let path = dir.join(PREFS_FILE);
         let stamp = match crate::io::file_stamp(&path) {
             Ok(s) => s,
-            // Outside the automation roots (or not a plain file): not read, nothing shown.
-            Err(_) if crate::file_access::check_read(&path).is_err() => return None,
-            Err(e) => return Some(format!("plugin favorites not read: {e}")),
+            // Outside the automation roots (or not a plain file): not read, nothing changed here.
+            Err(_) if crate::file_access::check_read(&path).is_err() => return (None, false),
+            Err(e) => {
+                self.readable = false;
+                return (Some(format!("plugin favorites not read: {e}")), false);
+            }
         };
         let Some((len, _)) = stamp else {
             (self.disk, self.content, self.readable) = (SavedMarks::default(), None, true);
-            return None;
+            return (None, true);
         };
         // The size skips a file already known to be too large; the bounded read catches one that grew.
         let bytes = if len > MAX_PREFS_BYTES { Err(too_large()) } else { read_capped(&path) };
         let content = bytes.as_ref().ok().map(|b| hash(b));
         if !force && content.is_some() && self.content == content {
             self.readable = true;
-            return None;
+            return (None, true);
         }
         match bytes.and_then(|b| serde_json::from_slice::<SavedMarks>(&b).map_err(|e| e.to_string())) {
             Ok(marks) => {
                 (self.disk, self.content, self.readable) = (marks, content, true);
-                None
+                (None, true)
             }
             Err(e) => {
-                (self.disk, self.content) = (SavedMarks::default(), None);
+                (self.disk, self.content, self.readable) = (SavedMarks::default(), None, false);
                 // Moved aside under the save lock, and only if it is still unusable then: a save
                 // that replaced it meanwhile is never moved out of the way.
                 let lock = if held { None } else { SaveLock::take(&dir).ok() };
@@ -266,14 +280,19 @@ impl PluginMarks {
                     _ => String::new(),
                 };
                 drop(lock);
-                Some(format!("plugin favorites not read: {}: {e}{kept}", path.display()))
+                (Some(format!("plugin favorites not read: {}: {e}{kept}", path.display())), false)
             }
         }
     }
 
     /// The marks in force: the file's when it could be read, then this run's unsaved changes.
     pub fn current(&self) -> SavedMarks {
-        let mut marks = if self.readable { self.disk.clone() } else { SavedMarks::default() };
+        self.current_as(true)
+    }
+
+    /// The marks in force for a call that could (`readable`) or could not read the folder.
+    pub fn current_as(&self, readable: bool) -> SavedMarks {
+        let mut marks = if readable && self.readable { self.disk.clone() } else { SavedMarks::default() };
         for change in &self.unsaved {
             marks.apply(change);
         }
@@ -287,7 +306,12 @@ impl PluginMarks {
 
     /// Are the marks in force all in the file?
     pub fn saved(&self) -> bool {
-        self.dir.is_some() && self.readable && self.unsaved.is_empty()
+        self.saved_as(true)
+    }
+
+    /// [`Self::saved`], for a call that could (`readable`) or could not read the folder.
+    pub fn saved_as(&self, readable: bool) -> bool {
+        self.dir.is_some() && readable && self.readable && self.unsaved.is_empty()
     }
 
     /// Sets one mark (`None` toggles it), then, holding the lock file, writes the file as it is
@@ -322,10 +346,11 @@ impl PluginMarks {
     fn write_through(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> Result<bool, Refusal> {
         let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
         let _lock = SaveLock::take(&dir).map_err(Refusal::NotSaved)?;
-        if let Some(note) = self.read(true, true) {
+        let (note, readable) = self.read(true, true);
+        if let Some(note) = note {
             return Err(Refusal::NotSaved(note));
         }
-        if !self.readable {
+        if !readable {
             return Err(Refusal::NotSaved(format!("{} is outside the folders this session may use", dir.display())));
         }
         let value = value.unwrap_or(!self.disk.has(mark, id));

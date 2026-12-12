@@ -263,4 +263,33 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
     let names: Vec<String> = h.get_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
     assert!(names.iter().any(|l| l == "Fixture Synth" || l.starts_with("Fixture Wide")), "the scan's plugins are listed: {names:?}");
     assert!(!names.iter().any(|l| l == "Fixture Gain"), "but not the hidden one: {names:?}");
+    // The same open picker's search finds it, from the scan, and says it is hidden.
+    h.get_by_role(Role::TextInput).click();
+    h.run_steps(3);
+    h.event(Event::Text("fixture gain".into()));
+    h.run_steps(3);
+    let found = h.get_by_label_contains("Fixture Gain").accesskit_node().label().unwrap_or_default();
+    assert!(found.contains("hidden"), "found and marked: {found}");
+}
+
+/// The highlighted search match stays highlighted when a mark set meanwhile (here by an agent) moves it up the list:
+/// Enter picks the plugin that was highlighted, not whichever took its place.
+#[test]
+fn the_search_highlight_stays_on_its_plugin_when_the_matches_reorder() {
+    let mut reverbs: Vec<_> =
+        soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument && p.name.to_lowercase().contains("reverb")).collect();
+    reverbs.sort_by_key(|p| p.name.to_lowercase());
+    assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
+    let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
+    insert_menu(&mut h);
+    h.event(Event::Text("reverb".into()));
+    h.run_steps(3);
+    h.key_press(egui::Key::ArrowDown);
+    h.run_steps(3);
+    h.state_mut().engine.execute("plugins.set_favorite", &json!({"plugin": reverbs[1].id, "value": true})).unwrap();
+    h.run_steps(3);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let first = h.state().engine.session().tracks[0].mixer.inserts[0].clone().map(|i| i.plugin);
+    assert_eq!(first, Some(reverbs[1].id.to_string()), "the highlighted plugin, now first in the list");
 }
