@@ -3,11 +3,12 @@
 use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use craft_audio::EncodeFormat;
+use craft_ui::contract::{Politeness, announce};
 use egui::{Align2, vec2};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
 use soundcraft_engine::io::StripNames;
-use soundcraft_model::{ClipId, GroupId, Session, SourceId, TrackId};
+use soundcraft_model::{Clip, ClipContent, ClipId, GroupId, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 use std::sync::Arc;
 
@@ -35,6 +36,7 @@ pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
     NewSession { name: String, sample_rate: u32, demo: bool },
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
+    ClipGain { id: ClipId, pending_db: Option<f64>, last_live_db: Option<f32>, focus_slider: bool },
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
@@ -99,6 +101,7 @@ impl Dialogs {
             Dialog::NewTracks(_) => "new_tracks",
             Dialog::NewSession { .. } => "new_session",
             Dialog::Bounce { .. } => "bounce",
+            Dialog::ClipGain { .. } => "clip_gain",
             Dialog::RenameTrack { .. } => "rename_track",
             Dialog::RenameClip { .. } => "rename_clip",
             Dialog::MemoryLocation(l) if l.id.is_none() => "new_memory_location",
@@ -141,7 +144,8 @@ impl Dialogs {
         if matches!(
             self.open,
             Some(
-                Dialog::RenameTrack { .. }
+                Dialog::ClipGain { .. }
+                    | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
                     | Dialog::MemoryLocation(_)
                     | Dialog::ClearClips { .. }
@@ -153,6 +157,12 @@ impl Dialogs {
             )
         ) {
             self.open = None;
+        }
+    }
+
+    pub(crate) fn open_clip_gain(&mut self, session: &Session, id: ClipId) {
+        if audio_clip(session, id).is_some() {
+            self.set(Dialog::ClipGain { id, pending_db: None, last_live_db: None, focus_slider: true });
         }
     }
 
@@ -552,6 +562,80 @@ fn strip_silence_form(
     (action, rename_from)
 }
 
+pub(crate) fn audio_clip(session: &Session, id: ClipId) -> Option<&Clip> {
+    session.find_clip(id).map(|(_, clip)| clip).filter(|clip| matches!(clip.content, ClipContent::Audio { .. }))
+}
+
+/// Resolve the menu's one target using the same selection rule as the gain command.
+pub(crate) fn selected_audio_clip(engine: &Engine) -> Option<ClipId> {
+    let clips = soundcraft_engine::cmd::clip_ids_param(engine, &json!({}));
+    let [id] = clips.as_slice() else { return None };
+    audio_clip(engine.session(), *id).map(|clip| clip.id)
+}
+
+/// Keep the pending value local until Apply, so any number of adjustments make one Undo entry.
+fn show_clip_gain(
+    app: &mut SoundApp,
+    ctx: &egui::Context,
+    id: ClipId,
+    pending_db: &mut Option<f64>,
+    last_live_db: &mut Option<f32>,
+    focus_slider: &mut bool,
+) -> bool {
+    let session_view = crate::framework::session_view_id(app.ui.mix_separate || app.ui.window == crate::MainWindow::Edit);
+    let Some(clip) = audio_clip(app.engine.session(), id) else {
+        crate::framework::focus_session_view(ctx, session_view);
+        return false;
+    };
+    // Until the slider is edited, it follows changes made through the control channel.
+    let live_db = clip.gain_db;
+    let mut db = pending_db.unwrap_or(f64::from(live_db));
+    let cancel_key = crate::framework::escape_pressed(ctx);
+    let title = crate::localization::text("Clip Gain");
+    let dialog_id = egui::Id::unique("clip_gain_dialog");
+    let (cancel, apply, slider_focused) = egui::Modal::new(dialog_id)
+        .area(egui::Modal::default_area(dialog_id).accessible_name(title))
+        .show(ctx, |ui| {
+            ui.heading(title);
+            ui.label(&clip.name);
+            let label = format!("{title} (dB)");
+            let slider = crate::widgets::FineSlider::new(&mut db, -144.0..=36.0).text(&label).suffix(" dB").default_value(0.0).show(ui);
+            // The prior modal layer can still belong to Search on the handoff pass.
+            if *focus_slider && !ui.is_sizing_pass() && ui.memory(|memory| memory.allows_interaction(ui.layer_id())) {
+                slider.request_focus();
+                *focus_slider = false;
+            }
+            if slider.changed() {
+                *pending_db = Some(db);
+            }
+            let can_apply = pending_db.is_some() && db as f32 != live_db;
+            let (cancel, apply) = ui
+                .horizontal(|ui| {
+                    (
+                        ui.button(crate::localization::text("Cancel")).clicked(),
+                        ui.add_enabled(can_apply, egui::Button::new(crate::localization::text("Apply"))).clicked(),
+                    )
+                })
+                .inner;
+            (cancel, apply, slider.has_focus())
+        })
+        .inner;
+    if cancel_key || cancel || apply {
+        if apply && !cancel_key && !cancel {
+            let _ = app.run("clip.gain", json!({"clips": [id.0], "db": db}));
+        }
+        crate::framework::focus_session_view(ctx, session_view);
+        return false;
+    }
+    // Remember changes even when focused or editing so leaving the slider never announces an old value.
+    let live_changed = last_live_db.replace(live_db).is_some_and(|previous| previous != live_db);
+    if live_changed && pending_db.is_none() && !slider_focused && !*focus_slider {
+        let value = crate::localization::current_language().localize_decimal(&live_db.to_string());
+        announce(ctx, format!("{title}: {value} dB"), Politeness::Polite);
+    }
+    true
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     audiosuite_window(app, ctx);
@@ -571,6 +655,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if first_frame {
         ctx.memory_mut(|m| m.stop_text_input());
     }
+    if let Dialog::ClipGain { id, pending_db, last_live_db, focus_slider } = &mut d {
+        if first_frame {
+            ctx.request_repaint();
+        }
+        if show_clip_gain(app, ctx, *id, pending_db, last_live_db, focus_slider) {
+            app.dialogs.open = Some(d);
+        }
+        return;
+    }
     let mut keep = true;
     let mut action: Option<(String, Value)> = None;
     let mut bounce_params: Option<Value> = None;
@@ -584,6 +677,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         Dialog::NewTracks(_) => "New Tracks",
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
+        Dialog::ClipGain { .. } => "Clip Gain",
         Dialog::RenameTrack { .. } => "Rename Track",
         Dialog::RenameClip { .. } => "Rename Clip",
         Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
@@ -680,6 +774,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         );
                     }
                 }
+                Dialog::ClipGain { .. } => {} // Modal handled above.
                 Dialog::RenameTrack { id, name } => {
                     name_field(ui, name);
                     if buttons(ui, "OK", enter) {
