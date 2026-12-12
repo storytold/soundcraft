@@ -144,6 +144,8 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -255,6 +257,8 @@ fn a_block_that_panics_goes_silent_and_is_reported_once() {
     let shared = Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(true),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -319,6 +323,8 @@ fn audio_state_plays_and_stops_at_end() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -338,6 +344,8 @@ fn short_device_callbacks_render_short_mix_blocks() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -363,6 +371,8 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -471,6 +481,8 @@ fn surround_main_maps_to_device_channels_or_folds_down() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -505,6 +517,8 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -649,6 +663,8 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -678,6 +694,8 @@ fn looping_wraps() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -711,6 +729,8 @@ fn locate_while_playing_drops_the_old_position_audio() {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            starting: AtomicU64::new(0),
+            start_position: AtomicI64::new(0),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -743,6 +763,8 @@ fn armed_tracks_are_heard_and_metered_after_playback_stops() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -774,6 +796,8 @@ fn keyboard_session() -> KeyboardRig {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -924,6 +948,8 @@ fn live_midi_keeps_its_order_and_its_time_at_another_device_rate() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -1088,6 +1114,8 @@ fn the_age_of_a_midi_event_is_counted_at_the_transport_speed() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(500),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),
@@ -2626,12 +2654,57 @@ fn deferred_replacement_does_not_read_state_from_the_previous_slot() {
     assert_eq!(side.changed_states(), vec![key], "deferral did not consume the dirty notification");
 }
 
+struct Edits(Vec<(String, f32)>);
+
+impl PluginEditor for Edits {
+    fn open(&mut self) -> Result<(), String> {
+        Ok(())
+    }
+    fn close(&mut self) {}
+    fn is_open(&self) -> bool {
+        true
+    }
+    fn idle(&mut self) -> Vec<(String, f32)> {
+        std::mem::take(&mut self.0)
+    }
+}
+
+#[test]
+fn deferred_edits_follow_the_retained_handle_but_never_a_replacement() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let (_returns, returned) = sync_channel(1);
+    let mut side = Side::new(48_000.0, returned);
+    let mut same = Session::new("same", soundcraft_time::SampleRate::new(48_000).unwrap());
+    let t = same.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let key = (t, 0);
+    same.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+    let ch = soundcraft_mix::hosted_slot_identity(&same, t, 0).unwrap().1;
+    side.shadow.insert(key, ("clap:test.fake".into(), ch, true));
+    side.add_editor(key, Box::new(Edits(vec![("wet".into(), 0.2), ("wet".into(), 0.8)])));
+    side.latest = Some(Arc::new(Session::default()));
+    assert!(side.idle_editors().is_empty(), "do not write to the deferred replacement");
+    side.latest = Some(Arc::new(same.clone()));
+    assert_eq!(side.idle_editors(), vec![(t, 0, "wet".to_string(), 0.8)]);
+    assert!(side.idle_editors().is_empty(), "deliver saved edits exactly once");
+
+    side.add_editor(key, Box::new(Edits(vec![("wet".into(), 0.25)])));
+    side.latest = Some(Arc::new(Session::default()));
+    assert!(side.idle_editors().is_empty());
+    side.forget(key);
+    side.shadow.insert(key, ("clap:test.fake".into(), ch, true));
+    side.add_editor(key, Box::new(Edits(Vec::new())));
+    side.latest = Some(Arc::new(same));
+    assert!(side.idle_editors().is_empty(), "even a replacement with the same plugin ID is a different instance");
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn silent_clock_installs_latest_publication_without_a_device() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
         playing: AtomicBool::new(false),
+        starting: AtomicU64::new(0),
+        start_position: AtomicI64::new(0),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
         output_latency: Default::default(),

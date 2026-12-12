@@ -266,7 +266,8 @@ impl SoundApp {
         // egui 0.37 schedules the delay as given (it no longer subtracts the predicted frame time),
         // so ask for the real interval instead of adding that time back.
         let editors = self.player.as_ref().is_some_and(Player::any_editor_open);
-        ctx.request_repaint_after_secs(if editors { 0.03 } else { 1.0 });
+        let waiting = self.pending_open.is_some() || self.player.as_ref().is_some_and(Player::start_pending);
+        ctx.request_repaint_after_secs(if editors || waiting { 0.03 } else { 1.0 });
         crate::control::drain_screenshots(self, ctx);
         if crate::control::screenshots_need_paint(self) {
             // An admitted capture that has not reached a UI pass needs an explicit hidden paint;

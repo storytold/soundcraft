@@ -8,11 +8,17 @@ reports admitted, coalesced, or closed. Call it on the control owner, just like 
 Hosted preparation stages new handles, the expected rate and the slot changes. It commits that
 view only if the ordered installation marker can be sent. Deferred state or editor gestures
 only apply when the installed slot's plugin identity, channel count and rate match the waiting
-snapshot. Matching borrows the ID without loading opaque saved state. Old windows continue to receive GUI maintenance and can still be closed.
+snapshot. Matching borrows the ID without loading opaque saved state. Old windows continue to
+receive GUI maintenance and can still be closed. While a slot is deferred, the latest gesture
+per parameter is held with that editor handle and returned if it survives; replacing the handle
+discards its gestures. A native-editor request for a just-added insert waits instead of falling
+back to the generic editor before the insert is prepared.
 
 The callback returns displaced sessions, plugin instances, buffers and an old-rate engine in a
 bounded envelope. It keeps a return that cannot be sent, postpones the next installation, and
-still accepts transport commands. Compatible updates retain pending audio and fractional read
+still accepts transport commands. Play is tagged with the session revision from the control
+thread: the callback stays stopped until that revision or a newer coalesced revision is installed.
+Stop cancels a pending start; Locate can move it. Compatible updates retain pending audio and fractional read
 position; rate or channel-layout changes replace the old buffer. This does not make structural
 mix synchronisation or all other callback paths allocation-free.
 

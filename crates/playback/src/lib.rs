@@ -59,6 +59,7 @@ impl std::error::Error for PublicationClosed {}
 /// Created on the control thread. The callback returns the same allocation, now holding
 /// any displaced media, plugins, engine and scratch buffers.
 struct Publication {
+    revision: u64,
     session: Option<Arc<Session>>,
     instances: Vec<PreparedInstance>,
     gone: Vec<TrackId>,
@@ -71,6 +72,7 @@ struct Publication {
 impl Publication {
     fn new(session: Arc<Session>, instances: Vec<PreparedInstance>) -> Box<Self> {
         Box::new(Self {
+            revision: 0,
             session: Some(session),
             instances,
             gone: Vec::new(),
@@ -173,6 +175,16 @@ pub type PluginStates = Vec<(TrackId, usize, Vec<u8>)>;
 /// A parameter edit made in a plugin's own editor: `(track, slot, param id, value)`.
 pub type EditorEdit = (TrackId, usize, String, f32);
 
+/// Copy-only transport request: a selection must not consume even one frame from an older session.
+#[derive(Clone, Copy)]
+struct Start {
+    serial: u64,
+    revision: u64,
+    from: Samples,
+    end: Option<Samples>,
+    looped: Option<Range>,
+}
+
 enum Cmd {
     /// Ordered marker for the one-slot publication pipe.
     InstallPublication,
@@ -183,6 +195,8 @@ enum Cmd {
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
     Recording(bool, u64),
+    Start(Start),
+    #[cfg(test)]
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -198,6 +212,9 @@ enum Cmd {
 struct Shared {
     position: AtomicI64,
     playing: AtomicBool,
+    /// The newest Play still waiting for the audio thread (0 means no pending start).
+    starting: AtomicU64,
+    start_position: AtomicI64,
     /// Speed × 1000.
     speed: AtomicU32,
     meters: Mutex<MeterSnapshot>,
@@ -312,7 +329,7 @@ impl Player {
     pub fn trouble(&self) -> Option<OutputTrouble> {
         #[cfg(not(target_arch = "wasm32"))]
         let stalled = {
-            let playing = self.shared.playing.load(Ordering::Relaxed) && !self.silent;
+            let playing = (self.shared.starting.load(Ordering::Acquire) != 0 || self.shared.playing.load(Ordering::Relaxed)) && !self.silent;
             stalled(&mut self.watch.lock().unwrap_or_else(PoisonError::into_inner), self.fault.beats.load(Ordering::Relaxed), playing)
         };
         #[cfg(target_arch = "wasm32")]
@@ -344,6 +361,8 @@ impl Player {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            starting: AtomicU64::new(0),
+            start_position: AtomicI64::new(0),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -562,7 +581,11 @@ impl Player {
     /// Prepare one publication at a time and retain only the latest waiting raw snapshot.
     /// Returns true when admitted, false when coalesced, or an error when there is no receiver.
     pub fn try_update_session(&self, s: Arc<Session>) -> Result<bool, PublicationClosed> {
-        let mut side = self.side();
+        self.submit(&mut self.side(), s)
+    }
+
+    fn submit(&self, side: &mut Side, s: Arc<Session>) -> Result<bool, PublicationClosed> {
+        side.revision = side.revision.checked_add(1).expect("playback revision overflow");
         side.latest = Some(s);
         let result = side.publish_latest(&self.tx, &self.publication_tx);
         if result.is_err() {
@@ -598,15 +621,14 @@ impl Player {
     pub fn idle(&self) -> Vec<EditorEdit> {
         let mut side = self.side();
         let _ = side.publish_latest(&self.tx, &self.publication_tx);
-        let allowed = side.permitted_slots();
-        let mut out = Vec::new();
-        for (&key, e) in &mut side.editors {
-            let changes = e.idle();
-            if allowed.as_ref().is_none_or(|a| a.contains(&key)) {
-                out.extend(changes.into_iter().map(|(id, v)| (key.0, key.1, id, v)));
-            }
-        }
-        out
+        side.idle_editors()
+    }
+
+    /// The current hosted insert cannot yet be checked for native editor support.
+    pub fn editor_deferred(&self, track: TrackId, slot: usize) -> bool {
+        let mut side = self.side();
+        let _ = side.publish_latest(&self.tx, &self.publication_tx);
+        side.permitted_slots().is_some_and(|slots| !slots.contains(&(track, slot)))
     }
 
     /// True when the plugin in this slot has its own editor.
@@ -664,9 +686,26 @@ impl Player {
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
-        self.shared.position.store(from, Ordering::Relaxed);
-        self.shared.playing.store(true, Ordering::Relaxed);
-        let _ = self.tx.send(Cmd::Play { from, end, looped });
+        self.start(&mut self.side(), from, end, looped);
+    }
+
+    /// Submit the exact session used to choose the selection, and start on its installed
+    /// publication or the newer one that supersedes it, never on a previous snapshot.
+    pub fn play_session(&self, session: Arc<Session>, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        let mut side = self.side();
+        if self.submit(&mut side, session).is_ok() {
+            self.start(&mut side, from, end, looped);
+        }
+    }
+
+    fn start(&self, side: &mut Side, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        side.play_serial = side.play_serial.checked_add(1).expect("playback request overflow");
+        let start = Start { serial: side.play_serial, revision: side.revision, from, end, looped };
+        self.shared.start_position.store(from, Ordering::Relaxed);
+        self.shared.starting.store(start.serial, Ordering::Release);
+        if self.tx.send(Cmd::Start(start)).is_err() {
+            self.shared.starting.store(0, Ordering::Release);
+        }
     }
 
     /// Feed live input (from a `record::Recorder`) into the mix for input monitoring.
@@ -691,11 +730,15 @@ impl Player {
     }
 
     pub fn stop(&self) {
+        let _side = self.side();
+        self.shared.starting.store(0, Ordering::Release);
         self.shared.playing.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Stop);
     }
 
     pub fn locate(&self, at: Samples) {
+        let _side = self.side();
+        self.shared.start_position.store(at, Ordering::Relaxed);
         self.shared.position.store(at, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Locate(at));
     }
@@ -711,11 +754,27 @@ impl Player {
     }
 
     pub fn position(&self) -> Samples {
-        self.shared.position.load(Ordering::Relaxed)
+        if self.shared.starting.load(Ordering::Acquire) != 0 {
+            self.shared.start_position.load(Ordering::Relaxed)
+        } else {
+            self.shared.position.load(Ordering::Relaxed)
+        }
+    }
+
+    /// True while a Play request has not yet been started or cancelled by the audio owner.
+    pub fn start_pending(&self) -> bool {
+        self.shared.starting.load(Ordering::Acquire) != 0
     }
 
     pub fn is_playing(&self) -> bool {
-        self.shared.playing.load(Ordering::Relaxed)
+        if self.start_pending() {
+            // The UI polls transport even when native editors are not open.
+            let mut side = self.side();
+            if side.publish_latest(&self.tx, &self.publication_tx).is_err() {
+                self.shared.starting.store(0, Ordering::Release);
+            }
+        }
+        self.start_pending() || self.shared.playing.load(Ordering::Relaxed)
     }
 
     /// How far behind the audio engine's playhead the player hears, in session frames at

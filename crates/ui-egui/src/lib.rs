@@ -542,7 +542,7 @@ pub struct SoundApp {
     /// frames, not layout passes or hidden logic ticks.
     last_rendered_tick: Option<web_time::Instant>,
     /// An insert just picked from its menu, opened once the audio engine has its instance.
-    pub(crate) pending_open: Option<(TrackId, usize)>,
+    pub(crate) pending_open: Option<(TrackId, usize, String)>,
     last_rev: u64,
     fonts_ready: bool,
     fonts_installed: bool,

@@ -99,7 +99,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 /// it (`SoundApp::open_inserted`).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
     match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
-        Ok(_) => app.pending_open = Some((id, slot)),
+        Ok(_) => app.pending_open = Some((id, slot, plugin.to_owned())),
         Err(e) => app.ui.status = e,
     }
     ui.close();

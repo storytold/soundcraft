@@ -65,20 +65,26 @@ impl SoundApp {
     /// Opens the insert just picked from its menu: a hosted plugin's own editor, else (a built-in
     /// plugin, no audio engine, or an editor that can't open here) its plugin window.
     pub(super) fn open_inserted(&mut self) {
-        let Some((track, slot)) = self.pending_open.take() else { return };
-        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).cloned().flatten()).map(|i| i.plugin) else {
+        let Some((track, slot, plugin)) = self.pending_open.take() else { return };
+        let current = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
+        if !current.is_some_and(|insert| insert.plugin == plugin) {
             return;
-        };
+        }
         if soundcraft_mix::is_third_party(&plugin)
             && let Some(p) = &self.player
-            && p.has_editor(track, slot)
         {
-            match p.open_editor(track, slot) {
-                Ok(()) => return,
-                Err(e) => {
-                    let name = mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
-                    let reason = crate::localization::error_text(&e.to_string());
-                    self.ui.status = format!("{name}: {reason}");
+            if p.editor_deferred(track, slot) {
+                self.pending_open = Some((track, slot, plugin));
+                return;
+            }
+            if p.has_editor(track, slot) {
+                match p.open_editor(track, slot) {
+                    Ok(()) => return,
+                    Err(e) => {
+                        let name = mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
+                        let reason = crate::localization::error_text(&e.to_string());
+                        self.ui.status = format!("{name}: {reason}");
+                    }
                 }
             }
         }

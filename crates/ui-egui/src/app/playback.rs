@@ -31,13 +31,12 @@ impl SoundApp {
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         if let Some(p) = &self.player {
-            p.update_session(self.engine.session_arc());
             // One round for both places: a second call would replace the first one's cues.
             match looped {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
                 None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
             }
-            p.play(from, end, looped);
+            p.play_session(self.engine.session_arc(), from, end, looped);
         } else {
             self.sim = Some((from, end, looped));
         }
@@ -460,7 +459,7 @@ impl SoundApp {
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
-                            p.play(at, None, None);
+                            p.play_session(self.engine.session_arc(), at, None, None);
                         }
                         if let Some(sim) = &mut self.sim {
                             *sim = (at, None, None);

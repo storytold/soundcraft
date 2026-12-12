@@ -1,7 +1,7 @@
 use super::{
-    Arc, AtomicBool, AtomicU32, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
+    Arc, AtomicBool, AtomicU32, BLOCK, BTreeMap, Cmd, EditorEdit, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, Ordering, OutputTrouble,
     PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Publication, PublicationClosed, Range, Receiver, Samples, Sender, Session,
-    Shared, SyncSender, TrackId, TryRecvError, TrySendError, devices, itu_stereo_fold, main_channels, midi, record,
+    Shared, Start, SyncSender, TrackId, TryRecvError, TrySendError, devices, itu_stereo_fold, main_channels, midi, record,
 };
 use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
@@ -126,6 +126,7 @@ pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fil
     if fault.failed.load(Ordering::Relaxed) || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(out))).is_err() {
         fault.failed.store(true, Ordering::Relaxed);
         shared.playing.store(false, Ordering::Relaxed);
+        shared.starting.store(0, Ordering::Release);
         out.fill(0.0);
     }
 }
@@ -211,6 +212,8 @@ pub(crate) struct AudioState {
     returning: Option<Box<Publication>>,
     publications: Receiver<Box<Publication>>,
     install_pending: bool,
+    installed_revision: u64,
+    pending_start: Option<Start>,
     /// Meters of blocks rendered while the UI held the shared snapshot (`try_lock` failed), so
     /// their peaks reach it with the next block instead of being lost.
     pub(crate) unsent: MeterSnapshot,
@@ -246,6 +249,8 @@ impl AudioState {
             returning: None,
             publications,
             install_pending: false,
+            installed_revision: 0,
+            pending_start: None,
             fold: fold_gains(&session),
             rx,
             shared,
@@ -335,6 +340,8 @@ impl AudioState {
         self.mix.ensure_synced(&self.session);
         p.retired = self.mix.take_retired();
         self.forget_tracks(&p.gone);
+        self.installed_revision = p.revision;
+        self.start_when_current();
         self.returning = Some(p);
         self.return_publication();
     }
@@ -344,6 +351,34 @@ impl AudioState {
             self.unsent.forget(gone);
             self.forget_shared.extend_from_slice(gone);
             self.forget_meters();
+        }
+    }
+
+    fn start(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.pos = from;
+        self.heard_from = from;
+        self.end = end;
+        self.looped = looped.filter(|r| super::loops(*r));
+        self.midi_wraps = 0;
+        self.midi_reach = Samples::MIN;
+        self.midi_stopped = None;
+        self.playing = true;
+        self.pending_len = 0;
+        self.read = 0.0;
+        self.mix.reset();
+    }
+
+    fn start_when_current(&mut self) {
+        let Some(start) = self.pending_start else { return };
+        if self.shared.starting.load(Ordering::Acquire) != start.serial {
+            self.pending_start = None;
+        } else if self.installed_revision >= start.revision {
+            self.pending_start = None;
+            self.start(start.from, start.end, start.looped);
+            self.shared.position.store(start.from, Ordering::Relaxed);
+            self.shared.playing.store(true, Ordering::Relaxed);
+            // A newer Play can arrive while this callback is still running.
+            let _ = self.shared.starting.compare_exchange(start.serial, 0, Ordering::Release, Ordering::Relaxed);
         }
     }
 
@@ -396,20 +431,24 @@ impl AudioState {
                 // Older transport tests inject already prepared snapshots directly.
                 #[cfg(test)]
                 Cmd::Session(p) => self.install_publication(p),
-                Cmd::Play { from, end, looped } => {
-                    self.pos = from;
-                    self.heard_from = from;
-                    self.end = end;
-                    self.looped = looped.filter(|r| super::loops(*r));
-                    self.midi_wraps = 0;
-                    self.midi_reach = Samples::MIN;
-                    self.midi_stopped = None;
-                    self.playing = true;
-                    self.pending_len = 0;
-                    self.read = 0.0;
-                    self.mix.reset();
+                Cmd::Start(start) => {
+                    if self.shared.starting.load(Ordering::Acquire) == start.serial {
+                        self.pending_start = Some(start);
+                        // A restart waiting on edits must not keep playing the old selection.
+                        self.playing = false;
+                        self.pending_len = 0;
+                        self.read = 0.0;
+                        self.end = None;
+                        self.looped = None;
+                        self.start_when_current();
+                    }
                 }
+                #[cfg(test)]
+                Cmd::Play { from, end, looped } => self.start(from, end, looped),
                 Cmd::Stop => {
+                    if let Some(start) = self.pending_start.take() {
+                        let _ = self.shared.starting.compare_exchange(start.serial, 0, Ordering::Release, Ordering::Relaxed);
+                    }
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
@@ -418,6 +457,9 @@ impl AudioState {
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
+                    if let Some(start) = &mut self.pending_start {
+                        start.from = at;
+                    }
                     self.midi_stopped = None;
                     // Rounds the render went before the move are not the player's any more: what
                     // is played next is heard from the new place (`heard_from`).
@@ -1180,6 +1222,10 @@ pub(crate) struct Side {
     garbage: Receiver<Box<Publication>>,
     outstanding: bool,
     pub(crate) latest: Option<Arc<Session>>,
+    pub(crate) revision: u64,
+    pub(crate) play_serial: u64,
+    /// Coalesced editor changes belonging to the retained handle for this slot.
+    deferred_edits: HashMap<(TrackId, usize), Vec<(String, f32)>>,
     closed: bool,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
@@ -1196,6 +1242,9 @@ impl Side {
             garbage,
             outstanding: false,
             latest: None,
+            revision: 0,
+            play_serial: 0,
+            deferred_edits: HashMap::new(),
             closed: false,
             tracks: HashSet::new(),
         }
@@ -1241,6 +1290,7 @@ impl Side {
         let tracks = session.tracks.iter().map(|t| t.id).collect();
         let gone = self.tracks.difference(&tracks).copied().collect();
         let mut p = Publication::new(session, prepared.instances);
+        p.revision = self.revision;
         p.gone = gone;
         // Until the send succeeds, don't retire the old editor/state handles or advance shadow.
         match publications.try_send(p) {
@@ -1283,6 +1333,7 @@ impl Side {
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
         self.shadow.remove(&key);
+        self.deferred_edits.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
@@ -1312,6 +1363,31 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
 }
 
 impl Side {
+    pub(crate) fn idle_editors(&mut self) -> Vec<EditorEdit> {
+        let allowed = self.permitted_slots();
+        let mut out = Vec::new();
+        for (&key, editor) in &mut self.editors {
+            let changes = editor.idle();
+            if self.closed {
+                self.deferred_edits.remove(&key);
+                continue;
+            }
+            if allowed.as_ref().is_none_or(|slots| slots.contains(&key)) {
+                let deferred = self.deferred_edits.remove(&key).into_iter().flatten();
+                out.extend(deferred.chain(changes).map(|(id, v)| (key.0, key.1, id, v)));
+            } else if !changes.is_empty() {
+                let saved = self.deferred_edits.entry(key).or_default();
+                for (id, value) in changes {
+                    if let Some(prior) = saved.iter().position(|(old, _)| *old == id) {
+                        saved.remove(prior);
+                    }
+                    saved.push((id, value));
+                }
+            }
+        }
+        out
+    }
+
     pub(crate) fn capture_states(&mut self) -> PluginStates {
         let allowed = self.permitted_slots();
         self.states
@@ -1342,6 +1418,7 @@ impl Side {
     /// A plugin that marks its state changed while it loads or restores it hasn't changed.
     pub(crate) fn add_editor(&mut self, key: (TrackId, usize), mut e: Box<dyn PluginEditor>) {
         let _ = e.state_changed();
+        self.deferred_edits.remove(&key);
         self.editors.insert(key, e);
     }
 
@@ -1444,13 +1521,106 @@ fn fold_gains(s: &Session) -> [(f32, f32); MAX_CHANNELS] {
 #[cfg(test)]
 mod publication_tests {
     use super::*;
-    use crate::{AtomicI64, Mutex, channel, sync_channel};
+    use crate::{AtomicI64, AtomicU64, Mutex, channel, sync_channel};
+
+    fn content(name: &str, sample: f32) -> Arc<Session> {
+        use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId};
+        let mut session = Session::new(name, soundcraft_time::SampleRate::new(48_000).unwrap());
+        let track = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let clip = session.new_clip_id();
+        session
+            .pool
+            .insert(SourceId(1), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![sample; 1024]] })));
+        session.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, name, SourceId(1), 0, 0, 1024));
+        Arc::new(session)
+    }
+
+    #[test]
+    fn short_selection_waits_for_a_coalesced_session_and_renders_no_old_audio() {
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            starting: AtomicU64::new(1),
+            start_position: AtomicI64::new(0),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
+        });
+        let (tx, rx) = channel();
+        let (returns, returned) = sync_channel(1);
+        let mut state = AudioState::new(rx, Arc::clone(&shared), content("old", -0.6), 48_000.0, returns);
+        let publications = state.publication_sender();
+        let mut side = Side::new(48_000.0, returned);
+        side.revision = 1;
+        side.latest = Some(content("outstanding", -0.8));
+        assert_eq!(side.publish_latest(&tx, &publications), Ok(true));
+        side.revision = 2;
+        side.latest = Some(content("required", 0.2));
+        assert_eq!(side.publish_latest(&tx, &publications), Ok(false));
+        tx.send(Cmd::Start(Start { serial: 1, revision: 2, from: 0, end: Some(64), looped: None })).unwrap();
+
+        let mut out = [1.0f32; 128];
+        state.fill(&mut out, 2);
+        assert_eq!(state.installed_revision, 1);
+        assert!(out.iter().all(|v| *v == 0.0), "no audio from the stale publication");
+        assert_eq!(shared.starting.load(Ordering::Acquire), 1);
+        assert!(!state.playing);
+
+        // Undo supersedes the queued revision before it was prepared. The approved newer
+        // publication becomes the first snapshot this selection can render.
+        side.revision = 3;
+        side.latest = Some(content("newer", 0.7));
+        assert_eq!(side.publish_latest(&tx, &publications), Ok(true));
+        state.fill(&mut out, 2);
+        assert_eq!(state.installed_revision, 3);
+        assert_eq!(shared.starting.load(Ordering::Acquire), 0);
+        assert!(out.iter().all(|v| *v > 0.4), "the 64-frame selection came from the latest PCM: {out:?}");
+        state.fill(&mut out, 2);
+        assert!(out.iter().all(|v| *v == 0.0), "the selection still ends at frame 64");
+    }
+
+    #[test]
+    fn stop_cancels_waiting_play_and_locate_is_serviced_before_the_snapshot_arrives() {
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            starting: AtomicU64::new(1),
+            start_position: AtomicI64::new(0),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
+        });
+        let (tx, rx) = channel();
+        let (returns, returned) = sync_channel(1);
+        let mut state = AudioState::new(rx, Arc::clone(&shared), content("old", -0.6), 48_000.0, returns);
+        let publications = state.publication_sender();
+        tx.send(Cmd::Start(Start { serial: 1, revision: 1, from: 0, end: Some(64), looped: None })).unwrap();
+        tx.send(Cmd::Locate(37)).unwrap();
+        let mut out = [1.0f32; 128];
+        state.fill(&mut out, 2);
+        assert_eq!(state.pos, 37);
+        assert_eq!(state.pending_start.unwrap().from, 37);
+        tx.send(Cmd::Stop).unwrap();
+        state.fill(&mut out, 2);
+        assert!(state.pending_start.is_none());
+        assert_eq!(shared.starting.load(Ordering::Acquire), 0);
+        let mut update = Publication::new(content("required", 0.8), Vec::new());
+        update.revision = 1;
+        assert!(publications.try_send(update).is_ok());
+        tx.send(Cmd::InstallPublication).unwrap();
+        state.fill(&mut out, 2);
+        assert!(out.iter().all(|v| *v == 0.0));
+        assert_eq!(state.pos, 37, "a cancelled start cannot reset the playhead");
+        assert!(returned.try_recv().is_ok());
+    }
 
     #[test]
     fn compatible_publication_keeps_unheard_pcm_but_new_rate_discards_it() {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            starting: AtomicU64::new(0),
+            start_position: AtomicI64::new(0),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
@@ -1485,6 +1655,8 @@ mod publication_tests {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
             playing: AtomicBool::new(false),
+            starting: AtomicU64::new(0),
+            start_position: AtomicI64::new(0),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
