@@ -316,8 +316,11 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let gives_instrument = matches!(v.get("kind").and_then(Value::as_str), Some("instrument" | "midi")) || instrument.is_some();
     // The sampler's sample was a source of the session that saved the preset: find the same audio
     // here, or play nothing and say so, rather than whatever source holds that id or file name here.
+    // Only a destination that takes the instrument (an instrument or MIDI track) can be missing it.
+    let takes = |t: &TrackId| e.session().track(*t).is_some_and(|tr| matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi));
+    let taken = gives_instrument && tracks.iter().any(takes);
     let mut missing = Vec::new();
-    if let Some(ins) = instrument.as_mut().filter(|i| i.sample.is_some()) {
+    if let Some(ins) = instrument.as_mut().filter(|i| taken && i.sample.is_some()) {
         let saved = v.get("sample");
         let want = saved.and_then(|x| x.get("audio")).and_then(Value::as_str);
         let size = |k: &str| saved.and_then(|x| x.get(k)).and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
@@ -792,6 +795,30 @@ mod tests {
         write(Value::Null);
         e.execute("track.load_preset", &json!({"path": path, "tracks": [dest.0]})).unwrap();
         assert!(e.session().track(dest).unwrap().instrument.is_none(), "an explicit null clears the instrument");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Only a destination that takes the preset's instrument can be missing its sample: loading
+    /// it onto an audio track alone says nothing about one.
+    #[test]
+    fn a_missing_sample_is_reported_only_for_tracks_that_take_the_instrument() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-missing-to-audio-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seq.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for (name, kind) in [("Seq", "midi"), ("Vox", "audio"), ("Dest", "midi")] {
+            e.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+        }
+        let id = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().id;
+        let (seq, vox, dest) = (id(&e, "Seq"), id(&e, "Vox"), id(&e, "Dest"));
+        e.execute("mix.instrument", &json!({"track": seq.0, "plugin": "sampler"})).unwrap();
+        // A sample this session doesn't hold, so no destination here can find it.
+        e.session_mut().track_mut(seq).unwrap().instrument.as_mut().unwrap().sample = Some(soundcraft_model::SourceId(9_999));
+        e.execute("track.save_preset", &json!({"path": path, "track": seq.0})).unwrap();
+        let r = e.execute("track.load_preset", &json!({"path": path, "tracks": [vox.0]})).unwrap();
+        assert!(r.get("missing_samples").is_none() && r.get("warning").is_none(), "an audio track takes no instrument: {r}");
+        let r = e.execute("track.load_preset", &json!({"path": path, "tracks": [vox.0, dest.0]})).unwrap();
+        assert!(r["missing_samples"].as_array().is_some_and(|m| !m.is_empty()), "a MIDI track takes it, sample missing: {r}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
