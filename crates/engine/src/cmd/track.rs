@@ -324,6 +324,8 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
             if kind == TrackKind::Instrument {
                 t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| "subtractive_synth".into())));
             }
+            // A new Aux is usually an effect return or a submix: a solo elsewhere keeps it audible.
+            t.mixer.solo_safe = kind == TrackKind::Aux;
         }
         if kind == TrackKind::Folder {
             let folder_name = s.track(id).map(|track| track.name.clone()).unwrap_or_else(|| "Folder".into());
@@ -1041,6 +1043,8 @@ fn create_click(e: &mut Engine, _: &Value) -> Result<Value> {
     let id = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
     if let Some(t) = s.track_mut(id) {
         t.comments = "click".into();
+        // Solo Safe like every new Aux, so a solo doesn't silence the click.
+        t.mixer.solo_safe = true;
     }
     s.edit.click = true;
     Ok(json!({"track": id}))
@@ -1167,6 +1171,26 @@ mod tests {
         assert_eq!(MidiInput::of(&set(text)), MidiInput { device: Some("Launchkey MK3:MIDI 1"), channel: Some(9) });
         // "none" takes the choice away: all devices, all channels.
         assert_eq!(MidiInput::of(&set("none")), MidiInput::default());
+    }
+
+    /// New Aux tracks start Solo Safe, so a solo leaves effect returns and submixes audible.
+    /// Other kinds, the Folder included, do not. The Click track is an Aux like any other.
+    #[test]
+    fn new_aux_tracks_start_solo_safe() {
+        let mut e = Engine::default();
+        let safe = |e: &Engine, id: u64| e.session().track(TrackId(id)).unwrap().mixer.solo_safe;
+        for (kind, expected) in [("aux", true), ("audio", false), ("instrument", false), ("midi", false), ("folder", false)] {
+            let ids = e.execute("track.new", &json!({"kind": kind, "count": 2})).unwrap()["tracks"].clone();
+            for id in ids.as_array().unwrap() {
+                assert_eq!(safe(&e, id.as_u64().unwrap()), expected, "{kind}");
+            }
+        }
+        let click = e.execute("track.create_click", &json!({})).unwrap()["track"].as_u64().unwrap();
+        assert!(safe(&e, click), "the Click track");
+        // Still a plain setting: Solo Safe can be turned off.
+        let aux = e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.solo_safe", &json!({"tracks": [aux], "value": false})).unwrap();
+        assert!(!safe(&e, aux));
     }
 
     #[test]
