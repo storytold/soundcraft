@@ -108,7 +108,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "start": {},
                 "end": {},
                 "normalize": {"type": "boolean"},
-                "source": {"type": "string", "description": "Use \"main\" for the main mix (the default when omitted), or pass a bus name."},
+                "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
                 "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
                 "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
             }),
@@ -364,7 +364,11 @@ mod tests {
 
         assert_eq!(schema["required"], json!(["path"]));
         assert_eq!(properties["source"]["type"], "string");
-        assert!(properties["source"]["description"].as_str().unwrap().contains("\"main\""));
+        let source_description = properties["source"]["description"].as_str().unwrap();
+        assert!(source_description.contains("Omit for the main mix"));
+        assert!(source_description.contains("reserved \"main\" alias"));
+        assert!(source_description.contains("case-insensitive"));
+        assert!(source_description.contains("even if a bus has that name"));
         assert_eq!(properties["dither"]["type"], "boolean");
         assert_eq!(properties["fold_down"]["type"], "string");
     }
