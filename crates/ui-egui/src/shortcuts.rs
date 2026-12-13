@@ -82,6 +82,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // takes letters as text, and Delete must not clear the selection behind a focused readout.
     let in_window = floating && focus_in_floating_window(app, ctx);
     app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
+    app.dialogs.focus_before = ctx.memory(|m| m.focused());
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     if wants_keys || (app.dialogs.open.is_some() && !floating) || app.ui.show_preferences {
         return;

@@ -315,6 +315,73 @@ fn enter_in_another_panels_field_does_not_strip() {
     assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
 }
 
+/// With Strip Silence's own control focused, a click into another panel's text field and an Enter
+/// in the same input pass: the field takes the focus and gives it back on Enter before Strip
+/// Silence draws, so the window cannot see it was ever focused. The Enter is still the field's; the clips and the undo history stay as they
+/// were.
+#[test]
+fn enter_with_a_click_into_another_panels_field_in_the_same_pass_does_not_strip() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let history = h.state().engine.undo_history();
+    let at = h
+        .get_all_by_role(Role::TextInput)
+        .find(|n| n.accesskit_node().placeholder().is_some_and(|p| p.contains("Find clips")))
+        .expect("the Clips panel's find field")
+        .rect()
+        .center();
+    // The keyboard is in Strip Silence (its Threshold rail), and the pointer rests on the field.
+    h.get_by_role_and_label(Role::Slider, "Threshold dB").focus();
+    h.event(Event::PointerMoved(at));
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Slider, "Threshold dB").is_focused());
+    // Press, release and Enter, all in one input pass.
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let enter = Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false), enter]);
+    h.step();
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "the Enter strips nothing");
+    assert_eq!(h.state().engine.undo_history(), history, "and adds no undo step");
+    assert_eq!(h.state().dialogs.open_name(), Some("strip_silence"), "Strip Silence stays open");
+}
+
+/// With nothing focused, a click on a bare part of the app outside Strip Silence (the empty end of
+/// the menu bar) and an Enter in the same input pass: no widget takes the focus or the key, so
+/// whose Enter it was is unclear, and Strip Silence does nothing rather than remove audio.
+#[test]
+fn enter_with_a_click_outside_the_window_in_the_same_pass_does_not_strip() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let history = h.state().engine.undo_history();
+    let at = egui::pos2(1590.0, 8.0);
+    if let Some(id) = h.ctx.memory(|m| m.focused()) {
+        h.ctx.memory_mut(|m| m.surrender_focus(id));
+    }
+    h.event(Event::PointerMoved(at));
+    h.run_steps(2);
+    assert!(h.ctx.memory(|m| m.focused()).is_none(), "nothing has the keyboard focus");
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let enter = Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false), enter]);
+    h.step();
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "the Enter strips nothing");
+    assert_eq!(h.state().engine.undo_history(), history, "and adds no undo step");
+}
+
+/// The control: an Enter with one of Strip Silence's own value boxes focused presses Strip.
+#[test]
+fn enter_in_a_strip_silence_value_box_strips() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let history = h.state().engine.undo_history();
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), stripped(track), "Enter presses Strip");
+    assert!(covered(&clips(&h, track)) < covered(&before), "which removed the silence");
+    assert_ne!(h.state().engine.undo_history(), history, "as one undo step");
+}
+
 /// Ctrl+Tab (Tab back to the previous clip boundary off macOS) still moves the edit cursor while
 /// Strip Silence is open: only plain Tab and Shift+Tab move the focus in its window.
 #[test]

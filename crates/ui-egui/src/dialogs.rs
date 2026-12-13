@@ -70,6 +70,31 @@ impl Dialog {
     }
 }
 
+/// Whether an Enter this pass is the floating window's, judged after the other panels' widgets
+/// handled it: no control outside the window had the focus, the focus has not moved since the
+/// shortcuts ran except into the window, and no click this pass landed outside it. A click into
+/// another panel's text field with an Enter in the same pass gives the field the focus and takes
+/// it back again (Enter ends the edit), so only the click shows whose Enter it was. When in doubt
+/// the window does nothing: its default action removes audio.
+fn floating_window_owns_enter(app: &SoundApp, ctx: &egui::Context) -> bool {
+    let Some(layer) = app.dialogs.floating_layer else { return false };
+    if app.dialogs.focus_elsewhere {
+        return false;
+    }
+    let focused = ctx.memory(|m| m.focused());
+    let in_window = focused.and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer);
+    if !in_window && focused != app.dialogs.focus_before {
+        return false;
+    }
+    // A press or a release: the press of a click may have been taken by the widget it landed on
+    // by now, and its release still says where the click ended.
+    let clicked_at: Vec<egui::Pos2> = ctx.input(|i| {
+        let events = i.events.iter().filter_map(|e| if let egui::Event::PointerButton { pos, .. } = e { Some(*pos) } else { None });
+        events.chain(i.pointer.any_pressed().then(|| i.pointer.press_origin()).flatten()).collect()
+    });
+    clicked_at.into_iter().all(|pos| ctx.layer_id_at(pos) == Some(layer))
+}
+
 /// The Clip Looping dialog's choice of how far a clip is looped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopBy {
@@ -103,6 +128,9 @@ pub struct Dialogs {
     /// has the focus: an Enter this pass is that control's (a panel's text field gives the focus
     /// up on Enter and leaves the key), never the window's default action.
     pub(crate) focus_elsewhere: bool,
+    /// The focused widget when the shortcuts ran, before any widget handled this pass's input, so
+    /// the floating window can tell whether the focus moved since.
+    pub(crate) focus_before: Option<egui::Id>,
 }
 
 impl Dialogs {
@@ -577,7 +605,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let enter = !first_frame
         && ctx.input(fresh_enter)
         && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused())
-        && !(d.floats() && app.dialogs.focus_elsewhere);
+        && (!d.floats() || floating_window_owns_enter(app, ctx));
     let esc = crate::framework::escape_pressed(ctx);
     let window = egui::Window::new(egui::RichText::new(crate::localization::text(&title)).font(bold(13.0)))
         .id(egui::Id::unique(&title))
