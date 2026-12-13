@@ -32,7 +32,7 @@ pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     }
     .ok_or_else(|| format!("{ID}: that slot on {} has no plugin", t.name))?;
     let player = app.player.as_ref().ok_or(format!("{ID}: the audio engine is off, so no plugin window is open"))?;
-    let shot = player.capture_editor(track, slot).map_err(|e| format!("{ID}: {e}"))?;
+    let shot = player.capture_editor(track, slot, &plugin).map_err(|e| format!("{ID}: {e}"))?;
     let picture =
         image::RgbaImage::from_raw(shot.width, shot.height, shot.rgba).ok_or_else(|| format!("{ID}: the plugin's window gave a broken picture"))?;
     if blank(&picture) {

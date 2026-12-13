@@ -595,6 +595,20 @@ impl PluginEditor for Dirty {
     }
 }
 
+/// A slot replaced since its instance was made still holds the old plugin's editor: its picture isn't taken for the
+/// new plugin.
+#[test]
+fn an_editor_picture_comes_only_from_the_plugin_asked_for() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    side.shadow.insert(k, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k, Box::new(Dirty(false)));
+    let replaced = side.capture(k, "clap:new").unwrap_err();
+    assert!(replaced.contains("still loading"), "{replaced}");
+    let same = side.capture(k, "clap:old").unwrap_err();
+    assert!(!same.contains("still loading"), "the right plugin reaches its editor: {same}");
+}
+
 #[test]
 fn changed_states_are_reported_once_and_read_for_the_session() {
     let mut side = Side::new(48_000.0, channel().1);
