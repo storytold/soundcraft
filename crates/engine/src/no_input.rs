@@ -33,7 +33,19 @@ pub fn first_input(format: ChannelFormat) -> Route {
 
 /// The zero-based starting channel named by a hardware input route.
 pub(crate) fn hardware_input_start(name: &str) -> Option<usize> {
-    name.trim_start_matches("In ").split(['-', ' ']).next()?.parse::<usize>().ok().map(|n| n.saturating_sub(1))
+    parse_input_number(name.trim_start_matches("In "))
+}
+
+fn parse_input_number(input: &str) -> Option<usize> {
+    input.split(['-', ' ']).next()?.parse::<usize>().ok().map(|n| n.saturating_sub(1))
+}
+
+/// Occupancy also recognizes saved case variants without changing how recording routes them.
+fn occupied_input_start(name: &str) -> Option<usize> {
+    hardware_input_start(name).or_else(|| {
+        let (prefix, number) = name.split_at_checked(3)?;
+        prefix.eq_ignore_ascii_case("In ").then_some(number).and_then(parse_input_number)
+    })
 }
 
 /// Input assignment shared by all rows of one Track New command.
@@ -66,7 +78,7 @@ impl InputPaths {
             if track.kind == TrackKind::Audio
                 && track.format.channels() == width
                 && let Route::Hardware(input) = &track.mixer.input
-                && let Some(start) = hardware_input_start(input)
+                && let Some(start) = occupied_input_start(input)
                 && start.is_multiple_of(width)
                 && let Some(used) = used.get_mut(start / width)
             {
@@ -191,6 +203,34 @@ mod tests {
             plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
             vec![(existing, vec![0, 1]), (mono, vec![0]), (stereo, vec![2, 3])]
         );
+    }
+
+    #[test]
+    fn track_new_reserves_case_varied_paths_without_redirecting_existing_takes() {
+        let mut e = Engine::default();
+        let saved_inputs = ["in 1-2", "in 3-4", "iN 5", "In invalid"];
+        let mut ids = Vec::new();
+        for name in saved_inputs {
+            let track = new_track(&mut e, "stereo");
+            e.execute("track.input", &json!({"tracks": [track.0], "input": name, "create_bus": false})).unwrap();
+            ids.push(track);
+        }
+        let no_input = new_track(&mut e, "stereo");
+        e.execute("track.input", &json!({"tracks": [no_input.0], "input": "none"})).unwrap();
+        let next = new_track(&mut e, "stereo");
+
+        for (id, name) in ids.iter().zip(saved_inputs) {
+            assert_eq!(input(&e, *id), Route::Hardware(name.into()));
+        }
+        assert_eq!(input(&e, no_input), Route::None);
+        assert_eq!(input(&e, next), Route::Hardware("In 7-8".into()));
+
+        let track_ids: Vec<_> = ids.iter().copied().chain([no_input, next]).map(|id| id.0).collect();
+        e.execute("mix.record_arm", &json!({"tracks": track_ids, "value": true})).unwrap();
+        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT);
+        let expected: Vec<_> =
+            ids.into_iter().map(|id| (id, vec![0, 1])).chain([(no_input, vec![NO_INPUT_CHANNEL; 2]), (next, vec![6, 7])]).collect();
+        assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(), expected);
     }
 
     #[test]
