@@ -1470,7 +1470,10 @@ mod exclusive_tests {
     fn a_capped_read_refuses_a_pipe_instead_of_waiting() {
         let dir = scratch("capped-pipe");
         let pipe = dir.join("plugins.json");
-        if std::process::Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success()) {
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success());
+        // Every Linux system has `mkfifo`: there the check never goes unrun.
+        assert!(made || !cfg!(target_os = "linux"), "mkfifo failed");
+        if made {
             // On a worker, so a read that waits for a writer fails the test instead of hanging the suite.
             let (tx, rx) = std::sync::mpsc::channel();
             let at = pipe.clone();
