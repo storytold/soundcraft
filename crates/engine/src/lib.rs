@@ -107,6 +107,10 @@ pub enum TransportRequest {
     /// Move the transport to the edit selection just moved here. During a record pass the
     /// transport stays put and recording goes on; the selection applies once the transport stops.
     Cue(Samples),
+    /// A locate to zero that also stops the transport when it ends a record pass that plays on
+    /// in a line. The host decides when it handles the request, so a pass that a Record queued
+    /// just before is ended too; a loop pass keeps recording, as on any locate.
+    ReturnToZero,
     PlaySelection,
     Pause,
     HalfSpeed,

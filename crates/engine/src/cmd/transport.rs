@@ -21,14 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
-        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| {
-            let out = locate(e, 0)?;
-            // During a record pass the locate ends the pass, and the transport stops at zero.
-            if e.transport.recording {
-                e.transport_requests.push(TransportRequest::Stop);
-            }
-            Ok(out)
-        }),
+        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| move_to(e, 0, TransportRequest::ReturnToZero)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
         cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: 1}", always, |e, p| {
             let s = e.session();
@@ -55,11 +48,16 @@ fn cur(e: &Engine) -> i64 {
 }
 
 fn locate(e: &mut Engine, at: i64) -> Result<Value> {
+    move_to(e, at, TransportRequest::Locate(at))
+}
+
+/// Move the stopped playhead (and an insertion point) to `at` and queue `request` for the host.
+fn move_to(e: &mut Engine, at: i64, request: TransportRequest) -> Result<Value> {
     let s = e.session_mut();
     s.edit.playhead = at;
     if s.edit.selection.is_empty() || !s.edit.selection.contains(at) {
         s.edit.selection = soundcraft_time::Range::point(at);
     }
-    e.transport_requests.push(TransportRequest::Locate(at));
+    e.transport_requests.push(request);
     Ok(json!({"at": at}))
 }
