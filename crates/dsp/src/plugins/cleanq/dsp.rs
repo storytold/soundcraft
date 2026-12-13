@@ -232,6 +232,8 @@ struct Band {
     order: i32,
     last_type: i32,
     last_order: i32,
+    /// The place the filter state was last fed in; a change stops feeding a channel's state.
+    last_place: i32,
 
     freq_t: f64,
     gain_t: f64,
@@ -279,6 +281,7 @@ impl Default for Band {
             order: 1,
             last_type: -1,
             last_order: -1,
+            last_place: -1,
             freq_t: 0.0,
             gain_t: 0.0,
             q_t: 0.0,
@@ -685,27 +688,30 @@ fn run_band(b: &mut Band, xl: f64, xr: f64, l: &mut f64, r: &mut f64) {
         }
     }
 
-    if b.active {
-        if pl == PLACE_STEREO {
-            *l = process_l(b, *l);
-            *r = process_r(b, *r);
-        } else if pl == PLACE_LEFT {
-            *l = process_l(b, *l);
-        } else if pl == PLACE_RIGHT {
-            *r = process_r(b, *r);
+    // A bypassed band's filter keeps running on the signal it would get, its output unused, so
+    // switching the band back on carries no tail from before the bypass.
+    let (nl, nr) = if pl == PLACE_STEREO {
+        (process_l(b, *l), process_r(b, *r))
+    } else if pl == PLACE_LEFT {
+        (process_l(b, *l), *r)
+    } else if pl == PLACE_RIGHT {
+        (*l, process_r(b, *r))
+    } else {
+        let mut m = (*l + *r) * 0.5;
+        let mut s = (*l - *r) * 0.5;
+
+        if pl == PLACE_MID {
+            m = process_l(b, m);
         } else {
-            let mut m = (*l + *r) * 0.5;
-            let mut s = (*l - *r) * 0.5;
-
-            if pl == PLACE_MID {
-                m = process_l(b, m);
-            } else {
-                s = process_l(b, s);
-            }
-
-            *l = m + s;
-            *r = m - s;
+            s = process_l(b, s);
         }
+
+        (m + s, m - s)
+    };
+
+    if b.active {
+        *l = nl;
+        *r = nr;
     }
 }
 
@@ -736,6 +742,8 @@ pub struct CleanQDsp {
     /// The slot the solo filter was last designed for, -1 when none is valid (the selected band is
     /// off, or nothing was designed yet).
     solo_designed: i32,
+    /// The place of the band the solo filter was last designed for, kept while the solo fades out.
+    solo_place: i32,
     invert_s: f64,
     solo_mix: f64,
     solo_f: f64,
@@ -776,6 +784,7 @@ impl CleanQDsp {
             solo_slot: -1,
             solo_last: -1,
             solo_designed: -1,
+            solo_place: PLACE_STEREO,
             invert_s: 1.0,
             solo_mix: 0.0,
             solo_f: 1000.0,
@@ -851,6 +860,7 @@ impl CleanQDsp {
         self.solo_slot = -1;
         self.solo_last = -1;
         self.solo_designed = -1;
+        self.solo_place = PLACE_STEREO;
         self.solo_f = 1000.0;
         self.solo_q = 1.0;
         self.solo_mix = 0.0;
@@ -890,6 +900,7 @@ impl CleanQDsp {
                 b.was_used = false;
                 b.last_type = -1;
                 b.last_order = -1;
+                b.last_place = -1;
                 continue;
             }
             // At target: with the envelope cleared the dynamic offset is 0 (`control_band`).
@@ -899,6 +910,7 @@ impl CleanQDsp {
             b.was_used = true;
             b.last_type = b.type_;
             b.last_order = b.order;
+            b.last_place = b.place;
             Self::compute_coefs(fs, b);
         }
 
@@ -911,8 +923,9 @@ impl CleanQDsp {
         clear_bq(&mut self.solo_bq);
         self.solo_mix = 0.0;
         self.solo_designed = -1;
-        if let Some(&Band { used: true, freq_s, q_s, .. }) = usize::try_from(self.solo_slot).ok().and_then(|s| self.bands.get(s)) {
+        if let Some(&Band { used: true, freq_s, q_s, place, .. }) = usize::try_from(self.solo_slot).ok().and_then(|s| self.bands.get(s)) {
             self.solo_mix = 1.0;
+            self.solo_place = place;
             self.solo_f = freq_s;
             self.solo_q = q_s;
             self.design_solo();
@@ -1012,10 +1025,8 @@ impl CleanQDsp {
             // Solo: hear only the band's region of the input
             let mut sl = xl;
             let mut sr = xr;
-            // While it fades out after the solo is released (slot -1), band 1's place, as the
-            // original reads it.
-            let slot = self.solo_slot.max(0) as usize % NUM_BANDS;
-            let spl = self.bands.get(slot).map_or(PLACE_STEREO, |b| b.place);
+            // The soloed band's place, kept while the solo fades out after it is released.
+            let spl = self.solo_place;
 
             if spl == PLACE_MID {
                 let m = (xl + xr) * 0.5;
@@ -1117,7 +1128,9 @@ impl CleanQDsp {
 
         let mut force = false;
 
-        if !b.was_used || b.type_ != b.last_type || b.order != b.last_order {
+        // A new place clears the state too: a channel the old place did not feed (the left of a
+        // band moved to the right) would otherwise resume a stale tail when it is fed again.
+        if !b.was_used || b.type_ != b.last_type || b.order != b.last_order || b.place != b.last_place {
             if !b.was_used {
                 b.freq_s = b.freq_t;
                 b.q_s = b.q_t;
@@ -1130,6 +1143,7 @@ impl CleanQDsp {
             b.was_used = true;
             b.last_type = b.type_;
             b.last_order = b.order;
+            b.last_place = b.place;
             force = true;
         }
 
@@ -1219,8 +1233,9 @@ impl CleanQDsp {
         let mut solo_t = 0.0;
 
         // Only the fields used, not a copy of the whole band.
-        if let Some(&Band { used: true, freq_s, q_s, .. }) = usize::try_from(self.solo_slot).ok().and_then(|s| self.bands.get(s)) {
+        if let Some(&Band { used: true, freq_s, q_s, place, .. }) = usize::try_from(self.solo_slot).ok().and_then(|s| self.bands.get(s)) {
             solo_t = 1.0;
+            self.solo_place = place;
 
             // Designed for this slot or not, rather than "selected last tick": a band soloed
             // while off and switched on later still gets its filter.
@@ -1346,6 +1361,96 @@ mod tests {
             let w = 2.0 * PI * f / fs;
             let off = (magnitude_db(&d, w) - analog(f)).abs();
             assert!(off < 1.0, "{f} Hz: {off:.2} dB off the analog bell");
+        }
+    }
+
+    /// One band's mode, packed.
+    fn mode(on: i32, type_: i32, place: i32) -> f32 {
+        pack_mode(&ModeFields { on, type_, place, slope: 0, dyn_: false })
+    }
+
+    /// A stereo block through the engine; returns the two output channels.
+    fn run(d: &mut CleanQDsp, l: &[f32], r: &[f32]) -> (Vec<f32>, Vec<f32>) {
+        let mut io = vec![l.to_vec(), r.to_vec()];
+        d.process(&mut io, 2, l.len());
+        let r = io.pop().unwrap_or_default();
+        (io.pop().unwrap_or_default(), r)
+    }
+
+    /// A band bypassed while it rings, held bypassed on silence, then switched on again on
+    /// silence, stays silent: its filter does not pick up the tail it had when it was bypassed.
+    #[test]
+    fn a_band_switched_back_on_does_not_resume_an_old_tail() {
+        let mut d = CleanQDsp::new();
+        d.set_parameter(band_param(0, K_FREQ), freq_to_knob(1000.0));
+        d.set_parameter(band_param(0, K_GAIN), gain_to_knob(18.0));
+        d.set_parameter(band_param(0, K_Q), q_to_knob(30.0));
+        d.set_parameter(band_param(0, K_MODE), mode(ON_ACTIVE, TYPE_BELL, PLACE_STEREO));
+        let zeros = vec![0.0f32; 4800];
+        run(&mut d, &zeros, &zeros); // settle the glides
+        let mut imp = vec![0.0f32; 480];
+        imp[0] = 1.0;
+        let (ring, _) = run(&mut d, &imp, &imp);
+        assert!(ring[400..].iter().any(|v| v.abs() > 1.0e-3), "the band rings after the impulse");
+
+        d.set_parameter(band_param(0, K_MODE), mode(ON_BYPASSED, TYPE_BELL, PLACE_STEREO));
+        for _ in 0..30 {
+            run(&mut d, &zeros, &zeros); // three seconds bypassed
+        }
+        d.set_parameter(band_param(0, K_MODE), mode(ON_ACTIVE, TYPE_BELL, PLACE_STEREO));
+        let (l, r) = run(&mut d, &zeros, &zeros);
+        let peak = l.iter().chain(&r).fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 1.0e-6, "silence after switching the band back on, got a peak of {peak}");
+    }
+
+    /// A band whose place changes stops feeding one channel's filter state; going back to the old
+    /// place must not resume that channel's tail. A stereo bell rung on the left, bypassed and
+    /// moved to the right over silence, then put back to stereo and switched on, stays silent.
+    #[test]
+    fn a_band_moved_back_to_its_place_does_not_resume_an_old_tail() {
+        let mut d = CleanQDsp::new();
+        d.set_parameter(band_param(0, K_FREQ), freq_to_knob(1000.0));
+        d.set_parameter(band_param(0, K_GAIN), gain_to_knob(18.0));
+        d.set_parameter(band_param(0, K_Q), q_to_knob(30.0));
+        d.set_parameter(band_param(0, K_MODE), mode(ON_ACTIVE, TYPE_BELL, PLACE_STEREO));
+        let zeros = vec![0.0f32; 4800];
+        run(&mut d, &zeros, &zeros); // settle the glides
+        let mut imp = vec![0.0f32; 480];
+        imp[0] = 1.0;
+        let (ring, _) = run(&mut d, &imp, &zeros[..480]);
+        assert!(ring[400..].iter().any(|v| v.abs() > 1.0e-3), "the band rings on the left after the impulse");
+
+        d.set_parameter(band_param(0, K_MODE), mode(ON_BYPASSED, TYPE_BELL, PLACE_RIGHT));
+        for _ in 0..30 {
+            run(&mut d, &zeros, &zeros); // three seconds bypassed, on the right
+        }
+        d.set_parameter(band_param(0, K_MODE), mode(ON_ACTIVE, TYPE_BELL, PLACE_STEREO));
+        let (l, r) = run(&mut d, &zeros, &zeros);
+        let peak = l.iter().chain(&r).fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 1.0e-6, "silence after moving the band back and switching it on, got a peak of {peak}");
+    }
+
+    /// While a solo fades out after it is released, the fading signal keeps the soloed band's
+    /// place: with band 2 soloed on the right and band 1 placed left, a left-only input gives a
+    /// left output that is only the dry signal returning, the same as with band 1 placed right.
+    #[test]
+    fn a_released_solo_keeps_its_band_s_place_while_it_fades() {
+        let left_out = |band1_place: i32| {
+            let mut d = CleanQDsp::new();
+            d.set_parameter(band_param(0, K_MODE), mode(ON_FREE, TYPE_BELL, band1_place));
+            d.set_parameter(band_param(1, K_FREQ), freq_to_knob(1000.0));
+            d.set_parameter(band_param(1, K_MODE), mode(ON_ACTIVE, TYPE_BELL, PLACE_RIGHT));
+            d.set_parameter(P_SOLO, 2.0 / 24.0);
+            let tone: Vec<f32> = (0..4800).map(|i| (2.0 * PI * 1000.0 * f64::from(i) / 48_000.0).sin() as f32).collect();
+            let zeros = vec![0.0f32; tone.len()];
+            run(&mut d, &tone, &zeros);
+            d.set_parameter(P_SOLO, 0.0);
+            run(&mut d, &tone[..480], &zeros[..480]).0
+        };
+        let (wrong_side, right_side) = (left_out(PLACE_LEFT), left_out(PLACE_RIGHT));
+        assert!(right_side.iter().any(|v| v.abs() > 0.1), "the dry signal returns on the left");
+        for (i, (a, b)) in wrong_side.iter().zip(&right_side).enumerate() {
+            assert!((a - b).abs() < 1.0e-6, "sample {i}: {a} with band 1 on the left, {b} with it on the right");
         }
     }
 }
