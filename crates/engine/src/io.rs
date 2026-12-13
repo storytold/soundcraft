@@ -1093,8 +1093,11 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
             remove_written(&path);
             return Err(EngineError::Io(format!("{}: {err}", path.display())));
         }
-        if let Some(&same) = taken.iter().find(|&&t| same_file_bytes(&dir.join(name(t)), &path)) {
-            remove_written(&path);
+        // A new copy that cannot be removed (another program holds it open) stays and is used:
+        // the save then reports the file it wrote rather than leaving it behind unnamed.
+        if let Some(&same) = taken.iter().find(|&&t| same_file_bytes(&dir.join(name(t)), &path))
+            && std::fs::remove_file(&path).is_ok()
+        {
             return Ok((name(same), false));
         }
         return Ok((name(k), true));
@@ -1102,10 +1105,14 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
     Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
 }
 
-/// Whether `old` may be read and holds exactly the bytes of `new`, read a chunk at a time.
+/// Whether `old` is a regular file of its own (not a link, and not `new` itself under another
+/// name), may be read, and holds exactly the bytes of `new`, read a chunk at a time.
 #[cfg(not(target_arch = "wasm32"))]
 fn same_file_bytes(old: &Path, new: &Path) -> bool {
     use std::io::Read;
+    if !std::fs::symlink_metadata(old).is_ok_and(|m| m.file_type().is_file()) || file_key(old) == file_key(new) {
+        return false;
+    }
     let (Ok(mut a), Ok(mut b)) = (open_read(old), std::fs::File::open(new)) else { return false };
     if !matches!((a.metadata(), b.metadata()), (Ok(x), Ok(y)) if x.len() == y.len()) {
         return false;

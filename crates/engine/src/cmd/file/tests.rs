@@ -777,6 +777,47 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A link left in the destination that names the file a save is about to write is never taken
+/// for a copy of the take: once the new file exists the link would read it, so it would match
+/// itself and the take would be removed. (Skipped where links cannot be made.)
+#[test]
+fn a_link_to_the_new_copy_is_never_reused_for_a_long_import() {
+    let dir = fresh_dir("import-copy-link");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    // The name the take is saved under, from a first copy elsewhere.
+    let first = dir.join("First").join("Song.scraft");
+    crate::io::save_session_copy(&e, &first.to_string_lossy()).unwrap();
+    let saved = std::fs::read_dir(dir.join("First").join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+    let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
+    let media = dir.join("Copy").join("Audio Files");
+    std::fs::create_dir_all(&media).unwrap();
+    let link = media.join(format!("{stem}.wav"));
+    let target = media.join(format!("{stem}_01.wav"));
+    #[cfg(unix)]
+    let made = std::os::unix::fs::symlink(&target, &link);
+    #[cfg(windows)]
+    let made = std::os::windows::fs::symlink_file(&target, &link);
+    #[cfg(not(any(unix, windows)))]
+    let made: std::io::Result<()> = Err(std::io::ErrorKind::Unsupported.into());
+    if made.is_err() {
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let path = dir.join("Copy").join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1, "the take is written");
+    assert!(target.is_file(), "the new copy stays");
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new(), "the copy opens with its take");
+    drop((_limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cancelled conversion stops, fails as cancelled and leaves no part file behind.
 #[test]
 fn a_cancelled_conversion_leaves_nothing_behind() {
