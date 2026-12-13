@@ -1201,7 +1201,7 @@ mod tests {
         let stream = streamed(&audio).unwrap();
         assert!(!stream.playback_error());
         broken.store(true, Ordering::Relaxed);
-        assert!(stream.cue(0));
+        stream.hint(0, true);
         worker_step();
         assert!(stream.playback_error());
         assert_eq!(stream.read_failures(), 0);

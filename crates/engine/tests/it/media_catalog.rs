@@ -339,3 +339,37 @@ fn an_empty_identified_wave_cannot_place_a_clip() {
     assert!(e.execute("file.import_audio", &json!({"path":path,"link":true})).is_err());
     assert!(e.session().sources.is_empty());
 }
+
+#[test]
+fn deferred_import_uses_the_destination_rate_through_save_and_reopen() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let file = media.join("take.wav");
+    let donor = dir.join("Donor.scraft");
+    let mix = dir.join("Mix.scraft");
+    fs::write(&file, wave(Some([6; 16]), 0.25)).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    link(&mut e, &file);
+    run(&mut e, "session.save", json!({"path":donor}));
+    fs::rename(file, media.join("moved.wav")).unwrap();
+    e.defer_catalog = true;
+    run(&mut e, "session.new", json!({"sample_rate":96000}));
+    run(&mut e, "file.import_session_data", json!({"path":donor}));
+    assert!(!online(&e));
+    run(&mut e, "media.refresh", json!({}));
+    let check = |e: &Engine| {
+        let src = &e.session().sources[0];
+        let audio = e.session().pool.get(src.id).unwrap();
+        assert_eq!(src.sample_rate, 96_000);
+        assert_eq!(src.frames, soundcraft_mix::source_frames(audio) as u64);
+        assert_eq!(src.frames, 8000);
+    };
+    check(&e);
+    assert!(e.undo());
+    assert!(e.redo());
+    check(&e);
+    run(&mut e, "session.save", json!({"path":mix}));
+    run(&mut e, "session.open", json!({"path":mix}));
+    run(&mut e, "media.refresh", json!({}));
+    check(&e);
+}

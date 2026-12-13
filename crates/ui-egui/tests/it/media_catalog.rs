@@ -326,3 +326,41 @@ fn linked_media_reports_a_background_read_failure() {
     h.run_steps(10);
     h.get_by_label(&label);
 }
+
+#[test]
+fn explicit_preference_wins_only_while_the_folder_survives() {
+    let dir = Scratch::new("explicit");
+    let a = dir.media();
+    let b = dir.0.join("Other");
+    std::fs::create_dir(&b).unwrap();
+    for remove in [false, true] {
+        let mut h = harness(Services::default());
+        h.state_mut().run("media.configure", json!({"enabled":true,"folders":[a,b],"preferred":a})).unwrap();
+        h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+        h.state_mut().ui.show_preferences = true;
+        h.run_steps(3);
+        let mut choose = |folder: &Path| {
+            let label = format!("Prefer {}", folder.display());
+            h.get_by_label(&label).scroll_to_me();
+            h.run_steps(3);
+            h.get_by_label(&label).focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Space);
+            h.run_steps(3);
+            assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        };
+        choose(&b);
+        if remove {
+            h.state_mut().run("media.configure", json!({"enabled":true,"folders":[a]})).unwrap();
+        } else {
+            choose(&a);
+            h.state_mut().run("media.configure", json!({"enabled":true,"folders":[a,b],"preferred":b})).unwrap();
+        }
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+        assert!(!h.state().ui.show_preferences);
+        let settings = &h.state().engine.media_catalog;
+        assert_eq!(settings.preferred.as_ref(), (!remove).then_some(&a));
+        assert_eq!(settings.folders.contains(&b), !remove);
+    }
+}

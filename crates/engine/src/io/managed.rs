@@ -381,7 +381,7 @@ impl Refreshed {
                         && !s.pool.contains(now.id)
                         && now.media_identity == src.media_identity
                         && now.reference.digest == src.reference.digest
-                        && (now.frames, now.channels) == (src.frames, src.channels)
+                        && (now.sample_rate, now.frames, now.channels) == (src.sample_rate, src.frames, src.channels)
                 })
                 .map(|(_, loaded)| *loaded)
         };
@@ -398,6 +398,12 @@ impl Refreshed {
                             s.pool.insert(id, Arc::clone(audio));
                         }
                         if let Some(src) = s.sources.get_mut(i) {
+                            // A deferred Import Session Data can bring a donor at a different rate.
+                            // Use the decoded dimensions just as the synchronous importer does.
+                            if let Ok((_, audio)) = loaded {
+                                src.sample_rate = self.rate;
+                                src.frames = soundcraft_mix::source_frames(audio) as u64;
+                            }
                             src.reference.location = Some(loaded.as_ref().map(|(path, _)| path.clone()).map_err(Clone::clone));
                         }
                     }

@@ -211,9 +211,10 @@ pub(crate) fn apply_draft(app: &mut SoundApp) -> bool {
             current.folders.push(f.clone());
         }
     }
-    if explicit && base.preferred != edited.preferred {
+    if explicit {
         current.preferred = edited.preferred.clone();
-    } else if current.preferred.as_ref().is_some_and(|p| !current.folders.contains(p)) {
+    }
+    if current.preferred.as_ref().is_some_and(|p| !current.folders.contains(p)) {
         current.preferred = None;
     }
     if current != app.engine.media_catalog && app.run("media.configure", json!(current)).is_err() {
