@@ -409,9 +409,10 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
             if resp.drag_stopped() || resp.lost_focus() {
                 app.engine.end_merge();
             }
-        } else if track.mixer.trim_db != 0.0 {
+        } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
             // No input to trim, but a trim saved on this track (by an older session) still sets its
-            // level: show it, and let it go back to 0 dB, rather than change the mix unseen.
+            // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
+            // mixer reads no trim on a Master or VCA strip, so those show none.
             section_label(ui, sec, "PREAMP", narrow);
             let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
             inset(ui.painter(), kr, t.counter_bg);

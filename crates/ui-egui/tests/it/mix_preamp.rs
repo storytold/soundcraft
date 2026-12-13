@@ -114,3 +114,38 @@ fn a_saved_trim_on_a_track_without_input_shows_and_resets() {
     h.run_steps(2);
     assert!(trim(&h, "Keys") < 0.0, "Undo brings the saved trim back");
 }
+
+/// The mixer reads no trim on a Master or VCA strip, so a trim saved on one changes nothing and
+/// its strip offers no reset, as if it did.
+#[test]
+fn master_and_vca_strips_offer_no_trim_reset() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for (name, kind) in [("Main", "master"), ("Lead", "vca"), ("Keys", "instrument")] {
+        engine.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+    }
+    for name in ["Main", "Lead", "Keys"] {
+        let t = engine.session().tracks.iter().find(|t| t.name == name).unwrap().id;
+        engine.execute("mix.trim", &json!({"tracks": [t.0], "db": -12.0})).unwrap();
+    }
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.run("window.mix", json!({})).unwrap();
+    app.run("view.mix_section", json!({"section": "mic_preamps"})).unwrap();
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let reset = |name: &str| {
+        h.query_all_by_label_contains("Reset -12.0 dB").filter(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with(name))).count()
+    };
+    assert_eq!(reset("Keys"), 1, "an instrument strip shows its saved trim");
+    for name in ["Main", "Lead"] {
+        assert_eq!(reset(name), 0, "{name}'s strip doesn't read a trim, so offers no reset");
+    }
+}
