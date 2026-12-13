@@ -212,8 +212,13 @@ struct TempDir(std::path::PathBuf);
 impl TempDir {
     fn new(name: &str) -> Self {
         let dir = std::env::temp_dir().join(format!("{name}-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
+        match std::fs::remove_dir_all(&dir) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => panic!("cannot remove stale {}: {e}", dir.display()),
+        }
+        // `create_dir` (not `create_dir_all`) fails if the directory still exists.
+        std::fs::create_dir(&dir).unwrap();
         TempDir(dir)
     }
 }
