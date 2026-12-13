@@ -149,3 +149,42 @@ fn master_and_vca_strips_offer_no_trim_reset() {
         assert_eq!(reset(name), 0, "{name}'s strip doesn't read a trim, so offers no reset");
     }
 }
+
+/// In a narrow strip the reset button still shows the trim it removes: the amount is painted
+/// whole, not cut off behind the word for the action.
+#[test]
+fn a_saved_trim_shows_its_amount_in_a_narrow_strip() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for (name, kind) in [("Keys", "instrument"), ("Seq", "midi")] {
+        engine.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+        let t = engine.session().tracks.iter().find(|t| t.name == name).unwrap().id;
+        engine.execute("mix.trim", &json!({"tracks": [t.0], "db": -12.0})).unwrap();
+    }
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.run("window.mix", json!({})).unwrap();
+    app.run("view.mix_section", json!({"section": "mic_preamps"})).unwrap();
+    app.ui.narrow_mix = true;
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    // The glyphs actually laid out, so an elided label shows as cut off.
+    let painted: Vec<String> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|s| match &s.shape {
+            egui::Shape::Text(t) => Some(t.galley.rows.iter().flat_map(|r| r.glyphs.iter().map(|g| g.chr)).collect()),
+            _ => None,
+        })
+        .collect();
+    let whole = painted.iter().filter(|p| p.contains("-12.0")).count();
+    assert_eq!(whole, 2, "each narrow strip paints its whole saved trim; painted: {painted:?}");
+}
