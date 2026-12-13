@@ -17,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soundcraft_model::{FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
 
-use super::import::{MAX_IMPORT_SAMPLES, at_rate, stamp_at_rate};
+use super::import::{MAX_IMPORT_SAMPLES, at_rate};
 use crate::{Engine, EngineError, Result, file_access};
 
 /// This computer's Media Folders. Off by default: nothing is searched until it is turned on.
@@ -173,9 +173,9 @@ pub(crate) struct Loaded {
     pub metadata: (FileFormat, u64),
 }
 
-/// The recording `identity` names, read from `path` at `rate`. An error when the file there is
-/// another recording, or (with `expected`) other bytes.
-pub(crate) fn load(path: &Path, identity: &MediaIdentity, expected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
+/// Verify and decode from one handle. A linked file always has a digest after import,
+/// even when there is no embedded identity to check or look up in the catalog.
+pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
     file_access::check_read(path).map_err(error)?;
     let (verified, digest) = verified::Verified::new(super::open_regular(path)?).map_err(|e| fail(&e))?;
@@ -186,7 +186,7 @@ pub(crate) fn load(path: &Path, identity: &MediaIdentity, expected: Option<[u8; 
     let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
     let (audio, metadata) = match identity {
-        MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. } => {
+        Some(MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. }) => {
             let file = mxf::open(&bytes).map_err(|e| fail(&e))?;
             let track = file
                 .op_atom_track_by_package(file_package_umid, TrackKind::Sound)
@@ -213,20 +213,26 @@ pub(crate) fn load(path: &Path, identity: &MediaIdentity, expected: Option<[u8; 
             let channels = file.read_pcm(&bytes, 0, 0, frames).map_err(|e| fail(&e))?;
             (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0))
         }
-        MediaIdentity::BroadcastWave(id) => {
-            let mut dec = craft_audio::Decoder::open(bytes.clone(), None, &Default::default()).map_err(|e| fail(&e))?;
+        Some(MediaIdentity::BroadcastWave(_)) | None => {
+            let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+            let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
             let info = dec.info();
-            let bwf = info.bwf.as_ref().filter(|b| b.umid.as_deref() == Some(id)).ok_or_else(|| fail(&other))?;
-            let metadata = (FileFormat::Wav, stamp_at_rate(bwf.time_reference, info.sample_rate, rate));
+            if let Some(MediaIdentity::BroadcastWave(id)) = identity
+                && info.bwf.as_ref().and_then(|b| b.umid.as_deref()) != Some(id)
+            {
+                return Err(fail(&other));
+            }
+            let metadata = super::import::metadata(info, rate);
             let samples = info.frames.saturating_mul(u64::from(info.channels));
             if !whole
                 && info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
                 && info.sample_rate == rate
                 && samples >= threshold
                 && dec.length_known()
+                && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
                 && info.codec == craft_audio::CodecId::Pcm
             {
-                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, None, dec)
+                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec)
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
                 return Ok(Loaded { audio, digest, metadata });
@@ -254,8 +260,8 @@ pub(crate) fn load(path: &Path, identity: &MediaIdentity, expected: Option<[u8; 
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the
 /// one the session used.
-pub(crate) fn load_source(src: &Source, identity: &MediaIdentity, path: &Path, rate: u32, whole: bool) -> Result<Loaded> {
-    let loaded = load(path, identity, src.reference.digest, rate, whole)?;
+pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, whole: bool) -> Result<Loaded> {
+    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, whole)?;
     let same_length = src.sample_rate != rate || soundcraft_mix::source_frames(&loaded.audio) as u64 == src.frames;
     if !same_length || loaded.audio.buffer.num_channels() != src.channels {
         return Err(error(format!("{}: its length or channels differ from the session's", path.display())));
@@ -351,7 +357,7 @@ impl Refresh {
                 .or_insert_with(|| {
                     finder
                         .find(identity, src.reference.digest)
-                        .and_then(|(path, _)| load_source(&src, identity, &path, self.rate, whole).map(|l| (path, l.audio)))
+                        .and_then(|(path, _)| load_source(&src, &path, self.rate, whole).map(|l| (path, l.audio)))
                         .map_err(|err| err.to_string())
                 })
                 .clone();

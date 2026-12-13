@@ -179,6 +179,61 @@ fn a_moved_wave_is_found_and_the_file_at_its_old_path_is_not_taken_for_it() {
 }
 
 #[test]
+fn an_ordinary_link_rejects_a_different_take_at_the_saved_path() {
+    let (_tmp, dir) = scratch();
+    let path = dir.join("take.wav");
+    let media = folder(&dir, "Media");
+    let session = dir.join("mix.scraft");
+    let original = wave(None, 0.375);
+    fs::write(&path, &original).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    link(&mut e, &path);
+    run(&mut e, "session.save", json!({"path": session}));
+
+    let mut opened = engine(&dir, &[&media]);
+    assert_eq!(run(&mut opened, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(render(&opened), render(&e));
+    assert!(opened.session().sources[0].media_identity.is_none());
+
+    // Even an exact copy in a Media Folder cannot authorize relocating an unidentified link.
+    fs::write(media.join("take.wav"), &original).unwrap();
+    fs::write(&path, wave(None, -0.5)).unwrap();
+    let mut changed = engine(&dir, &[&media]);
+    let missing = run(&mut changed, "session.open", json!({"path": session}))["missing"].to_string();
+    assert!(missing.contains("take.wav") && missing.contains("changed"), "{missing}");
+    assert!(!online(&changed));
+    assert!(location(&changed.session().sources[0]).is_err());
+    run(&mut changed, "session.save", json!({}));
+    assert!(!dir.join("Audio Files").exists());
+    assert!(!dir.join("index.sqlite").exists());
+    assert_eq!(fs::read(&path).unwrap(), wave(None, -0.5));
+    fs::write(&path, original).unwrap();
+    assert_eq!(run(&mut changed, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(render(&changed), render(&e));
+}
+
+#[test]
+fn an_old_link_without_a_digest_does_not_validate_another_link_at_the_same_path() {
+    let (_tmp, dir) = scratch();
+    let path = dir.join("take.wav");
+    let session = dir.join("mix.scraft");
+    fs::write(&path, wave(Some([5; 16]), 0.25)).unwrap();
+    let mut e = Engine::default();
+    link(&mut e, &path);
+    link(&mut e, &path);
+    assert!(e.session().sources[1].media_identity.is_none(), "outside Media Folders");
+    e.session_mut().sources[0].reference.digest = None;
+    run(&mut e, "session.save", json!({"path": session}));
+    fs::write(&path, wave(Some([5; 16]), -0.5)).unwrap();
+    let mut opened = Engine::default();
+    let result = run(&mut opened, "session.open", json!({"path": session}));
+    let s = opened.session();
+    assert!(s.pool.contains(s.sources[0].id), "a legacy link still opens by path");
+    assert!(!s.pool.contains(s.sources[1].id), "cached path-only audio must not satisfy a verified link");
+    assert_eq!(result["missing"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn a_linked_file_stays_where_it_is_when_its_session_is_saved_copied_or_imported() {
     let (_tmp, dir) = scratch();
     let path = dir.join("external.wav");

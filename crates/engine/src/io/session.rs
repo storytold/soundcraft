@@ -110,7 +110,7 @@ pub(crate) struct SourceReader {
     files: DecodedFiles,
     #[cfg(any(unix, windows))]
     finder: super::managed::Finder,
-    /// The identified recordings read so far, by the path and digest saved for them.
+    /// The verified recordings read so far, by the path and digest saved for them.
     #[cfg(any(unix, windows))]
     recordings: std::collections::HashMap<(String, Option<[u8; 32]>), Vec<(Source, Found)>>,
 }
@@ -146,7 +146,7 @@ impl SourceReader {
     fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
         let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
         #[cfg(any(unix, windows))]
-        if let Some(identity) = src.media_identity.clone() {
+        if src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some()) {
             let key = (src.path.clone(), src.reference.digest);
             let same = |x: &Source| {
                 x.media_identity == src.media_identity && (x.frames, x.channels, x.sample_rate) == (src.frames, src.channels, src.sample_rate)
@@ -154,38 +154,33 @@ impl SourceReader {
             if let Some((_, found)) = self.recordings.get(&key).and_then(|r| r.iter().find(|(x, _)| same(x))) {
                 return found.clone();
             }
-            let found = self.find_recording(src, &identity, saved, whole);
+            let found = self.find_recording(src, saved, whole);
             self.recordings.entry(key).or_default().push((src.clone(), found.clone()));
             return found;
         }
+        // Legacy external links without either a digest or an ID still open by path.
         let path = saved?;
         let audio = decode_file(&mut self.files, &path, self.rate, whole)?;
         Ok((path, audio))
     }
 
-    /// A recording is played from where it was saved while it is there, and from the Media Folders
-    /// when it isn't.
+    /// Only an embedded identity allows searching Media Folders after the saved path fails.
     #[cfg(any(unix, windows))]
-    fn find_recording(
-        &mut self,
-        src: &Source,
-        identity: &soundcraft_model::MediaIdentity,
-        saved: std::result::Result<PathBuf, String>,
-        whole: bool,
-    ) -> Found {
+    fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, whole: bool) -> Found {
         use super::managed::load_source;
         let why = match saved {
-            Ok(path) => match load_source(src, identity, &path, self.rate, whole) {
+            Ok(path) => match load_source(src, &path, self.rate, whole) {
                 Ok(loaded) => return Ok((path, loaded.audio)),
                 Err(err) => err.to_string(),
             },
             Err(why) => why,
         };
+        let Some(identity) = &src.media_identity else { return Err(why) };
         if !self.finder.enabled() {
             return Err(why);
         }
         let (path, _) = self.finder.find(identity, src.reference.digest).map_err(|err| format!("{why}; {err}"))?;
-        let loaded = load_source(src, identity, &path, self.rate, whole).map_err(|err| format!("{why}; {err}"))?;
+        let loaded = load_source(src, &path, self.rate, whole).map_err(|err| format!("{why}; {err}"))?;
         Ok((path, loaded.audio))
     }
 }
