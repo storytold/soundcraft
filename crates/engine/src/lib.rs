@@ -303,10 +303,11 @@ impl Engine {
         self.plugin_marks.dir()
     }
 
-    /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine. A window
-    /// that shows the catalog reads it again when this moves, whoever ran the command: a panel, a script or an agent.
+    /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine, and the
+    /// hosts' scans, wherever they were started (the quick menu scans a host directly). A window that shows the
+    /// catalog reads it again when this moves, whoever made the change: a panel, a script or an agent.
     pub fn plugin_changes(&self) -> u64 {
-        self.plugin_marks.changes()
+        self.plugin_marks.changes().wrapping_add(soundcraft_clap_host::generation()).wrapping_add(soundcraft_vst3_host::generation())
     }
 
     /// Hands over audio [`io::decode_import`] made off the UI thread: the next `file.import_audio`

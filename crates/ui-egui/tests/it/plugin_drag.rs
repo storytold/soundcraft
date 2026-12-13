@@ -352,3 +352,16 @@ fn a_format_switched_off_leaves_the_quick_menu_until_switched_on() {
     let names = insert_menu(&mut h);
     assert!(names.iter().any(|l| l == "Fixture Gain"), "switched on again, the favorite is back: {names:?}");
 }
+
+/// The keyboard opens a slot's quick menu: Shift+F10 on the focused slot, as a right-click does.
+#[test]
+fn shift_f10_on_a_focused_slot_opens_its_quick_menu() {
+    let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
+    h.get_by_label("Insert A for Voice").focus();
+    h.run_steps(2);
+    assert!(h.query_by_label("CLAP").is_none(), "closed until asked");
+    h.event(Event::Key { key: egui::Key::F10, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::SHIFT });
+    h.run_steps(3);
+    assert!(h.query_by_label("CLAP").is_some(), "the quick menu is open");
+    assert!(!h.state().ui.show_plugin_slot, "and the Slot panel isn't");
+}

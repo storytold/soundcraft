@@ -97,8 +97,9 @@ impl HostLists {
         })
     }
 
-    fn read() -> Self {
-        let au = if cfg!(target_os = "macos") {
+    /// The hosts' lists; Audio Units only while `au_on` (listing them reads the system's component list).
+    fn read(au_on: bool) -> Self {
+        let au = if cfg!(target_os = "macos") && au_on {
             soundcraft_au_host::scan()
                 .into_iter()
                 .map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor, instrument: d.is_instrument, format: "AU" })
@@ -136,7 +137,8 @@ impl MenuMarks {
             }
             None => {
                 let _ = app.engine.execute("plugins.list", &json!({}));
-                let h = std::sync::Arc::new(HostLists::read());
+                let au_on = app.engine.plugin_marks().format_on(soundcraft_engine::plugin_catalog::Format::Au);
+                let h = std::sync::Arc::new(HostLists::read(au_on));
                 ui.data_mut(|d| d.insert_temp(key, h.clone()));
                 h
             }

@@ -85,6 +85,8 @@ pub struct SlotPanel {
     item_focused: bool,
     /// The last result or warning, read out by the live region.
     pub note: String,
+    /// View settings this run couldn't save: the run-only warning stays until each is saved.
+    unsaved: BTreeSet<String>,
     /// Aimed at a slot while docked behind another tab: the dock brings it to the front, in the window the click
     /// came from (`Some(Some(window))`), or the first that has the panel (`Some(None)`, a command with no pointer).
     pub(crate) reveal: Option<Option<egui::ViewportId>>,
@@ -616,18 +618,24 @@ fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
     pointer(&resp, i, None, Some(star), cx.asks);
 }
 
-/// Insert and Full browser.
-fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
+/// The selection Insert puts in: only one the results still show (the plugin, and its preset line when one is
+/// picked). A search that no longer matches it, a preset gone, or its group folded shut leaves nothing for Insert.
+fn insertable(app: &SoundApp) -> Option<usize> {
     let s = &app.plugin_slot;
     let b = &app.plugin_browser;
-    // Only a selection the results still list (the plugin, and its preset line when one is picked): a search that no
-    // longer matches it, or a preset gone, leaves nothing for Insert to put in.
     let listed = s.selected.as_ref().is_some_and(|id| {
         sections(s, &b.plugins, &b.recent, &b.presets)
             .iter()
+            .filter(|g| !s.folded.contains(&g.title))
             .any(|g| g.items.iter().any(|(i, matched)| &b.plugins[*i].id == id && s.selected_preset.as_ref().is_none_or(|n| matched.contains(n))))
     });
-    let picked = s.selected.as_ref().filter(|_| listed).and_then(|id| b.plugins.iter().position(|p| &p.id == id));
+    s.selected.as_ref().filter(|_| listed).and_then(|id| b.plugins.iter().position(|p| &p.id == id))
+}
+
+/// Insert and Full browser.
+fn buttons(app: &SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
+    let s = &app.plugin_slot;
+    let picked = insertable(app);
     ui.horizontal_centered(|ui| {
         let full = egui::Button::new(crate::localization::text("Full browser")).min_size(vec2(0.0, 32.0));
         let full_w = 110.0;
@@ -728,13 +736,18 @@ fn act(app: &mut SoundApp, ask: Ask) {
 fn remember(app: &mut SoundApp, setting: &str, value: &str) {
     let unsaved = crate::localization::text("This view is kept for this run only.");
     match app.run("plugins.set_view", json!({"setting": setting, "value": value})) {
-        // Saved now: an earlier "kept for this run only" no longer holds (any other note stays).
+        // Saved now: an earlier "kept for this run only" no longer holds once every setting it was about is saved
+        // (any other note stays).
         Ok(v) if v["saved"] == true => {
-            if app.plugin_slot.note == unsaved {
+            app.plugin_slot.unsaved.remove(setting);
+            if app.plugin_slot.unsaved.is_empty() && app.plugin_slot.note == unsaved {
                 app.plugin_slot.note.clear();
             }
         }
-        Ok(_) => app.plugin_slot.note = unsaved.to_string(),
+        Ok(_) => {
+            app.plugin_slot.unsaved.insert(setting.to_string());
+            app.plugin_slot.note = unsaved.to_string();
+        }
         Err(e) => app.plugin_slot.note = crate::localization::error_text(&e),
     }
 }
@@ -779,6 +792,44 @@ mod tests {
         super::remember(&mut app, "slot_view", "list");
         assert_eq!(app.plugin_slot.note, "Some other message", "an unrelated note stays");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One view setting that couldn't be saved keeps the run-only warning when another is saved after it.
+    #[test]
+    fn the_run_only_warning_stays_while_another_view_setting_is_unsaved() {
+        let base = std::env::temp_dir().join(format!("sc-slot-view-two-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a-file"), b"").unwrap();
+        let mut engine = soundcraft_engine::Engine::default();
+        // A settings folder that can't be made: its path runs through a file.
+        engine.set_settings_dir(&base.join("a-file").join("settings"));
+        let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
+        super::remember(&mut app, "slot_group", "maker");
+        let warning = app.plugin_slot.note.clone();
+        assert!(!warning.is_empty(), "the failed save is announced");
+        app.engine.set_settings_dir(&base.join("settings"));
+        super::remember(&mut app, "slot_view", "grid");
+        assert_eq!(app.plugin_slot.note, warning, "the grouping is still kept for this run only");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// A selection inside a folded group isn't shown, so Insert doesn't take it until the group opens again.
+    #[test]
+    fn insert_waits_while_the_selections_group_is_folded() {
+        use serde_json::json;
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.plugin_slot.slot = Some((soundcraft_model::TrackId(t), 0));
+        app.plugin_browser.stale = true;
+        crate::plugin_browser::refresh(&mut app);
+        let b = &app.plugin_browser;
+        let groups = super::sections(&app.plugin_slot, &b.plugins, &b.recent, &b.presets);
+        let (title, first) = groups.iter().find_map(|g| g.items.first().map(|(i, _)| (g.title.clone(), *i))).unwrap();
+        app.plugin_slot.selected = Some(app.plugin_browser.plugins[first].id.clone());
+        assert_eq!(super::insertable(&app), Some(first), "shown, so Insert takes it");
+        app.plugin_slot.folded.insert(title);
+        assert_eq!(super::insertable(&app), None, "folded away, Insert waits");
     }
 
     #[test]
