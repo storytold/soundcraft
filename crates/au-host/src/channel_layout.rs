@@ -7,6 +7,11 @@ pub(crate) const TAG_MONO: u32 = (100 << 16) | 1;
 /// `kAudioChannelLayoutTag_Stereo`: `(101 << 16) | 2`.
 pub(crate) const TAG_STEREO: u32 = (101 << 16) | 2;
 
+/// `kAudioChannelLayoutTag_UseChannelDescriptions`: the channels are the descriptions.
+const TAG_USE_DESCRIPTIONS: u32 = 0;
+/// `kAudioChannelLayoutTag_UseChannelBitmap`: the channels are the bitmap's set bits.
+const TAG_USE_BITMAP: u32 = 1 << 16;
+
 /// `AudioChannelDescription`.
 #[repr(C)]
 #[derive(Clone, Copy, Default)]
@@ -33,6 +38,57 @@ impl AudioChannelLayout {
     /// A layout named by `tag`, with no channel descriptions.
     pub(crate) fn from_tag(tag: u32) -> AudioChannelLayout {
         AudioChannelLayout { tag, ..AudioChannelLayout::default() }
+    }
+}
+
+/// A bus's channel layout as the unit reports it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BusLayout {
+    /// The unit has no layout property on the bus (`kAudioUnitErr_InvalidProperty`).
+    NotTaken,
+    /// The property is there but holds no layout (size 0).
+    Empty,
+    /// A layout: its tag and how many channels it describes.
+    Layout { tag: u32, channels: u32 },
+}
+
+/// `kAudioUnitErr_InvalidProperty`: the unit has no such property on the bus.
+pub(crate) const ERR_INVALID_PROPERTY: i32 = -10879;
+/// `kAudio_ParamError`, for a reply too short to be a layout.
+const ERR_PARAM: i32 = -50;
+
+impl BusLayout {
+    /// The layout a header (tag, bitmap, number of descriptions) describes. A named tag
+    /// carries its channel count in its low 16 bits.
+    fn from_header(tag: u32, bitmap: u32, number_descriptions: u32) -> BusLayout {
+        let channels = match tag {
+            TAG_USE_DESCRIPTIONS => number_descriptions,
+            TAG_USE_BITMAP => bitmap.count_ones(),
+            _ => tag & 0xFFFF,
+        };
+        BusLayout::Layout { tag, channels }
+    }
+
+    /// A bus's layout from the unit's answers: `info` is the status and size it gave when
+    /// asked about the property, and `read` fills a buffer of whole words with it, giving the
+    /// status and the bytes it wrote. A read that fails is `Err` with its status, never taken
+    /// for a missing layout.
+    pub(crate) fn read(info: (i32, u32), read: impl FnOnce(&mut [u32]) -> (i32, u32)) -> Result<BusLayout, i32> {
+        let size = match info {
+            (ERR_INVALID_PROPERTY, _) => return Ok(BusLayout::NotTaken),
+            (0, 0) => return Ok(BusLayout::Empty),
+            (0, size) => size as usize,
+            (st, _) => return Err(st),
+        };
+        // Whole words, so the header fields are aligned; a layout is at least its header.
+        let mut buf = vec![0u32; size.max(TAG_LAYOUT_SIZE).div_ceil(4)];
+        let reply = read(&mut buf);
+        match (reply, buf.as_slice()) {
+            ((0, 0), _) => Ok(BusLayout::Empty),
+            ((0, got), &[tag, bitmap, descriptions, ..]) if got as usize >= TAG_LAYOUT_SIZE => Ok(BusLayout::from_header(tag, bitmap, descriptions)),
+            ((0, _), _) => Err(ERR_PARAM),
+            ((st, _), _) => Err(st),
+        }
     }
 }
 
@@ -64,5 +120,33 @@ mod tests {
         assert_eq!(tag_for(0), None);
         assert_eq!(tag_for(6), None, "the strip's speaker arrangement isn't known here");
         assert_eq!(AudioChannelLayout::from_tag(TAG_STEREO).number_descriptions, 0);
+    }
+
+    #[test]
+    fn a_layout_counts_its_channels_however_it_names_them() {
+        let channels = |tag, bitmap, n| match BusLayout::from_header(tag, bitmap, n) {
+            BusLayout::Layout { channels, .. } => channels,
+            other => panic!("{other:?} is not a layout"),
+        };
+        assert_eq!(channels(TAG_STEREO, 0, 0), 2);
+        assert_eq!(channels(TAG_USE_DESCRIPTIONS, 0, 4), 4, "by its descriptions");
+        assert_eq!(channels(TAG_USE_BITMAP, 0b1011, 0), 3, "by its bitmap");
+    }
+
+    #[test]
+    fn a_failed_read_is_never_a_missing_layout() {
+        let unread = |_: &mut [u32]| -> (i32, u32) { panic!("nothing to read") };
+        assert_eq!(BusLayout::read((ERR_INVALID_PROPERTY, 0), unread), Ok(BusLayout::NotTaken));
+        assert_eq!(BusLayout::read((0, 0), unread), Ok(BusLayout::Empty));
+        assert_eq!(BusLayout::read((-10851, 0), unread), Err(-10851), "asking about it failed");
+        // Stereo by two channel descriptions: 52 bytes, more than a tag layout.
+        let described = |buf: &mut [u32]| {
+            assert!(buf.len() * 4 >= 52, "room for the whole layout");
+            buf[2] = 2;
+            (0, 52)
+        };
+        assert_eq!(BusLayout::read((0, 52), described), Ok(BusLayout::Layout { tag: TAG_USE_DESCRIPTIONS, channels: 2 }));
+        assert_eq!(BusLayout::read((0, 52), |_| (-10851, 0)), Err(-10851), "reading it failed");
+        assert!(BusLayout::read((0, 52), |_| (0, 4)).is_err(), "shorter than a layout's header");
     }
 }

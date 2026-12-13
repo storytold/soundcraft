@@ -6,7 +6,7 @@
 //! host callbacks read are leaked `Box`es freed only after the unit is disposed, and output buffers
 //! are re-pointed before each render.
 
-use crate::channel_layout::{self, AudioChannelLayout, TAG_LAYOUT_SIZE};
+use crate::channel_layout::{self, AudioChannelLayout, BusLayout, TAG_LAYOUT_SIZE};
 use soundcraft_dsp::Transport;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -653,19 +653,21 @@ impl Instance {
                 *t = ch;
             }
             // A layout from an earlier try or configure would not match a wider format.
-            self.clear_channel_layout(SCOPE_OUTPUT);
-            if self.has_input {
-                self.clear_channel_layout(SCOPE_INPUT);
-            }
+            let cleared_o = self.clear_channel_layout(SCOPE_OUTPUT);
+            let cleared_i = if self.has_input { self.clear_channel_layout(SCOPE_INPUT) } else { Ok(()) };
             let o = self.format(SCOPE_OUTPUT, sample_rate, ch);
             let i = if self.has_input { self.format(SCOPE_INPUT, sample_rate, ch) } else { 0 };
             if o != 0 || i != 0 {
                 last = if o != 0 { o } else { i };
                 continue;
             }
-            self.set_channel_layout(SCOPE_OUTPUT, ch);
-            if self.has_input {
-                self.set_channel_layout(SCOPE_INPUT, ch);
+            let o = self.settle_channel_layout(SCOPE_OUTPUT, ch, cleared_o);
+            let i = if self.has_input { self.settle_channel_layout(SCOPE_INPUT, ch, cleared_i) } else { Ok(()) };
+            if let Err(st) = o.and(i) {
+                // No speaker order is made up for it: the next, narrower format is tried.
+                log::debug!("au: the unit keeps a channel layout that doesn't fit {ch} channels ({st})");
+                last = st;
+                continue;
             }
             // SAFETY: the unit is live and uninitialized.
             let st = unsafe { AudioUnitInitialize(self.unit) };
@@ -690,11 +692,14 @@ impl Instance {
         Ok(ch)
     }
 
+    /// `kAudioUnitErr_PropertyNotWritable`: the unit's layout is its own and can't be changed.
+    const ERR_PROPERTY_NOT_WRITABLE: OSStatus = -10865;
+
     /// Tells the unit what the `channels` channels of a bus are (mono, stereo), so it doesn't
-    /// have to guess (some show the layout in their view). Units that take no layout refuse it,
-    /// which is fine; other refusals are only logged.
-    fn set_channel_layout(&self, scope: u32, channels: usize) {
-        let Some(tag) = channel_layout::tag_for(channels) else { return };
+    /// have to guess (some show the layout in their view). True when the unit took it. Units
+    /// that take no layout refuse it, which is fine; other refusals are only logged.
+    fn set_channel_layout(&self, scope: u32, channels: usize) -> bool {
+        let Some(tag) = channel_layout::tag_for(channels) else { return false };
         let layout = AudioChannelLayout::from_tag(tag);
         // SAFETY: `layout` is a live `AudioChannelLayout`, the property's type, and a layout
         // named by its tag is its first `TAG_LAYOUT_SIZE` bytes; the unit copies them.
@@ -709,46 +714,61 @@ impl Instance {
             )
         };
         Self::log_layout_refusal("set", scope, st);
+        st == 0
     }
 
     /// Removes the bus's channel layout, so the unit goes back to assuming one from the channel
-    /// count. A null value of size 0 is how a property is cleared.
-    fn clear_channel_layout(&self, scope: u32) {
+    /// count. A null value of size 0 is how a property is cleared. `Err` is the unit refusing
+    /// (some buses refuse to clear a layout they require); a unit that takes no layout, or
+    /// whose layout is its own and read-only, has none of ours to clear.
+    fn clear_channel_layout(&self, scope: u32) -> Result<(), OSStatus> {
         // SAFETY: a null pointer with size 0 asks the unit to clear the property; it reads nothing.
         let st = unsafe { AudioUnitSetProperty(self.unit, PROP_AUDIO_CHANNEL_LAYOUT, scope, 0, ptr::null(), 0) };
         Self::log_layout_refusal("clear", scope, st);
+        match st {
+            0 | channel_layout::ERR_INVALID_PROPERTY | Self::ERR_PROPERTY_NOT_WRITABLE => Ok(()),
+            _ => Err(st),
+        }
     }
 
-    /// Logs a channel layout the unit refused, unless it takes no layout at all
-    /// (`kAudioUnitErr_InvalidProperty`, `kAudioUnitErr_PropertyNotWritable`), which is fine: it
-    /// then assumes one from the channel count.
+    /// Gives the bus the layout for `channels` channels, after the format, and makes sure no
+    /// layout that doesn't fit them is left: `cleared` is how clearing the bus went. When the
+    /// clear was refused and no layout of ours replaced the old one, the layout the unit now
+    /// reports must be absent or have `channels` channels; otherwise (or if it can't be read)
+    /// this returns the refusal, so the format isn't used under a stale layout.
+    fn settle_channel_layout(&self, scope: u32, channels: usize, cleared: Result<(), OSStatus>) -> Result<(), OSStatus> {
+        let set = self.set_channel_layout(scope, channels);
+        let Err(refused) = cleared else { return Ok(()) };
+        if set {
+            return Ok(());
+        }
+        match self.channel_layout(scope) {
+            Ok(BusLayout::NotTaken | BusLayout::Empty) => Ok(()),
+            Ok(BusLayout::Layout { channels: n, .. }) if n as usize == channels => Ok(()),
+            _ => Err(refused),
+        }
+    }
+
+    /// Logs a channel layout the unit refused, unless it takes no layout at all or its layout
+    /// is read-only, which is fine: it then assumes one from the channel count.
     fn log_layout_refusal(what: &str, scope: u32, st: OSStatus) {
-        const ERR_INVALID_PROPERTY: OSStatus = -10879;
-        const ERR_PROPERTY_NOT_WRITABLE: OSStatus = -10865;
-        if st != 0 && st != ERR_INVALID_PROPERTY && st != ERR_PROPERTY_NOT_WRITABLE {
+        if st != 0 && st != channel_layout::ERR_INVALID_PROPERTY && st != Self::ERR_PROPERTY_NOT_WRITABLE {
             log::debug!("au: channel layout {what} refused on scope {scope} ({st})");
         }
     }
 
-    /// The bus's channel layout tag as the unit reports it: `Ok(None)` when it has no readable
-    /// layout, `Err` when it has one that can't be read.
-    #[cfg(test)]
-    fn channel_layout(&self, scope: u32) -> Result<Option<u32>, OSStatus> {
+    /// The bus's channel layout as the unit reports it. `Err` is a read that failed; a bus
+    /// with no layout is `Ok(NotTaken)` or `Ok(Empty)`, never an error.
+    fn channel_layout(&self, scope: u32) -> Result<BusLayout, OSStatus> {
         let (mut size, mut writable) = (0u32, 0u8);
         // SAFETY: `size` and `writable` are locals of the documented types.
         let st = unsafe { AudioUnitGetPropertyInfo(self.unit, PROP_AUDIO_CHANNEL_LAYOUT, scope, 0, &mut size, &mut writable) };
-        if st != 0 {
-            return Ok(None);
-        }
-        // Whole `u32`s, so the tag at the start is aligned; a layout is at least its header.
-        let mut buf = vec![0u32; (size as usize).max(TAG_LAYOUT_SIZE).div_ceil(4)];
-        let mut got = (buf.len() * 4) as u32;
-        // SAFETY: `buf` has room for `got` bytes, at least the size the unit reported.
-        let st = unsafe { AudioUnitGetProperty(self.unit, PROP_AUDIO_CHANNEL_LAYOUT, scope, 0, buf.as_mut_ptr().cast(), &mut got) };
-        if st != 0 {
-            return Err(st);
-        }
-        Ok(buf.first().copied())
+        BusLayout::read((st, size), |buf| {
+            let mut got = std::mem::size_of_val(buf) as u32;
+            // SAFETY: `buf` has room for `got` bytes, at least the size the unit reported.
+            let st = unsafe { AudioUnitGetProperty(self.unit, PROP_AUDIO_CHANNEL_LAYOUT, scope, 0, buf.as_mut_ptr().cast(), &mut got) };
+            (st, got)
+        })
     }
 
     pub fn is_ready(&self) -> bool {
@@ -1078,26 +1098,51 @@ mod tests {
 
     /// The system's units take the layout or refuse the property; either way they initialize.
     /// The delay refuses it; the matrix reverb takes it on both buses and follows the format.
+    /// Every read must succeed. A check that can't run, because a unit is missing or refuses a
+    /// format, is printed as unverified, and with `SOUNDCRAFT_AU_REQUIRE_EVIDENCE` set it fails
+    /// the test, so a run on a Mac can show that every check ran.
     #[test]
     fn system_units_configure_with_a_channel_layout() {
-        use channel_layout::{TAG_MONO, TAG_STEREO};
+        use channel_layout::{BusLayout::*, TAG_MONO, TAG_STEREO};
         let unit = |sub: &[u8; 4]| Instance::new(u32::from_be_bytes(*b"aufx"), u32::from_be_bytes(*sub), u32::from_be_bytes(*b"appl"), true).ok();
         let both = |u: &Instance| (u.channel_layout(SCOPE_INPUT), u.channel_layout(SCOPE_OUTPUT));
-        if let Some(mut delay) = unit(b"dely") {
-            assert_eq!(delay.configure(48_000.0, 512, 2), Ok(2), "a refused layout is not an error");
-            assert_eq!(both(&delay), (Ok(None), Ok(None)));
-        }
-        if let Some(mut reverb) = unit(b"mrev") {
-            assert_eq!(reverb.configure(48_000.0, 512, 2), Ok(2));
-            assert_eq!(both(&reverb), (Ok(Some(TAG_STEREO)), Ok(Some(TAG_STEREO))));
-            match reverb.configure(48_000.0, 512, 4).expect("reconfigures") {
-                4 => assert_ne!(reverb.channel_layout(SCOPE_OUTPUT), Ok(Some(TAG_STEREO)), "the stereo layout from before is cleared"),
-                ch => eprintln!("the reverb refused 4 channels ({ch} ch); clearing not checked"),
+        let (mono, stereo) = (Ok(Layout { tag: TAG_MONO, channels: 1 }), Ok(Layout { tag: TAG_STEREO, channels: 2 }));
+        let mut unverified = Vec::new();
+        match unit(b"dely") {
+            Some(mut delay) => {
+                assert_eq!(delay.configure(48_000.0, 512, 2), Ok(2), "a refused layout is not an error");
+                let (input, output) = both(&delay);
+                for (bus, got) in [("input", input), ("output", output)] {
+                    assert!(matches!(got, Ok(NotTaken | Empty)), "the delay's {bus} bus reports no layout, not {got:?}");
+                }
             }
-            match reverb.configure(48_000.0, 512, 1).expect("reconfigures") {
-                1 => assert_eq!(both(&reverb), (Ok(Some(TAG_MONO)), Ok(Some(TAG_MONO)))),
-                ch => eprintln!("the reverb refused mono ({ch} ch); mono layout not checked"),
-            }
+            None => unverified.push("the delay is missing: a refused layout".to_owned()),
         }
+        match unit(b"mrev") {
+            Some(mut reverb) => {
+                assert_eq!(reverb.configure(48_000.0, 512, 2), Ok(2));
+                assert_eq!(both(&reverb), (stereo, stereo));
+                match reverb.configure(48_000.0, 512, 4).expect("reconfigures") {
+                    4 => {
+                        let (input, output) = both(&reverb);
+                        for (bus, got) in [("input", input), ("output", output)] {
+                            let fits = matches!(got, Ok(NotTaken | Empty | Layout { channels: 4, .. }));
+                            assert!(fits, "no stereo layout is left on the {bus} bus at 4 channels, but it reports {got:?}");
+                        }
+                    }
+                    ch => unverified.push(format!("the reverb took {ch} channels, not 4: the clearing")),
+                }
+                match reverb.configure(48_000.0, 512, 1).expect("reconfigures") {
+                    1 => assert_eq!(both(&reverb), (mono, mono)),
+                    ch => unverified.push(format!("the reverb took {ch} channels, not 1: the mono layout")),
+                }
+            }
+            None => unverified.push("the reverb is missing: every layout check on it".to_owned()),
+        }
+        for what in &unverified {
+            eprintln!("unverified: {what}");
+        }
+        let strict = std::env::var_os("SOUNDCRAFT_AU_REQUIRE_EVIDENCE").is_some();
+        assert!(!strict || unverified.is_empty(), "SOUNDCRAFT_AU_REQUIRE_EVIDENCE is set and checks were left unverified: {unverified:?}");
     }
 }
