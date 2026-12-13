@@ -43,6 +43,8 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                    // Note indices belong to the sequence before the step: they could now name other notes.
+                    self.midi.selected.clear();
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);

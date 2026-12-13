@@ -53,6 +53,17 @@ fn replacing_the_session_drops_the_midi_note_selection() {
 }
 
 #[test]
+fn undo_and_redo_drop_the_midi_note_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("track.new", json!({"kind": "instrument", "format": "stereo", "name": "Keys"})).unwrap();
+    for command in ["edit.undo", "edit.redo"] {
+        app.midi.selected = vec![0, 1];
+        app.run(command, json!({})).unwrap();
+        assert!(app.midi.selected.is_empty(), "{command}");
+    }
+}
+
+#[test]
 fn new_session_cancels_play_queued_before_the_next_frame() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("transport.play", json!({})).unwrap();

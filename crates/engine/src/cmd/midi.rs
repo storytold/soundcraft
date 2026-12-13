@@ -145,10 +145,17 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     seq.sort();
     // Where the moved notes (or their copies) ended up after sorting, so the editor can keep them selected.
+    // The sort is stable and the copies were appended, so a copy sorts after any note already equal
+    // to it: look for copies from the end, or an equal note that was there before would be taken.
     let mut taken = vec![false; seq.notes.len()];
     let mut indices = Vec::with_capacity(moved.len());
     for m in &moved {
-        if let Some(j) = seq.notes.iter().enumerate().position(|(j, n)| !taken[j] && n == m) {
+        let found = if copy {
+            seq.notes.iter().enumerate().rposition(|(j, n)| !taken[j] && n == m)
+        } else {
+            seq.notes.iter().enumerate().position(|(j, n)| !taken[j] && n == m)
+        };
+        if let Some(j) = found {
             taken[j] = true;
             indices.push(j);
         }
@@ -264,6 +271,22 @@ mod tests {
         }
         assert!(e.undo(), "one undo step");
         assert_eq!(notes(&e), originals);
+    }
+
+    #[test]
+    fn notes_move_with_copy_reports_the_copies_not_an_equal_note_already_there() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        // The note at 480 equals the copy of the first note moved by 480.
+        for (pitch, start) in [(60, 0), (64, 0), (60, 480)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start})).unwrap();
+        }
+        let r = e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1], "ticks": 480, "copy": true})).unwrap();
+        let copies: Vec<usize> = serde_json::from_value(r["indices"].clone()).unwrap();
+        // The sorted notes are (0,60) (0,64) (480,60) and then the copies; index 2 is the note that was there.
+        assert_eq!(copies.len(), 2);
+        assert!(!copies.contains(&2), "the note that was already there is not reported as a copy: {copies:?}");
     }
 
     #[test]
