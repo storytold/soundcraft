@@ -37,7 +37,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
                     }
                     if resp.clicked() {
-                        let _ = app.run(cmd, json!({}));
+                        let _ = if cmd == "transport.record" { app.record_from_window() } else { app.run(cmd, json!({})) };
                     }
                 }
                 if flags.contains("view.transport.output_meters") {

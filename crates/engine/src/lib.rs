@@ -237,6 +237,11 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// What a record pass does with a take that would change an edit-locked clip, as the last
+    /// `transport.record` said.
+    pub over_edit_locked: io::OverEditLocked,
+    /// What placing the last record pass's takes did about locked clips, and the takes it held.
+    pub locked_takes: io::LockedTakes,
 }
 
 impl Default for Engine {
@@ -278,6 +283,8 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
+            over_edit_locked: io::OverEditLocked::default(),
+            locked_takes: io::LockedTakes::default(),
         }
     }
 
@@ -344,6 +351,8 @@ impl Engine {
         self.undo.clear();
         self.redo.clear();
         self.last_selection = None;
+        // The held takes belong to the old session's tracks.
+        self.locked_takes = io::LockedTakes::default();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
     }
@@ -399,6 +408,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
+        self.locked_takes.follow_history(&cur, &self.doc, true);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -411,6 +421,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
+        self.locked_takes.follow_history(&cur, &self.doc, false);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;

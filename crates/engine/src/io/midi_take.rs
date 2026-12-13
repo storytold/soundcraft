@@ -265,7 +265,8 @@ pub const MAX_MIDI_TAKE_EVENTS: usize = 1 << 20;
 /// MIDI and instrument track that is record-enabled now, each taking the events of its MIDI input
 /// (device and channel). `devices` names the devices by [`MidiTakeEvent::device`]. A track that
 /// received nothing gets no clip. One undo step ("Record"); with `same_pass` the clips join the
-/// step the audio takes of this pass already made. The result says where input was dropped
+/// step the audio takes of this pass already made. A take over a locked clip is placed or held
+/// as the audio takes are (see [`super::OverEditLocked`]). The result says where input was dropped
 /// during the pass.
 pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], same_pass: bool) -> MidiTake {
     let inputs = midi_record_inputs(e);
@@ -314,12 +315,14 @@ pub fn add_midi_recording_from(
             .filter(|(_, _, seq)| !seq.notes.is_empty() || !seq.ctrls.is_empty())
             .collect()
     };
+    let mut report = std::mem::take(&mut e.locked_takes);
+    let mut locks = super::TakesOverLocked { over: e.over_edit_locked, report: &mut report };
     for (tid, name, seq) in takes {
         let s = e.session_mut();
         let cid = s.new_clip_id();
-        crate::edit::place_clip(s, tid, Clip::midi(cid, name, range.start, range.len(), seq));
-        out.clips.push(cid);
+        out.clips.extend(super::place_take_clips(s, tid, vec![Clip::midi(cid, name, range.start, range.len(), seq)], &mut locks));
     }
+    e.locked_takes = report;
     if !out.clips.is_empty() && !same_pass {
         e.push_undo("Record", before);
     }

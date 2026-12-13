@@ -621,7 +621,7 @@ fn transport(app: &mut SoundApp, ui: &mut Ui) {
                     egui::Tooltip::always_open(ui.ctx().clone(), resp.layer_id, resp.id, below).show(|ui| ui.label(why));
                 }
                 if resp.clicked() {
-                    let _ = app.run("transport.record", json!({}));
+                    let _ = app.record_from_window();
                 }
             });
             ui.horizontal(|ui| {

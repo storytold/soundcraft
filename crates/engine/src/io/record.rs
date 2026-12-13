@@ -1,5 +1,8 @@
 use super::import::{MAX_IMPORT_SAMPLES, add_source};
 #[cfg(test)]
+use super::locked_take::LockedTakes;
+use super::locked_take::{TakesOverLocked, place_take_clips};
+#[cfg(test)]
 use super::session::{save_copy, save_session};
 use super::{AudioBuffer, Clip, Engine, EngineError, FileFormat, OsStr, Path, PathBuf, Range, Samples, Session, TrackId, read_file};
 
@@ -60,7 +63,10 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 /// file when one was full, and its clips are cut where one file ends and the next begins. A file
 /// that can't be read ends its take there: where the files after it go depends on its length. With
 /// `pass` (loop recording), a take becomes one clip per pass (at most 1000), each pass after the
-/// first on a new playlist.
+/// first on a new playlist. A take never overlaps a time- or edit-locked clip: it cuts the clip
+/// around itself, or is held off the timeline when the clip is edit-locked and
+/// [`Engine::over_edit_locked`] does not allow that (see [`super::OverEditLocked`]); what happened
+/// is in [`Engine::locked_takes`].
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
     add_recording_in(e, start, takes, pass, None)
 }
@@ -88,6 +94,8 @@ fn add_recording_in(
     // file is decoded once the take is laid out and it holds a kept span, one file at a time, so
     // a punch on a take of several files decodes no more than the files it keeps.
     let every_file_placed = pass.is_none() && punch.is_none();
+    let mut report = std::mem::take(&mut e.locked_takes);
+    let mut locks = TakesOverLocked { over: e.over_edit_locked, report: &mut report };
     let mut out = Vec::new();
     for (tid, paths) in tracks {
         let mut files = Vec::new();
@@ -97,12 +105,13 @@ fn add_recording_in(
             let Ok(file) = read.inspect_err(|err| e.message(err.to_string())) else { break };
             files.push(file);
         }
-        let (clips, problems) = place_take(e.session_mut(), tid, files, start, pass, punch);
+        let (clips, problems) = place_take(e.session_mut(), tid, files, start, pass, punch, &mut locks);
         for problem in problems {
             e.message(problem);
         }
         out.extend(clips);
     }
+    e.locked_takes = report;
     if !out.is_empty() {
         e.push_undo("Record", before);
     }
@@ -149,7 +158,8 @@ fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
 
 /// Place one track's take, from its files in order, as [`add_recording_in`] says. A file that
 /// holds a kept span and isn't decoded yet is decoded now; one that can't be ends the take there,
-/// as an unreadable file does, and what went wrong is returned beside the clips.
+/// as an unreadable file does, and what went wrong is returned beside the clips. Each pass of the
+/// take goes over locked clips as `locks` says ([`place_take_clips`]).
 fn place_take(
     s: &mut Session,
     tid: TrackId,
@@ -157,6 +167,7 @@ fn place_take(
     start: Samples,
     pass: Option<Samples>,
     punch: Option<Range>,
+    locks: &mut TakesOverLocked<'_>,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<String>) {
     let mut problems = Vec::new();
     if s.track(tid).is_none() {
@@ -224,13 +235,14 @@ fn place_take(
             t.playlists.push(soundcraft_model::Playlist::new(format!("{}.{:02}", t.name, t.playlists.len() + 1)));
             t.active_playlist = t.playlists.len() - 1;
         }
+        let mut clips = Vec::new();
         for (src, name, span) in &sources {
             let Some(piece) = kept.intersect(span) else { continue };
             let cid = s.new_clip_id();
             let at = clip_start.saturating_add(piece.start - kept.start);
-            crate::edit::place_clip(s, tid, Clip::audio(cid, name.as_str(), *src, piece.start - span.start, at, piece.len()));
-            out.push(cid);
+            clips.push(Clip::audio(cid, name.as_str(), *src, piece.start - span.start, at, piece.len()));
         }
+        out.extend(place_take_clips(s, tid, clips, locks));
     }
     (out, problems)
 }
@@ -536,7 +548,15 @@ mod record_tests {
         let measured = |f: &PathBuf| measure_take_file(f, 48_000).unwrap();
         let mut take: Vec<_> = files.iter().map(measured).collect();
         std::fs::remove_file(&files[2]).unwrap();
-        let (clips, problems) = place_take(e.session_mut(), vox, std::mem::take(&mut take), 0, None, Some(Range::new(100, 500)));
+        let (clips, problems) = place_take(
+            e.session_mut(),
+            vox,
+            std::mem::take(&mut take),
+            0,
+            None,
+            Some(Range::new(100, 500)),
+            &mut TakesOverLocked::keep(&mut LockedTakes::default()),
+        );
         assert_eq!((clips.len(), problems), (2, Vec::<String>::new()), "the third file is outside the punch: never read");
         assert_eq!(heard(&e, vox), [vec![0.1, 0.2]]);
 
@@ -545,7 +565,8 @@ mod record_tests {
         write_take_of(&files[2], 300, 0.3);
         let take: Vec<_> = files.iter().map(measured).collect();
         std::fs::remove_file(&files[1]).unwrap();
-        let (clips, problems) = place_take(e.session_mut(), vox, take, 0, None, Some(Range::new(100, 800)));
+        let (clips, problems) =
+            place_take(e.session_mut(), vox, take, 0, None, Some(Range::new(100, 800)), &mut TakesOverLocked::keep(&mut LockedTakes::default()));
         assert_eq!(clips.len(), 1, "the take ends at the file that can't be decoded");
         assert!(problems.len() == 1 && problems[0].contains("Vox_01-2.wav"), "{problems:?}");
         assert_eq!(heard(&e, vox), [vec![0.1]]);

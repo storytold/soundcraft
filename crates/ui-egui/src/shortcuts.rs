@@ -183,7 +183,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             true
         }
         Key::Space if m.command => {
-            let _ = app.run("transport.record", json!({}));
+            let _ = app.record_from_window();
             true
         }
         Key::S if search_chord(m, mac) => {
@@ -220,7 +220,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             true
         }
         Key::F12 if plain => {
-            let _ = app.run("transport.record", json!({}));
+            let _ = app.record_from_window();
             true
         }
         Key::F1 | Key::F2 | Key::F3 | Key::F4 if plain => {

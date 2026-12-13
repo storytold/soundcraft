@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
 mod import;
+mod locked_take;
 mod midi;
 mod midi_take;
 mod record;
@@ -24,6 +25,8 @@ use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
 pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
+pub use locked_take::{HeldTake, LockedTakes, OverEditLocked, PlacedHeldTakes, edit_locked_under_held, place_held_takes};
+pub(crate) use locked_take::{TakesOverLocked, place_take_clips};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,

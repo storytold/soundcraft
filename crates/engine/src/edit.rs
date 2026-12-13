@@ -366,13 +366,28 @@ pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], lengt
 }
 
 /// Place one clip, overwriting whatever it covers except time- and edit-locked clips, which it
-/// overlaps (see [`clear_range`]).
+/// overlaps (see [`clear_range`]). A recorded take is placed with [`place_take`] instead.
 pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
     clear_range(s, track, clip.range(), false);
     if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
         pl.clips.push(clip);
         pl.sort();
     }
+}
+
+/// Place a recorded take, overwriting whatever it covers, time- and edit-locked clips included: a
+/// locked clip is cut at the take's edges ([`clear_all_range`]) and the covered part goes, so the
+/// two never play together. The pieces left keep their lock and their positions. Returns whether
+/// the take cut into a locked clip. Whether a take may change an edit-locked clip is the caller's
+/// decision: see [`crate::io::OverEditLocked`].
+pub fn place_take(s: &mut Session, track: TrackId, clip: Clip) -> bool {
+    let cut = holds_locked(s, track, clip.range());
+    clear_all_range(s, track, clip.range(), false);
+    if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(clip);
+        pl.sort();
+    }
+    cut
 }
 
 /// Insert silence: shift material at/after `range.start` right by the range length (Insert Time;
