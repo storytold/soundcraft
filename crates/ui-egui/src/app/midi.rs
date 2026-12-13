@@ -79,10 +79,12 @@ impl SoundApp {
     }
 
     /// Where the playhead the player heard stood when the audio engine confirmed the end of `pass`
-    /// ([`Self::await_midi_capture`]): the stop position that goes with the take it wrote.
+    /// ([`Self::await_midi_capture`]): the stop position that goes with the take it wrote, with
+    /// the render position of the same moment.
     /// `None` when it did not confirm, or there was no MIDI to wait for.
-    pub(crate) fn midi_pass_stopped_at(&self, pass: Option<u64>) -> Option<Samples> {
-        self.midi_inputs.as_ref()?.feed().stopped_at(pass?)
+    pub(crate) fn midi_pass_stopped_at(&self, pass: Option<u64>) -> Option<PassStop> {
+        let (feed, pass) = (self.midi_inputs.as_ref()?.feed(), pass?);
+        Some(PassStop { heard: feed.stopped_at(pass)?, rendered: feed.stopped_rendered_at(pass)? })
     }
 
     /// Turn the MIDI played during the pass into clips on the MIDI and instrument tracks that
@@ -188,44 +190,52 @@ fn pass_with_known_stop(pass: MidiPass, uncollected: u64) -> MidiPass {
 /// loop the pass recorded over: the loop of loop recording, or the loop that was playing when
 /// recording was punched in (the playhead goes on round it, so the take is a loop take though
 /// the audio is laid out in a line). `stopped` is where the audio engine said the pass stopped,
-/// with its confirmation: where a loop pass stopped in its round, and where a punch stopped early
-/// ended (playback may have gone on since, so `stopped_at`, read later, can be further on; it is
-/// used when the engine gave no answer). `lag` is the output latency in samples: a confirmed
-/// stop within it of the punch-out is a punch that ran to its end. Otherwise the pass ran in a line, over the punch range or
-/// from where it started to where it stopped.
+/// with its confirmation: the heard position, and the render position (how far the transport
+/// had got) at that moment. Playback may have gone on since, so `stopped_at`, read later, can be
+/// further on; it is used when the engine gave no answer. Otherwise the pass ran in a line, over
+/// the punch range or from where it started to where it stopped.
 pub(crate) fn midi_take_span(
     looped: Option<Range>,
     punch: Option<Range>,
     started: Samples,
     stopped_at: Samples,
-    stopped: Option<Samples>,
-    lag: Samples,
+    stopped: Option<PassStop>,
 ) -> (Range, MidiPass) {
     match looped {
-        Some(l) => (l, MidiPass::Loop { stopped, marked: true }),
+        Some(l) => (l, MidiPass::Loop { stopped: stopped.map(|s| s.heard), marked: true }),
         // A punch stopped before its end (Stop, or Record pressed again) replaces only what it
         // ran over: the take ends at the stop, so the notes after it stay and a key held at the
-        // stop ends there. One stopped before the punch began keeps nothing. The confirmed stop is
-        // the heard position, `lag` (the output latency) behind the transport: one that far from
-        // the punch-out or less is a punch that ran to its end, and covers the whole range.
+        // stop ends there. One stopped before the punch began keeps nothing. One whose transport
+        // had reached the punch-out ran to its end and covers the whole range, though the heard
+        // position is still an output latency short of it.
         None => match punch {
             Some(p) => {
                 let end = match stopped {
-                    Some(at) if at >= p.end.saturating_sub(lag) => p.end,
-                    Some(at) => at,
+                    Some(s) if s.rendered >= p.end => p.end,
+                    Some(s) => s.heard,
                     None => stopped_at,
                 };
                 (Range::new(p.start, end.min(p.end).max(p.start)), MidiPass::Linear)
             }
-            None => (Range::new(started, stopped_at), MidiPass::Linear),
+            // `started` is a heard position too: the pass runs from there to the heard stop.
+            None => (Range::new(started, stopped.map_or(stopped_at, |s| s.heard).max(started)), MidiPass::Linear),
         },
     }
 }
 
+/// Where the audio engine said a record pass stopped, when it confirmed the pass: the playhead
+/// the player heard, and the render position, how far the transport had got
+/// (`MidiFeed::stopped_at`, `MidiFeed::stopped_rendered_at`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassStop {
+    pub heard: Samples,
+    pub rendered: Samples,
+}
+
 /// Where a record pass that plays on in a line stopped, from the audio engine's position
 /// (`None`: no engine) and the UI's copy of it, which is a frame behind: the later of the two.
-/// (A loop pass, and a punch that recorded MIDI, get their stop position from the audio engine's
-/// confirmation instead when it came: `SoundApp::midi_pass_stopped_at`.)
+/// (A pass that recorded MIDI gets its stop position from the audio engine's confirmation
+/// instead when it came: `SoundApp::midi_pass_stopped_at`.)
 pub(crate) fn pass_stop(engine: Option<Samples>, ui: Samples) -> Samples {
     engine.map_or(ui, |at| at.max(ui))
 }
@@ -250,7 +260,7 @@ fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool) -> Option<S
 
 #[cfg(test)]
 mod tests {
-    use super::{MidiPass, Range, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop};
+    use super::{MidiPass, PassStop, Range, Samples, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop};
 
     #[test]
     fn the_stop_of_a_loop_pass_is_not_used_when_entries_of_the_take_went_missing() {
@@ -262,25 +272,39 @@ mod tests {
         assert_eq!(pass_with_known_stop(MidiPass::Linear, 3), MidiPass::Linear);
     }
 
+    /// A confirmed stop: heard at `heard`, with the transport rendered to `rendered`.
+    fn stop(heard: Samples, rendered: Samples) -> Option<PassStop> {
+        Some(PassStop { heard, rendered })
+    }
+
     #[test]
     fn a_pass_punched_in_while_a_loop_plays_is_a_loop_take_over_that_loop() {
         // The loop 0..96 000 plays; Record at 72 000, Stop at 24 000 in the next round. In a
         // line from 72 000 to 24 000 nothing played would be inside the range.
         let l = Range::new(0, 96_000);
-        assert_eq!(midi_take_span(Some(l), None, 72_000, 24_000, Some(24_000), 0), (l, MidiPass::Loop { stopped: Some(24_000), marked: true }));
+        assert_eq!(midi_take_span(Some(l), None, 72_000, 24_000, stop(24_000, 24_480)), (l, MidiPass::Loop { stopped: Some(24_000), marked: true }));
         // The audio engine did not say where it stopped: still that loop.
-        assert_eq!(midi_take_span(Some(l), None, 72_000, 24_000, None, 0), (l, MidiPass::Loop { stopped: None, marked: true }));
+        assert_eq!(midi_take_span(Some(l), None, 72_000, 24_000, None), (l, MidiPass::Loop { stopped: None, marked: true }));
         // No loop: the punch range, or from the start of the pass to its stop.
         let punch = Range::new(10, 20);
-        assert_eq!(midi_take_span(None, Some(punch), 0, 50, None, 0), (punch, MidiPass::Linear));
-        assert_eq!(midi_take_span(None, None, 5, 50, Some(7), 0), (Range::new(5, 50), MidiPass::Linear));
+        assert_eq!(midi_take_span(None, Some(punch), 0, 50, None), (punch, MidiPass::Linear));
+        assert_eq!(midi_take_span(None, None, 5, 50, None), (Range::new(5, 50), MidiPass::Linear));
+    }
+
+    #[test]
+    fn a_pass_without_a_punch_ends_where_the_audio_engine_said_it_stopped() {
+        // Record pressed again at 40 while playback goes on: by the time the capture is
+        // confirmed the playhead is at 50, but the pass stopped at 40.
+        assert_eq!(midi_take_span(None, None, 5, 50, stop(40, 45)), (Range::new(5, 40), MidiPass::Linear));
+        // Never before its start.
+        assert!(midi_take_span(None, None, 5, 50, stop(3, 8)).0.is_empty());
     }
 
     #[test]
     fn a_punch_stopped_early_spans_the_punch_in_to_the_stop() {
         let punch = Range::new(10, 20);
-        assert_eq!(midi_take_span(None, Some(punch), 0, 15, None, 0), (Range::new(10, 15), MidiPass::Linear));
-        assert!(midi_take_span(None, Some(punch), 0, 5, None, 0).0.is_empty(), "stopped in the pre-roll: nothing");
+        assert_eq!(midi_take_span(None, Some(punch), 0, 15, None), (Range::new(10, 15), MidiPass::Linear));
+        assert!(midi_take_span(None, Some(punch), 0, 5, None).0.is_empty(), "stopped in the pre-roll: nothing");
     }
 
     #[test]
@@ -288,10 +312,10 @@ mod tests {
         // Record pressed again at 12 while playback goes on: by the time the capture is
         // confirmed the playhead is at 15, but the pass stopped at 12.
         let punch = Range::new(10, 20);
-        assert_eq!(midi_take_span(None, Some(punch), 0, 15, Some(12), 0), (Range::new(10, 12), MidiPass::Linear));
-        // Still within the punch range.
-        assert_eq!(midi_take_span(None, Some(punch), 0, 25, Some(23), 0), (punch, MidiPass::Linear));
-        assert!(midi_take_span(None, Some(punch), 0, 15, Some(5), 0).0.is_empty(), "stopped in the pre-roll: nothing");
+        assert_eq!(midi_take_span(None, Some(punch), 0, 15, stop(12, 12)), (Range::new(10, 12), MidiPass::Linear));
+        // Past the punch-out (post-roll): the whole punch range.
+        assert_eq!(midi_take_span(None, Some(punch), 0, 25, stop(23, 23)), (punch, MidiPass::Linear));
+        assert!(midi_take_span(None, Some(punch), 0, 15, stop(5, 5)).0.is_empty(), "stopped in the pre-roll: nothing");
     }
 
     #[test]
@@ -299,10 +323,22 @@ mod tests {
         // Punch 96 000..384 000 with 480 samples of output latency: the transport stops at the
         // punch-out, and the audio engine confirms the heard position, 383 520.
         let punch = Range::new(96_000, 384_000);
-        assert_eq!(midi_take_span(None, Some(punch), 0, 384_000, Some(383_520), 480), (punch, MidiPass::Linear));
-        // A stop just short of that is an early stop and ends where it was confirmed.
-        assert_eq!(midi_take_span(None, Some(punch), 0, 384_000, Some(383_519), 480), (Range::new(96_000, 383_519), MidiPass::Linear));
-        assert_eq!(midi_take_span(None, Some(punch), 0, 300_000, Some(200_000), 480), (Range::new(96_000, 200_000), MidiPass::Linear));
+        assert_eq!(midi_take_span(None, Some(punch), 0, 384_000, stop(383_520, 384_000)), (punch, MidiPass::Linear));
+        // A transport stopped just short of it is an early stop and ends where it was heard.
+        assert_eq!(midi_take_span(None, Some(punch), 0, 384_000, stop(383_519, 383_999)), (Range::new(96_000, 383_519), MidiPass::Linear));
+        assert_eq!(midi_take_span(None, Some(punch), 0, 300_000, stop(200_000, 200_480)), (Range::new(96_000, 200_000), MidiPass::Linear));
+    }
+
+    #[test]
+    fn a_punch_stopped_before_its_end_is_not_taken_for_a_finished_one() {
+        // 96 000..98 400, shorter than the 4 800 samples of output latency: Stop with the render
+        // at 96 960. The heard stop is held at the punch-in (nothing was heard before it).
+        let short = Range::new(96_000, 98_400);
+        assert!(midi_take_span(None, Some(short), 0, 96_960, stop(96_000, 96_960)).0.is_empty());
+        // Half speed: the capture confirms 383 600 with half the lag, the render at 383 840. Stop
+        // puts the speed back first; the full-speed lag does not turn that into a finished punch.
+        let punch = Range::new(96_000, 384_000);
+        assert_eq!(midi_take_span(None, Some(punch), 0, 383_840, stop(383_600, 383_840)).0, Range::new(96_000, 383_600));
     }
 
     /// Notes on an instrument track as (start, end) in samples, at 120 bpm and 48 kHz (25 samples

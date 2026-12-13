@@ -2127,6 +2127,25 @@ fn a_pass_ended_on_the_fly_ends_where_it_was_heard() {
     feed.take_recorded(&mut rec);
     assert_eq!(rec.iter().map(|e| e.at).collect::<Vec<_>>(), [3072 - 480]);
     assert_eq!(feed.stopped_at(pass), Some(3072 - 480), "the stop is where the player was");
+    assert_eq!(feed.stopped_rendered_at(pass), Some(3072), "and the render position of the same moment");
+}
+
+#[test]
+fn a_pass_that_played_to_its_end_says_the_transport_got_there() {
+    // Playback stops by itself at 2048; the player still hears an output latency short of it.
+    let (mut st, tx, feed) = latent_keyboard_session(480);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: Some(2048), looped: None }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    for _ in 0..3 {
+        st.fill(&mut out, 2);
+    }
+    let pass = feed.end_pass();
+    tx.send(Cmd::Recording(false, pass)).unwrap();
+    st.fill(&mut out, 2);
+    assert!(feed.captured(pass));
+    assert_eq!(feed.stopped_at(pass), Some(2048 - 480), "heard an output latency short of the end");
+    assert_eq!(feed.stopped_rendered_at(pass), Some(2048), "the transport got to the end");
 }
 
 #[test]

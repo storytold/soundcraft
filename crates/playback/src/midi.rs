@@ -188,6 +188,8 @@ pub struct MidiFeed {
     overflow_at: Vec<AtomicI64>,
     /// Where the playhead the player heard stood when the audio thread finished `stop_pass`.
     stop_at: AtomicI64,
+    /// Where the render position stood then: how far the transport had got.
+    stop_rendered: AtomicI64,
     stop_pass: AtomicU64,
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
     #[cfg(test)]
@@ -217,6 +219,7 @@ impl Default for MidiFeed {
             begin_pending: AtomicBool::new(false),
             overflow_at: (0..64).map(|_| AtomicI64::new(i64::MIN)).collect(),
             stop_at: AtomicI64::new(0),
+            stop_rendered: AtomicI64::new(0),
             stop_pass: AtomicU64::new(0),
             #[cfg(test)]
             test_clock: AtomicI64::new(i64::MIN),
@@ -503,8 +506,13 @@ impl MidiFeed {
     /// recorded. `at` is where the heard playhead stood then (the render position less the
     /// output latency), and not before anything the take holds in that round: the positions in
     /// the take, and the marks of the loop going round, are all from before it or at it.
-    pub(crate) fn capture_done(&self, pass: u64, at: Samples) {
+    /// `rendered` is the render position then: how far the transport had got, which tells a
+    /// pass that ran to the end of its range from one stopped just before (the heard position
+    /// alone cannot: it is held at the first position heard, and lags by the output latency at the
+    /// transport speed of the capture).
+    pub(crate) fn capture_done(&self, pass: u64, at: Samples, rendered: Samples) {
         self.stop_at.store(at, Ordering::Release);
+        self.stop_rendered.store(rendered, Ordering::Release);
         self.stop_pass.store(pass, Ordering::Release);
         // The last pass that was ended: its cutoff goes, before the UI can see the answer and
         // begin another pass.
@@ -520,6 +528,13 @@ impl MidiFeed {
     /// confirmed, or when it was let go without an answer ([`Self::forgive_passes`]).
     pub fn stopped_at(&self, pass: u64) -> Option<Samples> {
         (self.captured(pass) && self.stop_pass.load(Ordering::Acquire) == pass).then(|| self.stop_at.load(Ordering::Acquire))
+    }
+
+    /// Where the render position stood when the audio thread confirmed `pass`
+    /// ([`Self::stopped_at`] is the heard position of the same answer): how far the transport
+    /// had got by the end of the pass. `None` as for [`Self::stopped_at`].
+    pub fn stopped_rendered_at(&self, pass: u64) -> Option<Samples> {
+        (self.captured(pass) && self.stop_pass.load(Ordering::Acquire) == pass).then(|| self.stop_rendered.load(Ordering::Acquire))
     }
 
     /// Whether the audio thread has seen the end of `pass` ([`Self::end_pass`]) and has written
