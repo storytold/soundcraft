@@ -101,6 +101,9 @@ pub enum TransportRequest {
     Stop,
     TogglePlay,
     Record,
+    /// Record, into this edit selection: the one the Record had when it was asked. A command
+    /// after it (Return to Zero) moved the selection before the host started the pass.
+    RecordInto(soundcraft_time::Range),
     /// Move the transport here. A move during a record pass that plays on in a line ends the pass
     /// at the moment of the move, and the transport plays on from here.
     Locate(Samples),
@@ -109,12 +112,8 @@ pub enum TransportRequest {
     Cue(Samples),
     /// A locate to zero that also stops the transport when it ends a record pass that plays on
     /// in a line. The host decides when it handles the request, so a pass that a Record queued
-    /// just before is ended too; a loop pass keeps recording, as on any locate. `select`: the
-    /// command left the edit selection alone because a Record queued before it had yet to read
-    /// it; the host moves the playhead and an insertion point to zero after starting that pass.
-    ReturnToZero {
-        select: bool,
-    },
+    /// just before is ended too; a loop pass keeps recording, as on any locate.
+    ReturnToZero,
     PlaySelection,
     Pause,
     HalfSpeed,

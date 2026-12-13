@@ -52,13 +52,14 @@ fn locate(e: &mut Engine, at: i64) -> Result<Value> {
 }
 
 /// Return to Zero. A Record queued before it reads the edit selection only when the host starts
-/// its pass: the selection is then left for the host to move once that pass has started.
+/// its pass: it keeps the selection it was asked with. The selection itself moves now, in order
+/// with the commands before and after (and into Restore Last Selection).
 fn return_to_zero(e: &mut Engine) -> Result<Value> {
-    if e.transport_requests.contains(&TransportRequest::Record) {
-        e.transport_requests.push(TransportRequest::ReturnToZero { select: true });
-        return Ok(json!({"at": 0}));
+    let asked = e.session().edit.selection;
+    for r in e.transport_requests.iter_mut().filter(|r| **r == TransportRequest::Record) {
+        *r = TransportRequest::RecordInto(asked);
     }
-    move_to(e, 0, TransportRequest::ReturnToZero { select: false })
+    move_to(e, 0, TransportRequest::ReturnToZero)
 }
 
 /// Move the stopped playhead (and an insertion point) to `at` and queue `request` for the host.
