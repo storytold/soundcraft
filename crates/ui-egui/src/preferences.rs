@@ -178,10 +178,13 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    /// The open session's global MIDI playback offset, in samples.
+    midi_offset: i64,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    midi_offset_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -192,10 +195,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            midi_offset: global_midi_offset(app),
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            midi_offset_edited: false,
         }
     }
 
@@ -213,6 +218,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.midi_offset_edited {
+            self.midi_offset = global_midi_offset(app);
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -221,7 +229,14 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.midi_offset_edited |= self.midi_offset != before.midi_offset;
     }
+}
+
+/// The open session's global MIDI playback offset, in samples (saved with the session, next to
+/// the MIDI Track Offsets it adds to).
+fn global_midi_offset(app: &SoundApp) -> i64 {
+    app.engine.session().edit.value(soundcraft_mix::GLOBAL_MIDI_OFFSET, 0.0) as i64
 }
 
 /// Transient Preferences-window state that is never stored in a session.
@@ -254,6 +269,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    GlobalMidiOffset,
 }
 
 impl Control {
@@ -270,6 +286,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::GlobalMidiOffset => "Global MIDI Playback Offset",
         }
     }
 
@@ -689,7 +706,7 @@ const MIDI: &[Section] = &[
             Control::Check("Automatically Create Click Track in New Sessions"),
             Control::Check("MIDI Input Monitoring Follows Selected Track"),
             Control::Value("Pencil Resolution for Controller Data", "30 ms"),
-            Control::Value("Global MIDI Playback Offset", "0 samples"),
+            Control::GlobalMidiOffset,
             Control::Choice("Double-Clicking a MIDI Clip Opens", "Docked MIDI Editor"),
             Control::Choice("MIDI Merge Release Mode", "Latch Until Next Event"),
         ],
@@ -904,6 +921,11 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            // A session setting: only an actual change is written, so OK alone leaves the session
+            // as it was.
+            if draft.midi_offset != global_midi_offset(app) {
+                let _ = app.run("event.midi_track_offsets", json!({"global": draft.midi_offset}));
+            }
             open = false;
             discard_drafts(app);
         }
@@ -1158,6 +1180,18 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::GlobalMidiOffset => {
+            // Within ±10,000 samples, as `event.midi_track_offsets` keeps it.
+            let limit = soundcraft_mix::GLOBAL_MIDI_OFFSET_LIMIT;
+            ui.horizontal(|ui| {
+                let caption = ui.label(label("Global MIDI Playback Offset"));
+                ui.add(egui::DragValue::new(&mut draft.midi_offset).range(-limit..=limit).suffix(crate::localization::text(" samples")))
+                    .labelled_by(caption.id)
+                    .on_hover_text(crate::localization::text(
+                        "Every MIDI and instrument track plays this many samples later (earlier when negative), on top of its own MIDI Track Offset. Saved with the session; live MIDI input is not delayed.",
+                    ));
+            });
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1604,6 +1638,40 @@ mod tests {
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
         }
+    }
+
+    /// The Global MIDI Playback Offset is typed in samples and written to the session on OK only.
+    #[test]
+    fn global_midi_offset_applies_on_ok_and_not_on_cancel() {
+        for (button, expected) in [("OK", 480.0), ("Cancel", 0.0)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Midi;
+            harness.run_steps(4);
+            harness.get_by_label("Global MIDI Playback Offset").click();
+            harness.run_steps(2);
+            harness.event(egui::Event::Text("480".into()));
+            harness.run_steps(1);
+            harness.key_press(Key::Tab);
+            harness.run_steps(2);
+            let offset = |h: &Harness<'_, SoundApp>| h.state().engine.session().edit.value(soundcraft_mix::GLOBAL_MIDI_OFFSET, 0.0);
+            assert_eq!(offset(&harness), 0.0, "staged until {button}");
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(offset(&harness), expected, "after {button}");
+            assert!(!harness.state().ui.show_preferences);
+        }
+    }
+
+    /// OK without a change to the offset leaves the session as it was.
+    #[test]
+    fn ok_without_changing_the_midi_offset_does_not_touch_the_session() {
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Midi;
+        harness.run_steps(4);
+        harness.get_by_label("OK").click();
+        harness.run_steps(2);
+        assert!(!harness.state().engine.is_dirty());
+        assert!(!harness.state().engine.session().edit.values.contains_key(soundcraft_mix::GLOBAL_MIDI_OFFSET));
     }
 
     /// Escape closes an open choice popup before it can cancel the complete window.

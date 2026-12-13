@@ -115,7 +115,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             |e, p| performance(e, p, true)
         ),
-        cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets", always, midi_offsets),
+        cmd!(noundo "event.midi_track_offsets", "MIDI Track Offsets", ["Event"], None, "{track?, offset?: samples|{seconds}, global?: samples|{seconds}} — sets (or lists) per-track MIDI playback offsets (each within ±10 s) and the global MIDI playback offset that is added to every track's (within ±10,000 samples)", always, midi_offsets),
         cmd!(noundo "event.midi_rtp", "MIDI Real-Time Properties", ["Event"], None, "{tracks?, velocity?: ±127, transpose?: ±127, duration?: % (100), delay?: ticks, clear?: bool}", always, midi_rtp),
         cmd!(
             "event.extract_chords",
@@ -488,10 +488,15 @@ fn midi_offsets(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.midi_track_offsets";
     let t = track_param(e, id, p, "track")?;
     let off = position_param(e, id, p, "offset")?;
+    let global = position_param(e, id, p, "global")?;
     let s = e.session_mut();
+    let lim = s.sample_rate.samples(10.0);
     if let (Some(t), Some(o)) = (t, off) {
-        let lim = s.sample_rate.samples(10.0);
         s.edit.values.insert(format!("midi.offset.{}", t.0), o.clamp(-lim, lim) as f64);
+    }
+    if let Some(g) = global {
+        let glim = soundcraft_mix::GLOBAL_MIDI_OFFSET_LIMIT;
+        s.edit.values.insert(soundcraft_mix::GLOBAL_MIDI_OFFSET.to_string(), g.clamp(-glim, glim) as f64);
     }
     let all: Vec<Value> = s
         .tracks
@@ -499,7 +504,7 @@ fn midi_offsets(e: &mut Engine, p: &Value) -> Result<Value> {
         .filter(|tr| tr.kind.is_midi())
         .map(|tr| json!({"track": tr.id, "name": tr.name, "offset": s.edit.value(&format!("midi.offset.{}", tr.id.0), 0.0)}))
         .collect();
-    Ok(json!({"offsets": all}))
+    Ok(json!({"offsets": all, "global": s.edit.value(soundcraft_mix::GLOBAL_MIDI_OFFSET, 0.0)}))
 }
 
 fn midi_rtp(e: &mut Engine, p: &Value) -> Result<Value> {

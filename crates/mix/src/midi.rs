@@ -4,18 +4,28 @@ use super::strip::{PluginSlot, Strip};
 use super::{ClipContent, CtrlKind, Range, SampleSource, Samples, Session, SourceAudio, Track};
 use std::sync::Arc;
 
-/// The track's MIDI Track Offset (`midi.offset.<id>` in the edit values), in samples. Looked up
-/// without formatting the key, since this runs on the audio thread every block.
+/// The edit value that holds the global MIDI playback offset, in samples: added to every MIDI and
+/// instrument track's own MIDI Track Offset.
+pub const GLOBAL_MIDI_OFFSET: &str = "midi.offset.global";
+
+/// The global MIDI playback offset is kept within this many samples either way.
+pub const GLOBAL_MIDI_OFFSET_LIMIT: i64 = 10_000;
+
+/// How late the track's MIDI plays, in samples: its MIDI Track Offset (`midi.offset.<id>` in the
+/// edit values) plus the global MIDI playback offset ([`GLOBAL_MIDI_OFFSET`]). Looked up without
+/// formatting the key, since this runs on the audio thread every block.
 fn midi_offset(s: &Session, t: &Track) -> i64 {
     const PREFIX: &str = "midi.offset.";
-    s.edit
+    let track = s
+        .edit
         .values
         .range::<str, _>((std::ops::Bound::Included(PREFIX), std::ops::Bound::Unbounded))
         .take_while(|(k, _)| k.starts_with(PREFIX))
         .find(|(k, _)| k.get(PREFIX.len()..).and_then(|id| id.parse::<u64>().ok()) == Some(t.id.0))
         .map(|(_, v)| *v)
         .filter(|v| v.is_finite())
-        .map_or(0, |v| v as i64)
+        .map_or(0, |v| v as i64);
+    track.saturating_add(s.edit.value(GLOBAL_MIDI_OFFSET, 0.0) as i64)
 }
 
 /// The track's MIDI Real-Time Properties delay (`rtp.<id>.delay` in the edit values), in ticks.
