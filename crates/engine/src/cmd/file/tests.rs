@@ -752,6 +752,31 @@ fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A copy of the session saved again into the same folder reuses the copy of a take played from
+/// disk that it wrote the first time, rather than writing the take again beside it.
+#[test]
+fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
+    let dir = fresh_dir("import-copy-twice");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the second copy writes no audio");
+    assert_eq!(files_in(&copy.join("Audio Files")), 1, "one copy of the take");
+    assert_eq!(st.whole_reads(), 0);
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    drop((st, _limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cancelled conversion stops, fails as cancelled and leaves no part file behind.
 #[test]
 fn a_cancelled_conversion_leaves_nothing_behind() {

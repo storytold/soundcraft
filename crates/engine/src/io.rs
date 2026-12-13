@@ -885,7 +885,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             // A take played from disk (a long import, a long recording) can be larger than memory:
             // it is copied a block at a time instead of decoded whole.
             #[cfg(not(target_arch = "wasm32"))]
-            Some(st) => (store_streamed(&audio_dir, stem, &st, s.sample_rate.hz())?, true),
+            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz())?,
             _ => {
                 let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
                 let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
@@ -1075,22 +1075,51 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 /// Writes the audio of `st`, a take played from disk at `rate`, to a new 32-bit float WAV in
 /// `dir` named as [`store_wav`] names it, a block at a time: no more than a block is held, however
 /// long the take. The file is made through the write roots' check; a failure removes the part
-/// written. Returns the file's name.
+/// written. As in [`store_wav`], a file of that name already there that holds the same bytes and
+/// may be read is used instead (a copy of the session saved again into the same folder): the new
+/// file is compared with it a chunk at a time and removed. Returns the file's name and whether it
+/// is new.
 #[cfg(not(target_arch = "wasm32"))]
-fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<String> {
+fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
+    let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+    let mut taken = Vec::new();
     for k in 0..10_000u32 {
-        let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
-        let path = dir.join(&name);
-        let Some(f) = create_new_file(&path)? else { continue };
-        return match write_streamed(f, st, rate) {
-            Ok(()) => Ok(name),
-            Err(err) => {
-                remove_written(&path);
-                Err(EngineError::Io(format!("{}: {err}", path.display())))
-            }
+        let path = dir.join(name(k));
+        let Some(f) = create_new_file(&path)? else {
+            taken.push(k);
+            continue;
         };
+        if let Err(err) = write_streamed(f, st, rate) {
+            remove_written(&path);
+            return Err(EngineError::Io(format!("{}: {err}", path.display())));
+        }
+        if let Some(&same) = taken.iter().find(|&&t| same_file_bytes(&dir.join(name(t)), &path)) {
+            remove_written(&path);
+            return Ok((name(same), false));
+        }
+        return Ok((name(k), true));
     }
     Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
+}
+
+/// Whether `old` may be read and holds exactly the bytes of `new`, read a chunk at a time.
+#[cfg(not(target_arch = "wasm32"))]
+fn same_file_bytes(old: &Path, new: &Path) -> bool {
+    use std::io::Read;
+    let (Ok(mut a), Ok(mut b)) = (open_read(old), std::fs::File::open(new)) else { return false };
+    if !matches!((a.metadata(), b.metadata()), (Ok(x), Ok(y)) if x.len() == y.len()) {
+        return false;
+    }
+    let (mut x, mut y) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
+    loop {
+        let Ok(n) = a.read(&mut x) else { return false };
+        if n == 0 {
+            return b.read(&mut y[..1]).is_ok_and(|m| m == 0);
+        }
+        if b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] {
+            return false;
+        }
+    }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
