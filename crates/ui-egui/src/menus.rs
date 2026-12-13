@@ -74,6 +74,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.midi_ops", "MIDI Operations", "", None),
     ("window.rtp", "MIDI Real-Time Properties", "", None),
     ("window.import_aaf", "Import Session Data (AAF)", "", None),
+    ("window.import_ptx", "Import Session Data (.ptx)", "", None),
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
     ("window.io_setup", "I/O Setup", "", None),
@@ -280,6 +281,14 @@ pub fn tree() -> Vec<MenuNode> {
     }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
+    }
+    // Our .ptx import sits right under the existing Session Data item, not at the submenu's end.
+    if let Some(import) = roots.iter_mut().find(|n| n.path == "File > Import")
+        && let Some(from) = import.children.iter().position(|n| n.path == crate::ptx_import::MENU_PATH)
+    {
+        let node = import.children.remove(from);
+        let at = import.children.iter().position(|n| n.path == "File > Import > Session Data...").map_or(import.children.len(), |i| i + 1);
+        import.children.insert(at, node);
     }
     roots
 }
@@ -575,6 +584,7 @@ fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
 const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
     ("File > Import > Session Data...", "file.import_aaf"),
+    (crate::ptx_import::MENU_PATH, "window.import_ptx"),
     ("Setup > Hardware...", "window.playback_engine"),
     ("Setup > Playback Engine...", "window.playback_engine"),
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
@@ -668,6 +678,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
+    }
+    if id == "window.import_ptx" {
+        return Some(crate::ptx_import::command(app, p));
     }
     if let Some(r) = crate::plugin_windows::command(app, id, p) {
         return Some(r);

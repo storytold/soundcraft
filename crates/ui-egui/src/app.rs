@@ -3,8 +3,8 @@ use super::state::MainWindow;
 use super::{
     ControlRequest, Engine, Gesture, HashMap, MeterDisplay, OutputTrouble, Player, Range, Receiver, Samples, SoundApp, TrackId, TransportRequest,
     Trouble, UiState, Value, VecDeque, aaf_import, bounce, dialogs, edit_window, extra_windows, fonts, import, json, menus, midi_editor, mix_window,
-    ops_windows, palette, panels, preferences, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui, video_track, video_window,
-    windows,
+    ops_windows, palette, panels, preferences, ptx_import, recovery, sampler_window, score_editor, shortcuts, theme, updates_ui, video_track,
+    video_window, windows,
 };
 
 mod audio;
@@ -70,6 +70,7 @@ impl SoundApp {
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),
             aaf_import: aaf_import::ImportState::default(),
+            ptx_import: ptx_import::State::default(),
             updates_rt: updates_ui::Runtime::default(),
             meters: HashMap::new(),
             main_meter: MeterDisplay::default(),
@@ -414,6 +415,7 @@ impl SoundApp {
         palette::show(self, ui);
         dialogs::show(self, &ctx);
         aaf_import::show(self, &ctx);
+        ptx_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
         // The sampler's drop rects are current now, so route any captured drop in this pass.

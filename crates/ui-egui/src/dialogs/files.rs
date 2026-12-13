@@ -61,6 +61,8 @@ pub fn open_path(app: &mut SoundApp, path: &std::path::Path) {
         run_or_ask(app, "session.open", json!({"path": p}))
     } else if lower.ends_with(".aaf") {
         app.run("window.import_aaf", json!({"path": p}))
+    } else if lower.ends_with(".ptx") {
+        app.run("window.import_ptx", json!({"path": p}))
     } else if lower.ends_with(".mid") || lower.ends_with(".midi") || lower.ends_with(".smf") {
         app.run("file.import_midi", json!({"path": p}))
     } else {
