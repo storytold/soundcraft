@@ -270,12 +270,8 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
                     .iter()
                     .map(|l| {
                         let mut l2 = l.clone();
-                        l2.points = l
-                            .points
-                            .iter()
-                            .filter(|p| range.contains(p.at))
-                            .map(|p| soundcraft_model::AutomationPoint { at: p.at - range.start, value: p.value })
-                            .collect();
+                        // The curve as it plays over the range, edges included, so a paste reproduces it.
+                        l2.points = if l.points.is_empty() { Vec::new() } else { ops::curve_over(l, range.start, range.end) };
                         l2
                     })
                     .collect()
@@ -311,9 +307,12 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
-/// Remove `r` from a track, closing the gap in Shuffle mode; automation follows when `follow`.
+/// Remove `r` from a track, closing the gap in Shuffle mode; automation follows when `follow`. Outside
+/// Shuffle the range keeps a straight line between the curve's values at its edges.
 fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, follow: bool) {
-    if follow && let Some(tr) = s.track_mut(t) {
+    if follow && !sh {
+        ops::flatten_automation(s, t, r.start, r.end);
+    } else if follow && let Some(tr) = s.track_mut(t) {
         for l in &mut tr.automation {
             l.clear_range(r.start, r.end);
         }
@@ -358,13 +357,16 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
         if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i % cb.automation.len().max(1)), s.track_mut(*t)) {
-            for l in lanes {
-                let dst = tr.lane_mut(&l.param);
-                if !l.points.is_empty() {
+            for l in lanes.iter().filter(|l| !l.points.is_empty()) {
+                if sh {
+                    let dst = tr.lane_mut(&l.param);
                     dst.clear_range(at, at + cb.length);
-                }
-                for pt in &l.points {
-                    dst.set_point(pt.at + at, pt.value);
+                    for pt in &l.points {
+                        dst.set_point(pt.at + at, pt.value);
+                    }
+                } else {
+                    // The curve around the pasted range plays as it did.
+                    ops::write_curve(tr, &l.param, at, cb.length, &l.points);
                 }
             }
         }
@@ -386,6 +388,9 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
         s.edit.selected_clips.clear();
     } else {
         for t in &tracks {
+            if !sh {
+                ops::flatten_automation(s, *t, range.start, range.end);
+            }
             n += ops::clear_range(s, *t, range, sh).len();
         }
     }
