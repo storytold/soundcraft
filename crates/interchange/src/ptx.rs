@@ -819,16 +819,16 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
         });
     }
 
-    // The vendored placement-block reader is the primary path for the generations it decodes;
-    // the skeleton scan is the fallback for generations it cannot decode, and both run so the
-    // path that actually places more clips wins (ties go to the placement blocks, whose
-    // positions come from the session's own records rather than name matching).
+    // The placement-block reader reads the session's own layout, so when it decodes the file and
+    // places any clip its structure wins outright. The skeleton scan's raw record count is not a
+    // fidelity measure: it counts take records and every playlist generation of the file, and a
+    // misread trailer GUID can pile them all onto one track. The skeleton remains the fallback
+    // for the generations the vendored reader cannot decode, and for files whose placement
+    // blocks placed nothing.
     let skeleton = assemble_structure(&decoded, &sources, dominant);
     let (import_tracks, struct_warns, clip_total, clip_imported, clips_skipped, track_total) =
         match crate::ptx_kit::map_structure(data, &sources, dominant) {
-            Some(kit) if kit.clip_imported >= skeleton.4 => {
-                (kit.import_tracks, kit.warnings, kit.clip_total, kit.clip_imported, kit.counts, kit.tracks_total)
-            }
+            Some(kit) if kit.clip_imported > 0 => (kit.import_tracks, kit.warnings, kit.clip_total, kit.clip_imported, kit.counts, kit.tracks_total),
             _ => (skeleton.1, skeleton.2, skeleton.3, skeleton.4, skeleton.5, skeleton.0.len()),
         };
     let (plugin_presets, plugin_names, plugin_state_chunks) = plugin_metadata(&decoded);

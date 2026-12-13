@@ -5,7 +5,9 @@
 //! record shapes, this module reads the session's own placement blocks: every audio track's
 //! playlist names its regions, and every placement carries a sample position, a muted flag and a
 //! link to a region whose media offset and length are stored in the file. The plan is built from
-//! those facts instead of name matching. The position formulas are the ones the vendored reader's
+//! those facts instead of name matching. Every audio track of the session survives the import:
+//! a track whose playlist holds no importable clip stays on the plan as an empty track. The
+//! position formulas are the ones the vendored reader's
 //! upstream project verified against real sessions: a clip starts at `clip_start_samples` when the
 //! placement carries one, else at its sample position (values of 10^12 and above carry a bias that
 //! is subtracted) minus the region's sync offset.
@@ -66,12 +68,16 @@ fn map_document(doc: &PtxDocument, sources: &[Media], hz: u32) -> KitStructure {
     let mut orphan_names: Vec<String> = Vec::new();
 
     for track in doc.tracks.iter().filter(|t| t.kind == 0) {
-        let Some(entries) = active_of.get(&track.name) else { continue };
-        let (channels, placed) = place_playlist(entries, doc, sources, hz, &by_stem, &mut counts);
+        // Every audio track row survives, even one whose playlist is missing or empty: the
+        // imported layout mirrors the session's own track list. An empty track takes its channel
+        // layout from the track row.
+        let (placed_channels, placed) = match active_of.get(&track.name) {
+            Some(entries) => place_playlist(entries, doc, sources, hz, &by_stem, &mut counts),
+            None => (None, Vec::new()),
+        };
         clip_imported += placed.len();
-        if let Some(channels) = channels {
-            import_tracks.push(ImportTrack { name: unique_name(&track.name, &mut taken_names), channels, clips: placed });
-        }
+        let channels = placed_channels.unwrap_or(if track.stereo { 2 } else { 1 });
+        import_tracks.push(ImportTrack { name: unique_name(&track.name, &mut taken_names), channels, clips: placed });
     }
 
     // Every playlist entry is classified exactly once: the active playlists placed above, the
@@ -319,6 +325,136 @@ fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ptx_format::decode::timeline::{SessionFormat, SessionSettings, TimelineInfo};
+    use std::collections::BTreeMap;
+
+    fn audio_track(name: &str, kind: u16, stereo: bool) -> Track {
+        Track {
+            name: name.to_string(),
+            list_name: String::new(),
+            kind,
+            track_type: String::new(),
+            stereo,
+            id: String::new(),
+            number: 0,
+            format: None,
+            folder: None,
+            output: None,
+            stem_index: None,
+            active: None,
+            record_enable: None,
+            automation_mode: None,
+            user_delay: None,
+            comment: None,
+            height_code: None,
+            solo: None,
+            hidden: None,
+            elastic_mode: None,
+            elastic_params: None,
+            timebase: None,
+            mpe: None,
+            inserts: None,
+            input_path: None,
+            input: None,
+            input_type: None,
+            colour: None,
+        }
+    }
+
+    /// A document with one audio region ("kick", 4800 frames) listed under stem "kick.wav".
+    fn doc_with(
+        tracks: Vec<Track>,
+        track_playlists: BTreeMap<String, TrackPlaylists>,
+        audio_playlists: Vec<(String, Vec<AudioPlacement>)>,
+    ) -> PtxDocument {
+        PtxDocument {
+            file: "session.ptx".to_string(),
+            tracks,
+            markers: Vec::new(),
+            tempo: Vec::new(),
+            tempo_copies: 0,
+            tempo_second: Vec::new(),
+            tempo_used: Vec::new(),
+            meter: Vec::new(),
+            meter_second: Vec::new(),
+            meter_used: Vec::new(),
+            regions: vec![Region {
+                name: "kick".to_string(),
+                flag: 0,
+                extra: 0,
+                w: [0; 4],
+                sync_offset: None,
+                start: 0,
+                length: 4800,
+                time_stamp: 0,
+                clip_gain_index: None,
+                clip_gain: None,
+                list: None,
+                file_index: Some(0),
+            }],
+            placements: Vec::new(),
+            strips: Vec::new(),
+            umids: BTreeMap::new(),
+            audio_file_stems: vec!["kick.wav".to_string()],
+            audio_file_exts: BTreeMap::new(),
+            version: None,
+            format: SessionFormat::default(),
+            timeline: TimelineInfo::default(),
+            session_settings: SessionSettings::default(),
+            plugins: None,
+            settings_files: None,
+            write_enables: None,
+            playlists: Vec::new(),
+            clip_gains: Vec::new(),
+            clip_gain_lanes: Vec::new(),
+            audio_placements: BTreeMap::new(),
+            fades: Vec::new(),
+            audio_playlists,
+            audio_channels: BTreeMap::new(),
+            clip_groups: BTreeMap::new(),
+            clip_group_playlists: Vec::new(),
+            clip_group_regions: Vec::new(),
+            midi_lists: Vec::new(),
+            groups: Vec::new(),
+            group_details: Vec::new(),
+            track_playlists,
+            key_signatures: Vec::new(),
+            warnings: Vec::new(),
+        }
+    }
+
+    fn kick_source() -> Media {
+        Media {
+            key: "ptx-0".to_string(),
+            name: "kick.wav".to_string(),
+            path: "kick.wav".to_string(),
+            channels: 1,
+            frames: 48_000,
+            sample_rate: 48_000,
+        }
+    }
+
+    #[test]
+    fn each_clip_lands_on_its_own_track_and_empty_audio_tracks_survive() {
+        // The Kick track's active playlist places one clip; the stereo Bus track has no playlist
+        // row at all and must still reach the plan; the aux row (kind 2) has no audio playlist.
+        let tracks = vec![audio_track("Kick", 0, false), audio_track("Bus", 0, true), audio_track("Verb", 2, true)];
+        let mut track_playlists = BTreeMap::new();
+        track_playlists
+            .insert("Kick".to_string(), TrackPlaylists::Audio { active: "Kick".to_string(), channel_playlists: vec![0], alternates: Vec::new() });
+        let doc = doc_with(tracks, track_playlists, vec![("Kick".to_string(), vec![entry(Some(96_000), None)])]);
+        let kit = map_document(&doc, &[kick_source()], 48_000);
+
+        assert_eq!(kit.import_tracks.len(), 2, "only audio rows reach the plan: {:?}", kit.import_tracks);
+        let kick = kit.import_tracks.iter().find(|t| t.name == "Kick").expect("Kick track");
+        assert_eq!(kick.clips.len(), 1, "the clip lands on the track its playlist names");
+        assert_eq!(kick.channels, 1);
+        let Rational(start, hz) = kick.clips[0].start;
+        assert_eq!(start / hz, 2, "the clip keeps its stored position");
+        let bus = kit.import_tracks.iter().find(|t| t.name == "Bus").expect("Bus track");
+        assert!(bus.clips.is_empty());
+        assert_eq!(bus.channels, 2, "an empty stereo track keeps its channel layout");
+    }
 
     fn region(name: &str, sync_offset: Option<u64>, file_index: Option<usize>) -> Region {
         Region {
