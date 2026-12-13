@@ -184,9 +184,9 @@ pub fn specs() -> Vec<CommandSpec> {
             "Trim Clip",
             [],
             None,
-            "{clip: id, start?: position, end?: position} — moves the clip's edges like the Trim tool, in the current Edit mode",
+            "{clip: id, start?: position, end?: position, exact?: bool} — moves the clip's edges like the Trim tool, in the current Edit mode; clips of active Edit group members with that edge at the same place follow, unless `exact`",
             always,
-            trim_clip
+            trim_clip_grouped
         ),
         cmd!("edit.consolidate", "Consolidate", ["Edit"], Some("Alt+Shift+3"), "{tracks?, start?, end?}", has_range, consolidate),
     ]
@@ -479,6 +479,36 @@ fn add_group_members(s: &Session, t: &mut Vec<TrackId>) {
     t.sort_by_key(|x| order.iter().position(|o| o == x).unwrap_or(usize::MAX));
 }
 
+/// Shown tracks in an active edit group with any of `tracks`, `tracks` themselves left out.
+fn edit_group_partners(s: &Session, tracks: &[TrackId]) -> Vec<TrackId> {
+    let members: std::collections::HashSet<TrackId> = s
+        .groups
+        .iter()
+        .filter(|g| g.active && g.edit && g.members.iter().any(|m| tracks.contains(m)))
+        .flat_map(|g| g.members.iter().copied())
+        .collect();
+    s.tracks.iter().filter(|t| members.contains(&t.id) && !tracks.contains(&t.id) && s.track_shown(t)).map(|t| t.id).collect()
+}
+
+/// `c` plus the clips of edit group partners (see [`edit_group_partners`]) that lie inside the
+/// span of `c`. Hidden members are left alone.
+fn with_group_clips(s: &Session, mut c: Vec<ClipId>) -> Vec<ClipId> {
+    let found: Vec<_> = c.iter().filter_map(|id| s.find_clip(*id)).map(|(t, clip)| (t, clip.range())).collect();
+    let Some(span) = found.iter().map(|(_, r)| *r).reduce(|a, b| soundcraft_time::Range::new(a.start.min(b.start), a.end.max(b.end))) else {
+        return c;
+    };
+    let tracks: Vec<TrackId> = found.iter().map(|(t, _)| *t).collect();
+    for t in edit_group_partners(s, &tracks) {
+        let inside = s.track(t).map(|t| t.clips()).unwrap_or_default().iter().filter(|x| x.start >= span.start && x.end() <= span.end);
+        for x in inside {
+            if !c.contains(&x.id) {
+                c.push(x.id);
+            }
+        }
+    }
+    c
+}
+
 /// Selecting clips also selects their range and tracks (Grabber click).
 fn select_clip_ids(s: &Session, ed: &mut soundcraft_model::EditState, c: Vec<ClipId>) {
     let mut range: Option<soundcraft_time::Range> = None;
@@ -523,7 +553,12 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => {}
     }
     if let Some(c) = clips {
+        // Active edit groups select the members' clips in the span too, and the members.
+        let c = if exact { c } else { with_group_clips(s, c) };
         select_clip_ids(s, &mut ed, c);
+        if !exact {
+            add_group_members(s, &mut ed.selected_tracks);
+        }
     } else if list_changes {
         ed.selected_clips.clear();
     }
@@ -1017,6 +1052,27 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"moved": n, "by": if mode == EditMode::Shuffle { delta } else { effective_delta }}))
 }
 
+/// [`trim_clip`], then the clips of edit group partners whose trimmed edge was at the same place
+/// get the same edge, unless `exact`.
+fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = clip_id(p, "edit.trim_clip")?;
+    let start = position_param(e, "edit.trim_clip", p, "start")?;
+    let end = position_param(e, "edit.trim_clip", p, "end")?;
+    let partners: Vec<ClipId> = match e.session().find_clip(id) {
+        Some((t, c)) if !bool_or(p, "exact", false) => {
+            let s = e.session();
+            let aligned = |x: &&soundcraft_model::Clip| (start.is_none() || x.start == c.start) && (end.is_none() || x.end() == c.end());
+            edit_group_partners(s, &[t]).into_iter().filter_map(|t| s.track(t)).flat_map(|t| t.clips().iter().filter(aligned).map(|x| x.id)).collect()
+        }
+        _ => Vec::new(),
+    };
+    let mut out = trim_clip(e, p)?;
+    let sh = shuffle(e.session());
+    let grouped: Vec<ClipId> = partners.into_iter().filter(|x| ops::trim_clip(e.session_mut(), *x, start, end, sh).is_some()).collect();
+    out["grouped"] = json!(grouped);
+    Ok(out)
+}
+
 fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "edit.trim_clip")?;
     let start = position_param(e, "edit.trim_clip", p, "start")?;
@@ -1354,5 +1410,64 @@ mod tests {
         let selected = e.session().edit.selected_tracks.clone();
         assert!(!selected.contains(&id(&e, "T")) && !selected.contains(&id(&e, "G")), "hidden tracks joined: {selected:?}");
         assert!(selected.contains(&id(&e, "After")), "the next shown track joins: {selected:?}");
+    }
+
+    /// Two audio tracks in an active Edit group, each with a clip at 0–24,000 and one at
+    /// 30,000–40,000 (60,000-frame source), plus a third track outside the group with the same.
+    fn grouped_session() -> (Engine, [TrackId; 3], Vec<ClipId>) {
+        use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+        let mut s = Session::default();
+        let tracks = [0; 3].map(|_| s.add_track(TrackKind::Audio, ChannelFormat::Mono, None));
+        let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; 60_000]] };
+        let src = crate::io::add_source(&mut s, "src", buf, None, soundcraft_model::FileFormat::Wav);
+        let mut ids = Vec::new();
+        for t in tracks {
+            for (start, len) in [(0, 24_000), (30_000, 10_000)] {
+                let id = s.new_clip_id();
+                ops::place_clip(&mut s, t, Clip::audio(id, "c", src, start, start, len));
+                ids.push(id);
+            }
+        }
+        let mut e = Engine::new(s);
+        e.execute("track.group", &json!({"tracks": [tracks[0].0, tracks[1].0], "mix": false})).unwrap();
+        (e, tracks, ids)
+    }
+
+    /// A Grabber click on a clip of an Edit group member selects the members' clips in its span too,
+    /// and the members themselves. `exact` and a suspended group select the clip alone.
+    #[test]
+    fn selecting_a_clip_in_an_edit_group_selects_the_members_clips_in_its_span() {
+        let (mut e, t, ids) = grouped_session();
+        e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
+        let ed = &e.session().edit;
+        assert_eq!(ed.selected_clips, [ids[0], ids[2]], "the member's clip at the same place, not its later clip or the outsider's");
+        assert_eq!(ed.selected_tracks, [t[0], t[1]]);
+        assert_eq!(ed.selection, soundcraft_time::Range::new(0, 24_000));
+        e.execute("edit.select", &json!({"clips": [ids[0].0], "exact": true})).unwrap();
+        assert_eq!(e.session().edit.selected_clips, [ids[0]]);
+        let g = e.session().groups[0].id.0;
+        e.execute("track.group_toggle", &json!({"group": g})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
+        assert_eq!(e.session().edit.selected_clips, [ids[0]], "a suspended group links nothing");
+    }
+
+    /// Trimming a clip's edge trims the clips of Edit group members whose same edge is at the same
+    /// place, in one undo step. Members' clips with that edge elsewhere, and other tracks, stay.
+    #[test]
+    fn trimming_a_clip_in_an_edit_group_trims_the_members_aligned_clip() {
+        let (mut e, t, ids) = grouped_session();
+        let ends = |e: &Engine| t.map(|t| e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>());
+        let before = ends(&e);
+        let steps = e.undo_history().len();
+        e.execute("edit.trim_clip", &json!({"clip": ids[0].0, "end": 18_000})).unwrap();
+        assert_eq!(ends(&e), [vec![(0, 18_000), (30_000, 40_000)], vec![(0, 18_000), (30_000, 40_000)], before[2].clone()]);
+        assert_eq!(e.undo_history().len(), steps + 1);
+        e.execute("edit.trim_clip", &json!({"clip": ids[3].0, "start": 34_000})).unwrap();
+        assert_eq!(ends(&e)[0], [(0, 18_000), (34_000, 40_000)], "the grabbed track's partner follows a start trim too");
+        assert_eq!(ends(&e)[1], [(0, 18_000), (34_000, 40_000)]);
+        e.execute("edit.trim_clip", &json!({"clip": ids[0].0, "end": 20_000, "exact": true})).unwrap();
+        assert_eq!(ends(&e)[1][0], (0, 18_000), "exact trims only the clip named");
+        assert!(e.undo() && e.undo() && e.undo());
+        assert_eq!(ends(&e), before);
     }
 }
