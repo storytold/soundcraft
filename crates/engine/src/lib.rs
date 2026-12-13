@@ -393,11 +393,12 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode and live input flags.
+    /// Restore the previous document while retaining current edit mode, Options settings and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
+        self.keep_options(&cur);
         self.keep_runtime_track_states(&cur);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -405,11 +406,12 @@ impl Engine {
         true
     }
 
-    /// Restore the next document while retaining current edit mode and live input flags.
+    /// Restore the next document while retaining current edit mode, Options settings and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
+        self.keep_options(&cur);
         self.keep_runtime_track_states(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -429,6 +431,60 @@ impl Engine {
                 ed.set_flag(f, from.edit.flag(f));
             }
         }
+    }
+
+    /// Undo and Redo never change the Options settings: the `options.*` commands make no undo step.
+    fn keep_options(&mut self, from: &Session) {
+        // The flags of the `options.*` toggles in `cmd/setup_more.rs`.
+        const FLAGS: [&str; 10] = [
+            "options.destructive_punch",
+            "options.transport_online",
+            "options.dynamic_transport",
+            "options.marker_target_follows_first_selected_track",
+            "options.midi_thru",
+            "options.auto_spot_clips",
+            "options.edit_tool_mode_keyboard_lock",
+            "options.calibration_mode",
+            "options.midi_live_mode",
+            "options.low_latency_monitoring",
+        ];
+        macro_rules! keep {
+            ($($field:ident),*) => {
+                let (ed, old) = (&self.doc.edit, &from.edit);
+                if $(ed.$field != old.$field)||* || FLAGS.iter().any(|f| ed.flag(f) != old.flag(f)) {
+                    let ed = &mut Arc::make_mut(&mut self.doc).edit;
+                    $(ed.$field.clone_from(&old.$field);)*
+                    for f in FLAGS {
+                        ed.set_flag(f, old.flag(f));
+                    }
+                }
+            };
+        }
+        keep!(
+            loop_record,
+            quickpunch,
+            pre_post_roll,
+            loop_playback,
+            link_timeline_edit,
+            link_track_edit,
+            insertion_follows_playback,
+            tab_to_transient,
+            mirrored_midi,
+            automation_follows_edit,
+            markers_follow_edit,
+            layered_editing,
+            click,
+            countoff,
+            midi_merge,
+            pre_fader_metering,
+            delay_compensation,
+            record_mode,
+            scrolling,
+            solo_mode,
+            keyboard_focus,
+            pre_roll,
+            post_roll
+        );
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track

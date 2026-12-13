@@ -517,6 +517,46 @@ fn undo_leaves_the_edit_mode_and_shuffle_lock_alone() {
     }
 }
 
+/// The Options settings make no undo step, so Undo and Redo of an earlier edit leave them as set.
+#[test]
+fn undo_and_redo_leave_the_options_settings_alone() {
+    let (mut e, t, _) = engine("slip");
+    let before = clips(&e, t);
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 0, "end": 500}));
+    let cut = clips(&e, t);
+    let edit = |e: &Engine| serde_json::to_value(&e.session().edit).unwrap();
+    // Each round gives every Options setting a new value, then undoes or redoes the cut.
+    for (round, step, clips_now) in [(0, Engine::undo as fn(&mut Engine) -> bool, &before), (1, Engine::redo, &cut)] {
+        let mut changed = std::collections::BTreeSet::new();
+        for spec in soundcraft_engine::command_specs().iter().filter(|s| s.id.starts_with("options.") && !s.undoable) {
+            let p = match (spec.id, round) {
+                ("options.scrolling", 0) => json!({"mode": "center"}),
+                ("options.scrolling", _) => json!({"mode": "page"}),
+                ("options.solo_mode", 0) => json!({"mode": "afl"}),
+                ("options.solo_mode", _) => json!({"mode": "pfl"}),
+                ("options.keyboard_focus", 0) => json!({"focus": "clips"}),
+                ("options.keyboard_focus", _) => json!({"focus": "groups"}),
+                ("options.pre_roll" | "options.post_roll", r) => json!({"length": 4800 * (r + 1)}),
+                ("options.trackpunch", 1) => json!({"value": false}),
+                _ => json!({}),
+            };
+            let was = edit(&e);
+            run(&mut e, spec.id, p);
+            let now = edit(&e);
+            let keys: Vec<String> = now.as_object().unwrap().iter().filter(|&(k, v)| was[k.as_str()] != *v).map(|(k, _)| k.clone()).collect();
+            assert!(!keys.is_empty(), "{} changes a setting", spec.id);
+            changed.extend(keys);
+        }
+        let set = edit(&e);
+        assert!(step(&mut e));
+        assert_eq!(&clips(&e, t), clips_now, "the cut moves");
+        let now = edit(&e);
+        for k in &changed {
+            assert_eq!(now[k.as_str()], set[k.as_str()], "{k} stays as set (round {round})");
+        }
+    }
+}
+
 #[test]
 fn shuffle_cuts_reaching_before_the_session_start_keep_the_spacing() {
     let (mut e, t, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0)]);
