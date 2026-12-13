@@ -188,8 +188,12 @@ impl EditorLink {
     /// attaching it: `None` when it can't resize (`canResize`), else the size `checkSizeConstraint`
     /// settles on. The same negotiation the host window runs, except that `canResize` and
     /// `checkSizeConstraint` are asked before `attached` (the window asks once attached), which
-    /// some plugins answer differently. For diagnostics and tests.
+    /// some plugins answer differently. For diagnostics and tests. Main thread only, like
+    /// `open`: a plugin may create its platform view in `createView`.
     pub fn probe_resize(&self, w: u32, h: u32) -> Result<Option<(u32, u32)>, String> {
+        if !window::on_main_thread() {
+            return Err("plugin editors must be probed for resizing on the main thread".into());
+        }
         let g = self.lock();
         let view = EditorLink::create_view(&g)?;
         // SAFETY: valid view.

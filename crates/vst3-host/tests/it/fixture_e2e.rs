@@ -384,6 +384,7 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     assert!(ed.idle().is_empty());
     if cfg!(any(target_os = "macos", windows, unix)) {
         assert!(ed.open().unwrap_err().contains("main thread"), "test threads are not the main thread");
+        assert!(p.editor_resize(640, 480).unwrap_err().contains("main thread"), "no view is created off the main thread");
     } else {
         assert!(ed.open().is_err(), "unsupported elsewhere");
     }

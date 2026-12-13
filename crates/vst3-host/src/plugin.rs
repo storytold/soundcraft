@@ -177,7 +177,7 @@ impl Vst3Plugin {
     /// How the editor would take a user resize of its window to `w`×`h`, without opening it:
     /// `None` when it can't be resized (`IPlugView::canResize`), else the size it constrains the
     /// request to (`checkSizeConstraint`), as the host window negotiates it. For diagnostics and
-    /// tests; real plugins expect this on the main thread. The view is not attached, so a plugin
+    /// tests, on the main thread only (an error elsewhere). The view is not attached, so a plugin
     /// that only knows its constraints once attached may accept any size here.
     #[doc(hidden)]
     pub fn editor_resize(&self, w: u32, h: u32) -> Result<Option<(u32, u32)>, String> {
