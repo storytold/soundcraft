@@ -88,3 +88,71 @@ fn hovering_a_shortened_name_shows_the_full_name_in_the_mix_window() {
     h.run_steps(4);
     assert_hover_shows_the_full_name(&mut h, "narrow Mix strip");
 }
+
+/// The harness with a second track, "Kick", selected, in the Edit window or a narrow Mix window.
+fn kick_selected(mix: bool) -> Harness<'static, SoundApp> {
+    let mut h = harness();
+    h.state_mut().engine.execute("track.new", &serde_json::json!({"name": "Kick"})).unwrap();
+    h.state_mut().run("edit.select", serde_json::json!({"tracks": ["Kick"]})).unwrap();
+    if mix {
+        h.state_mut().ui.window = MainWindow::Mix;
+        h.state_mut().ui.narrow_mix = true;
+    }
+    h.run_steps(4);
+    h
+}
+
+fn only_plate_track_selected(h: &Harness<SoundApp>) -> bool {
+    let session = h.state().engine.session();
+    let id = session.track_by_name(NAME).unwrap().id;
+    session.edit.selected_tracks.iter().eq([&id])
+}
+
+/// The plate's default action, as assistive technology sends it, and Enter with the plate focused each select
+/// its track, as a click does.
+fn assert_activation_selects(mix: bool, view: &str) {
+    let label = format!("{NAME} track name");
+    let mut h = kick_selected(mix);
+    assert!(!only_plate_track_selected(&h), "{view}: Kick starts selected");
+    h.get_by_label(&label).click_accesskit();
+    h.run_steps(2);
+    assert!(only_plate_track_selected(&h), "{view}: the accessibility action selects {NAME:?}");
+
+    let mut h = kick_selected(mix);
+    h.get_by_label(&label).focus();
+    h.run_steps(1);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(2);
+    assert!(only_plate_track_selected(&h), "{view}: Enter on the focused plate selects {NAME:?}");
+}
+
+#[test]
+fn activating_the_edit_window_name_plate_selects_its_track() {
+    assert_activation_selects(false, "Edit window");
+}
+
+#[test]
+fn activating_the_mix_strip_name_plate_selects_its_track() {
+    assert_activation_selects(true, "narrow Mix strip");
+}
+
+/// A double click on the plate still opens Rename Track for its track.
+fn assert_double_click_renames(mix: bool, view: &str) {
+    let mut h = kick_selected(mix);
+    let label = format!("{NAME} track name");
+    let plate = h.get_by_label(&label);
+    plate.click();
+    plate.click();
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), Some("rename_track"), "{view}: double click opens Rename Track");
+}
+
+#[test]
+fn double_clicking_the_edit_window_name_plate_opens_rename() {
+    assert_double_click_renames(false, "Edit window");
+}
+
+#[test]
+fn double_clicking_the_mix_strip_name_plate_opens_rename() {
+    assert_double_click_renames(true, "narrow Mix strip");
+}
