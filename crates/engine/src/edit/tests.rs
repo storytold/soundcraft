@@ -227,11 +227,11 @@ fn insert_silence_and_trim() {
 #[test]
 fn fades_and_crossfades() {
     let (mut s, t) = session_with_clip();
-    assert_eq!(create_fades(&mut s, t, Range::new(500, 1500), FadeShape::Linear), 1);
+    assert_eq!(create_fades(&mut s, t, Range::new(500, 1500), FadeShape::Linear).made, 1);
     assert_eq!(s.track(t).unwrap().clips()[0].fade_in.len, 500);
     let (mut s, t) = session_with_clip();
     separate_at(&mut s, t, 3000);
-    assert_eq!(create_fades(&mut s, t, Range::new(2900, 3100), FadeShape::EqualPower), 1);
+    assert_eq!(create_fades(&mut s, t, Range::new(2900, 3100), FadeShape::EqualPower).made, 1);
     let c = s.track(t).unwrap().clips();
     assert_eq!(c[0].end(), 3100);
     assert_eq!(c[1].start, 2900);

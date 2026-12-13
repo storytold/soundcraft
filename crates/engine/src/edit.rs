@@ -960,19 +960,39 @@ fn material_len(s: &Session, c: &Clip) -> Option<Samples> {
     }
 }
 
+/// Why a crossfade can't be made at a boundary: neither clip has audio in its file past it.
+pub const NO_CROSSFADE_AUDIO: &str = "can't create a crossfade here: neither clip has audio past the boundary to overlap";
+
+/// What [`create_fades`] did on a track.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FadesMade {
+    /// Fades and crossfades created.
+    pub made: usize,
+    /// Crossfades made shorter than the selection asked, because a clip has too little audio past
+    /// the boundary.
+    pub shortened: usize,
+    /// Boundaries left as they were because neither clip has audio past them to overlap.
+    pub skipped: usize,
+}
+
 /// Create fades from a selection (the incumbent's Edit › Fades › Create semantics):
 /// a range across a clip boundary makes a crossfade; at a clip start a fade-in; at its end a fade-out.
-pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeShape) -> usize {
+///
+/// A crossfade needs each clip to play on past the boundary, which only the audio in its file
+/// beyond the clip edge (its handle) allows. The crossfade covers the part of the selection both
+/// clips can play: it is shortened on a side whose clip has too little audio, and both clips fade
+/// over that one span. A boundary where neither clip has any is skipped and left as it is.
+pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeShape) -> FadesMade {
+    let mut out = FadesMade::default();
     if range.is_empty() {
-        return 0;
+        return out;
     }
     let handles: Vec<(ClipId, Samples)> = {
-        let Some(tr) = s.track(track) else { return 0 };
+        let Some(tr) = s.track(track) else { return out };
         tr.clips().iter().map(|c| (c.id, material_len(s, c).map_or(0, |n| n.saturating_sub(c.source_offset()).saturating_sub(c.length)))).collect()
     };
-    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return 0 };
+    let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return out };
     pl.sort();
-    let mut made = 0;
     let mut xfaded: Vec<ClipId> = Vec::new();
     let n = pl.clips.len();
     // Crossfades between adjacent clips whose boundary is inside the range.
@@ -987,30 +1007,39 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             // Extend each clip into the other's territory using its handles.
             let ext_a = after.min(a_handle).max(0);
             let ext_b = before.min(b_handle).max(0);
+            // Neither clip gets a plain fade at this boundary either: that would dip there.
+            xfaded.push(a.id);
+            xfaded.push(b.id);
+            if ext_a + ext_b == 0 {
+                out.skipped += 1;
+                continue;
+            }
+            if ext_a < after || ext_b < before {
+                out.shortened += 1;
+            }
+            let len = ext_a + ext_b;
             if let Some(ca) = pl.clips.get_mut(i) {
                 ca.length += ext_a;
-                ca.fade_out = Fade { len: (ext_a + before).min(ca.length), shape, curvature: 0.0 };
+                ca.fade_out = Fade { len: len.min(ca.length), shape, curvature: 0.0 };
             }
             if let Some(cb) = pl.clips.get_mut(i + 1) {
                 let old = cb.start;
                 cb.trim_start_to(old - ext_b);
-                cb.fade_in = Fade { len: (ext_b + after).min(cb.length), shape, curvature: 0.0 };
+                cb.fade_in = Fade { len: len.min(cb.length), shape, curvature: 0.0 };
             }
-            made += 1;
-            xfaded.push(a.id);
-            xfaded.push(b.id);
+            out.made += 1;
         }
     }
     for c in pl.clips.iter_mut().filter(|c| !xfaded.contains(&c.id)) {
         if range.start <= c.start && range.end > c.start && range.end < c.end() {
             c.fade_in = Fade { len: range.end - c.start, shape, curvature: 0.0 };
-            made += 1;
+            out.made += 1;
         } else if range.end >= c.end() && range.start > c.start && range.start < c.end() {
             c.fade_out = Fade { len: c.end() - range.start, shape, curvature: 0.0 };
-            made += 1;
+            out.made += 1;
         }
     }
-    made
+    out
 }
 
 /// Remove fades on clips touching `range`.

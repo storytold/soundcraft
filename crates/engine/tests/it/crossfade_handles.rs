@@ -1,0 +1,99 @@
+//! A crossfade needs audio past the boundary on at least one side: what Create Fades does when the
+//! clips have less than the selection asks for.
+
+use serde_json::json;
+use soundcraft_engine::Engine;
+use soundcraft_model::{Clip, ClipId, Source, SourceId, TrackId};
+
+fn source(id: u64, frames: u64) -> Source {
+    Source {
+        id: SourceId(id),
+        name: "src".into(),
+        path: "src.wav".into(),
+        channels: 1,
+        frames,
+        sample_rate: 48_000,
+        format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
+        time_reference: 0,
+        unsaved: false,
+    }
+}
+
+/// Clip A 0..1000 and clip B 1000..2000, butted, each reading its own 2000-frame file. `a_after` is
+/// how much file A has after its end, `b_before` how much file B has before its start.
+fn butted(a_after: i64, b_before: i64) -> (Engine, TrackId, [ClipId; 2]) {
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    s.sources.push(source(1, 2000));
+    s.sources.push(source(2, 2000));
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    let a_offset = 2000 - 1000 - a_after;
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips =
+        vec![Clip::audio(a, "a", SourceId(1), a_offset, 0, 1000), Clip::audio(b, "b", SourceId(2), b_before, 1000, 1000)];
+    (e, t, [a, b])
+}
+
+/// (start, end) of A's fade-out and of B's fade-in, absolute.
+fn fade_spans(e: &Engine, [a, b]: [ClipId; 2]) -> ((i64, i64), (i64, i64)) {
+    let a = e.session().find_clip(a).unwrap().1.clone();
+    let b = e.session().find_clip(b).unwrap().1.clone();
+    ((a.end() - a.fade_out.len, a.end()), (b.start, b.start + b.fade_in.len))
+}
+
+#[test]
+fn a_crossfade_between_clips_with_no_audio_past_the_boundary_is_refused() {
+    let (mut e, t, _) = butted(0, 0);
+    let before = e.session().clone();
+    let undo_len = e.undo_history().len();
+    let err = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 1100})).unwrap_err();
+    assert!(err.to_string().contains("crossfade"), "{err}");
+    assert_eq!(e.session(), &before);
+    assert_eq!(e.undo_history().len(), undo_len);
+}
+
+#[test]
+fn a_crossfade_with_audio_on_one_side_covers_one_span_on_both_clips() {
+    // Only B has audio before its start, so the crossfade can't reach past the boundary into B.
+    let (mut e, t, ids) = butted(0, 500);
+    let r = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 1100})).unwrap();
+    let (a_out, b_in) = fade_spans(&e, ids);
+    // A fades out over exactly the span B fades in over, so neither plays alone at a dip.
+    assert_eq!(a_out, b_in);
+    assert!(a_out.0 >= 900 && a_out.1 <= 1100 && a_out.1 > a_out.0, "{a_out:?}");
+    assert!(r["shortened"].as_u64().unwrap_or(0) > 0, "{r}");
+    // The mirror: only A has audio past its end.
+    let (mut e, t, ids) = butted(500, 0);
+    let r = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 1100})).unwrap();
+    let (a_out, b_in) = fade_spans(&e, ids);
+    assert_eq!(a_out, b_in);
+    assert!(a_out.0 >= 900 && a_out.1 <= 1100 && a_out.1 > a_out.0, "{a_out:?}");
+    assert!(r["shortened"].as_u64().unwrap_or(0) > 0, "{r}");
+}
+
+#[test]
+fn a_crossfade_with_enough_audio_on_both_sides_covers_the_selection() {
+    let (mut e, t, ids) = butted(500, 500);
+    let r = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 1100})).unwrap();
+    assert_eq!(fade_spans(&e, ids), ((900, 1100), (900, 1100)));
+    assert_eq!(r["shortened"].as_u64().unwrap_or(0), 0, "{r}");
+}
+
+#[test]
+fn a_range_that_also_makes_a_fade_skips_the_boundary_without_audio_and_says_so() {
+    // On a second track the same range starts a clip, so it makes a fade-in there.
+    let (mut e, t, [a, b]) = butted(0, 0);
+    let t2 = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    let c = s.new_clip_id();
+    s.track_mut(t2).and_then(|t| t.playlist_mut()).unwrap().clips = vec![Clip::audio(c, "c", SourceId(1), 0, 900, 1000)];
+    let r = e.execute("edit.fades_create", &json!({"tracks": [t.0, t2.0], "start": 900, "end": 1100})).unwrap();
+    assert!(r["skipped"].as_u64().unwrap_or(0) > 0, "{r}");
+    assert!(e.session().find_clip(c).unwrap().1.fade_in.len > 0);
+    let (a, b) = (e.session().find_clip(a).unwrap().1.clone(), e.session().find_clip(b).unwrap().1.clone());
+    assert_eq!((a.end(), b.start), (1000, 1000), "the clips stay butted");
+    assert_eq!((a.fade_out.len, b.fade_in.len), (0, 0));
+}

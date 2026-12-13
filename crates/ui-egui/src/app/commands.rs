@@ -37,6 +37,9 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
+                if id == "edit.fades_create" {
+                    self.report_fades(&v);
+                }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
@@ -47,6 +50,17 @@ impl SoundApp {
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// Says when Create Fades made a crossfade shorter than the selection, or left a boundary
+    /// alone, because a clip has too little audio past it.
+    fn report_fades(&mut self, v: &Value) {
+        let count = |key: &str| v.get(key).and_then(Value::as_u64).unwrap_or(0);
+        if count("skipped") > 0 {
+            self.ui.status = crate::localization::text("Some crossfades were not created: neither clip has audio past the boundary").to_string();
+        } else if count("shortened") > 0 {
+            self.ui.status = crate::localization::text("Crossfade shortened to the audio both clips have past the boundary").to_string();
         }
     }
 }
