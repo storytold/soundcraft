@@ -49,6 +49,8 @@ pub struct NoteDrag {
     pub start: egui::Pos2,
     pub dx_ticks: i64,
     pub dy_semi: i64,
+    /// Alt (Option on macOS) is held: the move copies the notes and leaves them in place.
+    pub copy: bool,
 }
 
 /// The MIDI clip being edited: the first selected MIDI clip, else a MIDI clip under the insertion
@@ -387,18 +389,6 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
     let drag = app.midi.drag.clone();
     for (i, n) in sequence.notes.iter().enumerate() {
         let (mut st, mut ln, mut p) = (n.start, n.length, i32::from(n.pitch));
-        if let Some(d) = &drag
-            && (d.index == i || (d.trim.is_none() && app.midi.selected.contains(&i) && app.midi.selected.contains(&d.index)))
-        {
-            match d.trim {
-                Some(end) => (st, ln) = trimmed(st, ln, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, i)),
-                None => {
-                    st = (st + d.dx_ticks).max(0);
-                    p = (p + d.dy_semi as i32).clamp(0, 127);
-                }
-            }
-        }
-        let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
         let sel = app.midi.selected.contains(&i);
         let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
         let fill = if sel {
@@ -406,6 +396,22 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
         } else {
             Color32::from_rgb((f32::from(base.r()) * k) as u8, (f32::from(base.g()) * k) as u8, (f32::from(base.b()) * k) as u8)
         };
+        if let Some(d) = &drag
+            && (d.index == i || (d.trim.is_none() && sel && app.midi.selected.contains(&d.index)))
+        {
+            match d.trim {
+                Some(end) => (st, ln) = trimmed(st, ln, end, d.dx_ticks, grid_ticks, trim_room(&sequence.notes, i)),
+                None => {
+                    // A copy leaves the note where it is: draw it there, and the copy where it lands.
+                    if d.copy {
+                        painter.rect(g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0)), 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
+                    }
+                    st = (st + d.dx_ticks).max(0);
+                    p = (p + d.dy_semi as i32).clamp(0, 127);
+                }
+            }
+        }
+        let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
         painter.rect(r, 2.0, fill, Stroke::new(1.0, Color32::BLACK), StrokeKind::Inside);
     }
 }
@@ -424,7 +430,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
             if !app.midi.selected.contains(&i) {
                 app.midi.selected = vec![i];
             }
-            app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0 });
+            app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0, copy: false });
         } else {
             app.midi.band = Some(p);
         }
@@ -461,6 +467,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
     {
         d.dx_ticks = g.snap((p.x - d.start.x) / px_per_tick);
         d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
+        d.copy = ui.input(|i| i.modifiers.alt);
     }
     if resp.drag_stopped()
         && let Some(d) = app.midi.drag.take()
@@ -484,6 +491,13 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
                     };
                 }
             }
+        } else if d.copy && (d.dx_ticks != 0 || d.dy_semi != 0) {
+            let copied = app.run(
+                "midi.notes_move",
+                json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "copy": true}),
+            );
+            // The copies become the selection, at their indices after the engine's re-sort.
+            app.midi.selected = copied.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
             let _ = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
             app.midi.selected.clear();

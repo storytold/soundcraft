@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("midi.note_add", "Add Note", [], None, "{clip, pitch, start_ticks, length_ticks?: 480, velocity?: 100, channel?: 0}", always, note_add),
         cmd!("midi.note_edit", "Edit Note", [], None, "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?}", always, note_edit),
         cmd!("midi.note_delete", "Delete Notes", [], None, "{clip, indices: [n]}", always, note_delete),
-        cmd!("midi.notes_move", "Move Notes", [], None, "{clip, indices: [n], ticks?: 0, semitones?: 0}", always, notes_move),
+        cmd!("midi.notes_move", "Move Notes", [], None, "{clip, indices: [n], ticks?: 0, semitones?: 0, copy?: false}", always, notes_move),
     ]
 }
 
@@ -123,6 +123,8 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let idx = indices(p);
     let dt = i64_or(p, "ticks", 0);
     let ds = i64_or(p, "semitones", 0);
+    // With `copy`, the notes stay where they are and moved copies of them are added.
+    let copy = p.get("copy").and_then(Value::as_bool).unwrap_or(false);
     let seq = seq_mut(e, id, "midi.notes_move")?;
     // Clamp the shared delta so the earliest selected note stops at tick 0 and the selection keeps its spacing.
     let earliest = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| n.start).min();
@@ -130,15 +132,19 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(m) => dt.max(0i64.saturating_sub(m).min(0)),
         None => dt,
     };
-    for (i, n) in seq.notes.iter_mut().enumerate() {
-        if idx.contains(&i) {
-            n.start = n.start.saturating_add(dt).max(0);
-            n.pitch = i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8;
+    let shift = |n: &Note| Note { start: n.start.saturating_add(dt).max(0), pitch: i64::from(n.pitch).saturating_add(ds).clamp(0, 127) as u8, ..*n };
+    let moved: Vec<Note> = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| shift(n)).collect();
+    if copy {
+        seq.notes.extend_from_slice(&moved);
+    } else {
+        for (i, n) in seq.notes.iter_mut().enumerate() {
+            if idx.contains(&i) {
+                *n = shift(n);
+            }
         }
     }
-    let moved: Vec<Note> = seq.notes.iter().enumerate().filter(|(i, _)| idx.contains(i)).map(|(_, n)| *n).collect();
     seq.sort();
-    // Where the moved notes ended up after sorting, so the editor can keep them selected.
+    // Where the moved notes (or their copies) ended up after sorting, so the editor can keep them selected.
     let mut taken = vec![false; seq.notes.len()];
     let mut indices = Vec::with_capacity(moved.len());
     for m in &moved {
@@ -231,6 +237,33 @@ mod tests {
         assert_eq!(r["indices"], json!([1]));
         let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
         assert_eq!(notes["notes"][1]["start"], 720);
+    }
+
+    #[test]
+    fn notes_move_with_copy_keeps_the_originals_and_adds_moved_copies() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for (pitch, start) in [(60, 0), (64, 480)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start})).unwrap();
+        }
+        let notes = |e: &Engine| match e.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
+            Some(ClipContent::Midi { sequence }) => sequence.notes.clone(),
+            _ => Vec::new(),
+        };
+        let originals = notes(&e);
+        let r = e.execute("midi.notes_move", &json!({"clip": clip, "indices": [0, 1], "ticks": 960, "semitones": 2, "copy": true})).unwrap();
+        let after = notes(&e);
+        assert_eq!(after.len(), originals.len() * 2, "the copies are added");
+        assert!(originals.iter().all(|o| after.contains(o)), "the originals stay where they were");
+        let copies: Vec<usize> = serde_json::from_value(r["indices"].clone()).unwrap();
+        assert_eq!(copies.len(), originals.len());
+        for (o, c) in originals.iter().zip(&copies) {
+            let n = after[*c];
+            assert!(n.start > o.start && n.pitch > o.pitch, "the reported indices are the moved copies");
+        }
+        assert!(e.undo(), "one undo step");
+        assert_eq!(notes(&e), originals);
     }
 
     #[test]
