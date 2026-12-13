@@ -179,7 +179,7 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
         return Err(EngineError::Io(format!("{path}: the session cannot preserve this linked path")));
     }
     let identity = super::managed::identify(&full, folders);
-    let loaded = super::managed::load(&full, identity.as_ref(), None, rate, false)?;
+    let loaded = super::managed::load(&full, identity.as_ref(), None, rate, false, None)?;
     Ok(DecodedImport {
         key: file_key(&full),
         rate,

@@ -455,6 +455,9 @@ impl MonoWavAaf {
         Self::write(1, false, "mxf")
     }
     fn write(wav_channels: usize, embedded: bool, extension: &str) -> Self {
+        Self::with_lengths(wav_channels, embedded, extension, [96_000; 2])
+    }
+    fn with_lengths(wav_channels: usize, embedded: bool, extension: &str, lengths: [i64; 2]) -> Self {
         use craft_aaf::model::{CClip, CItem, CKind, CTrack, Composition, Document, Source};
         use craft_aaf::time::{FrameRate, Tick};
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -484,7 +487,7 @@ impl MonoWavAaf {
                 frame_rate: FrameRate::FPS_25,
                 sample_rate: 48000,
                 bits: 16,
-                length: Tick::from_units(frames as i64, 48000),
+                length: Tick::from_units(lengths[i], 48000),
                 offset: Tick::ZERO,
                 start_tc: None,
                 tc_rate: FrameRate::FPS_25,
@@ -1279,6 +1282,11 @@ fn a_source_at_another_rate_is_refused_for_its_rate_and_the_preview_names_both_r
 
 #[cfg(any(unix, windows))]
 fn recordings(f: &MonoWavAaf) -> impl Fn(usize, i32) -> Vec<u8> + use<> {
+    recordings_with_frames(f, 96_000)
+}
+
+#[cfg(any(unix, windows))]
+fn recordings_with_frames(f: &MonoWavAaf, frames: i32) -> impl Fn(usize, i32) -> Vec<u8> + use<> {
     use craft_media::mxf::{OpAtomPcm, PackageIds, Umid, write_opatom_pcm};
     use std::fs;
     let dir = std::path::absolute(&f.dir).unwrap();
@@ -1287,7 +1295,7 @@ fn recordings(f: &MonoWavAaf) -> impl Fn(usize, i32) -> Vec<u8> + use<> {
     move |i: usize, sign: i32| {
         let ids = PackageIds { file: Umid(named.file_references[&i].file_package_umid), ..PackageIds::from_seed("turnover", "dialogue") };
         let opts = OpAtomPcm { sample_rate: 48000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
-        write_opatom_pcm(&opts, &(0..96000).map(|n| sign * (1_000_000 + (n % 251) * 20_000)).collect::<Vec<_>>()).unwrap()
+        write_opatom_pcm(&opts, &(0..frames).map(|n| sign * (1_000_000 + (n % 251) * 20_000)).collect::<Vec<_>>()).unwrap()
     }
 }
 
@@ -1459,4 +1467,62 @@ fn an_mxf_recording_is_only_looked_for_in_the_media_folder() {
         let src = e.session().sources.last().unwrap();
         assert_eq!(std::path::Path::new(&src.path).parent(), Some(media.as_path()), "{}", path.display());
     }
+}
+
+/// Only the first MXF exists. The missing reel has a large descriptor but
+/// consumes no decoded PCM. Both sets of edits must survive the round trip.
+#[cfg(any(unix, windows))]
+#[test]
+fn long_opatom_turnover_streams_across_save_and_reopen() {
+    let frames = (1 << 23) + 123;
+    let f = MonoWavAaf::with_lengths(1, false, "mxf", [frames, 1 << 30]);
+    let path = f.dir.join("Dialogue.A1.mxf");
+    std::fs::write(&path, recordings_with_frames(&f, frames as i32)(0, 1)).unwrap();
+    let preview = f.preview().unwrap();
+    let mut e = Engine::default();
+    let args = json!({"plan":preview["plan"], "media_dir":f.dir, "selected":[0,1]});
+    let report = e.execute("file.import_aaf", &args).unwrap();
+    assert_eq!(report["offline"].as_array().unwrap().len(), 1, "{report}");
+    let check = |e: &Engine| {
+        let s = e.session();
+        let source = |i: usize| s.tracks[i].clips()[0].source().unwrap();
+        let audio = s.pool.get(source(0)).unwrap();
+        assert!(soundcraft_mix::streamed(audio).is_some());
+        assert_eq!(soundcraft_mix::source_frames(audio), frames as usize);
+        assert!(!s.pool.contains(source(1)));
+        assert_eq!(s.tracks[1].clips()[1].source_offset(), 16_000);
+        for start in [soundcraft_mix::STREAM_BLOCK - 1, frames as usize - 3] {
+            let samples = soundcraft_mix::source_span(audio, start, 3).unwrap();
+            assert_eq!(samples[0].len(), 3);
+            for (i, v) in samples[0].iter().enumerate() {
+                let expected = (1_000_000 + ((start + i) % 251) * 20_000) as f32 / 8_388_608.0;
+                assert!((v - expected).abs() < 1e-6, "{start} + {i}: {v} vs {expected}");
+            }
+        }
+    };
+    check(&e);
+    let session = json!({"path": f.dir.join("Long.scraft")});
+    e.execute("session.save", &session).unwrap();
+    drop(e);
+    let mut reopened = Engine::default();
+    reopened.execute("session.open", &session).unwrap();
+    check(&reopened);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn opatom_preflight_rejects_oversize_and_checks_the_real_recording() {
+    let f = MonoWavAaf::mxf();
+    let preview = f.preview().unwrap();
+    let mut args = json!({"plan":preview["plan"], "media_dir":f.dir, "selected":[0]});
+    let mut e = Engine::default();
+    args["plan"]["sources"][0]["frames"] = json!((1_u64 << 30) + 1);
+    let err = e.execute("file.import_aaf", &args).unwrap_err();
+    assert!(err.to_string().contains("import memory limit"), "{err}");
+    assert!(e.session().tracks.is_empty());
+    std::fs::write(f.dir.join("Dialogue.A1.mxf"), recordings(&f)(0, 1)).unwrap();
+    args["plan"]["sources"][0]["frames"] = json!(1 << 24);
+    let report = e.execute("file.import_aaf", &args).unwrap();
+    assert!(report["offline"].to_string().contains("differs from the AAF"), "{report}");
+    assert!(e.session().pool.is_empty());
 }

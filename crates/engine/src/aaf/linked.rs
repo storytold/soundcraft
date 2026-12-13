@@ -2,7 +2,7 @@
 //! the media folder or the Media Folders, checks that it is the recording the AAF means, and keeps
 //! the edits of one it can't find, which come online when the Media Folders are searched later.
 use super::bad;
-use crate::io::managed::{Finder, load_source};
+use crate::io::managed::{self, Finder};
 use crate::{Engine, Result};
 use soundcraft_interchange::{Media, Plan};
 use soundcraft_model::{MediaIdentity, Source, SourceAudio};
@@ -81,14 +81,17 @@ pub(super) fn load(finder: &mut Finder, src: &mut Source, rate: u32) -> Option<A
 fn find(finder: &mut Finder, src: &Source, rate: u32) -> Result<(PathBuf, [u8; 32], Arc<SourceAudio>)> {
     let identity = src.media_identity.as_ref().ok_or_else(|| bad("not a recording"))?;
     let path = PathBuf::from(&src.path);
-    match load_source(src, &path, rate, false) {
+    // The plan has already established one mono channel at the session rate.
+    // Demand exactly that many frames before decoding or building an overview.
+    let read = |path: &Path, digest| managed::load(path, Some(identity), digest, rate, false, Some(src.frames));
+    match read(&path, None) {
         Ok(direct) => {
             finder.agrees(identity, &path, direct.digest)?;
             Ok((path, direct.digest, direct.audio))
         }
         Err(why) if !finder.enabled() => Err(why),
         Err(why) => {
-            let found = finder.find(identity, None).and_then(|(path, _)| Ok((load_source(src, &path, rate, false)?, path)));
+            let found = finder.find(identity, None).and_then(|(path, digest)| Ok((read(&path, Some(digest))?, path)));
             let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
             Ok((path, loaded.digest, loaded.audio))
         }

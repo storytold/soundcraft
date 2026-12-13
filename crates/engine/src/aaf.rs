@@ -194,17 +194,21 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
         media.path = linked::hint(engine, media, Path::new(media_dir))?;
     }
     let built = build_session(plan).map_err(|e| bad(e.to_string()))?;
-    let (mut total_samples, mut linked_samples) = (0u64, 0u64);
+    let mut total_samples = 0u64;
+    #[cfg(any(unix, windows))]
+    let mut linked_samples = 0u64;
     for src in &built.session.sources {
         if src.media_identity.is_some() {
-            if cfg!(not(any(unix, windows))) {
-                return Err(bad("MXF recordings need the desktop app"));
+            #[cfg(not(any(unix, windows)))]
+            return Err(bad("MXF recordings need the desktop app"));
+            #[cfg(any(unix, windows))]
+            {
+                linked_samples = crate::io::managed::linked_cost(src.frames)
+                    .and_then(|cost| linked_samples.checked_add(cost))
+                    .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
+                    .ok_or_else(|| bad("selected recordings exceed the import memory limit; select fewer tracks"))?;
+                continue;
             }
-            linked_samples = linked_samples
-                .checked_add(src.frames)
-                .filter(|n| *n <= crate::io::MAX_IMPORT_SAMPLES as u64)
-                .ok_or_else(|| bad("selected full sources exceed the decoded import limit; select fewer tracks"))?;
-            continue;
         }
         if !Path::new(&src.path).is_absolute() {
             return Err(bad("source paths must be absolute"));

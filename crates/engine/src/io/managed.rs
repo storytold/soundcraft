@@ -224,9 +224,36 @@ pub(crate) struct Loaded {
     pub metadata: (FileFormat, u64),
 }
 
+/// AAF preflight, in f32 samples. Short mono recordings are decoded in full.
+/// Long ones retain a block cache, one verification block, block hashes and
+/// a waveform overview (min, max, power). Allow for vector growth. Keep the
+/// original per-file ceiling even when the file can stream.
+pub(crate) fn linked_cost(frames: u64) -> Option<u64> {
+    use soundcraft_mix::{OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS};
+    if frames > MAX_IMPORT_SAMPLES as u64 {
+        return None;
+    }
+    if frames < super::session::stream_min_samples() {
+        return Some(frames);
+    }
+    let cache = (STREAM_BLOCK * STREAM_CACHE_BLOCKS) as u64;
+    let verification = (verified::BLOCK / size_of::<f32>()) as u64;
+    let overview = frames.div_ceil(OVERVIEW_FRAMES as u64) * 6;
+    // One 32-byte hash per verification block at up to four bytes per PCM sample.
+    let hashes = frames.div_ceil(verification) * 2 * (size_of::<blake3::Hash>() / size_of::<f32>()) as u64;
+    Some(cache + verification + overview + hashes)
+}
+
 /// Verify and decode from one handle. A linked file always has a digest after import,
 /// even when there is no embedded identity to check or look up in the catalog.
-pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
+pub(crate) fn load(
+    path: &Path,
+    identity: Option<&MediaIdentity>,
+    expected: Option<[u8; 32]>,
+    rate: u32,
+    whole: bool,
+    aaf_frames: Option<u64>,
+) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
     file_access::check_read(path).map_err(error)?;
     let (verified, digest) = verified::Verified::new(super::open_regular(path)?).map_err(|e| fail(&e))?;
@@ -250,6 +277,11 @@ pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Opti
                 return Err(fail(&"only PCM audio at a whole sample rate can be linked"));
             };
             let frames = usize::try_from(track.stored_sample_frames()).map_err(|e| fail(&e))?;
+            // The import plan is untrusted. Check the header before a short
+            // file can trigger an unexpected decode or resample.
+            if aaf_frames.is_some_and(|n| n != frames as u64 || rate != sample_rate) {
+                return Err(fail(&"recording length or sample rate differs from the AAF"));
+            }
             if !whole && rate == sample_rate && frames as u64 >= threshold && frames > 0 {
                 // op_atom_track_by_package requires exactly one mono sound track.
                 let audio = soundcraft_mix::open_streamed_mono(path, rate, frames as u64, move |start, len| {
@@ -312,7 +344,7 @@ pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Opti
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the
 /// one the session used.
 pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, whole: bool) -> Result<Loaded> {
-    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, whole)?;
+    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, whole, None)?;
     let same_length = src.sample_rate != rate || soundcraft_mix::source_frames(&loaded.audio) as u64 == src.frames;
     if !same_length || loaded.audio.buffer.num_channels() != src.channels {
         return Err(error(format!("{}: its length or channels differ from the session's", path.display())));
