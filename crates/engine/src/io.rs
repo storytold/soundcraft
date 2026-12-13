@@ -1085,10 +1085,11 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 #[cfg(not(target_arch = "wasm32"))]
 fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
-    // The names of the take already in the folder, in order; none when the folder may not be read.
+    // The names of the take already in the folder, in order. A folder that may not be listed (a
+    // Unix folder its owner may enter but not read) is asked name by name up to the first free one.
     let mut used: Vec<u32> = match crate::file_access::check_read(dir).ok().and_then(|()| std::fs::read_dir(dir).ok()) {
         Some(entries) => entries.filter_map(|entry| take_number(&entry.ok()?.file_name().to_string_lossy(), stem)).collect(),
-        None => Vec::new(),
+        None => (0..10_000u32).take_while(|&k| std::fs::symlink_metadata(dir.join(name(k))).is_ok()).collect(),
     };
     used.sort_unstable();
     if let Some(&k) = used.iter().find(|&&k| holds_streamed(&dir.join(name(k)), st, rate)) {

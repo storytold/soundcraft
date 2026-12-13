@@ -825,6 +825,35 @@ fn a_copy_of_a_long_import_under_a_later_name_is_reused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A destination folder that may be entered but not listed (Unix mode 0300) still has its copy
+/// of the take found, by name, and reused.
+#[cfg(unix)]
+#[test]
+fn a_copy_of_a_long_import_in_a_folder_that_cannot_be_listed_is_reused() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fresh_dir("import-copy-unlisted");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let media = copy.join("Audio Files");
+    std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let opened = crate::io::streamed_outputs();
+    let written = crate::io::save_session_copy(&e, &path);
+    std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(written.unwrap(), 0, "the copy is found by name and reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&media), 1);
+    drop((_limit, e));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A link left in the destination that names the file a save is about to write is never taken
 /// for a copy of the take, and its name is passed over. (Skipped where links cannot be made.)
 #[test]
