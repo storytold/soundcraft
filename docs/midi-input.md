@@ -80,7 +80,8 @@ stopped before its end (Stop, or Record pressed again) replaces only up to the s
 it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
 from the start of the range. Recording from an insertion point with pre-roll on starts at the
-insertion point: the pre-roll only plays, like a punch range with no end.
+insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the
+pre-roll, the pass records nothing.
 One **Undo** removes the take.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of

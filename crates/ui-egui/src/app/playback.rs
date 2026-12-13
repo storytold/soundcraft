@@ -281,7 +281,12 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
         });
-        let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
+        // A punch keeps no audio past where the transport stopped. The input starts taking in
+        // before playback does, so a take holds a little more than was played: going by its
+        // length alone, a Stop inside the pre-roll would place a sliver past the punch-in.
+        let placed =
+            soundcraft_engine::io::Recording { punch: plan.punch.map(|p| Range::new(p.start, p.end.min(stopped_at).max(p.start))), ..plan.clone() };
+        let ids = soundcraft_engine::io::place_recording(&mut self.engine, &placed, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -733,6 +738,33 @@ mod tests {
         }
         let notes = &clips_of(&app, keys).into_iter().find(|c| c.0 == insertion).unwrap().2;
         assert_eq!(notes, &[170_000], "only the note played after the insertion point is recorded");
+        let _ = std::fs::remove_file(&base);
+        let _ = std::fs::remove_file(&take);
+    }
+
+    /// Stopped inside the pre-roll before the insertion point: nothing is recorded. The audio
+    /// input started a buffer before playback did, so the take file holds 1 024 frames more than
+    /// the transport played; that must not place a clip past the insertion point.
+    #[test]
+    fn stopping_in_the_pre_roll_of_an_insertion_point_records_nothing() {
+        use soundcraft_playback::midi::MidiInputs;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Mic", "format": "mono"})).unwrap();
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let (mic, keys) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        let base = take_file("preroll-stop-base", 480_000);
+        record_pass(&mut app, mic, &base, &[24_000, 300_000], 480_000);
+        let before = (clips_of(&app, mic), clips_of(&app, keys));
+        let (insertion, pre, stop) = (144_000, 48_000, 143_000);
+        app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.pre_roll = pre;
+        app.run("edit.select", json!({"start": insertion, "end": insertion})).unwrap();
+        let take = take_file("preroll-stop-take", usize::try_from(stop - (insertion - pre) + 1_024).unwrap());
+        record_pass(&mut app, mic, &take, &[110_000], stop);
+        assert_eq!(clips_of(&app, mic), before.0, "audio: the take stopped in the pre-roll places nothing");
+        assert_eq!(clips_of(&app, keys), before.1, "MIDI: the notes of the pre-roll place nothing");
         let _ = std::fs::remove_file(&base);
         let _ = std::fs::remove_file(&take);
     }
