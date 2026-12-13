@@ -114,7 +114,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let tracks = if s.tracks.len() == 1 { crate::localized_format!("1 track") } else { crate::localized_format!("{n} tracks", n = s.tracks.len()) };
     let mut left = crate::localized_format!("{} · {} Hz · {} · {} · {}", s.name, s.sample_rate.hz(), depth, tracks, app.ui.status);
     soundcraft_model::truncate_chars(&mut left, 4 * soundcraft_model::MAX_NAME_CHARS);
-    status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), left);
+    status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), left, f32::INFINITY);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
     ui.painter().text(
         pos2(r.max.x - 10.0, r.center().y),
@@ -125,10 +125,14 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     );
 }
 
-/// Paints `text`, which ends with the status, at `pos`, and makes it the status's live region: the
-/// status is often set away from focus (a command's warning or error), so a screen reader is told.
-pub(crate) fn status_line(app: &SoundApp, ui: &mut Ui, pos: Pos2, text: String) {
-    let shown = ui.painter().text(pos, Align2::LEFT_CENTER, text, regular(11.0), Tokens::current().text_dim);
+/// Paints `text`, which ends with the status, wrapped at `wrap` with its left middle at `pos`, and
+/// makes it the status's live region: the status is often set away from focus (a command's
+/// warning or error), so a screen reader is told.
+pub(crate) fn status_line(app: &SoundApp, ui: &mut Ui, pos: Pos2, text: String, wrap: f32) {
+    let colour = Tokens::current().text_dim;
+    let galley = ui.painter().layout(text, regular(11.0), colour, wrap);
+    let shown = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
+    ui.painter().galley(shown.min, galley, colour);
     let said = ui.interact(shown, ui.scope_id().with("status"), egui::Sense::hover());
     said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, if app.status_blank { "" } else { app.ui.status.as_str() }));
     ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));

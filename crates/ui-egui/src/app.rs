@@ -133,6 +133,7 @@ impl SoundApp {
             editor_poll_fixture: None,
             frame_ms: 0.0,
             status_blank: false,
+            status_blank_frame: None,
             last_frame: None,
             last_meter_poll: f64::NEG_INFINITY,
             last_meter_block: f64::NEG_INFINITY,
@@ -387,10 +388,12 @@ impl SoundApp {
             menus::menu_bar(self, ui);
         }
         // The same status said again is left out of the live regions for one frame, so they change.
-        self.status_blank = std::mem::take(&mut self.ui.status_repeat);
-        if self.status_blank {
+        // The frame, not the pass: a frame laid out twice keeps the blank in both passes.
+        if std::mem::take(&mut self.ui.status_repeat) {
+            self.status_blank_frame = Some(ctx.cumulative_frame_nr());
             ctx.request_repaint();
         }
+        self.status_blank = self.status_blank_frame == Some(ctx.cumulative_frame_nr());
         // With the Mix window in its own native window, the main window keeps Edit.
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),

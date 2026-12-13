@@ -170,3 +170,35 @@ fn a_missing_sample_warning_is_shown_and_announced_in_the_mix_window() {
     let said = h.get_by(|n| n.value().is_some_and(|v| v.contains(&warning)));
     assert_eq!(said.accesskit_node().live(), egui::accesskit::Live::Polite, "and its live region reads it out");
 }
+
+/// A long status (a long file name) wraps in a narrow Mix window rather than running off its edge.
+#[test]
+fn a_long_status_wraps_in_a_narrow_mix_window() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("window.mix", json!({})).unwrap();
+    let name = "a very long sample file name that a narrow window can't show on one line".repeat(3);
+    app.ui.say(format!("The sampler's sample isn't in this session: load {name}.wav again"));
+    let width = 480.0;
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(width, 600.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let text = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text.contains(&name) => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("the Mix window shows the status");
+    assert!(text.max.x <= width, "the status stays inside the window: {text:?}");
+    assert!(text.max.y <= 600.0, "and all its lines are on screen: {text:?}");
+}

@@ -3003,3 +3003,39 @@ fn the_same_status_again_is_announced_again() {
     h.run_steps(2);
     assert!(shown(&h), "and then is there again to be read");
 }
+
+/// A frame laid out twice (a pass discarded and run again) still leaves the repeated status out
+/// of the live region, in both the Edit and the Mix window, so it is said again.
+#[test]
+fn the_same_status_again_is_announced_again_when_a_frame_is_laid_out_twice() {
+    for window in ["window.edit", "window.mix"] {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 1})).unwrap();
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        app.run(window, json!({})).unwrap();
+        let discard = std::rc::Rc::new(std::cell::Cell::new(false));
+        let again = discard.clone();
+        let mut h = Harness::builder().with_size(vec2(1400.0, 900.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+            move |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+                if again.take() {
+                    ctx.request_discard("a second layout pass in this frame");
+                }
+            },
+            app,
+        );
+        let message = "The sampler's sample isn't in this session: load kick.wav again";
+        let shown = |h: &Harness<SoundApp>| h.query_by(|n| n.value().is_some_and(|v| v.contains(message))).is_some();
+        h.state_mut().ui.say(message.into());
+        h.run_steps(3);
+        assert!(shown(&h), "{window}: the status line has the message");
+        h.state_mut().ui.say(message.into());
+        discard.set(true);
+        h.step();
+        assert!(!shown(&h), "{window}: a second pass in the same frame still leaves the repeat out for that frame");
+        h.run_steps(2);
+        assert!(shown(&h), "{window}: and then it is there again to be read");
+    }
+}
