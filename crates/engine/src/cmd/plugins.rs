@@ -252,7 +252,7 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
             Format::Clap => soundcraft_clap_host::search_dirs().0,
             _ => soundcraft_vst3_host::search_dirs().0,
         };
-        if standard.iter().any(|d| d.as_path() == std::path::Path::new(&absolute)) {
+        if names_a_standard_folder(std::path::Path::new(&absolute), &standard) {
             return Err(bad(id, format!("`{given}` is a standard {} folder, searched already", format.id())));
         }
     }
@@ -281,6 +281,14 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
     }
     let folders: Vec<String> = marks.folders(format).iter().map(|p| p.display().to_string()).collect();
     Ok(json!({"format": format.id(), "folders": folders, "saved": saved}))
+}
+
+/// Whether `folder` is one of the `standard` folders however either is spelled: relative (a relative `CLAP_PATH`
+/// entry is reported as given), with `.` or `..` parts, or through a link. Both are compared as the folder they name.
+fn names_a_standard_folder(folder: &std::path::Path, standard: &[std::path::PathBuf]) -> bool {
+    let named = |p: &std::path::Path| crate::io::file_key(&std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()));
+    let folder = named(folder);
+    standard.iter().any(|d| named(d) == folder)
 }
 
 fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -313,6 +321,11 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
             .find(|x| x.id == plugin)
             .ok_or_else(|| bad(ID, format!("unknown plugin `{plugin}` (plugins.list)")))?;
         if !policy.format_on(entry.format) {
+            // Named only to a call that can read the switch: one that can't (it sees the format on) is told no more
+            // than that the plugin can't be rescanned now.
+            if marks.format_on(entry.format) {
+                return Err(bad(ID, format!("`{plugin}` isn't available for rescanning")));
+            }
             return Err(bad(ID, format!("`{plugin}` is a {} plugin, and that format is switched off (plugins.set_format)", entry.format.id())));
         }
         // The host's own path, not the listed text (a file name that isn't valid text reads back as another one).
@@ -508,6 +521,26 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("temp dir");
         dir
+    }
+
+    #[test]
+    fn a_standard_folder_is_known_however_it_is_spelled() {
+        let dir = std::fs::canonicalize(settings_dir("standard-spelling")).expect("canonical");
+        let other = settings_dir("standard-spelling-other");
+        // The same folder as a path relative to the working folder (how a relative `CLAP_PATH` entry is reported),
+        // and as one with `..` in it.
+        let cwd = std::env::current_dir().expect("cwd");
+        let up = cwd.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
+        let mut relative = PathBuf::new();
+        (0..up).for_each(|_| relative.push(".."));
+        dir.components().filter(|c| matches!(c, std::path::Component::Normal(_))).for_each(|c| relative.push(c));
+        let dotted = dir.join("..").join(dir.file_name().expect("name"));
+        for standard in [relative, dotted] {
+            assert!(super::names_a_standard_folder(&dir, std::slice::from_ref(&standard)), "{standard:?}");
+            assert!(!super::names_a_standard_folder(&other, &[standard]), "another folder stays addable");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&other);
     }
 
     #[test]
@@ -1438,6 +1471,27 @@ mod tests {
         assert_eq!(saved["recent"], json!(["compressor"]), "{saved}");
         assert!(e.plugin_marks.saved(), "nothing left unsaved");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An insert made by a call that may not write the settings is listed for the run, but a later save (made with
+    /// the desktop's own access) doesn't write it for that call.
+    #[test]
+    fn an_insert_a_calls_roots_kept_out_of_the_file_isnt_saved_later() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("recent-denied");
+        let agent = settings_dir("recent-denied-agent");
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        e.execute("plugins.list", &json!({})).unwrap();
+        confine(Some(&roots), || assert!(e.plugin_marks.note_recent("compressor").is_err(), "the call may not write there"));
+        assert_eq!(e.plugin_marks.current().recent(), ["compressor".to_string()], "still listed this run");
+        e.execute("plugins.set_favorite", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(crate::plugin_catalog::PREFS_FILE)).unwrap()).unwrap();
+        assert!(saved["recent"].as_array().is_none_or(|r| r.is_empty()), "not written by the desktop's save: {saved}");
+        assert!(!e.plugin_marks.saved(), "and still reported unsaved");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
     }
 
     /// A call that can't read the settings file isn't shown its marks, but what steers scans stays as last read: its
