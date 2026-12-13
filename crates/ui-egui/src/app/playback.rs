@@ -494,6 +494,7 @@ impl SoundApp {
                     }
                 }
                 TransportRequest::Locate(at) => {
+                    self.midi_take_located(at);
                     if self.is_playing() {
                         if let Some(p) = &self.player {
                             // One round for both places, so the loop start keeps the destination's cue.

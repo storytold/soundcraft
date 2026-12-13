@@ -600,3 +600,21 @@ fn a_toggle_during_a_pass_goes_by_the_tracks_it_can_change() {
     // Only audio tracks named: still refused, whichever way the toggle would go.
     assert!(matches!(e.execute("mix.record_arm", &json!({"tracks": [mic.0]})), Err(EngineError::Disabled(..))));
 }
+
+/// During a pass, R on an audio track grouped with a MIDI track goes by the MIDI track its group
+/// reaches: a second press takes that track out again.
+#[test]
+fn a_toggle_during_a_pass_goes_by_the_midi_tracks_a_group_reaches() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, keys) = (new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.execute("track.group", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
+    assert_eq!((r["value"].clone(), r["unchanged"].clone()), (json!(true), json!([mic.0])));
+    assert!(arm(&e, keys) && !arm(&e, mic));
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
+    assert_eq!(r["value"], json!(false), "the second press takes the grouped MIDI track out");
+    assert!(!arm(&e, keys) && !arm(&e, mic));
+}
