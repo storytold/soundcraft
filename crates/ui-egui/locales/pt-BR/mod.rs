@@ -635,7 +635,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Main Counter" => "Contador principal",
         "Make Active" => "Ativar",
         "Make Inactive" => "Desativar",
-        "Make Inactive/Active" => "Desativar/Ativar",
         "Marker Controls" => "Controles de marcadores",
         "Marker Displays" => "Exibições de marcadores",
         "Marker Target Follows First Selected Track" => "Alvo do marcador acompanha a primeira faixa selecionada",

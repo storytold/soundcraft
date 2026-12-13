@@ -606,7 +606,6 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Main output: {}" => "主输出：{}",
         "Make Active" => "设为活动",
         "Make Inactive" => "设为非活动",
-        "Make Inactive/Active" => "设为非活动/活动",
         "Marker Controls" => "标记控制",
         "Marker Displays" => "标记显示",
         "Marker Target Follows First Selected Track" => "标记目标跟随首个所选轨道",

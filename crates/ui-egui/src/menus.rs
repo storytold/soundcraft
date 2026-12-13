@@ -590,10 +590,10 @@ pub fn shortcut_for(id: &str) -> Option<&'static str> {
 
 pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterator<Item = TrackId>) -> &'static str {
     let mut states = targets.into_iter().filter_map(|id| session.track(id)).map(|track| track.inactive);
-    match states.next() {
-        Some(inactive) if states.any(|state| state != inactive) => crate::localization::text("Make Inactive/Active"),
-        Some(true) => crate::localization::text("Make Active"),
-        _ => crate::localization::text("Make Inactive"),
+    if states.next() == Some(true) && states.all(|inactive| inactive) {
+        crate::localization::text("Make Active")
+    } else {
+        crate::localization::text("Make Inactive")
     }
 }
 

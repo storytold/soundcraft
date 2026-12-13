@@ -126,7 +126,7 @@ fn track_menu_labels_follow_active_inactive_and_mixed_selection() {
     let [active, inactive] = activation_tracks(h.state());
     check_activation(&mut h, &[active], None, "Make Inactive", [true, true]);
     check_activation(&mut h, &[inactive], None, "Make Active", [false, false]);
-    check_activation(&mut h, &[active, inactive], None, "Make Inactive/Active", [true, true]);
+    check_activation(&mut h, &[active, inactive], None, "Make Inactive", [true, true]);
 }
 
 #[test]
@@ -136,7 +136,7 @@ fn edit_and_mix_activation_labels_follow_the_context_targets() {
         let [active, inactive] = activation_tracks(h.state());
         check_activation(&mut h, &[active], Some(active), "Make Inactive", [true, true]);
         check_activation(&mut h, &[inactive], Some(inactive), "Make Active", [false, false]);
-        check_activation(&mut h, &[active, inactive], Some(inactive), "Make Inactive/Active", [true, true]);
+        check_activation(&mut h, &[active, inactive], Some(inactive), "Make Inactive", [true, true]);
         check_activation(&mut h, &[active], Some(inactive), "Make Active", [false, false]);
     }
 }
