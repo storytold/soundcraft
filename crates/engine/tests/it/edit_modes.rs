@@ -893,7 +893,7 @@ fn a_held_take_follows_its_playlist_when_unused_playlists_are_deleted() {
         // A second playlist, a copy of the first with its edit-locked clip, shown when the take is recorded.
         run(&mut e, "track.playlist_duplicate", json!({"track": t.0}));
         assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take.clone())], None).is_empty());
-        assert_eq!(e.locked_takes.held[0].playlist, 1);
+        assert_eq!(e.locked_takes.held[0].playlist, Some(1));
         if !keep_recorded {
             run(&mut e, "track.playlist_select", json!({"track": t.0, "index": 0}));
         }
@@ -909,6 +909,69 @@ fn a_held_take_follows_its_playlist_when_unused_playlists_are_deleted() {
         } else {
             assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(0), Some(1)), "{placed}");
             assert_eq!(locks(&e, t), before, "its playlist is gone: nothing lands on the one kept");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Playlists can share a name (Duplicate Playlist takes any name), so a held take finds its playlist by where it
+/// is, followed through Delete Unused Playlists and its Undo and Redo, never by its name: shown on another
+/// playlist of the same name, the take still goes to its own; when Delete Unused Playlists moved its playlist,
+/// it goes there; when it deleted it, the take is left out and nothing lands on the same-named playlist kept.
+#[test]
+fn a_held_take_finds_its_playlist_among_playlists_of_one_name() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-same-name-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let take = dir.join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    let cut = [(0, 12_000, true), (12_000, 24_000, false), (36_000, 60_000, true)];
+    let whole = [(0, 96_000, false, true)];
+    for case in ["shown elsewhere", "moved", "deleted", "moved, undone", "moved, undone, redone", "deleted, undone"] {
+        let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+        run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+        let name = e.session().track(t).unwrap().playlists[0].name.clone();
+        // A second playlist of the same name, a copy of the first with its edit-locked clip, shown when the take
+        // is recorded.
+        run(&mut e, "track.playlist_duplicate", json!({"track": t.0, "name": name}));
+        assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take.clone())], None).is_empty());
+        let deleted = case.starts_with("deleted");
+        if case == "shown elsewhere" || deleted {
+            run(&mut e, "track.playlist_select", json!({"track": t.0, "index": 0}));
+        }
+        if case != "shown elsewhere" {
+            run(&mut e, "track.playlist_delete_unused", json!({"track": t.0}));
+        }
+        if case.contains("undone") {
+            assert!(e.undo(), "{case}");
+            assert_eq!(e.session().track(t).unwrap().playlists.len(), 2, "{case}");
+        }
+        if case.contains("redone") {
+            assert!(e.redo(), "{case}");
+        }
+        let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        let on = |i: usize| -> Vec<(i64, i64, bool)> { tr.playlists[i].clips.iter().map(|c| (c.start, c.length, c.edit_locked)).collect() };
+        let untouched = |i: usize| -> Vec<(i64, i64, bool, bool)> {
+            tr.playlists[i].clips.iter().map(|c| (c.start, c.length, c.time_locked, c.edit_locked)).collect()
+        };
+        let counts = (placed["placed"].as_u64(), placed["left_out"].as_u64());
+        match case {
+            "shown elsewhere" | "moved, undone" => {
+                assert_eq!(counts, (Some(1), Some(0)), "{case}: {placed}");
+                assert_eq!(on(1), cut, "{case}: placed on its own playlist");
+                assert_eq!(untouched(0), whole, "{case}: the other playlist of that name stays");
+            }
+            "moved" | "moved, undone, redone" => {
+                assert_eq!(counts, (Some(1), Some(0)), "{case}: {placed}");
+                assert_eq!(tr.playlists.len(), 1, "{case}");
+                assert_eq!(on(0), cut, "{case}: placed on its own playlist, now first");
+            }
+            _ => {
+                assert_eq!(counts, (Some(0), Some(1)), "{case}: {placed}");
+                for i in 0..tr.playlists.len() {
+                    assert_eq!(untouched(i), whole, "{case}: its playlist was deleted: nothing lands on playlist {i}");
+                }
+            }
         }
     }
     let _ = std::fs::remove_dir_all(&dir);

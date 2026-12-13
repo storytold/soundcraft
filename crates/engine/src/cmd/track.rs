@@ -135,14 +135,20 @@ pub fn specs() -> Vec<CommandSpec> {
             let tracks = tracks_required(e, "track.playlist_delete_unused", p)?;
             let s = e.session_mut();
             let mut n = 0;
+            let mut kept = Vec::new();
             for t in tracks {
                 if let Some(tr) = s.track_mut(t)
                     && let Some(active) = tr.playlists.get(tr.active_playlist).cloned()
                 {
                     n += tr.playlists.len() - 1;
+                    kept.push((t, tr.active_playlist));
                     tr.playlists = vec![active];
                     tr.active_playlist = 0;
                 }
+            }
+            // A take held off the timeline follows its playlist to its new place, or is left out.
+            for (t, at) in kept {
+                e.locked_takes.playlists_deleted(t, at);
             }
             Ok(json!({"deleted": n}))
         }),

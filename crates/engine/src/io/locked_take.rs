@@ -48,10 +48,14 @@ impl OverEditLocked {
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeldTake {
     pub track: TrackId,
-    /// The playlist the take was recorded on: its place among the track's playlists, and its name
-    /// then, by which it is found again when Delete Unused Playlists has moved it. A loop pass after
-    /// the first makes a new playlist and shows it; the held pass still goes back to its own.
-    pub playlist: usize,
+    /// The playlist the take was recorded on: its place among the track's playlists, followed
+    /// when Delete Unused Playlists moves it, and through Undo and Redo of that (playlists can
+    /// share a name, so a name does not say which one it is). `None` once that playlist is
+    /// deleted: the take is left out. A loop pass after the first makes a new playlist and shows
+    /// it; the held pass still goes back to its own.
+    pub playlist: Option<usize>,
+    /// The name of that playlist then: a check only. A take whose place now holds a playlist of
+    /// another name is left out rather than placed there.
     pub playlist_name: String,
     /// Which take of the pass the clip is from: the clips of one take (one per file) are placed
     /// together or not at all.
@@ -79,10 +83,37 @@ impl LockedTakes {
         self.held.iter().any(|h| h.clip.source().is_some())
     }
 
-    /// Undo or Redo put `s` in place: let go of the takes whose track it does not have. A track
-    /// made after that can take the same id, and a take must never land on another track.
-    pub(crate) fn drop_takes_without_track(&mut self, s: &Session) {
-        self.held.retain(|h| s.track(h.track).is_some());
+    /// Undo or Redo replaced `before` with `after`: let go of the takes whose track `after` does
+    /// not have (a track made after that can take the same id, and a take must never land on
+    /// another track), and follow each take's playlist to its place in `after`.
+    ///
+    /// Playlists are only added at the end (New, Duplicate, a loop pass) or all deleted but the
+    /// one shown (Delete Unused Playlists), so the number of a track's playlists says what the
+    /// step did: Undo that brings back more of them takes back a Delete Unused Playlists, which
+    /// had moved the playlist kept, the one shown before it, to the first place; Redo that leaves
+    /// fewer does it again. Any other change keeps the places of the playlists still there.
+    pub(crate) fn follow_history(&mut self, before: &Session, after: &Session, undo: bool) {
+        self.held.retain(|h| after.track(h.track).is_some());
+        for h in &mut self.held {
+            let (Some(b), Some(a)) = (before.track(h.track), after.track(h.track)) else { continue };
+            let Some(at) = h.playlist else { continue };
+            let (was, now) = (b.playlists.len(), a.playlists.len());
+            h.playlist = if undo && was == 1 && now > 1 {
+                (at == 0).then_some(a.active_playlist)
+            } else if !undo && now == 1 && was > 1 {
+                (at == b.active_playlist).then_some(0)
+            } else {
+                (at < now).then_some(at)
+            };
+        }
+    }
+
+    /// Delete Unused Playlists kept only playlist `kept` of `track`, now its first: the takes held
+    /// on it go there, those held on another one are left out.
+    pub(crate) fn playlists_deleted(&mut self, track: TrackId, kept: usize) {
+        for h in self.held.iter_mut().filter(|h| h.track == track) {
+            h.playlist = h.playlist.filter(|at| *at == kept).map(|_| 0);
+        }
     }
 }
 
@@ -122,8 +153,14 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
         let (playlist, playlist_name) =
             s.track(track).map_or((0, String::new()), |t| (t.active_playlist, t.playlist().map_or_else(String::new, |p| p.name.clone())));
         let take = locks.report.held.last().map_or(0, |h| h.take + 1);
-        let held =
-            clips.into_iter().map(|clip| HeldTake { track, playlist, playlist_name: playlist_name.clone(), take, clip, locked: locked.clone() });
+        let held = clips.into_iter().map(|clip| HeldTake {
+            track,
+            playlist: Some(playlist),
+            playlist_name: playlist_name.clone(),
+            take,
+            clip,
+            locked: locked.clone(),
+        });
         locks.report.held.extend(held);
         return Vec::new();
     }
@@ -138,22 +175,14 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
 }
 
 /// Where held take `h` can still go: the place among its track's playlists of the playlist it was
-/// recorded on, found by its name (a playlist has no other identity) at its old place or, when
-/// Delete Unused Playlists has moved it, at the one place that has that name. None when its track,
-/// that playlist or its file is no longer in the session.
+/// recorded on, as followed through Delete Unused Playlists and Undo ([`HeldTake::playlist`]).
+/// None when its track, that playlist or its file is no longer in the session, or when the
+/// playlist at that place no longer has the name it had.
 fn destination(s: &Session, h: &HeldTake) -> Option<usize> {
+    let playlist = h.playlist?;
     let t = s.track(h.track)?;
-    let at_its_place = t.playlists.get(h.playlist).is_some_and(|p| p.name == h.playlist_name);
-    let playlist = if at_its_place {
-        h.playlist
-    } else {
-        let mut named = t.playlists.iter().enumerate().filter(|(_, p)| p.name == h.playlist_name);
-        match (named.next(), named.next()) {
-            (Some((i, _)), None) => i,
-            _ => return None,
-        }
-    };
-    h.clip.source().is_none_or(|src| s.source(src).is_some()).then_some(playlist)
+    let named = t.playlists.get(playlist).is_some_and(|p| p.name == h.playlist_name);
+    (named && h.clip.source().is_none_or(|src| s.source(src).is_some())).then_some(playlist)
 }
 
 /// The edit-locked clips that placing the held takes would cut now, on the playlists they would go
