@@ -25,6 +25,18 @@ fn a_filled_slot_is_refused_and_the_panel_stays_closed() {
     assert_eq!(h.state().plugin_slot.slot, Some((voice(&h), 2)));
 }
 
+/// A `track` that is there but isn't a track id is refused, never taken as the selected track.
+#[test]
+fn a_mistyped_track_is_refused_not_taken_as_the_selected_one() {
+    let mut h = harness(app(true));
+    for track in [json!("1"), json!(1.5), json!(-1)] {
+        let err = h.state_mut().run("ui.plugin_slot", json!({"track": track, "slot": 0})).unwrap_err();
+        assert!(err.contains("track"), "{track}: {err}");
+    }
+    assert!(!h.state().ui.show_plugin_slot, "the panel stays closed");
+    assert_eq!(h.state().plugin_slot.slot, None);
+}
+
 #[test]
 fn group_by_and_the_view_are_kept_through_the_engine() {
     let dir = std::env::temp_dir().join(format!("sc-plugin-slot-view-{}", std::process::id()));

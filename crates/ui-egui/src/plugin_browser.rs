@@ -267,6 +267,22 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, Stri
     (r, warnings)
 }
 
+/// The warnings a command's reply carries (an insert whose Recent list couldn't be saved, say).
+fn reply_warnings(v: &Value) -> Vec<String> {
+    v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect()
+}
+
+/// A result followed by the warnings that came with it, each once: a clean result is announced alone.
+fn with_warnings(mut note: String, warnings: &[String]) -> String {
+    for w in warnings {
+        if !note.contains(w.as_str()) {
+            note.push(' ');
+            note.push_str(w);
+        }
+    }
+    note
+}
+
 /// Read the plugins, the recent list and the user's preset names when the list went stale.
 pub(crate) fn refresh(app: &mut SoundApp) {
     // Moved by a change from elsewhere while the window showed its list, not by the window's own action (which asks
@@ -412,7 +428,8 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         }
         (None, _) => json!({"plugin": plugin.id}),
     };
-    let v = match run_noted(app, command, params).0 {
+    let (result, mut warnings) = run_noted(app, command, params);
+    let v = match result {
         Ok(v) => v,
         Err(e) => {
             app.plugin_browser.note =
@@ -440,6 +457,8 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
             ),
         };
     }
+    warnings.extend(reply_warnings(&v));
+    let note = with_warnings(note, &warnings);
     app.ui.status.clone_from(&note);
     app.plugin_browser.note = note;
     // The slot is filled: the next pick goes to the selected track again.
@@ -1107,6 +1126,27 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
 mod tests {
     use crate::theme::Tokens;
     use serde_json::json;
+
+    /// An insert whose Recent list couldn't be saved says so beside the result.
+    #[test]
+    fn an_insert_whose_recent_list_isnt_saved_says_so() {
+        let base = std::env::temp_dir().join(format!("sc-browser-recent-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a-file"), b"").unwrap();
+        let mut engine = soundcraft_engine::Engine::default();
+        // A settings folder that can't be made: its path runs through a file.
+        engine.set_settings_dir(&base.join("a-file").join("settings"));
+        let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
+        app.run("track.new", json!({"name": "Voice"})).unwrap();
+        super::refresh(&mut app);
+        let p = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
+        assert!(super::insert(&mut app, &p, None));
+        let note = app.plugin_browser.note.clone();
+        assert!(note.contains("inserted") && note.contains("not saved"), "{note}");
+        assert_eq!(app.ui.status, note, "the status line says the same");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// A preset setting that isn't a number is left out, as the insert menu leaves it out, and the rest still apply.
     #[test]
