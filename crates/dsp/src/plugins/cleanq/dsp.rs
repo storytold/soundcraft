@@ -232,7 +232,7 @@ struct Band {
     order: i32,
     last_type: i32,
     last_order: i32,
-    /// The place the filter state was last fed in; a change stops feeding a channel's state.
+    /// The place the filter state was last fed in; a change clears the channels it feeds anew.
     last_place: i32,
 
     freq_t: f64,
@@ -353,6 +353,60 @@ fn clear_band(b: &mut Band) {
     clear_bq(&mut b.det);
     b.fz_l = 0.0;
     b.fz_r = 0.0;
+}
+
+/// What feeds a band's left and right filter states in a place (`run_band`): 0 nothing, 1 the
+/// left input, 2 the right, 3 mid, 4 side.
+fn filter_feeds(place: i32) -> [u8; 2] {
+    match place {
+        PLACE_STEREO => [1, 2],
+        PLACE_LEFT => [1, 0],
+        PLACE_RIGHT => [0, 2],
+        PLACE_MID => [3, 0],
+        _ => [4, 0],
+    }
+}
+
+/// What feeds a band's left and right detector states in a place (`run_band`), coded as
+/// [`filter_feeds`].
+fn detector_feeds(place: i32) -> [u8; 2] {
+    match place {
+        PLACE_STEREO => [1, 2],
+        PLACE_LEFT => [1, 1],
+        PLACE_RIGHT => [2, 2],
+        PLACE_MID => [3, 3],
+        _ => [4, 4],
+    }
+}
+
+/// On a change of place, clears each channel's state whose feed changes and keeps the rest: a
+/// channel the band stops feeding would resume a stale tail when fed again, while one it still
+/// feeds goes on without a drop or restart.
+fn clear_changed_feeds(b: &mut Band, from: i32, to: i32) {
+    let (f0, f1) = (filter_feeds(from), filter_feeds(to));
+    if f0[0] != f1[0] {
+        for s in &mut b.sec {
+            s.z1l = 0.0;
+            s.z2l = 0.0;
+        }
+        b.fz_l = 0.0;
+    }
+    if f0[1] != f1[1] {
+        for s in &mut b.sec {
+            s.z1r = 0.0;
+            s.z2r = 0.0;
+        }
+        b.fz_r = 0.0;
+    }
+    let (d0, d1) = (detector_feeds(from), detector_feeds(to));
+    if d0[0] != d1[0] {
+        b.det.z1l = 0.0;
+        b.det.z2l = 0.0;
+    }
+    if d0[1] != d1[1] {
+        b.det.z1r = 0.0;
+        b.det.z2r = 0.0;
+    }
 }
 
 /// Which bell or shelf [`matched`] designs.
@@ -1128,9 +1182,7 @@ impl CleanQDsp {
 
         let mut force = false;
 
-        // A new place clears the state too: a channel the old place did not feed (the left of a
-        // band moved to the right) would otherwise resume a stale tail when it is fed again.
-        if !b.was_used || b.type_ != b.last_type || b.order != b.last_order || b.place != b.last_place {
+        if !b.was_used || b.type_ != b.last_type || b.order != b.last_order {
             if !b.was_used {
                 b.freq_s = b.freq_t;
                 b.q_s = b.q_t;
@@ -1145,6 +1197,9 @@ impl CleanQDsp {
             b.last_order = b.order;
             b.last_place = b.place;
             force = true;
+        } else if b.place != b.last_place {
+            clear_changed_feeds(b, b.last_place, b.place);
+            b.last_place = b.place;
         }
 
         let mut g = b.gain_t;
@@ -1428,6 +1483,32 @@ mod tests {
         let (l, r) = run(&mut d, &zeros, &zeros);
         let peak = l.iter().chain(&r).fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(peak < 1.0e-6, "silence after moving the band back and switching it on, got a peak of {peak}");
+    }
+
+    /// A place change keeps the state of a channel the band still feeds: a steep high cut settled
+    /// on a low tone in the right channel and moved from stereo to the right goes on exactly as if
+    /// it had stayed stereo there, with no drop or restart.
+    #[test]
+    fn a_new_place_keeps_a_channel_the_band_still_feeds() {
+        let right_out = |move_to_right: bool| {
+            let mut d = CleanQDsp::new();
+            d.set_parameter(band_param(0, K_FREQ), freq_to_knob(100.0));
+            d.set_parameter(band_param(0, K_Q), q_to_knob(std::f64::consts::FRAC_1_SQRT_2));
+            let steep = |place| pack_mode(&ModeFields { on: ON_ACTIVE, type_: TYPE_HIGH_CUT, place, slope: 7, dyn_: false });
+            d.set_parameter(band_param(0, K_MODE), steep(PLACE_STEREO));
+            let tone: Vec<f32> = (0..48_000).map(|i| (2.0 * PI * 50.0 * f64::from(i) / 48_000.0).sin() as f32).collect();
+            let zeros = vec![0.0f32; tone.len()];
+            run(&mut d, &zeros, &tone); // a second to settle
+            if move_to_right {
+                d.set_parameter(band_param(0, K_MODE), steep(PLACE_RIGHT));
+            }
+            run(&mut d, &zeros[..4800], &tone[..4800]).1
+        };
+        let (moved, stayed) = (right_out(true), right_out(false));
+        assert!(stayed.iter().any(|v| v.abs() > 0.5), "the tone passes the cut");
+        for (i, (a, b)) in moved.iter().zip(&stayed).enumerate() {
+            assert!((a - b).abs() < 1.0e-6, "sample {i}: {a} moved to the right, {b} left in stereo");
+        }
     }
 
     /// While a solo fades out after it is released, the fading signal keeps the soloed band's
