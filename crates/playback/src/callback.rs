@@ -826,10 +826,14 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
-        let monitoring = midi_live
-            || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm))
-            || self.mix.hosted_instrument_live(&self.session);
-        if !self.playing && !monitoring {
+        let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
+        // A working hosted instrument keeps the stopped engine running too, so its own keyboard
+        // plays and its editor responds (#1600). With nothing monitored only those instruments
+        // sound then, not the rest of the monitor mix.
+        let instruments = !monitoring && self.mix.hosted_instrument_live(&self.session);
+        self.mix.instruments_only = instruments;
+        let awake = monitoring || instruments;
+        if !self.playing && !awake {
             self.drop_midi();
             // What was rendered for a live instrument and not yet read is stale by the time
             // anything renders again: drop it, so it is not heard first then.
@@ -850,7 +854,7 @@ impl AudioState {
         for frame in out.chunks_mut(channels) {
             while self.read >= self.pending_len as f64 {
                 self.read -= self.pending_len as f64;
-                if !self.playing && !monitoring {
+                if !self.playing && !awake {
                     break;
                 }
                 self.render_next(quantum);
@@ -860,7 +864,7 @@ impl AudioState {
             }
             let i0 = self.read.floor() as usize;
             let fr = (self.read - i0 as f64) as f32;
-            let sounding = self.playing || monitoring;
+            let sounding = self.playing || awake;
             let nch = self.pending.len();
             let sample = |c: usize| {
                 let ch = self.pending.get(c);

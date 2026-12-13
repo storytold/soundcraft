@@ -159,6 +159,13 @@ pub struct MixEngine {
     pub midi_lost: u64,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
+    /// While [`Self::monitor_only`]: the engine runs only to keep hosted instruments
+    /// ([`instrument_live_while_stopped`]) processing, nothing is monitored. Those instruments'
+    /// tracks sound (their own keyboards play through their inserts and routing) and every other
+    /// source track stays silent, inserts included, so loading an instrument does not make the
+    /// rest of the session audible. Auxes, folders and the main outputs still carry what those
+    /// instruments send them.
+    pub instruments_only: bool,
     /// Recording: record-armed tracks hear their input (auto input).
     pub recording: bool,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
@@ -201,6 +208,7 @@ impl MixEngine {
             midi_ports: None,
             midi_lost: 0,
             monitor_only: false,
+            instruments_only: false,
             recording: false,
             metronome: false,
             external: false,
@@ -486,6 +494,7 @@ impl MixEngine {
             ports: self.midi_ports.as_deref(),
             midi_lost: self.midi_lost,
             monitor_only: self.monitor_only,
+            instruments_only: self.monitor_only && self.instruments_only,
             recording: self.recording,
         }
     }

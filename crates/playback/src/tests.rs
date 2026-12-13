@@ -762,19 +762,28 @@ impl Plugin for Counting {
 
 /// A stopped engine, no input device. Its session has an instrument track playing `instrument`
 /// and, when `generator`, an audio track whose only insert is a signal generator, which sounds
-/// whenever the mixer runs. With `instance`, a working instance of the instrument (one that
-/// counts its blocks in the returned counter) comes with the session.
-fn stopped_with_instrument(
-    instrument: &str,
-    generator: bool,
-    instance: bool,
-) -> (AudioState, std::sync::mpsc::Sender<Cmd>, soundcraft_model::Session, TrackId, Arc<std::sync::atomic::AtomicUsize>) {
+/// whenever that track is processed. With `instance`, a working instance of the instrument comes
+/// with the session: the built-in plugin of that id wrapped so it counts its blocks in the
+/// returned counter ("signal_generator" makes it sound, "gain" keeps it quiet).
+struct Stopped {
+    st: AudioState,
+    tx: std::sync::mpsc::Sender<Cmd>,
+    s: soundcraft_model::Session,
+    /// The instrument track.
+    t: TrackId,
+    /// The generator's audio track.
+    generator: Option<TrackId>,
+    blocks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+fn stopped_with_instrument(instrument: &str, generator: bool, instance: Option<&str>) -> Stopped {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
     let mut s = soundcraft_model::Session::default();
-    if generator {
+    let generator = generator.then(|| {
         let a = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
         s.track_mut(a).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
-    }
+        a
+    });
     let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
     s.track_mut(t).unwrap().instrument = Some(Insert::new(instrument));
     let shared = Arc::new(Shared {
@@ -787,14 +796,14 @@ fn stopped_with_instrument(
     let (tx, rx) = channel();
     let st = AudioState::new(rx, shared, Arc::new(soundcraft_model::Session::default()), 48_000.0, channel().0);
     let blocks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let instances = if instance {
-        let plugin = Box::new(Counting { inner: soundcraft_dsp::create("gain").unwrap(), blocks: Arc::clone(&blocks) });
-        vec![PreparedInstance { track: t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: instrument.into(), ch: 2, plugin }]
-    } else {
-        Vec::new()
-    };
+    let instances = instance
+        .map(|inner| {
+            let plugin = Box::new(Counting { inner: soundcraft_dsp::create(inner).unwrap(), blocks: Arc::clone(&blocks) });
+            vec![PreparedInstance { track: t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: instrument.into(), ch: 2, plugin }]
+        })
+        .unwrap_or_default();
     tx.send(Cmd::Session(Arc::new(s.clone()), instances)).unwrap();
-    (st, tx, s, t, blocks)
+    Stopped { st, tx, s, t, generator, blocks }
 }
 
 /// Runs `callbacks` stopped callbacks of 512 frames; whether the last one has sound in it.
@@ -804,31 +813,59 @@ fn sounds(st: &mut AudioState, callbacks: usize) -> bool {
     out.iter().any(|x| x.abs() > 1e-4)
 }
 
+/// Runs `callbacks` stopped callbacks of 512 frames; whether the last one left the mixer idle.
+fn idle(st: &mut AudioState, callbacks: usize) -> bool {
+    let quiet = !sounds(st, callbacks);
+    quiet && st.pending_len == 0
+}
+
+/// The peak the last rendered block metered on track `t` (none metered: silent).
+fn peak(st: &AudioState, t: TrackId) -> f32 {
+    st.mix.meters.get(&t).map_or(0.0, |m| m.peak.iter().copied().fold(0.0, f32::max))
+}
+
 #[test]
 fn a_hosted_instrument_keeps_the_stopped_callback_live() {
     // Its processor runs while stopped, so its own keyboard and editor respond (#1600).
-    let (mut st, _tx, _, _, blocks) = stopped_with_instrument("clap:test.live", false, true);
-    sounds(&mut st, 4);
-    assert!(blocks.load(Ordering::Relaxed) >= 4, "the stopped callback processes the hosted instrument");
-    // And the mixer it keeps running is heard (as live monitoring is).
-    let (mut st, ..) = stopped_with_instrument("clap:test.live", true, true);
-    assert!(sounds(&mut st, 4));
+    let mut x = stopped_with_instrument("clap:test.live", false, Some("gain"));
+    sounds(&mut x.st, 4);
+    assert!(x.blocks.load(Ordering::Relaxed) >= 4, "the stopped callback processes the hosted instrument");
+}
+
+#[test]
+fn a_stopped_hosted_instrument_is_heard_and_unrelated_sources_stay_quiet() {
+    // One stopped session, nothing armed or monitored: the hosted instrument plays through its
+    // own track, while the generator on the other track stays silent.
+    let mut x = stopped_with_instrument("clap:test.live", true, Some("signal_generator"));
+    let g = x.generator.unwrap();
+    assert!(sounds(&mut x.st, 4), "the hosted instrument is not heard");
+    assert!(peak(&x.st, x.t) > 0.01, "the instrument track is not metered");
+    assert!(peak(&x.st, g) <= 1e-6, "an unrelated track sounds because an instrument was loaded");
+    // Monitoring that track brings its generator back, as it did before (live monitoring is
+    // unchanged by the instrument).
+    x.s.track_mut(g).unwrap().mixer.input_monitor = true;
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
+    x.tx.send(Cmd::Input(record::InputRing::new(1, 48_000))).unwrap();
+    sounds(&mut x.st, 4);
+    assert!(peak(&x.st, g) > 0.01, "a monitored track's generator went quiet");
+    assert!(peak(&x.st, x.t) > 0.01, "the instrument went quiet while monitoring");
 }
 
 #[test]
 fn only_a_working_hosted_instrument_keeps_the_stopped_callback_live() {
     // A hosted instrument with no instance (not installed, or not created yet) has nothing to
-    // keep running: the generator on the other track stays silent.
-    let (mut st, ..) = stopped_with_instrument("clap:test.missing", true, false);
-    assert!(!sounds(&mut st, 4), "an instrument without an instance kept the mixer running");
+    // keep running.
+    let mut x = stopped_with_instrument("clap:test.missing", true, None);
+    assert!(idle(&mut x.st, 4), "an instrument without an instance kept the mixer running");
     // A built-in instrument plays live only through a MIDI keyboard.
-    let (mut st, ..) = stopped_with_instrument("subtractive_synth", true, false);
-    assert!(!sounds(&mut st, 4), "a built-in instrument kept the mixer running");
+    let mut x = stopped_with_instrument("subtractive_synth", true, None);
+    assert!(idle(&mut x.st, 4), "a built-in instrument kept the mixer running");
     // Nor does an inactive track.
-    let (mut st, tx, mut s, t, _) = stopped_with_instrument("clap:test.live", true, true);
-    s.track_mut(t).unwrap().inactive = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
-    assert!(!sounds(&mut st, 4), "an inactive instrument kept the mixer running");
+    let mut x = stopped_with_instrument("clap:test.live", true, Some("signal_generator"));
+    assert!(!idle(&mut x.st, 1), "the working instrument does not keep the mixer running");
+    x.s.track_mut(x.t).unwrap().inactive = true;
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
+    assert!(idle(&mut x.st, 4), "an inactive instrument kept the mixer running");
 }
 
 /// A hosted instrument whose output is not a number: the mixer takes it out after its first block.
@@ -857,44 +894,39 @@ impl Plugin for NotANumber {
 
 #[test]
 fn a_hosted_instrument_that_fails_stops_keeping_the_stopped_callback_live() {
-    let (mut st, tx, s, t, _) = stopped_with_instrument("clap:test.nan", true, false);
+    let mut x = stopped_with_instrument("clap:test.nan", true, None);
     let plugin = Box::new(NotANumber(soundcraft_dsp::create("gain").unwrap()));
-    tx.send(Cmd::Session(
-        Arc::new(s),
-        vec![PreparedInstance { track: t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.nan".into(), ch: 2, plugin }],
+    x.tx.send(Cmd::Session(
+        Arc::new(x.s.clone()),
+        vec![PreparedInstance { track: x.t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.nan".into(), ch: 2, plugin }],
     ))
     .unwrap();
     // The first blocks run the instrument, which fails; after that nothing keeps the mixer running.
-    assert!(!sounds(&mut st, 6), "a failed instrument kept the mixer running");
+    assert!(idle(&mut x.st, 6), "a failed instrument kept the mixer running");
 }
 
 #[test]
 fn audio_queued_for_a_live_instrument_is_not_heard_after_a_silent_stretch() {
-    // A callback one frame longer than BLOCK leaves BLOCK - 1 frames of the generator queued.
-    let (mut st, tx, mut s, t, _) = stopped_with_instrument("clap:test.live", true, true);
+    // A callback one frame longer than BLOCK leaves BLOCK - 1 frames of the instrument queued.
+    let mut x = stopped_with_instrument("clap:test.live", false, Some("signal_generator"));
     let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
-    st.fill(&mut out, 2);
-    assert!(out.iter().any(|x| x.abs() > 1e-4), "the generator is heard while the instrument is live");
+    x.st.fill(&mut out, 2);
+    assert!(out.iter().any(|v| v.abs() > 1e-4), "the instrument is heard while it is live");
     // The instrument goes: the stopped callback is silent.
-    let gone = {
-        let mut g = s.clone();
-        g.track_mut(t).unwrap().instrument = None;
-        g
-    };
-    tx.send(Cmd::Session(Arc::new(gone), Vec::new())).unwrap();
-    assert!(!sounds(&mut st, 1));
-    // It comes back, with the generator removed: nothing may sound, the old queue included.
-    let a = s.tracks.iter().find(|x| x.kind == soundcraft_model::TrackKind::Audio).unwrap().id;
-    s.track_mut(a).unwrap().mixer.inserts[0] = None;
+    let mut gone = x.s.clone();
+    gone.track_mut(x.t).unwrap().instrument = None;
+    x.tx.send(Cmd::Session(Arc::new(gone), Vec::new())).unwrap();
+    assert!(idle(&mut x.st, 1));
+    // It comes back as one that makes no sound: nothing may sound, the old queue included.
     let plugin = Box::new(Counting { inner: soundcraft_dsp::create("gain").unwrap(), blocks: Default::default() });
-    tx.send(Cmd::Session(
-        Arc::new(s),
-        vec![PreparedInstance { track: t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }],
+    x.tx.send(Cmd::Session(
+        Arc::new(x.s.clone()),
+        vec![PreparedInstance { track: x.t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }],
     ))
     .unwrap();
     let mut out = vec![0.0f32; 2 * 64];
-    st.fill(&mut out, 2);
-    assert!(out.iter().all(|x| x.abs() <= 1e-4), "audio queued before the silent stretch was played");
+    x.st.fill(&mut out, 2);
+    assert!(out.iter().all(|v| v.abs() <= 1e-4), "audio queued before the silent stretch was played");
 }
 
 #[test]
@@ -903,7 +935,7 @@ fn stopping_discards_unread_playback_frames() {
     // second, leaving BLOCK - 1 frames of playback in `pending`. A live hosted instrument keeps
     // the stopped output on, so without clearing them on Stop those frames would play out.
     use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
-    let (mut st, tx, mut s, _, _) = stopped_with_instrument("clap:test.live", false, true);
+    let Stopped { mut st, tx, mut s, .. } = stopped_with_instrument("clap:test.live", false, Some("gain"));
     let a = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5f32; 48_000]] })));
     let id = s.new_clip_id();

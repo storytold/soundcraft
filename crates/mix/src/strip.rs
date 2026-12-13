@@ -240,6 +240,8 @@ pub(crate) struct LiveInput<'a> {
     /// Ports whose events were dropped before this block.
     pub(crate) midi_lost: u64,
     pub(crate) monitor_only: bool,
+    /// Stopped and kept running only for hosted instruments ([`crate::MixEngine::instruments_only`]).
+    pub(crate) instruments_only: bool,
     pub(crate) recording: bool,
 }
 
@@ -505,7 +507,13 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     zero_buf(&mut strip.buf, frames);
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
+    // Kept running only for hosted instruments: any other source track is silent, its inserts
+    // too (a generator there must not start sounding because an instrument was loaded). One
+    // releasing live notes still finishes doing so. Auxes and folders carry the instruments.
+    let silent =
+        live.instruments_only && !matches!(t.kind, TrackKind::Aux | TrackKind::Folder) && !instrument_live_while_stopped(t) && !strip.live.touched();
     match t.kind {
+        _ if silent => {}
         TrackKind::Audio if !live.input.is_empty() && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording))) => {
             monitor_input(t, strip, live, frames);
         }
@@ -528,7 +536,12 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             c.iter_mut().take(frames).for_each(|x| *x *= trim);
         }
     }
-    run_inserts(t, strip, blk, &transport, input_age);
+    if silent {
+        // The delay compensation stays as it is, so nothing shifts when monitoring starts.
+        note_insert_latency(t, strip, pos);
+    } else {
+        run_inserts(t, strip, blk, &transport, input_age);
+    }
     let soloed_out = solo_muted(s, t, any_solo);
     strip.muted = t.mixer.mute || soloed_out;
     if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
