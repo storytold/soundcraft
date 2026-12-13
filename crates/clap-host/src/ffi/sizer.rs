@@ -27,6 +27,9 @@ pub(crate) struct GuiSizer {
     applying: AtomicU32,
     /// The size last given to the plugin (`width << 32 | height`), to skip repeated `set_size`.
     last: AtomicU64,
+    /// Tests: told once when a `set_target` from another thread is about to wait for the lock.
+    #[cfg(test)]
+    pub(super) on_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 /// The plugin and the two `clap.gui` calls a user resize needs (only where user resizes are
@@ -71,6 +74,8 @@ impl GuiSizer {
             resizable: AtomicBool::new(false),
             applying: AtomicU32::new(0),
             last: AtomicU64::new(0),
+            #[cfg(test)]
+            on_wait: Mutex::new(None),
         };
         s.set_last(w, h);
         s
@@ -114,6 +119,10 @@ impl GuiSizer {
         if *self.holder() == Some(std::thread::current().id()) {
             *self.pending() = Some(target);
             return;
+        }
+        #[cfg(test)]
+        if let Some(tx) = self.on_wait.lock().unwrap_or_else(PoisonError::into_inner).take() {
+            let _ = tx.send(());
         }
         *self.target.lock().unwrap_or_else(PoisonError::into_inner) = target;
     }

@@ -509,18 +509,19 @@ mod tests {
     };
 
     /// The link the fake `adjust_size` below calls into from a nested event loop, the drop it
-    /// lets start, and the signal that the drop is under way.
+    /// lets start, and the signal that the drop has reached the sizer's lock (or finished
+    /// without needing it).
     static KILLED_LINK: Mutex<Option<KilledLink>> = Mutex::new(None);
     type KilledLink = (Arc<GuiLink>, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
     unsafe extern "C" fn adjust_while_dropped(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
         let killed = KILLED_LINK.lock().unwrap_or_else(PoisonError::into_inner).take();
-        if let Some((link, start, started)) = killed {
+        if let Some((link, start, reached)) = killed {
             // A failure here (the test gave up) only shows as the test's own timeout.
             let _ = start.send(());
-            let _ = started.recv();
-            // Gives the drop time to take the link's lock and reach the sizer's.
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            // The drop let go of the link's lock and waits for the sizer's, which this thread
+            // holds (or it finished without it).
+            let _ = reached.recv();
             link.close();
             let _ = link.idle();
         }
@@ -547,8 +548,9 @@ mod tests {
             g.sizer = Some(sizer.clone());
         }
         let (start_tx, start) = channel();
-        let (started_tx, started) = channel();
-        *KILLED_LINK.lock().unwrap_or_else(PoisonError::into_inner) = Some((link.clone(), start_tx, started));
+        let (reached_tx, reached) = channel();
+        *sizer.on_wait.lock().unwrap_or_else(PoisonError::into_inner) = Some(reached_tx.clone());
+        *KILLED_LINK.lock().unwrap_or_else(PoisonError::into_inner) = Some((link.clone(), start_tx, reached));
         let (done_tx, done) = channel::<&str>();
         let resize_done = done_tx.clone();
         // `clap.gui` calls are main-thread only, and the link checks: the resize runs on "main".
@@ -561,8 +563,9 @@ mod tests {
             .expect("spawn");
         std::thread::spawn(move || {
             start.recv().unwrap();
-            started_tx.send(()).unwrap();
             link.kill();
+            // A drop that never waits for the sizer's lock signals once it is done.
+            let _ = reached_tx.send(());
             done_tx.send("drop").unwrap();
         });
         let mut finished: Vec<&str> = (0..2).filter_map(|_| done.recv_timeout(Duration::from_secs(10)).ok()).collect();
