@@ -967,14 +967,44 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
     let value = if bool_or(p, "next", false) { s.edit.nudge.stepped(true) } else { s.edit.nudge };
     let step = value.step_samples(s.edit.selection.start, s.sample_rate, &s.tempo, s.frame_rate) * count * if dir == 0 { 1 } else { dir };
-    let ids = clip_ids_param(e, p);
+    let mut ids = clip_ids_param(e, p);
+    let step = if shuffle(e.session()) && !ids.is_empty() { shuffle_nudge_plan(e.session(), &mut ids, step) } else { step };
     let s = e.session_mut();
-    let n = if ids.is_empty() { 0 } else { ops::move_clips(s, &ids, step, &[]) };
+    let n = if ids.is_empty() || step == 0 { 0 } else { ops::move_clips(s, &ids, step, &[]) };
     s.edit.selection = s.edit.selection.shifted(step);
     if s.edit.selection.start < 0 {
         s.edit.selection = s.edit.selection.shifted(-s.edit.selection.start);
     }
     Ok(json!({"moved": n, "by": step}))
+}
+
+/// Shuffle keeps clips from covering each other, so a nudge there carries the later clips on each
+/// track along (up to the first locked clip, which none may reach) and a nudge back stops at the
+/// clip before the earliest nudged one, or at 0. Adds the carried clips to `ids` and returns the
+/// step every track allows.
+fn shuffle_nudge_plan(s: &Session, ids: &mut Vec<ClipId>, step: Samples) -> Samples {
+    let mut step = step;
+    let mut carried = Vec::new();
+    for t in &s.tracks {
+        let clips = t.clips();
+        let Some(first) = clips.iter().filter(|c| ids.contains(&c.id) && !ops::locked(c)).map(|c| c.start).min() else { continue };
+        let mut last_end = first;
+        for c in clips.iter().filter(|c| c.start >= first) {
+            if ops::locked(c) {
+                // The carried clips may not reach a locked clip.
+                step = step.min(c.start.saturating_sub(last_end).max(0));
+                break;
+            }
+            last_end = last_end.max(c.end());
+            if !ids.contains(&c.id) {
+                carried.push(c.id);
+            }
+        }
+        let before = clips.iter().filter(|c| c.start < first).map(|c| c.end()).max().unwrap_or(0).min(first);
+        step = step.max(before.saturating_sub(first));
+    }
+    ids.extend(carried);
+    step
 }
 
 /// Same-track placement at the existing start is a no-op; quantization is a separate command.
@@ -1257,6 +1287,26 @@ mod tests {
 
     fn bounds(e: &Engine, t: TrackId) -> Vec<(Samples, Samples, Samples)> {
         e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end(), c.source_offset())).collect()
+    }
+
+    /// In Shuffle, Nudge never covers a clip: the later clips on the track move along with the
+    /// nudged one, and a nudge back stops at the clip before it (or at 0).
+    #[test]
+    fn shuffle_nudge_carries_the_later_clips_and_stops_at_the_one_before() {
+        let (mut e, t, ids) = trim_session(&[(0, 20_000, 0), (20_000, 20_000, 20_000), (40_000, 20_000, 40_000)]);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[1].0]})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 20_000, 0), (25_000, 45_000, 20_000), (45_000, 65_000, 40_000)]);
+        e.execute("edit.nudge", &json!({"direction": -1, "count": 3})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 20_000, 0), (20_000, 40_000, 20_000), (40_000, 60_000, 40_000)], "stops at the clip before");
+        let r = e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(r["moved"], 0, "already against it: nothing moves");
+        assert_eq!(bounds(&e, t)[1], (20_000, 40_000, 20_000));
+        e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(bounds(&e, t)[0], (0, 20_000, 0), "the first clip stops at 0");
     }
 
     #[test]
