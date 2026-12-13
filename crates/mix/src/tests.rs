@@ -2491,10 +2491,9 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
 
-/// Pro Tools sends go to output paths as well as busses (Reference Guide, Sends, printed
-/// p. 1468–1469 and 1475): a send to a named output path sums into that path's hardware channels
-/// in the path's width (a mono send to a stereo path is panned; a mono path is fed as a mono bus
-/// is), and a send to the main path joins the main mix.
+/// A send goes to an output path as well as to a bus: a send to a named output path sums into that
+/// path's hardware channels in the path's width (a mono send to a stereo path is panned; a mono
+/// path is fed as a mono bus is), and a send to the main path joins the main mix.
 #[test]
 fn a_send_to_an_output_path_sums_into_its_hardware_channels() {
     let (mut s, t) = session_with_dc(0.5, 4800);

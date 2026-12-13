@@ -80,8 +80,8 @@ fn typing_in_an_input_path_name_renames_it() {
     assert_eq!(h.state().engine.session().inputs[0].name, "PC1X");
 }
 
-/// Setup › I/O's Default restores Pro Tools' default output paths (Reference Guide, printed p. 58
-/// and 82–83): the unused path is deleted and the main path is "Out 1-2" on channels 1-2 again.
+/// Setup › I/O's Default restores the default output paths: the unused path is deleted and the
+/// main path is "Out 1-2" on channels 1-2 again.
 #[test]
 fn default_restores_the_default_output_paths() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -114,9 +114,9 @@ fn default_restores_the_default_output_paths() {
     assert_eq!((outputs[0].name.as_str(), outputs[0].first_channel), ("Out 1-2", 0));
 }
 
-/// Setup › I/O's Inputs page shows the device's default input paths, Pro Tools' stereo pairs
-/// (Reference Guide, "Default I/O Settings", printed p. 58), and its Default button deletes the
-/// input paths no track uses (p. 82–83). With no input device known, the first eight inputs.
+/// Setup › I/O's Inputs page shows the device's default input paths as stereo pairs, and its
+/// Default button deletes the input paths no track uses. With no input device known, the first
+/// eight inputs.
 #[test]
 fn the_inputs_page_shows_the_default_input_paths_and_default_restores_them() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -178,9 +178,8 @@ fn new_bus_skips_an_output_path_name() {
     assert_eq!(busses, ["Bus 2"]);
 }
 
-/// Setup › I/O says why it refused an edit in its own window, in plain words, as Pro Tools tells
-/// you in the I/O Setup what to correct (Reference Guide, printed p. 55, 77 and 87). The field
-/// goes back to the path's name.
+/// Setup › I/O says why it refused an edit in its own window, in plain words, so you see there
+/// what to correct. The field goes back to the path's name.
 #[test]
 fn a_refused_edit_is_explained_in_the_io_setup_window() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());

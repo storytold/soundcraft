@@ -12,8 +12,8 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
 
 /// The name an output or send selector shows for `r`. A route to an output path this session does
 /// not have (a deleted path in an older session, or an imported track's), or to one that does not
-/// fit the device, is marked unavailable: it plays nothing, as Pro Tools shows an inactive path in
-/// italics (Reference Guide, "Making Paths Active or Inactive", printed p. 85).
+/// fit the device, is marked unavailable: it plays nothing, and the label says so rather than
+/// looking like a working path.
 pub(crate) fn output_name(app: &SoundApp, r: &Route) -> String {
     let name = route_name(app, r);
     let Route::Hardware(path) = r else { return name };
@@ -152,9 +152,8 @@ fn numbered_input(name: &str) -> Option<(usize, usize)> {
 }
 
 /// The output paths a track output or send selector lists, as (label, the name `track.output` or
-/// `mix.send` is given): the main path, then the other paths in I/O Setup. As in Pro Tools, only
-/// the paths I/O Setup holds are offered (Reference Guide, "Paths in Sessions", printed p. 57;
-/// "Assigning Audio Outputs", p. 358); Default there makes one for every pair of the device.
+/// `mix.send` is given): the main path, then the other paths in I/O Setup. Only the paths I/O
+/// Setup holds are offered; Default there makes one for every pair of the device.
 pub(crate) fn output_path_choices(app: &SoundApp) -> Vec<(String, String)> {
     let session = app.engine.session();
     let main_name = session.outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
@@ -194,10 +193,10 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
         }
         let width = track.map_or(1, |track| track.channels().max(1));
         let channels = if channels == 0 { 8 } else { channels };
-        // Pro Tools' default input paths (Reference Guide, printed p. 58 and 82–83): every input
-        // for a mono track, the pairs In 1-2, In 3-4 … for a stereo one (blocks of its width for a
-        // wider one). A range off those that a track already uses (an older session's In 2-3)
-        // stays listed, so the sessions that use it keep working and can share it.
+        // The default input paths: every input for a mono track, the pairs In 1-2, In 3-4 … for a
+        // stereo one (blocks of its width for a wider one). A range off those that a track already
+        // uses (an older session's In 2-3) stays listed, so the sessions that use it keep working
+        // and can share it.
         let mut firsts: Vec<usize> = (0..channels / width).map(|block| block * width + 1).collect();
         firsts.extend(app.engine.session().tracks.iter().filter(|t| t.channels().max(1) == width).filter_map(|t| match &t.mixer.input {
             Route::Hardware(name) => {
@@ -265,9 +264,8 @@ mod tests {
     use egui_kittest::{Harness, kittest::Queryable};
     use serde_json::json;
 
-    /// A stereo track's input selector offers Pro Tools' default stereo input paths, In 1-2, In 3-4
-    /// and so on (Reference Guide, "Default I/O Settings" and "Restoring Default Paths and Path
-    /// Names", printed p. 58 and 82–83), not every adjacent pair; a mono track's offers every input.
+    /// A stereo track's input selector offers the default stereo input paths, In 1-2, In 3-4 and so
+    /// on, not every adjacent pair; a mono track's offers every input.
     /// A pair off the defaults that a track already uses (an older session's In 2-3) stays listed.
     #[test]
     fn the_stereo_input_selector_lists_the_default_pairs() {
@@ -336,10 +334,8 @@ mod tests {
         assert_eq!(super::output_name(&app, &soundcraft_model::Route::Main), "Out 1-2");
     }
 
-    /// As in Pro Tools, the output selector lists the paths I/O Setup holds and no others
-    /// (Reference Guide, "Paths in Sessions", printed p. 57; "Assigning Audio Outputs", p. 358):
-    /// an interface pair with no path is not offered, and once I/O Setup has its path, it is
-    /// listed and chosen by its name.
+    /// The output selector lists the paths I/O Setup holds and no others: an interface pair with no
+    /// path is not offered, and once I/O Setup has its path, it is listed and chosen by its name.
     #[test]
     fn the_output_selector_lists_only_the_output_paths_in_io_setup() {
         let _palette = crate::theme::lock_test_palette();

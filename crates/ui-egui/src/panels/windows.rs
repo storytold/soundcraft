@@ -980,8 +980,7 @@ fn main_output(app: &mut SoundApp, ui: &mut egui::Ui) {
     });
 }
 
-/// The device's default input paths, as Pro Tools' Input page lists them for an interface
-/// (Reference Guide, "Default I/O Settings", printed p. 58; "Default Path Names", p. 83): a stereo
+/// The device's default input paths, as the Input page lists them for an interface: a stereo
 /// path for each pair (In 1-2, In 3-4 …, a mono one for an odd last input), each with its mono
 /// inputs (In 1 … In N). They come from the device, so they are always there and need no saving;
 /// track input selectors offer them by these names. With no input device known, the first eight.
@@ -1019,9 +1018,9 @@ fn physical_paths(app: &mut SoundApp, ui: &mut egui::Ui, input: bool, channels: 
     let (new_path, default) = ui
         .horizontal(|ui| {
             let new_path = ui.button(crate::localization::text(if input { "New Input" } else { "New Output" })).clicked();
-            // Pro Tools' Default (Reference Guide, printed p. 58 and 82–83): delete the paths not in
-            // use, restore default names, and make a path for every pair of the device's outputs
-            // (the default inputs are always there, see `default_input_paths`).
+            // Default: delete the paths not in use, restore default names, and make a path for
+            // every pair of the device's outputs (the default inputs are always there, see
+            // `default_input_paths`).
             let tip = if input {
                 "Restore the default input paths of the current device"
             } else {
@@ -1136,8 +1135,8 @@ fn io_error_id() -> egui::Id {
 }
 
 /// Run an I/O Setup edit. A refusal is said in the window until an edit succeeds, and in the
-/// status line, without the command's name: Pro Tools tells you in the I/O Setup what to correct
-/// (Reference Guide, printed p. 55, 77 and 87).
+/// status line, without the command's name, so the user reads what to correct in the I/O Setup
+/// window itself.
 fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
     let result = app.run(id, args);
     match &result {

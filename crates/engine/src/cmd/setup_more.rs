@@ -396,8 +396,8 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
                 return Err(bad(id, "the main output path cannot be deleted"));
             }
             let path = s.outputs.remove(index);
-            // As Pro Tools does (Reference Guide, "Deleting Paths", printed p. 85), the track
-            // outputs and sends on the path are reset to No Output.
+            // The track outputs and sends on the deleted path are reset to No Output, so none
+            // stays on a path nothing lists.
             rename_output_routes(s, &path.name, None);
         }
         other => return Err(bad(id, format!("unknown action `{other}`"))),
@@ -455,9 +455,9 @@ fn edit_input_path(s: &mut Session, p: &Value, action: &str, name: &str, new_nam
                 }
             }
         }
-        // As Pro Tools does (Reference Guide, "Deleting Paths", printed p. 85), the tracks on the
-        // path are reset to No Input. A track that still names a missing path (an older session)
-        // keeps it unavailable; creation and rename refuse that name while it is referenced.
+        // The tracks on the deleted path are reset to No Input, so none stays on a path nothing
+        // lists. A track that still names a missing path (an older session) keeps it unavailable;
+        // creation and rename refuse that name while it is referenced.
         _ => {
             let path = s.inputs.remove(index);
             for track in &mut s.tracks {
@@ -482,8 +482,7 @@ fn input_channel(p: &Value, default: u16, format: ChannelFormat) -> Result<u16> 
     Ok(first as u16)
 }
 
-/// The Input page's Default, as in Pro Tools (Reference Guide, "Restoring Default Paths and Path
-/// Names", printed p. 82–83): delete the input paths no track uses, and give a path in use that
+/// The Input page's Default: delete the input paths no track uses, and give a path in use that
 /// sits where a default path does its default name back. The default paths are the numbered inputs
 /// every device offers (stereo pairs In 1-2, In 3-4 … and mono In 1 … In N), so its tracks move to
 /// that numbered input, on the same channels, and the path goes. A path in use with no default
@@ -528,8 +527,7 @@ fn rename_output_routes(s: &mut Session, old: &str, new: Option<&str>) {
     }
 }
 
-/// The Output page's Default, as in Pro Tools (Reference Guide, "Restoring Default Paths and Path
-/// Names", printed p. 82–83): delete the paths no track output or send uses, give a path in use on
+/// The Output page's Default: delete the paths no track output or send uses, give a path in use on
 /// an interface pair that pair's default name ("Out 5-6"), put the main path back on channels 1-2
 /// as "Out 1-2", and make a stereo path for every further pair of the device's `channels`
 /// outputs. A path in use with no default name (a mono or wider path, or one off the pairs) stays.
@@ -882,8 +880,7 @@ fn import_output_route(s: &mut Session, donor: &Session, track: &str, route: Rou
 #[cfg(test)]
 mod tests {
     use super::*;
-    /// Default on the Input page, as in Pro Tools (Reference Guide, "Restoring Default Paths and
-    /// Path Names", printed p. 82–83): input paths not in use are deleted, and a path in use that
+    /// Default on the Input page: input paths not in use are deleted, and a path in use that
     /// sits where a default path does gets its default name back, which here is the numbered input
     /// ("In 7-8", "In 5") the device always offers; its tracks keep the same channels. A path in
     /// use with no default name stays. One undo step.
@@ -926,9 +923,8 @@ mod tests {
         assert_eq!(e.session().track_by_name("Vox").unwrap().mixer.input, Route::None);
     }
 
-    /// Deleting an input path resets the tracks on it to No Input, as Pro Tools resets the
-    /// assignments to a deleted path (Reference Guide, "Deleting Paths", printed p. 85), so a
-    /// track neither stays on a path nothing lists nor records from another. One undo step.
+    /// Deleting an input path resets the tracks on it to No Input, so a track neither stays on a
+    /// path nothing lists nor records from another. One undo step.
     #[test]
     fn deleting_an_input_path_resets_its_tracks_to_no_input() {
         let mut e = Engine::default();
@@ -999,8 +995,7 @@ mod tests {
         assert!(e.can_undo());
     }
 
-    /// Default on the Output page, as in Pro Tools (Reference Guide, "Restoring Default Paths and
-    /// Path Names", printed p. 82–83): paths not in use are deleted, paths in use on an interface
+    /// Default on the Output page: paths not in use are deleted, paths in use on an interface
     /// pair get that pair's default name back, the main path is "Out 1-2" on channels 1-2 again,
     /// and a stereo path is made for every further pair of the device's outputs. One undo step.
     #[test]
@@ -1038,9 +1033,9 @@ mod tests {
         assert_eq!(e.session().outputs.len(), 3);
     }
 
-    /// Deleting an output path resets the track outputs and sends on it to No Output, as in Pro
-    /// Tools (Reference Guide, "Deleting Paths", printed p. 85), so they neither stay silent under
-    /// a name nothing lists nor come back on a later path of that name. One undo step.
+    /// Deleting an output path resets the track outputs and sends on it to No Output, so they
+    /// neither stay silent under a name nothing lists nor come back on a later path of that name.
+    /// One undo step.
     #[test]
     fn deleting_an_output_path_resets_its_tracks_and_sends_to_no_output() {
         let mut e = Engine::default();
