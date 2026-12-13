@@ -920,6 +920,14 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Delay (ticks)" => "Retardo (ticks)",
         "Delay Compensation" => "Compensación de retardo",
         "Delay compensation" => "Compensación de retardo",
+        "Memory: SoundCraft {}; audio in memory {:.1} MB; disk read-ahead {:.1} MB" => {
+            "Memoria: SoundCraft {}; audio en memoria {:.1} MB; lectura anticipada del disco {:.1} MB"
+        }
+        "{:.0} MB" => "{:.0} MB",
+        "Disk: {} files played from disk; {} samples read late, {} reads failed" => {
+            "Disco: {} archivos reproducidos desde el disco; {} muestras leídas tarde, {} lecturas fallidas"
+        }
+        "not reported" => "no indicado",
         "Delete" => "Eliminar",
         "Delete Group" => "Eliminar grupo",
         "Delete Memory Location" => "Eliminar ubicación de memoria",

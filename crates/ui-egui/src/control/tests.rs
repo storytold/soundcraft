@@ -1119,3 +1119,16 @@ fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     warm(&mut a, &ctx);
     scripted(&mut a, "c");
 }
+
+/// `ui.system_usage` replies with the memory and disk figures Window › System Usage shows.
+#[test]
+fn system_usage_replies_with_the_memory_and_disk_figures() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    let (req, _reply) = ControlRequest::new("ui.system_usage", json!({}));
+    let v = handle(&mut a, &ctx, &req).expect("system usage replies immediately");
+    assert_eq!(v["ok"], true, "{v}");
+    for key in ["process_bytes", "audio_bytes", "disk_cache_bytes", "streamed_files", "late_samples", "failed_reads"] {
+        assert!(v["result"].get(key).is_some(), "{key} in {v}");
+    }
+    assert!(v["result"]["audio_bytes"].as_u64().is_some_and(|b| b > 0), "the demo's decoded audio counts: {v}");
+}
