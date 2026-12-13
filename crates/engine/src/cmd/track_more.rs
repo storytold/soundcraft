@@ -307,7 +307,11 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut mixer: soundcraft_model::Mixer =
         serde_json::from_value(v.get("mixer").cloned().unwrap_or(Value::Null)).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     mixer.sanitize();
-    let mut instrument: Option<Insert> = v.get("instrument").cloned().and_then(|x| serde_json::from_value(x).ok());
+    // An explicit null is a track with no instrument; anything else must read as one, or nothing changes.
+    let mut instrument: Option<Insert> = match v.get("instrument") {
+        None | Some(Value::Null) => None,
+        Some(x) => Some(serde_json::from_value(x.clone()).map_err(|err| EngineError::Io(format!("{path}: instrument: {err}")))?),
+    };
     // A preset from a track that hosts an instrument gives its instrument, or its lack of one.
     let gives_instrument = matches!(v.get("kind").and_then(Value::as_str), Some("instrument" | "midi")) || instrument.is_some();
     // The sampler's sample was a source of the session that saved the preset: find the same audio
@@ -756,6 +760,38 @@ mod tests {
         e.execute("track.save_preset", &json!({"path": path, "track": empty.0})).unwrap();
         e.execute("track.load_preset", &json!({"path": path, "tracks": [seq.0]})).unwrap();
         assert!(e.session().track(seq).unwrap().instrument.is_none(), "the empty MIDI preset clears the instrument");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An instrument that doesn't read is refused before anything changes; an explicit null still clears.
+    #[test]
+    fn preset_with_an_unreadable_instrument_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-bad-instrument-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seq.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for name in ["Seq", "Dest"] {
+            e.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+        }
+        let id = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().id;
+        let (seq, dest) = (id(&e, "Seq"), id(&e, "Dest"));
+        e.execute("mix.volume", &json!({"track": seq.0, "db": -9.0})).unwrap();
+        e.execute("track.save_preset", &json!({"path": path, "track": seq.0})).unwrap();
+        e.execute("mix.instrument", &json!({"track": dest.0, "plugin": "subtractive_synth"})).unwrap();
+        let before = e.session().track(dest).unwrap().clone();
+        let write = |instrument: Value| {
+            let mut v: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+            v["instrument"] = instrument;
+            std::fs::write(&path, v.to_string()).unwrap();
+        };
+        write(json!(42));
+        assert!(e.execute("track.load_preset", &json!({"path": path, "tracks": [dest.0]})).is_err());
+        let after = e.session().track(dest).unwrap();
+        assert_eq!(after.instrument, before.instrument, "a refused preset keeps the instrument");
+        assert_eq!(after.mixer, before.mixer, "a refused preset keeps the mixer");
+        write(Value::Null);
+        e.execute("track.load_preset", &json!({"path": path, "tracks": [dest.0]})).unwrap();
+        assert!(e.session().track(dest).unwrap().instrument.is_none(), "an explicit null clears the instrument");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
