@@ -187,9 +187,11 @@ fn pass_with_known_stop(pass: MidiPass, uncollected: u64) -> MidiPass {
 /// Where the MIDI of a record pass goes and how the pass ran over that range. `looped` is the
 /// loop the pass recorded over: the loop of loop recording, or the loop that was playing when
 /// recording was punched in (the playhead goes on round it, so the take is a loop take though
-/// the audio is laid out in a line). `stopped` is where the audio engine said a loop pass
-/// stopped. Otherwise the pass ran in a line, over the punch range or from where it started to
-/// where it stopped.
+/// the audio is laid out in a line). `stopped` is where the audio engine said the pass stopped,
+/// with its confirmation: where a loop pass stopped in its round, and where a punch stopped early
+/// ended (playback may have gone on since, so `stopped_at`, read later, can be further on; it is
+/// used when the engine gave no answer). Otherwise the pass ran in a line, over the punch range or
+/// from where it started to where it stopped.
 pub(crate) fn midi_take_span(
     looped: Option<Range>,
     punch: Option<Range>,
@@ -203,7 +205,7 @@ pub(crate) fn midi_take_span(
         // ran over: the take ends at the stop, so the notes after it stay and a key held at the
         // stop ends there. One stopped before the punch began keeps nothing.
         None => match punch {
-            Some(p) => (Range::new(p.start, stopped_at.min(p.end).max(p.start)), MidiPass::Linear),
+            Some(p) => (Range::new(p.start, stopped.unwrap_or(stopped_at).min(p.end).max(p.start)), MidiPass::Linear),
             None => (Range::new(started, stopped_at), MidiPass::Linear),
         },
     }
@@ -211,8 +213,8 @@ pub(crate) fn midi_take_span(
 
 /// Where a record pass that plays on in a line stopped, from the audio engine's position
 /// (`None`: no engine) and the UI's copy of it, which is a frame behind: the later of the two.
-/// (A loop pass gets its stop position from the audio engine's confirmation instead:
-/// `SoundApp::midi_pass_stopped_at`.)
+/// (A loop pass, and a punch that recorded MIDI, get their stop position from the audio engine's
+/// confirmation instead when it came: `SoundApp::midi_pass_stopped_at`.)
 pub(crate) fn pass_stop(engine: Option<Samples>, ui: Samples) -> Samples {
     engine.map_or(ui, |at| at.max(ui))
 }
@@ -268,6 +270,17 @@ mod tests {
         let punch = Range::new(10, 20);
         assert_eq!(midi_take_span(None, Some(punch), 0, 15, None), (Range::new(10, 15), MidiPass::Linear));
         assert!(midi_take_span(None, Some(punch), 0, 5, None).0.is_empty(), "stopped in the pre-roll: nothing");
+    }
+
+    #[test]
+    fn a_punch_stopped_early_ends_where_the_audio_engine_said_it_stopped() {
+        // Record pressed again at 12 while playback goes on: by the time the capture is
+        // confirmed the playhead is at 15, but the pass stopped at 12.
+        let punch = Range::new(10, 20);
+        assert_eq!(midi_take_span(None, Some(punch), 0, 15, Some(12)), (Range::new(10, 12), MidiPass::Linear));
+        // Still within the punch range.
+        assert_eq!(midi_take_span(None, Some(punch), 0, 25, Some(23)), (punch, MidiPass::Linear));
+        assert!(midi_take_span(None, Some(punch), 0, 15, Some(5)).0.is_empty(), "stopped in the pre-roll: nothing");
     }
 
     /// Notes on an instrument track as (start, end) in samples, at 120 bpm and 48 kHz (25 samples
