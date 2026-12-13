@@ -669,7 +669,7 @@ fn separate(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     for t in &tracks {
         for at in &points {
-            n += ops::separate_at(s, *t, *at);
+            n += ops::separate_in_place_at(s, *t, *at);
         }
     }
     Ok(json!({"separated": n}))
@@ -688,7 +688,7 @@ fn separate_on_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     for t in &tracks {
         for at in &lines {
-            n += ops::separate_at(s, *t, *at);
+            n += ops::separate_in_place_at(s, *t, *at);
         }
     }
     Ok(json!({"separated": n}))
@@ -704,7 +704,7 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     for (t, hits) in tracks.iter().zip(hits) {
         for at in hits {
-            n += ops::separate_at(s, *t, at);
+            n += ops::separate_in_place_at(s, *t, at);
         }
     }
     Ok(json!({"separated": n}))
