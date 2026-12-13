@@ -53,8 +53,7 @@ pub use layout::{
     track_height, x_of,
 };
 use overlay::overlay;
-#[cfg(test)]
-use overlay::playhead_colour;
+pub(crate) use overlay::playhead_colour;
 pub use rulers::ruler_height;
 #[cfg(test)]
 use rulers::{arrow_half, selection_marker_colour, selection_markers};

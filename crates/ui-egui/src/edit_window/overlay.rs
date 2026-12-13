@@ -6,7 +6,7 @@ use super::{Color32, EditMode, Gesture, Rect, Samples, SoundApp, Stroke, StrokeK
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
 /// grey, apart from the insertion colour of the edit cursor that stands beside it.
-pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
+pub(crate) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
     if recording { t.playhead } else { t.playback }
 }
 
