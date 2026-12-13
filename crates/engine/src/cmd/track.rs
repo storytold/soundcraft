@@ -141,7 +141,9 @@ pub fn specs() -> Vec<CommandSpec> {
                     && let Some(active) = tr.playlists.get(tr.active_playlist).cloned()
                 {
                     n += tr.playlists.len() - 1;
-                    kept.push((t, tr.active_playlist));
+                    if tr.playlists.len() > 1 {
+                        kept.push((t, tr.active_playlist));
+                    }
                     tr.playlists = vec![active];
                     tr.active_playlist = 0;
                 }

@@ -409,6 +409,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
         self.locked_takes.follow_history(&cur, &self.doc, true);
+        self.locked_takes.keep_files(&cur, &mut self.doc);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -422,6 +423,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
         self.locked_takes.follow_history(&cur, &self.doc, false);
+        self.locked_takes.keep_files(&cur, &mut self.doc);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;

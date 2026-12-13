@@ -378,8 +378,9 @@ pub fn place_clip(s: &mut Session, track: TrackId, clip: Clip) {
 /// Place a recorded take, overwriting whatever it covers, time- and edit-locked clips included: a
 /// locked clip is cut at the take's edges ([`clear_all_range`]) and the covered part goes, so the
 /// two never play together. The pieces left keep their lock and their positions. Returns whether
-/// the take cut into a locked clip. Whether a take may change an edit-locked clip is the caller's
-/// decision: see [`crate::io::OverEditLocked`].
+/// the take cut into a locked clip. Whether an audio take may change an edit-locked clip is the
+/// caller's decision: see [`crate::io::OverEditLocked`]; a MIDI take is recorded into an edit-locked
+/// MIDI clip instead ([`record_midi_take`]).
 pub fn place_take(s: &mut Session, track: TrackId, clip: Clip) -> bool {
     let cut = holds_locked(s, track, clip.range());
     clear_all_range(s, track, clip.range(), false);
@@ -388,6 +389,94 @@ pub fn place_take(s: &mut Session, track: TrackId, clip: Clip) -> bool {
         pl.sort();
     }
     cut
+}
+
+/// Record a MIDI take into the edit-locked MIDI clips it covers. An edit lock keeps a clip from being
+/// cut, moved or trimmed, but recording into it is allowed: inside such a clip the take replaces the
+/// clip's notes, controller and SysEx events over the recorded range, and the clip keeps its id, place,
+/// name and lock. A note of the clip that starts before the take and still sounds when it begins is
+/// ended there. The parts of the take outside every edit-locked clip are placed as [`place_take`]
+/// places a take. Returns the ids of the clips that received the take (the edit-locked clips recorded
+/// into, then the new clips), and how many of the new clips cut a time-locked clip.
+pub fn record_midi_take(s: &mut Session, track: TrackId, take: Clip) -> (Vec<ClipId>, usize) {
+    let range = take.range();
+    let hosts: Vec<(ClipId, Samples, Samples)> = s.track(track).map_or_else(Vec::new, |t| {
+        t.clips()
+            .iter()
+            .filter(|c| c.edit_locked && matches!(c.content, ClipContent::Midi { .. }) && c.start < range.end && c.end() > range.start)
+            .map(|c| (c.id, c.start, c.end()))
+            .collect()
+    });
+    if hosts.is_empty() || !matches!(take.content, ClipContent::Midi { .. }) {
+        let id = take.id;
+        let cut = usize::from(place_take(s, track, take));
+        return (vec![id], cut);
+    }
+    // Cut the take where an edit-locked clip starts or ends inside it.
+    let mut cuts: Vec<Samples> = hosts.iter().flat_map(|h| [h.1, h.2]).filter(|at| *at > range.start && *at < range.end).collect();
+    cuts.sort_unstable();
+    cuts.dedup();
+    let ids: Vec<ClipId> = cuts.iter().map(|_| s.new_clip_id()).collect();
+    let tempo = s.tempo.clone();
+    let t = TimeCtx { tempo: &tempo, sr: s.sample_rate };
+    let mut pieces = Vec::with_capacity(cuts.len() + 1);
+    let mut rest = take;
+    for (at, id) in cuts.iter().zip(ids) {
+        let Some((left, right)) = split_clip(&rest, *at, id, t) else { continue };
+        pieces.push(left);
+        rest = right;
+    }
+    pieces.push(rest);
+    let (mut into, mut placed, mut cut) = (Vec::new(), Vec::new(), 0);
+    for piece in pieces {
+        let (from, to) = (piece.start, piece.end());
+        let inside: Vec<ClipId> = hosts.iter().filter(|h| h.1 <= from && h.2 >= to).map(|h| h.0).collect();
+        let Some(first) = inside.first().copied() else {
+            placed.push(piece.id);
+            cut += usize::from(place_take(s, track, piece));
+            continue;
+        };
+        let ClipContent::Midi { sequence: new } = &piece.content else { continue };
+        let Some(pl) = s.track_mut(track).and_then(|tr| tr.playlist_mut()) else { continue };
+        // Clips overlapping one another can both hold the range: each gives way, the first takes the notes.
+        for id in &inside {
+            let Some(host) = pl.clip_mut(*id) else { continue };
+            let origin = t.ticks(host.start);
+            let (a, b) = (t.ticks(from) - origin, t.ticks(to) - origin);
+            let ClipContent::Midi { sequence } = &mut host.content else { continue };
+            sequence.notes.retain(|n| n.start < a || n.start >= b);
+            for n in sequence.notes.iter_mut().filter(|n| n.start < a && n.end() > a) {
+                n.length = a - n.start;
+            }
+            sequence.ctrls.retain(|c| c.tick < a || c.tick >= b);
+            sequence.sysex.retain(|e| e.tick < a || e.tick >= b);
+            if *id == first {
+                let shift = a;
+                sequence.notes.extend(new.notes.iter().map(|n| {
+                    let mut n = *n;
+                    n.start += shift;
+                    n.length = n.length.min(b - n.start).max(1);
+                    n
+                }));
+                sequence.ctrls.extend(new.ctrls.iter().map(|c| {
+                    let mut c = *c;
+                    c.tick += shift;
+                    c
+                }));
+                sequence.sysex.extend(new.sysex.iter().map(|e| {
+                    let mut e = e.clone();
+                    e.tick += shift;
+                    e
+                }));
+                sequence.sort();
+            }
+        }
+        if !into.contains(&first) {
+            into.push(first);
+        }
+    }
+    into.extend(placed);
+    (into, cut)
 }
 
 /// Insert silence: shift material at/after `range.start` right by the range length (Insert Time;

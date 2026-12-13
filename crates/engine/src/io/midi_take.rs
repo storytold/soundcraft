@@ -51,7 +51,7 @@ pub enum MidiPass {
 /// What a record pass made of the MIDI that was played.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MidiTake {
-    /// The clips made, one per track that received something.
+    /// The clips made, or the edit-locked clips recorded into, for each track that received something.
     pub clips: Vec<ClipId>,
     /// Places within the pass where input was dropped ([`MidiTakeEvent::LOST`]): the take is
     /// incomplete when this is not zero.
@@ -265,8 +265,9 @@ pub const MAX_MIDI_TAKE_EVENTS: usize = 1 << 20;
 /// MIDI and instrument track that is record-enabled now, each taking the events of its MIDI input
 /// (device and channel). `devices` names the devices by [`MidiTakeEvent::device`]. A track that
 /// received nothing gets no clip. One undo step ("Record"); with `same_pass` the clips join the
-/// step the audio takes of this pass already made. A take over a locked clip is placed or held
-/// as the audio takes are (see [`super::OverEditLocked`]). The result says where input was dropped
+/// step the audio takes of this pass already made. A take cuts a time-locked clip around itself and
+/// is recorded into an edit-locked MIDI clip ([`crate::edit::record_midi_take`]); it is never held.
+/// The result says where input was dropped
 /// during the pass.
 pub fn add_midi_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], same_pass: bool) -> MidiTake {
     let inputs = midi_record_inputs(e);

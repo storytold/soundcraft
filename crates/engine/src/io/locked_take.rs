@@ -2,14 +2,16 @@
 //! whole and lay a new clip over it ([`crate::edit::place_clip`]); a take laid over one would play
 //! together with it, so a take never overlaps a locked clip. A time lock keeps the clip's position:
 //! the take replaces what it covers and the clip is cut around it, each piece keeping its lock and
-//! position. An edit lock keeps the clip's content: the take is only placed that way when the pass
-//! allows it ([`OverEditLocked`]); otherwise it is held off the timeline ([`HeldTake`]).
+//! position. An edit lock keeps the clip's content: an audio take is only placed that way when the
+//! pass allows it ([`OverEditLocked`]); otherwise it is held off the timeline ([`HeldTake`]). A MIDI
+//! take is recorded into an edit-locked MIDI clip directly ([`edit::record_midi_take`]): the clip
+//! keeps its place and lock and its notes over the recorded range give way, so nothing is held or asked.
 use super::{Clip, Engine, Range, Samples, Session, TrackId};
 use crate::edit;
-use soundcraft_model::{ClipContent, ClipId};
+use soundcraft_model::{ClipContent, ClipId, SourceId};
 
-/// What a record pass does with a take that would change an edit-locked clip: the
-/// `over_edit_locked` of `transport.record`.
+/// What a record pass does with an audio take that would change an edit-locked clip: the
+/// `over_edit_locked` of `transport.record`. A MIDI take does not ask: it is recorded into the clip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OverEditLocked {
     /// Hold the take off the timeline ([`HeldTake`]): what a pass nobody can be asked about does.
@@ -41,10 +43,11 @@ impl OverEditLocked {
     }
 }
 
-/// A take that was not placed because it would change an edit-locked clip. An audio take's file is
-/// in the session (the Clip List) all the same; the clip is kept here, with the names of the
-/// edit-locked clips it covers, until the next record pass ends or the session is replaced. Undo
-/// or Redo that takes its track away lets it go: a track made afterwards can take the same id.
+/// An audio take that was not placed because it would change an edit-locked clip. Its file is in the
+/// session (the Clip List) all the same; the clip is kept here, with the names of the edit-locked
+/// clips it covers, until the next record pass ends or the session is replaced. While it is held, its
+/// file stays in the Clip List through Undo and Redo ([`LockedTakes::keep_files`]). Undo or Redo that
+/// takes its track away lets it go: a track made afterwards can take the same id.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HeldTake {
     pub track: TrackId,
@@ -54,6 +57,9 @@ pub struct HeldTake {
     /// deleted: the take is left out. A loop pass after the first makes a new playlist and shows
     /// it; the held pass still goes back to its own.
     pub playlist: Option<usize>,
+    /// Where the take's playlist was before each Delete Unused Playlists that moved or deleted it
+    /// while the take was held, the latest last: Undo of that step takes the take back there.
+    pub before_deletes: Vec<Option<usize>>,
     /// The name of that playlist then: a check only. A take whose place now holds a playlist of
     /// another name is left out rather than placed there.
     pub playlist_name: String,
@@ -73,47 +79,74 @@ pub struct LockedTakes {
 }
 
 impl LockedTakes {
-    /// Whether a MIDI take is among the held ones: it has no file, so only this list keeps it.
-    pub fn holds_midi(&self) -> bool {
-        self.held.iter().any(|h| matches!(h.clip.content, ClipContent::Midi { .. }))
-    }
-
-    /// Whether an audio take is among the held ones (its file is in the Clip List).
-    pub fn holds_audio(&self) -> bool {
-        self.held.iter().any(|h| h.clip.source().is_some())
-    }
-
     /// Undo or Redo replaced `before` with `after`: let go of the takes whose track `after` does
     /// not have (a track made after that can take the same id, and a take must never land on
     /// another track), and follow each take's playlist to its place in `after`.
     ///
     /// Playlists are only added at the end (New, Duplicate, a loop pass) or all deleted but the
     /// one shown (Delete Unused Playlists), so the number of a track's playlists says what the
-    /// step did: Undo that brings back more of them takes back a Delete Unused Playlists, which
-    /// had moved the playlist kept, the one shown before it, to the first place; Redo that leaves
-    /// fewer does it again. Any other change keeps the places of the playlists still there.
+    /// step did: Undo that brings back more of them takes back a Delete Unused Playlists, and the
+    /// take goes back to where it was before that step (a take deleted with its playlist comes
+    /// back with it); for a Delete Unused Playlists made before the take was held, the playlist
+    /// kept had been the one shown before it. Redo that leaves fewer does the step again. Any
+    /// other change keeps the places of the playlists still there.
     pub(crate) fn follow_history(&mut self, before: &Session, after: &Session, undo: bool) {
         self.held.retain(|h| after.track(h.track).is_some());
         for h in &mut self.held {
             let (Some(b), Some(a)) = (before.track(h.track), after.track(h.track)) else { continue };
-            let Some(at) = h.playlist else { continue };
             let (was, now) = (b.playlists.len(), a.playlists.len());
-            h.playlist = if undo && was == 1 && now > 1 {
-                (at == 0).then_some(a.active_playlist)
+            if undo && was == 1 && now > 1 {
+                h.playlist = match h.before_deletes.pop() {
+                    Some(at) => at,
+                    None => h.playlist.filter(|at| *at == 0).map(|_| a.active_playlist),
+                };
             } else if !undo && now == 1 && was > 1 {
-                (at == b.active_playlist).then_some(0)
+                h.deleted_unused(b.active_playlist);
             } else {
-                (at < now).then_some(at)
-            };
+                h.playlist = h.playlist.filter(|at| *at < now);
+            }
         }
     }
 
-    /// Delete Unused Playlists kept only playlist `kept` of `track`, now its first: the takes held
-    /// on it go there, those held on another one are left out.
+    /// Delete Unused Playlists kept only playlist `kept` of `track`, now its first, and deleted at
+    /// least one other: the takes held on it go there, those held on another one are left out until
+    /// Undo brings their playlist back.
     pub(crate) fn playlists_deleted(&mut self, track: TrackId, kept: usize) {
         for h in self.held.iter_mut().filter(|h| h.track == track) {
-            h.playlist = h.playlist.filter(|at| *at == kept).map(|_| 0);
+            h.deleted_unused(kept);
         }
+    }
+
+    /// Undo or Redo replaced `before` with `after`: a held take's file that `after` no longer has
+    /// (the file came in with the pass, which made no undo step) is put back, with its audio, and
+    /// `after`'s next id is moved past it, so the take stays placeable with its own audio and no
+    /// later file takes its id. The takes whose track went are already let go.
+    pub(crate) fn keep_files(&self, before: &Session, after: &mut std::sync::Arc<Session>) {
+        let mut missing: Vec<SourceId> =
+            self.held.iter().filter_map(|h| h.clip.source()).filter(|id| after.source(*id).is_none() && before.source(*id).is_some()).collect();
+        missing.sort_unstable();
+        missing.dedup();
+        if missing.is_empty() {
+            return;
+        }
+        let s = std::sync::Arc::make_mut(after);
+        for id in missing {
+            if let Some(src) = before.source(id) {
+                s.sources.push(src.clone());
+            }
+            if let Some(audio) = before.pool.get(id) {
+                s.pool.insert(id, std::sync::Arc::clone(audio));
+            }
+            s.next_id = s.next_id.max(id.0.saturating_add(1));
+        }
+    }
+}
+
+impl HeldTake {
+    /// Delete Unused Playlists kept the playlist at `kept` only, now first.
+    fn deleted_unused(&mut self, kept: usize) {
+        self.before_deletes.push(self.playlist);
+        self.playlist = self.playlist.filter(|at| *at == kept).map(|_| 0);
     }
 }
 
@@ -144,9 +177,19 @@ fn edit_locked_under(s: &Session, track: TrackId, ranges: &[Range]) -> Vec<Strin
 }
 
 /// Place the clips of one take on `track` (one pass of it: its files, one after another), as
-/// `locks.over` says for an edit-locked clip they cover. They are placed or held together.
-/// Returns the ids of the clips placed.
+/// `locks.over` says for an edit-locked clip they cover. They are placed or held together. A MIDI
+/// take is recorded into the edit-locked MIDI clips it covers ([`edit::record_midi_take`]). Returns
+/// the ids of the clips placed or recorded into.
 pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>, locks: &mut TakesOverLocked<'_>) -> Vec<ClipId> {
+    if clips.iter().all(|c| matches!(c.content, ClipContent::Midi { .. })) {
+        let mut ids = Vec::with_capacity(clips.len());
+        for clip in clips {
+            let (into, cut) = edit::record_midi_take(s, track, clip);
+            ids.extend(into);
+            locks.report.cut += cut;
+        }
+        return ids;
+    }
     let ranges: Vec<Range> = clips.iter().map(Clip::range).collect();
     let locked = edit_locked_under(s, track, &ranges);
     if !locked.is_empty() && locks.over != OverEditLocked::Place {
@@ -156,6 +199,7 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
         let held = clips.into_iter().map(|clip| HeldTake {
             track,
             playlist: Some(playlist),
+            before_deletes: Vec::new(),
             playlist_name: playlist_name.clone(),
             take,
             clip,

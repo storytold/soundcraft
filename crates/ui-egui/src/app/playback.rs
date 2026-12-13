@@ -610,12 +610,7 @@ impl SoundApp {
 fn held_takes_status(locked: &soundcraft_engine::io::LockedTakes) -> String {
     let tracks: std::collections::BTreeSet<_> = locked.held.iter().map(|h| h.track).collect();
     let mut text = crate::localized_format!("{} take(s) not placed: they would change an edit-locked clip", tracks.len());
-    if locked.holds_audio() {
-        text += crate::localization::text(" (audio takes stay in the Clip List)");
-    }
-    if locked.holds_midi() {
-        text += crate::localization::text(" (a MIDI take is kept until the next record pass ends)");
-    }
+    text += crate::localization::text(" (they stay in the Clip List)");
     text
 }
 
@@ -725,19 +720,18 @@ mod tests {
 
     /// A take punched in over a locked MIDI clip (a note every second, 0–10 s; the punch 2–4 s) never lies
     /// on top of it. A time-locked clip is cut around the take, its pieces keeping the lock, and its notes in
-    /// the punch are gone. An edit-locked clip stays as it was unless the pass may change it: by default the
-    /// take is held and the status line says so; Place Held Takes, or a pass with `over_edit_locked:
-    /// "place"`, then cuts the clip the same way; a pass started from the window asks.
+    /// the punch are gone. Into an edit-locked clip the take is recorded directly, whatever the pass says
+    /// about edit-locked clips: the clip keeps its place and its lock, its notes in the punch give way to
+    /// the new one, nothing is held and no question opens.
     #[test]
     fn a_take_recorded_over_a_locked_clip_never_plays_on_top_of_it() {
         use soundcraft_playback::midi::MidiInputs;
         let (from, to, played) = (96_000, 192_000, 130_000);
-        for (lock, over, place_later) in [
-            ("clip.time_lock", json!({}), false),
-            ("clip.edit_lock", json!({}), false),
-            ("clip.edit_lock", json!({}), true),
-            ("clip.edit_lock", json!({"over_edit_locked": "place"}), false),
-            ("clip.edit_lock", json!({"over_edit_locked": "ask"}), false),
+        for (lock, over) in [
+            ("clip.time_lock", json!({})),
+            ("clip.edit_lock", json!({})),
+            ("clip.edit_lock", json!({"over_edit_locked": "place"})),
+            ("clip.edit_lock", json!({"over_edit_locked": "ask"})),
         ] {
             let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
             app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
@@ -750,29 +744,24 @@ mod tests {
             app.run(lock, json!({"clips": [id]})).unwrap();
             let before = clips_and_notes(&app);
             record_range(&mut app, over.clone(), from, to, &[played]);
-            let case = format!("{lock} {over} {place_later}");
-            let after = clips_and_notes(&app);
-            assert!(after.windows(2).all(|w| w[0].1 <= w[1].0), "{case}: clips overlap: {after:?}");
-            let held = lock == "clip.edit_lock" && over.get("over_edit_locked").and_then(|v| v.as_str()) != Some("place");
-            if held {
-                assert_eq!(after, before, "{case}: the edit-locked clip is untouched");
-                assert!(app.ui.status.contains("not placed"), "{case}: {}", app.ui.status);
-                let ask = over.get("over_edit_locked").is_some();
-                assert_eq!(app.dialogs.open_name() == Some("place_takes"), ask, "{case}: only a pass from the window asks");
-                if !place_later {
-                    continue;
-                }
-                app.run("transport.place_held_takes", json!({})).unwrap();
-            }
+            let case = format!("{lock} {over}");
             let after = clips_and_notes(&app);
             let ticks = |at: Samples| app.engine.session().tempo.samples_to_ticks(at, app.engine.session().sample_rate);
             assert!(after.windows(2).all(|w| w[0].1 <= w[1].0), "{case}: clips overlap: {after:?}");
             let in_punch: Vec<i64> = after.iter().flat_map(|c| c.4.iter().copied()).filter(|t| (ticks(from)..ticks(to)).contains(t)).collect();
             assert_eq!(in_punch, vec![ticks(played)], "{case}: only the new note sounds in the punch: {after:?}");
-            let flags = (lock == "clip.time_lock", lock == "clip.edit_lock");
+            assert!(app.engine.locked_takes.held.is_empty(), "{case}: nothing is held");
+            assert!(app.dialogs.open_name().is_none(), "{case}: no question");
+            assert!(app.ui.status.starts_with("Recorded 1 clip(s)") && !app.ui.status.contains("not placed"), "{case}: {}", app.ui.status);
+            if lock == "clip.edit_lock" {
+                assert_eq!(after.len(), 1, "{case}: recorded into the clip: {after:?}");
+                assert_eq!((after[0].0, after[0].1, after[0].2, after[0].3), (0, before[0].1, false, true), "{case}: the clip keeps place and lock");
+                continue;
+            }
             let pieces: Vec<_> = after.iter().filter(|c| c.1 <= from || c.0 >= to).collect();
             assert_eq!(pieces.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), [(0, from), (to, before[0].1)], "{case}: {after:?}");
-            assert!(pieces.iter().all(|c| (c.2, c.3) == flags), "{case}: the pieces keep the lock: {after:?}");
+            assert!(pieces.iter().all(|c| (c.2, c.3) == (true, false)), "{case}: the pieces keep the lock: {after:?}");
+            assert!(app.ui.status.contains("a locked clip was cut"), "{case}: {}", app.ui.status);
         }
     }
 }
