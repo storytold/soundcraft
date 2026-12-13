@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-11 · **Change:** minor (G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-13 · **Change:** minor (G-03: `.ptx` version read by whole-file majority scan; import report categorises every skip; marker/automation/routing/MIDI sections proven absent from the decoded structure; previously minor: G-03: `.ptx` sessions import fully — merged tracks, clips, sources and constant tempo with media kept as references; `.ptf` investigated and refused; previously minor: G-03: `.ptx` sessions import as a shell — name, sample rate and a probed media inventory; previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -17,7 +17,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** No channel routing or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: input works (checked on Linux only); no output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
-| G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import only; no AAF/OMF export, OMF import or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
+| G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import; `.ptx` imports tracks, clips, sources and constant tempo but not clip positions, automation or routing; no AAF/OMF export, OMF import or `.ptx` layout) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build; AU editors missing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 10–15 |
 | G-06 | Sources decoded whole into RAM (recording to disk is done: #84, #888) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
@@ -107,15 +107,47 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   local references before expanding objects.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
+- **Done (2026-12-13):** `.ptx` session import, full pass. `file.preview_ptx` and `file.import_ptx`
+  decode the session container (per-page XOR decode with a mode-key check) and report the session
+  name, the application version (a whole-file majority scan of the length-prefixed `[u32 len]`
+  version records every era writes, falling back to the first version-shaped token inside the
+  header window), the dominant sample rate, the constant session tempo when
+  a tempo block matches that rate, and a media inventory probed from the WAV headers (channels,
+  frames, rate) next to the session folder and its `Audio Files` subfolder. The import merges the
+  decoded track table (audio, aux and master tracks), the clip records and the referenced sources
+  into the destination session through the same merge path the strict AAF import uses: media stay
+  as external references and stream from disk when they can, otherwise they decode under a 512 MiB
+  cap; the constant tempo lands at tick 0 of an empty session, and the report says when it could
+  not be applied. Clip start positions are not part of the decoded structure, so clips land in
+  end-to-end file order; every skipped clip is accounted for in a named bucket that sums to the
+  clip total, and the report categorises media that is missing, invalid or off-rate. The container
+  reader refuses anything without the session magic; media names from the file are treated as
+  hostile input (plain names only, resolved inside the search folders). Checked on four real
+  reference sessions of four eras (9–112 tracks), including a 112-track session importing 229 media
+  files without copying any of them; the version, tempo, media and skip counts of each import were
+  verified against the files.
+- **Investigated (2026-12-13): `.ptf` sessions.** Files from the older era carry the same 17-byte
+  container header, but their body is obfuscated per file in a way we could not reverse: no
+  repeating XOR key, no zero filler to derive a key from, and repeated saves of one session differ
+  byte-for-byte at equal length. The reader refuses them at the magic check with a clean error;
+  they remain unsupported.
 - **Missing:** for AAFs with external WAV media, clip gain, fades, transitions and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and varying gain (bypassed; only static gain is kept); original
-  transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
+  transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import and export; the `.ptx`
+  clip start positions (the per-clip records carry lengths and an 18-value class enum, no positions;
+  proven across 2,800+ records of one session), tempo change maps (only the constant block exists),
+  markers, time signatures, automation, routing, playlists, takes and MIDI (the strings that look
+  like these are track names or embedded plugin state — no records of them were found in the
+  decoded structure of any session checked), clip fades and gains (the per-clip trailer varies only
+  in its id blob; its remaining pattern is constant across every record of the largest session
+  checked), and any `.ptx` write; `.ptf` (sessions from
+  versions 7–9); Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
 - **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
-  from it but not share code). `.ptx` is proprietary and undocumented: owner decision on whether
-  black-box format study is in the clean-room rules; not included in the estimate.
+  from it but not share code). The `.ptx` black-box study was approved by the owner; decoding the
+  layout landed on top of the estimate.
 
 ### G-04. Correctness bugs in "done" features
 
@@ -296,6 +328,8 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-13 | minor | G-03: `.ptx` version read by whole-file majority scan of the length-prefixed records; the report categorises every skip (media missing/invalid/off-rate, clip records per reason); marker, time-signature, automation, routing, playlist, take and MIDI sections proven absent from the decoded structure; four reference sessions re-validated; estimates unchanged |
+| 2026-12-13 | minor | G-03: `.ptx` full import — track table, clip records and sources merged through the AAF merge path, media kept as external references, constant tempo onto empty sessions; `.ptf` investigated and refused at the magic check; estimates unchanged |
 | 2026-12-11 | minor | G-02: `setup.midi_input_devices` switches the devices in the app (#1753); estimates unchanged |
 | 2026-12-09 | minor | G-19: add the shared craft-libs UI layer (menus, keymap, dialogs, theme tokens, generic widgets) in six phases, ≈ 70–115 h, none an alpha blocker; what is shared already is listed; Phases 0–2 (≈ 25–35 h) are inside G-19's estimate, Phases 3–5 (≈ 50–80 h) come on top. G-19 estimate unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
