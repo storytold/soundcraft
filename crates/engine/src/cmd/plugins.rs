@@ -1501,6 +1501,37 @@ mod tests {
         let _ = std::fs::remove_dir_all(&agent);
     }
 
+    /// An insert kept out of the file is no longer unsaved once a permitted insert of the same plugin is saved, even
+    /// when that insert was itself held back by a busy lock and saved later by another save.
+    #[test]
+    fn a_kept_out_insert_is_settled_when_a_permitted_one_is_saved_later() {
+        use crate::file_access::{AutomationRoots, confine};
+        let agent = settings_dir("recent-denied-settled-agent");
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        // Saved by an unrelated save, then by a later insert of another plugin.
+        for (case, later) in [("mark", None), ("insert", Some("delay"))] {
+            let dir = settings_dir(&format!("recent-denied-settled-{case}"));
+            let mut e = Engine::default();
+            e.set_settings_dir(&dir);
+            e.execute("plugins.list", &json!({})).unwrap();
+            confine(Some(&roots), || assert!(e.plugin_marks.note_recent("compressor").is_err()));
+            let held = crate::io::try_lock_file(dir.join(crate::plugin_catalog::LOCK_FILE)).unwrap().expect("lock");
+            assert!(e.plugin_marks.note_recent("compressor").is_err(), "busy: kept for later");
+            drop(held);
+            match later {
+                None => {
+                    e.execute("plugins.set_favorite", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+                }
+                Some(id) => e.plugin_marks.note_recent(id).unwrap(),
+            }
+            let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(crate::plugin_catalog::PREFS_FILE)).unwrap()).unwrap();
+            assert!(saved["recent"].to_string().contains("compressor"), "{case}: written: {saved}");
+            assert!(e.plugin_marks.saved(), "{case}: nothing left unsaved");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
     /// An insert the call's roots kept out of the file keeps its place among this run's inserts: a later saved insert
     /// lists ahead of it, and a save of something else never moves it back behind the file's older entry.
     #[test]
