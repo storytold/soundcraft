@@ -409,6 +409,24 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
             if resp.drag_stopped() || resp.lost_focus() {
                 app.engine.end_merge();
             }
+        } else if track.mixer.trim_db != 0.0 {
+            // No input to trim, but a trim saved on this track (by an older session) still sets its
+            // level: show it, and let it go back to 0 dB, rather than change the mix unseen.
+            section_label(ui, sec, "PREAMP", narrow);
+            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            inset(ui.painter(), kr, t.counter_bg);
+            let text = crate::localized_format!("Reset {db} dB", db = format!("{:.1}", track.mixer.trim_db));
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
+            readout_style(c.style_mut(), t.counter_text);
+            let resp = c
+                .add_sized(kr.size(), egui::Button::new(text.as_str()).truncate())
+                .accessible_name(format!("{}, {}, {}", crate::localization::text("PREAMP"), text, track.name))
+                .on_hover_text(crate::localization::text(
+                    "This track has no input to trim, but its saved trim still sets its level. Click to set it to 0 dB.",
+                ));
+            if resp.clicked() {
+                let _ = app.run("mix.trim", json!({"tracks": [id.0], "db": 0.0}));
+            }
         }
         y = sec.max.y + 4.0;
     }

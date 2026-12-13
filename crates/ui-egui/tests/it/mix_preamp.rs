@@ -67,3 +67,50 @@ fn input_trim_is_named_by_its_translated_label() {
         "a control for {name} is named starting with {label}"
     );
 }
+
+/// An instrument or MIDI track has no input to trim, but a trim an older session saved on it still
+/// sets its level. Its strip shows that trim and sets it back to 0 dB, and Undo brings it back.
+#[test]
+fn a_saved_trim_on_a_track_without_input_shows_and_resets() {
+    let mut engine = soundcraft_engine::Engine::default();
+    for (name, kind) in [("Keys", "instrument"), ("Seq", "midi"), ("Pad", "instrument")] {
+        engine.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+    }
+    let id = |e: &soundcraft_engine::Engine, n: &str| e.session().tracks.iter().find(|t| t.name == n).unwrap().id;
+    for name in ["Keys", "Seq"] {
+        let t = id(&engine, name);
+        engine.execute("mix.trim", &json!({"tracks": [t.0], "db": -12.0})).unwrap();
+    }
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.run("window.mix", json!({})).unwrap();
+    app.run("view.mix_section", json!({"section": "mic_preamps"})).unwrap();
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let reset = |h: &egui_kittest::Harness<'_, SoundApp>, name: &str| {
+        h.query_all_by_label_contains("Reset -12.0 dB").filter(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with(name))).count()
+    };
+    for name in ["Keys", "Seq"] {
+        assert_eq!(reset(&h, name), 1, "{name}'s saved trim is shown, with a way back to 0 dB");
+    }
+    assert_eq!(reset(&h, "Pad"), 0, "a track without a saved trim keeps an empty PREAMP row");
+    let trim = |h: &egui_kittest::Harness<'_, SoundApp>, name: &str| {
+        h.state().engine.session().tracks.iter().find(|t| t.name == name).unwrap().mixer.trim_db
+    };
+    h.query_all_by_label_contains("Reset -12.0 dB").find(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with("Keys"))).unwrap().click();
+    h.run_steps(2);
+    assert_eq!(trim(&h, "Keys"), 0.0, "the reset sets the trim to 0 dB");
+    assert!(trim(&h, "Seq") < 0.0, "only that strip's trim");
+    assert_eq!(reset(&h, "Keys"), 0, "with no trim left, the row is empty again");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(2);
+    assert!(trim(&h, "Keys") < 0.0, "Undo brings the saved trim back");
+}
