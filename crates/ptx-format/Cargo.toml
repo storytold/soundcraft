@@ -1,0 +1,25 @@
+[package]
+name = "ptx-format"
+description = "Vendored clean-room Pro Tools (.ptx) binary reader and field writer (MIT) — see crates/ptx-format/LICENSE.txt and ATTRIBUTION.md"
+version = "0.7.0"
+edition = "2024"
+authors = ["John Forward (jbl>>FF) / knobmob prod."]
+license = "MIT"
+rust-version = "1.95"
+publish = false
+
+[dependencies]
+thiserror.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+unimplemented = "deny"
+todo = "deny"
+unreachable = "deny"

@@ -38,6 +38,7 @@ pub mod palette;
 pub mod panels;
 pub mod plugin_windows;
 pub mod preferences;
+pub mod ptx_import;
 pub mod shortcuts;
 pub mod theme;
 pub mod toolbar;
@@ -462,6 +463,7 @@ pub struct SoundApp {
     last_autosave: Option<std::time::Instant>,
     pub dialogs: dialogs::Dialogs,
     pub aaf_import: aaf_import::ImportState,
+    pub ptx_import: ptx_import::State,
     pub(crate) updates_rt: updates_ui::Runtime,
     pub meters: HashMap<TrackId, MeterDisplay>,
     pub main_meter: MeterDisplay,

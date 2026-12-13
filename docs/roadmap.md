@@ -1,6 +1,6 @@
 # SoundCraft roadmap: milestones and what's next
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-08 · **Change:** trivial (the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-13 · **Change:** minor (G-03: `.ptx` single-track attribution fix — the placement-block reader wins whenever it places any clip and every audio track survives an import; previously minor: G-03: `.ptx` placement-block import — clips at their stored positions via the vendored clean-room MIT reader, counted buckets, skeleton-scan fallback; the exchange gate row updated; previously trivial: G-03: `.ptx` sessions import — tracks, clips, sources and constant tempo; the exchange gate row updated; previously trivial: the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Forward-looking plan. Status and numbers: [`../ROADMAP.md`](../ROADMAP.md) and
 [`target-app-parity.md`](target-app-parity.md); the ranked work list: [`gaps.md`](gaps.md).
@@ -27,7 +27,7 @@ main platform). Any **no** keeps SoundCraft **pre-alpha**, and those rows are th
 | Edit: select, trim, fade, comp playlists, Slip/Shuffle/Grid | yes (rough) | Every Edit menu command; property-tested with undo; open bugs #3, #5, #140 don't block the workflow | — |
 | Mix with built-in and third-party plugins, sends, busses, automation | partial (passes on CLAP/AU) | 28 built-in processors; CLAP and AU host on the signed macOS build, but its missing entitlement blocks third-party VST3 (#153). No AU plugin windows yet; VST3 windows on macOS, Windows and Linux/X11 | 1–2 (entitlement) |
 | Bounce mix and stems; save and reopen the session | yes (rough) | WAV/BWF/AIFF/FLAC bounce, stems, `.scraft` save/reopen with plugin state; bugs #59, #103 in bus bounce and aux latency (PRs open) | — |
-| Exchange a session with Pro Tools or a picture editor | **no** | Strict external-WAV AAF import works, but AAF export, OMF and `.ptx` do not (#40, G-03) | 50–90 |
+| Exchange a session with Pro Tools or a picture editor | **no** | Strict external-WAV AAF import works and `.ptx` sessions import (tracks, clips at their stored placement positions, sources, constant tempo; no take selection or automation); AAF export, OMF and `.ptx` write do not (#40, G-03) | 50–90 |
 
 **Result: pre-alpha.** Three workflows fail. Passing them is ~110–180 h, about 70 % of it
 parallelizable (interfaces, MIDI and AAF are independent crates).
@@ -72,7 +72,7 @@ Beta needs ~75 % ready for real work and no blocking gap in session interchange.
 | Localization of the 8 Pro Tools languages (catalog, CJK fonts) | G-09 (part) | 40–60 |
 
 Needs a human: hardware for G-01/G-02/G-10/G-11, native-speaker review, and owner decisions on
-AAX, `.ptx` and Avid cloud features.
+AAX and Avid cloud features (the `.ptx` study was owner-approved and landed).
 
 ## After beta (to full parity, a further ~600–900 h)
 

@@ -26,6 +26,7 @@ mod mix;
 mod more_util;
 mod options;
 mod plugin_state;
+mod ptx;
 mod query;
 mod room_tone;
 pub(crate) mod sampler;
@@ -136,6 +137,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         let mut v = Vec::new();
         v.extend(file::specs());
         v.extend(aaf::specs());
+        v.extend(ptx::specs());
         v.extend(edit::specs());
         v.extend(edit_more::specs());
         v.extend(view::specs());

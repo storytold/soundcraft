@@ -42,7 +42,7 @@ pub fn preview(path: &str, media_dir: &str, composition: Option<&str>) -> Result
 
 /// Reads the decoded audio of an incoming session's sources into its pool. An import builds and
 /// checks its tracks first and runs this only after the destination's checks pass.
-type Decode = Box<dyn FnOnce(&mut Session) -> Result<()>>;
+pub(crate) type Decode = Box<dyn FnOnce(&mut Session) -> Result<()>>;
 
 /// No destination mutation until all options, times and decoded source files have been checked.
 /// External WAV sources are confined to the supplied media folder. Embedded sources are
@@ -68,16 +68,30 @@ pub fn import_into(destination: &Session, params: &Value) -> Result<(Session, Va
         if let Some(token) = plan_value.get("embedded_aaf") { embedded::import(token, params)? } else { external(plan_value, params)? };
     #[cfg(target_arch = "wasm32")]
     let (built, decode) = external(plan_value, params)?;
-    finish(destination, mapping, offset, media, built, decode)
+    finish(destination, mapping, offset, media, false, built, decode)
 }
 
 /// Checks the built tracks against the destination, maps their positions, then reads their audio
-/// with `decode` and merges them into a copy of the destination.
-fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built: Imported, decode: Decode) -> Result<(Session, Value)> {
+/// with `decode` and merges them into a copy of the destination. With `references` the sources
+/// keep their external file paths and Save leaves the link instead of copying media into the
+/// session folder; without it, the decoded audio becomes part of the session document.
+pub(crate) fn finish(
+    destination: &Session,
+    mapping: &str,
+    offset: i64,
+    media: &str,
+    references: bool,
+    built: Imported,
+    decode: Decode,
+) -> Result<(Session, Value)> {
     let mut incoming = built.session;
     let empty = destination.tracks.is_empty() && destination.sources.is_empty();
     if !empty && incoming.sample_rate != destination.sample_rate {
-        return Err(bad("sample rates differ; sample-rate conversion is not implemented"));
+        return Err(bad(format!(
+            "sample rates differ (this session is {} Hz, the incoming file is {} Hz); sample-rate conversion is not implemented",
+            destination.sample_rate.hz(),
+            incoming.sample_rate.hz()
+        )));
     }
     let origin = if empty { incoming.timecode_start } else { destination.timecode_start };
     let shift = if mapping == "absolute" { incoming.timecode_start.checked_sub(origin) } else { Some(0) }
@@ -112,8 +126,9 @@ fn finish(destination: &Session, mapping: &str, offset: i64, media: &str, built:
         let audio = incoming.pool.get(old).ok_or_else(|| bad("decoded media missing"))?.clone();
         target.pool.insert(src.id, audio);
         source_ids.insert(old, src.id);
-        // Save writes the whole decoded source into the destination Audio Files folder.
-        src.unsaved = true;
+        // Without preserved references Save writes the whole decoded source into the
+        // destination Audio Files folder; with them the external path stays the link.
+        src.unsaved = !references;
         target.sources.push(src);
     }
     let mut track_ids = Vec::new();

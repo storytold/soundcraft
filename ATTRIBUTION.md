@@ -44,6 +44,12 @@ here. The subset uses default_fonts; the parent face uses monochrome_emoji_fonts
 | `epaint_default_fonts/fonts/egui-icons.ttf` | John Slegers (emoji-icon-font) | https://github.com/storytold/egui/blob/6d518fc799681571963842f95b55a6b68431b15a/crates/epaint_default_fonts/fonts/egui-icons.txt; original https://github.com/jslegers/emoji-icon-font | MIT (complete copyright and permission text in NOTICE) |
 | `epaint_default_fonts/fonts/emoji-icon-font.ttf` | John Slegers | https://github.com/storytold/egui/blob/6d518fc799681571963842f95b55a6b68431b15a/crates/epaint_default_fonts/fonts/emoji-icon-font-mit-license.txt; original https://github.com/jslegers/emoji-icon-font | MIT (complete copyright and permission text in NOTICE) |
 
+## Vendored crates
+
+| Path | Author | Source | License |
+|---|---|---|---|
+| `crates/ptx-format/` | John Forward (jbl>>FF) / knobmob prod. | Vendored verbatim (reformatted with this repository's rustfmt) from the clean-room `ptx-format` crate of [knobmob/ptx-session-kit](https://github.com/knobmob/ptx-session-kit) at commit `294c59a6f9a13826a1374f5b1e441f28e2f1d968` (v0.7.0-beta, 2026-11-27); the project was published under MIT with an explicit invitation to integrate it into SoundCraft | MIT (full text in `crates/ptx-format/LICENSE.txt`) |
+
 ## Files
 
 | Path | Author | Source | License |
