@@ -1319,6 +1319,7 @@ fn mxf_recordings_are_found_by_file_package_and_missing_ones_come_online_later()
     fs::write(&moved, &first).unwrap();
     run(&mut e, "media.configure", json!({"enabled": true, "folders": [stage]}));
     let plan = preview(&mut e)["plan"].clone();
+    e.defer_catalog = true; // The desktop app defers session-open searches.
     // It is checked again at import: two files now disagree on what the first recording is.
     fs::write(stage.join("other.mxf"), recording(0, -1)).unwrap();
     let report = import(&mut e, &plan);

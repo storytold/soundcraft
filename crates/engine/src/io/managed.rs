@@ -108,9 +108,15 @@ pub(crate) struct Finder {
 
 impl Finder {
     pub(crate) fn new(e: &Engine) -> Self {
-        let mut settings = e.media_catalog.clone();
-        settings.enabled &= !e.defer_catalog;
-        Self { settings, index: e.catalog_index.clone(), catalog: None }
+        let mut finder = Self::for_import(e);
+        finder.settings.enabled &= !e.defer_catalog;
+        finder
+    }
+
+    /// During AAF import there is no trusted digest yet. Check for conflicting copies
+    /// before accepting the first one, even in hosts that defer session-open searches.
+    pub(crate) fn for_import(e: &Engine) -> Self {
+        Self { settings: e.media_catalog.clone(), index: e.catalog_index.clone(), catalog: None }
     }
 
     pub(crate) fn enabled(&self) -> bool {

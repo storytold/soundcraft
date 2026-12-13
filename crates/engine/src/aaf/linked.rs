@@ -19,7 +19,7 @@ pub(super) struct Located {
 /// Says where each MXF recording of `plan` is to be looked for, and which aren't found now. Their
 /// audio isn't read: the import checks them again.
 pub(super) fn locate(engine: &Engine, plan: &mut Plan, media_dir: &str) -> Result<Located> {
-    let mut finder = Finder::new(engine);
+    let mut finder = Finder::for_import(engine);
     let mut found = Located { linked: 0, offline: Vec::new() };
     for media in &mut plan.sources {
         let Some(identity) = media.file_reference.clone() else { continue };

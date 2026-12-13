@@ -91,7 +91,6 @@ impl ImportState {
         {
             reader.media_catalog = engine.media_catalog.clone();
             reader.catalog_index = engine.catalog_index.clone();
-            reader.catalog_busy = engine.catalog_busy;
         }
         let ctx = ctx.clone();
         let (tx, rx) = mpsc::channel();
