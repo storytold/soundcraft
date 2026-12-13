@@ -16,6 +16,7 @@ use std::sync::Arc;
 mod automation;
 mod clips;
 mod drag;
+mod gain_line;
 mod header;
 mod input;
 mod layout;
@@ -34,9 +35,11 @@ use clips::{
     ClipCut, PILL_BG, PILL_HEIGHT, PILL_INSET, PILL_MIN_WIDTH, PILL_PAD, clip_cut, clip_cut_in, clip_cuts, clip_marks, fade_curve_points,
     marks_pill_left, name_pill_width,
 };
+pub use drag::ClipDrag;
 use drag::drive_drag;
 #[cfg(test)]
 use drag::fade_drag_range;
+pub(crate) use header::arrow;
 #[cfg(test)]
 use header::{header_column, header_selector};
 pub use input::{CLIP_FADER_TRAVEL, clip_gain_icon};
@@ -45,7 +48,10 @@ use input::{clip_at, fade_midpoint};
 use layout::COLUMN_TITLES_H;
 #[cfg(test)]
 use layout::lane_rect;
-pub use layout::{COLUMN_W, EditLayout, HEADER_W, LANE_H, RULER_H, edit_columns, header_width, rect, sample_at, track_height, x_of};
+pub use layout::{
+    COLUMN_W, EditLayout, HEADER_W, LANE_H, RULER_H, edit_columns, header_width, meter_channels, meter_width, rect, sample_at, track_header_width,
+    track_height, x_of,
+};
 use overlay::overlay;
 #[cfg(test)]
 use overlay::playhead_colour;
@@ -108,6 +114,18 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let tracks = if s.tracks.len() == 1 { crate::localized_format!("1 track") } else { crate::localized_format!("{n} tracks", n = s.tracks.len()) };
     let mut left = crate::localized_format!("{} · {} Hz · {} · {} · {}", s.name, s.sample_rate.hz(), depth, tracks, app.ui.status);
     soundcraft_model::truncate_chars(&mut left, 4 * soundcraft_model::MAX_NAME_CHARS);
+    // Other controls announce their own messages. Avoid speaking them again in this live region.
+    #[cfg(any(unix, windows))]
+    if app.engine.media_catalog.enabled {
+        let status = ui.interact(r, ui.scope_id().with("media_scan_status"), egui::Sense::hover());
+        ui.ctx().accesskit_node_builder(status.id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            if app.media.announcement == app.ui.status {
+                node.set_label(app.media.announcement.clone());
+            }
+            node.set_live(egui::accesskit::Live::Polite);
+        });
+    }
     ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, left, regular(11.0), t.text_dim);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
     ui.painter().text(
@@ -125,7 +143,7 @@ pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
     if session.edit.flag("view.ruler.tempo_editor") && session.edit.rulers.iter().any(|ruler| ruler == "tempo") {
         ruler_height_total += ruler_height("tempo_editor");
     }
-    let minimum = vec2(header_width(&edit_columns(session)) + 64.0, ruler_height_total + 100.0);
+    let minimum = vec2(header_width(session, &edit_columns(session)) + 64.0, ruler_height_total + 100.0);
     crate::docking::minimum_body(ui, minimum, |ui| main_area_content(app, ui));
 }
 
@@ -144,7 +162,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let titles_h = if cols.is_empty() { 0.0 } else { COLUMN_TITLES_H };
     let rulers_h = rulers.iter().map(|r| ruler_height(r)).sum::<f32>() + 6.0 + titles_h;
     let hscroll_h = 14.0;
-    let hw = header_width(&cols);
+    let head_w = track_header_width(app.engine.session());
+    let hw = head_w + cols.iter().map(|c| c.3).sum::<f32>();
     let header = Rect::from_min_max(full.min, pos2(full.min.x + hw, full.max.y - hscroll_h));
     let tl = Rect::from_min_max(pos2(full.min.x + hw, full.min.y + rulers_h), pos2(full.max.x - 12.0, full.max.y - hscroll_h));
     let rulers_rect = Rect::from_min_max(pos2(full.min.x, full.min.y), pos2(full.max.x, full.min.y + rulers_h));
@@ -154,7 +173,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     scroll_and_zoom(app, ui, full, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
     views_button(app, ui, rulers_rect);
-    column_titles(ui, rulers_rect, &cols);
+    column_titles(ui, app.engine.session(), rulers_rect, &cols);
     if let Some(id) = app.edit_scroll_into_view.take() {
         scroll_into_view(app, id, tl.height());
     }

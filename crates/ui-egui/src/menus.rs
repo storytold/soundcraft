@@ -8,6 +8,8 @@ use crate::{MainWindow, SoundApp};
 use serde_json::{Value, json};
 use soundcraft_engine::catalog;
 
+pub mod dynamic;
+
 /// UI-layer commands: (id, label, catalog path or "", shortcut).
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("app.checkForUpdates", "Check for Updates…", "", None),
@@ -30,6 +32,9 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.about", "About SoundCraft", "", None),
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
     ("window.hide_floating", "Hide All Floating Windows", "Window > Hide All Floating Windows", Some("Cmd+Ctrl+W")),
+    ("window.plugin", "Show Plugin Window", "", None),
+    ("window.plugin_close", "Close Plugin Window", "", None),
+    ("window.plugin_keep", "Keep Plugin Window", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
@@ -83,6 +88,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
 /// Extra catalog mappings handled by the UI layer.
@@ -158,6 +164,9 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
 /// Commands that open a dialog when invoked from a menu (programmatic calls never do).
 const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
+    "clip.unloop",
+    "track.delete",
+    "markers.add",
     "track.new",
     "file.bounce_mix",
     "session.new",
@@ -254,6 +263,14 @@ pub fn tree() -> Vec<MenuNode> {
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
         clip.children.insert(at, MenuNode { label: "Remove Sync Point".into(), path: "Clip > Remove Sync Point".into(), children: Vec::new() });
+    }
+    // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
+    // recorded silence, so it sits right under Strip Silence.
+    if let Some(edit) = roots.iter_mut().find(|n| n.path == "Edit") {
+        let at = edit.children.iter().position(|n| n.path == "Edit > Strip Silence").map_or(edit.children.len(), |i| i + 1);
+        let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Edit > Room Tone > {label}"), children: Vec::new() };
+        let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
+        edit.children.insert(at, MenuNode { label: "Room Tone".into(), path: "Edit > Room Tone".into(), children });
     }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
@@ -524,6 +541,36 @@ fn params_for(path: &str, id: &str) -> Value {
     }
 }
 
+/// `ui.agent_settings`: the agent settings of Preferences › AI Agents (`{connectAgents?,
+/// allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`);
+/// without params, the settings and where the agents link stands.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
+    // The agent settings choose those folders, so only the person changes them.
+    if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some() {
+        return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
+    }
+    // Who lets agents in is the person's own choice: never a control request (`--control` has no
+    // token, so any local program could send it) nor the input one queued (a click on the page).
+    let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
+    if consent && (app.remote_request || crate::control::gesture_pending(app)) {
+        return Err(
+            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Preferences › AI Agents"
+                .into(),
+        );
+    }
+    match app.agents_mut() {
+        Some(agents) => agents.command(p),
+        None => Err("this window doesn't take agents: only a Stable SoundCraft window with preferences does".into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
+    Err("agents work in the desktop app, not in the browser".into())
+}
+
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
 const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
@@ -616,8 +663,14 @@ fn wants_dialog(id: &str) -> bool {
 
 /// Handle UI-layer commands. Returns None when `id` is not a UI command.
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.agent_settings" {
+        return Some(agent_settings(app, p));
+    }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
+    }
+    if let Some(r) = crate::plugin_windows::command(app, id, p) {
+        return Some(r);
     }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id, p));
@@ -632,6 +685,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
     if matches!(id, "setup.playback_engine" | "setup.hardware") {
         return Some(crate::windows::setup_audio_command(app, id, p));
+    }
+    // The devices themselves, not only the session's list (#1753).
+    if id == "setup.midi_input_devices" {
+        return Some(app.midi_input_devices_command(p));
     }
     let toggle = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);
@@ -719,7 +776,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "setup.preferences" => {
             let result = toggle(&mut app.ui.show_preferences);
             if !app.ui.show_preferences {
-                app.preferences.discard_draft();
+                crate::preferences::discard_drafts(app);
             }
             result
         }
@@ -777,9 +834,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
             app.ui.show_preferences = false;
-            app.preferences.discard_draft();
+            crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
-            app.ui.plugin_windows.clear();
+            app.close_all_plugin_windows();
             app.ui.output_window = None;
             app.ui.audiosuite = None;
             json!({})
@@ -876,6 +933,14 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
+                        #[cfg(any(unix, windows))]
+                        if ns.media_catalog != app.engine.media_catalog {
+                            if let Err(error) = ns.media_catalog.validate() {
+                                return Some(Err(error.to_string()));
+                            }
+                            app.engine.media_catalog = ns.media_catalog.clone();
+                            app.media.forget();
+                        }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
                         app.ui = ns;
@@ -884,7 +949,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
                         app.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
                         if closed_preferences {
-                            app.preferences.discard_draft();
+                            crate::preferences::discard_drafts(app);
                         }
                         json!({"ui": app.ui})
                     }

@@ -48,13 +48,18 @@ pub fn split_clip(clip: &Clip, at: Samples, new_id: ClipId, t: TimeCtx<'_>) -> O
         let boundary = t.ticks(at) - t.ticks(clip.start);
         ls.notes.retain(|n| n.start < boundary);
         ls.ctrls.retain(|c| c.tick < boundary);
+        ls.sysex.retain(|e| e.tick < boundary);
         rs.notes.retain(|n| n.start >= boundary);
         rs.ctrls.retain(|c| c.tick >= boundary);
+        rs.sysex.retain(|e| e.tick >= boundary);
         for n in &mut rs.notes {
             n.start -= boundary;
         }
         for c in &mut rs.ctrls {
             c.tick -= boundary;
+        }
+        for e in &mut rs.sysex {
+            e.tick -= boundary;
         }
     }
     Some((left, right))
@@ -69,11 +74,15 @@ fn rebase_midi_start(clip: &mut Clip, old_start: Samples, t: TimeCtx<'_>) {
         }
         sequence.notes.retain(|n| n.start >= delta);
         sequence.ctrls.retain(|c| c.tick >= delta);
+        sequence.sysex.retain(|e| e.tick >= delta);
         for n in &mut sequence.notes {
             n.start -= delta;
         }
         for c in &mut sequence.ctrls {
             c.tick -= delta;
+        }
+        for e in &mut sequence.sysex {
+            e.tick -= delta;
         }
     }
 }
@@ -322,6 +331,10 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
             for mut c in sequence.ctrls.into_iter().filter(|c| (0..len).contains(&c.tick)) {
                 c.tick += at;
                 merged.ctrls.push(c);
+            }
+            for mut e in sequence.sysex.into_iter().filter(|e| (0..len).contains(&e.tick)) {
+                e.tick += at;
+                merged.sysex.push(e);
             }
         }
     }
@@ -885,7 +898,22 @@ pub fn grid_delta(s: &Session, clip: &Clip, raw: Samples, relative: bool, moving
 /// Shuffle mode the start stays put (the material slides under it) and later clips follow the
 /// change, up to a locked clip; otherwise a trim stops at the neighbouring clips.
 pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
-    let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked).map(|(t, c)| (t, c.clone()))?;
+    let (track, old_start, old_end) = s.find_clip(id).map(|(t, c)| (t, c.start, c.end()))?;
+    let c = trimmed_clip(s, id, start, end, shuffle)?;
+    let pl = s.track_mut(track).and_then(|t| t.playlist_mut())?;
+    *pl.clip_mut(id)? = c.clone();
+    pl.sort();
+    if shuffle {
+        let moved = ripple(s, track, old_start.saturating_add(1), c.end().saturating_sub(old_end));
+        follow_automation(s, track, old_end, moved);
+    }
+    Some(c)
+}
+
+/// The clip [`trim_clip`] would leave, without changing the session, so a trim drag can draw it
+/// before release. None for a missing or edit-locked clip.
+pub fn trimmed_clip(s: &Session, id: ClipId, start: Option<Samples>, end: Option<Samples>, shuffle: bool) -> Option<Clip> {
+    let (track, old) = s.find_clip(id).filter(|(_, c)| !c.edit_locked)?;
     let (mut lo, mut hi) = (Samples::MIN, Samples::MAX);
     if shuffle {
         let room = shuffle_room(s, track, old.end()).max(0);
@@ -919,13 +947,6 @@ pub fn trim_clip(s: &mut Session, id: ClipId, start: Option<Samples>, end: Optio
     }
     if let Some(at) = end {
         c.trim_end_to(at.min(file(&c).map_or(hi, |(_, f)| hi.min(f))));
-    }
-    let pl = s.track_mut(track).and_then(|t| t.playlist_mut())?;
-    *pl.clip_mut(id)? = c.clone();
-    pl.sort();
-    if shuffle {
-        let moved = ripple(s, track, old.start.saturating_add(1), c.end().saturating_sub(old.end()));
-        follow_automation(s, track, old.end(), moved);
     }
     Some(c)
 }

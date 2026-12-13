@@ -3,21 +3,53 @@ use super::{
     with_pending_offset,
 };
 
-/// Drag a Tracks list row to reorder the tracks: a line marks the gap it will land in.
-fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, id: u64, dropped: bool) {
+/// Whether a folder above `track`, at any level, is closed: the Tracks list then leaves the track
+/// out, as the Edit and Mix windows do. Unlike `Session::track_shown` this ignores the track's own
+/// Hide, because the list keeps hidden tracks (dimmed) so they can be shown again.
+fn in_closed_folder(s: &soundcraft_model::Session, track: &soundcraft_model::Track) -> bool {
+    let mut folder = track.folder;
+    for _ in 0..64 {
+        let Some(parent) = folder.and_then(|id| s.track(id)) else { return false };
+        if !parent.folder_open {
+            return true;
+        }
+        folder = parent.folder;
+    }
+    // Past 64 levels `Session::track_shown` hides the track, so the list leaves it out too.
+    true
+}
+
+/// Drag a Tracks list row to reorder the tracks: a line marks the gap it will land in. `rows` are
+/// the listed tracks in order; a closed folder's members are not among them, so the gap is counted
+/// in rows and dropping before a row lands before that track in the session (after the members of
+/// a closed folder above it).
+fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, rows: &[u64], id: u64, dropped: bool) {
     let s = app.engine.session();
-    let (Some(from), Some(p)) = (s.track_index(soundcraft_model::TrackId(id)), ui.ctx().pointer_latest_pos()) else { return };
+    let (Some(from), Some(from_row), Some(p)) =
+        (s.track_index(soundcraft_model::TrackId(id)), rows.iter().position(|r| *r == id), ui.ctx().pointer_latest_pos())
+    else {
+        return;
+    };
     let spacing = ui.spacing().item_spacing.y;
     let pitch = row.height() + spacing;
-    let gap = (from as f32 + ((p.y - row.center().y) / pitch).floor() + 1.0).clamp(0.0, s.tracks.len() as f32);
+    let gap = (from_row as f32 + ((p.y - row.center().y) / pitch).floor() + 1.0).clamp(0.0, rows.len() as f32);
+    // The gaps just above and just below the dragged row leave it where it is. Mapping the one below to
+    // the next listed row would put a closed folder after its own hidden members.
+    let stays = gap as usize == from_row || gap as usize == from_row + 1;
+    if dropped && stays {
+        return;
+    }
     if dropped {
-        let to = gap as usize;
+        let to = match rows.get(gap as usize) {
+            Some(next) => s.track_index(soundcraft_model::TrackId(*next)).unwrap_or(from),
+            None => s.tracks.len(),
+        };
         let to = if to > from { to - 1 } else { to };
         if to != from {
             let _ = app.run("track.move", json!({"track": id, "to": to}));
         }
     } else {
-        let y = row.min.y + (gap - from as f32) * pitch - spacing / 2.0;
+        let y = row.min.y + (gap - from_row as f32) * pitch - spacing / 2.0;
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
         ui.ctx()
             .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("track_list_reorder")))
@@ -46,10 +78,14 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
     if crate::widgets::icon_button(&mut ui.new_child(egui::UiBuilder::new().max_rect(plus)), plus.size(), "plus", false, &tip).clicked() {
         let _ = app.dialogs.open_for_command(&app.engine, "track.new");
     }
-    let tracks: Vec<(u64, String, bool, [u8; 3], bool, usize)> = {
+    // One row per track in session order, less the members of a closed folder at any level: the
+    // same folder state the Edit and Mix windows follow, so the three views stay in step. A
+    // folder's row carries `Some(open)`, and its arrow opens or closes it everywhere.
+    let tracks: Vec<(u64, String, bool, [u8; 3], bool, usize, Option<bool>)> = {
         let s = app.engine.session();
         s.tracks
             .iter()
+            .filter(|x| !in_closed_folder(s, x))
             .map(|x| {
                 let mut current = x.folder;
                 let mut depth = 0;
@@ -65,42 +101,69 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
                     depth += 1;
                     current = folder.folder;
                 }
-                (x.id.0, x.name.clone(), !x.hidden, x.color, s.edit.selected_tracks.contains(&x.id), depth)
+                let folder = x.is_folder().then_some(x.folder_open);
+                (x.id.0, x.name.clone(), !x.hidden, x.color, s.edit.selected_tracks.contains(&x.id), depth, folder)
             })
             .collect()
     };
+    let rows: Vec<u64> = tracks.iter().map(|row| row.0).collect();
     let hidden = egui::scroll_area::ScrollBarVisibility::AlwaysHidden;
     let lists = with_pending_offset(egui::ScrollArea::vertical().id_salt("tracks_scroll"), ui, "tracks_scroll")
         .max_height(total * 0.62)
         .auto_shrink([false, false])
         .scroll_bar_visibility(hidden);
     let out = lists.show(ui, |ui| {
-        for (id, name, shown, color, sel, depth) in tracks {
+        for (id, name, shown, color, sel, depth, folder) in tracks {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click_and_drag());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, sel, &name));
             if sel {
                 ui.painter().rect_filled(r, 0.0, t.row_selected);
             }
-            let dot = Rect::from_center_size(pos2(r.min.x + 10.0, r.center().y), vec2(8.0, 8.0));
+            // The dot, colour bar and name shift together, one step per folder level, so a nested
+            // row reads as nested. The indent stops growing at eight levels so a deep name keeps
+            // room in the column.
+            let x = r.min.x + depth.min(8) as f32 * 10.0;
+            let dot = Rect::from_center_size(pos2(x + 10.0, r.center().y), vec2(8.0, 8.0));
             let dresp = ui.interact(dot.expand(3.0), ui.scope_id().with(("vis", id)), Sense::click());
             ui.painter().circle(dot.center(), 3.5, if shown { t.visible_dot } else { Color32::TRANSPARENT }, Stroke::new(1.0, t.text_dim));
             if dresp.clicked() {
                 let _ = app.run("track.hide", json!({"tracks": [id], "hidden": shown}));
             }
-            ui.painter().rect_filled(Rect::from_min_size(pos2(r.min.x + 20.0, r.min.y + 3.0), vec2(4.0, 11.0)), 0.0, rgb(color));
+            // A folder's row gets the Edit window header's arrow before its colour bar: down while
+            // open, right while closed. It is a button named for the action and the folder.
+            let bar_x = match folder {
+                Some(open) => {
+                    // It starts where the dot's click area ends (x + 17), so a click beside the dot never toggles the folder.
+                    let arrow = Rect::from_center_size(pos2(x + 22.0, r.center().y), vec2(10.0, 15.0));
+                    let aresp = ui.interact(arrow, ui.scope_id().with(("folder_arrow", id)), Sense::click());
+                    let what = crate::localization::text(if open { "Close folder" } else { "Open folder" });
+                    aresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, true, open, what));
+                    aresp.ctx.accesskit_node_builder(aresp.id, |node| node.set_description(name.clone()));
+                    let ink = if aresp.hovered() || aresp.has_focus() { t.text } else { t.text_dim };
+                    crate::edit_window::arrow(ui.painter(), arrow.center(), open, ink);
+                    if aresp.has_focus() {
+                        ui.painter().rect_stroke(arrow, 2.0, Stroke::new(1.0, t.accent), egui::StrokeKind::Inside);
+                    }
+                    if aresp.on_hover_text(what).clicked() {
+                        let _ = app.run("track.folder_toggle", json!({"track": id}));
+                    }
+                    x + 29.0
+                }
+                None => x + 20.0,
+            };
+            ui.painter().rect_filled(Rect::from_min_size(pos2(bar_x, r.min.y + 3.0), vec2(4.0, 11.0)), 0.0, rgb(color));
             ui.painter().with_clip_rect(r).text(
-                // Indent stops growing at eight levels so a deep name keeps room in the column.
-                pos2(r.min.x + 30.0 + depth.min(8) as f32 * 10.0, r.center().y),
+                pos2(bar_x + 10.0, r.center().y),
                 Align2::LEFT_CENTER,
                 &name,
                 regular(11.5),
                 if shown { t.text } else { t.text_dim },
             );
             if resp.clicked() {
-                crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |_, _| true);
+                crate::edit_window::click_track(app, soundcraft_model::TrackId(id), ui.input(|i| i.modifiers), |s, t| !in_closed_folder(s, t));
             }
             if resp.dragged() || resp.drag_stopped() {
-                drag_track(app, ui, r, id, resp.drag_stopped());
+                drag_track(app, ui, r, &rows, id, resp.drag_stopped());
             }
         }
     });
