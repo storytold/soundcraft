@@ -725,6 +725,10 @@ fn output_meter(app: &mut SoundApp, ui: &mut Ui) {
         let rr = Rect::from_min_size(pos2(r.min.x + 2.0 + c as f32 * (w + 2.0), r.min.y), vec2(w, r.height()));
         crate::widgets::meter(ui, rr, m.level[c], m.hold[c], m.clip);
     }
+    let name = crate::localization::text("Main output");
+    if crate::widgets::clip_light(ui, r, ui.scope_id().with("toolbar_clip_light"), m.clip, name) {
+        let _ = app.run("track.clear_clip_indicators", json!({}));
+    }
 }
 
 #[cfg(test)]
