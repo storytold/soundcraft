@@ -1076,7 +1076,8 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 /// `dir` named as [`store_wav`] names it, a block at a time: no more than a block is held, however
 /// long the take. As in [`store_wav`], a regular file of that name already there that may be read
 /// and holds exactly the bytes the take would be written as is used instead (a copy of the session
-/// saved again into the same folder), under any of the names the take may have. Every such file is
+/// saved again into the same folder), under any of the names the take may have and by the spelling
+/// it has on disk, which the name returned keeps. Every such file is
 /// checked before anything is written: the take is encoded again and compared with the file as it
 /// goes, so a match needs no room for another copy. Any other name in use, a link included, is
 /// passed over without being opened or asked about. Only then is the new file made, at the first
@@ -1085,22 +1086,40 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 #[cfg(not(target_arch = "wasm32"))]
 fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
-    // How far the take's names may go: to the highest the listing shows, its case ignored, or to
-    // the last when the folder may not be listed (a Unix folder its owner may enter but not read).
-    // Each name is then asked of the system itself, which finds a file the way the volume matches
-    // names (whatever their case on most Windows and macOS volumes), the same way the names in
-    // use are found below, so a file passed over for reuse is never one that blocks its name.
+    // A copy already there is reused under the spelling it has on disk, which the session then
+    // records, so the folder still opens on a volume that tells names apart by case. The listing
+    // gives that spelling: every entry that is one of the take's names, its case ignored, is
+    // compared, in name order. On a volume that ignores case these are the very files that block
+    // the names below, so a file passed over for reuse never blocks its name unseen.
     let lower = stem.to_lowercase();
-    let last = match list_folder(dir) {
+    match list_folder(dir) {
         Some(entries) => {
-            entries.filter_map(|entry| take_number(&entry.ok()?.file_name().to_string_lossy().to_lowercase(), &lower)).max().unwrap_or(0)
+            let mut found: Vec<(u32, String)> = entries
+                .filter_map(|entry| {
+                    let file = entry.ok()?.file_name().into_string().ok()?;
+                    Some((take_number(&file.to_lowercase(), &lower)?, file))
+                })
+                .collect();
+            found.sort_unstable();
+            if let Some((_, file)) = found.into_iter().find(|(_, file)| holds_streamed(&dir.join(file), st, rate)) {
+                return Ok((file, false));
+            }
         }
-        None => 9_999,
-    };
-    for k in 0..=last {
-        let path = dir.join(name(k));
-        if holds_streamed(&path, st, rate) {
-            return Ok((name(k), false));
+        // A folder that may not be listed (a Unix folder its owner may enter but not read) has
+        // each name asked of the system, past any gap. A file found is reused only where the
+        // system confirms it is spelt exactly that way; one whose spelling cannot be confirmed is
+        // passed over and the take written again under a free name.
+        None => {
+            for k in 0..10_000u32 {
+                let path = dir.join(name(k));
+                if std::fs::symlink_metadata(&path).is_err() {
+                    continue;
+                }
+                let spelt = std::fs::canonicalize(&path).is_ok_and(|c| c.file_name() == Some(std::ffi::OsStr::new(&name(k))));
+                if spelt && holds_streamed(&path, st, rate) {
+                    return Ok((name(k), false));
+                }
+            }
         }
     }
     for k in 0..10_000u32 {

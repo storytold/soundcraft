@@ -896,7 +896,10 @@ fn a_copy_of_a_long_import_after_a_gap_is_reused_when_the_folder_is_unlisted() {
 
 /// On a volume that matches names whatever their case (the default on Windows and macOS), a copy
 /// of the take whose name differs only in case is the file its own name finds, and is reused
-/// rather than passed over as a name in use. (Skipped where names match only in their own case.)
+/// rather than passed over as a name in use, the session recording it as it is spelt on disk so
+/// the folder still opens where case matters. Where the folder may not be listed and that spelling
+/// cannot be confirmed, the take is written again instead. (Skipped where names match only in
+/// their own case.)
 #[test]
 fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
     let dir = fresh_dir("import-copy-case");
@@ -913,7 +916,8 @@ fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
     let media = copy.join("Audio Files");
     let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().path();
     let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
-    std::fs::rename(&saved, saved.with_file_name(format!("{}.WAV", stem.to_uppercase()))).unwrap();
+    let upper = format!("{}.WAV", stem.to_uppercase());
+    std::fs::rename(&saved, saved.with_file_name(&upper)).unwrap();
     if !saved.exists() {
         eprintln!("skipped: this volume matches names only in their own case");
         drop((_limit, e));
@@ -926,6 +930,17 @@ fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
     assert_eq!(files_in(&media), 1);
     let mut r = Engine::default();
     assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    assert_eq!(r.session().sources[0].path, format!("Audio Files/{upper}"), "recorded as spelt on disk");
+
+    let unlisted = crate::io::Unlisted::set();
+    let written = crate::io::save_session_copy(&e, &path);
+    drop(unlisted);
+    assert_eq!(written.unwrap(), 1, "a spelling that cannot be confirmed is not reused");
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    let recorded = r.session().sources[0].path.clone();
+    let file = recorded.strip_prefix("Audio Files/").unwrap();
+    assert!(std::fs::read_dir(&media).unwrap().any(|f| f.unwrap().file_name() == file), "{recorded} is spelt as on disk");
     drop((_limit, e, r));
     let _ = std::fs::remove_dir_all(&dir);
 }
