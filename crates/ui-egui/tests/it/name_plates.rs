@@ -4,6 +4,7 @@
 use egui::{Shape, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::Queryable;
+use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 const NAME: &str = "Background Vocal 12";
@@ -136,7 +137,7 @@ fn activating_the_mix_strip_name_plate_selects_its_track() {
     assert_activation_selects(true, "narrow Mix strip");
 }
 
-/// A double click on the plate still opens Rename Track for its track.
+/// A double click on the plate still opens Rename Track for its track, not for the selected one.
 fn assert_double_click_renames(mix: bool, view: &str) {
     let mut h = kick_selected(mix);
     let label = format!("{NAME} track name");
@@ -144,7 +145,13 @@ fn assert_double_click_renames(mix: bool, view: &str) {
     plate.click();
     plate.click();
     h.run_steps(2);
-    assert_eq!(h.state().dialogs.open_name(), Some("rename_track"), "{view}: double click opens Rename Track");
+    let plate_track = h.state().engine.session().track_by_name(NAME).unwrap().id;
+    match &h.state().dialogs.open {
+        Some(Dialog::RenameTrack { id, name }) => {
+            assert_eq!((*id, name.as_str()), (plate_track, NAME), "{view}: Rename Track is for the double-clicked track, not Kick")
+        }
+        _ => panic!("{view}: double click opens Rename Track"),
+    }
 }
 
 #[test]
