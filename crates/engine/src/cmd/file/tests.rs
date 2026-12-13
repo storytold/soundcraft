@@ -844,6 +844,16 @@ fn a_copy_of_a_long_import_in_a_folder_that_cannot_be_listed_is_reused() {
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
     let media = copy.join("Audio Files");
     std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o300)).unwrap();
+    if std::fs::read_dir(&media).is_ok() {
+        // A process allowed past file permissions (root) still lists it: the save would never
+        // reach the name-by-name search this test is about. That search is also tested, without
+        // permissions, in a_copy_of_a_long_import_after_a_gap_is_reused_when_the_folder_is_unlisted.
+        std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o700)).unwrap();
+        eprintln!("skipped: this process may list a folder of mode 0300");
+        drop((_limit, e));
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
     let opened = crate::io::streamed_outputs();
     let written = crate::io::save_session_copy(&e, &path);
     std::fs::set_permissions(&media, std::fs::Permissions::from_mode(0o700)).unwrap();
@@ -851,6 +861,72 @@ fn a_copy_of_a_long_import_in_a_folder_that_cannot_be_listed_is_reused() {
     assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
     assert_eq!(files_in(&media), 1);
     drop((_limit, e));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Where a folder may not be listed, a copy of the take under a later name, its first name free,
+/// is still found by name and reused.
+#[test]
+fn a_copy_of_a_long_import_after_a_gap_is_reused_when_the_folder_is_unlisted() {
+    let dir = fresh_dir("import-copy-unlisted-gap");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let media = copy.join("Audio Files");
+    let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().path();
+    let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
+    std::fs::rename(&saved, saved.with_file_name(format!("{stem}_01.wav"))).unwrap();
+    let opened = crate::io::streamed_outputs();
+    let unlisted = crate::io::Unlisted::set();
+    let written = crate::io::save_session_copy(&e, &path);
+    drop(unlisted);
+    assert_eq!(written.unwrap(), 0, "the copy past the free first name is reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&media), 1);
+    drop((_limit, e));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// On a volume that matches names whatever their case (the default on Windows and macOS), a copy
+/// of the take whose name differs only in case is the file its own name finds, and is reused
+/// rather than passed over as a name in use. (Skipped where names match only in their own case.)
+#[test]
+fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
+    let dir = fresh_dir("import-copy-case");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let media = copy.join("Audio Files");
+    let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().path();
+    let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
+    std::fs::rename(&saved, saved.with_file_name(format!("{}.WAV", stem.to_uppercase()))).unwrap();
+    if !saved.exists() {
+        eprintln!("skipped: this volume matches names only in their own case");
+        drop((_limit, e));
+        let _ = std::fs::remove_dir_all(&dir);
+        return;
+    }
+    let opened = crate::io::streamed_outputs();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the copy named in another case is reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&media), 1);
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    drop((_limit, e, r));
     let _ = std::fs::remove_dir_all(&dir);
 }
 

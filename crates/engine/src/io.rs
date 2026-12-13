@@ -1085,15 +1085,23 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 #[cfg(not(target_arch = "wasm32"))]
 fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
-    // The names of the take already in the folder, in order. A folder that may not be listed (a
-    // Unix folder its owner may enter but not read) is asked name by name up to the first free one.
-    let mut used: Vec<u32> = match crate::file_access::check_read(dir).ok().and_then(|()| std::fs::read_dir(dir).ok()) {
-        Some(entries) => entries.filter_map(|entry| take_number(&entry.ok()?.file_name().to_string_lossy(), stem)).collect(),
-        None => (0..10_000u32).take_while(|&k| std::fs::symlink_metadata(dir.join(name(k))).is_ok()).collect(),
+    // How far the take's names may go: to the highest the listing shows, its case ignored, or to
+    // the last when the folder may not be listed (a Unix folder its owner may enter but not read).
+    // Each name is then asked of the system itself, which finds a file the way the volume matches
+    // names (whatever their case on most Windows and macOS volumes), the same way the names in
+    // use are found below, so a file passed over for reuse is never one that blocks its name.
+    let lower = stem.to_lowercase();
+    let last = match list_folder(dir) {
+        Some(entries) => {
+            entries.filter_map(|entry| take_number(&entry.ok()?.file_name().to_string_lossy().to_lowercase(), &lower)).max().unwrap_or(0)
+        }
+        None => 9_999,
     };
-    used.sort_unstable();
-    if let Some(&k) = used.iter().find(|&&k| holds_streamed(&dir.join(name(k)), st, rate)) {
-        return Ok((name(k), false));
+    for k in 0..=last {
+        let path = dir.join(name(k));
+        if holds_streamed(&path, st, rate) {
+            return Ok((name(k), false));
+        }
     }
     for k in 0..10_000u32 {
         let path = dir.join(name(k));
@@ -1129,6 +1137,39 @@ fn take_number(file: &str, stem: &str) -> Option<u32> {
 thread_local! {
     /// New files [`store_streamed`] has made on this thread.
     static STREAMED_OUTPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether [`store_streamed`] on this thread treats every folder as one it may not list.
+    static UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// While held, saves on this thread look for a take's files as in a folder that may not be listed,
+/// whatever the process may do.
+#[cfg(test)]
+pub(crate) struct Unlisted;
+
+#[cfg(test)]
+impl Unlisted {
+    pub(crate) fn set() -> Unlisted {
+        UNLISTED.with(|u| u.set(true));
+        Unlisted
+    }
+}
+
+#[cfg(test)]
+impl Drop for Unlisted {
+    fn drop(&mut self) {
+        UNLISTED.with(|u| u.set(false));
+    }
+}
+
+/// The entries of `dir`, where the read roots and the system allow it to be listed.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_folder(dir: &Path) -> Option<std::fs::ReadDir> {
+    #[cfg(test)]
+    if UNLISTED.with(std::cell::Cell::get) {
+        return None;
+    }
+    crate::file_access::check_read(dir).ok()?;
+    std::fs::read_dir(dir).ok()
 }
 
 /// New files the saves on this thread have made for takes played from disk.
@@ -1145,8 +1186,9 @@ fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) ->
         return false;
     }
     let Ok(file) = open_read(path) else { return false };
-    let Ok(len) = file.metadata().map(|m| m.len()) else { return false };
-    let mut same = SameBytes { file, len, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false };
+    let Ok(meta) = file.metadata() else { return false };
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let mut same = SameBytes { file, len, modified, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false };
     encode_streamed(&mut same, st, rate).is_ok() && same.matches()
 }
 
@@ -1163,6 +1205,8 @@ const SAME_HEAD: u64 = 1 << 16;
 struct SameBytes {
     file: OpenFile,
     len: u64,
+    /// When the file was last changed, as it was opened.
+    modified: Option<std::time::SystemTime>,
     head: Vec<u8>,
     pos: u64,
     end: u64,
@@ -1202,8 +1246,9 @@ impl SameBytes {
         self.file.seek(std::io::SeekFrom::Start(0)).is_ok()
             && self.file.read_exact(&mut start).is_ok()
             && start == self.head
-            // Still that long now it has all been read: a file another program grew meanwhile is not it.
-            && self.file.metadata().is_ok_and(|m| m.len() == self.end)
+            // Still that long and unchanged now it has all been read: a file another program grew
+            // or wrote to meanwhile (as far as the system marks the change) is not it.
+            && self.file.metadata().is_ok_and(|m| m.len() == self.end && m.modified().ok() == self.modified)
     }
 }
 
