@@ -148,8 +148,18 @@ impl GuiSizer {
         self.applying.load(Ordering::Relaxed) > 0
     }
 
-    pub(super) fn set_last(&self, w: u32, h: u32) {
+    fn set_last(&self, w: u32, h: u32) {
         self.last.store((u64::from(w) << 32) | u64::from(h), Ordering::Relaxed);
+    }
+
+    /// The plugin's own `request_resize` to `w`×`h` was applied to the window and the plugin
+    /// told with `set_size`: `told` is its answer, `None` when it has no `set_size`. The size is
+    /// remembered unless the plugin refused it, so a later user resize to it still reaches the
+    /// plugin.
+    pub(super) fn requested(&self, w: u32, h: u32, told: Option<bool>) {
+        if told != Some(false) {
+            self.set_last(w, h);
+        }
     }
 
     #[cfg(any(windows, test))]
@@ -296,10 +306,20 @@ mod tests {
             let _applying = sizer.applying();
             assert_eq!(sizer.constrain(300.0, 300.0), None);
             sizer.user_resized(300.0, 300.0, |_, _| panic!("ignored while applying"));
-            sizer.set_last(300, 300);
+            sizer.requested(300, 300, Some(true));
         }
         sizer.user_resized(300.0, 300.0, |_, _| panic!("accepted as is"));
         assert_eq!(sizes().len(), 2);
+
+        // A requested size the plugin's `set_size` refused is not remembered: a user resize to
+        // it is still negotiated with the plugin.
+        {
+            let _applying = sizer.applying();
+            sizer.requested(350, 350, Some(false));
+        }
+        assert_eq!(sizer.last(), (300, 300));
+        sizer.user_resized(350.0, 350.0, |_, _| panic!("accepted as is"));
+        assert_eq!(SET_SIZES.lock().unwrap().pop(), Some((350, 350)), "the plugin is asked again");
 
         // A plugin that resizes its parent from `set_size` doesn't start a loop (or deadlock).
         *NESTED.lock().unwrap() = Some(sizer.clone());
