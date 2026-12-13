@@ -609,6 +609,13 @@ fn an_editor_picture_comes_only_from_the_plugin_asked_for() {
     assert!(!same.contains("still loading"), "the right plugin reaches its editor: {same}");
     let built_in = side.capture((TrackId(2), 0), "gain").unwrap_err();
     assert!(built_in.contains("no window"), "a built-in plugin never loads here: {built_in}");
+    // A hosted plugin replaced by a built-in one whose update hasn't reached playback: its open editor still sits in
+    // the slot, and its picture isn't the built-in's.
+    let k2 = (TrackId(3), 0);
+    side.shadow.insert(k2, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k2, Box::new(Dirty(false)));
+    let replaced_by_built_in = side.capture(k2, "gain").unwrap_err();
+    assert_eq!(replaced_by_built_in, built_in, "refused before the old editor is reached");
 }
 
 #[test]

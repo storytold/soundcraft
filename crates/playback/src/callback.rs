@@ -1248,8 +1248,12 @@ impl Side {
     /// The open editor's picture, only from an instance of `plugin`: a slot replaced since its instance was made
     /// still holds the old plugin's editor until the next session update, and its picture isn't the new one's.
     pub(crate) fn capture(&mut self, key: (TrackId, usize), plugin: &str) -> Result<soundcraft_dsp::EditorImage, String> {
-        // A built-in plugin never gets an instance here, and has no window of its own: only a hosted one loads.
-        if soundcraft_mix::is_third_party(plugin) && self.shadow.get(&key).is_none_or(|(id, _, _)| id != plugin) {
+        // A built-in plugin has no window of its own: refused before anything is read, whatever editor the slot still
+        // holds from the plugin it replaced. Only a hosted one gets an instance (and may still be loading).
+        if !soundcraft_mix::is_third_party(plugin) {
+            return Err("this plugin has no window of its own".into());
+        }
+        if self.shadow.get(&key).is_none_or(|(id, _, _)| id != plugin) {
             return Err("the plugin in that slot is still loading; open its window once it has loaded".into());
         }
         let e = self.editors.get_mut(&key).ok_or_else(|| "this plugin has no window of its own (or it is not loaded)".to_string())?;
