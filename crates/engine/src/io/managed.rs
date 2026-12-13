@@ -172,9 +172,11 @@ impl Finder {
             Ok(file)
         });
         match there {
-            Ok(file) => {
+            Ok(mut file) => {
                 // Only hash the hint when there are catalog entries to compare.
                 self.check_copies(identity, path, || {
+                    // Positional reads on Windows can move the file cursor.
+                    std::io::Seek::rewind(&mut file).map_err(error)?;
                     let mut hash = blake3::Hasher::new();
                     hash.update_reader(file).map_err(error)?;
                     Ok(*hash.finalize().as_bytes())
