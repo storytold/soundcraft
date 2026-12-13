@@ -419,7 +419,7 @@ mod tests {
         crate::framework::install_headless(&ctx);
         let mut app = app();
         let frame = |app: &mut SoundApp| {
-            app.before_input(&ctx);
+            app.before_input(&ctx, &egui::RawInput::default());
             let mut panel = None;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.logic(ui.ctx());
@@ -527,7 +527,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let mut app = app().with_control(rx);
         let frame = |app: &mut SoundApp| {
-            app.before_input(&ctx);
+            app.before_input(&ctx, &egui::RawInput::default());
             let mut painted = None;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.logic(ui.ctx());
