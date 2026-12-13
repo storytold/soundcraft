@@ -217,7 +217,7 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     }
     let media_dir = media_dir.to_owned();
     #[cfg(any(unix, windows))]
-    let mut finder = crate::io::managed::Finder::for_import(engine);
+    let mut finder = crate::io::managed::Finder::for_import(engine, Path::new(&media_dir));
     let _ = engine;
     let decode: Decode = Box::new(move |incoming: &mut Session| {
         #[cfg(any(unix, windows))]

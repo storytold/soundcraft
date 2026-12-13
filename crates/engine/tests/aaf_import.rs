@@ -1460,3 +1460,21 @@ fn an_mxf_recording_is_only_looked_for_in_the_media_folder() {
         assert_eq!(std::path::Path::new(&src.path).parent(), Some(media.as_path()), "{}", path.display());
     }
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn a_kept_catalog_rechecks_copies_between_preview_and_import() {
+    let (f, mut e, args) = direct_mxf();
+    e.catalog_index = Some(f.dir.join("catalog.sqlite"));
+    let other = f.dir.join("Media/other.mxf");
+    std::fs::remove_file(&other).unwrap();
+    e.execute("media.refresh", &json!({})).unwrap();
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    assert!(!preview["warnings"].to_string().contains("conflict"));
+    std::fs::write(other, recordings(&f)(0, -1)).unwrap();
+    let import = json!({"plan":preview["plan"], "media_dir":args["media_dir"], "selected":[0]});
+    let report = e.execute("file.import_aaf", &import).unwrap();
+    assert!(report["offline"].to_string().contains("conflict"), "{report}");
+    assert!(e.session().pool.is_empty());
+    assert!(e.execute("file.preview_aaf", &args).unwrap()["warnings"].to_string().contains("conflict"));
+}

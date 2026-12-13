@@ -34,6 +34,7 @@ craft-docpath.workspace = true
 craft-media-catalog.workspace = true
 craft-media = { workspace = true, features = ["mxf"] }
 blake3 = "1"
+same-file.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
