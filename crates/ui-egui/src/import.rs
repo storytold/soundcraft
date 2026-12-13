@@ -30,6 +30,7 @@ pub struct Imports {
 
 #[cfg(not(target_arch = "wasm32"))]
 struct Running {
+    cancelled: bool,
     job: Queued,
     name: String,
     /// The session rate the audio is decoded for.
@@ -42,8 +43,12 @@ impl Imports {
     #[cfg(any(unix, windows))]
     pub(crate) fn cancel_links(&mut self) {
         self.queue.retain(|q| !linking(&q.params));
-        if self.running.as_ref().is_some_and(|r| linking(&r.job.params)) {
-            self.running = None;
+        // A decoder may still own a large buffer. Keep its slot until it returns,
+        // even if the new document immediately queues another import.
+        if let Some(r) = self.running.as_mut()
+            && linking(&r.job.params)
+        {
+            r.cancelled = true;
         }
     }
 
@@ -145,7 +150,7 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { job, name, rate, rx }),
+        Ok(_) => app.imports.running = Some(Running { job, name, rate, rx, cancelled: false }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
             file_access::confine(job.roots.as_ref(), || run_now(app, job.params));
@@ -161,7 +166,7 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { job, name, rate, .. }) = app.imports.running.take() else { return };
+    let Some(Running { job, name, rate, cancelled: false, .. }) = app.imports.running.take() else { return };
     // The session changed rate meanwhile (another session was opened): decode again for it.
     if rate != app.engine.session().sample_rate.hz() {
         app.imports.queue.push_front(job);
@@ -244,6 +249,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("import never finished");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_cancelled_link_keeps_its_slot_until_the_decoder_returns() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.imports.running =
+            Some(Running { job: Queued::new(json!({"path":"old.wav","link":true})), name: "old.wav".into(), rate: 48_000, rx, cancelled: false });
+        app.run("session.new", json!({"sample_rate":96000})).unwrap();
+        let wav = tone_wav("next.wav");
+        start(&mut app, json!({"path":wav}));
+        step(&mut app, &ctx);
+        assert_eq!(app.imports.queue.len(), 1, "the next decoder must wait");
+        assert!(app.imports.running.as_ref().unwrap().cancelled);
+        tx.send(Err("stale error".into())).unwrap();
+        step(&mut app, &ctx);
+        assert!(app.imports.queue.is_empty(), "the rate change must not requeue a cancelled job");
+        assert_eq!(app.imports.running.as_ref().unwrap().name, "next.wav");
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().sources.len(), 1);
+        assert!(app.ui.status.starts_with("Imported next.wav"));
     }
 
     /// Issue #597: starting an import returns at once; the clip lands, as one undo step, later.
