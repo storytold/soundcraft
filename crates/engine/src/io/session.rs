@@ -175,27 +175,29 @@ impl SourceReader {
         if unresolved && !self.finder.enabled() {
             return Err("unverified MXF recording: scan Media Folders to resolve it".into());
         }
-        let why = match saved {
+        let why = match &saved {
             Ok(path) => match if unresolved {
-                self.finder.load_candidate(src, &path, None, self.rate, whole)
+                self.finder.load_candidate(src, path, None, self.rate, whole)
             } else {
-                load_source(src, &path, self.rate, whole)
+                load_source(src, path, self.rate, whole)
             } {
                 Ok(loaded) => {
                     if unresolved && let Some(identity) = &src.media_identity {
-                        self.finder.agrees(identity, &path, loaded.digest).map_err(|err| err.to_string())?;
+                        self.finder.agrees(identity, path, loaded.digest).map_err(|err| err.to_string())?;
                     }
-                    return Ok((path, loaded.audio, Some(loaded.digest)));
+                    return Ok((path.clone(), loaded.audio, Some(loaded.digest)));
                 }
                 Err(err) => err.to_string(),
             },
-            Err(why) => why,
+            Err(why) => why.clone(),
         };
         let Some(identity) = &src.media_identity else { return Err(why) };
         if !self.finder.enabled() {
             return Err(why);
         }
-        let (path, digest) = self.finder.find(identity, src.reference.digest).map_err(|err| format!("{why}; {err}"))?;
+        let (path, digest) =
+            if unresolved { self.finder.find_saved(identity, None, &saved?) } else { self.finder.find(identity, src.reference.digest) }
+                .map_err(|err| format!("{why}; {err}"))?;
         let loaded = self.finder.load_candidate(src, &path, Some(digest), self.rate, whole).map_err(|err| format!("{why}; {err}"))?;
         Ok((path, loaded.audio, Some(loaded.digest)))
     }

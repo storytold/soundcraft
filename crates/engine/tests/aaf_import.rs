@@ -1478,3 +1478,39 @@ fn a_kept_catalog_rechecks_copies_between_preview_and_import() {
     assert!(e.session().pool.is_empty());
     assert!(e.execute("file.preview_aaf", &args).unwrap()["warnings"].to_string().contains("conflict"));
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn split_folder_conflict_stays_offline_across_refresh_and_reopen() {
+    let (f, mut e, args) = direct_mxf();
+    let catalog = std::path::absolute(f.dir.join("Catalog")).unwrap();
+    std::fs::create_dir(&catalog).unwrap();
+    let other = catalog.join("other.mxf");
+    std::fs::rename(f.dir.join("Media/other.mxf"), &other).unwrap();
+    e.execute("media.configure", &json!({"enabled":true,"folders":[catalog]})).unwrap();
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    let import = json!({"plan":preview["plan"],"media_dir":args["media_dir"],"selected":[0]});
+    let report = e.execute("file.import_aaf", &import).unwrap();
+    assert!(report["offline"].to_string().contains("conflict"), "{report}");
+    let offline = |e: &Engine| {
+        assert!(e.session().pool.is_empty());
+        assert!(e.session().sources[0].reference.digest.is_none());
+    };
+    offline(&e);
+    e.execute("media.refresh", &json!({})).unwrap();
+    offline(&e);
+    let session = json!({"path":f.dir.join("split.scraft")});
+    e.execute("session.save", &session).unwrap();
+    for defer in [false, true] {
+        e.defer_catalog = defer;
+        e.execute("session.open", &session).unwrap();
+        offline(&e);
+        e.execute("media.refresh", &json!({})).unwrap();
+        offline(&e);
+    }
+    let correct = recordings(&f)(0, 1);
+    std::fs::write(other, &correct).unwrap();
+    e.execute("media.refresh", &json!({})).unwrap();
+    assert!(!e.session().pool.is_empty());
+    assert_eq!(e.session().sources[0].reference.digest, Some(*blake3::hash(&correct).as_bytes()));
+}
