@@ -195,9 +195,7 @@ impl SourceReader {
         if !self.finder.enabled() {
             return Err(why);
         }
-        let (path, digest) =
-            if unresolved { self.finder.find_saved(identity, None, &saved?) } else { self.finder.find(identity, src.reference.digest) }
-                .map_err(|err| format!("{why}; {err}"))?;
+        let (path, digest) = self.finder.find_saved(identity, src.reference.digest, saved.as_deref().ok()).map_err(|err| format!("{why}; {err}"))?;
         let loaded = self.finder.load_candidate(src, &path, Some(digest), self.rate, whole).map_err(|err| format!("{why}; {err}"))?;
         Ok((path, loaded.audio, Some(loaded.digest)))
     }

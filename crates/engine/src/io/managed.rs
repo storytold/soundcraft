@@ -165,10 +165,12 @@ impl Finder {
 
     /// A rejected AAF hint survives in the session path, even outside the catalog.
     /// It can veto a substitution, never supply playback outside the Media Folders.
-    pub(crate) fn find_saved(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>, saved: &Path) -> Result<(PathBuf, [u8; 32])> {
+    /// A hint refused by the host path resolver is absent. Never open its raw text.
+    pub(crate) fn find_saved(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>, saved: Option<&Path>) -> Result<(PathBuf, [u8; 32])> {
         let (path, digest) = self.find(identity, expected)?;
         if expected.is_none()
             && let MediaIdentity::Mxf { file_package_umid, .. } = identity
+            && let Some(saved) = saved
             && path != saved
         {
             file_access::check_read(saved).map_err(error)?;
@@ -506,17 +508,17 @@ impl Refresh {
             let loaded = cache
                 .entry(key)
                 .or_insert_with(|| {
-                    let saved = Path::new(&src.path);
-                    let resolved;
-                    let saved = if unverified_mxf && saved.is_relative() {
-                        let session = self.session_path.as_deref().ok_or("missing session path for relative MXF")?;
-                        resolved = super::stored_path(&src.path, session)?;
-                        &resolved
+                    // Resolve saved hints just like session open, including absolute paths.
+                    let saved = if unverified_mxf {
+                        match self.session_path.as_deref() {
+                            Some(session) => super::stored_path(&src.path, session).ok(),
+                            None => craft_docpath::resolve_absolute(&src.path, None).ok(),
+                        }
                     } else {
-                        saved
+                        None
                     };
                     finder
-                        .find_saved(identity, src.reference.digest, saved)
+                        .find_saved(identity, src.reference.digest, saved.as_deref())
                         .and_then(|(path, digest)| {
                             finder.load_candidate(&src, &path, Some(digest), self.rate, whole).map(|l| (path, l.digest, l.audio))
                         })

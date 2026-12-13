@@ -1514,3 +1514,40 @@ fn split_folder_conflict_stays_offline_across_refresh_and_reopen() {
     assert!(!e.session().pool.is_empty());
     assert_eq!(e.session().sources[0].reference.digest, Some(*blake3::hash(&correct).as_bytes()));
 }
+
+#[cfg(any(unix, windows))]
+#[test]
+fn foreign_mxf_hint_recovers_by_package_on_open_and_refresh() {
+    let (f, mut e, args) = direct_mxf();
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    let import = json!({"plan":preview["plan"],"media_dir":args["media_dir"],"selected":[0]});
+    e.execute("file.import_aaf", &import).unwrap();
+    assert!(e.session().pool.is_empty());
+    // A Windows drive on Unix, or a macOS filename with a colon on Windows.
+    let hint = if cfg!(windows) { "/Volumes/Reel/09:15/take.mxf" } else { r"C:\Recordings\take.mxf" };
+    e.session_mut().sources[0].path = hint.into();
+    let session = json!({"path": f.dir.join("foreign.scraft")});
+    e.execute("session.save", &session).unwrap();
+    let media = f.dir.join("Media");
+    let correct = std::fs::read(media.join("Dialogue.A1.mxf")).unwrap();
+    for defer in [true, false] {
+        let mut reader = Engine::default();
+        reader.defer_catalog = defer;
+        reader.execute("media.configure", &json!({"enabled":true,"folders":[std::path::absolute(&media).unwrap()]})).unwrap();
+        std::fs::write(media.join("other.mxf"), recordings(&f)(0, -1)).unwrap();
+        reader.execute("session.open", &session).unwrap();
+        assert_eq!(reader.session().sources[0].path, hint);
+        reader.execute("media.refresh", &json!({})).unwrap();
+        assert!(reader.session().pool.is_empty());
+        assert!(reader.session().sources[0].reference.digest.is_none());
+        std::fs::remove_file(media.join("other.mxf")).unwrap();
+        if defer {
+            reader.execute("media.refresh", &json!({})).unwrap();
+        } else {
+            reader.execute("session.open", &session).unwrap();
+        }
+        let src = &reader.session().sources[0];
+        assert!(reader.session().pool.contains(src.id), "{:?}", src.reference.location);
+        assert_eq!(src.reference.digest, Some(*blake3::hash(&correct).as_bytes()));
+    }
+}
