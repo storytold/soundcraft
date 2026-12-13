@@ -37,6 +37,13 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                if id == "edit.consolidate"
+                    && v["consolidated"] == 0
+                    && let Ok(tracks) = soundcraft_engine::cmd::tracks_required(&self.engine, id, &params)
+                    && tracks.iter().all(|&id| self.engine.session().track(id).is_some_and(|track| track.kind == soundcraft_model::TrackKind::Video))
+                {
+                    self.ui.status = crate::localization::text("Video tracks cannot be consolidated.").into();
+                }
                 Ok(v)
             }
             Err(e) => {
