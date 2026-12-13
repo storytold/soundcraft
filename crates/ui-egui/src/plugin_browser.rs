@@ -173,6 +173,9 @@ pub struct PluginBrowser {
     recount: Option<Vec<String>>,
     /// The lines the list drew last frame, so the keyboard scrolls only to a line out of view.
     shown: std::ops::Range<usize>,
+    /// The last read ran under an agent's roots: what they kept out (presets, saved state) is read again once they
+    /// are gone.
+    scoped: bool,
     /// The name typed for a preset being saved or renamed (and the preset being renamed).
     preset_name: String,
     renaming: Option<String>,
@@ -267,6 +270,22 @@ fn run_noted(app: &mut SoundApp, id: &str, params: Value) -> (Result<Value, Stri
     (r, warnings)
 }
 
+/// The warnings a command's reply carries (an insert whose Recent list couldn't be saved, say).
+fn reply_warnings(v: &Value) -> Vec<String> {
+    v["warnings"].as_array().into_iter().flatten().filter_map(|w| w.as_str().map(str::to_string)).collect()
+}
+
+/// A result followed by the warnings that came with it, each once: a clean result is announced alone.
+fn with_warnings(mut note: String, warnings: &[String]) -> String {
+    for w in warnings {
+        if !note.contains(w.as_str()) {
+            note.push(' ');
+            note.push_str(w);
+        }
+    }
+    note
+}
+
 /// A plugin being dragged out of the browser, onto an insert slot, an instrument slot or a track.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PluginDrag {
@@ -319,8 +338,12 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         DropTarget::Track(t) if drag.instrument => ("mix.instrument", json!({"track": t.0, "plugin": drag.plugin}), t),
         DropTarget::Track(t) => ("mix.insert", json!({"track": t.0, "plugin": drag.plugin}), t),
     };
-    let note = match run_noted(app, command, params).0 {
-        Ok(_) => crate::localized_format!("{plugin} inserted on {track}", plugin = drag.name, track = name(app, track)),
+    let (result, mut warnings) = run_noted(app, command, params);
+    let note = match result {
+        Ok(v) => {
+            warnings.extend(reply_warnings(&v));
+            with_warnings(crate::localized_format!("{plugin} inserted on {track}", plugin = drag.name, track = name(app, track)), &warnings)
+        }
         Err(e) => crate::localized_format!("{plugin} not inserted: {e}", plugin = drag.name, e = crate::localization::error_text(&e)),
     };
     app.ui.status.clone_from(&note);
@@ -354,11 +377,16 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     if app.plugin_browser.reads == 0 || app.engine.plugin_changes() != app.plugin_browser.changes_read {
         app.plugin_browser.stale = true;
     }
+    let confined = soundcraft_engine::file_access::current().is_some();
+    if app.plugin_browser.scoped && !confined {
+        app.plugin_browser.stale = true;
+    }
     if !app.plugin_browser.stale {
         return;
     }
     let messages_before = app.engine.messages_total();
     app.plugin_browser.stale = false;
+    app.plugin_browser.scoped = confined;
     app.plugin_browser.reads += 1;
     let mut plugins: Vec<Plugin> = Vec::new();
     for hidden in [false, true] {
@@ -377,6 +405,8 @@ pub(crate) fn refresh(app: &mut SoundApp) {
         p.favorite = held.is_favorite(&p.id);
         p.hidden = held.is_hidden(&p.id);
     }
+    // Likewise its formats: one switched off here stays out, whatever settings the call that read could see.
+    plugins.retain(|p| soundcraft_engine::plugin_catalog::Format::parse(&p.format).is_none_or(|f| held.format_on(f)));
     plugins.sort_by_cached_key(|p| (p.name.to_lowercase(), p.id.clone()));
     // The plugins mix.insert / mix.instrument put in lately, newest first.
     let recent: Vec<String> = run_noted(app, "plugins.list", json!({"recent": true}))
@@ -500,7 +530,8 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
         }
         (None, _) => json!({"plugin": plugin.id}),
     };
-    let v = match run_noted(app, command, params).0 {
+    let (result, mut warnings) = run_noted(app, command, params);
+    let v = match result {
         Ok(v) => v,
         Err(e) => {
             app.plugin_browser.note =
@@ -528,6 +559,8 @@ pub(crate) fn insert(app: &mut SoundApp, plugin: &Plugin, preset: Option<&str>) 
             ),
         };
     }
+    warnings.extend(reply_warnings(&v));
+    let note = with_warnings(note, &warnings);
     app.ui.status.clone_from(&note);
     app.plugin_browser.note = note;
     // The slot is filled: the next pick goes to the selected track again.
@@ -1214,6 +1247,65 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
 mod tests {
     use crate::theme::Tokens;
     use serde_json::json;
+
+    /// A host scan started outside the engine (the quick menu scans a host itself) has the open list read again.
+    #[test]
+    fn a_host_scan_started_outside_the_engine_reads_the_list_again() {
+        let dir = std::env::temp_dir().join(format!("sc-browser-host-scan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        super::refresh(&mut app);
+        let read = app.plugin_browser.reads;
+        super::refresh(&mut app);
+        assert_eq!(app.plugin_browser.reads, read, "idle while nothing changed");
+        soundcraft_vst3_host::add_search_dir(&dir);
+        super::refresh(&mut app);
+        assert!(app.plugin_browser.reads > read, "the scan has it read again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// What a read under an agent's roots got isn't kept: the first frame outside them reads again, then stays idle.
+    #[test]
+    fn a_read_under_an_agents_roots_is_read_again_outside_them() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let dir = std::env::temp_dir().join(format!("sc-browser-scoped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        confine(Some(&roots), || super::refresh(&mut app));
+        let agents = app.plugin_browser.reads;
+        super::refresh(&mut app);
+        assert!(app.plugin_browser.reads > agents, "read again outside the roots");
+        let again = app.plugin_browser.reads;
+        super::refresh(&mut app);
+        assert_eq!(app.plugin_browser.reads, again, "then idle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An insert, picked or dropped, whose Recent list couldn't be saved says so beside the result.
+    #[test]
+    fn an_insert_whose_recent_list_isnt_saved_says_so() {
+        let base = std::env::temp_dir().join(format!("sc-browser-recent-unsaved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        std::fs::write(base.join("a-file"), b"").unwrap();
+        let mut engine = soundcraft_engine::Engine::default();
+        // A settings folder that can't be made: its path runs through a file.
+        engine.set_settings_dir(&base.join("a-file").join("settings"));
+        let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        super::refresh(&mut app);
+        let p = app.plugin_browser.plugins.iter().find(|p| !p.instrument()).unwrap().clone();
+        assert!(super::insert(&mut app, &p, None));
+        let note = app.plugin_browser.note.clone();
+        assert!(note.contains("inserted") && note.contains("not saved"), "picked: {note}");
+        let drag = super::PluginDrag { plugin: p.id.clone(), name: p.name.clone(), instrument: false };
+        super::drop_plugin(&mut app, &drag, super::DropTarget::Track(soundcraft_model::TrackId(t)));
+        let note = app.plugin_browser.note.clone();
+        assert!(note.contains("inserted") && note.contains("not saved"), "dropped: {note}");
+        assert_eq!(app.ui.status, note, "the status line says the same");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// A preset setting that isn't a number is left out, as the insert menu leaves it out, and the rest still apply.
     #[test]

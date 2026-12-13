@@ -269,21 +269,33 @@ pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::
 }
 
 /// Renames a preset file without ever replacing one at `to`, even one that appears meanwhile: linked under the new
-/// name (which fails when it exists), then unlinked from the old. Where the file system has no links, a rename after
-/// a check is the best it allows.
+/// name (which fails when it exists), then unlinked from the old. Where the file system has no links, it is copied
+/// to a file made new under that name (which fails the same way), then the old one is removed.
 pub(crate) fn rename_preset(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
     match std::fs::hard_link(from, to) {
         Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
             let _ = std::fs::remove_file(to);
         }),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        Err(_) => {
-            if std::fs::symlink_metadata(to).is_ok() {
-                return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists));
-            }
-            std::fs::rename(from, to)
-        }
+        Err(_) => copy_to_new(from, to),
     }
+}
+
+/// Moves a file's bytes to `to`, which is made new (refused if anything is there, however it got there), then
+/// removes `from`. A failure on the way leaves `from` as it was and no half-written `to`.
+fn copy_to_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = std::fs::read(from)?;
+    let mut out = std::fs::File::create_new(to)?;
+    if let Err(error) = out.write_all(&bytes).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(to);
+        return Err(error);
+    }
+    drop(out);
+    std::fs::remove_file(from).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
 }
 
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.
@@ -339,8 +351,30 @@ fn preset_menu(
             };
             if ok {
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
+                // The open pickers (Browser, Slot panel) list the new preset too.
+                app.plugin_browser.stale = true;
             }
         }
     });
     ui.ctx().memory_mut(|m| m.data.insert_temp(key, name));
+}
+
+#[cfg(test)]
+mod tests {
+    /// The no-links way of renaming a preset moves it, and never writes over a file already at the new name.
+    #[test]
+    fn a_preset_copied_to_its_new_name_never_replaces_one_there() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-copy-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("A.json"), dir.join("B.json"), dir.join("C.json"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert!(super::copy_to_new(&a, &b).is_err(), "B is there");
+        assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"a".to_vec(), b"b".to_vec()), "both as they were");
+        super::copy_to_new(&a, &c).unwrap();
+        assert!(!a.exists(), "moved away");
+        assert_eq!(std::fs::read(&c).unwrap(), b"a".to_vec(), "with its bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -149,8 +149,10 @@ pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry>
         version: d.version,
         path: Some(d.path.display().to_string()),
     }));
-    // Listing Audio Units only reads the system's component list; no plugin code is loaded.
-    out.extend(soundcraft_au_host::scan().into_iter().map(|d| PluginEntry {
+    // Listing Audio Units only reads the system's component list; no plugin code is loaded. Not read at all while the
+    // format is switched off.
+    let au = if on(Format::Au) { soundcraft_au_host::scan() } else { Vec::new() };
+    out.extend(au.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
         vendor: d.vendor,

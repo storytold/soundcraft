@@ -135,7 +135,22 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     } else {
         resp.clone().on_hover_text(tip)
     };
-    let popup = egui::Popup::context_menu(&menu_resp);
+    // The keyboard opens the quick menu too: the Menu key or Shift+F10 on the focused slot, beside the slot (a
+    // right-click opens it at the pointer).
+    let popup_id = egui::Popup::default_response_id(&menu_resp);
+    let by_key = popup_id.with("keyboard");
+    if resp.has_focus()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Menu) || i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10))
+    {
+        egui::Popup::open_id(ui.ctx(), popup_id);
+        ui.data_mut(|d| d.insert_temp(by_key, true));
+    } else if resp.secondary_clicked() {
+        ui.data_mut(|d| d.remove::<bool>(by_key));
+    }
+    let mut popup = egui::Popup::context_menu(&menu_resp);
+    if ui.data(|d| d.get_temp::<bool>(by_key)).unwrap_or(false) {
+        popup = popup.anchor(r);
+    }
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some()));
     crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Insert(id, slot));
