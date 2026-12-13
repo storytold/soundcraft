@@ -31,11 +31,14 @@ pub fn strip_width(narrow: bool) -> f32 {
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
+    // A long one (a long file name) wraps, so a narrow window shows all of it.
     if !app.ui.status.is_empty() {
-        let fill = Tokens::current().toolbar_bg;
-        egui::Panel::bottom("mix_status").exact_size(22.0).frame(egui::Frame::NONE.fill(fill)).show(ui, |ui| {
+        let t = Tokens::current();
+        let wrap = (ui.available_width() - 20.0).max(40.0);
+        let lines = ui.painter().layout(app.ui.status.clone(), regular(11.0), t.text_dim, wrap).size().y;
+        egui::Panel::bottom("mix_status").exact_size((lines + 8.0).max(22.0)).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
             let r = ui.max_rect();
-            crate::edit_window::status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), app.ui.status.clone());
+            crate::edit_window::status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), app.ui.status.clone(), wrap);
         });
     }
     crate::docking::show(app, ui, crate::MainWindow::Mix);

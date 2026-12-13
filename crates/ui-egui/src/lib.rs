@@ -595,6 +595,8 @@ pub struct SoundApp {
     pub frame_ms: f32,
     /// This frame leaves every status line's live region empty, after the same message was said again.
     pub(crate) status_blank: bool,
+    /// The frame whose status lines are left empty, after the same message was said again.
+    status_blank_frame: Option<u64>,
     last_frame: Option<f64>,
     last_meter_poll: f64,
     /// When a meter take last brought new audio blocks (uptime, seconds).
