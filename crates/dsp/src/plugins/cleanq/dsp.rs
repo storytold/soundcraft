@@ -379,6 +379,32 @@ fn detector_feeds(place: i32) -> [u8; 2] {
     }
 }
 
+/// What feeds the solo filter's left and right states in a place (`process_sample`), coded as
+/// [`filter_feeds`], with 5 for the negated side the right channel hears.
+fn solo_feeds(place: i32) -> [u8; 2] {
+    match place {
+        PLACE_STEREO => [1, 2],
+        PLACE_LEFT => [1, 0],
+        PLACE_RIGHT => [0, 2],
+        PLACE_MID => [3, 3],
+        _ => [4, 5],
+    }
+}
+
+/// On a change of the soloed band's place, clears the solo filter's channels whose feed changes,
+/// as [`clear_changed_feeds`] does for the band's own filter.
+fn clear_changed_solo_feeds(s: &mut Biquad, from: i32, to: i32) {
+    let (f0, f1) = (solo_feeds(from), solo_feeds(to));
+    if f0[0] != f1[0] {
+        s.z1l = 0.0;
+        s.z2l = 0.0;
+    }
+    if f0[1] != f1[1] {
+        s.z1r = 0.0;
+        s.z2r = 0.0;
+    }
+}
+
 /// On a change of place, clears each channel's state whose feed changes and keeps the rest: a
 /// channel the band stops feeding would resume a stale tail when fed again, while one it still
 /// feeds goes on without a drop or restart.
@@ -1290,11 +1316,14 @@ impl CleanQDsp {
         // Only the fields used, not a copy of the whole band.
         if let Some(&Band { used: true, freq_s, q_s, place, .. }) = usize::try_from(self.solo_slot).ok().and_then(|s| self.bands.get(s)) {
             solo_t = 1.0;
-            self.solo_place = place;
 
             // Designed for this slot or not, rather than "selected last tick": a band soloed
             // while off and switched on later still gets its filter.
             let fresh = self.solo_slot != self.solo_designed;
+            if !fresh && place != self.solo_place {
+                clear_changed_solo_feeds(&mut self.solo_bq, self.solo_place, place);
+            }
+            self.solo_place = place;
             if fresh || (freq_s - self.solo_f).abs() > self.solo_f * 1.0e-4 || (q_s - self.solo_q).abs() > self.solo_q * 1.0e-4 {
                 self.solo_f = freq_s;
                 self.solo_q = q_s;
@@ -1509,6 +1538,30 @@ mod tests {
         for (i, (a, b)) in moved.iter().zip(&stayed).enumerate() {
             assert!((a - b).abs() < 1.0e-6, "sample {i}: {a} moved to the right, {b} left in stereo");
         }
+    }
+
+    /// A soloed band whose place changes clears the solo filter's channels whose input changes,
+    /// as its own filter does: a band soloed on the left, rung there and moved to the right on
+    /// silence, goes quiet instead of ringing out its left solo tail.
+    #[test]
+    fn a_soloed_band_moved_to_a_new_place_does_not_ring_an_old_solo_tail() {
+        let mut d = CleanQDsp::new();
+        d.set_parameter(band_param(0, K_FREQ), freq_to_knob(1000.0));
+        d.set_parameter(band_param(0, K_Q), q_to_knob(30.0));
+        d.set_parameter(band_param(0, K_MODE), mode(ON_ACTIVE, TYPE_BELL, PLACE_LEFT));
+        d.set_parameter(P_SOLO, 1.0 / 24.0);
+        let zeros = vec![0.0f32; 4800];
+        run(&mut d, &zeros, &zeros); // settle the glides and the solo fade
+        let mut imp = vec![0.0f32; 480];
+        imp[0] = 1.0;
+        let (ring, _) = run(&mut d, &imp, &zeros[..480]);
+        assert!(ring[400..].iter().any(|v| v.abs() > 1.0e-3), "the solo filter rings on the left after the impulse");
+
+        d.set_parameter(band_param(0, K_MODE), mode(ON_ACTIVE, TYPE_BELL, PLACE_RIGHT));
+        let (l, r) = run(&mut d, &zeros[..480], &zeros[..480]);
+        // The new place takes hold at the next control tick, every 16 samples.
+        let peak = l[32..].iter().chain(&r[32..]).fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 1.0e-6, "silence once the soloed band moves to the right, got a peak of {peak}");
     }
 
     /// While a solo fades out after it is released, the fading signal keeps the soloed band's
