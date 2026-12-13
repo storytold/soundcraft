@@ -3039,3 +3039,35 @@ fn the_same_status_again_is_announced_again_when_a_frame_is_laid_out_twice() {
         assert!(shown(&h), "{window}: and then it is there again to be read");
     }
 }
+
+/// In a narrow Edit window a long status is cut short with an ellipsis before the Undo text on
+/// the right of the status bar, instead of running into it, and shows all of it on hover.
+#[test]
+fn a_long_status_stops_before_the_undo_text_in_a_narrow_edit_window() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 1})).unwrap();
+    let mut app = SoundApp::new(engine, None, crate::Services::default());
+    let names = (1..=6).map(|i| format!("a long sample file name {i}.wav")).collect::<Vec<_>>().join(", ");
+    app.ui.say(format!("The sampler's sample isn't in this session: load {names} again"));
+    let width = 700.0;
+    let mut h = Harness::builder().with_size(vec2(width, 600.0)).with_context_setup(crate::framework::install_headless).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(3);
+    let text = |needle: &str| {
+        h.output().shapes.iter().find_map(|s| match &s.shape {
+            egui::Shape::Text(t) if t.galley.job.text.contains(needle) => Some((t.visual_bounding_rect(), t.galley.elided)),
+            _ => None,
+        })
+    };
+    let (status, elided) = text("isn't in this session").expect("the status bar shows the status");
+    let (undo, _) = text("Undo").expect("the status bar shows the Undo text");
+    assert!(status.max.x < undo.min.x, "the status stops before the Undo text: {status:?} {undo:?}");
+    assert!(status.max.x <= width, "and inside the window: {status:?}");
+    assert!(elided, "it is cut short, so its hover shows all of it");
+}
