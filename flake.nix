@@ -91,7 +91,7 @@
         pkgs: system: {
           soundcraft = self.packages.${system}.soundcraft;
 
-          # `nix fmt` formats the flake; this keeps it formatted.
+          # `nix fmt` formats the tree; this keeps the Nix files formatted.
           formatting = pkgs.runCommand "soundcraft-nix-formatting" { nativeBuildInputs = [ pkgs.nixfmt ]; } ''
             nixfmt --check ${./flake.nix} ${./nix}
             touch $out
@@ -99,6 +99,7 @@
         }
       );
 
-      formatter = forAllSystems (pkgs: _: pkgs.nixfmt);
+      # `nix fmt` formats the whole tree (treefmt-based, nixfmt for *.nix); explicit paths also work.
+      formatter = forAllSystems (pkgs: _: pkgs.nixfmt-tree);
     };
 }
