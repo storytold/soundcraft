@@ -114,8 +114,7 @@ pub fn record_mode_name(edit: &EditState) -> &'static str {
 
 /// Whether one of the manual punch modes is on: QuickPunch (Options › Punch Recording), TrackPunch
 /// or DestructivePunch. Only these punch audio tracks in and out during playback; in Normal, Loop
-/// and Destructive Record an audio punch is a record range set before recording (Reference Guide
-/// p.772, 796, 833).
+/// and Destructive Record an audio punch is a record range set before recording.
 pub fn punches_audio_on_the_fly(edit: &EditState) -> bool {
     edit.quickpunch || edit.record_mode == "trackpunch" || edit.flag(DESTRUCTIVE_PUNCH)
 }
@@ -131,9 +130,9 @@ fn mode_on(edit: &EditState, mode: &str) -> bool {
 }
 
 /// Options › Loop Record, Punch Recording (QuickPunch), Destructive Record, TrackPunch and
-/// DestructivePunch. Pro Tools has one Record mode at a time, and with none chosen it is in Normal
-/// (Reference Guide p.771): turning a mode on turns the others off; turning it off (the same item
-/// again, or `{value: false}`) clears that mode only and leaves Normal when it was the one on.
+/// DestructivePunch. Only one Record mode is on at a time, and with none chosen the mode is Normal:
+/// turning a mode on turns the others off; turning it off (the same item again, or
+/// `{value: false}`) clears that mode only and leaves Normal when it was the one on.
 pub(crate) fn record_mode(e: &mut Engine, p: &Value, mode: &str) -> Result<Value> {
     let edit = &mut e.session_mut().edit;
     let on = p.get("value").and_then(Value::as_bool).unwrap_or(!mode_on(edit, mode));
@@ -197,8 +196,8 @@ mod record_mode_tests {
         ("options.destructive_punch", "destructive_punch"),
     ];
 
-    /// Pro Tools has one Record mode at a time (Reference Guide p.771): choosing a mode turns the
-    /// one before it off, from the menu, the Transport and the CLI alike.
+    /// Only one Record mode is on at a time: choosing a mode turns the one before it off, from the
+    /// menu, the Transport and the CLI alike.
     #[test]
     fn record_modes_are_exclusive() {
         let mut e = Engine::default();
@@ -218,7 +217,8 @@ mod record_mode_tests {
         }
     }
 
-    /// Audio punches in during playback in the three manual punch modes only (Reference Guide p.833).
+    /// Audio punches in during playback in the three manual punch modes only; the other modes set
+    /// up a punch as a record range before recording.
     #[test]
     fn only_the_punch_modes_punch_audio_on_the_fly() {
         let mut e = Engine::default();

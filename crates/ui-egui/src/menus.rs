@@ -909,9 +909,9 @@ mod tests {
     use super::*;
     use crate::{Services, SoundApp};
 
-    /// One Record mode at a time (Pro Tools Reference Guide p.771): choosing Loop Record or Punch
-    /// Recording from the Options menu clears the other's check mark, and choosing Destructive
-    /// Record, TrackPunch or DestructivePunch clears both.
+    /// One Record mode at a time: choosing Loop Record or Punch Recording from the Options menu
+    /// clears the other's check mark, and choosing Destructive Record, TrackPunch or
+    /// DestructivePunch clears both.
     #[test]
     fn record_mode_check_marks_are_exclusive() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());

@@ -119,10 +119,10 @@ impl SoundApp {
         let audio_tracks = self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && !t.kind.is_midi());
         let midi_tracks = soundcraft_engine::io::records_midi(&self.engine);
         let midi_ready = midi_tracks && self.midi_connected();
-        // Pro Tools punches audio in on the fly only in the punch modes, QuickPunch (Options ›
-        // Punch Recording), TrackPunch and DestructivePunch: in Normal, Loop and Destructive
-        // Record an audio punch is a record range set before recording, while MIDI punches in
-        // during playback in any mode (Reference Guide p.772, 773, 776, 833).
+        // Audio punches in on the fly only in the punch modes, QuickPunch (Options › Punch
+        // Recording), TrackPunch and DestructivePunch: in Normal, Loop and Destructive Record an
+        // audio punch is a record range set before recording, while MIDI punches in during
+        // playback in any mode.
         let punch_mode = soundcraft_engine::cmd::punches_audio_on_the_fly(&self.engine.session().edit);
         let skipped_audio = audio_tracks && self.is_playing() && !punch_mode;
         if skipped_audio && !midi_ready {
@@ -674,10 +674,10 @@ mod tests {
         app
     }
 
-    /// Normal, Loop and Destructive Record: Record during playback does not punch audio in. Pro
-    /// Tools punches audio on the fly only in QuickPunch, TrackPunch and DestructivePunch; in the
-    /// other modes a punch is set up as a record range before recording (Reference Guide p.772,
-    /// 776, 833). The status line says how to punch instead of the press doing nothing silently.
+    /// Normal, Loop and Destructive Record: Record during playback does not punch audio in. Audio
+    /// punches on the fly only in QuickPunch, TrackPunch and DestructivePunch; in the other modes a
+    /// punch is set up as a record range before recording. The status line says how to punch
+    /// instead of the press doing nothing silently.
     #[test]
     fn record_while_playing_does_not_punch_audio_in_without_punch_recording() {
         for mode in [None, Some("options.loop_record"), Some("options.destructive_record")] {
@@ -710,8 +710,8 @@ mod tests {
         }
     }
 
-    /// MIDI is punched on the fly in Normal Record mode too (Reference Guide p.773, 833): a MIDI
-    /// track punches in during playback with Punch Recording off.
+    /// MIDI is punched on the fly in Normal Record mode too: a MIDI track punches in during
+    /// playback with Punch Recording off.
     #[test]
     fn record_while_playing_punches_midi_in_without_punch_recording() {
         let mut app = playing_with_armed("midi");
