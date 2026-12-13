@@ -45,3 +45,49 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
         assert!(h.query_by_label(&format!("Instrument for {track}")).is_none(), "{track}'s strip has no instrument slot");
     }
 }
+
+/// A preset whose sampler sample isn't in this session says so in the Mix window too: shown on a
+/// status line there and announced through its live region, as the Edit window's status line is.
+#[test]
+fn a_missing_sample_warning_is_shown_and_announced_in_the_mix_window() {
+    use egui_kittest::kittest::NodeT;
+    use soundcraft_ui_egui::dialogs::Dialog;
+
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("missing-sample-{}.json", std::process::id()));
+    let mut engine = soundcraft_engine::Engine::default();
+    for name in ["Seq", "Dest"] {
+        engine.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+    }
+    let id = |e: &soundcraft_engine::Engine, n: &str| e.session().tracks.iter().find(|t| t.name == n).unwrap().id;
+    let (seq, dest) = (id(&engine, "Seq"), id(&engine, "Dest"));
+    engine.execute("mix.instrument", &json!({"track": seq.0, "plugin": "sampler"})).unwrap();
+    // A sample this session doesn't hold, so loading the preset can't find it.
+    engine.session_mut().track_mut(seq).unwrap().instrument.as_mut().unwrap().sample = Some(soundcraft_model::SourceId(9_999));
+    engine.execute("track.save_preset", &json!({"path": path.to_string_lossy(), "track": seq.0})).unwrap();
+    engine.execute("edit.select", &json!({"tracks": [dest.0]})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.run("window.mix", json!({})).unwrap();
+    assert!(app.dialogs.open_for_command(&app.engine, "track.load_preset"));
+    let Some(Dialog::PathPrompt { path: field, .. }) = app.dialogs.open.as_mut() else { panic!("Load Track Preset asks for a path") };
+    *field = path.to_string_lossy().into_owned();
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    let _ = std::fs::remove_file(&path);
+    assert!(h.state().ui.status.contains("isn't in this session"), "the load warns: {}", h.state().ui.status);
+    let warning = h.state().ui.status.clone();
+    let shown = h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text.contains(&warning)));
+    assert!(shown, "the Mix window shows the warning");
+    let said = h.get_by(|n| n.value().is_some_and(|v| v.contains(&warning)));
+    assert_eq!(said.accesskit_node().live(), egui::accesskit::Live::Polite, "and its live region reads it out");
+}
