@@ -519,15 +519,27 @@ fn pasting_silence_over_a_shuffle_selection_drops_the_removed_clip_id() {
 #[test]
 fn clearing_a_range_keeps_selected_clips_whose_ids_survive() {
     let (mut e, track, ids) = long("slip", &[(0, 1000, 0), (1500, 100, 0), (3000, 1000, 0)]);
+    let s = e.session_mut();
+    let alternate = s.new_clip_id();
+    s.track_mut(track).unwrap().playlists.push(soundcraft_model::Playlist {
+        name: "Alternate".into(),
+        clips: vec![Clip::audio(alternate, "alternate clip", SourceId(8), 0, 4000, 100)],
+    });
     run(&mut e, "edit.select", json!({"clips": [ids[2].0, ids[0].0, ids[1].0]}));
-    let span = e.session().edit.selection;
+    // Model a selection containing an ID left over from an inactive playlist.
+    e.session_mut().edit.selected_clips.insert(1, alternate);
+    let before = e.session_arc();
+    let span = before.edit.selection;
     run(&mut e, "edit.clear", json!({"tracks": [track.0], "start": 500, "end": 2000}));
 
     assert_eq!(clips(&e, track), [(0, 500), (3000, 1000)]);
     assert!(e.session().find_clip(ids[1]).is_none());
+    assert_eq!(e.session().track(track).unwrap().playlists.last().unwrap().clips[0].id, alternate);
     assert_eq!(e.session().edit.selected_clips, [ids[2], ids[0]]);
     assert_eq!(e.session().edit.selection, span);
     assert_eq!(e.session().edit.selected_tracks, [track]);
+    assert!(e.undo());
+    assert_eq!(e.session(), before.as_ref());
 }
 
 #[test]

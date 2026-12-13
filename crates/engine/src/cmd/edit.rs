@@ -398,9 +398,17 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn retain_existing_clip_selection(s: &mut Session) {
-    let mut selected = std::mem::take(&mut s.edit.selected_clips);
-    selected.retain(|&id| s.find_clip(id).is_some());
-    s.edit.selected_clips = selected;
+    let mut missing: std::collections::HashSet<_> = s.edit.selected_clips.iter().copied().collect();
+    if missing.is_empty() {
+        return;
+    }
+    // Like find_clip, inspect only the active playlist of each track.
+    for clip in s.tracks.iter().flat_map(|track| track.clips()) {
+        if missing.remove(&clip.id) && missing.is_empty() {
+            return;
+        }
+    }
+    s.edit.selected_clips.retain(|id| !missing.contains(id));
 }
 
 fn reset_clip_gain(e: &mut Engine, p: &Value, _id: &str) -> Result<Value> {
