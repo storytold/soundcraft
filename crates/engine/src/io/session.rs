@@ -3,7 +3,8 @@ use super::bundle::save_session_bundle;
 use super::import::add_source;
 use super::import::{MAX_IMPORT_SAMPLES, at_rate, relink_videos};
 use super::{
-    Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, SourceAudio, file_key, read_file, read_session_text, stored_path, write_session,
+    Arc, Engine, EngineError, OsStr, Path, PathBuf, Result, Session, SessionWrite, SourceAudio, file_key, read_file, read_session_text, stored_path,
+    write_session,
 };
 
 /// Save the session to `path` (a `.scraft` file). Audio that only exists in memory is written
@@ -15,7 +16,7 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     if cfg!(target_arch = "wasm32") {
         return save_session_bundle(e, path);
     }
-    let (fresh, written, p) = write_session(e.session(), path, false)?;
+    let (fresh, written, p) = write_session(e.session(), path, SessionWrite::Save)?;
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
     rebind_streams(e.session_mut(), &p);
@@ -44,13 +45,102 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
 /// Write a copy of the session (and any audio it needs) without touching the open document —
 /// used for autosave / crash recovery. Audio already written for a source is reused.
 pub fn save_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, true).map(|(_, n, _)| n)
+    write_session(e.session(), path, SessionWrite::Recovery).map(|(_, n, _)| n)
 }
 
 /// File › Save Session Copy In: a normal session folder that does not rename, retarget or
 /// clean the session that stays open.
 pub fn save_session_copy(e: &Engine, path: &str) -> Result<usize> {
-    write_session(e.session(), path, false).map(|(_, n, _)| n)
+    let preview = session_copy_preview(e);
+    if preview["ready"] != true {
+        return Err(EngineError::BadParams(
+            "session.save_copy".into(),
+            format!("Restore the missing or invalid audio before copying: {}", preview["issues"]),
+        ));
+    }
+    if cfg!(target_arch = "wasm32") {
+        // Generate the bundle without renaming or cleaning the working document.
+        let mut session = e.session().clone();
+        if let Some(stem) = Path::new(path).file_stem().and_then(OsStr::to_str).filter(|s| !s.is_empty()) {
+            session.name = stem.into();
+        }
+        let (bytes, _) = super::bundle::session_bundle(&session)?;
+        let file = format!("{}.{}", super::sanitize_name(&session.name), super::bundle::BUNDLE_EXTENSION);
+        super::write_file(&file, &bytes)?;
+        return Ok(session.sources.len());
+    }
+    // The ordinary writer may keep an existing file at its old path. An explicit copy must
+    // package the audio actually associated with the open session, even in the same folder.
+    write_session(e.session(), path, SessionWrite::Copy).map(|(_, n, _)| n)
+}
+
+/// Report what can be packaged from the open document, without reading or writing a destination.
+/// Streamed audio is checked against its opened metadata here and decoded by the writer on Save.
+pub fn session_copy_preview(e: &Engine) -> serde_json::Value {
+    use std::collections::BTreeSet;
+    fn note(issues: &mut Vec<String>, detail: impl FnOnce() -> String) {
+        if issues.len() < 24 {
+            issues.push(detail());
+        }
+    }
+    let s = e.session();
+    let mut declared = BTreeSet::new();
+    let mut missing = 0usize;
+    let mut invalid = 0usize;
+    let mut issues = Vec::new();
+    for src in &s.sources {
+        if !declared.insert(src.id) {
+            invalid += 1;
+            note(&mut issues, || format!("Duplicate audio source {}", src.id.0));
+            continue;
+        }
+        let Some(audio) = s.pool.get(src.id) else {
+            missing += 1;
+            note(&mut issues, || format!("Missing audio source {}", src.id.0));
+            continue;
+        };
+        let buffer = &audio.buffer;
+        let stream = soundcraft_mix::streamed(audio).is_some();
+        let frames = soundcraft_mix::source_frames(audio);
+        let channels = buffer.channels.len();
+        if channels == 0
+            || frames == 0
+            || channels != usize::from(src.channels)
+            || u64::try_from(frames).ok() != Some(src.frames)
+            || buffer.sample_rate != s.sample_rate.hz()
+            || src.sample_rate != s.sample_rate.hz()
+            || frames.checked_mul(channels).is_none_or(|samples| samples > MAX_IMPORT_SAMPLES)
+            || (!stream && buffer.channels.iter().any(|channel| channel.len() != frames))
+        {
+            invalid += 1;
+            note(&mut issues, || format!("Invalid audio shape or rate for source {}", src.id.0));
+        }
+    }
+    let referenced: BTreeSet<_> = s
+        .tracks
+        .iter()
+        .flat_map(|track| {
+            track
+                .playlists
+                .iter()
+                .flat_map(|playlist| playlist.clips.iter().filter_map(|clip| clip.source()))
+                .chain(track.mixer.inserts.iter().flatten().filter_map(|insert| insert.sample))
+                .chain(track.instrument.iter().filter_map(|insert| insert.sample))
+        })
+        .collect();
+    for id in referenced.difference(&declared) {
+        invalid += 1;
+        note(&mut issues, || format!("A clip or sampler references undeclared audio {}", id.0));
+    }
+    serde_json::json!({
+        "ready": missing == 0 && invalid == 0,
+        "audio_source_count": s.sources.len(),
+        "missing_audio": missing,
+        "invalid_audio": invalid,
+        "external_video_count": s.videos.len(),
+        "full_session_portability": "not_assessed",
+        "issues": issues
+    })
 }
 
 /// Open a `.scraft` session and decode its audio files (missing files are reported, not fatal).

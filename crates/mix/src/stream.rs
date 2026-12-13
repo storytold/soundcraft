@@ -389,6 +389,35 @@ impl StreamedAudio {
         Ok(AudioBuffer { sample_rate: rate, channels })
     }
 
+    /// Read the opened source sequentially, one decoded block at a time. Incomplete or
+    /// changed source metadata errors out instead of substituting silence.
+    pub fn visit_decoded_blocks(&self, rate: u32, mut visit: impl FnMut(&[Vec<f32>]) -> Result<(), String>) -> Result<(), String> {
+        let unreadable = || format!("{}: incomplete or changed stream", self.path.display());
+        let mut dec = self.open_decoder()?;
+        if dec.info().sample_rate != rate || usize::from(dec.info().channels) != self.channels {
+            return Err(unreadable());
+        }
+        let mut remaining = self.frames;
+        while remaining > 0 {
+            let block = dec.next_block().map_err(|err| format!("{}: {err}", self.path.display()))?.ok_or_else(&unreadable)?;
+            let frames = block.frames();
+            if frames == 0
+                || frames as u64 > remaining
+                || block.channels.len() != self.channels
+                || block.channels.iter().any(|channel| channel.len() != frames)
+                || dec.info().damaged != 0
+            {
+                return Err(unreadable());
+            }
+            visit(&block.channels)?;
+            remaining -= frames as u64;
+        }
+        if dec.next_block().map_err(|err| format!("{}: {err}", self.path.display()))?.is_some() || dec.info().damaged != 0 {
+            return Err(unreadable());
+        }
+        Ok(())
+    }
+
     /// `len` frames from `start`, read from the file.
     pub fn decode_span(&self, start: u64, len: usize) -> Result<Vec<Vec<f32>>, String> {
         let start = start.min(self.frames);
