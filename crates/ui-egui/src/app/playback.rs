@@ -74,7 +74,7 @@ impl SoundApp {
             let s = self.engine.session();
             (s.edit.insertion_follows_playback, s.edit.scrolling == "after_playback")
         };
-        // A selection moved during the record pass is where the transport goes after it.
+        // A selection moved or made during the record pass is where the transport goes after it.
         let cued = std::mem::take(&mut self.selection_cued);
         if follow_insertion && !cued {
             let pos = self.engine.transport.position;
@@ -151,6 +151,7 @@ impl SoundApp {
         }
         let already_playing = self.is_playing();
         self.engine.transport.recording = true;
+        self.record_selection = Some(self.engine.session().edit.selection);
         self.record_heard_lag = 0;
         if already_playing {
             // Punch in on the fly at the current playhead. The player hears it one output
@@ -260,6 +261,10 @@ impl SoundApp {
     /// [`Self::finish_recording`], with the audio takes cut at the pass's end when `cut`.
     fn end_record_pass(&mut self, cut: bool) {
         self.engine.transport.recording = false;
+        // A selection made during the pass (a drag in the track area) stays after Stop.
+        if self.record_selection.take().is_some_and(|at_start| at_start != self.engine.session().edit.selection) {
+            self.selection_cued = true;
+        }
         let midi_pass = self.end_midi_pass();
         if let Some(p) = &self.player {
             match midi_pass {
@@ -509,6 +514,7 @@ impl SoundApp {
                     self.recorder_failed = false;
                     self.punch = None;
                     self.selection_cued = false;
+                    self.record_selection = None;
                     self.gesture = None;
                     self.touched.clear();
                     self.touched_sends.clear();
@@ -568,7 +574,14 @@ impl SoundApp {
                 }
                 // Asked here, not when the command ran: a Record queued just before has started
                 // its pass by now.
-                TransportRequest::ReturnToZero => {
+                TransportRequest::ReturnToZero { select } => {
+                    if select {
+                        let s = self.engine.session_mut();
+                        s.edit.playhead = 0;
+                        if s.edit.selection.is_empty() || !s.edit.selection.contains(0) {
+                            s.edit.selection = Range::point(0);
+                        }
+                    }
                     if self.locate(0) {
                         self.stop_play();
                     }
@@ -787,6 +800,23 @@ mod tests {
         assert_eq!(app.position(), 0, "at zero");
     }
 
+    /// Record and Return to Zero handled in one go with Loop Record on: the pass Record starts
+    /// loops over the selection it was asked for, and keeps recording.
+    #[test]
+    fn return_to_zero_queued_after_loop_record_keeps_the_loop_pass() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("options.loop_record", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"start": 192_000, "end": 384_000})).unwrap();
+        app.run("transport.record", json!({})).unwrap();
+        app.run("transport.rtz", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording && app.is_playing(), "the loop pass goes on recording");
+        assert_eq!(app.play_loop, Some(Range::new(192_000, 384_000)), "over the selection Record was asked with");
+    }
+
     /// Return to Zero during Loop Record moves the transport and leaves the loop recording.
     #[test]
     fn return_to_zero_during_loop_record_keeps_recording() {
@@ -869,6 +899,27 @@ mod tests {
             app.handle_transport(1.0 / 60.0);
             assert_eq!(app.position(), 96_000, "at the marker after Stop (insertion follows playback: {follow})");
             assert_eq!(takes(&app), [(192_000, stopped, 2)], "one take, to the Stop");
+        }
+    }
+
+    /// With Insertion Follows Playback on, a selection made in the track area during a record
+    /// pass (a drag) is kept after Stop; a pass with no selection change leaves the insertion
+    /// where the transport stopped.
+    #[test]
+    fn a_selection_made_during_a_record_pass_is_kept_after_stop() {
+        for drag in [true, false] {
+            let mut app = midi_pass();
+            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            if drag {
+                app.run("edit.select", json!({"start": 96_000, "end": 144_000})).unwrap();
+            }
+            app.handle_transport(0.25);
+            assert!(app.engine.transport.recording, "recording goes on");
+            let stopped = app.engine.transport.position;
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            let expected = if drag { Range::new(96_000, 144_000) } else { Range::point(stopped) };
+            assert_eq!(app.engine.session().edit.selection, expected, "selection made during the pass: {drag}");
         }
     }
 

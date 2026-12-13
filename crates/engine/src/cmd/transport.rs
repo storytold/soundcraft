@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
-        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| move_to(e, 0, TransportRequest::ReturnToZero)),
+        cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| return_to_zero(e)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
         cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: 1}", always, |e, p| {
             let s = e.session();
@@ -49,6 +49,16 @@ fn cur(e: &Engine) -> i64 {
 
 fn locate(e: &mut Engine, at: i64) -> Result<Value> {
     move_to(e, at, TransportRequest::Locate(at))
+}
+
+/// Return to Zero. A Record queued before it reads the edit selection only when the host starts
+/// its pass: the selection is then left for the host to move once that pass has started.
+fn return_to_zero(e: &mut Engine) -> Result<Value> {
+    if e.transport_requests.contains(&TransportRequest::Record) {
+        e.transport_requests.push(TransportRequest::ReturnToZero { select: true });
+        return Ok(json!({"at": 0}));
+    }
+    move_to(e, 0, TransportRequest::ReturnToZero { select: false })
 }
 
 /// Move the stopped playhead (and an insertion point) to `at` and queue `request` for the host.

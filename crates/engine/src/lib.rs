@@ -109,8 +109,12 @@ pub enum TransportRequest {
     Cue(Samples),
     /// A locate to zero that also stops the transport when it ends a record pass that plays on
     /// in a line. The host decides when it handles the request, so a pass that a Record queued
-    /// just before is ended too; a loop pass keeps recording, as on any locate.
-    ReturnToZero,
+    /// just before is ended too; a loop pass keeps recording, as on any locate. `select`: the
+    /// command left the edit selection alone because a Record queued before it had yet to read
+    /// it; the host moves the playhead and an insertion point to zero after starting that pass.
+    ReturnToZero {
+        select: bool,
+    },
     PlaySelection,
     Pause,
     HalfSpeed,
