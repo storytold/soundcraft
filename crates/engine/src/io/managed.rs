@@ -125,16 +125,17 @@ impl Finder {
     }
 
     /// Check the selected folder on the opened file, then keep that handle.
-    fn open_candidate(&self, path: &Path) -> Result<std::fs::File> {
+    fn open_candidate(&self, path: &Path) -> Result<super::RegularFile> {
         file_access::check_read(path).map_err(error)?;
         let file = super::open_regular(path)?;
         self.check_opened(path, &file)?;
         Ok(file)
     }
 
-    fn check_opened(&self, path: &Path, file: &std::fs::File) -> Result<()> {
+    fn check_opened(&self, path: &Path, file: &super::RegularFile) -> Result<()> {
         use same_file::Handle;
         let resolved = super::canonical_path(path)?;
+        file_access::check_read(&resolved).map_err(error)?;
         let direct = self.import_root.as_deref().is_some_and(|root| resolved.parent() == Some(root));
         if !direct && !self.settings.holds(&resolved) {
             return Err(error(format!("{}: outside the selected folders", path.display())));
@@ -272,7 +273,7 @@ pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Opti
 }
 
 fn load_open(
-    file: std::fs::File,
+    file: super::RegularFile,
     path: &Path,
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,

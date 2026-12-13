@@ -103,7 +103,9 @@ const O_NONBLOCK: i32 = if cfg!(all(
     0
 };
 
-fn open_regular(path: &Path) -> Result<std::fs::File> {
+type RegularFile = std::fs::File;
+
+fn open_regular(path: &Path) -> Result<RegularFile> {
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
     // opened without waiting for a FIFO's writer (the type is checked on the opened handle, below)
     let mut options = std::fs::OpenOptions::new();
