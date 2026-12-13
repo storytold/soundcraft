@@ -474,8 +474,8 @@ impl PluginMarks {
             })
         })();
         if saved.is_ok() {
-            // Saved now: the file lists it where this run does.
-            self.denied_recent.retain(|r| r != id);
+            // Saved now, with the inserts this run couldn't save before: the file lists them where this run does.
+            self.denied_recent.retain(|r| r != id && !pending.contains(r));
         } else {
             self.unsaved_recent = pending;
             let list = if denied { &mut self.denied_recent } else { &mut self.unsaved_recent };
@@ -596,7 +596,9 @@ impl PluginMarks {
         crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         self.disk = next;
         self.content = Some(hash(text.as_bytes()));
-        self.unsaved_recent.clear();
+        // A permitted insert now saved settles one of the same plugin that a call's roots kept out of the file.
+        let written = std::mem::take(&mut self.unsaved_recent);
+        self.denied_recent.retain(|r| !written.contains(r));
         Ok(())
     }
 }
