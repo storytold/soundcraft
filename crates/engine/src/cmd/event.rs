@@ -89,12 +89,20 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Memory Location",
             [],
             Some("Enter"),
-            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5}",
+            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, number?: unused n >= 1, comments?, color?: [r,g,b]}",
             always,
             add_marker
         ),
         cmd!("markers.delete", "Delete Memory Location", [], None, "{number | id}", always, delete_marker),
-        cmd!("markers.edit", "Edit Memory Location", [], None, "{number | id, name?, comments?, at?, color?: [r,g,b] | null}", always, edit_marker),
+        cmd!(
+            "markers.edit",
+            "Edit Memory Location",
+            [],
+            None,
+            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null}",
+            always,
+            edit_marker
+        ),
         cmd!(noundo "markers.recall", "Recall Memory Location", [], Some("Period + n + Period"), "{number}", always, recall_marker),
         cmd!(noundo "markers.next", "Go to Next Marker", [], None, "{}", always, |e, _| step_marker(e, 1)),
         cmd!(noundo "markers.previous", "Go to Previous Marker", [], None, "{}", always, |e, _| step_marker(e, -1)),
@@ -313,17 +321,9 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let at = position_param(e, "markers.add", p, "at")?;
     let st = position_param(e, "markers.add", p, "start")?;
     let en = position_param(e, "markers.add", p, "end")?;
-    let kind = match p.get("kind") {
-        None | Some(Value::Null) => MarkerKind::Marker,
-        Some(v) => match v.as_str() {
-            Some("marker") => MarkerKind::Marker,
-            Some("selection") => MarkerKind::Selection,
-            Some("none") => MarkerKind::None,
-            Some(other) => return Err(bad("markers.add", format!("unknown kind `{other}`"))),
-            // A present non-string is neither a documented kind nor an omitted one.
-            None => return Err(bad("markers.add", "kind must be a string")),
-        },
-    };
+    let kind = kind_param(p, "markers.add")?.unwrap_or(MarkerKind::Marker);
+    let number = number_param(e, p, "number", "markers.add", None)?;
+    let color = color_param(p, "markers.add")?;
     let (a, b) = match (at, st, en) {
         (Some(a), _, _) => (a, a),
         (None, Some(a), Some(b)) => (a, b),
@@ -337,9 +337,19 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let n = s.markers.len() + 1;
     let name = str_param(p, "name").map_or_else(|| format!("Marker {n}"), str::to_string);
+    // The model numbers a new location one past the highest, which saturates at u32::MAX; the
+    // engine picks a free number itself so the new one never repeats another's.
+    let number = number.unwrap_or_else(|| crate::free_marker_number(s));
     let id = s.add_marker(&name, kind, a.max(0), b.max(a).max(0));
     if let Some(m) = s.markers.iter_mut().find(|m| m.id == id) {
         m.ruler = i64_or(p, "ruler", 1).clamp(1, 5) as u8;
+        m.number = number;
+        if let Some(c) = str_param(p, "comments") {
+            m.comments = c.to_string();
+        }
+        if let Some(c) = color {
+            m.color = c;
+        }
     }
     let number = s.marker(id).map_or(0, |m| m.number);
     Ok(json!({"id": id, "number": number}))
@@ -366,22 +376,16 @@ fn delete_marker(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
-    let i = marker_index(e, p, "markers.edit")?;
-    let at = position_param(e, "markers.edit", p, "at")?;
-    let color = match p.get("color") {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(Value::Array(a)) if a.len() == 3 => {
-            let ch = |i: usize| a.get(i).and_then(Value::as_u64).and_then(|v| u8::try_from(v).ok());
-            match (ch(0), ch(1), ch(2)) {
-                (Some(r), Some(g), Some(b)) => Some(Some([r, g, b])),
-                _ => return Err(bad("markers.edit", "`color` components must be integers 0..=255")),
-            }
-        }
-        Some(_) => return Err(bad("markers.edit", "`color` must be [r,g,b] or null")),
-    };
-    let s = e.session_mut();
-    let Some(m) = s.markers.get_mut(i) else { return Err(bad("markers.edit", "gone")) };
+    let cmd = "markers.edit";
+    let i = marker_index(e, p, cmd)?;
+    let at = position_param(e, cmd, p, "at")?;
+    let start = position_param(e, cmd, p, "start")?;
+    let end = position_param(e, cmd, p, "end")?;
+    let color = color_param(p, cmd)?;
+    let kind = kind_param(p, cmd)?;
+    let Some(mut m) = e.session().markers.get(i).cloned() else { return Err(bad(cmd, "gone")) };
+    let was_point = m.end == m.start;
+    let number = number_param(e, p, "renumber", cmd, Some(m.id))?;
     if let Some(c) = color {
         m.color = c;
     }
@@ -392,13 +396,88 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(c) = str_param(p, "comments") {
         m.comments = c.to_string();
     }
+    if let Some(n) = number {
+        m.number = n;
+    }
     if let Some(a) = at {
         let len = m.end - m.start;
         m.start = a.max(0);
         m.end = m.start + len;
     }
+    if let Some(k) = kind {
+        m.kind = k;
+    }
+    if let Some(a) = start {
+        m.start = a.max(0);
+    }
+    if let Some(b) = end {
+        m.end = b.max(0);
+    }
+    if let Some(r) = p.get("ruler") {
+        m.ruler = r.as_u64().filter(|r| (1..=5).contains(r)).ok_or_else(|| bad(cmd, "`ruler` must be 1..=5"))? as u8;
+    }
+    // Naming a marker or view-only kind makes the location a point, and a point stays one when it
+    // moves; a ranged location of those kinds (made programmatically) keeps its length on `at` and its end on a rename.
+    if m.kind != MarkerKind::Selection && (kind.is_some() || (was_point && (start.is_some() || end.is_some()))) {
+        m.end = m.start;
+    } else if start.is_some() && end.is_none() {
+        // A start moved past the old end, with no new end, takes the end along.
+        m.end = m.end.max(m.start);
+    }
+    if m.end < m.start {
+        return Err(bad(cmd, "`end` must not be before `start`"));
+    }
+    let s = e.session_mut();
+    let Some(slot) = s.markers.get_mut(i) else { return Err(bad(cmd, "gone")) };
+    *slot = m;
     s.markers.sort_by_key(|m| m.start);
     Ok(json!({}))
+}
+
+/// The optional `kind` param: `marker`, `selection` or `none`; null counts as omitted.
+fn kind_param(p: &Value, cmd: &str) -> Result<Option<MarkerKind>> {
+    match p.get("kind") {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => match v.as_str() {
+            Some("marker") => Ok(Some(MarkerKind::Marker)),
+            Some("selection") => Ok(Some(MarkerKind::Selection)),
+            Some("none") => Ok(Some(MarkerKind::None)),
+            Some(other) => Err(bad(cmd, format!("unknown kind `{other}`"))),
+            // A present non-string is neither a documented kind nor an omitted one.
+            None => Err(bad(cmd, "kind must be a string")),
+        },
+    }
+}
+
+/// The optional `color` param: `Some(None)` for null (no colour), `Some(Some(rgb))` for `[r,g,b]`.
+fn color_param(p: &Value, cmd: &str) -> Result<Option<Option<[u8; 3]>>> {
+    match p.get("color") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(Value::Array(a)) if a.len() == 3 => {
+            let ch = |i: usize| a.get(i).and_then(Value::as_u64).and_then(|v| u8::try_from(v).ok());
+            match (ch(0), ch(1), ch(2)) {
+                (Some(r), Some(g), Some(b)) => Ok(Some(Some([r, g, b]))),
+                _ => Err(bad(cmd, "`color` components must be integers 0..=255")),
+            }
+        }
+        Some(_) => Err(bad(cmd, "`color` must be [r,g,b] or null")),
+    }
+}
+
+/// The optional memory-location number in `key`: a whole number from 1 that no other location
+/// (other than `own`, the one being edited) already has.
+fn number_param(e: &Engine, p: &Value, key: &str, cmd: &str, own: Option<soundcraft_model::MarkerId>) -> Result<Option<u32>> {
+    let Some(v) = p.get(key) else { return Ok(None) };
+    let n = v
+        .as_u64()
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|n| *n >= 1)
+        .ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number from 1")))?;
+    if e.session().markers.iter().any(|m| m.number == n && Some(m.id) != own) {
+        return Err(bad(cmd, format!("memory location {n} already exists")));
+    }
+    Ok(Some(n))
 }
 
 fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -627,5 +706,116 @@ mod tests {
         assert_eq!(tempo.tempo_at_tick(mid), 90.0, "the interior change is replaced");
         assert_eq!(tempo.tempo_at_tick(t1), after, "the old tempo resumes at the end");
         assert_eq!(after, 140.0);
+    }
+
+    fn marker(e: &crate::Engine, r: &serde_json::Value) -> soundcraft_model::MemoryLocation {
+        e.session().markers.iter().find(|m| Some(m.id.0) == r["id"].as_u64()).cloned().expect("marker")
+    }
+
+    /// `markers.add` takes the dialog's other fields, so a new location is one undo step; a
+    /// number another location has is refused and adds nothing.
+    #[test]
+    fn markers_add_sets_number_comments_and_color_in_one_step() {
+        let mut e = crate::Engine::default();
+        let r = e.execute("markers.add", &json!({"name": "Verse", "at": 1000, "number": 7, "comments": "soft", "color": [10, 20, 30]})).unwrap();
+        let m = marker(&e, &r);
+        assert_eq!((m.number, m.comments.as_str(), m.color), (7, "soft", Some([10, 20, 30])));
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().markers.is_empty(), "one undo removes the whole new location");
+        e.execute("edit.redo", &json!({})).unwrap();
+        for bad in [json!(7), json!(0), json!(-1), json!("8")] {
+            assert!(e.execute("markers.add", &json!({"name": "Dup", "number": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(e.session().markers.len(), 1);
+    }
+
+    /// `markers.edit` changes the kind and range: a marker becomes a selection with its own end, a
+    /// selection made a marker becomes a point, and an end before the start is refused.
+    #[test]
+    fn markers_edit_changes_kind_and_range() {
+        let mut e = crate::Engine::default();
+        let r = e.execute("markers.add", &json!({"name": "A", "at": 1000})).unwrap();
+        let id = r["id"].clone();
+        e.execute("markers.edit", &json!({"id": id, "kind": "selection", "start": 2000, "end": 5000})).unwrap();
+        let m = marker(&e, &r);
+        assert_eq!((m.kind, m.start, m.end), (soundcraft_model::MarkerKind::Selection, 2000, 5000));
+        assert!(e.execute("markers.edit", &json!({"id": id, "end": 1000})).is_err());
+        assert_eq!(marker(&e, &r), m, "a refused edit changes nothing");
+        e.execute("markers.edit", &json!({"id": id, "kind": "marker"})).unwrap();
+        let m = marker(&e, &r);
+        assert_eq!(m.kind, soundcraft_model::MarkerKind::Marker);
+        assert_eq!(m.end, m.start, "a marker is a point");
+    }
+
+    /// Moving a point marker or a view-only location without naming its kind keeps it a point.
+    #[test]
+    fn markers_edit_keeps_points_as_points_without_kind() {
+        let mut e = crate::Engine::default();
+        for kind in ["marker", "none"] {
+            let r = e.execute("markers.add", &json!({"name": kind, "kind": kind, "at": 1000})).unwrap();
+            e.execute("markers.edit", &json!({"id": r["id"], "start": 500})).unwrap();
+            let m = marker(&e, &r);
+            assert_eq!((m.start, m.end), (500, 500), "{kind} moved back stays a point");
+            e.execute("markers.edit", &json!({"id": r["id"], "end": 4000})).unwrap();
+            let m = marker(&e, &r);
+            assert_eq!(m.end, m.start, "{kind} given an end stays a point");
+        }
+    }
+
+    /// `markers.edit` moves a location to another marker ruler; one outside 1..=5 is refused.
+    #[test]
+    fn markers_edit_moves_to_another_ruler() {
+        let mut e = crate::Engine::default();
+        let r = e.execute("markers.add", &json!({"name": "A", "at": 1000})).unwrap();
+        e.execute("markers.edit", &json!({"id": r["id"], "ruler": 3})).unwrap();
+        assert_eq!(marker(&e, &r).ruler, 3);
+        for bad in [json!(0), json!(6), json!("2")] {
+            assert!(e.execute("markers.edit", &json!({"id": r["id"], "ruler": bad})).is_err(), "{bad}");
+        }
+        assert_eq!(marker(&e, &r).ruler, 3);
+    }
+
+    /// `markers.edit` renumbers with `renumber`, keeping its own number allowed and another's refused.
+    #[test]
+    fn markers_edit_renumbers_without_duplicates() {
+        let mut e = crate::Engine::default();
+        let a = e.execute("markers.add", &json!({"name": "A", "at": 1000})).unwrap();
+        let b = e.execute("markers.add", &json!({"name": "B", "at": 2000})).unwrap();
+        assert!(e.execute("markers.edit", &json!({"id": a["id"], "renumber": b["number"]})).is_err());
+        e.execute("markers.edit", &json!({"id": a["id"], "renumber": a["number"]})).unwrap();
+        e.execute("markers.edit", &json!({"id": a["id"], "renumber": 9})).unwrap();
+        assert_eq!(marker(&e, &a).number, 9);
+        assert_ne!(marker(&e, &b).number, 9);
+    }
+
+    /// A ranged marker made programmatically keeps its range on a rename, and keeps its length when
+    /// moved with `at`; naming its kind makes it a point.
+    #[test]
+    fn markers_edit_keeps_a_ranged_markers_range_until_its_kind_is_named() {
+        let mut e = crate::Engine::default();
+        let r = e.execute("markers.add", &json!({"name": "Long", "start": 1000, "end": 5000})).unwrap();
+        assert_eq!(marker(&e, &r).kind, soundcraft_model::MarkerKind::Marker);
+        e.execute("markers.edit", &json!({"id": r["id"], "rename": "Longer", "comments": "x", "renumber": 3, "ruler": 2})).unwrap();
+        let m = marker(&e, &r);
+        assert_eq!((m.start, m.end), (1000, 5000), "a rename keeps the range");
+        e.execute("markers.edit", &json!({"id": r["id"], "at": 2000})).unwrap();
+        let m = marker(&e, &r);
+        assert_eq!(m.end - m.start, 4000, "a move keeps the length");
+        e.execute("markers.edit", &json!({"id": r["id"], "kind": "marker"})).unwrap();
+        let m = marker(&e, &r);
+        assert_eq!(m.end, m.start);
+    }
+
+    /// With a location numbered `u32::MAX`, `markers.add` without a number still gives a number no
+    /// other location has (the model's own counter saturates there).
+    #[test]
+    fn markers_add_after_the_highest_number_gives_a_free_one() {
+        let mut e = crate::Engine::default();
+        let top = e.execute("markers.add", &json!({"name": "Top", "at": 1000, "number": u32::MAX})).unwrap();
+        let next = e.execute("markers.add", &json!({"name": "Next", "at": 2000})).unwrap();
+        let again = e.execute("markers.add", &json!({"name": "Again", "at": 3000})).unwrap();
+        let numbers = [marker(&e, &top).number, marker(&e, &next).number, marker(&e, &again).number];
+        assert_eq!(numbers[0], u32::MAX);
+        assert!(numbers[0] != numbers[1] && numbers[1] != numbers[2] && numbers[0] != numbers[2], "{numbers:?}");
     }
 }

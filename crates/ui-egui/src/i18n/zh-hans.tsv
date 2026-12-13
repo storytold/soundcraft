@@ -1431,3 +1431,12 @@ automation	trim	微调
 	Let AI agents use this window	允许 AI 代理使用此窗口
 	These settings are saved as you change them; Cancel doesn't undo them.	这些设置在更改时即被保存；“取消”不会撤销它们。
 	Browse… isn't available on this page yet: type the folder's path.	此页面暂不支持“浏览…”：请输入文件夹路径。
+	AAF with embedded audio	带内嵌音频的 AAF
+	Type: AAF • external PCM WAV	类型：AAF • 外部 PCM WAV
+	Copy full sources when saving	保存时复制完整源文件
+	Clips retain all available audio before and after each edit.	每个片段都保留剪辑点前后的全部可用音频。
+	Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations.	导入时保留片段的固定增益和转场时长。效果和近似处理的说明见导入警告。
+	Cannot import: {}	无法导入：{}
+	Multichannel	多声道
+	Unspecified	未指定
+	{tracks} new tracks • {sources} audio sources	{tracks} 条新轨道 • {sources} 个音频源

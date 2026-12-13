@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
 mod import;
+#[cfg(any(unix, windows))]
+pub mod managed;
 mod midi;
 mod midi_take;
 mod record;
@@ -22,6 +24,8 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+#[cfg(any(unix, windows))]
+pub use import::decode_link;
 pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
@@ -29,8 +33,9 @@ pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };
 pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
+pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
-pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
+pub(crate) use session::{SourceReader, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -98,6 +103,20 @@ const O_NONBLOCK: i32 = if cfg!(all(
     0
 };
 
+fn open_regular(path: &Path) -> Result<std::fs::File> {
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    // opened without waiting for a FIFO's writer (the type is checked on the opened handle, below)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    Ok(file)
+}
+
 /// [`read_file`] for a file that must lie inside `root` (a canonical folder): the file is opened
 /// once, and the bytes come from that handle only after the handle is shown to be the file the
 /// path resolves to inside `root`. A file swapped in for the path after a check by name is
@@ -107,15 +126,7 @@ pub(crate) fn read_file_inside(path: &Path, root: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
-    // opened without waiting for a FIFO's writer (the type is checked on the opened handle, below)
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
-    let mut file = options.open(path).map_err(err)?;
-    if !file.metadata().map_err(err)?.is_file() {
-        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
-    }
+    let mut file = open_regular(path)?;
     let key = canonical_path(path)?;
     #[cfg(unix)]
     {
@@ -207,6 +218,17 @@ pub(crate) fn session_bytes_text(name: &str, bytes: &[u8]) -> Result<String> {
 pub fn file_found(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     crate::file_access::check_read(path).is_ok() && path.is_file()
+}
+
+/// A Media Folder may be on a disconnected drive. Reject a known non-directory,
+/// checking the caller's read scope before inspecting the path.
+#[cfg(any(unix, windows))]
+fn check_media_folder(path: &Path) -> Result<()> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_dir()) {
+        return Err(EngineError::Io(format!("{} is not a directory", path.display())));
+    }
+    Ok(())
 }
 
 /// The file a path stored in the session file `session` refers to, or why it is not opened.
@@ -338,6 +360,10 @@ pub struct Bounce {
     /// The file has an integer bit depth, so the encoder clips to full scale (a float file keeps its headroom).
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
+    reads: Vec<(soundcraft_model::SourceId, u64)>,
+    /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
+    /// missing the block that failed.
+    failed: Option<EngineError>,
 }
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
@@ -394,6 +420,7 @@ impl Bounce {
             EngineError::Io(format!("{}: {err}", path.display()))
         })?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
+        let reads = soundcraft_mix::read_failures_by_source(&s);
         let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
         Ok(Bounce {
             session: s,
@@ -412,6 +439,8 @@ impl Bounce {
             meter,
             enc: Some(enc),
             integer: opts.bit_depth != craft_audio::BitDepth::Float32,
+            reads,
+            failed: None,
         })
     }
 
@@ -434,12 +463,28 @@ impl Bounce {
     }
 
     /// Renders blocks until `more` returns false (at least one per call). Returns the finished
-    /// bounce once its file is complete.
-    pub fn step(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+    /// bounce once its file is complete. After an error every later call returns that error.
+    pub fn step(&mut self, more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        let out = self.render_blocks(more);
+        if let Err(err) = &out {
+            self.failed = Some(err.clone());
+        }
+        out
+    }
+
+    fn render_blocks(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
                     fill(&mut self.block, chunk, n, self.fold, self.gain);
+                    // Over what was rendered, not only the range: a plugin's latency flush reads past
+                    // its end, and those samples shape the audio inside it.
+                    if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
+                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
+                    }
                     self.done += n;
                     if !self.measuring {
                         // The encoder clips an integer file to full scale and maps a float file's NaN to 0 and
@@ -648,7 +693,7 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
     let mut names = ClipNames::default();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
-        let audio = soundcraft_mix::render_clips(s, t, c.range());
+        let audio = render_track_checked(s, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).map_err(|err| EngineError::Io(err.to_string()))?;
         let stem = sanitize_name(&c.name);
@@ -730,6 +775,17 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let mut queued: HashMap<*const SourceAudio, usize> = HashMap::new();
     let mut pending: Vec<(String, Arc<SourceAudio>, Vec<usize>)> = Vec::new();
     for (i, src) in s.sources.iter_mut().enumerate() {
+        if linked(src) {
+            // Its file stays where it is. A path from the session's old folder still names it.
+            if !same_dir
+                && Path::new(&src.path).is_relative()
+                && let Some(f) = &from
+            {
+                let original = stored_path(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?;
+                src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
+            }
+            continue;
+        }
         if !same_dir
             && s.pool.get(src.id).is_none()
             && Path::new(&src.path).is_relative()
@@ -748,6 +804,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             continue;
         }
         let Some(audio) = s.pool.get(src.id) else { continue };
+        // The file written below isn't the one this was the digest of.
+        src.reference.digest = None;
         if let Some(path) = files.get(&Arc::as_ptr(audio)) {
             src.path.clone_from(path);
             src.unsaved = false;
@@ -801,6 +859,7 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     for (stem, audio, sources) in &pending {
         make_dir(&audio_dir)?;
         let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+        let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
         let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
         let (name, new) = store_wav(&audio_dir, stem, &bytes)?;
         for &i in sources {
@@ -1169,22 +1228,69 @@ pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
+/// Open only the user-selected regular AAF after checking both automation read roots.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_aaf(path: &str, media_dir: &str) -> Result<(std::fs::File, PathBuf)> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
+    let path = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    crate::file_access::check_read(&path).map_err(EngineError::Io)?;
+    if !path.is_file() || !Path::new(media_dir).is_dir() {
+        return Err(EngineError::Io("choose an AAF file and its media folder".into()));
+    }
+    let file = std::fs::File::open(&path).map_err(|e| EngineError::Io(e.to_string()))?;
+    Ok((file, path))
+}
+
+/// An opened AAF's size in bytes and modification time (nanoseconds from the Unix epoch, signed),
+/// as the preview token records them, with a second handle on the same open file (not a new open)
+/// to look at them again after the import has read the file's audio.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct AafStamp {
+    file: std::fs::File,
+    pub(crate) bytes: u64,
+    pub(crate) modified_ns: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AafStamp {
+    pub(crate) fn new(file: &std::fs::File) -> Result<Self> {
+        let (bytes, modified_ns) = Self::read(file)?;
+        Ok(Self { file: file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?, bytes, modified_ns })
+    }
+
+    fn read(file: &std::fs::File) -> Result<(u64, String)> {
+        let meta = file.metadata().map_err(|e| EngineError::Io(e.to_string()))?;
+        let modified = meta.modified().map_err(|e| EngineError::Io(e.to_string()))?.duration_since(std::time::UNIX_EPOCH);
+        let modified_ns = match modified {
+            Ok(value) => value.as_nanos().to_string(),
+            Err(before_epoch) => format!("-{}", before_epoch.duration().as_nanos()),
+        };
+        Ok((meta.len(), modified_ns))
+    }
+
+    /// Refuses when the open file's size or modification time has changed since it was opened,
+    /// as after a save in place while its audio was read. The message does not name the file.
+    pub(crate) fn check_unchanged(&self) -> Result<()> {
+        if Self::read(&self.file)? != (self.bytes, self.modified_ns.clone()) {
+            return Err(EngineError::Io("The AAF file changed while its audio was read; analyze it again".into()));
+        }
+        Ok(())
+    }
+}
+
 /// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
 /// are opened; every referenced WAV must be named in that folder (exact name, no search).
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
     use soundcraft_interchange::aaf::{AafOptions, read_aaf};
-    crate::file_access::check_read(path).map_err(EngineError::Io)?;
-    crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
-    let meta = std::fs::metadata(path).map_err(|e| EngineError::Io(e.to_string()))?;
-    if !meta.is_file() || meta.len() > 512 * 1024 * 1024 || !Path::new(media_dir).is_dir() {
+    let (file, aaf) = open_aaf(path, media_dir)?;
+    if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
     }
-    let aaf = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
     let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let file = std::fs::File::open(&aaf).map_err(|e| EngineError::Io(e.to_string()))?;
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
     let plan = read_aaf(std::io::BufReader::new(file), &options, &mut LocalMedia { media_dir: Some(media_dir) })
         .map_err(|e| EngineError::Io(e.to_string()))?;
@@ -1269,6 +1375,8 @@ pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>) -> Result<Value> 
 mod exclusive_tests {
     use super::*;
 
+    /// A fresh empty folder for one test; only the Unix link tests below use it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("soundcraft-io-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1415,6 +1523,32 @@ mod export_replacement_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+    /// An AAF saved in place after the import opened it (more bytes, or the same bytes with a new
+    /// modification time) is seen through the import's own handle and refused without its path.
+    #[test]
+    fn an_aaf_saved_in_place_after_it_was_opened_is_refused() {
+        use std::io::Write as _;
+        let dir = scratch("aaf-saved-in-place");
+        let path = dir.join("generated.aaf");
+        let mut pcm = craft_audio::pcm_wav_header(4, 1, 48_000, 16);
+        pcm.extend_from_slice(&[0, 0, 1, 0]);
+        std::fs::write(&path, &pcm).unwrap();
+        let stamp = AafStamp::new(&std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(stamp.bytes, pcm.len() as u64);
+        stamp.check_unchanged().unwrap();
+
+        let mut editor = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        editor.write_all(&[2, 0]).unwrap();
+        let refused = stamp.check_unchanged().unwrap_err().to_string();
+        assert!(!refused.contains("generated") && !refused.contains("aaf-saved-in-place"), "{refused}");
+
+        let resized = AafStamp::new(&std::fs::File::open(&path).unwrap()).unwrap();
+        resized.check_unchanged().unwrap();
+        editor.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), resized.bytes, "only the modification time changed");
+        assert!(resized.check_unchanged().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn export_refuses_hard_links_before_truncating_and_refuses_nonfiles() {
