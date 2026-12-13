@@ -293,21 +293,50 @@ pub fn add_midi_recording_from(
     inputs: &[(TrackId, Route)],
     same_pass: bool,
 ) -> MidiTake {
+    let parts: Vec<MidiTakePart<'_>> =
+        inputs.iter().map(|(track, input)| MidiTakePart { track: *track, input: input.clone(), pass, events }).collect();
+    add_midi_recording_parts(e, range, &parts, devices, same_pass)
+}
+
+/// What one track recorded over part of a record pass: the MIDI input it recorded from, the
+/// entries of that part, and how the part ended (`pass`).
+pub struct MidiTakePart<'a> {
+    pub track: TrackId,
+    pub input: Route,
+    pub pass: MidiPass,
+    pub events: &'a [MidiTakeEvent],
+}
+
+/// [`add_midi_recording_from`] with each track's part given on its own. The parts of one track
+/// (a loop pass in which it went out of record and back in: each part goes round the whole
+/// loop) are one clip over `range` with the notes of all of them, so that no part takes the
+/// place of another.
+pub fn add_midi_recording_parts(e: &mut Engine, range: Range, parts: &[MidiTakePart<'_>], devices: &[String], same_pass: bool) -> MidiTake {
     let before = e.session_arc();
     let mut out = MidiTake::default();
     if range.len() <= 0 {
         return out;
     }
-    out.gaps =
+    let gaps = |events: &[MidiTakeEvent]| {
         events.iter().take(MAX_MIDI_TAKE_EVENTS).filter(|ev| ev.status == MidiTakeEvent::LOST && ev.at >= range.start && ev.at < range.end).count()
-            + usize::from(events.len() > MAX_MIDI_TAKE_EVENTS);
+            + usize::from(events.len() > MAX_MIDI_TAKE_EVENTS)
+    };
+    out.gaps = parts.iter().map(|p| gaps(p.events)).max().unwrap_or(0);
     let takes: Vec<(TrackId, String, Sequence)> = {
         let s = e.session();
         s.tracks
             .iter()
             .filter_map(|t| {
-                let (_, route) = inputs.iter().find(|(id, _)| *id == t.id)?;
-                Some((t.id, t.name.clone(), midi_take_sequence(s, &MidiInput::of(route), range, pass, events, devices)))
+                let mut seq = Sequence::default();
+                let mut any = false;
+                for part in parts.iter().filter(|p| p.track == t.id) {
+                    let got = midi_take_sequence(s, &MidiInput::of(&part.input), range, part.pass, part.events, devices);
+                    seq.notes.extend(got.notes);
+                    seq.ctrls.extend(got.ctrls);
+                    any = true;
+                }
+                seq.sort();
+                any.then(|| (t.id, t.name.clone(), seq))
             })
             .filter(|(_, _, seq)| !seq.notes.is_empty() || !seq.ctrls.is_empty())
             .collect()

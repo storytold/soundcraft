@@ -216,12 +216,15 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
 /// settled when the pass started. A MIDI or instrument track follows the change, and so does its
 /// take: put in record, it records from that moment; taken out, its take ends there. A call that
 /// would change only audio tracks during a pass is refused; one that also names MIDI tracks
-/// changes those and lists the audio tracks it left (`unchanged`).
+/// changes those and lists the audio tracks it left (`unchanged`). Without a `value`, such a call
+/// toggles by the tracks it can change: the audio tracks it leaves do not count.
 fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
     let recording = e.transport.recording;
     let tracks = tracks_required(e, "mix.record_arm", p)?;
     let s = e.runtime_session_mut();
-    let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !tracks.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.record_arm)));
+    let changeable: Vec<TrackId> = tracks.iter().copied().filter(|t| !recording || s.track(*t).is_some_and(|tr| tr.kind.is_midi())).collect();
+    let toggled = if changeable.is_empty() { &tracks } else { &changeable };
+    let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !toggled.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.record_arm)));
     let unchanged = std::cell::RefCell::new(Vec::new());
     let changed = std::cell::Cell::new(false);
     for t in &tracks {
