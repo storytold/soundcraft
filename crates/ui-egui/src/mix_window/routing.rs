@@ -84,6 +84,31 @@ pub(crate) fn input_name(app: &SoundApp, track: &Track) -> String {
     }
 }
 
+/// The Track submenu of an output or send menu: the tracks `source` can feed through a bus
+/// (`track.route_to_track`). Returns the picked track. With none to offer it is shown disabled,
+/// with the reason on hover.
+pub(crate) fn track_submenu(app: &SoundApp, ui: &mut Ui, source: TrackId) -> Option<TrackId> {
+    let s = app.engine.session();
+    let destinations: Vec<(TrackId, String)> =
+        soundcraft_engine::cmd::route_to_track_destinations(s, source).into_iter().filter_map(|d| s.track(d).map(|t| (d, t.name.clone()))).collect();
+    let label = crate::localization::text("Track");
+    if destinations.is_empty() {
+        ui.add_enabled(false, egui::Button::new(label))
+            .on_disabled_hover_text(crate::localization::text("No Aux Input or Routing Folder track with a bus or no input"));
+        return None;
+    }
+    let mut picked = None;
+    ui.menu_button(label, |ui| {
+        for (d, name) in &destinations {
+            if ui.button(name).clicked() {
+                picked = Some(*d);
+                ui.close();
+            }
+        }
+    });
+    picked
+}
+
 /// The input or output menu under `resp`. It closes only on a click outside, so its bus search
 /// field can be typed in.
 pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId, input: bool) {
@@ -133,6 +158,10 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         .and_then(|i| busses.get(i))
     {
         let _ = app.run(cmd, json!({"track": id.0, key: bus}));
+        ui.close();
+    }
+    if !input && let Some(destination) = track_submenu(app, ui, id) {
+        let _ = app.run("track.route_to_track", json!({"track": id.0, "destination": destination.0}));
         ui.close();
     }
     if ui.button(crate::localization::text("new bus...")).clicked() {

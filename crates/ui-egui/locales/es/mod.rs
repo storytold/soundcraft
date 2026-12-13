@@ -1908,6 +1908,9 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "touch" => "touch",
         "touch/latch" => "touch/latch",
         "Track" => "Pista",
+        "No Aux Input or Routing Folder track with a bus or no input" => {
+            "Ninguna pista de entrada auxiliar o carpeta de ruteo con un bus o sin entrada"
+        }
         "Track Color" => "Color de pista",
         "Track Comments" => "Comentarios de pista",
         "Track Height" => "Altura de pista",

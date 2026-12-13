@@ -213,3 +213,35 @@ fn scripted_keys_reach_the_search_with_the_window_in_the_background() {
     let insert = h.state().engine.session().tracks[0].mixer.inserts[0].clone().expect("Enter works without window focus, as typing does");
     assert_eq!(insert.plugin, plates[0].id);
 }
+
+/// The Output menu's Track submenu lists the Aux Inputs that can take the track and routes the
+/// output into the picked one's input through a bus named after it.
+#[test]
+fn the_output_menu_routes_into_an_aux_input_through_its_track_submenu() {
+    let mut engine = vox();
+    engine.execute("track.new", &json!({"name": "Verb", "kind": "aux"})).unwrap();
+    engine.execute("track.new", &json!({"name": "Hw", "kind": "aux"})).unwrap();
+    let hw = engine.session().track_by_name("Hw").unwrap().id.0;
+    engine.execute("track.input", &json!({"tracks": [hw], "input": "In 3-4"})).unwrap();
+    let verb = engine.session().track_by_name("Verb").unwrap().id.0;
+    engine.execute("track.input", &json!({"tracks": [verb], "input": "none"})).unwrap();
+    let mut h = harness(engine);
+    open(&mut h, "Output for Vox");
+    let (hw_before, verb_before) = (h.query_all_by_label("Hw").count(), h.query_all_by_label("Verb").count());
+    let track_at = h.get_all_by_label("Track").last().expect("the Track submenu").rect().center();
+    h.get_all_by_label("Track").last().expect("the Track submenu").hover();
+    h.run_steps(3);
+    assert_eq!(h.query_all_by_label("Hw").count(), hw_before, "an Aux Input on a hardware input is not offered");
+    assert_eq!(h.query_all_by_label("Verb").count(), verb_before + 1, "the submenu lists Verb");
+    // The submenu's row is the "Verb" button nearest the Track entry (strips have their own).
+    let row = h
+        .get_all_by_role_and_label(Role::Button, "Verb")
+        .min_by(|a, b| a.rect().center().distance(track_at).total_cmp(&b.rect().center().distance(track_at)))
+        .expect("a Verb row");
+    row.click();
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    let bus = s.bus_by_name("Verb").expect("a bus named after the destination").id;
+    assert_eq!(s.track_by_name("Verb").unwrap().mixer.input, Route::Bus(bus));
+    assert_eq!(s.track_by_name("Vox").unwrap().mixer.output, Route::Bus(bus));
+}

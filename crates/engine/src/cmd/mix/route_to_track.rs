@@ -1,0 +1,225 @@
+//! Route a track's output, or one of its sends, into another track's input through an internal
+//! bus, in one step (`track.route_to_track`).
+
+use super::{optional_slot, send};
+use crate::cmd::{bad, track_param, tracks_required};
+use crate::{Engine, Result};
+use serde_json::{Value, json};
+use soundcraft_model::{Route, SEND_SLOTS, Session, TrackId, TrackKind};
+
+/// Why `destination` cannot take `source`'s output or send through a bus, or `None` when it can.
+/// A destination is an active track whose strip plays the bus on its input (an Aux Input or a
+/// Routing Folder), whose input is a bus or no input, and which is not the source itself.
+pub fn route_to_track_refusal(s: &Session, source: TrackId, destination: TrackId) -> Option<&'static str> {
+    let Some(d) = s.track(destination) else { return Some("no such track") };
+    if destination == source {
+        return Some("a track cannot feed its own input");
+    }
+    if !matches!(d.kind, TrackKind::Aux | TrackKind::Folder) {
+        return Some("only Aux Input and Routing Folder tracks play a bus on their input");
+    }
+    if d.inactive {
+        return Some("the track is inactive");
+    }
+    if !matches!(d.mixer.input, Route::Bus(_) | Route::None) {
+        return Some("the track's input must be a bus or no input");
+    }
+    None
+}
+
+/// The tracks `source`'s Track submenu lists, in track order.
+pub fn route_to_track_destinations(s: &Session, source: TrackId) -> Vec<TrackId> {
+    s.tracks.iter().map(|t| t.id).filter(|&d| route_to_track_refusal(s, source, d).is_none()).collect()
+}
+
+/// A bus name built on `base` (the destination track's name) that no bus, other track or output
+/// path uses: `base`, then `base 2`, ….
+fn free_name(s: &Session, base: &str, destination: TrackId) -> String {
+    let taken = |name: &str| {
+        s.bus_by_name(name).is_some()
+            || s.track_by_name(name).is_some_and(|t| t.id != destination)
+            || s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
+    };
+    std::iter::once(base.to_string()).chain((2..).map(|n| format!("{base} {n}"))).find(|name| !taken(name)).unwrap_or_else(|| base.to_string())
+}
+
+/// `track.route_to_track {track?, destination, slot?, level_db?}`: the destination's input bus
+/// takes the track's output (no `slot`) or the send in `slot`. A destination on no input gets a new
+/// bus named after it, in its own width. One undo step.
+pub(super) fn route_to_track(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = "track.route_to_track";
+    let source = tracks_required(e, id, p)?.first().copied().ok_or_else(|| bad(id, "no track"))?;
+    let destination = track_param(e, id, p, "destination")?.ok_or_else(|| bad(id, "`destination` required"))?;
+    let slot = optional_slot(p, id, SEND_SLOTS)?;
+    let s = e.session();
+    if let Some(why) = route_to_track_refusal(s, source, destination) {
+        let name = s.track(destination).map_or_else(String::new, |t| t.name.clone());
+        return Err(bad(id, format!("cannot route to `{name}`: {why}")));
+    }
+    if slot.is_none() && s.track(source).is_some_and(|t| matches!(t.kind, TrackKind::Master | TrackKind::Vca)) {
+        return Err(bad(id, "this track has no output to route"));
+    }
+    let s = e.session_mut();
+    let (bus, created) = match s.track(destination).map(|t| (t.mixer.input.clone(), t.name.clone(), t.format)) {
+        Some((Route::Bus(bus), ..)) => (bus, false),
+        Some((_, name, format)) => {
+            let bus_name = free_name(s, &name, destination);
+            let bus = s.add_bus(&bus_name, format);
+            if let Some(d) = s.track_mut(destination) {
+                d.mixer.input = Route::Bus(bus);
+            }
+            (bus, true)
+        }
+        None => return Err(bad(id, "no such track")),
+    };
+    let bus_name = s.busses.iter().find(|b| b.id == bus).map(|b| b.name.clone()).ok_or_else(|| bad(id, "the destination's bus is missing"))?;
+    match slot {
+        None => {
+            if let Some(t) = s.track_mut(source) {
+                t.mixer.output = Route::Bus(bus);
+            }
+        }
+        Some(slot) => {
+            let mut sp = json!({"track": source.0, "slot": slot, "bus": bus_name});
+            if let Some(level) = p.get("level_db") {
+                sp["level_db"] = level.clone();
+            }
+            send(e, &sp)?;
+        }
+    }
+    Ok(json!({"bus": bus_name, "created": created, "destination": destination.0, "slot": slot}))
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use craft_audio::AudioBuffer;
+    use serde_json::json;
+    use soundcraft_model::{ChannelFormat, Clip, Route, SourceAudio, SourceId, TrackId, TrackKind};
+    use std::sync::Arc;
+
+    fn id(e: &Engine, name: &str) -> TrackId {
+        e.session().track_by_name(name).unwrap().id
+    }
+
+    fn input(e: &Engine, name: &str) -> Route {
+        e.session().track_by_name(name).unwrap().mixer.input.clone()
+    }
+
+    /// Gtr (audio), Verb (Aux Input, no input), Room (Aux Input on bus "Room Bus"), Keys (audio).
+    fn engine() -> Engine {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"name": "Gtr", "format": "mono"})).unwrap();
+        e.execute("track.new", &json!({"name": "Verb", "kind": "aux", "format": "stereo"})).unwrap();
+        e.execute("track.new", &json!({"name": "Room", "kind": "aux", "format": "stereo"})).unwrap();
+        e.execute("track.new", &json!({"name": "Keys"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id(&e, "Verb").0], "input": "none"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id(&e, "Room").0], "input": "Room Bus"})).unwrap();
+        e
+    }
+
+    #[test]
+    fn a_destination_on_no_input_gets_a_bus_named_after_it_in_one_undo_step() {
+        let mut e = engine();
+        let (gtr, verb) = (id(&e, "Gtr"), id(&e, "Verb"));
+        let busses = e.session().busses.len();
+        let r = e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": verb.0})).unwrap();
+        assert_eq!(r["bus"], "Verb");
+        assert_eq!(r["created"], true);
+        let bus = e.session().bus_by_name("Verb").unwrap();
+        assert_eq!(bus.format, ChannelFormat::Stereo, "the bus takes the destination's width");
+        assert_eq!(input(&e, "Verb"), Route::Bus(bus.id));
+        assert_eq!(e.session().track(gtr).unwrap().mixer.output, Route::Bus(bus.id));
+        assert!(e.undo());
+        assert_eq!(e.session().busses.len(), busses, "one undo removes the bus");
+        assert_eq!(input(&e, "Verb"), Route::None);
+        assert_eq!(e.session().track(gtr).unwrap().mixer.output, Route::Main);
+    }
+
+    #[test]
+    fn a_destination_on_a_bus_takes_the_source_on_that_bus_and_a_send_keeps_its_settings() {
+        let mut e = engine();
+        let (gtr, keys, room) = (id(&e, "Gtr"), id(&e, "Keys"), id(&e, "Room"));
+        let before = input(&e, "Room");
+        let busses = e.session().busses.len();
+        let r = e.execute("track.route_to_track", &json!({"track": keys.0, "destination": room.0})).unwrap();
+        assert_eq!((r["bus"].as_str(), r["created"].as_bool()), (Some("Room Bus"), Some(false)));
+        assert_eq!(input(&e, "Room"), before, "the destination is unchanged");
+        assert_eq!(e.session().busses.len(), busses);
+        assert_eq!(e.session().track(keys).unwrap().mixer.output, before);
+
+        // A send: a new one at the given level; re-targeting keeps level, pre/post and mute.
+        e.execute("mix.new_bus", &json!({"name": "FX"})).unwrap();
+        e.execute("mix.send", &json!({"track": gtr.0, "slot": 2, "bus": "FX", "level_db": -7.0, "pre_fader": true})).unwrap();
+        e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": room.0, "slot": "c"})).unwrap();
+        let send = e.session().track(gtr).unwrap().mixer.sends[2].clone().unwrap();
+        assert_eq!(send.target, before);
+        assert_eq!((send.level_db, send.pre_fader), (-7.0, true));
+        e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": room.0, "slot": 0, "level_db": -3.0})).unwrap();
+        let send = e.session().track(gtr).unwrap().mixer.sends[0].clone().unwrap();
+        assert_eq!((send.target, send.level_db), (before, -3.0));
+        assert_eq!(e.session().track(gtr).unwrap().mixer.output, Route::Main, "a send leaves the output alone");
+    }
+
+    #[test]
+    fn ineligible_destinations_are_refused_and_change_nothing() {
+        let mut e = engine();
+        let (gtr, verb, keys) = (id(&e, "Gtr"), id(&e, "Verb"), id(&e, "Keys"));
+        e.execute("track.new", &json!({"name": "Hw", "kind": "aux"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id(&e, "Hw").0], "input": "In 3-4"})).unwrap();
+        e.execute("track.new", &json!({"name": "Off", "kind": "aux"})).unwrap();
+        e.execute("track.input", &json!({"tracks": [id(&e, "Off").0], "input": "none"})).unwrap();
+        let off = id(&e, "Off");
+        e.session_mut().track_mut(off).unwrap().inactive = true;
+        e.execute("track.new", &json!({"name": "Notes", "kind": "midi"})).unwrap();
+        let listed: Vec<String> =
+            crate::cmd::route_to_track_destinations(e.session(), gtr).into_iter().map(|t| e.session().track(t).unwrap().name.clone()).collect();
+        assert_eq!(listed, ["Verb", "Room"]);
+        assert!(!crate::cmd::route_to_track_destinations(e.session(), verb).contains(&verb), "never the source itself");
+        let snapshot = serde_json::to_value(&e.session().tracks).unwrap();
+        let busses = e.session().busses.len();
+        for name in ["Keys", "Hw", "Off", "Notes", "Gtr"] {
+            let d = id(&e, name);
+            let err = e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": d.0})).unwrap_err().to_string();
+            assert!(err.contains("cannot route"), "{name}: {err}");
+        }
+        assert!(e.execute("track.route_to_track", &json!({"track": gtr.0})).is_err());
+        assert!(e.execute("track.route_to_track", &json!({"track": keys.0, "destination": verb.0, "slot": 12})).is_err());
+        assert_eq!(serde_json::to_value(&e.session().tracks).unwrap(), snapshot);
+        assert_eq!(e.session().busses.len(), busses);
+    }
+
+    #[test]
+    fn a_name_taken_by_a_bus_or_track_is_numbered() {
+        let mut e = engine();
+        e.execute("mix.new_bus", &json!({"name": "Verb"})).unwrap();
+        e.execute("track.new", &json!({"name": "Verb 2"})).unwrap();
+        let r = e.execute("track.route_to_track", &json!({"track": id(&e, "Gtr").0, "destination": id(&e, "Verb").0})).unwrap();
+        assert_eq!(r["bus"], "Verb 3");
+    }
+
+    /// A tone on Gtr is heard through Verb once Gtr's output is routed to it, and only through
+    /// Verb: muting Verb silences it.
+    #[test]
+    fn the_routed_output_plays_through_the_destination() {
+        let mut e = engine();
+        let (gtr, verb) = (id(&e, "Gtr"), id(&e, "Verb"));
+        {
+            let s = e.session_mut();
+            s.pool.insert(SourceId(77), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4800]] })));
+            let cid = s.new_clip_id();
+            s.track_mut(gtr).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(cid, "dc", SourceId(77), 0, 0, 4800));
+        }
+        e.execute("track.route_to_track", &json!({"track": gtr.0, "destination": verb.0})).unwrap();
+        let peak = |e: &Engine| {
+            let mut mix = soundcraft_mix::MixEngine::new(48_000.0, 512);
+            let mut out = vec![vec![0.0f32; 512]; 2];
+            mix.render(e.session(), 0, 512, &mut out);
+            out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()))
+        };
+        assert!(peak(&e) > 0.05, "Gtr reaches the main mix through Verb");
+        e.execute("mix.mute", &json!({"tracks": [verb.0], "value": true})).unwrap();
+        assert!(peak(&e) < 1e-6, "and only through Verb");
+        assert_eq!(e.session().track(verb).unwrap().kind, TrackKind::Aux);
+    }
+}
