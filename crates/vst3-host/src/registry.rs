@@ -23,7 +23,7 @@ struct Registry {
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
     /// Each is kept with the file it was learned from: it describes that copy only.
-    infos: HashMap<String, (PathBuf, &'static PluginInfo)>,
+    infos: HashMap<String, (Vst3Descriptor, &'static PluginInfo)>,
     /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
     failed: HashMap<String, PathBuf>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
@@ -99,19 +99,21 @@ fn may_load_with(path: &Path, check: impl Fn(&Path) -> bool) -> bool {
     check(path) && folders_ok && paths::bundle_binary(path).is_none_or(|b| check(&b))
 }
 
-/// The file the catalog's plugin `id` comes from now.
-fn source<'a>(r: &'a Registry, id: &str) -> Option<&'a PathBuf> {
-    r.scanned.iter().flatten().find(|d| d.id == id).map(|d| &d.path)
+/// The copy of plugin `id` this process makes it from: the one its first instance came from, for the rest of the run
+/// (instances already made keep running on that code, even when another copy takes the id or the folder is removed,
+/// and the inserts that reuse them take its parameters), else the one the catalog holds now.
+fn copy_for(r: &Registry, id: &str) -> Option<Vst3Descriptor> {
+    r.infos.get(id).map(|(d, _)| d).or_else(|| r.scanned.iter().flatten().find(|d| d.id == id)).cloned()
 }
 
-/// The parameters learned for `id`, if they were learned from the copy the catalog holds now.
+/// The parameters learned for `id`: learned from the copy its instances run on.
 fn info_for(r: &Registry, id: &str) -> Option<&'static PluginInfo> {
-    r.infos.get(id).filter(|(p, _)| source(r, id) == Some(p)).map(|(_, i)| *i)
+    r.infos.get(id).map(|(_, i)| *i)
 }
 
-/// `id` failed to start, and the copy that failed is the one the catalog holds now.
+/// `id` failed to start, and the copy that failed is the one it would be made from now.
 fn failed_now(r: &Registry, id: &str) -> bool {
-    r.failed.get(id).is_some_and(|p| source(r, id) == Some(p))
+    r.failed.get(id).is_some_and(|p| copy_for(r, id).is_some_and(|d| d.path == *p))
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -504,7 +506,8 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
     let desc = {
         let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        let desc = ensure_scanned(&mut r).iter().find(|d| d.id == id).cloned().ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
+        ensure_scanned(&mut r);
+        let desc = copy_for(&r, id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
         if r.failed.get(id) == Some(&desc.path) {
             return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
         }
@@ -514,11 +517,11 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
-            let info = match r.infos.get(id).filter(|(p, _)| *p == desc.path) {
+            let info = match r.infos.get(id).filter(|(d, _)| d.path == desc.path) {
                 Some((_, i)) => *i,
                 None => {
                     let i = build_info(&desc, &inst);
-                    r.infos.insert(id.to_string(), (desc.path.clone(), i));
+                    r.infos.insert(id.to_string(), (desc.clone(), i));
                     i
                 }
             };
@@ -745,10 +748,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
-    /// Parameters and a start failure belong to the copy they came from: when another copy takes the id, neither is
-    /// used for it.
+    /// A plugin keeps the copy its first instance came from for the rest of the run: its parameters and new instances
+    /// stay on that copy when another copy takes the id, or its folder is removed (the instances made still run on
+    /// it). A plugin never made follows the catalog, and a failed start of a copy not in use isn't held against it.
     #[test]
-    fn what_one_copy_taught_isnt_used_for_another_copy_with_the_same_id() {
+    fn a_plugin_keeps_the_copy_it_runs_on_when_another_copy_takes_its_id() {
         let (old, new) = (PathBuf::from("z/Old.vst3"), PathBuf::from("a/New.vst3"));
         let info: &'static PluginInfo = Box::leak(Box::new(PluginInfo {
             id: "vst3:p",
@@ -759,15 +763,21 @@ mod tests {
             is_instrument: false,
             audiosuite: false,
         }));
+        let both = |p: &Path| Ok(vec![desc("vst3:p", p), desc("vst3:q", p)]);
         let mut r = Registry::default();
-        let _ = read_one(&mut r, &old, at(1), false, |p| Ok(vec![desc("vst3:p", p)]));
-        r.infos.insert("vst3:p".into(), (old.clone(), info));
-        assert!(info_for(&r, "vst3:p").is_some(), "the copy it was learned from");
-        let _ = read_one(&mut r, &new, at(1), false, |p| Ok(vec![desc("vst3:p", p)]));
-        assert_eq!(source(&r, "vst3:p"), Some(&new), "the earlier path wins the id");
-        assert!(info_for(&r, "vst3:p").is_none(), "the old copy's parameters aren't used for the new copy");
-        r.failed.insert("vst3:p".into(), old.clone());
-        assert!(!failed_now(&r, "vst3:p"), "a start of the old copy that failed late doesn't refuse the new one");
+        let _ = read_one(&mut r, &old, at(1), false, both);
+        r.infos.insert("vst3:p".into(), (desc("vst3:p", &old), info));
+        let _ = read_one(&mut r, &new, at(1), false, both);
+        let winner = |r: &Registry, id: &str| r.scanned.iter().flatten().find(|d| d.id == id).map(|d| d.path.clone());
+        assert_eq!(winner(&r, "vst3:p"), Some(new.clone()), "the earlier path wins the id in the catalog");
+        assert_eq!(copy_for(&r, "vst3:p").map(|d| d.path), Some(old.clone()), "new instances come from the copy in use");
+        assert!(info_for(&r, "vst3:p").is_some_and(|i| std::ptr::eq(i, info)), "and its parameters are that copy's");
+        assert_eq!(copy_for(&r, "vst3:q").map(|d| d.path), Some(new.clone()), "a plugin never made follows the catalog");
+        r.failed.insert("vst3:p".into(), new.clone());
+        assert!(!failed_now(&r, "vst3:p"), "a failed start of the copy not in use isn't held against it");
+        r.scanned = Some(Vec::new());
+        r.files.clear();
+        assert!(info_for(&r, "vst3:p").is_some() && copy_for(&r, "vst3:p").is_some(), "kept with its folder gone");
     }
 
     /// A file is taken as one in a fixed folder only when its path stays inside it: `..` out of one is checked.

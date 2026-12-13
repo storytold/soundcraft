@@ -139,6 +139,16 @@ fn rescanning_one_plugin_of_a_format_switched_off_is_refused() {
     e.execute("plugins.set_format", &json!({"format": "clap", "on": false})).unwrap();
     let err = e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})).unwrap_err();
     assert!(err.to_string().contains("off"), "{err}");
+    // A call whose roots leave the settings out still can't rescan it, and isn't told the switch it can't read.
+    let elsewhere = std::env::temp_dir().join(format!("sc-clap-off-rescan-roots-{}", std::process::id()));
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    let roots = soundcraft_engine::file_access::AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
+    let err =
+        soundcraft_engine::file_access::confine(Some(&roots), || e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})))
+            .unwrap_err()
+            .to_string();
+    assert!(!err.contains("off") && err.contains("isn't available"), "{err}");
+    let _ = std::fs::remove_dir_all(&elsewhere);
     e.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
     let v = e.execute("plugins.scan", &json!({"plugin": "clap:org.soundcraft.test.gain"})).expect("with the format on it scans");
     assert!(v["scanned"].as_u64().unwrap_or(0) > 0 && v["failures"] == 0, "and reads the fixture: {v}");
