@@ -66,6 +66,9 @@ pub(crate) struct Strip {
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
+    /// While the engine runs only for hosted instruments: this strip is on such an instrument's
+    /// route (its own track, or an aux or folder reading a bus it feeds). Set every block then.
+    pub(crate) on_instrument_route: bool,
     pub(crate) gr: f32,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
@@ -170,6 +173,7 @@ impl Strip {
             restore_controllers: false,
             clips_played: false,
             muted: false,
+            on_instrument_route: false,
             gr: 0.0,
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
@@ -502,16 +506,37 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
     }
 }
 
+/// Whether `strip` holds a working instance of `t`'s hosted instrument, one that keeps
+/// processing while stopped ([`instrument_live_while_stopped`]). A stored instrument without one
+/// (a plugin that is not installed, or one that failed) has nothing to keep running.
+pub(crate) fn hosted_instrument_working(t: &Track, strip: &Strip) -> bool {
+    instrument_live_while_stopped(t)
+        && strip.instrument.as_ref().is_some_and(|i| !i.failed && t.instrument.as_ref().is_some_and(|w| w.plugin == i.id))
+}
+
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
     let Block { pos, frames, any_solo } = blk;
     zero_buf(&mut strip.buf, frames);
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
-    // Kept running only for hosted instruments: any other source track is silent, its inserts
-    // too (a generator there must not start sounding because an instrument was loaded). One
-    // releasing live notes still finishes doing so. Auxes and folders carry the instruments.
-    let silent =
-        live.instruments_only && !matches!(t.kind, TrackKind::Aux | TrackKind::Folder) && !instrument_live_while_stopped(t) && !strip.live.touched();
+    // Kept running only for hosted instruments: a strip off their route is silent, its inserts
+    // too (a generator there must not start sounding because an instrument was loaded).
+    let silent = live.instruments_only && !strip.on_instrument_route;
+    if silent {
+        // Live notes left from before (monitoring stopped, or the instrument went away) end
+        // here: nothing else would release them, and they would keep the track sounding.
+        if strip.live.touched() {
+            if let Some(i) = &mut strip.instrument {
+                i.plugin.all_notes_off();
+            }
+            strip.live.clear();
+        }
+        // Nothing of this strip reaches a bus, so it takes no part in a bus's signal age, and
+        // its gain-reduction meter rests.
+        strip.gr = 0.0;
+        strip.send_pre_age = SignalAge::Empty;
+        strip.send_post_age = SignalAge::Empty;
+    }
     match t.kind {
         _ if silent => {}
         TrackKind::Audio if !live.input.is_empty() && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording))) => {

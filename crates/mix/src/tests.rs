@@ -2596,3 +2596,154 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
+
+/// A stopped engine kept running only for one hosted instrument (`clap:test.live`, the built-in
+/// `inner` inside: "signal_generator" sounds, "gain" is quiet) on track `t`.
+fn instruments_only_engine(inner: &str) -> (Session, TrackId, MixEngine) {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.live"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.monitor_only = true;
+    eng.instruments_only = true;
+    let plugin = soundcraft_dsp::create(inner).unwrap();
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }]);
+    (s, t, eng)
+}
+
+/// The loudest sample `eng` metered on `t` in its last block.
+fn metered(eng: &MixEngine, t: TrackId) -> f32 {
+    eng.meters.get(&t).map_or(0.0, |m| m.peak.iter().copied().fold(0.0, f32::max))
+}
+
+/// Adds a track of `kind` whose first insert is a signal generator.
+fn with_generator(s: &mut Session, kind: TrackKind) -> TrackId {
+    let g = s.add_track(kind, ChannelFormat::Stereo, None);
+    s.track_mut(g).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    g
+}
+
+#[test]
+fn a_hosted_instrument_wakes_only_the_auxes_on_its_route() {
+    // An aux with no input, routed to the main mix: its generator stays silent.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    let idle_aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(idle_aux).unwrap().mixer.input = Route::None;
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, idle_aux) <= 1e-6, "an aux off the instrument's route sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries an unrelated aux");
+    // One reading a bus the instrument feeds carries it, through its own inserts.
+    let bus = s.add_bus("Inst", ChannelFormat::Stereo);
+    s.track_mut(t).unwrap().mixer.output = Route::Bus(bus);
+    let on_route = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(on_route).unwrap().mixer.input = Route::Bus(bus);
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, on_route) > 0.01, "the aux on the instrument's route is silent");
+    assert!(metered(&eng, idle_aux) <= 1e-6, "an aux off the instrument's route sounds");
+}
+
+#[test]
+fn a_hosted_instrument_that_misses_the_main_mix_leaves_the_master_inserts_quiet() {
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let master = with_generator(&mut s, TrackKind::Master);
+    let bus = s.add_bus("Nowhere", ChannelFormat::Stereo);
+    s.track_mut(t).unwrap().mixer.output = Route::Bus(bus);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, t) > 0.01, "the instrument is not processed");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the master's generator sounds though no instrument reaches it");
+    // Routed to the main mix, the instrument plays through the master as usual.
+    s.track_mut(t).unwrap().mixer.output = Route::Main;
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, master) > 0.01);
+}
+
+#[test]
+fn an_instrument_track_without_a_working_instance_stays_silent_while_another_keeps_the_engine_live() {
+    let (mut s, _, mut eng) = instruments_only_engine("gain");
+    let other = with_generator(&mut s, TrackKind::Instrument);
+    s.track_mut(other).unwrap().instrument = Some(Insert::new("clap:test.missing"));
+    (0..3).for_each(|b| {
+        render_block(&mut eng, &s, b * 512);
+    });
+    assert!(metered(&eng, other) <= 1e-6, "an instrument with no processor kept its track sounding");
+}
+
+#[test]
+fn live_notes_left_on_a_track_that_lost_its_instrument_end_when_monitoring_stops() {
+    let (mut s, _, mut eng) = instruments_only_engine("gain");
+    let keys = with_generator(&mut s, TrackKind::Instrument);
+    let tr = s.track_mut(keys).unwrap();
+    tr.instrument = Some(Insert::new("subtractive_synth"));
+    tr.mixer.record_arm = true;
+    // Monitoring: a key goes down on the built-in instrument.
+    eng.instruments_only = false;
+    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 100 });
+    render_block(&mut eng, &s, 0);
+    eng.midi.clear();
+    // In one update the instrument goes and monitoring stops; the hosted one keeps the engine live.
+    let tr = s.track_mut(keys).unwrap();
+    tr.instrument = None;
+    tr.mixer.record_arm = false;
+    eng.instruments_only = true;
+    (0..4).for_each(|b| {
+        render_block(&mut eng, &s, b * 512);
+    });
+    assert!(metered(&eng, keys) <= 1e-6, "a stale live note kept the track's generator sounding");
+}
+
+/// A plugin that reports `0` samples of latency and passes its input through.
+struct Lat(usize, Box<dyn Plugin>);
+
+impl Plugin for Lat {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.1.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.1.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.1.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.1.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.1.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.1.process(io, frames);
+    }
+    fn latency(&self) -> usize {
+        self.0
+    }
+}
+
+#[test]
+fn a_silent_strip_does_not_mix_the_age_of_a_bus_the_instrument_feeds() {
+    // A hosted instrument with a latent insert and a silent audio track share a bus. The silent
+    // track's zero contribution must not make the bus a mix of ages.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    let bus = s.add_bus("Shared", ChannelFormat::Stereo);
+    s.track_mut(t).unwrap().mixer.output = Route::Bus(bus);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(audio).unwrap().mixer.output = Route::Bus(bus);
+    eng.adopt(vec![PreparedInstance {
+        track: t,
+        slot: 0,
+        id: "clap:test.lat".into(),
+        ch: 2,
+        plugin: Box::new(Lat(64, soundcraft_dsp::create("gain").unwrap())),
+    }]);
+    // A block with the audio track processed first (as while monitoring), then stopped ones.
+    eng.instruments_only = false;
+    render_block(&mut eng, &s, 0);
+    eng.instruments_only = true;
+    for b in 0..4 {
+        render_block(&mut eng, &s, b * 512);
+        assert_ne!(eng.busses[&bus].age, send_automation::SignalAge::Mixed, "block {b}: the silent strip mixed the bus's age");
+    }
+}

@@ -96,7 +96,8 @@ pub use stream::{
     read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures, whole,
 };
 use strip::{
-    Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels, strip_format,
+    Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, hosted_instrument_working, note_insert_latency, process_strip,
+    strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -181,6 +182,10 @@ pub struct MixEngine {
     retired: Vec<Box<dyn Plugin>>,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
+    /// While the engine runs only for hosted instruments: the busses they reach this block.
+    instrument_busses: Vec<BusId>,
+    /// And whether they reach the main mix (the master faders' inserts run only then).
+    instrument_main: bool,
 }
 
 impl MixEngine {
@@ -216,6 +221,8 @@ impl MixEngine {
             adopt: HashMap::new(),
             retired: Vec::new(),
             work: Vec::new(),
+            instrument_busses: Vec::new(),
+            instrument_main: false,
         }
     }
 
@@ -235,14 +242,7 @@ impl MixEngine {
     /// instrument without one (a plugin that is not installed, or one that failed) has nothing to
     /// keep running, so it does not keep a stopped engine awake. Does not allocate.
     pub fn hosted_instrument_live(&self, s: &Session) -> bool {
-        s.tracks.iter().any(|t| {
-            instrument_live_while_stopped(t)
-                && self
-                    .strips
-                    .get(&t.id)
-                    .and_then(|st| st.instrument.as_ref())
-                    .is_some_and(|i| !i.failed && t.instrument.as_ref().is_some_and(|w| w.plugin == i.id))
-        })
+        s.tracks.iter().any(|t| self.strips.get(&t.id).is_some_and(|st| hosted_instrument_working(t, st)))
     }
 
     /// Takes instances created off the audio thread; the next render's `sync` places them.
@@ -432,6 +432,7 @@ impl MixEngine {
             }
         }
         self.busses.retain(|id, _| s.bus(*id).is_some());
+        self.instrument_busses.reserve(s.busses.len());
     }
 
     /// Re-syncs plugin instances and the routing order when the session's structure changed
@@ -453,6 +454,9 @@ impl MixEngine {
         stream::next_render_round();
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let order = std::mem::take(&mut self.order);
+        if self.monitor_only && self.instruments_only {
+            self.mark_instrument_routes(s, &order);
+        }
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
         work.clear();
@@ -484,6 +488,35 @@ impl MixEngine {
         self.order = order;
         self.render_masters(s, blk);
         self.write_output(s, blk, out);
+    }
+
+    /// While the engine runs only for hosted instruments, marks the strips on their routes: the
+    /// instruments' own tracks, then (in processing order, so a chain of auxes follows) each aux
+    /// or folder that reads a bus one of them feeds. Everything else stays silent. Does not
+    /// allocate once the bus list has its capacity.
+    fn mark_instrument_routes(&mut self, s: &Session, order: &[usize]) {
+        self.instrument_busses.clear();
+        self.instrument_main = false;
+        for &i in order {
+            let Some(t) = s.tracks.get(i) else { continue };
+            let Some(st) = self.strips.get_mut(&t.id) else { continue };
+            st.on_instrument_route = is_live(t)
+                && if is_aux(t) {
+                    matches!(&t.mixer.input, Route::Bus(b) if self.instrument_busses.contains(b))
+                } else {
+                    hosted_instrument_working(t, st)
+                };
+            if !st.on_instrument_route {
+                continue;
+            }
+            for route in std::iter::once(&t.mixer.output).chain(t.mixer.sends.iter().flatten().map(|x| &x.target)) {
+                match route {
+                    Route::Main => self.instrument_main = true,
+                    Route::Bus(b) if !self.instrument_busses.contains(b) => self.instrument_busses.push(*b),
+                    _ => {}
+                }
+            }
+        }
     }
 
     /// The live audio and MIDI input of the block.
@@ -626,6 +659,9 @@ impl MixEngine {
         let Block { pos, frames, .. } = blk;
         // Master faders process the main mix.
         let transport = transport_at(s, pos, !self.monitor_only, self.recording);
+        // Kept running only for hosted instruments that do not reach the main mix: it is silent,
+        // and so are the master faders' inserts.
+        let quiet = self.monitor_only && self.instruments_only && !self.instrument_main;
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
             if let Some(strip) = self.strips.get_mut(&t.id) {
                 for (dst, src) in strip.buf.iter_mut().zip(self.main.iter()) {
@@ -635,6 +671,7 @@ impl MixEngine {
                 }
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
+                        && !quiet
                         && ins.active
                         && !ins.bypass
                         && !slot.failed
