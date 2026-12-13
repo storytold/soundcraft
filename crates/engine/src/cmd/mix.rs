@@ -394,8 +394,11 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         *sl = Some(ins);
     }
     // The plugin windows' Recent list; a save that fails keeps it for this run and says so.
-    super::plugins::note_recent(e, info.id);
-    Ok(json!({"track": t, "slot": slot, "plugin": info.id}))
+    let mut reply = json!({"track": t, "slot": slot, "plugin": info.id});
+    if let Some(warning) = super::plugins::note_recent(e, info.id) {
+        reply["warnings"] = json!([warning]);
+    }
+    Ok(reply)
 }
 
 fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {

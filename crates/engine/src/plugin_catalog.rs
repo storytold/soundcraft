@@ -99,8 +99,8 @@ pub struct PluginEntry {
 }
 
 /// Every plugin the engine knows about now: the built-in ones, then hosted ones. Hosted lists
-/// come from the hosts' last scan; with `scan` a host that hasn't scanned yet scans now (which
-/// loads every plugin binary, so it can take a while).
+/// come from the hosts' last scan; with `scan` each host reads its folders as they are now for new and changed files
+/// (the first scan loads every plugin binary, so it can take a while).
 pub fn entries(scan: bool) -> Vec<PluginEntry> {
     entries_with(scan, |_| true)
 }
@@ -127,7 +127,7 @@ pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry>
     if scan_clap || scan_vst3 {
         guard_hosts();
     }
-    let clap = if scan_clap { soundcraft_clap_host::scan() } else { soundcraft_clap_host::cached().unwrap_or_default() };
+    let clap = if scan_clap { soundcraft_clap_host::scan_new() } else { soundcraft_clap_host::cached().unwrap_or_default() };
     out.extend(clap.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
@@ -138,7 +138,7 @@ pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry>
         version: d.version,
         path: Some(d.path.display().to_string()),
     }));
-    let vst3 = if scan_vst3 { soundcraft_vst3_host::scan() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
+    let vst3 = if scan_vst3 { soundcraft_vst3_host::scan_new() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
     out.extend(vst3.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
@@ -310,7 +310,14 @@ impl PluginMarks {
     /// free name), unread when too large, so the next save doesn't lose what the user had; the
     /// reason comes back to tell them.
     pub fn refresh(&mut self, force: bool) -> Option<String> {
-        self.read(force, false)
+        // Counted when what this engine shows changed, whatever the cause: another window's save, a file that went
+        // away, or a file the caller can (or no longer can) read.
+        let before = self.current();
+        let note = self.read(force, false);
+        if self.current() != before {
+            self.changes += 1;
+        }
+        note
     }
 
     /// `held` says the caller holds the save lock.
@@ -337,10 +344,6 @@ impl PluginMarks {
         }
         match bytes.and_then(|b| serde_json::from_slice::<SavedMarks>(&b).map_err(|e| e.to_string())) {
             Ok(marks) => {
-                // Another window or the CLI changed them: what this engine shows changed too.
-                if marks != self.disk {
-                    self.changes += 1;
-                }
                 (self.disk, self.content, self.readable) = (marks, content, true);
                 None
             }
@@ -373,6 +376,17 @@ impl PluginMarks {
         marks
     }
 
+    /// The settings that steer scans: the file's as last read, kept while this call can't read it (a confined call
+    /// never takes a file out of its reach for an empty one), then this run's unsaved changes. Never shown to a caller
+    /// that can't read the file: [`Self::current`] is what it sees.
+    pub fn in_force(&self) -> SavedMarks {
+        let mut marks = self.disk.clone();
+        for change in &self.unsaved {
+            marks.apply(change);
+        }
+        marks
+    }
+
     /// How many changes went through this engine: compare two reads to see whether anything changed between them.
     pub fn changes(&self) -> u64 {
         self.changes
@@ -398,6 +412,8 @@ impl PluginMarks {
     /// this run, is saved with the next one, and the reason comes back.
     pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
         self.changes += 1;
+        // Taken out while this save runs, so the shared write below doesn't put them ahead of this insert.
+        let pending = std::mem::take(&mut self.unsaved_recent);
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::try_take(&dir)?;
@@ -409,20 +425,18 @@ impl PluginMarks {
             }
             let mut next = self.disk.clone();
             // Inserts this run couldn't save come first, as they did when made, then the file's.
-            merge_recent(&mut next.recent, &self.unsaved_recent);
+            merge_recent(&mut next.recent, &pending);
             next.note_recent(id);
             self.write(&dir, next).map_err(|r| match r {
                 Refusal::NotSaved(why) => why,
                 Refusal::Refused => String::new(),
             })
         })();
-        match &saved {
-            Ok(()) => self.unsaved_recent.clear(),
-            Err(_) => {
-                self.unsaved_recent.retain(|r| r != id);
-                self.unsaved_recent.insert(0, id.to_string());
-                self.unsaved_recent.truncate(RECENT_CAP);
-            }
+        if saved.is_err() {
+            self.unsaved_recent = pending;
+            self.unsaved_recent.retain(|r| r != id);
+            self.unsaved_recent.insert(0, id.to_string());
+            self.unsaved_recent.truncate(RECENT_CAP);
         }
         saved
     }
@@ -515,8 +529,10 @@ impl PluginMarks {
         saved
     }
 
-    /// Writes `next` as the file, beside its final name and moved over it. The caller holds the save lock.
-    fn write(&mut self, dir: &Path, next: SavedMarks) -> Result<(), Refusal> {
+    /// Writes `next` as the file, beside its final name and moved over it, with the inserts this run couldn't save
+    /// yet (any save carries them, not only the next insert's). The caller holds the save lock.
+    fn write(&mut self, dir: &Path, mut next: SavedMarks) -> Result<(), Refusal> {
+        merge_recent(&mut next.recent, &self.unsaved_recent);
         // Compact, and never larger than a reader accepts.
         let text = serde_json::to_string(&next).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         if text.len() as u64 > MAX_PREFS_BYTES {
@@ -530,6 +546,7 @@ impl PluginMarks {
         crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         self.disk = next;
         self.content = Some(hash(text.as_bytes()));
+        self.unsaved_recent.clear();
         Ok(())
     }
 }

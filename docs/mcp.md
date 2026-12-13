@@ -161,11 +161,15 @@ that file, but the headless server never does, and the movie's path is checked w
 and when a session naming it is opened.
 
 What the roots do not cover: commands that take no path still read and change the open session,
-and `inspect_session` returns it. Plug-in discovery scans the system's plug-in folders and loads
-plug-in binaries, which are fixed locations and native code, not agent paths. Folders added with
-`plugins.add_folder` are agent paths: an agent may add only one inside its read roots, and an
-agent's scan walks a saved folder, and loads each plug-in file in it, only where its read roots
-allow (links followed), so a link inside an allowed folder can't reach a binary outside them.
+and `inspect_session` returns it. Plug-in discovery scans the standard plug-in folders and loads
+plug-in binaries, which are fixed locations and native code, not agent paths. The standard folders
+include every folder listed in the `CLAP_PATH` and `VST3_PATH` environment variables of the process
+that runs the server: those are scanned, and their plug-ins loaded, wherever they are, roots or
+not, so check what the server's environment sets them to before handing it to an agent. Folders
+added with `plugins.add_folder` are agent paths: an agent may add only one inside its read roots
+(a standard folder can't be added, being searched already), and an agent's scan walks a saved
+folder, and loads each plug-in file in it, only where its read roots allow (links followed), so a
+link inside an allowed folder can't reach a binary outside them.
 Recording is only
 reachable in the desktop app. Anything that reads or writes a path goes through one place in the
 engine (`io::read_file`, `io::write_file` and the helpers beside them in `crates/engine/src/io.rs`);
