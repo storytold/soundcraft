@@ -86,6 +86,7 @@ fn assert_render_shape(name: &str, render: &[Vec<f32>]) {
     assert_eq!(render.len(), 2, "{name}: expected two channels");
     for (channel, samples) in render.iter().enumerate() {
         assert_eq!(samples.len(), FRAMES, "{name}: channel {channel} has {} samples", samples.len());
+        assert!(samples.iter().all(|sample| sample.is_finite()), "{name}: channel {channel} has a non-finite sample");
     }
 }
 
@@ -158,6 +159,7 @@ fn summing_case(name: &str, signals: Vec<Vec<f32>>, law: PanLaw, limit_db: f64) 
         tracks.push((signal.clone(), 0.0, 0.0));
     }
     let actual = render_range(&session, Range::new(0, FRAMES as i64), 512);
+    assert_render_shape(name, &actual);
     let expected = sum_expected(&tracks, law);
     let residual = residual_db(&actual, &expected, SETTLE);
     report_residual(name, residual, limit_db);
