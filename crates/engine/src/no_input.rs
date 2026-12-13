@@ -1,5 +1,5 @@
 //! "no input" on an audio track (`Route::None`): the track records and monitors nothing, as
-//! Pro Tools' No Input does. A new audio track gets its first input path explicitly instead.
+//! Pro Tools' No Input does. New audio tracks get an explicit hardware input instead.
 //!
 //! Sessions saved before this rule used `Route::None` for an audio track that recorded and
 //! monitored hardware input 1 (the selector showed "In 1"). [`upgrade_legacy_inputs`] turns
@@ -17,12 +17,41 @@ pub const NO_INPUT_MARKER: &str = "io.none_is_no_input";
 /// digital silence.
 pub const NO_INPUT_CHANNEL: usize = usize::MAX;
 
+/// The number of numbered inputs offered by the built-in input picker.
+pub const NUMBERED_INPUT_COUNT: usize = 8;
+
+fn input_name(first: usize, width: usize) -> String {
+    if width == 1 { format!("In {first}") } else { format!("In {first}-{}", first + width - 1) }
+}
+
 /// The first hardware input path of a track of `format`: "In 1", "In 1-2", "In 1-6"…
 pub fn first_input(format: ChannelFormat) -> Route {
-    match format.channels() {
-        0 | 1 => Route::Hardware("In 1".into()),
-        n => Route::Hardware(format!("In 1-{n}")),
+    Route::Hardware(input_name(1, format.channels().max(1)))
+}
+
+/// Give Track New the unused, complete input paths in channel order for this width.
+/// After filling them all, cycle through the built-in paths. Formats wider than the
+/// picker keep their existing first path. This catalog is independent of the live device.
+pub(crate) fn inputs_for_new_tracks(s: &Session, format: ChannelFormat, count: usize) -> Vec<Route> {
+    let width = format.channels().max(1);
+    let path_count = (NUMBERED_INPUT_COUNT / width).max(1);
+    let mut paths: Vec<_> = (0..path_count).map(|index| (input_name(index * width + 1, width), false)).collect();
+    let mut next = 0;
+    for track in &s.tracks {
+        if track.kind == TrackKind::Audio
+            && track.format.channels() == width
+            && let Route::Hardware(input) = &track.mixer.input
+            && let Some(index) = paths.iter().position(|(name, _)| name.eq_ignore_ascii_case(input))
+        {
+            paths[index].1 = true;
+            next = (index + 1) % path_count;
+        }
     }
+    if paths.iter().any(|(_, used)| !used) {
+        next = 0;
+    }
+    let unused = paths.iter().filter(|(_, used)| !used);
+    unused.chain(paths.iter().cycle().skip(next)).take(count).map(|(name, _)| Route::Hardware(name.clone())).collect()
 }
 
 /// Give the new track `id`, if it is an audio track, its first input path (Pro Tools assigns
@@ -76,6 +105,49 @@ mod tests {
         assert_eq!(input(&e, stereo), Route::Hardware("In 1-2".into()));
         let aux = TrackId(e.execute("track.new", &json!({"kind": "aux"})).unwrap()["tracks"][0].as_u64().unwrap());
         assert_eq!(input(&e, aux), Route::None, "only audio tracks take a hardware input by default");
+    }
+
+    #[test]
+    fn track_new_assigns_unused_inputs_by_width_across_rows_and_wraps() {
+        let mut e = Engine::default();
+        let existing = new_track(&mut e, "mono");
+        e.execute("track.input", &json!({"tracks": [existing.0], "input": "In 2", "create_bus": false})).unwrap();
+
+        let result = e
+            .execute(
+                "track.new",
+                &json!({"rows": [
+                    {"format": "mono", "count": 3},
+                    {"format": "stereo", "count": 2},
+                    {"format": "mono", "count": 6}
+                ]}),
+            )
+            .unwrap();
+        let created = result["tracks"].as_array().unwrap();
+        let routes: Vec<_> = created.iter().map(|id| input(&e, TrackId(id.as_u64().unwrap()))).collect();
+        let expected = ["In 1", "In 3", "In 4", "In 1-2", "In 3-4", "In 5", "In 6", "In 7", "In 8", "In 1", "In 2"];
+        assert_eq!(routes, expected.map(|name| Route::Hardware(name.into())));
+        assert_eq!(input(&e, existing), Route::Hardware("In 2".into()));
+
+        let next = new_track(&mut e, "mono");
+        assert_eq!(input(&e, next), Route::Hardware("In 3".into()));
+        e.execute("edit.undo", &json!({})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.session().tracks.len(), 1, "all rows undo together");
+        assert_eq!(input(&e, existing), Route::Hardware("In 2".into()));
+    }
+
+    #[test]
+    fn new_audio_tracks_plan_takes_from_successive_mono_inputs_and_stereo_pairs() {
+        let mut e = Engine::default();
+        let mono = e.execute("track.new", &json!({"format": "mono", "count": 4})).unwrap();
+        let stereo = e.execute("track.new", &json!({"format": "stereo", "count": 2})).unwrap();
+        let ids: Vec<_> =
+            mono["tracks"].as_array().unwrap().iter().chain(stereo["tracks"].as_array().unwrap()).map(|id| id.as_u64().unwrap()).collect();
+        e.execute("mix.record_arm", &json!({"tracks": ids, "value": true})).unwrap();
+        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT);
+        let expected = [vec![0], vec![1], vec![2], vec![3], vec![0, 1], vec![2, 3]];
+        assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id.0, inputs)).collect::<Vec<_>>(), ids.into_iter().zip(expected).collect::<Vec<_>>());
     }
 
     #[test]

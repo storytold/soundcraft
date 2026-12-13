@@ -279,7 +279,7 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
 fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
-    let count = i64_or(p, "count", 1).clamp(1, 128);
+    let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
     let kind = match str_param(p, "kind") {
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
         None => TrackKind::Audio,
@@ -313,11 +313,16 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
         }
     };
     let s = e.session_mut();
+    let mut inputs = (kind == TrackKind::Audio).then(|| crate::no_input::inputs_for_new_tracks(s, format, count)).into_iter().flatten();
     let mut ids = Vec::new();
     for _ in 0..count {
         let id = s.add_track(kind, format, name.as_deref());
-        crate::no_input::assign_first_input(s, id);
         if let Some(t) = s.track_mut(id) {
+            if let Some(input) = inputs.next()
+                && t.mixer.input == Route::None
+            {
+                t.mixer.input = input;
+            }
             if let Some(tb) = ticks {
                 t.ticks_timebase = tb;
             }
