@@ -33,6 +33,8 @@ pub use midi_take::{
 pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+#[cfg(test)]
+pub(crate) use session::StreamThreshold;
 pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
@@ -879,10 +881,18 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let mut written = 0;
     for (stem, audio, sources) in &pending {
         make_dir(&audio_dir)?;
-        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-        let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
-        let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-        let (name, new) = store_wav(&audio_dir, stem, &bytes)?;
+        let (name, new) = match soundcraft_mix::streamed(audio) {
+            // A take played from disk (a long import, a long recording) can be larger than memory:
+            // it is copied a block at a time instead of decoded whole.
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(st) => (store_streamed(&audio_dir, stem, &st, s.sample_rate.hz())?, true),
+            _ => {
+                let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+                let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
+                let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
+                store_wav(&audio_dir, stem, &bytes)?
+            }
+        };
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -1060,6 +1070,42 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
         }
     }
     Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
+}
+
+/// Writes the audio of `st`, a take played from disk at `rate`, to a new 32-bit float WAV in
+/// `dir` named as [`store_wav`] names it, a block at a time: no more than a block is held, however
+/// long the take. The file is made through the write roots' check; a failure removes the part
+/// written. Returns the file's name.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<String> {
+    for k in 0..10_000u32 {
+        let name = if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+        let path = dir.join(&name);
+        let Some(f) = create_new_file(&path)? else { continue };
+        return match write_streamed(f, st, rate) {
+            Ok(()) => Ok(name),
+            Err(err) => {
+                remove_written(&path);
+                Err(EngineError::Io(format!("{}: {err}", path.display())))
+            }
+        };
+    }
+    Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
+    use std::io::Write;
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
+    let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
+    let mut enc = craft_audio::FileEncoder::new(std::io::BufWriter::new(f), &opts, rate, width).map_err(|e| e.to_string())?;
+    st.for_each_block(&mut |block| match block.first().map_or(0, Vec::len) {
+        0 => Ok(()),
+        n => enc.write(block, n).map_err(|e| e.to_string()),
+    })?;
+    let mut w = enc.finish().map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    w.get_ref().sync_all().map_err(|e| e.to_string())
 }
 
 /// Audio files decoded so far, by path: a session may name one file thousands of times.

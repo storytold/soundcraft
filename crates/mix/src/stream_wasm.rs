@@ -30,6 +30,14 @@ impl StreamedAudio {
     pub fn power(&self) -> &[Vec<f32>] {
         match self.0 {}
     }
+
+    pub fn whole_reads(&self) -> u64 {
+        match self.0 {}
+    }
+
+    pub fn for_each_block(&self, _: &mut dyn FnMut(&[Vec<f32>]) -> Result<(), String>) -> Result<(), String> {
+        match self.0 {}
+    }
 }
 
 pub fn streamed(_: &SourceAudio) -> Option<Arc<StreamedAudio>> {

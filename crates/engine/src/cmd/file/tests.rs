@@ -714,6 +714,44 @@ fn a_failed_import_removes_the_files_it_converted() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A long import in a session never saved plays from a file in the unsaved session's folder.
+/// Saving to a folder of its own copies that file into the new Audio Files a block at a time,
+/// never decoding it whole, and the saved folder opens on its own copy.
+#[test]
+fn saving_a_long_import_elsewhere_copies_its_file_without_decoding_it_whole() {
+    let dir = fresh_dir("import-save-elsewhere");
+    let flac = tone_flac(&dir, "long.flac");
+    let held = crate::io::decode_import(&flac, 48_000).unwrap();
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let unsaved = dir.join("unsaved");
+    let large = crate::io::LargeImport::for_session(&e, Some(&unsaved)).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let id = e.session().sources[0].id;
+    let first = soundcraft_mix::streamed(e.session().pool.get(id).unwrap()).unwrap();
+    assert!(first.path().starts_with(&unsaved), "{}", first.path().display());
+
+    let _threshold = crate::io::StreamThreshold::set(1);
+    let song = dir.join("Song");
+    let path = song.join("Song.scraft").to_string_lossy().into_owned();
+    crate::io::save_session(&mut e, &path).unwrap();
+    assert_eq!(first.whole_reads(), 0, "the save never held the whole take in memory");
+    assert_eq!(files_in(&song.join("Audio Files")), 1);
+    assert!(e.session().sources[0].path.starts_with("Audio Files/"), "{}", e.session().sources[0].path);
+    drop(first);
+
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    let audio = r.session().pool.get(r.session().sources[0].id).unwrap();
+    let copy = soundcraft_mix::streamed(audio).expect("played from disk");
+    assert!(copy.path().starts_with(song.join("Audio Files")), "{}", copy.path().display());
+    assert!(same_samples(&soundcraft_mix::whole(audio).unwrap().buffer, &held.audio.buffer), "the copy holds the imported audio");
+    drop((_threshold, _limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A cancelled conversion stops, fails as cancelled and leaves no part file behind.
 #[test]
 fn a_cancelled_conversion_leaves_nothing_behind() {

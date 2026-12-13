@@ -103,6 +103,7 @@ pub struct StreamedAudio {
     gate: Mutex<()>,
     misses: AtomicU64,
     failed: AtomicU64,
+    whole_reads: AtomicU64,
     overview: Vec<Vec<(f32, f32)>>,
     power: Vec<Vec<f32>>,
 }
@@ -175,6 +176,11 @@ impl StreamedAudio {
 
     pub fn read_failures(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Times the whole file was decoded into memory ([`decode_whole`](Self::decode_whole)).
+    pub fn whole_reads(&self) -> u64 {
+        self.whole_reads.load(Ordering::Relaxed)
     }
 
     fn open_decoder(&self) -> Result<Decoder<'static>, String> {
@@ -382,11 +388,37 @@ impl StreamedAudio {
 
     /// The whole file decoded into memory.
     pub fn decode_whole(&self) -> Result<AudioBuffer, String> {
+        self.whole_reads.fetch_add(1, Ordering::Relaxed);
         let len = usize::try_from(self.frames).map_err(|e| e.to_string())?;
         let mut dec = self.open_decoder()?;
         let channels = read_frames(&mut dec, 0, len, self.channels).ok_or_else(|| format!("{}: could not be read", self.path.display()))?;
         let rate = dec.info().sample_rate;
         Ok(AudioBuffer { sample_rate: rate, channels })
+    }
+
+    /// The whole file from the start, a block at a time: `f` gets each block (every channel) in
+    /// turn, so no more than a block is held at once. Stops at the first error `f` gives.
+    pub fn for_each_block(&self, f: &mut dyn FnMut(&[Vec<f32>]) -> Result<(), String>) -> Result<(), String> {
+        let mut dec = self.open_decoder()?;
+        let mut left = self.frames;
+        while left > 0 {
+            let Some(b) = dec.next_block().map_err(|e| e.to_string())? else { break };
+            if b.channels.len() != self.channels {
+                return Err(format!("{}: could not be read", self.path.display()));
+            }
+            let take = usize::try_from(left).unwrap_or(usize::MAX).min(b.frames());
+            if take == b.frames() {
+                f(&b.channels)?;
+            } else {
+                let part: Vec<Vec<f32>> = b.channels.iter().map(|c| c[..take.min(c.len())].to_vec()).collect();
+                f(&part)?;
+            }
+            left -= take as u64;
+        }
+        if left > 0 {
+            return Err(format!("{}: could not be read", self.path.display()));
+        }
+        Ok(())
     }
 
     /// `len` frames from `start`, read from the file.
@@ -781,6 +813,7 @@ pub fn open_streamed_until(path: &Path, rate: u32, min_samples: u64, stop: &dyn 
         gate: Mutex::new(()),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
+        whole_reads: AtomicU64::new(0),
         overview,
         power,
     });
