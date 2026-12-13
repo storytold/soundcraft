@@ -5632,6 +5632,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ptx-format"
+version = "0.7.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+]
+
+[[package]]
 name = "pulseaudio"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6714,6 +6723,7 @@ version = "0.21.0"
 dependencies = [
  "cfb",
  "craft-aaf",
+ "ptx-format",
  "serde",
  "serde_json",
  "soundcraft-model",

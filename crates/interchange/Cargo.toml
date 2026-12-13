@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+ptx-format = { path = "../ptx-format" }
 soundcraft-model.workspace = true
 soundcraft-time.workspace = true
 serde.workspace = true

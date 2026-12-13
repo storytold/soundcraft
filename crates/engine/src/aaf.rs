@@ -87,7 +87,11 @@ pub(crate) fn finish(
     let mut incoming = built.session;
     let empty = destination.tracks.is_empty() && destination.sources.is_empty();
     if !empty && incoming.sample_rate != destination.sample_rate {
-        return Err(bad("sample rates differ; sample-rate conversion is not implemented"));
+        return Err(bad(format!(
+            "sample rates differ (this session is {} Hz, the incoming file is {} Hz); sample-rate conversion is not implemented",
+            destination.sample_rate.hz(),
+            incoming.sample_rate.hz()
+        )));
     }
     let origin = if empty { incoming.timecode_start } else { destination.timecode_start };
     let shift = if mapping == "absolute" { incoming.timecode_start.checked_sub(origin) } else { Some(0) }

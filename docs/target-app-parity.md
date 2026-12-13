@@ -1,6 +1,6 @@
 # Target-app parity: SoundCraft vs Avid Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-13 · **Change:** minor (G-03: `.ptx` sessions import — tracks, clips, sources and constant tempo, media kept as references; scores unchanged pending a weighted recount; previously minor: archived the 27 October–15 November progress recap; Performance row: recording is to disk (#84, #888); scores unchanged; previously minor: strict external-WAV AAF import; previously trivial: Frequency Shifter: 28 built-in processors; G-09/localization: pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1 (bundle 26.4.1.179, macOS)
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-13 · **Change:** minor (G-03: `.ptx` placement-block import — clips at their stored positions, counted buckets; scores unchanged; previously minor: G-03: `.ptx` sessions import — tracks, clips, sources and constant tempo, media kept as references; scores unchanged pending a weighted recount; previously minor: archived the 27 October–15 November progress recap; Performance row: recording is to disk (#84, #888); scores unchanged; previously minor: strict external-WAV AAF import; previously trivial: Frequency Shifter: 28 built-in processors; G-09/localization: pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1 (bundle 26.4.1.179, macOS)
 
 The authoritative assessment of how close SoundCraft is to Pro Tools. [`ROADMAP.md`](../ROADMAP.md)
 summarizes it, [`gaps.md`](gaps.md) itemizes every shortfall, and the per-dimension docs go deeper:
@@ -81,7 +81,7 @@ post-production, tracking) can switch. "Ready" is depth, correctness and fidelit
 |---|---:|---:|---|---:|---|---|
 | Features | 45 % | **~45 %** | estimated | 520–810 | [area table](#feature-areas) | Menu breadth 94 % measured, but depth is thin: see the area table |
 | UI/UX fidelity | 10 % | **~55 %** | estimated | 60–100 | [ui-parity.md](ui-parity.md) | Edit/Mix windows, every menu, floating windows; open UX bugs #3 #5 #6 #7 #140 #144; shortcuts only recently right on Windows/Linux (#15, #41); generic plugin UIs |
-| File formats | 10 % | **~40 %** | estimated | 70–120 | [file-format-parity.md](file-format-parity.md) | WAV/BWF/RF64/AIFF/FLAC read+write, compressed formats read; strict external-WAV AAF import; partial `.ptx` import (clips at verified positions; no take selection, automation or write); no AAF/OMF export, OMF import, ADM BWF, MP3/AAC export, video export |
+| File formats | 10 % | **~40 %** | estimated | 70–120 | [file-format-parity.md](file-format-parity.md) | WAV/BWF/RF64/AIFF/FLAC read+write, compressed formats read; strict external-WAV AAF import; partial `.ptx` import (clips at their stored placement positions; no take selection, automation or write); no AAF/OMF export, OMF import, ADM BWF, MP3/AAC export, video export |
 | Hardware | 10 % | **~12 %** | estimated | 110–180 | [hardware-parity.md](hardware-parity.md) | Default output and default input device only, fixed 512-sample block, no ASIO, no MIDI devices, no control surfaces, no sync |
 | Stability | 10 % | **~45 %** | estimated | 50–80 | [gaps.md](gaps.md) | Never-crash rules and proptests (random edits, mutated sessions, hostile params); but ~25 open correctness bugs, a launch failure (#142), an X11 llvmpipe failure (#107) |
 | Performance | 5 % | **~35 %** | estimated (unmeasured) | 40–70 | [hardware-parity.md](hardware-parity.md) | Parallel strip rendering and PDC exist; whole files decoded into RAM, recording to disk (#84; long takes #888), no track-count or latency benchmarks |
@@ -122,7 +122,7 @@ immersive delivery, video, notation, and languages other than English.
 |---|---:|---|
 | Interaction fidelity | ×0.90 | Shortcut collisions and dead shortcuts (#140 Heal, #144 Mix/Edit vs zoom, #7 Export); Multitool handles don't adjust audio (#5); generic plugin parameter panels (#138, #139); clip deletion inconsistencies (#3, #4) |
 | Stability on real machines | ×0.92 | 26 open core-path bugs, e.g. bounce and latency (#59, #103), playback speed (#101), session saves (#86, #91), plus a launch failure (#142). Never-crash rules and property tests hold up: no crash reports on macOS since #16 |
-| File exchange with Pro Tools users | ×0.85 | Engineers trade sessions, not stems. A strict external-WAV AAF import subset works and `.ptx` sessions import partially; AAF export, OMF and `.ptx` write do not (#40). WAV/BWF stems and MIDI files work, so the factor isn't lower |
+| File exchange with Pro Tools users | ×0.85 | Engineers trade sessions, not stems. A strict external-WAV AAF import subset works and `.ptx` sessions import with clips at their stored positions; AAF export, OMF and `.ptx` write do not (#40). WAV/BWF stems and MIDI files work, so the factor isn't lower |
 | **Result** | 50.6 × 0.90 × 0.92 × 0.85 = **35.6 % ≈ 36 %** | |
 
 This comes out *below* the full number (~40 %), which is unusual. The
@@ -203,7 +203,7 @@ platform:
   used, the mix runs in fixed 512-sample blocks, and input and output are separate
   streams.
 - MIDI recording: **no**. There is no MIDI device layer.
-- Session interchange with Pro Tools or picture editors: **no**. Strict external-WAV AAF import works and `.ptx` sessions import partially (tracks, clips, sources, constant tempo), but AAF export, OMF and `.ptx` write do not.
+- Session interchange with Pro Tools or picture editors: **no**. Strict external-WAV AAF import works and `.ptx` sessions import (tracks, clips at their stored placement positions, sources, constant tempo), but AAF export, OMF and `.ptx` write do not.
 
 Editing, mixing with plugins, bouncing, and saving and reopening pass (with known bugs).
 

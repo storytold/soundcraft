@@ -25,6 +25,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("time", 0),
     ("midi", 0),
     ("video", 0),
+    ("ptx-format", 0),
     ("dsp", 1),
     ("clap-host", 1),
     ("vst3-host", 1),
@@ -38,7 +39,7 @@ const LAYERS: &[(&str, u8)] = &[
     ("ui-egui", 6),
 ];
 /// Standalone format crates: no workspace dependencies at all (publishable on their own).
-const STANDALONE: &[&str] = &["time", "midi", "video", "dsp"];
+const STANDALONE: &[&str] = &["time", "midi", "video", "dsp", "ptx-format"];
 const UI_CRATES: &[&str] = &["craft-ui", "egui", "eframe", "winit", "egui_kittest", "rfd", "egui-wgpu", "egui_glow"];
 const EXEMPT: &[&str] = &["soundcraft", "soundcraft-cli", "soundcraft-web", "xtask"];
 

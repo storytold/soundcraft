@@ -5,6 +5,7 @@
 //! empty destination. Every skip is reported honestly.
 use crate::{EngineError, Result};
 use serde_json::{Value, json};
+#[cfg(not(target_arch = "wasm32"))]
 use soundcraft_interchange::ptx::{PtxOptions, read_ptx};
 use soundcraft_model::Session;
 #[cfg(not(target_arch = "wasm32"))]
@@ -162,6 +163,13 @@ fn skipped_json(report: &soundcraft_interchange::ptx::PtxReport) -> Value {
         "clips_source_pool": sk.source_pool,
         "clips_comp_alternative": sk.comp_alternative,
         "clips_unrecognized": sk.unrecognized,
+        "clips_muted": sk.muted,
+        "clips_fade": sk.fade,
+        "clips_tick_position": sk.tick_position,
+        "clips_group": sk.group,
+        "clips_alternate_playlist": sk.alternate_playlist,
+        "clips_orphan_playlist": sk.orphan_playlist,
+        "clips_pair_duplicate": sk.pair_duplicate,
     })
 }
 

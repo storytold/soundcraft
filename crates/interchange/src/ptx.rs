@@ -1,5 +1,9 @@
 //! Read-only reader for proprietary DAW session files (`.ptx`) that emits an interchange [`Plan`].
 //!
+//! Two structure paths run on every file and the better one wins: the vendored `ptx-format`
+//! placement-block reader (`ptx_kit`, MIT) for the generations it decodes, and the skeleton scan
+//! below for the rest. The skeleton scan's findings:
+//!
 //! The format is proprietary and undocumented. What was verified by black-box study of real
 //! sessions is deliberately small and the reader only claims what it can check:
 //!
@@ -544,7 +548,7 @@ fn family_stem(name: &str) -> String {
 }
 
 /// File stem of a media or clip name: lowercased, without any directory part or `.wav` suffix.
-fn row_stem(name: &str) -> String {
+pub(crate) fn row_stem(name: &str) -> String {
     let lower = name.to_ascii_lowercase();
     let file = lower.rsplit(['/', '\\']).next().unwrap_or(&lower);
     match file.strip_suffix(".wav") {
@@ -576,7 +580,7 @@ fn base_of(stem: &str) -> Option<String> {
 
 /// Lowercased name candidates a clip can share with its track: the stem, the stem without its
 /// final extension, the comp base (tail extension kept) and that base without the extension.
-fn name_candidates(stem: &str) -> Vec<String> {
+pub(crate) fn name_candidates(stem: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::with_capacity(4);
     let mut push = |c: &str| {
         if !c.is_empty() && !out.iter().any(|s| s == c) {
@@ -815,7 +819,18 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
         });
     }
 
-    let (tracks, import_tracks, struct_warns, clip_total, clip_imported, clips_skipped) = assemble_structure(&decoded, &sources, dominant);
+    // The vendored placement-block reader is the primary path for the generations it decodes;
+    // the skeleton scan is the fallback for generations it cannot decode, and both run so the
+    // path that actually places more clips wins (ties go to the placement blocks, whose
+    // positions come from the session's own records rather than name matching).
+    let skeleton = assemble_structure(&decoded, &sources, dominant);
+    let (import_tracks, struct_warns, clip_total, clip_imported, clips_skipped, track_total) =
+        match crate::ptx_kit::map_structure(data, &sources, dominant) {
+            Some(kit) if kit.clip_imported >= skeleton.4 => {
+                (kit.import_tracks, kit.warnings, kit.clip_total, kit.clip_imported, kit.counts, kit.tracks_total)
+            }
+            _ => (skeleton.1, skeleton.2, skeleton.3, skeleton.4, skeleton.5, skeleton.0.len()),
+        };
     let (plugin_presets, plugin_names, plugin_state_chunks) = plugin_metadata(&decoded);
 
     let mut warnings = struct_warns;
@@ -855,7 +870,7 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
         media_invalid: invalid,
         media_rate_skipped: kept_len - media_kept,
         clips_skipped,
-        track_total: tracks.len(),
+        track_total,
         clip_total,
         clip_imported,
         tempo: session_tempo(&decoded, dominant),
@@ -878,6 +893,24 @@ pub struct SkipCounts {
     pub comp_alternative: usize,
     /// Records whose flag or position shape matches none of the verified layouts.
     pub unrecognized: usize,
+    /// Muted clips on a track playlist: the source DAW does not play them, so they are not imported.
+    pub muted: usize,
+    /// Fade shapes attached to playlist entries: shape records, not audio.
+    pub fade: usize,
+    /// Placements that carry only a tick position; converting ticks to samples needs a tempo map
+    /// the plan does not carry yet.
+    pub tick_position: usize,
+    /// Group references that name a clip group instead of a single region.
+    pub group: usize,
+    /// Clips of a track's alternate playlists; only the active playlist is placed.
+    pub alternate_playlist: usize,
+    /// Placements in playlists no track row references (orphan playlists): no track exists to
+    /// host them.
+    pub orphan_playlist: usize,
+    /// The second placement of a stereo pair stored as `.L` and `.R` regions over the same window
+    /// (one stereo file or a pair of mono files): the pair places as one clip, the twin is
+    /// counted, never stacked.
+    pub pair_duplicate: usize,
 }
 
 /// Parse the track table and clip records, assign clips to tracks and place the accepted ones
