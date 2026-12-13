@@ -296,8 +296,12 @@ pub struct PluginMarks {
     /// into it at the next save (only these, never a stale copy of the whole list).
     unsaved_recent: Vec<String>,
     /// The inserts a call's roots kept out of the file (it may not write there), newest first: listed for the rest of
-    /// the run, but never written by a later save, which may run with more access than that call had.
+    /// the run, but never written by a later save, which may run with more access than that call had. One leaves only
+    /// when an insert of the same plugin is saved.
     denied_recent: Vec<String>,
+    /// Every plugin this run inserted, newest first, each once: where each of [`Self::denied_recent`] is listed
+    /// among the inserts made after it.
+    run_recent: Vec<String>,
     /// Counts the changes made through this engine (marks, settings, recent inserts, scans), so a window can tell
     /// that a command from elsewhere changed what it shows.
     changes: u64,
@@ -398,7 +402,7 @@ impl PluginMarks {
             marks.apply(change);
         }
         merge_recent(&mut marks.recent, &self.unsaved_recent);
-        merge_recent(&mut marks.recent, &self.denied_recent);
+        place_denied(&mut marks.recent, &self.denied_recent, &self.run_recent);
         marks
     }
 
@@ -452,6 +456,9 @@ impl PluginMarks {
         let denied = self.dir.as_ref().is_some_and(|d| crate::file_access::check_write(d.join(PREFS_FILE)).is_err());
         // Taken out while this save runs, so the shared write below doesn't put them ahead of this insert.
         let pending = std::mem::take(&mut self.unsaved_recent);
+        self.run_recent.retain(|r| r != id);
+        self.run_recent.insert(0, id.to_string());
+        self.run_recent.truncate(2 * RECENT_CAP);
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::try_take(&dir)?;
@@ -471,7 +478,10 @@ impl PluginMarks {
                 Refusal::Refused => String::new(),
             })
         })();
-        if saved.is_err() {
+        if saved.is_ok() {
+            // Saved now: the file lists it where this run does.
+            self.denied_recent.retain(|r| r != id);
+        } else {
             self.unsaved_recent = pending;
             let list = if denied { &mut self.denied_recent } else { &mut self.unsaved_recent };
             list.retain(|r| r != id);
@@ -592,7 +602,6 @@ impl PluginMarks {
         self.disk = next;
         self.content = Some(hash(text.as_bytes()));
         self.unsaved_recent.clear();
-        self.denied_recent.retain(|r| !self.disk.recent.contains(r));
         Ok(())
     }
 }
@@ -666,6 +675,21 @@ fn merge_recent(recent: &mut Vec<String>, unsaved: &[String]) {
     merged.extend(recent.iter().filter(|r| !unsaved.contains(r)).cloned());
     merged.truncate(RECENT_CAP);
     *recent = merged;
+}
+
+/// Lists each insert a call's roots kept out of the file (newest first) just after the latest-listed plugin this run
+/// inserted after it, or first when there is none, so it keeps its place among this run's inserts.
+fn place_denied(recent: &mut Vec<String>, denied: &[String], run: &[String]) {
+    if denied.is_empty() {
+        return;
+    }
+    recent.retain(|r| !denied.contains(r));
+    for id in denied {
+        let later = run.iter().take_while(|r| *r != id);
+        let at = later.filter_map(|r| recent.iter().position(|x| x == r)).max().map_or(0, |p| p + 1);
+        recent.insert(at, id.clone());
+    }
+    recent.truncate(RECENT_CAP);
 }
 
 impl SaveLock {
