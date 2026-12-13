@@ -82,6 +82,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "template": {"type": "string", "enum": ["blank", "demo"]},
                 "bit_depth": {
                     "anyOf": [{"type": "integer"}, {"type": "string"}],
+                    "enum": [16, 24, 32, "16", "24", "32", "32f"],
                     "description": "Session bit depth: 16, 24 (default), or 32 (float, also \"32f\").",
                 },
             }),
