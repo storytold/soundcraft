@@ -268,6 +268,7 @@ fn detect_ltc_rate(channel: &[f32], sample_rate: SampleRate, speed: f64, fallbac
     let window = &channel[..channel.len().min((sample_rate.as_f64() * 10.0) as usize)];
     let mut best = fallback;
     let mut best_count = 0usize;
+    let mut best_matches = false;
     let mut rates = vec![fallback];
     rates.extend(soundcraft_ltc::SUPPORTED_RATES.into_iter().filter(|rate| *rate != fallback));
     for rate in rates {
@@ -275,9 +276,13 @@ fn detect_ltc_rate(channel: &[f32], sample_rate: SampleRate, speed: f64, fallbac
         decoder.set_speed(speed);
         let mut count = 0usize;
         decoder.push(window, |_| count = count.saturating_add(1));
-        if count > best_count {
+        // A higher hint can decode the same frames as the real rate. On a tie, prefer the
+        // candidate whose measured rate agrees with itself.
+        let matches = decoder.status().rate == Some(rate);
+        if count > best_count || (count == best_count && matches && !best_matches) {
             best_count = count;
             best = rate;
+            best_matches = matches;
         }
     }
     best

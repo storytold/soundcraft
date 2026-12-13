@@ -547,7 +547,22 @@ fn read_ltc_auto_detects_the_rate() {
     let mut e = Engine::default();
     let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
     assert_eq!(read["rate"], "25", "{read}");
+    assert_eq!(read["parity_errors"], 0, "{read}");
     assert!(read["frames_seen"].as_u64().unwrap() >= 40, "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_auto_detects_the_rate_of_a_short_file() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-auto-short-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc25.wav", soundcraft_time::FrameRate::Fps25, 0.2);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
+    assert_eq!(read["rate"], "25", "{read}");
+    assert_eq!(read["parity_errors"], 0, "{read}");
+    assert!(read["frames_seen"].as_u64().unwrap() >= 3, "{read}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 

@@ -225,6 +225,42 @@ fn lock_expires_without_valid_frames() {
 }
 
 #[test]
+fn first_frame_reports_the_measured_rate() {
+    let samples = encode(FrameRate::Fps25, SR, start(), 0.2);
+    let frames = decode(&samples, SR, FrameRate::Fps30, 1.0);
+    assert!(!frames.is_empty());
+    assert_eq!(frames[0].rate, FrameRate::Fps25, "the first frame used the hint instead of its duration");
+}
+
+#[test]
+fn trailing_silence_clears_lock_and_timing() {
+    let mut samples = encode(FrameRate::Fps30, SR, start(), 1.0);
+    samples.resize(samples.len() + (SR.as_f64() * 0.2) as usize, 0.0);
+    let mut decoder = Decoder::new(SR, FrameRate::Fps30);
+    let mut frames = 0usize;
+    decoder.push(&samples, |_| frames += 1);
+    assert!(frames > 20, "{}", frames);
+    assert!(!decoder.status().locked, "lock survived 0.2 s of trailing silence");
+    assert!(!decoder.status().signal, "signal survived 0.2 s of trailing silence");
+}
+
+#[test]
+fn silence_does_not_keep_the_old_rate() {
+    let mut samples = encode(FrameRate::Fps25, SR, start(), 1.0);
+    let resume = samples.len() + (SR.as_f64() * 5.0) as usize;
+    samples.resize(resume, 0.0);
+    samples.extend_from_slice(&encode(FrameRate::Fps29_97, SR, Timecode::parse("01:00:01:00").unwrap(), 1.0));
+    let frames = decode(&samples, SR, FrameRate::Fps30, 1.0);
+    let resumed: Vec<_> = frames.iter().filter(|frame| frame.sample as usize >= resume).collect();
+    assert!(!resumed.is_empty(), "no frames after the silence");
+    assert!(
+        !resumed.iter().any(|frame| frame.rate == FrameRate::Fps25),
+        "the first resumed frame kept the old 25 fps rate: {:?}",
+        resumed.iter().map(|frame| frame.rate).collect::<Vec<_>>()
+    );
+}
+
+#[test]
 fn measured_rate_distinguishes_pull_down() {
     let cases = [(FrameRate::Fps23_976, FrameRate::Fps24), (FrameRate::Fps29_97, FrameRate::Fps30), (FrameRate::Fps29_97Drop, FrameRate::Fps30)];
     for (actual, hint) in cases {

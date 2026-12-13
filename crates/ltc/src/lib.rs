@@ -24,7 +24,6 @@ pub const DEFAULT_LEVEL_DB: f32 = -20.0;
 
 const HIGH_PASS_HZ: f32 = 10.0;
 const ENVELOPE_RELEASE_SECS: f32 = 0.5;
-const MIN_SIGNAL: f32 = 1e-5;
 const MIN_THRESHOLD: f32 = 1e-5;
 const HALF_GAIN: f64 = 0.05;
 const SILENCE_RESET_SECS: f64 = 0.05;
@@ -378,19 +377,21 @@ impl Decoder {
             }
             self.status.level = self.envelope;
             let threshold = (self.envelope * 0.25).max(MIN_THRESHOLD);
-            if self.envelope < MIN_SIGNAL {
-                self.status.signal = false;
+            if magnitude < threshold {
                 self.silence = self.silence.saturating_add(1);
                 if self.silence as f64 > self.sample_rate * SILENCE_RESET_SECS {
+                    // The gap is not a frame interval: time the next frames from the resumed stream.
+                    self.status.signal = false;
                     self.status.locked = false;
                     self.high = false;
                     self.last_edge = None;
                     self.expect_mid = false;
                     self.len = 0;
-                    // The gap is not a frame interval: time the next frames from the resumed stream.
                     self.last_frame_start = None;
                     self.last_frame_at = None;
                     self.interval_ema = None;
+                    self.measured_fps = fps_of(self.hint);
+                    self.status.measured_fps = None;
                 }
             } else {
                 self.status.signal = true;
@@ -539,6 +540,16 @@ impl Decoder {
                     self.measured_fps = value;
                     self.status.measured_fps = Some(value);
                 }
+            }
+        } else {
+            // The first frame has no previous start, so use its own duration. This also settles
+            // the rate immediately after a silence reset, before a second frame arrives.
+            let duration = self.total.saturating_sub(start) as f64;
+            if duration > 0.0 {
+                let fps = self.sample_rate / duration / self.speed;
+                self.interval_ema = Some(fps);
+                self.measured_fps = fps;
+                self.status.measured_fps = Some(fps);
             }
         }
         self.last_frame_start = Some(start);
