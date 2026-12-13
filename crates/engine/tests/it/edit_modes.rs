@@ -878,6 +878,42 @@ fn a_held_loop_pass_is_placed_on_the_playlist_it_was_recorded_on() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A held take goes back to the playlist it was recorded on even when Delete Unused Playlists has moved that
+/// playlist to another place among the track's playlists; when it deleted that playlist, the take is left out
+/// and nothing lands on the playlist kept.
+#[test]
+fn a_held_take_follows_its_playlist_when_unused_playlists_are_deleted() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-compacted-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let take = dir.join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    for keep_recorded in [true, false] {
+        let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+        run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+        // A second playlist, a copy of the first with its edit-locked clip, shown when the take is recorded.
+        run(&mut e, "track.playlist_duplicate", json!({"track": t.0}));
+        assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take.clone())], None).is_empty());
+        assert_eq!(e.locked_takes.held[0].playlist, 1);
+        if !keep_recorded {
+            run(&mut e, "track.playlist_select", json!({"track": t.0, "index": 0}));
+        }
+        run(&mut e, "track.playlist_delete_unused", json!({"track": t.0}));
+        let before = locks(&e, t);
+        let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+        let tr = e.session().track(t).unwrap();
+        assert_eq!(tr.playlists.len(), 1, "{keep_recorded}");
+        if keep_recorded {
+            assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
+            let got: Vec<_> = tr.playlists[0].clips.iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+            assert_eq!(got, [(0, 12_000, true), (12_000, 24_000, false), (36_000, 60_000, true)], "placed on its own playlist, now first");
+        } else {
+            assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(0), Some(1)), "{placed}");
+            assert_eq!(locks(&e, t), before, "its playlist is gone: nothing lands on the one kept");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Consolidate and Prepare DPE Tracks render a locked clip's material into the new clip, so they are refused
 /// with nothing changed rather than keep the clip whole under its own render.
 #[test]

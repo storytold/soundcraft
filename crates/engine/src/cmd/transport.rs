@@ -25,7 +25,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Place Held Takes",
             [],
             None,
-            "{} — places the held takes (transport.held_takes), each on the playlist it was recorded on, cutting the edit-locked clips they cover; the pieces stay edit-locked. One undo step. A take is placed whole or not at all. Returns how many clips were placed, and how many takes were left out because their track, playlist or file is no longer in the session",
+            "{} — places the held takes (transport.held_takes), each on the playlist it was recorded on, cutting the edit-locked clips they cover; the pieces stay edit-locked. One undo step. A take is placed whole or not at all; one whose playlist Delete Unused Playlists moved still goes to that playlist. Returns how many clips were placed (`placed`), how many takes were left out because their track, playlist or file is no longer in the session (`left_out`), and how many of the clips placed cut a locked clip (`cut`)",
             has_held_takes,
             place_held
         ),
@@ -88,8 +88,8 @@ fn place_held(e: &mut Engine, _: &Value) -> Result<Value> {
     if e.locked_takes.held.is_empty() {
         return Err(bad("transport.place_held_takes", "no take is held"));
     }
-    let (placed, left_out) = crate::io::place_held_takes(e);
-    Ok(json!({"placed": placed.len(), "left_out": left_out}))
+    let done = crate::io::place_held_takes(e);
+    Ok(json!({"placed": done.clips.len(), "left_out": done.left_out, "cut": done.cut}))
 }
 
 fn cur(e: &Engine) -> i64 {

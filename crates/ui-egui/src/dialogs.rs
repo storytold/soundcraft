@@ -45,8 +45,9 @@ pub enum Dialog {
     // Track › Delete: the tracks `track.delete` takes, their names when it opened, and the question that names them.
     DeleteTracks { tracks: Vec<TrackId>, names: Vec<String>, message: String },
     // The end of a record pass started from the window held takes that would change an edit-locked clip: place them?
-    // `held` is what was held when it opened: the question closes when that changes (another pass, Undo).
-    PlaceTakes { message: String, held: Vec<soundcraft_engine::io::HeldTake> },
+    // `held` is what was held when it opened, and `under` the edit-locked clips Place would cut then (id, start,
+    // end): the question closes when either changes (another pass, Undo, a clip locked under a take).
+    PlaceTakes { message: String, held: Vec<soundcraft_engine::io::HeldTake>, under: Vec<(ClipId, Samples, Samples)> },
     PathPrompt { cmd: String, title: String, path: String, key: String },
     Number { cmd: String, title: String, key: String, value: f64, suffix: String },
     TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
@@ -211,7 +212,9 @@ impl Dialogs {
     /// edit-locked clips. False when no take is held.
     pub fn open_place_takes(&mut self, e: &Engine) -> bool {
         let Some(message) = place_takes_message(&e.locked_takes) else { return false };
-        self.set(Dialog::PlaceTakes { message, held: e.locked_takes.held.clone() });
+        let held = e.locked_takes.held.clone();
+        let under = soundcraft_engine::io::edit_locked_under_held(e.session(), &held);
+        self.set(Dialog::PlaceTakes { message, held, under });
         true
     }
 
@@ -609,10 +612,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.dialogs.shown = false;
         return;
     };
-    // A Place Take question is about the takes it named. Another pass (from the control port, say) or Undo changed
-    // what is held: close it, so Place never places takes it did not describe.
-    if let Dialog::PlaceTakes { held, .. } = &d
-        && *held != app.engine.locked_takes.held
+    // A Place Take question is about the takes and the edit-locked clips it named. Another pass (from the control
+    // port, say) changed what is held, or Undo or a lock changed the edit-locked clips under a take: close it, so
+    // Place never places takes it did not describe or cuts a clip it did not name.
+    if let Dialog::PlaceTakes { held, under, .. } = &d
+        && (*held != app.engine.locked_takes.held
+            || *under != soundcraft_engine::io::edit_locked_under_held(app.engine.session(), &app.engine.locked_takes.held))
     {
         app.dialogs.shown = false;
         return;
@@ -1024,9 +1029,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             crate::import::start(app, params);
         } else {
             match run_then(app, &cmd, params) {
-                Ok(v) if cmd == "transport.place_held_takes" => {
-                    app.ui.status = crate::localized_format!("Placed {} clip(s); the edit-locked clip was cut around the take", v["placed"]);
-                }
+                Ok(v) if cmd == "transport.place_held_takes" => app.ui.status = placed_takes_status(&v),
                 Ok(v) if cmd == "file.export_clips" => {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
@@ -1045,6 +1048,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if keep {
         app.dialogs.open = Some(d);
     }
+}
+
+/// What the status line says after `transport.place_held_takes`: the clips placed, whether a locked clip was cut,
+/// and the takes left out because their track, playlist or file is gone.
+fn placed_takes_status(v: &Value) -> String {
+    let n = |key: &str| v[key].as_u64().unwrap_or(0);
+    let left_out = crate::localized_format!("{} take(s) not placed: their track, playlist or file is no longer in the session", n("left_out"));
+    if n("placed") == 0 {
+        return left_out;
+    }
+    let mut text = crate::localized_format!("Placed {} clip(s)", n("placed"));
+    if n("cut") > 0 {
+        text += crate::localization::text("; the edit-locked clip was cut around the take");
+    }
+    if n("left_out") > 0 {
+        text = format!("{text}; {left_out}");
+    }
+    text
 }
 
 /// The Place Take question; the command to run once Place is pressed. The keyboard focus starts on Place (`focus`,
@@ -1914,5 +1935,83 @@ mod tests {
         assert!(app.dialogs.open.is_none(), "the question closes");
         assert_eq!(clips(&app), before, "Place never placed the later take");
         assert_eq!(app.engine.locked_takes.held, later, "the later take is still held");
+    }
+
+    /// The Place Take question names every edit-locked clip Place would cut. When a clip under the held take
+    /// becomes edit-locked while the question is open (`clip.edit_lock` from the control port, or an Undo that
+    /// brings one back), the held takes are unchanged but Place would cut a clip the question did not name: the
+    /// question closes and nothing is placed. The take stays held for an intentional Place Held Takes.
+    #[test]
+    fn place_take_question_closes_when_another_clip_under_the_take_is_edit_locked() {
+        use soundcraft_engine::io::{MidiTakeEvent, add_midi_recording};
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
+        let note = |at| {
+            [
+                MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 },
+                MidiTakeEvent { at: at + 2_400, device: 0, status: 0x80, data1: 60, data2: 0 },
+            ]
+        };
+        add_midi_recording(&mut e, soundcraft_time::Range::new(0, 60_000), &note(12_000), &[], false);
+        add_midi_recording(&mut e, soundcraft_time::Range::new(60_000, 96_000), &note(70_000), &[], false);
+        let (a, b) = (e.session().tracks[0].clips()[0].id, e.session().tracks[0].clips()[1].id);
+        e.execute("clip.edit_lock", &json!({"clips": [a.0]})).unwrap();
+        assert!(add_midi_recording(&mut e, soundcraft_time::Range::new(48_000, 72_000), &note(50_000), &[], false).clips.is_empty());
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        let clips = |app: &SoundApp| app.engine.session().tracks[0].clips().iter().map(|c| (c.start, c.end(), c.edit_locked)).collect::<Vec<_>>();
+        assert!(app.dialogs.open_place_takes(&app.engine));
+        dialog_frame(&ctx, &mut app, vec![]);
+        let held = app.engine.locked_takes.held.clone();
+        app.run("clip.edit_lock", json!({"clips": [b.0]})).unwrap();
+        let before = clips(&app);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none(), "the question closes");
+        assert_eq!(clips(&app), before, "Place never cut the clip the question did not name");
+        assert_eq!(app.engine.locked_takes.held, held, "the take is still held");
+    }
+
+    /// After Place, the status line says how many clips were placed and how many takes were left out (their track,
+    /// playlist or file is gone), and claims a cut only when a placed take cut an edit-locked clip.
+    #[test]
+    fn place_take_status_reports_takes_left_out() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-place-status-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = |name: &str, frames: usize| {
+            let path = dir.join(name);
+            let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; frames]] };
+            std::fs::write(&path, craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+            path
+        };
+        for both_gone in [true, false] {
+            let ctx = egui::Context::default();
+            crate::fonts::install(&ctx, true);
+            let mut e = Engine::default();
+            let mut tracks = Vec::new();
+            for name in ["A", "B"] {
+                let id = e.execute("track.new", &json!({"name": name, "kind": "audio", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap();
+                let t = soundcraft_model::TrackId(id);
+                soundcraft_engine::io::add_recording(&mut e, 0, vec![(t, wav(&format!("Base_{name}.wav"), 96_000))], None);
+                let base = e.session().track(t).unwrap().clips()[0].id;
+                e.execute("clip.edit_lock", &json!({"clips": [base.0]})).unwrap();
+                tracks.push(t);
+            }
+            let takes = tracks.iter().zip(["A", "B"]).map(|(t, n)| (*t, wav(&format!("Take_{n}.wav"), 24_000))).collect();
+            assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, takes, None).is_empty());
+            e.session_mut().sources.retain(|s| s.name != "Take_B" && !(both_gone && s.name == "Take_A"));
+            let mut app = SoundApp::new(e, None, crate::Services::default());
+            assert!(app.dialogs.open_place_takes(&app.engine));
+            dialog_frame(&ctx, &mut app, vec![]);
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+            let status = app.ui.status.clone();
+            if both_gone {
+                assert!(status.contains("2 take(s) not placed") && !status.contains("cut"), "{status}");
+            } else {
+                assert!(status.contains("Placed 1 clip(s)") && status.contains("cut") && status.contains("1 take(s) not placed"), "{status}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

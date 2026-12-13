@@ -4,7 +4,7 @@
 //! the take replaces what it covers and the clip is cut around it, each piece keeping its lock and
 //! position. An edit lock keeps the clip's content: the take is only placed that way when the pass
 //! allows it ([`OverEditLocked`]); otherwise it is held off the timeline ([`HeldTake`]).
-use super::{Clip, Engine, Range, Session, TrackId};
+use super::{Clip, Engine, Range, Samples, Session, TrackId};
 use crate::edit;
 use soundcraft_model::{ClipContent, ClipId};
 
@@ -49,8 +49,8 @@ impl OverEditLocked {
 pub struct HeldTake {
     pub track: TrackId,
     /// The playlist the take was recorded on: its place among the track's playlists, and its name
-    /// then. A loop pass after the first makes a new playlist and shows it; the held pass still
-    /// goes back to its own.
+    /// then, by which it is found again when Delete Unused Playlists has moved it. A loop pass after
+    /// the first makes a new playlist and shows it; the held pass still goes back to its own.
     pub playlist: usize,
     pub playlist_name: String,
     /// Which take of the pass the clip is from: the clips of one take (one per file) are placed
@@ -137,45 +137,83 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
     ids
 }
 
-/// Whether held take `h` can still go where it was recorded: its track, the playlist it was
-/// recorded on (at the same place, with the same name), and its file are in the session.
-fn still_there(s: &Session, h: &HeldTake) -> bool {
-    let on_its_playlist = s.track(h.track).and_then(|t| t.playlists.get(h.playlist)).is_some_and(|p| p.name == h.playlist_name);
-    on_its_playlist && h.clip.source().is_none_or(|src| s.source(src).is_some())
+/// Where held take `h` can still go: the place among its track's playlists of the playlist it was
+/// recorded on, found by its name (a playlist has no other identity) at its old place or, when
+/// Delete Unused Playlists has moved it, at the one place that has that name. None when its track,
+/// that playlist or its file is no longer in the session.
+fn destination(s: &Session, h: &HeldTake) -> Option<usize> {
+    let t = s.track(h.track)?;
+    let at_its_place = t.playlists.get(h.playlist).is_some_and(|p| p.name == h.playlist_name);
+    let playlist = if at_its_place {
+        h.playlist
+    } else {
+        let mut named = t.playlists.iter().enumerate().filter(|(_, p)| p.name == h.playlist_name);
+        match (named.next(), named.next()) {
+            (Some((i, _)), None) => i,
+            _ => return None,
+        }
+    };
+    h.clip.source().is_none_or(|src| s.source(src).is_some()).then_some(playlist)
+}
+
+/// The edit-locked clips that placing the held takes would cut now, on the playlists they would go
+/// to, each once, as (id, start, end). The window compares what it asked about with this before it
+/// places them: Undo or a lock may change the clips under a take while the takes stay held.
+pub fn edit_locked_under_held(s: &Session, held: &[HeldTake]) -> Vec<(ClipId, Samples, Samples)> {
+    let mut under: Vec<(ClipId, Samples, Samples)> = Vec::new();
+    for h in held {
+        let Some(p) = destination(s, h).and_then(|i| s.track(h.track)?.playlists.get(i)) else { continue };
+        let r = h.clip.range();
+        for c in p.clips.iter().filter(|c| c.edit_locked && c.start < r.end && c.end() > r.start) {
+            if !under.iter().any(|u| u.0 == c.id) {
+                under.push((c.id, c.start, c.end()));
+            }
+        }
+    }
+    under.sort_unstable();
+    under
+}
+
+/// What [`place_held_takes`] did: the clips placed, how many takes were left out (their track,
+/// playlist or file is gone), and how many of the clips placed cut a locked clip.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PlacedHeldTakes {
+    pub clips: Vec<ClipId>,
+    pub left_out: usize,
+    pub cut: usize,
 }
 
 /// Place the takes held by the last record pass, each on the playlist it was recorded on, cutting
 /// the edit-locked clips they cover (the pieces stay edit-locked). A take is placed whole: one of
 /// whose clips has lost its track, its playlist or its file is left out, all its clips with it.
-/// Returns the clips placed and how many takes were left out; the takes are no longer held.
-pub fn place_held_takes(e: &mut Engine) -> (Vec<ClipId>, usize) {
+/// The takes are no longer held afterwards.
+pub fn place_held_takes(e: &mut Engine) -> PlacedHeldTakes {
     let held = std::mem::take(&mut e.locked_takes.held);
-    let mut placed = Vec::new();
-    let (mut left_out, mut cut) = (0, 0);
+    let mut out = PlacedHeldTakes::default();
     let s = e.session_mut();
     for take in held.chunk_by(|a, b| (a.take, a.track) == (b.take, b.track)) {
-        if !take.iter().all(|h| still_there(s, h)) {
-            left_out += 1;
+        let Some(playlists) = take.iter().map(|h| destination(s, h)).collect::<Option<Vec<usize>>>() else {
+            out.left_out += 1;
             continue;
-        }
-        for h in take {
+        };
+        for (h, playlist) in take.iter().zip(playlists) {
             let mut clip = h.clip.clone();
             clip.id = s.new_clip_id();
             let id = clip.id;
             // Placed on its own playlist, whichever one the track shows now.
             let shown = s.track(h.track).map_or(0, |t| t.active_playlist);
             if let Some(t) = s.track_mut(h.track) {
-                t.active_playlist = h.playlist;
+                t.active_playlist = playlist;
             }
             if edit::place_take(s, h.track, clip) {
-                cut += 1;
+                out.cut += 1;
             }
             if let Some(t) = s.track_mut(h.track) {
                 t.active_playlist = shown;
             }
-            placed.push(id);
+            out.clips.push(id);
         }
     }
-    e.locked_takes.cut += cut;
-    (placed, left_out)
+    e.locked_takes.cut += out.cut;
+    out
 }
