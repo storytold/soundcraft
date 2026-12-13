@@ -607,6 +607,8 @@ fn an_editor_picture_comes_only_from_the_plugin_asked_for() {
     assert!(replaced.contains("still loading"), "{replaced}");
     let same = side.capture(k, "clap:old").unwrap_err();
     assert!(!same.contains("still loading"), "the right plugin reaches its editor: {same}");
+    let built_in = side.capture((TrackId(2), 0), "gain").unwrap_err();
+    assert!(built_in.contains("no window"), "a built-in plugin never loads here: {built_in}");
 }
 
 #[test]
