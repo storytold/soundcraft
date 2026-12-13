@@ -103,6 +103,20 @@ const O_NONBLOCK: i32 = if cfg!(all(
     0
 };
 
+fn open_regular(path: &Path) -> Result<std::fs::File> {
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    // opened without waiting for a FIFO's writer (the type is checked on the opened handle, below)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    Ok(file)
+}
+
 /// [`read_file`] for a file that must lie inside `root` (a canonical folder): the file is opened
 /// once, and the bytes come from that handle only after the handle is shown to be the file the
 /// path resolves to inside `root`. A file swapped in for the path after a check by name is
@@ -112,15 +126,7 @@ pub(crate) fn read_file_inside(path: &Path, root: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
-    // opened without waiting for a FIFO's writer (the type is checked on the opened handle, below)
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
-    let mut file = options.open(path).map_err(err)?;
-    if !file.metadata().map_err(err)?.is_file() {
-        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
-    }
+    let mut file = open_regular(path)?;
     let key = canonical_path(path)?;
     #[cfg(unix)]
     {
@@ -212,6 +218,17 @@ pub(crate) fn session_bytes_text(name: &str, bytes: &[u8]) -> Result<String> {
 pub fn file_found(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     crate::file_access::check_read(path).is_ok() && path.is_file()
+}
+
+/// A Media Folder may be on a disconnected drive. Reject a known non-directory,
+/// checking the caller's read scope before inspecting the path.
+#[cfg(any(unix, windows))]
+fn check_media_folder(path: &Path) -> Result<()> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_dir()) {
+        return Err(EngineError::Io(format!("{} is not a directory", path.display())));
+    }
+    Ok(())
 }
 
 /// The file a path stored in the session file `session` refers to, or why it is not opened.
@@ -764,7 +781,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
                 && Path::new(&src.path).is_relative()
                 && let Some(f) = &from
             {
-                src.path = f.join(&src.path).to_string_lossy().into_owned();
+                let original = stored_path(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?;
+                src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
             }
             continue;
         }
@@ -1371,6 +1389,8 @@ pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>) -> Result<Value> 
 mod exclusive_tests {
     use super::*;
 
+    /// A fresh empty folder for one test; only the Unix link tests below use it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("soundcraft-io-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);

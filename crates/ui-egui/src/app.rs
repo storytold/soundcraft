@@ -31,6 +31,12 @@ impl SoundApp {
     /// Build an app around an engine and optional player, initialising UI, recording, autosave, control and
     /// synthetic-input state.
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
+        #[cfg(any(unix, windows))]
+        let engine = {
+            let mut engine = engine;
+            engine.defer_catalog = true;
+            engine
+        };
         SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,

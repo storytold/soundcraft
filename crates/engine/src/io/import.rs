@@ -95,7 +95,7 @@ fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: 
         name: stem.clone(),
         path: stored,
         channels: audio.buffer.num_channels(),
-        frames: audio.frames() as u64,
+        frames: soundcraft_mix::source_frames(&audio) as u64,
         sample_rate: s.sample_rate.hz(),
         format,
         media_identity: None,
@@ -137,15 +137,14 @@ pub struct DecodedImport {
 pub(crate) struct Link {
     /// Its full path.
     path: String,
-    /// What identifies the recording in it, and the digest of its bytes.
-    #[cfg(any(unix, windows))]
-    identity: Option<(soundcraft_model::MediaIdentity, [u8; 32])>,
+    /// Only recordings with an embedded identity in a Media Folder can be relocated.
+    identity: Option<soundcraft_model::MediaIdentity>,
+    digest: [u8; 32],
 }
 
 impl Link {
     /// Why a session couldn't open the file again ([`stored_path`]).
     pub(crate) fn refusal(&self, session: Option<&str>) -> Option<String> {
-        #[cfg(any(unix, windows))]
         if self.identity.is_some() {
             return None;
         }
@@ -156,7 +155,7 @@ impl Link {
 impl DecodedImport {
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
-        self.audio.frames()
+        soundcraft_mix::source_frames(&self.audio)
     }
 }
 
@@ -175,20 +174,22 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
 pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) -> Result<DecodedImport> {
     let full = std::path::absolute(path).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     let stored = full.to_str().ok_or_else(|| EngineError::Io(format!("{path}: its name isn't valid Unicode")))?.to_owned();
-    let Some(identity) = super::managed::identify(&full, folders) else {
-        return Ok(DecodedImport { link: Some(Link { path: stored, identity: None }), ..decode_import(path, rate)? });
-    };
-    let loaded = super::managed::load(&full, &identity, None, rate)?;
+    crate::file_access::check_read(&full).map_err(EngineError::Io)?;
+    if stored_path(&stored, &full).as_deref() != Ok(full.as_path()) {
+        return Err(EngineError::Io(format!("{path}: the session cannot preserve this linked path")));
+    }
+    let identity = super::managed::identify(&full, folders);
+    let loaded = super::managed::load(&full, identity.as_ref(), None, rate, false)?;
     Ok(DecodedImport {
         key: file_key(&full),
         rate,
         metadata: loaded.metadata,
         audio: loaded.audio,
-        link: Some(Link { path: stored, identity: Some((identity, loaded.digest)) }),
+        link: Some(Link { path: stored, identity, digest: loaded.digest }),
     })
 }
 
-fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64) {
+pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64) {
     (FileFormat::of(info), info.bwf.as_ref().map_or(0, |b| stamp_at_rate(b.time_reference, info.sample_rate, rate)))
 }
 
@@ -219,11 +220,8 @@ pub(crate) fn place_decoded(e: &mut Engine, name: &str, d: DecodedImport, path: 
         src.unsaved = false;
         src.reference.external = true;
         src.reference.location = Some(Ok(PathBuf::from(&link.path)));
-        #[cfg(any(unix, windows))]
-        if let Some((identity, digest)) = link.identity {
-            src.media_identity = Some(identity);
-            src.reference.digest = Some(digest);
-        }
+        src.media_identity = link.identity;
+        src.reference.digest = Some(link.digest);
     }
     Ok(placed)
 }

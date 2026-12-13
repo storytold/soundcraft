@@ -76,14 +76,14 @@ pub(super) fn load(finder: &mut Finder, src: &mut Source, rate: u32) -> Option<A
 fn find(finder: &mut Finder, src: &Source, rate: u32) -> Result<(PathBuf, [u8; 32], Arc<SourceAudio>)> {
     let identity = src.media_identity.as_ref().ok_or_else(|| bad("not a recording"))?;
     let path = PathBuf::from(&src.path);
-    match load_source(src, identity, &path, rate) {
+    match load_source(src, &path, rate, false) {
         Ok(direct) => {
             finder.agrees(identity, &path, direct.digest)?;
             Ok((path, direct.digest, direct.audio))
         }
         Err(why) if !finder.enabled() => Err(why),
         Err(why) => {
-            let found = finder.find(identity, None).and_then(|(path, _)| Ok((load_source(src, identity, &path, rate)?, path)));
+            let found = finder.find(identity, None).and_then(|(path, _)| Ok((load_source(src, &path, rate, false)?, path)));
             let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
             Ok((path, loaded.digest, loaded.audio))
         }

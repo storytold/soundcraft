@@ -6,6 +6,7 @@
 //! [`Refresh`] searches them: opening a session looks identified audio up in what the last search
 //! found, and only when it isn't where the session saved it.
 
+mod verified;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -16,7 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use soundcraft_model::{FileFormat, MediaIdentity, Session, Source, SourceAudio, SourceId};
 
-use super::import::{MAX_IMPORT_SAMPLES, at_rate, stamp_at_rate};
+use super::import::{MAX_IMPORT_SAMPLES, at_rate};
 use crate::{Engine, EngineError, Result, file_access};
 
 /// This computer's Media Folders. Off by default: nothing is searched until it is turned on.
@@ -40,7 +41,7 @@ impl Settings {
             if !folder.is_absolute() || folder.components().any(|p| p == Component::ParentDir) {
                 return Err(error(format!("{}: a Media Folder needs a full path", folder.display())));
             }
-            file_access::check_read(folder).map_err(error)?;
+            super::check_media_folder(folder)?;
         }
         if self.preferred.as_ref().is_some_and(|p| !self.folders.contains(p)) {
             return Err(error("the preferred folder must be one of the Media Folders"));
@@ -102,13 +103,14 @@ pub(crate) fn identify(path: &Path, settings: &Settings) -> Option<MediaIdentity
 pub(crate) struct Finder {
     settings: Settings,
     index: Option<PathBuf>,
-    busy: bool,
     catalog: Option<std::result::Result<Catalog, String>>,
 }
 
 impl Finder {
     pub(crate) fn new(e: &Engine) -> Self {
-        Self { settings: e.media_catalog.clone(), index: e.catalog_index.clone(), busy: e.catalog_busy, catalog: None }
+        let mut settings = e.media_catalog.clone();
+        settings.enabled &= !e.defer_catalog;
+        Self { settings, index: e.catalog_index.clone(), catalog: None }
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -146,9 +148,6 @@ impl Finder {
 
     /// The audio files of the recording in the Media Folders.
     fn candidates(&mut self, identity: &MediaIdentity) -> Result<Vec<Candidate>> {
-        if self.busy {
-            return Err(error("the Media Folders are being searched"));
-        }
         let (settings, index) = (&self.settings, self.index.as_deref());
         let catalog = self.catalog.get_or_insert_with(|| {
             let open = || -> Result<Catalog> {
@@ -202,51 +201,96 @@ pub(crate) struct Loaded {
     pub metadata: (FileFormat, u64),
 }
 
-/// The recording `identity` names, read from `path` at `rate`. An error when the file there is
-/// another recording, or (with `expected`) other bytes.
-pub(crate) fn load(path: &Path, identity: &MediaIdentity, expected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
+/// Verify and decode from one handle. A linked file always has a digest after import,
+/// even when there is no embedded identity to check or look up in the catalog.
+pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
-    let bytes = super::read_file(path)?;
-    let digest = *blake3::hash(&bytes).as_bytes();
+    file_access::check_read(path).map_err(error)?;
+    let (verified, digest) = verified::Verified::new(super::open_regular(path)?).map_err(|e| fail(&e))?;
+    if expected.is_some_and(|d| d != digest) {
+        return Err(fail(&"its audio changed since the session was saved"));
+    }
+    let bytes = Arc::new(verified);
+    let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
     let (audio, metadata) = match identity {
-        MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. } => {
-            let file = mxf::open(&bytes[..]).map_err(|e| fail(&e))?;
+        Some(MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. }) => {
+            let file = mxf::open(&bytes).map_err(|e| fail(&e))?;
             let track = file
                 .op_atom_track_by_package(file_package_umid, TrackKind::Sound)
                 .filter(|t| mxf_track_id.is_none_or(|id| id == t.track_id))
                 .ok_or_else(|| fail(&other))?;
             let sound = track.sound.as_ref().ok_or_else(|| fail(&"no audio"))?;
             let r = sound.sample_rate;
-            let whole = (r.den > 0 && r.num > 0 && r.num % r.den == 0).then(|| u32::try_from(r.num / r.den).ok()).flatten();
-            let (SoundFormat::Pcm, Some(sample_rate)) = (track.sound_format, whole) else {
+            let integral_rate = (r.den > 0 && r.num > 0 && r.num % r.den == 0).then(|| u32::try_from(r.num / r.den).ok()).flatten();
+            let (SoundFormat::Pcm, Some(sample_rate)) = (track.sound_format, integral_rate) else {
                 return Err(fail(&"only PCM audio at a whole sample rate can be linked"));
             };
             let frames = usize::try_from(track.stored_sample_frames()).map_err(|e| fail(&e))?;
+            if !whole && rate == sample_rate && frames as u64 >= threshold && frames > 0 {
+                // op_atom_track_by_package requires exactly one mono sound track.
+                let audio = soundcraft_mix::open_streamed_mono(path, rate, frames as u64, move |start, len| {
+                    file.read_pcm(&bytes, 0, start, len).map_err(|e| e.to_string())?.pop().ok_or_else(|| "missing mono audio".to_string())
+                })
+                .map_err(|e| fail(&e))?;
+                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0) });
+            }
             if frames == 0 || frames.saturating_mul(usize::try_from(sound.channels).unwrap_or(usize::MAX)) > MAX_IMPORT_SAMPLES {
                 return Err(fail(&"file is empty or too large to load"));
             }
-            let channels = file.read_pcm(&bytes[..], 0, 0, frames).map_err(|e| fail(&e))?;
+            let channels = file.read_pcm(&bytes, 0, 0, frames).map_err(|e| fail(&e))?;
             (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0))
         }
-        MediaIdentity::BroadcastWave(id) => {
-            let (info, audio) = craft_audio::decode(&bytes, None).map_err(|e| fail(&e))?;
-            let bwf = info.bwf.as_ref().filter(|b| b.umid.as_deref() == Some(id)).ok_or_else(|| fail(&other))?;
-            (audio, (FileFormat::Wav, stamp_at_rate(bwf.time_reference, info.sample_rate, rate)))
+        Some(MediaIdentity::BroadcastWave(_)) | None => {
+            let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+            let mut dec = craft_audio::Decoder::open(bytes.clone(), ext.as_deref(), &Default::default()).map_err(|e| fail(&e))?;
+            let info = dec.info();
+            if let Some(MediaIdentity::BroadcastWave(id)) = identity
+                && info.bwf.as_ref().and_then(|b| b.umid.as_deref()) != Some(id)
+            {
+                return Err(fail(&other));
+            }
+            let metadata = super::import::metadata(info, rate);
+            let samples = info.frames.saturating_mul(u64::from(info.channels));
+            if !whole
+                && info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
+                && info.sample_rate == rate
+                && samples >= threshold
+                && dec.length_known()
+                && matches!(info.container, craft_audio::Container::Wav | craft_audio::Container::Aiff)
+                && info.codec == craft_audio::CodecId::Pcm
+            {
+                let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec)
+                    .map_err(|e| fail(&e))?
+                    .ok_or_else(|| fail(&"cannot stream recording"))?;
+                return Ok(Loaded { audio, digest, metadata });
+            }
+            let mut audio = craft_audio::AudioBuffer { sample_rate: info.sample_rate, channels: vec![Vec::new(); usize::from(info.channels)] };
+            while let Some(block) = dec.next_block().map_err(|e| fail(&e))? {
+                if block.num_channels() != audio.num_channels()
+                    || audio.frames().saturating_add(block.frames()).saturating_mul(audio.channels.len()) > MAX_IMPORT_SAMPLES
+                {
+                    return Err(fail(&"invalid channel count or file too large to load"));
+                }
+                for (out, samples) in audio.channels.iter_mut().zip(block.channels) {
+                    out.extend(samples);
+                }
+            }
+            (audio, metadata)
         }
     };
-    if expected.is_some_and(|d| d != digest) {
-        return Err(fail(&"its audio changed since the session was saved"));
-    }
     let audio = at_rate(audio, rate, MAX_IMPORT_SAMPLES).map_err(|e| fail(&e.message("too large to load")))?;
+    if audio.frames() == 0 {
+        return Err(fail(&"no audio"));
+    }
     Ok(Loaded { audio: Arc::new(SourceAudio::new(audio)), digest, metadata })
 }
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the
 /// one the session used.
-pub(crate) fn load_source(src: &Source, identity: &MediaIdentity, path: &Path, rate: u32) -> Result<Loaded> {
-    let loaded = load(path, identity, src.reference.digest, rate)?;
-    let same_length = src.sample_rate != rate || loaded.audio.frames() as u64 == src.frames;
+pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, whole: bool) -> Result<Loaded> {
+    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, whole)?;
+    let same_length = src.sample_rate != rate || soundcraft_mix::source_frames(&loaded.audio) as u64 == src.frames;
     if !same_length || loaded.audio.buffer.num_channels() != src.channels {
         return Err(error(format!("{}: its length or channels differ from the session's", path.display())));
     }
@@ -269,6 +313,8 @@ pub struct Refresh {
     index: Option<PathBuf>,
     rate: u32,
     missing: Vec<Source>,
+    samples: std::collections::HashSet<SourceId>,
+    roots: Option<Arc<file_access::AutomationRoots>>,
 }
 
 /// What a [`Refresh`] found.
@@ -290,26 +336,59 @@ impl Refresh {
         e.media_catalog.validate()?;
         let s = e.session();
         let missing = s.sources.iter().filter(|src| src.media_identity.is_some() && !s.pool.contains(src.id)).cloned().collect();
-        Ok(Self { settings: e.media_catalog.clone(), index: e.catalog_index.clone(), rate: s.sample_rate.hz(), missing })
+        // apply() also restores audio in saved and historical sessions. Undo can bring a
+        // cleared Sampler back, and the instrument needs the full buffer.
+        let samples = [s, e.saved.as_ref()]
+            .into_iter()
+            .chain(e.undo.iter().chain(&e.redo).map(|entry| entry.doc.as_ref()))
+            .flat_map(|doc| doc.tracks.iter())
+            .filter_map(|t| t.instrument.as_ref()?.sample)
+            .collect();
+        Ok(Self {
+            settings: e.media_catalog.clone(),
+            index: e.catalog_index.clone(),
+            rate: s.sample_rate.hz(),
+            missing,
+            samples,
+            roots: file_access::current(),
+        })
     }
 
     /// Runs it. `cancelled` is asked often; an ended search changes nothing.
-    pub fn run(self, mut cancelled: impl FnMut() -> bool) -> Result<Refreshed> {
+    pub fn run(self, cancelled: impl FnMut() -> bool) -> Result<Refreshed> {
+        let roots = self.roots.clone();
+        file_access::confine(roots.as_ref(), || self.scan(cancelled))
+    }
+
+    fn scan(self, mut cancelled: impl FnMut() -> bool) -> Result<Refreshed> {
         let (mut catalog, _) = open_catalog(self.index.as_deref())?;
         let report = catalog.scan(&self.settings.folders, ScanMode::Incremental, &mut cancelled).map_err(error)?;
         let files = catalog.inventory().map_err(error)?;
         let files = files.into_iter().map(|(_, path, m)| MediaFile { path, audio: m.kind == MediaKind::Audio, codec: m.codec }).collect();
-        let mut finder = Finder { settings: self.settings, index: self.index, busy: false, catalog: Some(Ok(catalog)) };
+        let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)) };
         let mut found = Vec::new();
+        let mut cache = HashMap::new();
         for src in self.missing {
             if cancelled() {
                 return Err(error(craft_media_catalog::Error::Cancelled));
             }
             let Some(identity) = &src.media_identity else { continue };
-            let loaded = finder
-                .find(identity, src.reference.digest)
-                .and_then(|(path, _)| load_source(&src, identity, &path, self.rate).map(|l| (path, l.digest, l.audio)))
-                .map_err(|err| err.to_string());
+            // The lookup and decode depend on the package and observed track, not the source id or old path.
+            let recording = match identity {
+                MediaIdentity::BroadcastWave(id) => (Some(id.identifier), id.source_pack, None),
+                MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. } => (None, *file_package_umid, *mxf_track_id),
+            };
+            let whole = self.samples.contains(&src.id);
+            let key = (recording, src.reference.digest, src.sample_rate, src.frames, src.channels, whole);
+            let loaded = cache
+                .entry(key)
+                .or_insert_with(|| {
+                    finder
+                        .find(identity, src.reference.digest)
+                        .and_then(|(path, _)| load_source(&src, &path, self.rate, whole).map(|l| (path, l.digest, l.audio)))
+                        .map_err(|err| err.to_string())
+                })
+                .clone();
             found.push((src, loaded));
         }
         Ok(Refreshed {
@@ -336,27 +415,35 @@ impl Refreshed {
                         && !s.pool.contains(now.id)
                         && now.media_identity == src.media_identity
                         && now.reference.digest == src.reference.digest
-                        && (now.frames, now.channels) == (src.frames, src.channels)
+                        && (now.sample_rate, now.frames, now.channels) == (src.sample_rate, src.frames, src.channels)
                 })
                 .map(|(_, loaded)| *loaded)
         };
         let s = e.session();
         let online = s.sources.iter().filter(|src| waiting(s, src).is_some_and(|l| l.is_ok())).map(|src| src.id).collect();
-        if s.sources.iter().any(|src| waiting(s, src).is_some()) {
+        if !found.is_empty() {
             // Undo and Redo hold the session as it was, with the recording still missing: they get it too.
-            e.update_media(|s| {
-                for i in 0..s.sources.len() {
-                    let Some((id, loaded)) = s.sources.get(i).and_then(|src| Some((src.id, waiting(s, src)?))) else { continue };
-                    if let Ok((_, _, audio)) = loaded {
-                        s.pool.insert(id, Arc::clone(audio));
+            e.update_media(
+                |s| s.sources.iter().any(|src| waiting(s, src).is_some()),
+                |s| {
+                    for i in 0..s.sources.len() {
+                        let Some((id, loaded)) = s.sources.get(i).and_then(|src| Some((src.id, waiting(s, src)?))) else { continue };
+                        if let Ok((_, _, audio)) = loaded {
+                            s.pool.insert(id, Arc::clone(audio));
+                        }
+                        if let Some(src) = s.sources.get_mut(i) {
+                            // A deferred Import Session Data can bring a donor at a different rate.
+                            // Use the decoded dimensions just as the synchronous importer does.
+                            if let Ok((_, digest, audio)) = loaded {
+                                src.reference.digest.get_or_insert(*digest);
+                                src.sample_rate = self.rate;
+                                src.frames = soundcraft_mix::source_frames(audio) as u64;
+                            }
+                            src.reference.location = Some(loaded.as_ref().map(|(path, ..)| path.clone()).map_err(Clone::clone));
+                        }
                     }
-                    if let Some(src) = s.sources.get_mut(i) {
-                        src.reference.location = Some(loaded.as_ref().map(|(path, ..)| path.clone()).map_err(Clone::clone));
-                        // An AAF's recording that was never found has no digest to check it by yet.
-                        src.reference.digest = src.reference.digest.or(loaded.as_ref().ok().map(|(_, digest, _)| *digest));
-                    }
-                }
-            });
+                },
+            );
         }
         online
     }

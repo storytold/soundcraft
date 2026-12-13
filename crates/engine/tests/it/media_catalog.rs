@@ -179,6 +179,61 @@ fn a_moved_wave_is_found_and_the_file_at_its_old_path_is_not_taken_for_it() {
 }
 
 #[test]
+fn an_ordinary_link_rejects_a_different_take_at_the_saved_path() {
+    let (_tmp, dir) = scratch();
+    let path = dir.join("take.wav");
+    let media = folder(&dir, "Media");
+    let session = dir.join("mix.scraft");
+    let original = wave(None, 0.375);
+    fs::write(&path, &original).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    link(&mut e, &path);
+    run(&mut e, "session.save", json!({"path": session}));
+
+    let mut opened = engine(&dir, &[&media]);
+    assert_eq!(run(&mut opened, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(render(&opened), render(&e));
+    assert!(opened.session().sources[0].media_identity.is_none());
+
+    // Even an exact copy in a Media Folder cannot authorize relocating an unidentified link.
+    fs::write(media.join("take.wav"), &original).unwrap();
+    fs::write(&path, wave(None, -0.5)).unwrap();
+    let mut changed = engine(&dir, &[&media]);
+    let missing = run(&mut changed, "session.open", json!({"path": session}))["missing"].to_string();
+    assert!(missing.contains("take.wav") && missing.contains("changed"), "{missing}");
+    assert!(!online(&changed));
+    assert!(location(&changed.session().sources[0]).is_err());
+    run(&mut changed, "session.save", json!({}));
+    assert!(!dir.join("Audio Files").exists());
+    assert!(!dir.join("index.sqlite").exists());
+    assert_eq!(fs::read(&path).unwrap(), wave(None, -0.5));
+    fs::write(&path, original).unwrap();
+    assert_eq!(run(&mut changed, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(render(&changed), render(&e));
+}
+
+#[test]
+fn an_old_link_without_a_digest_does_not_validate_another_link_at_the_same_path() {
+    let (_tmp, dir) = scratch();
+    let path = dir.join("take.wav");
+    let session = dir.join("mix.scraft");
+    fs::write(&path, wave(Some([5; 16]), 0.25)).unwrap();
+    let mut e = Engine::default();
+    link(&mut e, &path);
+    link(&mut e, &path);
+    assert!(e.session().sources[1].media_identity.is_none(), "outside Media Folders");
+    e.session_mut().sources[0].reference.digest = None;
+    run(&mut e, "session.save", json!({"path": session}));
+    fs::write(&path, wave(Some([5; 16]), -0.5)).unwrap();
+    let mut opened = Engine::default();
+    let result = run(&mut opened, "session.open", json!({"path": session}));
+    let s = opened.session();
+    assert!(s.pool.contains(s.sources[0].id), "a legacy link still opens by path");
+    assert!(!s.pool.contains(s.sources[1].id), "cached path-only audio must not satisfy a verified link");
+    assert_eq!(result["missing"].as_array().unwrap().len(), 1);
+}
+
+#[test]
 fn a_linked_file_stays_where_it_is_when_its_session_is_saved_copied_or_imported() {
     let (_tmp, dir) = scratch();
     let path = dir.join("external.wav");
@@ -239,8 +294,137 @@ fn media_folders_are_checked_before_they_are_used() {
     let (_tmp, dir) = scratch();
     let mut e = Engine::default();
     assert!(e.execute("media.refresh", &json!({})).is_err(), "off until it is turned on");
+    let file = dir.join("regular");
+    fs::write(&file, b"not a folder").unwrap();
+    let offline = dir.join("disconnected");
+    run(&mut e, "media.configure", json!({"folders":[offline]}));
+    assert!(e.execute("media.configure", &json!({"enabled":true,"folders":[dir,file]})).is_err());
+    assert_eq!(e.media_catalog.folders, vec![offline]);
     for bad in [json!({"enabled": true, "folders": ["relative"]}), json!({"enabled": true, "folders": [dir], "preferred": dir.join("elsewhere")})] {
         assert!(e.execute("media.configure", &bad).is_err(), "{bad}");
         assert!(!e.media_catalog.enabled);
     }
+}
+
+#[test]
+fn refresh_shares_equivalent_sources_and_restores_cleared_audio_on_undo() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let path = media.join("take.wav");
+    let bytes = wave(Some([3; 16]), 0.25);
+    fs::write(&path, &bytes).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    link(&mut e, &path);
+    link(&mut e, &path);
+    let session = dir.join("Song.scraft");
+    run(&mut e, "session.save", json!({"path":session}));
+    fs::remove_file(&path).unwrap();
+    run(&mut e, "session.open", json!({"path":session}));
+    assert!(!online(&e));
+    fs::write(&path, &bytes).unwrap();
+    let result = Refresh::new(&e).unwrap().run(|| false).unwrap();
+    let ids: Vec<_> = e.session().sources.iter().map(|s| s.id).collect();
+    run(&mut e, "clip.clear", json!({"sources":ids,"with_clips":true}));
+    assert!(result.apply(&mut e).is_empty());
+    assert!(e.session().sources.is_empty());
+    run(&mut e, "edit.undo", json!({}));
+    assert!(online(&e));
+    let pool = &e.session().pool;
+    assert!(std::sync::Arc::ptr_eq(pool.get(ids[0]).unwrap(), pool.get(ids[1]).unwrap()));
+    assert!(!e.is_dirty());
+}
+
+#[test]
+fn a_worker_keeps_the_callers_folder_scope() {
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    fs::write(media.join("take.wav"), wave(Some([1; 16]), 0.25)).unwrap();
+    let e = engine(&dir, &[&media]);
+    let roots = AutomationRoots::new(&[&media], &[]).unwrap().unwrap();
+    let refresh = confine(Some(&roots), || Refresh::new(&e)).unwrap();
+    let result = std::thread::spawn(move || refresh.run(|| false)).join().unwrap().unwrap();
+    assert_eq!(result.files.len(), 1);
+    assert!(!dir.join("index.sqlite").exists(), "confined scans use an in-memory index");
+}
+
+#[cfg(unix)]
+#[test]
+fn linking_refuses_a_path_that_would_reopen_a_different_file() {
+    let (_tmp, dir) = scratch();
+    let selected = dir.join(r"audio\take.wav");
+    fs::write(&selected, wave(None, 0.5)).unwrap();
+    fs::write(folder(&dir, "audio").join("take.wav"), wave(None, -0.5)).unwrap();
+    let mut e = Engine::default();
+    assert!(e.execute("file.import_audio", &json!({"path":selected,"link":true})).is_err());
+    assert!(e.session().sources.is_empty());
+}
+
+#[test]
+fn save_as_from_a_relative_session_keeps_the_original_link() {
+    let temp = tempfile::tempdir_in(".").unwrap();
+    let old = Path::new(temp.path().file_name().unwrap()).join("Old");
+    fs::create_dir(&old).unwrap();
+    let take = old.join("take.wav");
+    fs::write(&take, wave(None, 0.25)).unwrap();
+    let mut e = Engine::default();
+    link(&mut e, &take);
+    e.session_mut().sources[0].path = "take.wav".into();
+    e.session_mut().folder = Some(old.clone());
+    let song = old.join("Mix.scraft");
+    run(&mut e, "session.save", json!({"path":song}));
+    run(&mut e, "session.open", json!({"path":song}));
+    assert_eq!(e.session().sources[0].path, "take.wav");
+    let new = temp.path().join("New/Mix.scraft");
+    run(&mut e, "session.save", json!({"path":new}));
+    run(&mut e, "session.open", json!({"path":new}));
+    assert!(online(&e));
+    assert_eq!(Path::new(&e.session().sources[0].path).canonicalize().unwrap(), take.canonicalize().unwrap());
+}
+
+#[test]
+fn an_empty_identified_wave_cannot_place_a_clip() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let path = media.join("empty.wav");
+    let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([6; 16])));
+    let bytes = encode(&AudioBuffer { sample_rate: 48000, channels: vec![vec![]] }, &opts).unwrap();
+    fs::write(&path, bytes).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    assert!(e.execute("file.import_audio", &json!({"path":path,"link":true})).is_err());
+    assert!(e.session().sources.is_empty());
+}
+
+#[test]
+fn deferred_import_uses_the_destination_rate_through_save_and_reopen() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let file = media.join("take.wav");
+    let donor = dir.join("Donor.scraft");
+    let mix = dir.join("Mix.scraft");
+    fs::write(&file, wave(Some([6; 16]), 0.25)).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    link(&mut e, &file);
+    run(&mut e, "session.save", json!({"path":donor}));
+    fs::rename(file, media.join("moved.wav")).unwrap();
+    e.defer_catalog = true;
+    run(&mut e, "session.new", json!({"sample_rate":96000}));
+    run(&mut e, "file.import_session_data", json!({"path":donor}));
+    assert!(!online(&e));
+    run(&mut e, "media.refresh", json!({}));
+    let check = |e: &Engine| {
+        let src = &e.session().sources[0];
+        let audio = e.session().pool.get(src.id).unwrap();
+        assert_eq!(src.sample_rate, 96_000);
+        assert_eq!(src.frames, soundcraft_mix::source_frames(audio) as u64);
+        assert_eq!(src.frames, 8000);
+    };
+    check(&e);
+    assert!(e.undo());
+    assert!(e.redo());
+    check(&e);
+    run(&mut e, "session.save", json!({"path":mix}));
+    run(&mut e, "session.open", json!({"path":mix}));
+    run(&mut e, "media.refresh", json!({}));
+    check(&e);
 }
