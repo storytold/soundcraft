@@ -30,6 +30,14 @@ pub fn strip_width(narrow: bool) -> f32 {
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    // The Edit window's status line is not on screen here, so a status (a warning or an error) shows here too.
+    if !app.ui.status.is_empty() {
+        let fill = Tokens::current().toolbar_bg;
+        egui::Panel::bottom("mix_status").exact_size(22.0).frame(egui::Frame::NONE.fill(fill)).show(ui, |ui| {
+            let r = ui.max_rect();
+            crate::edit_window::status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), app.ui.status.clone());
+        });
+    }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
 }
 

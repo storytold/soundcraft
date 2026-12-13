@@ -132,6 +132,7 @@ impl SoundApp {
             #[cfg(test)]
             editor_poll_fixture: None,
             frame_ms: 0.0,
+            status_blank: false,
             last_frame: None,
             last_meter_poll: f64::NEG_INFINITY,
             last_meter_block: f64::NEG_INFINITY,
@@ -384,6 +385,11 @@ impl SoundApp {
         self.sample_drop_targets.clear();
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
+        }
+        // The same status said again is left out of the live regions for one frame, so they change.
+        self.status_blank = std::mem::take(&mut self.ui.status_repeat);
+        if self.status_blank {
+            ctx.request_repaint();
         }
         // With the Mix window in its own native window, the main window keeps Edit.
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {

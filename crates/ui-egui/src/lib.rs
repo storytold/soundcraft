@@ -593,6 +593,8 @@ pub struct SoundApp {
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
     pub frame_ms: f32,
+    /// This frame leaves every status line's live region empty, after the same message was said again.
+    pub(crate) status_blank: bool,
     last_frame: Option<f64>,
     last_meter_poll: f64,
     /// When a meter take last brought new audio blocks (uptime, seconds).
