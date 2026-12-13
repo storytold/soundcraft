@@ -114,16 +114,18 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let tracks = if s.tracks.len() == 1 { crate::localized_format!("1 track") } else { crate::localized_format!("{n} tracks", n = s.tracks.len()) };
     let mut left = crate::localized_format!("{} · {} Hz · {} · {} · {}", s.name, s.sample_rate.hz(), depth, tracks, app.ui.status);
     soundcraft_model::truncate_chars(&mut left, 4 * soundcraft_model::MAX_NAME_CHARS);
-    let galley = status_galley(ui, &left, f32::INFINITY, 1);
-    status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), galley);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
-    ui.painter().text(
+    let right = ui.painter().text(
         pos2(r.max.x - 10.0, r.center().y),
         Align2::RIGHT_CENTER,
         if app.frame_ms < 50.0 { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms) } else { undo },
         regular(11.0),
         t.text_dim,
     );
+    // The status gets the room left of the Undo text, and is cut short with an ellipsis past it.
+    let room = (right.min.x - 16.0 - (r.min.x + 10.0)).max(40.0);
+    let galley = status_galley(ui, &left, room, 1);
+    status_line(app, ui, pos2(r.min.x + 10.0, r.center().y), galley);
 }
 
 /// `text`, which ends with the status, laid out for a status line: on one paragraph (a line break
