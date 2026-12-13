@@ -133,7 +133,7 @@ fn recording_harness() -> (Harness<'static, SoundApp>, u64, u64) {
     (h, synth, vox)
 }
 
-/// Record as in Pro Tools: the Record button arms the transport, Play starts the pass.
+/// Record in two steps: the Record button arms the transport, Play starts the pass.
 fn record(h: &mut Harness<'_, SoundApp>) {
     h.get_by_label("transport.record_ready").click();
     h.run_steps(3);
