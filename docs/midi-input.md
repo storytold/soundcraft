@@ -76,8 +76,10 @@ clip with what its input received: notes with their velocities, controllers, pit
 program changes. During the pass, a MIDI or instrument track put in record starts recording at
 that moment, and one taken out of record ends its take there (a key still held then ends
 there). A key already held when a track is put in record is recorded from that moment only
-when the track was playing it then (input monitoring on); otherwise the track was not sounding
-it (taking a track out of record ends the notes it plays), and it is not recorded. Each such part is a clip of its own, and the pass stays one undo step. In a loop pass
+when the track was playing it then (input monitoring on, and its MIDI input took the key from when it was pressed);
+otherwise the track was not sounding it (taking a track out of record ends the notes it plays, and an input that
+does not take a key ends it or never plays it), and it is not recorded. Taking a track out of record and putting it
+back within one screen refresh does not end its notes: the audio engine never heard the track out of record. Each such part is a clip of its own, and the pass stays one undo step. In a loop pass
 every part covers the loop, so the parts of one track are one clip with what each part recorded. Changing a recording track's MIDI input during the pass
 ends its take at that moment (the transport plays on); it records again once taken out of record
 and put back. Audio tracks keep their record enable and input until the pass stops: the R button
