@@ -7,8 +7,19 @@
 //! The Windows package manager's validation starts installed programs without a desktop, so it
 //! rejected every SoundCraft version since 0.11 as an executable error.
 //!
-//! Now the reason also goes to an error dialog, as FilmCraft does since 0.14.0. The dialog keeps
-//! the process alive until it is dismissed; the exit code afterwards is still the error's.
+//! Now the reason also goes to an error dialog, as FilmCraft does since 0.14.0. The app waits for
+//! the dialog to be closed, but only for two minutes (`DIALOG_WAIT`): with no interactive desktop the
+//! dialog can't be seen or closed, and the app must still exit. The exit code is the error's
+//! either way, so the caller sees the failure.
+
+#[cfg(any(not(target_os = "macos"), test))]
+use std::time::Duration;
+
+/// How long the app waits for the error dialog to be closed before it exits anyway. Long enough to
+/// read the dialog on a desktop; without one (a service, a scheduled task, an installer's check)
+/// nobody can close it, and the app must not wait forever. The log keeps the reason.
+#[cfg(not(target_os = "macos"))]
+const DIALOG_WAIT: Duration = Duration::from_secs(120);
 
 /// What the dialog and the log say. Any error `run_native` returns lands here. One from the app's
 /// own start-up (`AppCreation`, e.g. a `--control` file it can't write) says only that it couldn't
@@ -26,8 +37,8 @@ pub(crate) fn message(error: &eframe::Error) -> String {
     }
 }
 
-/// Logs the failure and shows it in a dialog, which stays until the user closes it, in the
-/// interface language the user chose (`language`, from the saved settings, which are read before
+/// Logs the failure and shows it in a dialog, which the app waits on until the user closes it or
+/// `DIALOG_WAIT` passes, in the interface language the user chose (`language`, from the saved settings, which are read before
 /// the window starts; the error itself comes from a library and stays in English). Where no dialog
 /// can be shown (on Linux, without zenity or a display), the log record is all there is and the
 /// process exits at once, as it did before. On macOS the log record is all there is too: rfd's
@@ -39,7 +50,41 @@ pub(crate) fn report(error: &eframe::Error, language: soundcraft_ui_egui::locali
     let message = message(error);
     log::error!("{message}");
     #[cfg(not(target_os = "macos"))]
-    let _ = rfd::MessageDialog::new().set_title("SoundCraft").set_description(&message).set_level(rfd::MessageLevel::Error).show();
+    {
+        let text = message.clone();
+        let show = move || {
+            let _ = rfd::MessageDialog::new().set_title("SoundCraft").set_description(&text).set_level(rfd::MessageLevel::Error).show();
+        };
+        if wait_for_dialog(show, DIALOG_WAIT) == Dialog::NotClosed {
+            log::error!(
+                "The error dialog was not closed within {} seconds (there may be no desktop to show it on); exiting with the error.",
+                DIALOG_WAIT.as_secs()
+            );
+        }
+    }
+}
+
+/// Whether the dialog was closed in time.
+#[cfg(any(not(target_os = "macos"), test))]
+#[derive(Debug, PartialEq, Eq)]
+enum Dialog {
+    Closed,
+    NotClosed,
+}
+
+/// Runs `show`, a dialog that returns once it is closed, on its own thread and waits for it at
+/// most `wait`. A dialog still up then is left to the process exit, which ends it.
+#[cfg(any(not(target_os = "macos"), test))]
+fn wait_for_dialog(show: impl FnOnce() + Send + 'static, wait: Duration) -> Dialog {
+    let (closed, done) = std::sync::mpsc::channel();
+    let thread = std::thread::Builder::new().name("start-failure dialog".into()).spawn(move || {
+        show();
+        let _ = closed.send(());
+    });
+    match thread.map(|_| done.recv_timeout(wait)) {
+        Ok(Ok(())) => Dialog::Closed,
+        _ => Dialog::NotClosed,
+    }
 }
 
 #[cfg(test)]
@@ -62,6 +107,25 @@ mod tests {
         let text = message(&eframe::Error::WinitEventLoop(winit::error::EventLoopError::RecreationAttempt));
         assert!(text.starts_with("SoundCraft's window could not start or stopped"), "{text}");
         assert!(!text.contains("graphics"), "{text}");
+    }
+
+    /// A dialog nobody can close (no desktop to show it on) does not keep the app from exiting.
+    #[test]
+    fn a_dialog_nobody_closes_does_not_hold_the_app() {
+        let (keep_open, open) = std::sync::mpsc::channel::<()>();
+        let shown = wait_for_dialog(
+            move || {
+                let _ = open.recv();
+            },
+            Duration::from_millis(50),
+        );
+        assert_eq!(shown, Dialog::NotClosed);
+        drop(keep_open);
+    }
+
+    #[test]
+    fn a_closed_dialog_ends_the_wait() {
+        assert_eq!(wait_for_dialog(|| {}, Duration::from_secs(60)), Dialog::Closed);
     }
 
     #[test]
