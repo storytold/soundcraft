@@ -215,6 +215,14 @@ fn paste_shuffle_ripples() {
 }
 
 #[test]
+fn paste_batch_keeps_material_in_uncovered_gaps() {
+    let (mut s, t) = session_with_clip();
+    let pieces = [Clip::audio(s.new_clip_id(), "a", SourceId(500), 500, 500, 500), Clip::audio(s.new_clip_id(), "b", SourceId(500), 2000, 2000, 500)];
+    paste(&mut s, t, 1000, &pieces, 2500, false).unwrap();
+    assert_eq!(clips(&s, t), vec![(1000, 500, 1000), (1500, 500, 500), (2000, 1000, 2000), (3000, 500, 2000), (3500, 1500, 3500)]);
+}
+
+#[test]
 fn insert_silence_and_trim() {
     let (mut s, t) = session_with_clip();
     insert_silence(&mut s, t, Range::new(2000, 2500));

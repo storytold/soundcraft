@@ -1,6 +1,6 @@
 //! Clip menu commands.
 use super::{CommandSpec, always, bad, clip_ids_param, f64_or, has_range, has_selection, i64_or, position_param, str_param, track_param};
-use soundcraft_model::ClipId;
+use soundcraft_model::{Clip, ClipId, Session, TrackId};
 use soundcraft_time::Samples;
 
 use crate::{Engine, Result, cmd};
@@ -72,7 +72,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Loop...",
             ["Clip"],
             Some("Cmd+Alt+L"),
-            "{clips?, count?: n, length?: samples, fill?: bool}: count is the clip plus its loops; length is the whole looped clip, with the last loop cut short to fit; fill loops up to the next clip on the track, or else to the session end",
+            "{clips?, count?: n, length?: samples, fill?: bool}: count is the clip plus its loops; length is the whole looped clip, with the last loop cut short to fit; fill loops up to the next clip on the track, or else to the session end; a command may create at most 100,000 copies per playlist",
             has_selection,
             loop_clips
         ),
@@ -320,66 +320,94 @@ fn layer(e: &mut Engine, p: &Value, front: bool) -> Result<Value> {
 
 /// The most loops `clip.loop` makes of one clip.
 const MAX_LOOPS: i64 = 1000;
+const MAX_LOOP_COPIES_PER_PLAYLIST: usize = 100_000;
+
+struct LoopPlan {
+    id: ClipId,
+    track: TrackId,
+    clip: Clip,
+    reps: Samples,
+    last: Samples,
+}
+
+fn loop_plan(s: &Session, id: ClipId, count: i64, total: Option<Samples>, fill: bool, session_end: Samples) -> Result<Option<LoopPlan>> {
+    let Some((tid, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(None) };
+    if c.length <= 0 {
+        return Ok(None);
+    }
+    let len = c.length;
+    // Where the looped clip ends: the next clip or the session end, or `length` after the start.
+    let end = if fill {
+        let next = s.track(tid).and_then(|t| t.clips().iter().filter(|x| x.id != c.id && x.start >= c.end()).map(|x| x.start).min());
+        Some(next.unwrap_or(session_end))
+    } else {
+        total.map(|l| c.start.saturating_add(l))
+    };
+    // Whole iterations, then one cut short to reach `end` exactly.
+    let (reps, last) = match end {
+        Some(end) => {
+            let span = end.saturating_sub(c.end()).max(0);
+            let (whole, rest) = (span / len, span % len);
+            let reps = whole.saturating_add(i64::from(rest > 0));
+            if reps > MAX_LOOPS {
+                return Err(bad("clip.loop", format!("“{}” would need {reps} loops to fill that; a clip loops at most {MAX_LOOPS} times", c.name)));
+            }
+            (reps, if rest > 0 { rest } else { len })
+        }
+        None => ((count - 1).clamp(0, MAX_LOOPS), len),
+    };
+    Ok(Some(LoopPlan { id, track: tid, clip: c, reps, last }))
+}
 
 fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let count = i64_or(p, "count", 4).clamp(1, MAX_LOOPS);
     let total = position_param(e, "clip.loop", p, "length")?;
     let fill = p.get("fill").and_then(Value::as_bool).unwrap_or(false);
-    let s = e.session_mut();
-    let session_end = s.content_end();
-    let mut made = 0;
-    for id in ids {
-        let Some((tid, mut c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { continue };
-        if c.length <= 0 {
-            continue;
-        }
-        let len = c.length;
-        // Where the looped clip ends: the next clip or the session end, or `length` after the start.
-        let end = if fill {
-            let next = s.track(tid).and_then(|t| t.clips().iter().filter(|x| x.id != c.id && x.start >= c.end()).map(|x| x.start).min());
-            Some(next.unwrap_or(session_end))
-        } else {
-            total.map(|l| c.start.saturating_add(l))
-        };
-        // Whole iterations, then one cut short to reach `end` exactly.
-        let (reps, last) = match end {
-            Some(end) => {
-                let span = end.saturating_sub(c.end()).max(0);
-                let (whole, rest) = (span / len, span % len);
-                let reps = whole.saturating_add(i64::from(rest > 0));
-                if reps > MAX_LOOPS {
-                    return Err(bad(
-                        "clip.loop",
-                        format!("“{}” would need {reps} loops to fill that; a clip loops at most {MAX_LOOPS} times", c.name),
-                    ));
-                }
-                (reps, if rest > 0 { rest } else { len })
+    let mut plans = Vec::new();
+    let mut copies_per_playlist = std::collections::BTreeMap::<TrackId, usize>::new();
+    {
+        let s = e.session();
+        let session_end = s.content_end();
+        for id in ids {
+            let Some(plan) = loop_plan(s, id, count, total, fill, session_end)? else { continue };
+            let created = copies_per_playlist.get(&plan.track).copied().unwrap_or(0).saturating_add(plan.reps as usize);
+            if created > MAX_LOOP_COPIES_PER_PLAYLIST {
+                return Err(bad(
+                    "clip.loop",
+                    format!(
+                        "looping those clips would create {created} clips on one playlist; a command may create at most {MAX_LOOP_COPIES_PER_PLAYLIST}"
+                    ),
+                ));
             }
-            None => ((count - 1).clamp(0, MAX_LOOPS), len),
-        };
-        if reps > 0 && c.loop_id.is_none() {
+            copies_per_playlist.insert(plan.track, created);
+            plans.push(plan);
+        }
+    }
+    let s = e.session_mut();
+    let mut made = 0;
+    for plan in plans {
+        let mut c = plan.clip;
+        if plan.reps > 0 && c.loop_id.is_none() {
             let lid = s.alloc();
-            if let Some(src) = s.find_clip_mut(id) {
+            if let Some(src) = s.find_clip_mut(plan.id) {
                 src.loop_id = Some(lid);
             }
             c.loop_id = Some(lid);
         }
         let mut copies = Vec::new();
-        for k in 1..=reps {
+        for k in 1..=plan.reps {
             let mut nc = c.clone();
             nc.start = 0;
-            if k == reps && last < c.length {
+            if k == plan.reps && plan.last < c.length {
                 // `start` is 0 here, so the end is the length; the trim also shortens the fades to fit and removes a sync point past the cut.
-                nc.trim_end_to(last);
+                nc.trim_end_to(plan.last);
             }
-            copies.push((c.start + c.length * k, nc));
+            nc.start = c.length.saturating_mul(k - 1);
+            copies.push(nc);
         }
-        for (at, nc) in copies {
-            let length = nc.length;
-            let _ = crate::edit::paste(s, tid, at, &[nc], length, false);
-            made += 1;
-        }
+        let length = c.length.saturating_mul(plan.reps);
+        made += crate::edit::paste_owned(s, plan.track, c.end(), copies, length, false).map_err(|why| bad("clip.loop", why))?.len();
     }
     Ok(json!({"loops": made}))
 }
@@ -527,6 +555,33 @@ fn quantize_to_grid(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use serde_json::json;
     use soundcraft_model::{ClipId, TrackId};
+
+    fn loop_session(clips: usize) -> (crate::Engine, TrackId, Vec<ClipId>) {
+        use soundcraft_model::{ChannelFormat, Clip, Session, TrackKind};
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Loop"));
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 10]] };
+        let src = crate::io::add_source(&mut s, "Tone", buf, None, soundcraft_model::FileFormat::Wav);
+        let ids: Vec<_> = (0..clips).map(|_| s.new_clip_id()).collect();
+        if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
+            pl.clips = ids.iter().enumerate().map(|(i, id)| Clip::audio(*id, "Tone", src, 0, i as i64 * 10_000, 10)).collect();
+        }
+        (crate::Engine::new(s), t, ids)
+    }
+
+    #[test]
+    fn loop_clip_playlist_budget_is_refused_before_anything_changes() {
+        let (mut e, t, ids) = loop_session(101);
+        let before = e.session().track(t).unwrap().clips().to_vec();
+        let undo_steps = e.undo_history().len();
+        let revision = e.revision;
+        let ids: Vec<_> = ids.iter().map(|id| id.0).collect();
+        let err = e.execute("clip.loop", &json!({"clips": ids, "count": 1000})).unwrap_err();
+        assert!(err.to_string().contains("may create at most"), "{err}");
+        assert_eq!(e.session().track(t).unwrap().clips(), before);
+        assert_eq!(e.undo_history().len(), undo_steps);
+        assert_eq!(e.revision, revision);
+    }
 
     #[test]
     fn elastic_warp_renders_and_remove_warp_restores() {
