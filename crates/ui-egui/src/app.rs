@@ -409,6 +409,16 @@ impl SoundApp {
         self.run_framework_dialogs(ui);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
+        // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
+        // injects (`ui.key`) can still change a field's selection, which egui reports for the system PRIMARY
+        // selection. What automation selects or copies stays in the app.
+        if craft_ui::runtime::windows::WindowHost::of(&ctx).injected_pass() {
+            ctx.output_mut(|o| {
+                o.commands.retain(|c| {
+                    !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_) | egui::OutputCommand::TextSelectionSettled(_))
+                });
+            });
+        }
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
         crate::control::injected_settled(self, &ctx);
         // The pass that actually received the injected events has already dispatched their widget

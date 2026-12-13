@@ -961,6 +961,51 @@ fn shared_base64_retains_control_wire_bytes() {
 /// A scripted Cmd/Ctrl+C or X in a text field acts on the field, but what it copies never reaches the OS clipboard
 /// (#1473): the copy from a host key press does.
 #[test]
+fn a_scripted_selection_in_a_text_field_is_not_published_for_primary() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let keys = a.engine.session().track_by_name("Keys").unwrap().id;
+    a.dialogs.open_rename_track(keys, "Keys");
+    warm(&mut a, &ctx);
+    let settled =
+        |out: &egui::FullOutput| out.platform_output.commands.iter().filter(|c| matches!(c, egui::OutputCommand::TextSelectionSettled(_))).count();
+    let command = if ctx.os() == egui::os::OperatingSystem::Mac {
+        egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE }
+    } else {
+        egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }
+    };
+    // A user's End then Ctrl+A reselects the name, and the finished frame reports it.
+    let mut host = 0;
+    for (key, modifiers) in [(egui::Key::End, egui::Modifiers::NONE), (egui::Key::A, command)] {
+        let mut raw = raw_input(800.0, 600.0, 8192);
+        for pressed in [true, false] {
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        host += settled(&frame(&mut a, &ctx, raw));
+    }
+    assert!(host > 0, "a user's selection is reported");
+    // The same keys through `ui.key` reselect it too, but no frame reports it.
+    let mut scripted = 0;
+    for params in [json!({"key": "End"}), json!({"key": "A", "cmd": true})] {
+        let (req, reply) = ControlRequest::new("ui.key", params);
+        assert!(handle(&mut a, &ctx, &req).is_none());
+        for _ in 0..64 {
+            if !gesture_pending(&a) {
+                break;
+            }
+            scripted += settled(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+        }
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    }
+    for _ in 0..4 {
+        scripted += settled(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+    }
+    assert_eq!(scripted, 0, "a scripted selection was published for PRIMARY");
+}
+
+#[test]
 fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     let (mut a, ctx) = (app(), egui::Context::default());
     crate::framework::install_headless(&ctx);
