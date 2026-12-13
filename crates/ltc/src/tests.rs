@@ -233,6 +233,15 @@ fn first_frame_reports_the_measured_rate() {
 }
 
 #[test]
+fn first_reverse_frame_reports_the_measured_rate() {
+    let samples = encode(FrameRate::Fps25, SR, start(), 0.5);
+    let reversed: Vec<f32> = samples.iter().rev().map(|sample| -sample).collect();
+    let frames = decode(&reversed, SR, FrameRate::Fps30, 1.0);
+    assert!(!frames.is_empty());
+    assert_eq!(frames[0].rate, FrameRate::Fps25, "the first reverse frame used the hint instead of its duration");
+}
+
+#[test]
 fn trailing_silence_clears_lock_and_timing() {
     let mut samples = encode(FrameRate::Fps30, SR, start(), 1.0);
     samples.resize(samples.len() + (SR.as_f64() * 0.2) as usize, 0.0);

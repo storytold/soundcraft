@@ -544,7 +544,11 @@ impl Decoder {
         } else {
             // The first frame has no previous start, so use its own duration. This also settles
             // the rate immediately after a silence reset, before a second frame arrives.
-            let duration = self.total.saturating_sub(start) as f64;
+            // A `1` bit is pushed at its midpoint, so its frame ends half a bit after the last edge.
+            let mut duration = self.total.saturating_sub(start) as f64;
+            if self.bits[BITS_PER_FRAME - 1] {
+                duration += self.half;
+            }
             if duration > 0.0 {
                 let fps = self.sample_rate / duration / self.speed;
                 self.interval_ema = Some(fps);
