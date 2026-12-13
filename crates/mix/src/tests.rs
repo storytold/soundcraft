@@ -2171,11 +2171,11 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
 }
 
-/// Pro Tools Reference Guide p.1504, "Low Latency Monitoring During Recording" (#1754): a track
-/// that is record-enabled, TrackInput-enabled or punched in has its delay compensation suspended
-/// automatically, with no option, so a latent plugin on *another* track does not delay what the
-/// performer hears. Options › Low Latency Monitoring (p.785) is the hardware-mixer feature and
-/// changes nothing here. Without delay compensation nothing waits anyway.
+/// Low latency monitoring during recording (#1754): a track that is record-enabled,
+/// TrackInput-enabled or punched in has its delay compensation suspended automatically, with no
+/// option, so a latent plugin on *another* track does not delay what the performer hears.
+/// Options › Low Latency Monitoring is the hardware-mixer feature and changes nothing here.
+/// Without delay compensation nothing waits anyway.
 #[test]
 fn a_monitored_input_is_kept_out_of_delay_compensation_without_any_option() {
     let monitored_delay = |low_latency: bool| {

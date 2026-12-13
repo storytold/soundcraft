@@ -405,9 +405,10 @@ impl MixEngine {
             }
         });
         self.busses = busses;
-        // Delay compensation: align every strip to the slowest, except monitored inputs (Pro Tools
-        // p.1504). Direct-to-main outputs also wait for the slowest aux return. Aux latency has to be read before those outputs are routed,
-        // or the first block (and a one-block bounce probe) still sees zero.
+        // Delay compensation: align every strip to the slowest, except monitored inputs, which are
+        // heard without waiting. Direct-to-main outputs also wait for the slowest aux return. Aux
+        // latency has to be read before those outputs are routed, or the first block (and a
+        // one-block bounce probe) still sees zero.
         self.compensate_delay(s, &mut work, blk);
         self.work = work;
         self.render_auxes(s, &order, blk);
@@ -498,9 +499,9 @@ impl MixEngine {
             }
         }
         // A monitored input is heard as soon as its own inserts let it, not lined up with the
-        // slowest track: Pro Tools suspends delay compensation on record-enabled, TrackInput and
-        // punched-in tracks automatically, with no option (Reference Guide p.1504, "Low Latency
-        // Monitoring During Recording"; #1754).
+        // slowest track: delay compensation is suspended on record-enabled, TrackInput and
+        // punched-in tracks automatically, with no option, so a latent plugin elsewhere does not
+        // delay what the performer hears (#1754).
         for (i, st) in work.iter_mut() {
             let Some(t) = s.tracks.get(*i) else { continue };
             let ch = st.buf.len();
