@@ -391,6 +391,31 @@ fn a_shift_click_into_the_box_moves_the_clicked_end() {
     assert_eq!(saved, "aZ", "Shift+Right moved the clicked end and kept the old caret as the anchor");
 }
 
+/// A caret left in the lines the shortened box hides stays where it was when a Shift-click selects back to it.
+#[test]
+fn a_shift_click_keeps_a_caret_below_the_sixth_line() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    let text = (1..=10).map(|n| format!("line{n:02}")).collect::<Vec<_>>().join("\n");
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": text})).unwrap();
+    h.run_steps(4);
+    // The caret goes to the end of the eighth line, then the box lets go of focus and shortens to six lines.
+    h.get_by_label("Comments for Keys").focus();
+    h.run_steps(2);
+    press(&mut h, Modifiers::COMMAND, Key::End);
+    press(&mut h, Modifiers::NONE, Key::ArrowUp);
+    press(&mut h, Modifiers::NONE, Key::ArrowUp);
+    h.key_press(Key::Escape);
+    h.run_steps(2);
+    let (rows, _, elided) = painted_rows(&h, &text);
+    assert!(elided, "the box shows the comment shortened: {rows:?}");
+    click(&mut h, egui::pos2(rows[0].1.min.x + 0.5, rows[0].1.center().y), Modifiers::SHIFT);
+    h.event(egui::Event::Text("Z".into()));
+    h.run_steps(2);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
+    assert_eq!(saved, "Z\nline09\nline10", "the typing replaced the first eight lines");
+}
+
 /// Clicks at `at` with `modifiers` held, letting the box settle after.
 fn click(h: &mut Harness<'_, SoundApp>, at: egui::Pos2, modifiers: Modifiers) {
     h.event(egui::Event::ModifiersChanged(modifiers));

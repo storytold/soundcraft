@@ -568,6 +568,9 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
             .min_scrolled_height(sec.height())
             .auto_shrink([false, false])
             .show(&mut child, |ui| {
+                // Read the stored selection before the editor sees the shortened text: it clamps a caret left in
+                // the hidden lines to the last one that shows.
+                let before = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
                 let mut out = egui::TextEdit::multiline(&mut c)
                     .id(edit_id)
                     .desired_width(inner_w)
@@ -579,11 +582,11 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
                     .show(ui);
                 // The click that starts editing was placed on the shortened text, where a point past the ellipsis
                 // maps into the hidden lines: place the clicked end on the whole text, which shows from now on. A
-                // Shift-click keeps the end it selects from.
+                // Shift-click keeps the end it selects from, where it was on the whole text.
                 if let Some(at) = out.response.interact_pointer_pos().filter(|_| !editing && out.response.has_focus()) {
                     let full = comments_layout(ui, &c, out.galley.job.wrap.max_width, false);
                     let clicked = full.cursor_from_pos(at - out.galley_pos);
-                    let range = match out.state.cursor.char_range() {
+                    let range = match before.or(out.state.cursor.char_range()) {
                         Some(r) if ui.input(|i| i.modifiers.shift) => egui::text::CCursorRange::two(r.secondary, clicked),
                         _ => egui::text::CCursorRange::one(clicked),
                     };
