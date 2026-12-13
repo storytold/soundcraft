@@ -30,7 +30,11 @@ fn retype(h: &mut Harness<'_, SoundApp>, label: &str, text: &str) {
     h.run_steps(1);
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.run_steps(1);
-    h.event(Event::Text(text.into()));
+    if text.is_empty() {
+        h.key_press(Key::Backspace);
+    } else {
+        h.event(Event::Text(text.into()));
+    }
     h.run_steps(2);
 }
 
@@ -81,6 +85,7 @@ fn captured_range_announces_with_focus_and_enforces_the_duration_limit() {
     let start = 100;
     let end = start + limit;
     select(&mut h, track, (start, end));
+    assert!(h.get_by_role_and_label(Role::Button, "Analyze").accesskit_node().data().is_disabled());
 
     let valid = format!("Captured analysis range from {start} to {end} samples.");
     assert_eq!(polite_capture(&h, &valid), None);
@@ -125,13 +130,24 @@ fn beat_analysis_uses_captured_edited_and_recaptured_bounds() {
     assert_ne!(first_result["beats"], later_result["beats"]);
     assert_ne!(first_result["beats"], edited_result["beats"]);
 
+    app.run("edit.select", json!({"tracks": [track.0], "start": first.0, "end": first.1, "exact": true})).unwrap();
     let mut h = harness(app);
-    select(&mut h, track, first);
-    click(&mut h, "Capture Selection");
+    assert!(!h.get_by_role_and_label(Role::Button, "Analyze").accesskit_node().data().is_disabled());
     select(&mut h, track, later);
     click(&mut h, "Analyze");
     assert_eq!(h.state().ops.beat_result, first_result.to_string());
     let original = clip_starts(&h, track);
+
+    retype(&mut h, "Start", "");
+    retype(&mut h, "End", "");
+    for _ in 0..2 {
+        menus::invoke_menu(h.state_mut(), "window.beat_detective", "Event > Beat Detective");
+        h.run_steps(2);
+    }
+    for label in ["Start", "End"] {
+        assert!(h.get_by_role_and_label(Role::TextInput, label).value().is_none_or(|value| value.is_empty()));
+    }
+    assert!(h.get_by_role_and_label(Role::Button, "Analyze").accesskit_node().data().is_disabled());
 
     retype(&mut h, "Start", &edited.1.to_string());
     retype(&mut h, "End", &edited.0.to_string());
