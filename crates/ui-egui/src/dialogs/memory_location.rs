@@ -453,6 +453,14 @@ impl Location {
         }
     }
 
+    /// Checks the values the last pass took against `s` again, for the form's OK to follow what `s` holds now.
+    pub(super) fn recheck(&mut self, s: &Session) {
+        let reason = self.problem(s).map(|p| crate::localization::text(p).to_owned());
+        if let Ok(mut v) = self.verdict.lock() {
+            v.1 = reason;
+        }
+    }
+
     /// Why OK can't be pressed and the values that holds for, for the form's OK to follow.
     pub(super) fn verdict(&self) -> Verdict {
         self.verdict.clone()

@@ -785,3 +785,26 @@ fn a_refusal_for_a_taken_number_ends_when_another_command_frees_the_number() {
     assert_eq!(h.state().dialogs.open_name(), None, "OK closes the dialog");
     assert!(markers(&h).iter().any(|m| m.number == verse.number && m.name != "Verse"), "and adds the location");
 }
+
+#[test]
+fn a_host_clients_ok_right_after_a_command_frees_the_number_is_taken() {
+    let (mut h, id) = hosted_new(SoundApp::new(engine(), None, Services::default()));
+    let verse = named(&h, "Verse");
+    let ctx = h.ctx.clone();
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(verse.number)).unwrap();
+    h.run_steps(2);
+    let reason = "Another memory location already has this number.";
+    assert!(h.query_by_role_and_label(Role::Label, reason).is_some(), "the form shows why OK is off");
+    // A command that leaves the number taken, then OK, with no pass in between: still refused.
+    h.state_mut().run("markers.edit", json!({"id": verse.id.0, "rename": "Verse 2"})).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), Some("new_memory_location"), "a number still taken keeps the dialog open");
+    assert_eq!(markers(&h).len(), 1, "and adds nothing");
+    // The client frees the number and presses OK before a pass has seen the change.
+    h.state_mut().run("markers.edit", json!({"id": verse.id.0, "renumber": verse.number + 7})).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    h.run_steps(3);
+    assert_eq!(h.state().dialogs.open_name(), None, "the client's OK closes the dialog");
+    assert!(markers(&h).iter().any(|m| m.number == verse.number && m.name != "Verse 2"), "and adds the location");
+}

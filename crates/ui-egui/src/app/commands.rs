@@ -17,6 +17,7 @@ impl SoundApp {
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         match self.engine.execute(id, &params) {
             Ok(v) => {
+                self.dialogs.session_changed(self.engine.session());
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();

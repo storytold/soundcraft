@@ -208,6 +208,14 @@ impl Dialogs {
         self.shown = false;
     }
 
+    /// After a command changed the session: an open memory-location dialog checks its values against the session as it is
+    /// now, so a host client's OK right after that command (freeing a number, say) is not held off by the last pass.
+    pub(crate) fn session_changed(&mut self, s: &Session) {
+        if let Some(Dialog::MemoryLocation(l)) = &mut self.open {
+            l.recheck(s);
+        }
+    }
+
     /// Clip List › Auto Rename: the clips' naming scheme, filled in from the first clip's. False
     /// when none of the clips is in the session.
     pub fn open_auto_rename(&mut self, e: &Engine, clips: Vec<ClipId>) -> bool {
