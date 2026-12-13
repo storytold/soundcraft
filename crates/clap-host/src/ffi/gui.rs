@@ -576,7 +576,10 @@ mod tests {
 
     /// An instance dropped off the main thread while a user resize runs in the plugin, whose
     /// nested event loop calls into the editor link, finishes without either thread waiting on
-    /// the other for ever.
+    /// the other for ever. The link only: the teardown the drop posts is run by
+    /// `a_posted_teardown_read_during_adjust_size_waits_for_it_to_return` (Windows). On macOS a
+    /// thread named "main" is not the main thread, so the nested calls return early there and
+    /// this proves nothing; it counts on Windows and Linux.
     #[test]
     fn an_off_thread_drop_during_a_user_resize_does_not_deadlock() {
         use std::sync::mpsc::channel;

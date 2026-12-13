@@ -679,12 +679,19 @@ mod tests {
     /// The instance the plugin's `adjust_size` below hands to another thread to drop.
     static DROP_OFF_THREAD_IN_ADJUST: Mutex<Option<Instance>> = Mutex::new(None);
 
-    /// Has the instance dropped on another thread meanwhile, then pumps this thread's messages,
-    /// as a plugin running a nested message loop in `adjust_size` does: that loop reads the
-    /// teardown the drop posted.
+    /// Has the instance dropped on another thread meanwhile, then calls into its editor link and
+    /// pumps this thread's messages, as a plugin running a nested message loop in `adjust_size`
+    /// does: that loop reads the teardown the drop posted.
     unsafe extern "C" fn pumping_adjust(_p: *const clap_plugin, _w: *mut u32, _h: *mut u32) -> bool {
         let inst = DROP_OFF_THREAD_IN_ADJUST.lock().unwrap_or_else(PoisonError::into_inner).take();
+        let link = inst.as_ref().map(|i| i.gui.clone());
+        // The drop must not wait for the sizer's lock, which this thread holds.
         std::thread::Builder::new().name("audio".into()).spawn(move || drop(inst)).expect("spawn").join().expect("no panic");
+        // Handles refuse once the drop began: neither waits for the drop nor destroys the GUI.
+        if let Some(link) = link {
+            link.close();
+            let _ = link.idle();
+        }
         pump();
         event("adjust_size returned");
         true
@@ -693,8 +700,8 @@ mod tests {
     static PUMPING_GUI: clap_plugin_gui = clap_plugin_gui { adjust_size: Some(pumping_adjust), ..GUI };
 
     /// An instance dropped off the main thread while the main thread is inside its plugin's
-    /// `adjust_size`: a nested message loop there picks up the posted teardown, which must still
-    /// wait for the call to return (GUI, then plugin, after it).
+    /// `adjust_size`: a nested message loop there calls into the editor and picks up the posted
+    /// teardown, which must still wait for the call to return (GUI, then plugin, after it).
     #[test]
     fn a_posted_teardown_read_during_adjust_size_waits_for_it_to_return() {
         on_main(|| {
