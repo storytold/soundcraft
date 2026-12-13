@@ -19,13 +19,13 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
         cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — what the pass does with a take that would change an edit-locked clip: keep (default) holds it off the timeline (an audio take's file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass. A time-locked clip is always cut around the take. Returns the choice in effect", always, record),
-        cmd!(query "transport.held_takes", "Held Takes", [], None, "{} — the takes the last record pass held because they would change an edit-locked clip: track, start, end, kind (audio|midi) and the edit-locked clips they cover. They are held until the next record pass ends or the session is replaced", always, held_takes),
+        cmd!(query "transport.held_takes", "Held Takes", [], None, "{} — the takes the last record pass held because they would change an edit-locked clip: track, start, end, kind (audio|midi) and the edit-locked clips they cover. They are held until the next record pass ends or the session is replaced; Undo or Redo that takes a take's track away lets that take go", always, held_takes),
         cmd!(
             "transport.place_held_takes",
             "Place Held Takes",
             [],
             None,
-            "{} — places the held takes (transport.held_takes), cutting the edit-locked clips they cover; the pieces stay edit-locked. One undo step. Returns how many clips were placed, and how many takes were left out because their track or file is no longer in the session",
+            "{} — places the held takes (transport.held_takes), each on the playlist it was recorded on, cutting the edit-locked clips they cover; the pieces stay edit-locked. One undo step. A take is placed whole or not at all. Returns how many clips were placed, and how many takes were left out because their track, playlist or file is no longer in the session",
             has_held_takes,
             place_held
         ),

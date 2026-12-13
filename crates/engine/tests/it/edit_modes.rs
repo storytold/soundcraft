@@ -790,6 +790,94 @@ fn recording_over_a_locked_clip_never_overlaps_it() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A WAV file of `frames` silent samples at 48 kHz.
+fn wav_of(frames: usize) -> Vec<u8> {
+    craft_audio::encode(&craft_audio::AudioBuffer::new(48_000, 1, frames), &craft_audio::EncodeOptions::default()).unwrap()
+}
+
+/// A held take of two files is placed whole or not at all: when one of its files has left the session
+/// meanwhile, Place Held Takes leaves out the whole take and the edit-locked clip stays as it was.
+#[test]
+fn a_held_take_missing_one_of_its_files_is_left_out_whole() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-files-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("Take_A.wav"), dir.join("Take_B.wav"));
+    std::fs::write(&a, wav_24k()).unwrap();
+    std::fs::write(&b, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    let before = locks(&e, t);
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, a), (t, b)], None).is_empty());
+    assert_eq!(e.locked_takes.held.len(), 2, "one take, a clip per file");
+    e.session_mut().sources.retain(|s| s.name != "Take_B");
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(0), Some(1)), "{placed}");
+    assert_eq!(locks(&e, t), before, "no part of the take is placed");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A held take is placed only on the track it was recorded on. Undo can take that track away and roll the
+/// track ids back, so a track made afterwards takes its id: the take is never placed there. (A MIDI take has
+/// no file whose absence would leave it out anyway.)
+#[test]
+fn a_held_take_never_lands_on_a_new_track_that_took_its_tracks_id() {
+    use soundcraft_engine::io::{MidiTakeEvent, add_midi_recording};
+    use soundcraft_time::Range;
+    let note = |at| {
+        [
+            MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 },
+            MidiTakeEvent { at: at + 2_400, device: 0, status: 0x80, data1: 60, data2: 0 },
+        ]
+    };
+    let mut e = Engine::default();
+    let keys =
+        |e: &mut Engine| TrackId(e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap());
+    let t = keys(&mut e);
+    run(&mut e, "mix.record_arm", json!({"tracks": [t.0], "value": true}));
+    add_midi_recording(&mut e, Range::new(0, 96_000), &[note(12_000), note(60_000)].concat(), &[], false);
+    let locked = e.session().track(t).unwrap().clips()[0].id;
+    run(&mut e, "clip.edit_lock", json!({"clips": [locked.0]}));
+    assert!(add_midi_recording(&mut e, Range::new(48_000, 72_000), &note(50_000), &[], false).clips.is_empty());
+    assert_eq!(e.locked_takes.held.len(), 1);
+    while e.session().track(t).is_some() {
+        assert!(e.undo());
+    }
+    assert_eq!(keys(&mut e), t, "the new track took the old id, which is the hazard");
+    if e.locked_takes.held.is_empty() {
+        // The take was let go when its track went: nothing to place.
+        assert!(e.execute("transport.place_held_takes", &json!({})).is_err());
+    } else {
+        let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+        assert_eq!(placed["placed"].as_u64(), Some(0), "{placed}");
+    }
+    assert!(e.session().track(t).unwrap().clips().is_empty(), "nothing lands on the new track");
+}
+
+/// A loop pass held over an edit-locked clip goes back to the playlist it was recorded on: the next pass made
+/// a new playlist and was placed there, and placing the held pass leaves that one as it is.
+#[test]
+fn a_held_loop_pass_is_placed_on_the_playlist_it_was_recorded_on() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-playlist-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let take = dir.join("Take_01.wav");
+    std::fs::write(&take, wav_of(48_000)).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    let placed = soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take)], Some(24_000));
+    assert_eq!(placed.len(), 1, "the second pass, on its new playlist");
+    assert_eq!(e.locked_takes.held.len(), 1, "the first pass is held");
+    let track = |e: &Engine| e.session().track(t).unwrap().clone();
+    assert_eq!(track(&e).active_playlist, 1);
+    let second: Vec<_> = track(&e).playlists[1].clips.iter().map(|c| (c.id, c.start, c.length)).collect();
+    e.execute("transport.place_held_takes", &json!({})).unwrap();
+    let after = track(&e);
+    assert_eq!(after.active_playlist, 1, "the playlist shown stays");
+    assert_eq!(after.playlists[1].clips.iter().map(|c| (c.id, c.start, c.length)).collect::<Vec<_>>(), second, "the second pass stays");
+    let first: Vec<_> = after.playlists[0].clips.iter().map(|c| (c.start, c.length, c.edit_locked)).collect();
+    assert_eq!(first, [(0, 12_000, true), (12_000, 24_000, false), (36_000, 60_000, true)], "the first pass cuts the locked clip");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Consolidate and Prepare DPE Tracks render a locked clip's material into the new clip, so they are refused
 /// with nothing changed rather than keep the clip whole under its own render.
 #[test]

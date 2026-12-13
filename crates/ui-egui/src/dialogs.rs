@@ -45,7 +45,8 @@ pub enum Dialog {
     // Track › Delete: the tracks `track.delete` takes, their names when it opened, and the question that names them.
     DeleteTracks { tracks: Vec<TrackId>, names: Vec<String>, message: String },
     // The end of a record pass started from the window held takes that would change an edit-locked clip: place them?
-    PlaceTakes { message: String },
+    // `held` is what was held when it opened: the question closes when that changes (another pass, Undo).
+    PlaceTakes { message: String, held: Vec<soundcraft_engine::io::HeldTake> },
     PathPrompt { cmd: String, title: String, path: String, key: String },
     Number { cmd: String, title: String, key: String, value: f64, suffix: String },
     TempoChange { at: Samples, bpm: f64 }, // from double-clicking the tempo ruler
@@ -210,7 +211,7 @@ impl Dialogs {
     /// edit-locked clips. False when no take is held.
     pub fn open_place_takes(&mut self, e: &Engine) -> bool {
         let Some(message) = place_takes_message(&e.locked_takes) else { return false };
-        self.set(Dialog::PlaceTakes { message });
+        self.set(Dialog::PlaceTakes { message, held: e.locked_takes.held.clone() });
         true
     }
 
@@ -608,6 +609,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         app.dialogs.shown = false;
         return;
     };
+    // A Place Take question is about the takes it named. Another pass (from the control port, say) or Undo changed
+    // what is held: close it, so Place never places takes it did not describe.
+    if let Dialog::PlaceTakes { held, .. } = &d
+        && *held != app.engine.locked_takes.held
+    {
+        app.dialogs.shown = false;
+        return;
+    }
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
     // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
     let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
@@ -760,7 +769,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                     }
                 }
-                Dialog::PlaceTakes { message } => action = place_takes_form(ui, message, enter, first_frame).or(action.take()),
+                Dialog::PlaceTakes { message, .. } => action = place_takes_form(ui, message, enter, first_frame).or(action.take()),
                 Dialog::Unloop { clips } => {
                     ui.set_max_width(340.0);
                     ui.label(crate::localization::text(
@@ -1850,7 +1859,7 @@ mod tests {
         let before = clips(&app);
         assert!(app.dialogs.open_place_takes(&app.engine));
         match &app.dialogs.open {
-            Some(Dialog::PlaceTakes { message }) => assert!(message.contains(&format!("\"{}\"", locked.name)), "{message}"),
+            Some(Dialog::PlaceTakes { message, .. }) => assert!(message.contains(&format!("\"{}\"", locked.name)), "{message}"),
             other => panic!("{other:?}"),
         }
         dialog_frame(&ctx, &mut app, vec![]);
@@ -1869,5 +1878,41 @@ mod tests {
         assert!(app.engine.locked_takes.held.is_empty());
         app.run("edit.undo", json!({})).unwrap();
         assert_eq!(clips(&app), before, "one undo step");
+    }
+
+    /// The Place Take question places only the takes it described: when another pass (one the control port ran,
+    /// which holds its take without asking) replaces what is held while the question is open, the question closes
+    /// and nothing is placed. The later take stays held for an intentional Place Held Takes.
+    #[test]
+    fn place_take_question_never_places_a_later_pass() {
+        use soundcraft_engine::io::{LockedTakes, MidiTakeEvent, add_midi_recording};
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut e = Engine::default();
+        let id = e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap();
+        e.execute("mix.record_arm", &json!({"tracks": [id], "value": true})).unwrap();
+        let note = |at| {
+            [
+                MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 },
+                MidiTakeEvent { at: at + 2_400, device: 0, status: 0x80, data1: 60, data2: 0 },
+            ]
+        };
+        add_midi_recording(&mut e, soundcraft_time::Range::new(0, 96_000), &[note(12_000), note(60_000)].concat(), &[], false);
+        let locked = e.session().tracks[0].clips()[0].id;
+        e.execute("clip.edit_lock", &json!({"clips": [locked.0]})).unwrap();
+        assert!(add_midi_recording(&mut e, soundcraft_time::Range::new(48_000, 72_000), &note(50_000), &[], false).clips.is_empty());
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        let clips = |app: &SoundApp| app.engine.session().tracks[0].clips().iter().map(|c| (c.start, c.end(), c.edit_locked)).collect::<Vec<_>>();
+        let before = clips(&app);
+        assert!(app.dialogs.open_place_takes(&app.engine));
+        dialog_frame(&ctx, &mut app, vec![]);
+        // Another pass ends while the question is open: its take replaces the held one.
+        app.engine.locked_takes = LockedTakes::default();
+        assert!(add_midi_recording(&mut app.engine, soundcraft_time::Range::new(12_000, 24_000), &note(14_000), &[], false).clips.is_empty());
+        let later = app.engine.locked_takes.held.clone();
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none(), "the question closes");
+        assert_eq!(clips(&app), before, "Place never placed the later take");
+        assert_eq!(app.engine.locked_takes.held, later, "the later take is still held");
     }
 }
