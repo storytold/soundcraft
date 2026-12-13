@@ -99,11 +99,24 @@ fn residual_db(actual: &[Vec<f32>], expected: &[Vec<f64>], from: usize) -> f64 {
             count += 1;
         }
     }
-    if count == 0 {
-        return f64::NEG_INFINITY;
+    if count == 0 || !squares.is_finite() {
+        return f64::INFINITY;
     }
     let rms = (squares / count as f64).sqrt();
     if rms > 0.0 { 20.0 * rms.log10() } else { f64::NEG_INFINITY }
+}
+
+fn report_guard() -> std::sync::MutexGuard<'static, ()> {
+    REPORT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+#[test]
+fn residual_db_rejects_missing_or_non_finite_data() {
+    let expected = vec![vec![0.0f64; FRAMES]];
+    let empty: Vec<Vec<f32>> = vec![vec![]];
+    let nan = vec![vec![f32::NAN; FRAMES]];
+    assert!(residual_db(&empty, &expected, 0) > 0.0, "an empty render must not pass");
+    assert!(residual_db(&nan, &expected, 0) > 0.0, "a NaN render must not pass");
 }
 
 fn report(name: &str, expected: f64, actual: f64, tolerance: f64, pass: bool) {
@@ -210,7 +223,7 @@ fn fader_case(name: &str, volume_db: f32) -> bool {
 
 #[test]
 fn summing_matches_the_f64_reference() {
-    let _report = REPORT.lock().unwrap();
+    let _report = report_guard();
     println!("| case | limit | residual | margin | result |");
     println!("|---|---:|---:|---:|---|");
     summing_case("sum 1 correlated", vec![dc(0.1)], DEFAULT_LAW, -110.0);
@@ -223,7 +236,7 @@ fn summing_matches_the_f64_reference() {
 
 #[test]
 fn pan_laws_match_the_documented_gains() {
-    let _report = REPORT.lock().unwrap();
+    let _report = report_guard();
     println!("| case | expected | actual | delta | tolerance | result |");
     println!("|---|---:|---:|---:|---:|---|");
     let mut pass = true;
@@ -237,7 +250,7 @@ fn pan_laws_match_the_documented_gains() {
 
 #[test]
 fn fader_law_matches_db_to_gain() {
-    let _report = REPORT.lock().unwrap();
+    let _report = report_guard();
     println!("| case | expected | actual | delta | tolerance | result |");
     println!("|---|---:|---:|---:|---:|---|");
     let mut pass = true;
@@ -249,7 +262,7 @@ fn fader_law_matches_db_to_gain() {
 
 #[test]
 fn block_size_does_not_change_a_static_mix() {
-    let _report = REPORT.lock().unwrap();
+    let _report = report_guard();
     println!("| case | expected | actual | delta | tolerance | result |");
     println!("|---|---:|---:|---:|---:|---|");
     let mut session = session();
@@ -273,7 +286,7 @@ fn block_size_does_not_change_a_static_mix() {
 
 #[test]
 fn the_harness_catches_a_wrong_pan_law() {
-    let _report = REPORT.lock().unwrap();
+    let _report = report_guard();
     // The engine renders -6 dB at center; the case expects -3 dB. It must be caught.
     let result = pan_result(PanLaw::Minus6, PanLaw::Minus3, 0.0);
     println!(
