@@ -96,7 +96,7 @@ fn a_saved_trim_on_a_track_without_input_shows_and_resets() {
         );
     h.run_steps(4);
     let reset = |h: &egui_kittest::Harness<'_, SoundApp>, name: &str| {
-        h.query_all_by_label_contains("Reset -12.0 dB").filter(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with(name))).count()
+        h.query_all_by_label_contains("-12.0 dB, reset PREAMP trim").filter(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with(name))).count()
     };
     for name in ["Keys", "Seq"] {
         assert_eq!(reset(&h, name), 1, "{name}'s saved trim is shown, with a way back to 0 dB");
@@ -105,7 +105,10 @@ fn a_saved_trim_on_a_track_without_input_shows_and_resets() {
     let trim = |h: &egui_kittest::Harness<'_, SoundApp>, name: &str| {
         h.state().engine.session().tracks.iter().find(|t| t.name == name).unwrap().mixer.trim_db
     };
-    h.query_all_by_label_contains("Reset -12.0 dB").find(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with("Keys"))).unwrap().click();
+    h.query_all_by_label_contains("-12.0 dB, reset PREAMP trim")
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with("Keys")))
+        .unwrap()
+        .click();
     h.run_steps(2);
     assert_eq!(trim(&h, "Keys"), 0.0, "the reset sets the trim to 0 dB");
     assert!(trim(&h, "Seq") < 0.0, "only that strip's trim");
@@ -142,7 +145,7 @@ fn master_and_vca_strips_offer_no_trim_reset() {
         );
     h.run_steps(4);
     let reset = |name: &str| {
-        h.query_all_by_label_contains("Reset -12.0 dB").filter(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with(name))).count()
+        h.query_all_by_label_contains("-12.0 dB, reset PREAMP trim").filter(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with(name))).count()
     };
     assert_eq!(reset("Keys"), 1, "an instrument strip shows its saved trim");
     for name in ["Main", "Lead"] {
@@ -187,4 +190,12 @@ fn a_saved_trim_shows_its_amount_in_a_narrow_strip() {
         .collect();
     let whole = painted.iter().filter(|p| p.contains("-12.0")).count();
     assert_eq!(whole, 2, "each narrow strip paints its whole saved trim; painted: {painted:?}");
+    // Its name starts with what is painted, then says what it does.
+    for name in ["Keys", "Seq"] {
+        let named = h
+            .query_all_by_label_contains(name)
+            .filter_map(|n| n.accesskit_node().label())
+            .any(|l| painted.iter().any(|p| p.contains("-12.0") && l.starts_with(p.as_str())) && l.contains("reset"));
+        assert!(named, "{name}'s reset is named starting with its painted amount");
+    }
 }

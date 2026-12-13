@@ -417,15 +417,14 @@ fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32
             let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
             inset(ui.painter(), kr, t.counter_bg);
             // The signed amount is the visible label, so it shows whole in a narrow strip; the
-            // action and the amount are in the name and the hover help.
+            // name starts with it and adds the action, and the hover help says both.
             let db = format!("{:+.1}", track.mixer.trim_db);
             let shown = format!("{db} dB");
-            let text = crate::localized_format!("Reset {db} dB", db = db.as_str());
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
             readout_style(c.style_mut(), t.counter_text);
             let resp = c
                 .add_sized(kr.size(), egui::Button::new(shown.as_str()).truncate())
-                .accessible_name(format!("{}, {}, {}", crate::localization::text("PREAMP"), text, track.name))
+                .accessible_name(format!("{shown}, {}, {}", crate::localization::text("reset PREAMP trim"), track.name))
                 .on_hover_text(crate::localized_format!(
                     "This track has no input to trim, but its saved trim of {db} dB still sets its level. Click to set it to 0 dB.",
                     db = db.as_str()
