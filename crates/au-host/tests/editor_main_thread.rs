@@ -32,9 +32,11 @@ fn main() {
     let mut p = soundcraft_au_host::instantiate_plugin(DELAY).expect("AUDelay");
     let mut ed = p.editor().expect("AUDelay has a Cocoa view");
     assert!(!ed.is_open());
-    assert_eq!(p.editor_size(), Ok((484, 255)));
+    // The view is Apple's, so its exact size is not ours to pin.
+    let size = p.editor_size().expect("AUDelay's view has a size");
+    assert!(size.0 > 0 && size.1 > 0, "{size:?}");
     assert!(!ed.is_open(), "the probe shows no window");
-    assert_eq!(p.editor_size(), Ok((484, 255)), "probing twice");
+    assert_eq!(p.editor_size(), Ok(size), "probing twice");
 
     // Views and windows are main-thread only.
     let off_main = std::thread::spawn(move || {

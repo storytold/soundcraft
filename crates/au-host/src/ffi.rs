@@ -917,28 +917,38 @@ impl Instance {
 }
 
 /// The parameter edits a listener heard, until the editor's next `idle`. Bounded: once full,
-/// further edits are dropped.
-#[derive(Default)]
+/// further edits are dropped. The queue has its whole room from the start and `push` never
+/// waits, so a unit that reports a change from its render callback does not allocate or block
+/// on the audio thread.
 struct Edits(std::sync::Mutex<Vec<(u32, f32)>>);
 
-impl Edits {
-    fn lock(&self) -> std::sync::MutexGuard<'_, Vec<(u32, f32)>> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+impl Default for Edits {
+    fn default() -> Self {
+        Edits(std::sync::Mutex::new(Vec::with_capacity(EDIT_CAP)))
     }
+}
 
+impl Edits {
+    /// Drops the edit when the queue is full or `take` holds it at this moment.
     fn push(&self, id: u32, value: f32) {
-        let mut q = self.lock();
+        let mut q = match self.0.try_lock() {
+            Ok(q) => q,
+            Err(std::sync::TryLockError::Poisoned(q)) => q.into_inner(),
+            Err(std::sync::TryLockError::WouldBlock) => return,
+        };
         if q.len() < EDIT_CAP && value.is_finite() {
             q.push((id, value));
         }
     }
 
+    /// The edits so far; the queue keeps its room.
     fn take(&self) -> Vec<(u32, f32)> {
-        self.lock().drain(..).collect()
+        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..).collect()
     }
 }
 
-/// Called by the listener, on the thread that changed the parameter (the view's: the main thread).
+/// Called by the listener, on the thread that changed the parameter: the main thread for a view,
+/// the audio thread for a unit that reports a change while it renders.
 unsafe extern "C" fn param_changed(user: *mut c_void, _object: *mut c_void, param: *const AudioUnitParameter, value: f32) {
     // SAFETY: `user` is the `Edits` the listener was created with, freed only after the listener
     // is disposed; `param` is null or valid for this call.
@@ -958,7 +968,7 @@ struct Listener {
 
 impl Listener {
     fn new(unit: AudioUnit, ids: &[u32]) -> Option<Listener> {
-        let edits = Box::into_raw(Box::new(Edits(std::sync::Mutex::new(Vec::new()))));
+        let edits = Box::into_raw(Box::<Edits>::default());
         let mut raw: *mut c_void = ptr::null_mut();
         // SAFETY: `edits` lives until `dispose` (after `AUListenerDispose`) or is leaked with the
         // listener. An interval of 0 calls back on the changing thread, without a run loop.
@@ -1499,5 +1509,22 @@ mod tests {
         assert_eq!(got.len(), EDIT_CAP);
         assert_eq!(got.last(), Some(&((EDIT_CAP - 1) as u32, 1.0)));
         assert!(e.take().is_empty());
+    }
+
+    #[test]
+    fn an_edit_never_waits_or_grows_the_queue() {
+        let e = Edits::default();
+        let room = e.0.lock().unwrap().capacity();
+        assert!(room >= EDIT_CAP);
+        {
+            let _held = e.0.lock().unwrap();
+            e.push(1, 0.5); // returns at once, the edit dropped
+        }
+        assert!(e.take().is_empty());
+        for i in 0..EDIT_CAP {
+            e.push(i as u32, 1.0);
+        }
+        assert_eq!(e.take().len(), EDIT_CAP);
+        assert_eq!(e.0.lock().unwrap().capacity(), room, "taking keeps the room");
     }
 }
