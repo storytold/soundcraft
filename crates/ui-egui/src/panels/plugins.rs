@@ -182,6 +182,19 @@ fn eq_curve(ui: &mut Ui, id: &str, ins: &soundcraft_model::Insert) {
 }
 
 /// Folder for a plugin's user presets.
+/// The settings of a built-in plugin's preset that recall applies: the ones the plugin still has, with a number for a
+/// value. Old presets can carry others; the rest still apply without them.
+pub(crate) fn recallable(
+    info: &soundcraft_dsp::PluginInfo,
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    params
+        .iter()
+        .filter(|(k, val)| info.params.iter().any(|pi| pi.id == k.as_str()) && val.as_f64().is_some_and(f64::is_finite))
+        .map(|(k, val)| (k.clone(), val.clone()))
+        .collect()
+}
+
 pub(crate) fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
     app.preset_dir.as_ref().map(|d| d.join(crate::preset_folder_name(plugin)))
 }
@@ -301,14 +314,7 @@ fn preset_menu(
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
             {
                 // Old presets may carry parameters the plugin no longer exposes; drop them so recall succeeds.
-                let params: serde_json::Map<String, serde_json::Value> = v
-                    .get("params")
-                    .and_then(serde_json::Value::as_object)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(k, val)| info.params.iter().any(|pi| pi.id == k.as_str()) && val.as_f64().is_some_and(f64::is_finite))
-                    .map(|(k, val)| (k.clone(), val.clone()))
-                    .collect();
+                let params = v.get("params").and_then(serde_json::Value::as_object).map(|p| recallable(info, p)).unwrap_or_default();
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": n}));
             }
             ui.close();

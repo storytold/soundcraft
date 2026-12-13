@@ -190,6 +190,9 @@ pub struct PluginManager {
     read_warned: bool,
     /// The control that had the keyboard last frame, to scroll a newly focused one into view.
     last_focus: Option<egui::Id>,
+    /// The last read ran under an agent's roots, which can keep the settings file out of reach: the first frame
+    /// outside them reads again, so the window doesn't keep what the agent was shown.
+    scoped: bool,
 }
 
 impl PluginManager {
@@ -325,11 +328,17 @@ fn refresh(app: &mut SoundApp) {
         app.plugin_manager.recount |= !app.plugin_manager.stale;
         app.plugin_manager.stale = true;
     }
+    let confined = soundcraft_engine::file_access::current().is_some();
+    if app.plugin_manager.scoped && !confined {
+        app.plugin_manager.stale = true;
+    }
     // Read at least once: a window restored from the saved layout was never opened.
-    if !app.plugin_manager.stale && app.plugin_manager.reads > 0 {
+    let first_read = app.plugin_manager.reads == 0;
+    if !app.plugin_manager.stale && !first_read {
         return;
     }
     app.plugin_manager.stale = false;
+    app.plugin_manager.scoped = confined;
     app.plugin_manager.reads += 1;
     let messages_before = app.engine.messages_total();
     if let Ok(v) = run_noted(app, "plugins.list", json!({"all": true})) {
@@ -358,7 +367,8 @@ fn refresh(app: &mut SoundApp) {
     }
     let m = &mut app.plugin_manager;
     m.new_here.extend(m.rows.iter().filter(|r| r.status == "new").map(|r| r.id.clone()));
-    if std::mem::take(&mut m.opening) && !m.new_here.is_empty() {
+    // A window restored with the layout was never opened, but its first read shows the new plugins as an opening does.
+    if (std::mem::take(&mut m.opening) || first_read) && !m.new_here.is_empty() {
         // Shown once: the marker stays while the window is open and is gone next time.
         let ids: Vec<String> = m.new_here.iter().cloned().collect();
         let _ = run_noted(app, "plugins.mark_seen", json!({"plugins": ids}));
@@ -777,6 +787,24 @@ fn dirs_start(app: &SoundApp) -> std::path::PathBuf {
 mod tests {
     use super::{Column, Row};
     use serde_json::json;
+
+    /// What a read under an agent's roots got isn't kept: the first frame outside them reads again, then stays idle.
+    #[test]
+    fn a_read_under_an_agents_roots_is_read_again_outside_them() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let dir = std::env::temp_dir().join(format!("sc-manager-scoped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        confine(Some(&roots), || super::refresh(&mut app));
+        let agents = app.plugin_manager.reads;
+        super::refresh(&mut app);
+        assert!(app.plugin_manager.reads > agents, "read again outside the roots");
+        let again = app.plugin_manager.reads;
+        super::refresh(&mut app);
+        assert_eq!(app.plugin_manager.reads, again, "then idle");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// A plugin this window still shows as new sorts with the new ones after a reread reports it scanned.
     #[test]

@@ -11,7 +11,7 @@ mod clips;
 mod history;
 mod memory;
 mod plugins;
-pub(crate) use plugins::{preset_dir, preset_file, preset_names, rename_preset, save_preset};
+pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, rename_preset, save_preset};
 mod tracks;
 mod transport;
 

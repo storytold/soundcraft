@@ -22,9 +22,10 @@ struct Registry {
     user_dirs: Vec<PathBuf>,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
-    infos: HashMap<String, &'static PluginInfo>,
-    /// Ids that failed to instantiate (not retried every UI frame).
-    failed: HashSet<String>,
+    /// Each is kept with the file it was learned from: it describes that copy only.
+    infos: HashMap<String, (PathBuf, &'static PluginInfo)>,
+    /// Ids that failed to instantiate (not retried every UI frame), with the file that failed: another copy is tried.
+    failed: HashMap<String, PathBuf>,
     /// Each file the last scan read, with its modified time and the plugins in it, so a scan for new plugins reads
     /// only files that are new or changed.
     files: HashMap<PathBuf, (Stamp, Vec<Vst3Descriptor>)>,
@@ -96,6 +97,21 @@ fn may_load_with(path: &Path, check: impl Fn(&Path) -> bool) -> bool {
     // The bundle's binary folders first, so finding the binary never lists a linked folder out of reach.
     let folders_ok = paths::arch_dirs(paths::Os::current()).iter().map(|d| path.join("Contents").join(d)).all(|f| !f.exists() || check(&f));
     check(path) && folders_ok && paths::bundle_binary(path).is_none_or(|b| check(&b))
+}
+
+/// The file the catalog's plugin `id` comes from now.
+fn source<'a>(r: &'a Registry, id: &str) -> Option<&'a PathBuf> {
+    r.scanned.iter().flatten().find(|d| d.id == id).map(|d| &d.path)
+}
+
+/// The parameters learned for `id`, if they were learned from the copy the catalog holds now.
+fn info_for(r: &Registry, id: &str) -> Option<&'static PluginInfo> {
+    r.infos.get(id).filter(|(p, _)| source(r, id) == Some(p)).map(|(_, i)| *i)
+}
+
+/// `id` failed to start, and the copy that failed is the one the catalog holds now.
+fn failed_now(r: &Registry, id: &str) -> bool {
+    r.failed.get(id).is_some_and(|p| source(r, id) == Some(p))
 }
 
 fn registry() -> &'static Mutex<Registry> {
@@ -278,11 +294,17 @@ pub fn scan_new() -> Vec<Vst3Descriptor> {
 pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     ensure_scanned(&mut r);
-    let fixed = paths::default_search_paths().into_iter().chain(r.extra_dirs.iter().cloned()).any(|d| path.starts_with(d));
+    let fixed = in_fixed_folder(path, paths::default_search_paths().into_iter().chain(r.extra_dirs.iter().cloned()));
     if !fixed && !may_load(path) {
         return Err(Vst3Error::Load(path.display().to_string(), "it is outside the folders this caller may read".into()));
     }
     read_one(&mut r, path, stamp(path), Bundle::is_loaded(path), load_bundle).map(|ds| ds.len())
+}
+
+/// `path` is in one of the `fixed` folders by name, without a `..` that could lead out of it (such a path is checked
+/// like any of the user's).
+fn in_fixed_folder(path: &Path, fixed: impl IntoIterator<Item = PathBuf>) -> bool {
+    !path.components().any(|c| c == std::path::Component::ParentDir) && fixed.into_iter().any(|d| path.starts_with(d))
 }
 
 /// Reads one file into the registry, keeping every other file's plugins. A file that changed while its old code is
@@ -295,7 +317,27 @@ fn read_one(
     loaded: bool,
     load: impl FnOnce(&Path) -> Result<Vec<Vst3Descriptor>, Vst3Error>,
 ) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
+    let result = read_into(r, path, stamp, loaded, load);
+    r.scanned = Some(merged(&r.files));
+    changed();
+    result
+}
+
+/// [`read_one`], leaving the catalog to be rebuilt once the caller has read all its files.
+fn read_into(
+    r: &mut Registry,
+    path: &Path,
+    stamp: Stamp,
+    loaded: bool,
+    load: impl FnOnce(&Path) -> Result<Vec<Vst3Descriptor>, Vst3Error>,
+) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
     if let Some(e) = restart_needed(r, path, &stamp, loaded) {
+        // Listed as loaded, as a scan lists it, when its folder came back after a scan left it out.
+        if !r.files.contains_key(path)
+            && let Some(kept) = r.loaded.get(path).cloned()
+        {
+            r.files.insert(path.to_path_buf(), kept);
+        }
         r.failures.insert(path.to_path_buf(), (stamp, e.to_string()));
         return Err(e);
     }
@@ -321,8 +363,6 @@ fn record_rescan(r: &mut Registry, path: &Path, stamp: Stamp, result: &Result<Ve
             r.failures.insert(path.to_path_buf(), (stamp, e.to_string()));
         }
     }
-    r.scanned = Some(merged(&r.files));
-    changed();
 }
 
 /// Sets the folders searched on top of the standard ones. Nothing is scanned or loaded here: the next scan reads them.
@@ -377,15 +417,16 @@ pub fn add_search_dir(dir: &Path) -> usize {
         r.extra_dirs.push(dir.to_path_buf());
     }
     // Each file goes in the per-file cache like a scan's, so reading one of them again keeps the others.
-    changed();
     let mut ids = HashSet::new();
     for path in paths::find_bundles(&[dir.to_path_buf()]) {
-        match read_one(&mut r, &path, stamp(&path), Bundle::is_loaded(&path), load_bundle) {
+        match read_into(&mut r, &path, stamp(&path), Bundle::is_loaded(&path), load_bundle) {
             Ok(ds) => ids.extend(ds.into_iter().map(|d| d.id)),
             Err(e) => log::warn!("{e}"),
         }
     }
-    r.scanned.get_or_insert_with(Vec::new);
+    // One rebuild for the folder, not one per file.
+    r.scanned = Some(merged(&r.files));
+    changed();
     ids.len()
 }
 
@@ -477,27 +518,28 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
     let desc = {
         let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        if r.failed.contains(id) {
+        let desc = ensure_scanned(&mut r).iter().find(|d| d.id == id).cloned().ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
+        if r.failed.get(id) == Some(&desc.path) {
             return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
         }
-        ensure_scanned(&mut r).iter().find(|d| d.id == id).cloned().ok_or_else(|| Vst3Error::NotFound(id.to_string()))?
+        desc
     };
     let made = Bundle::load(&desc.path).and_then(|b| b.instantiate(&cid));
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
-            let info = match r.infos.get(id) {
-                Some(i) => *i,
+            let info = match r.infos.get(id).filter(|(p, _)| *p == desc.path) {
+                Some((_, i)) => *i,
                 None => {
                     let i = build_info(&desc, &inst);
-                    r.infos.insert(id.to_string(), i);
+                    r.infos.insert(id.to_string(), (desc.path.clone(), i));
                     i
                 }
             };
             Ok((inst, info))
         }
         Err(e) => {
-            r.failed.insert(id.to_string());
+            r.failed.insert(id.to_string(), desc.path.clone());
             Err(e)
         }
     }
@@ -518,10 +560,10 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     parse_id(id)?;
     {
         let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(i) = r.infos.get(id) {
-            return Some(*i);
+        if let Some(i) = info_for(&r, id) {
+            return Some(i);
         }
-        if r.failed.contains(id) {
+        if failed_now(&r, id) {
             return None;
         }
     }
@@ -562,9 +604,9 @@ mod tests {
         };
         let mut r = Registry::default();
         r.files.insert(path.clone(), ((None, None), vec![d.clone()]));
-        r.failed.insert(d.id.clone());
+        r.failed.insert(d.id.clone(), path.clone());
         record_rescan(&mut r, &path, (None, None), &Ok(vec![d.clone()]));
-        assert!(!r.failed.contains(&d.id), "a working copy read again is tried again, not refused as failed before");
+        assert!(!r.failed.contains_key(&d.id), "a working copy read again is tried again, not refused as failed before");
     }
 
     fn desc(id: &str, path: &Path) -> Vst3Descriptor {
@@ -646,6 +688,7 @@ mod tests {
         adopt(&mut r, HashMap::new(), HashMap::new(), &HashSet::new());
         let e = read_one(&mut r, &path, at(2), true, |_| panic!("the cached module would answer")).expect_err("not reread");
         assert!(e.to_string().contains("restart"), "{e}");
+        assert!(r.scanned.iter().flatten().any(|d| d.id == "vst3:back"), "listed again as it was loaded");
     }
 
     /// A file replaced on disk while its old code is loaded isn't presented as read again: its plugins stay listed and
@@ -684,16 +727,16 @@ mod tests {
         let mut r = Registry::default();
         r.files.insert(one.clone(), (at(1), vec![desc("vst3:p", &one)]));
         r.scanned = Some(merged(&r.files));
-        r.failed.insert("vst3:p".into());
+        r.failed.insert("vst3:p".into(), one.clone());
         let files = r.files.clone();
         adopt(&mut r, files, HashMap::new(), &HashSet::new());
-        assert!(r.failed.contains("vst3:p"), "unchanged: still refused");
+        assert!(r.failed.contains_key("vst3:p"), "unchanged: still refused");
         adopt(&mut r, HashMap::from([(two.clone(), (at(1), vec![desc("vst3:p", &two)]))]), HashMap::new(), &HashSet::new());
-        assert!(!r.failed.contains("vst3:p"), "another copy is tried");
-        r.failed.insert("vst3:p".into());
+        assert!(!r.failed.contains_key("vst3:p"), "another copy is tried");
+        r.failed.insert("vst3:p".into(), two.clone());
         let files = r.files.clone();
         adopt(&mut r, files, HashMap::new(), &HashSet::from([two.clone()]));
-        assert!(!r.failed.contains("vst3:p"), "a copy read again is tried");
+        assert!(!r.failed.contains_key("vst3:p"), "a copy read again is tried");
     }
 
     /// Installing or repairing the binary inside a bundle folder counts as a change, though the folder's own time
@@ -714,5 +757,38 @@ mod tests {
         std::fs::write(inner.join(name), b"x").unwrap();
         assert_ne!(stamp(&bundle), before, "the installed binary changes the bundle's stamp");
         let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// Parameters and a start failure belong to the copy they came from: when another copy takes the id, neither is
+    /// used for it.
+    #[test]
+    fn what_one_copy_taught_isnt_used_for_another_copy_with_the_same_id() {
+        let (old, new) = (PathBuf::from("z/Old.vst3"), PathBuf::from("a/New.vst3"));
+        let info: &'static PluginInfo = Box::leak(Box::new(PluginInfo {
+            id: "vst3:p",
+            name: "P",
+            short_name: "P",
+            category: soundcraft_dsp::Category::Other,
+            params: &[],
+            is_instrument: false,
+            audiosuite: false,
+        }));
+        let mut r = Registry::default();
+        let _ = read_one(&mut r, &old, at(1), false, |p| Ok(vec![desc("vst3:p", p)]));
+        r.infos.insert("vst3:p".into(), (old.clone(), info));
+        assert!(info_for(&r, "vst3:p").is_some(), "the copy it was learned from");
+        let _ = read_one(&mut r, &new, at(1), false, |p| Ok(vec![desc("vst3:p", p)]));
+        assert_eq!(source(&r, "vst3:p"), Some(&new), "the earlier path wins the id");
+        assert!(info_for(&r, "vst3:p").is_none(), "the old copy's parameters aren't used for the new copy");
+        r.failed.insert("vst3:p".into(), old.clone());
+        assert!(!failed_now(&r, "vst3:p"), "a start of the old copy that failed late doesn't refuse the new one");
+    }
+
+    /// A file is taken as one in a fixed folder only when its path stays inside it: `..` out of one is checked.
+    #[test]
+    fn a_path_that_leaves_a_fixed_folder_by_dotdot_isnt_in_it() {
+        let fixed = || [PathBuf::from("std")];
+        assert!(in_fixed_folder(Path::new("std/P.vst3"), fixed()));
+        assert!(!in_fixed_folder(Path::new("std/../outside/P.vst3"), fixed()), "`..` leads out of the fixed folder");
     }
 }

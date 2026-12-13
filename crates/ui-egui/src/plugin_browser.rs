@@ -168,6 +168,11 @@ pub struct PluginBrowser {
     changes_read: u64,
     /// Opened on request while docked behind another tab: the dock brings it to the front once.
     pub(crate) reveal: bool,
+    /// The last read was started by a change from elsewhere, with the warnings it gave: the live region says how many
+    /// lines match the search now, beside them.
+    recount: Option<Vec<String>>,
+    /// The lines the list drew last frame, so the keyboard scrolls only to a line out of view.
+    shown: std::ops::Range<usize>,
     /// The name typed for a preset being saved or renamed (and the preset being renamed).
     preset_name: String,
     renaming: Option<String>,
@@ -341,6 +346,10 @@ fn drag_label(ctx: &egui::Context) {
 
 /// Read the plugins, the recent list and the user's preset names when the list went stale.
 pub(crate) fn refresh(app: &mut SoundApp) {
+    // Moved by a change from elsewhere while the window showed its list, not by the window's own action (which asks
+    // for the read itself) nor at an opening or the first read: recounted below.
+    let moved = app.engine.plugin_changes() != app.plugin_browser.changes_read;
+    let from_elsewhere = moved && app.plugin_browser.reads > 0 && !app.plugin_browser.stale;
     // Never read yet (a Browser restored open with the layout matches the engine's count too), or changed since.
     if app.plugin_browser.reads == 0 || app.engine.plugin_changes() != app.plugin_browser.changes_read {
         app.plugin_browser.stale = true;
@@ -348,6 +357,7 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     if !app.plugin_browser.stale {
         return;
     }
+    let messages_before = app.engine.messages_total();
     app.plugin_browser.stale = false;
     app.plugin_browser.reads += 1;
     let mut plugins: Vec<Plugin> = Vec::new();
@@ -381,7 +391,11 @@ pub(crate) fn refresh(app: &mut SoundApp) {
             presets.insert(p.id.clone(), names);
         }
     }
+    let warnings = app.engine.messages_since(messages_before).to_vec();
     let b = &mut app.plugin_browser;
+    if from_elsewhere {
+        b.recount = Some(warnings);
+    }
     // Counted after this read, so the read itself doesn't start another.
     b.changes_read = app.engine.plugin_changes();
     b.plugins = Arc::new(plugins);
@@ -560,7 +574,7 @@ fn apply_preset(app: &mut SoundApp, plugin: &str, track: soundcraft_model::Track
             v.get("params").and_then(Value::as_object).cloned().ok_or_else(|| crate::localization::text("the preset has no settings").to_string())?;
         // Old presets may carry settings a built-in plugin no longer has: those are left out so the rest still apply.
         match soundcraft_dsp::plugins().iter().find(|p| p.id == plugin) {
-            Some(info) => params.into_iter().filter(|(k, _)| info.params.iter().any(|pi| pi.id == k.as_str())).collect(),
+            Some(info) => crate::panels::recallable(info, &params),
             None => params,
         }
     };
@@ -740,10 +754,17 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     if focus {
         search.request_focus();
     }
-    if search.changed() {
-        // The list changes away from the field that has the keyboard: say how many match.
+    let recount = app.plugin_browser.recount.take().filter(|_| !app.plugin_browser.search.trim().is_empty());
+    if search.changed() || recount.is_some() {
+        // The list changes away from the field that has the keyboard (a search typed, or a change from elsewhere):
+        // say how many match, beside what the read that recounted warned.
         let n = lines(&app.plugin_browser).len();
-        app.plugin_browser.note = crate::plugin_manager::match_count(n);
+        let mut note = crate::plugin_manager::match_count(n);
+        for w in recount.into_iter().flatten() {
+            note.push(' ');
+            note.push_str(&w);
+        }
+        app.plugin_browser.note = note;
     }
     let b = &app.plugin_browser;
     let lines = lines(b);
@@ -784,12 +805,30 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
 
     // Keys while the list has the keyboard.
     let focused_line = ui.ctx().memory(|m| lines.iter().position(|l| m.has_focus(line_id(&plugins[l.plugin].id, l.preset.as_deref()))));
-    let (down, enter, f, h, esc) = ui.input(|i| {
-        (i.key_pressed(Key::ArrowDown), i.key_pressed(Key::Enter), i.key_pressed(Key::F), i.key_pressed(Key::H), i.key_pressed(Key::Escape))
+    let (down, up, enter, f, h, esc) = ui.input(|i| {
+        (
+            i.key_pressed(Key::ArrowDown),
+            i.key_pressed(Key::ArrowUp),
+            i.key_pressed(Key::Enter),
+            i.key_pressed(Key::F),
+            i.key_pressed(Key::H),
+            i.key_pressed(Key::Escape),
+        )
     });
     let mut want = None;
     if search.has_focus() && down && !lines.is_empty() {
         want = Some(selected_at.unwrap_or(0));
+    }
+    // Up and Down move along the list here, not by egui's nearest-widget search: that only finds lines drawn, and
+    // the list draws only those in view.
+    if let Some(at) = focused_line
+        && (up || down)
+    {
+        ui.memory_mut(|m| m.move_focus(egui::FocusDirection::None));
+        let to = if down { (at + 1).min(lines.len() - 1) } else { at.saturating_sub(1) };
+        if to != at {
+            want = Some(to);
+        }
     }
     if let Some(at) = focused_line {
         let l = &lines[at];
@@ -816,12 +855,19 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     // Rows touch: the spacing `show_rows` measures with is the one they are drawn with.
     ui.spacing_mut().item_spacing.y = 0.0;
     let mut area = egui::ScrollArea::vertical().id_salt("soundcraft-plugin-browser-list").auto_shrink([false, false]);
-    if let Some(i) = want {
-        // The line the keyboard goes to may be scrolled away, where `show_rows` wouldn't draw it to take the focus.
-        area = area.vertical_scroll_offset(i as f32 * ROW);
+    let last = app.plugin_browser.shown.clone();
+    if let Some(i) = want
+        && !last.contains(&i)
+    {
+        // The line the keyboard goes to is scrolled away, where `show_rows` wouldn't draw it to take the focus: it
+        // comes in at the edge it was past.
+        let top = if i < last.start { i } else { (i + 1).saturating_sub(last.len().max(1)) };
+        area = area.vertical_scroll_offset(top as f32 * ROW);
     }
+    let mut shown = 0..0;
     area.show_rows(ui, ROW, lines.len(), |ui, range| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        shown = range.clone();
         for i in range {
             let l = &lines[i];
             let p = &plugins[l.plugin];
@@ -917,6 +963,7 @@ fn list(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
             });
         }
     });
+    app.plugin_browser.shown = shown;
 }
 
 /// The right pane: the selected plugin's tile, details, Insert and favorite buttons, and its presets.
@@ -970,7 +1017,15 @@ fn details(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
 
 /// The selected plugin's presets: the user's own (with save, rename and delete), then the factory ones.
 fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, asks: &mut Vec<Ask>) {
-    let can_save = on_destination(app, &p.id).is_some() && !p.instrument() && crate::panels::preset_dir(app, &p.id).is_some();
+    // A hosted plugin keeps settings of its own beside its parameters, which a preset doesn't hold yet: saving one
+    // would bring back only part of what it had.
+    let hosted = p.format != "builtin";
+    let can_save = !hosted && on_destination(app, &p.id).is_some() && !p.instrument() && crate::panels::preset_dir(app, &p.id).is_some();
+    let why_not = if hosted {
+        "Saving a hosted plugin's settings as a preset isn't supported yet: its own state wouldn't be kept."
+    } else {
+        "Insert the plugin on the track first: Save current keeps its settings there."
+    };
     ui.horizontal(|ui| {
         ui.label(egui::RichText::new(crate::localization::text("Presets")).font(bold(13.0)).color(t.text));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -991,7 +1046,7 @@ fn presets(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, at: usize, p: &Plugin, a
                     }
                 })
                 .response
-                .on_disabled_hover_text(crate::localization::text("Insert the plugin on the track first: Save current keeps its settings there."));
+                .on_disabled_hover_text(crate::localization::text(why_not));
             });
         });
     });
@@ -1142,6 +1197,9 @@ fn act(app: &mut SoundApp, ask: Ask) {
 
 /// Save the settings of the plugin's insert on the destination track as a user preset.
 fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, String> {
+    if p.format != "builtin" {
+        return Err(crate::localization::text("saving a hosted plugin's settings as a preset isn't supported yet").to_string());
+    }
     let (track, slot) = on_destination(app, &p.id).ok_or_else(|| crate::localization::text("the plugin isn't on the track").to_string())?;
     let params = app.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref().map(|i| json!(i.params))).unwrap_or_default();
     let dir = crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("user presets need the desktop app").to_string())?;
@@ -1155,6 +1213,38 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
 #[cfg(test)]
 mod tests {
     use crate::theme::Tokens;
+    use serde_json::json;
+
+    /// A preset setting that isn't a number is left out, as the insert menu leaves it out, and the rest still apply.
+    #[test]
+    fn a_preset_setting_that_isnt_a_number_is_left_out_and_the_rest_apply() {
+        let dir = std::env::temp_dir().join(format!("sc-browser-preset-mixed-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let info = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument && p.params.len() >= 2).unwrap();
+        let (good, bad) = (&info.params[0], &info.params[1]);
+        let value = f64::from(good.min + (good.max - good.min) / 2.0);
+        let folder = dir.join(crate::preset_folder_name(info.id));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::write(folder.join("Mixed.json"), json!({"params": {good.id: value, bad.id: "loud"}}).to_string()).unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(dir.clone());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": info.id})).unwrap();
+        let track = soundcraft_model::TrackId(t);
+        assert!(super::apply_preset(&mut app, info.id, track, 0, "Mixed").is_ok(), "the number setting applies");
+        let got = app.engine.session().track(track).unwrap().mixer.inserts[0].as_ref().unwrap().params[good.id];
+        assert!((f64::from(got) - value).abs() < 1e-3, "{got} vs {value}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Save current refuses a hosted plugin and says why: a preset of its parameters alone would lose its own state.
+    #[test]
+    fn save_current_says_a_hosted_plugins_preset_isnt_supported() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let p = super::Plugin::from_value(&json!({"id": "clap:x", "name": "X", "format": "clap", "kind": "effect", "category": "eq"})).unwrap();
+        let err = super::save_current(&mut app, &p, "Mine").unwrap_err();
+        assert!(err.contains("isn't supported"), "{err}");
+    }
 
     #[test]
     fn a_folder_named_like_a_preset_isnt_listed_as_one() {

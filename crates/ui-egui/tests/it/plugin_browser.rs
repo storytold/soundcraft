@@ -7,15 +7,18 @@ use soundcraft_ui_egui::plugin_browser::{self, Side};
 use soundcraft_ui_egui::{Services, SoundApp};
 
 pub(crate) fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    harness_sized(app, vec2(1600.0, 1000.0))
+}
+
+fn harness_sized(app: SoundApp, size: egui::Vec2) -> Harness<'static, SoundApp> {
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(size).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(3);
     h
 }
@@ -286,4 +289,39 @@ fn a_search_finds_the_category_as_shown_in_the_interface_language() {
     h.run_steps(2);
     search(&mut h, "dinâmica");
     assert!(!h.state().plugin_browser.note.contains("No plugins match"), "{}", h.state().plugin_browser.note);
+}
+
+/// A change made elsewhere that alters what the search matches is announced with the new count.
+#[test]
+fn a_change_from_elsewhere_recounts_the_search_in_the_live_region() {
+    let mut h = opened(true);
+    let (id, name) = unique_effect();
+    search(&mut h, &name);
+    assert!(h.state().plugin_browser.note.contains("1 match"), "{}", h.state().plugin_browser.note);
+    h.state_mut().engine.execute("plugins.set_hidden", &json!({"plugin": id, "value": true})).unwrap();
+    h.run_steps(3);
+    let note = h.state().plugin_browser.note.clone();
+    assert!(note.contains("No plugins match"), "the hidden match is no longer counted: {note}");
+}
+
+/// Down walks the whole list, scrolling as it goes, in a window too short to show it all.
+#[test]
+fn down_reaches_the_last_line_of_a_list_longer_than_the_window() {
+    let mut h = open(harness_sized(app(true), vec2(1600.0, 360.0)));
+    let mut e = soundcraft_engine::Engine::default();
+    let v = e.execute("plugins.list", &json!({})).unwrap();
+    let mut all: Vec<(String, String)> = v["plugins"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["name"].as_str().unwrap_or_default().to_lowercase(), p["id"].as_str().unwrap_or_default().to_string()))
+        .collect();
+    all.sort();
+    let last = all.last().unwrap().1.clone();
+    press(&mut h, Key::ArrowDown);
+    for _ in 0..all.len() {
+        press(&mut h, Key::ArrowDown);
+    }
+    assert_eq!(h.state().plugin_browser.selected.as_deref(), Some(last.as_str()), "the selection follows the keyboard to the end");
+    assert_eq!(focused(&h), Some(plugin_browser::line_id(&last, None)), "and so does egui's focus");
 }
