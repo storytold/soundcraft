@@ -787,6 +787,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     if matches!(id, "setup.playback_engine" | "setup.hardware") {
         return Some(crate::windows::setup_audio_command(app, id, p));
     }
+    // From what was played on the MIDI inputs, unless a script passes the notes.
+    if id == "event.retrospective_record" && p.get("notes").is_none() {
+        return Some(app.retro_record_command(p));
+    }
     // The devices themselves, not only the session's list (#1753).
     if id == "setup.midi_input_devices" {
         return Some(app.midi_input_devices_command(p));

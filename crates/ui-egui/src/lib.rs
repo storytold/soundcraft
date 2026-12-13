@@ -506,6 +506,8 @@ pub struct SoundApp {
     /// The MIDI input each record-enabled track had when the current pass started: the pass
     /// records from it even if the track is switched to another device meanwhile.
     midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
+    /// What was played outside record passes, for Retrospective Record (see `app::midi`).
+    pub(crate) retro: app::RetroBuffer,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).

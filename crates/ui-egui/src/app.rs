@@ -13,6 +13,7 @@ mod control;
 mod files;
 mod input;
 mod midi;
+pub(crate) use midi::RetroBuffer;
 mod playback;
 mod plugins;
 
@@ -53,6 +54,7 @@ impl SoundApp {
             midi_scan_at: 0.0,
             midi_take: Vec::new(),
             midi_take_lost: 0,
+            retro: RetroBuffer::default(),
             midi_take_inputs: Vec::new(),
             play_loop: None,
             lost_shown: 0,

@@ -148,8 +148,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "event.retrospective_record",
             "Retrospective Record",
             ["Event"],
-            None,
-            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns captured MIDI into a clip (input quantize applies)",
+            Some("Alt+Shift+Z"),
+            "{track?, notes?: [{pitch, start?: position | start_ticks?, length_ticks?: 240, velocity?: 100}]} — turns MIDI into a clip (input quantize applies). In the app, without `notes`: what was played on the MIDI inputs since the last record pass, on the record-enabled and input-monitored MIDI and instrument tracks (else `track` or the first selected one), where it was heard while playing or from the insertion point while stopped. Headless without `notes`: {recorded: 0}",
             always,
             retro_record
         ),
@@ -388,6 +388,21 @@ fn quantize_opts(s: &Session) -> QuantizeOptions {
         swing: (s.edit.value("midi.input_quantize.swing", 0.0) / 100.0).clamp(0.0, 1.0) as f32,
         ..QuantizeOptions::default()
     }
+}
+
+/// A clip Retrospective Record made: its notes as played are kept for Restore Performance, and
+/// Input Quantize, when on, quantizes them. Whether it did.
+pub(crate) fn quantize_retro_clip(s: &mut Session, cid: ClipId) -> bool {
+    let quantized = s.edit.flag("midi.input_quantize");
+    let opts = quantize_opts(s);
+    let Some(ClipContent::Midi { sequence }) = s.find_clip_mut(cid).map(|c| &mut c.content) else { return false };
+    let performance = sequence.clone();
+    if quantized {
+        soundcraft_midi::ops::quantize(&mut sequence.notes, &opts);
+        sequence.sort();
+    }
+    s.midi_originals.insert(cid.0, performance);
+    quantized
 }
 
 fn midi_target(e: &Engine, p: &Value, id: &str) -> Result<TrackId> {

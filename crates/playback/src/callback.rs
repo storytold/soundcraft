@@ -610,6 +610,11 @@ impl AudioState {
             }
             // Asked for every event: a pass may begin while the queue is being read.
             take.event(stamp, take_age, &e);
+            // Outside a pass it is kept for Retrospective Record: where it was heard while the
+            // transport runs, when it arrived while it stands still.
+            if !take.within(stamp) {
+                feed.retro((pass.playing && !pass.stopped).then(|| take.heard_at(take_age)), stamp, &e);
+            }
             // From before its port's loss: its release may be among what was lost.
             if input_lost & midi_port_bit(e.port) != 0 && stamp <= feed.lost_at(e.port) {
                 continue;
@@ -1089,6 +1094,18 @@ impl TakeWriter<'_> {
         let at = at.max(self.reach).min(l.end.saturating_sub(1).max(l.start));
         self.reach = at;
         at
+    }
+
+    /// The timeline position the player was hearing `age` session frames ago, for an event that is
+    /// not part of a take (Retrospective Record): [`Self::at`] without its take's order, ends or
+    /// rounds owed. In a loop, a position before the loop start was heard at the end of the round
+    /// before.
+    fn heard_at(&self, age: i64) -> Samples {
+        let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
+        match self.looped {
+            Some(l) if at < l.start && self.pos >= l.start => at.saturating_add(l.len().max(1)).clamp(l.start, l.end.saturating_sub(1).max(l.start)),
+            _ => at.max(self.floor),
+        }
     }
 
     /// Of the rounds not in the take yet, how many lie between the heard position `at` and now.

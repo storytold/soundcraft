@@ -326,6 +326,26 @@ pub fn add_midi_recording_from(
     out
 }
 
+/// The largest retrospective take: what Event › Retrospective Record turns into clips at once.
+pub const MAX_RETRO_EVENTS: usize = 16_384;
+
+/// Event › Retrospective Record from MIDI played outside a record pass: `events` (timeline
+/// positions) over `range` become a clip on each track of `inputs` whose input took any of them,
+/// as a take of a pass over `range` would, in one undo step. The notes as played are kept for
+/// Restore Performance, and Input Quantize applies when it is on.
+pub fn add_retro_recording(e: &mut Engine, range: Range, events: &[MidiTakeEvent], devices: &[String], inputs: &[(TrackId, Route)]) -> MidiTake {
+    let before = e.session_arc();
+    let events = &events[events.len().saturating_sub(MAX_RETRO_EVENTS)..];
+    let take = add_midi_recording_from(e, range, MidiPass::Linear, events, devices, inputs, true);
+    for cid in &take.clips {
+        crate::cmd::event_more::quantize_retro_clip(e.session_mut(), *cid);
+    }
+    if !take.clips.is_empty() {
+        e.push_undo("Retrospective Record", before);
+    }
+    take
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -392,6 +412,23 @@ mod tests {
         add_midi_recording(&mut e, range, &events, &devices, false);
         assert!(sequence(&e, all, range).ctrls.is_empty());
         assert!(add_midi_recording(&mut e, Range::new(5, 5), &events, &devices, false).clips.is_empty());
+    }
+
+    #[test]
+    fn a_retrospective_take_is_one_undo_step_quantized_with_its_performance_kept() {
+        let mut e = Engine::default();
+        let keys = armed(&mut e, "Keys", "none");
+        e.execute("event.input_quantize", &json!({"enabled": true, "grid": "1/4"})).unwrap();
+        let events = [ev(49_000, 0, 0x90, 60, 100), ev(60_000, 0, 0x80, 60, 0)];
+        let range = Range::new(48_000, 60_001);
+        let inputs = midi_record_inputs(&e);
+        let take = add_retro_recording(&mut e, range, &events, &["Keys".to_string()], &inputs);
+        assert_eq!(take.clips.len(), 1);
+        assert_eq!(sequence(&e, keys, range).notes[0].start, 0, "quantized to the beat");
+        assert_eq!(e.session().midi_originals.get(&take.clips[0].0).map(|s| s.notes[0].start), Some(40), "as played: 1000 samples late");
+        assert_eq!(e.undo_label(), Some("Retrospective Record"));
+        e.run("edit.undo").unwrap();
+        assert!(e.session().track(keys).unwrap().clips().is_empty());
     }
 
     #[test]
