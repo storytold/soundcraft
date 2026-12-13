@@ -539,18 +539,25 @@ mod tests {
     fn a_standard_folder_is_known_however_it_is_spelled() {
         let dir = std::fs::canonicalize(settings_dir("standard-spelling")).expect("canonical");
         let other = settings_dir("standard-spelling-other");
-        // The same folder as a path relative to the working folder (how a relative `CLAP_PATH` entry is reported),
-        // and as one with `..` in it.
+        // The same folder with `..` in it, wherever the temporary folder is.
+        let dotted = dir.join("..").join(dir.file_name().expect("name"));
+        assert!(super::names_a_standard_folder(&dir, std::slice::from_ref(&dotted)), "{dotted:?}");
+        assert!(!super::names_a_standard_folder(&other, &[dotted]), "another folder stays addable");
+        // A folder as a path relative to the working folder (how a relative `CLAP_PATH` entry is reported): made
+        // inside the working folder, so it is on the same drive as the path is read against.
         let cwd = std::env::current_dir().expect("cwd");
+        let near = cwd.join(format!("sc-standard-spelling-{}", std::process::id()));
+        std::fs::create_dir_all(&near).expect("folder");
+        let near = std::fs::canonicalize(&near).expect("canonical");
         let up = cwd.components().filter(|c| matches!(c, std::path::Component::Normal(_))).count();
         let mut relative = PathBuf::new();
         (0..up).for_each(|_| relative.push(".."));
-        dir.components().filter(|c| matches!(c, std::path::Component::Normal(_))).for_each(|c| relative.push(c));
-        let dotted = dir.join("..").join(dir.file_name().expect("name"));
-        for standard in [relative, dotted] {
-            assert!(super::names_a_standard_folder(&dir, std::slice::from_ref(&standard)), "{standard:?}");
-            assert!(!super::names_a_standard_folder(&other, &[standard]), "another folder stays addable");
-        }
+        near.components().filter(|c| matches!(c, std::path::Component::Normal(_))).for_each(|c| relative.push(c));
+        let named = super::names_a_standard_folder(&near, std::slice::from_ref(&relative));
+        let elsewhere = super::names_a_standard_folder(&other, &[relative.clone()]);
+        let _ = std::fs::remove_dir_all(&near);
+        assert!(named, "{relative:?}");
+        assert!(!elsewhere, "another folder stays addable");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&other);
     }
@@ -1592,6 +1599,38 @@ mod tests {
         let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(crate::plugin_catalog::PREFS_FILE)).unwrap()).unwrap();
         assert!(saved["recent"].as_array().is_none_or(|r| r.is_empty()), "not written by the desktop's save: {saved}");
         assert!(!e.plugin_marks.saved(), "and still reported unsaved");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    /// An insert the call's roots kept out of the file keeps its place among this run's inserts: a later saved insert
+    /// lists ahead of it, and a save of something else never moves it back behind the file's older entry.
+    #[test]
+    fn an_insert_kept_out_of_the_file_keeps_its_place_in_the_recent_list() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("recent-denied-order");
+        let agent = settings_dir("recent-denied-order-agent");
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        e.execute("plugins.list", &json!({})).unwrap();
+        // Saved: [chorus, compressor].
+        e.plugin_marks.note_recent("compressor").unwrap();
+        e.plugin_marks.note_recent("chorus").unwrap();
+        let recent = |e: &Engine| e.plugin_marks.current().recent().to_vec();
+        confine(Some(&roots), || assert!(e.plugin_marks.note_recent("compressor").is_err()));
+        assert_eq!(recent(&e)[..2], ["compressor".to_string(), "chorus".to_string()], "the newer insert leads");
+        e.execute("plugins.set_favorite", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+        assert_eq!(recent(&e)[..2], ["compressor".to_string(), "chorus".to_string()], "an unrelated save doesn't undo it");
+        confine(Some(&roots), || assert!(e.plugin_marks.note_recent("gate").is_err()));
+        e.plugin_marks.note_recent("delay").unwrap();
+        assert_eq!(
+            recent(&e)[..4],
+            ["delay".to_string(), "gate".to_string(), "compressor".to_string(), "chorus".to_string()],
+            "a later saved insert lists ahead of the ones kept out"
+        );
+        let saved: Value = serde_json::from_str(&std::fs::read_to_string(dir.join(crate::plugin_catalog::PREFS_FILE)).unwrap()).unwrap();
+        assert!(!saved["recent"].to_string().contains("gate"), "still never written: {saved}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&agent);
     }
