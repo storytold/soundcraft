@@ -17,6 +17,9 @@ const MAX_CHOICES: f64 = 128.0;
 struct Registry {
     scanned: Option<Vec<ClapDescriptor>>,
     extra_dirs: Vec<PathBuf>,
+    /// Set by a test harness through [`set_system_folders`]: scans read only `CLAP_PATH` and the
+    /// added folders.
+    no_system_folders: bool,
     /// One leaked `PluginInfo` per plugin type that was actually instantiated (bounded by the
     /// number of distinct installed plugins).
     infos: HashMap<String, &'static PluginInfo>,
@@ -69,13 +72,30 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
     out
 }
 
+/// The folders a scan reads: the standard ones (unless turned off), `CLAP_PATH`, then the added ones.
+fn scan_roots(r: &Registry) -> Vec<PathBuf> {
+    let mut dirs = if r.no_system_folders { paths::env_search_paths() } else { paths::default_search_paths() };
+    dirs.extend(r.extra_dirs.iter().cloned());
+    dirs
+}
+
 fn ensure_scanned(r: &mut Registry) -> &Vec<ClapDescriptor> {
     if r.scanned.is_none() {
-        let mut dirs = paths::default_search_paths();
-        dirs.extend(r.extra_dirs.iter().cloned());
+        let dirs = scan_roots(r);
         r.scanned = Some(scan_paths(&dirs));
     }
     r.scanned.get_or_insert_with(Vec::new)
+}
+
+/// Whether scans read the machine's standard plugin folders (on until turned off). Test harnesses
+/// turn them off so a test never loads the installed plugins; the app never does. Changing it
+/// forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    if r.no_system_folders == on {
+        r.no_system_folders = !on;
+        r.scanned = None;
+    }
 }
 
 pub fn scan() -> Vec<ClapDescriptor> {
@@ -210,4 +230,22 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     }
     // Instantiate once to learn the parameters (CLAP exposes them only on an instance).
     instantiate_raw(id).ok().map(|(_, info)| info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A scan's roots: the standard folders until a test harness turns them off, then only the
+    /// `CLAP_PATH` entries; added folders either way.
+    #[test]
+    fn turning_the_system_folders_off_keeps_only_the_env_and_added_folders() {
+        let mut r = Registry::default();
+        r.extra_dirs.push(PathBuf::from("added"));
+        let on = scan_roots(&r);
+        assert!(paths::default_search_paths().iter().all(|d| on.contains(d)), "{on:?}");
+        assert!(on.contains(&PathBuf::from("added")));
+        r.no_system_folders = true;
+        assert_eq!(scan_roots(&r), [paths::env_search_paths(), vec![PathBuf::from("added")]].concat());
+    }
 }

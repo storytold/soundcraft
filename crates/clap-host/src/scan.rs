@@ -11,35 +11,28 @@ const MAX_BUNDLES: usize = 4096;
 const MAX_ENTRIES: usize = 100_000;
 
 /// The standard CLAP search locations for this OS (existing or not), followed by every entry
-/// of the `CLAP_PATH` environment variable. In a debug build with `SOUNDCRAFT_NO_SYSTEM_PLUGINS` set (test runs:
-/// `cargo xtask ci` sets it), only `CLAP_PATH`, so tests never load the machine's plugins.
+/// of the `CLAP_PATH` environment variable.
 pub fn default_search_paths() -> Vec<PathBuf> {
-    search_paths(|k| std::env::var_os(k))
+    search_paths(|k| std::env::var_os(k), true)
 }
 
-/// [`default_search_paths`] with the environment given.
-fn search_paths(env: impl Fn(&str) -> Option<std::ffi::OsString>) -> Vec<PathBuf> {
-    let mut v = if skips_system_plugins(env("SOUNDCRAFT_NO_SYSTEM_PLUGINS"), cfg!(debug_assertions)) {
-        Vec::new()
-    } else {
+/// Only the entries of `CLAP_PATH`: what the registry scans once a test harness has turned the
+/// system folders off (`set_system_folders(false)`).
+pub fn env_search_paths() -> Vec<PathBuf> {
+    search_paths(|k| std::env::var_os(k), false)
+}
+
+/// The search list with the environment given; the standard locations only if `system_folders`.
+fn search_paths(env: impl Fn(&str) -> Option<std::ffi::OsString>, system_folders: bool) -> Vec<PathBuf> {
+    let mut v = if system_folders {
         os_search_paths(env("HOME").map(PathBuf::from), env("COMMONPROGRAMFILES").map(PathBuf::from), env("LOCALAPPDATA").map(PathBuf::from))
+    } else {
+        Vec::new()
     };
     if let Some(cp) = env("CLAP_PATH") {
         v.extend(std::env::split_paths(&cp).filter(|p| !p.as_os_str().is_empty()));
     }
     v
-}
-
-/// Whether a scan leaves out the machine's own plugin folders: only in a debug build (test runs;
-/// `cargo xtask ci` sets the variable) with `SOUNDCRAFT_NO_SYSTEM_PLUGINS` set and not empty. A
-/// release build ignores the variable, so a stray setting can't empty a user's plugin list, and
-/// a debug build that honours it says so in the log.
-fn skips_system_plugins(value: Option<std::ffi::OsString>, debug_build: bool) -> bool {
-    let skip = debug_build && value.is_some_and(|v| !v.is_empty());
-    if skip {
-        log::warn!("SOUNDCRAFT_NO_SYSTEM_PLUGINS is set: the system CLAP folders are not scanned");
-    }
-    skip
 }
 
 /// The OS-specific standard locations, given the relevant environment values.
@@ -221,22 +214,14 @@ mod tests {
             "LOCALAPPDATA" => Some("C:/LAD".into()),
             _ => None,
         };
-        assert_eq!(search_paths(env), v);
+        assert_eq!(search_paths(env, true), v);
     }
 
+    /// The roots a scan reads: the system folders unless a test harness turned them off, and
+    /// `CLAP_PATH` either way. No environment variable turns them off, so a debug app started from
+    /// a shell that exported the old test switch still finds its plugins.
     #[test]
-    fn only_a_debug_build_honours_the_no_system_plugins_switch() {
-        assert!(skips_system_plugins(Some("1".into()), true));
-        assert!(!skips_system_plugins(Some("1".into()), false), "a release build scans the system folders");
-        assert!(!skips_system_plugins(Some("".into()), true));
-        assert!(!skips_system_plugins(None, true));
-    }
-
-    /// The scan itself with the switch set: a debug build keeps only `CLAP_PATH`, a release build
-    /// scans the system folders as well. Run in release (`cargo test --release`) this fails if the
-    /// scan honours the switch regardless of the build.
-    #[test]
-    fn no_system_plugins_keeps_only_clap_path() {
+    fn only_the_harness_switch_leaves_out_the_system_folders() {
         let extra = std::env::join_paths(["/opt/clap-a", "/opt/clap-b"]).unwrap();
         let env = |k: &str| match k {
             "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("1".into()),
@@ -247,21 +232,10 @@ mod tests {
             _ => None,
         };
         let only_path = vec![PathBuf::from("/opt/clap-a"), PathBuf::from("/opt/clap-b")];
-        let expected = if cfg!(debug_assertions) {
-            only_path
-        } else {
-            [os_search_paths(Some("/home/u".into()), Some("C:/CPF".into()), Some("C:/LAD".into())), only_path].concat()
-        };
-        assert_eq!(search_paths(env), expected);
-        // Set but empty counts as unset.
-        let env = |k: &str| match k {
-            "SOUNDCRAFT_NO_SYSTEM_PLUGINS" => Some("".into()),
-            "HOME" => Some("/home/u".into()),
-            "COMMONPROGRAMFILES" => Some("C:/CPF".into()),
-            "LOCALAPPDATA" => Some("C:/LAD".into()),
-            _ => None,
-        };
-        assert_eq!(search_paths(env), os_search_paths(Some("/home/u".into()), Some("C:/CPF".into()), Some("C:/LAD".into())));
+        let system = os_search_paths(Some("/home/u".into()), Some("C:/CPF".into()), Some("C:/LAD".into()));
+        assert!(!system.is_empty());
+        assert_eq!(search_paths(env, true), [system, only_path.clone()].concat());
+        assert_eq!(search_paths(env, false), only_path);
     }
 
     #[test]
