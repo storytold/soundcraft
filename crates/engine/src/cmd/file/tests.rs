@@ -797,6 +797,34 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A copy of the take already in the destination under a later name (its first name free) is
+/// found and reused before any new file is made.
+#[test]
+fn a_copy_of_a_long_import_under_a_later_name_is_reused() {
+    let dir = fresh_dir("import-copy-later-name");
+    let flac = tone_flac(&dir, "long.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let saved = std::fs::read_dir(copy.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+    let stem = saved.file_stem().unwrap().to_string_lossy().into_owned();
+    std::fs::rename(&saved, saved.with_file_name(format!("{stem}_01.wav"))).unwrap();
+    let opened = crate::io::streamed_outputs();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the copy under the later name is reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&copy.join("Audio Files")), 1);
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    drop((_limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A link left in the destination that names the file a save is about to write is never taken
 /// for a copy of the take, and its name is passed over. (Skipped where links cannot be made.)
 #[test]

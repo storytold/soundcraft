@@ -1076,20 +1076,27 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 /// `dir` named as [`store_wav`] names it, a block at a time: no more than a block is held, however
 /// long the take. As in [`store_wav`], a regular file of that name already there that may be read
 /// and holds exactly the bytes the take would be written as is used instead (a copy of the session
-/// saved again into the same folder). That is checked before anything is written: the take is
-/// encoded again and compared with the file as it goes, so a match needs no room for another copy.
-/// Any other name in use, a link included, is passed over without being opened or asked about. The
-/// new file is made through the write roots' check, never over an existing one; a failure removes
-/// the part written. Returns the file's name and whether it is new.
+/// saved again into the same folder), under any of the names the take may have. Every such file is
+/// checked before anything is written: the take is encoded again and compared with the file as it
+/// goes, so a match needs no room for another copy. Any other name in use, a link included, is
+/// passed over without being opened or asked about. Only then is the new file made, at the first
+/// free name, through the write roots' check and never over an existing one; a failure removes the
+/// part written. Returns the file's name and whether it is new.
 #[cfg(not(target_arch = "wasm32"))]
 fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+    // The names of the take already in the folder, in order; none when the folder may not be read.
+    let mut used: Vec<u32> = match crate::file_access::check_read(dir).ok().and_then(|()| std::fs::read_dir(dir).ok()) {
+        Some(entries) => entries.filter_map(|entry| take_number(&entry.ok()?.file_name().to_string_lossy(), stem)).collect(),
+        None => Vec::new(),
+    };
+    used.sort_unstable();
+    if let Some(&k) = used.iter().find(|&&k| holds_streamed(&dir.join(name(k)), st, rate)) {
+        return Ok((name(k), false));
+    }
     for k in 0..10_000u32 {
         let path = dir.join(name(k));
         if std::fs::symlink_metadata(&path).is_ok() {
-            if holds_streamed(&path, st, rate) {
-                return Ok((name(k), false));
-            }
             continue;
         }
         let Some(f) = create_new_file(&path)? else { continue };
@@ -1102,6 +1109,19 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
         return Ok((name(k), true));
     }
     Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
+}
+
+/// Which of the names [`store_streamed`] gives a take of `stem` `file` is: `k` for `{stem}.wav`
+/// (0) or `{stem}_{k:02}.wav`, below 10 000.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_number(file: &str, stem: &str) -> Option<u32> {
+    let rest = file.strip_prefix(stem)?.strip_suffix(".wav")?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    let digits = rest.strip_prefix('_')?;
+    let k: u32 = digits.parse().ok()?;
+    (k > 0 && k < 10_000 && digits == format!("{k:02}")).then_some(k)
 }
 
 #[cfg(test)]
@@ -1178,7 +1198,11 @@ impl SameBytes {
             return false;
         }
         let mut start = vec![0u8; head];
-        self.file.seek(std::io::SeekFrom::Start(0)).is_ok() && self.file.read_exact(&mut start).is_ok() && start == self.head
+        self.file.seek(std::io::SeekFrom::Start(0)).is_ok()
+            && self.file.read_exact(&mut start).is_ok()
+            && start == self.head
+            // Still that long now it has all been read: a file another program grew meanwhile is not it.
+            && self.file.metadata().is_ok_and(|m| m.len() == self.end)
     }
 }
 
