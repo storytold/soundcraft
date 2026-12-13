@@ -319,6 +319,9 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     if let Some((id, mut p)) = op {
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
+        // These re-sort the notes (Quantize can move one onto another's tick): the selected
+        // indices could now name other notes.
+        app.midi.selected.clear();
     }
 }
 
