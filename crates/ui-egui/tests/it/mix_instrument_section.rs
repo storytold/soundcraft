@@ -113,5 +113,14 @@ fn a_hosted_instrument_slot_opens_its_menu_from_the_keyboard() {
             h.run_steps(3);
             assert!(h.query_by_label(search).is_none(), "Escape closes the menu");
         }
+        // Once the keyboard's menu is closed, a click opens the plugin window as before.
+        h.get_by_label_contains("Instrument for Seq").click();
+        h.run_steps(3);
+        assert!(h.query_by_label(search).is_none(), "{key:?}: a click after the keyboard's menu doesn't open the menu");
+        assert_eq!(h.state().ui.plugin_windows.len(), 1, "{key:?}: a click after the keyboard's menu opens the plugin window");
+        // And a right-click opens the menu at the pointer again.
+        h.get_by_label_contains("Instrument for Seq").click_secondary();
+        h.run_steps(3);
+        assert!(h.query_by_label(search).is_some(), "{key:?}: a right-click after the keyboard's menu opens the menu");
     }
 }

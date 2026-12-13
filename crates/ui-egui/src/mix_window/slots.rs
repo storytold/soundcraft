@@ -56,10 +56,10 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         if escaped {
             resp.request_focus();
         }
-        ui.ctx().data_mut(|d| d.remove::<bool>(by_key_id));
+        ui.ctx().data_mut(|d| d.remove_temp::<bool>(by_key_id));
     } else if !escape {
         // An Escape the menu kept open (it cleared the search) counts no longer.
-        ui.ctx().data_mut(|d| d.remove::<bool>(escape_id));
+        ui.ctx().data_mut(|d| d.remove_temp::<bool>(escape_id));
     }
     crate::sampler_window::drop_target(app, ui.ctx(), r, id);
 }
