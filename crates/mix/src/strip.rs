@@ -69,6 +69,8 @@ pub(crate) struct Strip {
     /// While the engine runs only for hosted instruments: this strip is on such an instrument's
     /// route (its own track, or an aux or folder reading a bus it feeds). Set every block then.
     pub(crate) on_instrument_route: bool,
+    /// The last block left this strip silent off an instrument's route.
+    pub(crate) silenced: bool,
     pub(crate) gr: f32,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
@@ -174,6 +176,7 @@ impl Strip {
             clips_played: false,
             muted: false,
             on_instrument_route: false,
+            silenced: false,
             gr: 0.0,
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
@@ -536,7 +539,15 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         strip.gr = 0.0;
         strip.send_pre_age = SignalAge::Empty;
         strip.send_post_age = SignalAge::Empty;
+        // What its delay compensation still holds from before would play after the silence
+        // starts: let it go. Zeros go in from now on, so once is enough.
+        if !strip.silenced {
+            strip.align.clear();
+            strip.align_pre.clear();
+            strip.out_extra.clear();
+        }
     }
+    strip.silenced = silent;
     match t.kind {
         _ if silent => {}
         TrackKind::Audio if !live.input.is_empty() && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording))) => {

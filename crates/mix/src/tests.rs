@@ -2747,3 +2747,62 @@ fn a_silent_strip_does_not_mix_the_age_of_a_bus_the_instrument_feeds() {
         assert_ne!(eng.busses[&bus].age, send_automation::SignalAge::Mixed, "block {b}: the silent strip mixed the bus's age");
     }
 }
+
+#[test]
+fn a_muted_send_does_not_wake_the_aux_it_points_at() {
+    // The instrument's output goes to a bus nobody reads; its only send to the aux is muted.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.mute = true;
+    send.level_db = 0.0;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.sends[0] = Some(send);
+    let aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, t) > 0.01, "the instrument is not processed");
+    assert!(metered(&eng, aux) <= 1e-6, "an aux reached only through a muted send sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries what a muted send points at");
+    // Unmuted, the send carries the instrument there and the aux wakes.
+    s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().mute = false;
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux on an open send is silent");
+}
+
+#[test]
+fn a_track_that_stops_being_monitored_does_not_replay_its_delay_compensation() {
+    // A latent insert on the hosted instrument (routed away from the main mix) delays every other
+    // track: the monitored audio track's input waits in its alignment delay.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    s.edit.delay_compensation = true;
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    eng.adopt(vec![PreparedInstance {
+        track: t,
+        slot: 0,
+        id: "clap:test.lat".into(),
+        ch: 2,
+        plugin: Box::new(Lat(256, soundcraft_dsp::create("gain").unwrap())),
+    }]);
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(audio).unwrap().mixer.input_monitor = true;
+    s.track_mut(audio).unwrap().mixer.input = Route::Hardware("In 1".into());
+    eng.input = vec![vec![0.5; 512]];
+    eng.instruments_only = false;
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(out[0][500] > 0.1, "the monitored input is not heard");
+    // Monitoring stops; the hosted instrument keeps the engine running.
+    s.track_mut(audio).unwrap().mixer.input_monitor = false;
+    eng.instruments_only = true;
+    for _ in 0..2 {
+        eng.render(&s, 0, 512, &mut out);
+        assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the input delayed for compensation played after monitoring stopped");
+    }
+}

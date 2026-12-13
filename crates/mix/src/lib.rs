@@ -90,7 +90,7 @@ pub use offline::{
 pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use routing::solo_mutes;
-use routing::{any_solo, processing_order, structure_fingerprint};
+use routing::{any_solo, processing_order, solo_muted, structure_fingerprint};
 pub use stream::{
     OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, StreamedAudio, cue_streams, open_streamed, read_failures, read_failures_by_source,
     read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures, whole,
@@ -455,7 +455,7 @@ impl MixEngine {
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let order = std::mem::take(&mut self.order);
         if self.monitor_only && self.instruments_only {
-            self.mark_instrument_routes(s, &order);
+            self.mark_instrument_routes(s, &order, pos);
         }
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
@@ -494,9 +494,10 @@ impl MixEngine {
     /// instruments' own tracks, then (in processing order, so a chain of auxes follows) each aux
     /// or folder that reads a bus one of them feeds. Everything else stays silent. Does not
     /// allocate once the bus list has its capacity.
-    fn mark_instrument_routes(&mut self, s: &Session, order: &[usize]) {
+    fn mark_instrument_routes(&mut self, s: &Session, order: &[usize], pos: Samples) {
         self.instrument_busses.clear();
         self.instrument_main = false;
+        let any_solo = any_solo(s);
         for &i in order {
             let Some(t) = s.tracks.get(i) else { continue };
             let Some(st) = self.strips.get_mut(&t.id) else { continue };
@@ -506,10 +507,18 @@ impl MixEngine {
                 } else {
                     hosted_instrument_working(t, st)
                 };
-            if !st.on_instrument_route {
+            // A muted strip routes nothing ([`Self::route_strip`]): it keeps processing, but
+            // nothing downstream wakes for it.
+            if !st.on_instrument_route || t.mixer.mute || solo_muted(s, t, any_solo) {
                 continue;
             }
-            for route in std::iter::once(&t.mixer.output).chain(t.mixer.sends.iter().flatten().map(|x| &x.target)) {
+            let src_fmt = strip_format(t, st.buf.len());
+            let busses = &self.busses;
+            let open_sends = t.mixer.sends.iter().enumerate().filter_map(|(k, x)| x.as_ref().map(|x| (k, x))).filter(|(k, x)| {
+                let Route::Bus(b) = &x.target else { return false };
+                busses.get(b).is_some_and(|dst| send_carries(t, *k, x, src_fmt, dst.fmt, pos))
+            });
+            for route in std::iter::once(&t.mixer.output).chain(open_sends.map(|(_, x)| &x.target)) {
                 match route {
                     Route::Main => self.instrument_main = true,
                     Route::Bus(b) if !self.instrument_busses.contains(b) => self.instrument_busses.push(*b),
@@ -757,16 +766,12 @@ impl MixEngine {
             let clock = age.clock(pos);
             let Route::Bus(b) = &snd.target else { continue };
             let Some(dst) = self.busses.get_mut(b) else { continue };
+            if !send_carries(t, i, snd, src_fmt, dst.fmt, pos) {
+                continue;
+            }
             let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
             let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
-            if mute.is_none() && snd.mute {
-                continue;
-            }
-            let lvl = send_level(t, i, snd.level_db, pos);
-            let gain = db_to_gain(lvl);
-            if gain <= 0.0 {
-                continue;
-            }
+            let gain = db_to_gain(send_level(t, i, snd.level_db, pos));
             dst.age.include(age);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
                 .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
@@ -823,6 +828,16 @@ impl MixEngine {
 
 std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether send `i` of `t` (a strip of format `src`) can carry anything onto a bus of format
+/// `dst` in the block at `pos`: one muted without mute automation that may open it, or at no
+/// gain, carries nothing. [`MixEngine::route_strip`] skips such a send, and so does the
+/// route marking of a stopped engine kept running for hosted instruments.
+fn send_carries(t: &Track, i: usize, snd: &soundcraft_model::SendSlot, src: ChannelFormat, dst: ChannelFormat, pos: Samples) -> bool {
+    let ordinary = !src.is_ambisonic() && !dst.is_ambisonic();
+    let mute_automated = ordinary && send_automation::Reader::for_send(t, AutoParam::SendMute, i, pos).is_some();
+    (mute_automated || !snd.mute) && db_to_gain(send_level(t, i, snd.level_db, pos)) > 0.0
 }
 
 fn is_live(t: &Track) -> bool {
