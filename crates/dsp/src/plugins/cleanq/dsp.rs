@@ -232,6 +232,8 @@ struct Band {
     order: i32,
     last_type: i32,
     last_order: i32,
+    /// The place the filter state was last fed in; a change stops feeding a channel's state.
+    last_place: i32,
 
     freq_t: f64,
     gain_t: f64,
@@ -279,6 +281,7 @@ impl Default for Band {
             order: 1,
             last_type: -1,
             last_order: -1,
+            last_place: -1,
             freq_t: 0.0,
             gain_t: 0.0,
             q_t: 0.0,
@@ -897,6 +900,7 @@ impl CleanQDsp {
                 b.was_used = false;
                 b.last_type = -1;
                 b.last_order = -1;
+                b.last_place = -1;
                 continue;
             }
             // At target: with the envelope cleared the dynamic offset is 0 (`control_band`).
@@ -906,6 +910,7 @@ impl CleanQDsp {
             b.was_used = true;
             b.last_type = b.type_;
             b.last_order = b.order;
+            b.last_place = b.place;
             Self::compute_coefs(fs, b);
         }
 
@@ -1123,7 +1128,9 @@ impl CleanQDsp {
 
         let mut force = false;
 
-        if !b.was_used || b.type_ != b.last_type || b.order != b.last_order {
+        // A new place clears the state too: a channel the old place did not feed (the left of a
+        // band moved to the right) would otherwise resume a stale tail when it is fed again.
+        if !b.was_used || b.type_ != b.last_type || b.order != b.last_order || b.place != b.last_place {
             if !b.was_used {
                 b.freq_s = b.freq_t;
                 b.q_s = b.q_t;
@@ -1136,6 +1143,7 @@ impl CleanQDsp {
             b.was_used = true;
             b.last_type = b.type_;
             b.last_order = b.order;
+            b.last_place = b.place;
             force = true;
         }
 
@@ -1393,6 +1401,33 @@ mod tests {
         let (l, r) = run(&mut d, &zeros, &zeros);
         let peak = l.iter().chain(&r).fold(0.0f32, |m, v| m.max(v.abs()));
         assert!(peak < 1.0e-6, "silence after switching the band back on, got a peak of {peak}");
+    }
+
+    /// A band whose place changes stops feeding one channel's filter state; going back to the old
+    /// place must not resume that channel's tail. A stereo bell rung on the left, bypassed and
+    /// moved to the right over silence, then put back to stereo and switched on, stays silent.
+    #[test]
+    fn a_band_moved_back_to_its_place_does_not_resume_an_old_tail() {
+        let mut d = CleanQDsp::new();
+        d.set_parameter(band_param(0, K_FREQ), freq_to_knob(1000.0));
+        d.set_parameter(band_param(0, K_GAIN), gain_to_knob(18.0));
+        d.set_parameter(band_param(0, K_Q), q_to_knob(30.0));
+        d.set_parameter(band_param(0, K_MODE), mode(ON_ACTIVE, TYPE_BELL, PLACE_STEREO));
+        let zeros = vec![0.0f32; 4800];
+        run(&mut d, &zeros, &zeros); // settle the glides
+        let mut imp = vec![0.0f32; 480];
+        imp[0] = 1.0;
+        let (ring, _) = run(&mut d, &imp, &zeros[..480]);
+        assert!(ring[400..].iter().any(|v| v.abs() > 1.0e-3), "the band rings on the left after the impulse");
+
+        d.set_parameter(band_param(0, K_MODE), mode(ON_BYPASSED, TYPE_BELL, PLACE_RIGHT));
+        for _ in 0..30 {
+            run(&mut d, &zeros, &zeros); // three seconds bypassed, on the right
+        }
+        d.set_parameter(band_param(0, K_MODE), mode(ON_ACTIVE, TYPE_BELL, PLACE_STEREO));
+        let (l, r) = run(&mut d, &zeros, &zeros);
+        let peak = l.iter().chain(&r).fold(0.0f32, |m, v| m.max(v.abs()));
+        assert!(peak < 1.0e-6, "silence after moving the band back and switching it on, got a peak of {peak}");
     }
 
     /// While a solo fades out after it is released, the fading signal keeps the soloed band's
