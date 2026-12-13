@@ -9,7 +9,7 @@ use super::more_util::toggle_flag;
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, ClipId, EditMode, Fade, FadeShape, Session, TrackId};
+use soundcraft_model::{Clip, ClipContent, ClipId, EditMode, Fade, FadeShape, Session, TrackId, TrackKind};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -349,15 +349,16 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let sh = shuffle(s) && !cb.automation_only;
     let follow = s.edit.automation_follows_edit;
     let replace = Some(s.edit.selection).filter(|r| sh && given.is_none() && !r.is_empty());
+    check_paste_targets(s, &cb, &tracks).map_err(|why| bad("edit.paste", why))?;
     let s = e.session_mut();
     let mut pasted = 0;
     for (i, t) in tracks.iter().enumerate() {
-        let Some(clips) = cb.tracks.get(i % cb.tracks.len().max(1)) else { continue };
+        let Some(clips) = cb.tracks.get(i) else { continue };
         if let Some(r) = replace {
             cut_track(s, *t, r, true, follow);
         }
         pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
-        if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i % cb.automation.len().max(1)), s.track_mut(*t)) {
+        if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i), s.track_mut(*t)) {
             for l in lanes {
                 let dst = tr.lane_mut(&l.param);
                 if !l.points.is_empty() {
@@ -372,6 +373,38 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
     e.clipboard = cb;
     Ok(json!({"pasted": pasted}))
+}
+
+/// What kind of clip a paste would put on a track, for refusing it in words.
+fn clip_kind(c: &Clip) -> &'static str {
+    match c.content {
+        ClipContent::Audio { .. } => "audio",
+        ClipContent::Midi { .. } => "MIDI",
+        ClipContent::Video { .. } => "video",
+    }
+}
+
+/// Whether a track of `kind` can hold clip `c`: audio on audio tracks, MIDI on MIDI and instrument
+/// tracks, video on video tracks. Tracks without a playlist hold no clips.
+fn holds(kind: TrackKind, c: &Clip) -> bool {
+    match c.content {
+        ClipContent::Audio { .. } => kind == TrackKind::Audio,
+        ClipContent::Midi { .. } => kind.is_midi(),
+        ClipContent::Video { .. } => kind == TrackKind::Video,
+    }
+}
+
+/// Clipboard track `i` goes to selected track `i`: copied tracks without a selected track are left
+/// out, and selected tracks without a copied track get nothing. Checked before anything changes, so a
+/// paste that would put clips on a track that can't hold them is refused whole, with the reason.
+fn check_paste_targets(s: &Session, cb: &Clipboard, tracks: &[TrackId]) -> std::result::Result<(), String> {
+    for (t, clips) in tracks.iter().zip(&cb.tracks) {
+        let Some(tr) = s.track(*t) else { continue };
+        if let Some(c) = clips.iter().find(|c| !holds(tr.kind, c)) {
+            return Err(format!("can't paste {} clips onto {} \u{201c}{}\u{201d}; nothing was pasted", clip_kind(c), tr.kind.label(), tr.name));
+        }
+    }
+    Ok(())
 }
 
 fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -431,12 +464,13 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let len = e.clipboard.length.max(1);
     let tracks = tracks_required(e, "edit.paste_repeat_to_fill", p)?;
     let cb = clipboard_for_paste(e);
+    check_paste_targets(e.session(), &cb, &tracks).map_err(|why| bad("edit.paste_repeat_to_fill", why))?;
     let s = e.session_mut();
     let mut at = range.start;
     let mut n = 0;
     while at < range.end && n < 10_000 {
         for (i, t) in tracks.iter().enumerate() {
-            if let Some(clips) = cb.tracks.get(i % cb.tracks.len().max(1)) {
+            if let Some(clips) = cb.tracks.get(i) {
                 let trimmed: Vec<_> = clips
                     .iter()
                     .filter(|c| at + c.start < range.end)
