@@ -980,9 +980,23 @@ pub struct WavInfo {
 }
 
 const KSDATAFORMAT_SUBTYPE_PCM: [u8; 16] = [1, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
+const KSDATAFORMAT_SUBTYPE_FLOAT: [u8; 16] = [3, 0, 0, 0, 0, 0, 0x10, 0, 0x80, 0, 0, 0xaa, 0, 0x38, 0x9b, 0x71];
 
-/// Integer PCM RIFF/WAVE only (format 1, or WAVE_FORMAT_EXTENSIBLE with the PCM subtype).
-pub fn wav_info<R: Read + Seek>(mut r: R) -> std::result::Result<WavInfo, String> {
+/// A WAV header probe for importers. `pcm_only` matches the AAF rule (PCM media); session-file
+/// importers pass `false` and also read IEEE float files, whose channel, rate and frame counts
+/// the probe reports the same way.
+pub fn wav_info_ex<R: Read + Seek>(r: R, pcm_only: bool) -> std::result::Result<WavInfo, String> {
+    wav_info_inner(r, pcm_only)
+}
+
+/// The AAF media probe: mono or stereo PCM only.
+pub fn wav_info<R: Read + Seek>(r: R) -> std::result::Result<WavInfo, String> {
+    wav_info_inner(r, true)
+}
+
+/// RIFF/WAVE probe: PCM only (format 1, or WAVE_FORMAT_EXTENSIBLE with the PCM subtype) when
+/// `pcm_only`, plus IEEE float otherwise.
+fn wav_info_inner<R: Read + Seek>(mut r: R, pcm_only: bool) -> std::result::Result<WavInfo, String> {
     let mut head = [0u8; 12];
     r.read_exact(&mut head).map_err(|_| "not a RIFF/WAVE file".to_string())?;
     if &head[..4] != b"RIFF" || &head[8..] != b"WAVE" {
@@ -1006,8 +1020,13 @@ pub fn wav_info<R: Read + Seek>(mut r: R) -> std::result::Result<WavInfo, String
                 let rate = f.get(4..8).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]])).ok_or("truncated WAV fmt chunk")?;
                 let bits = u16_at(14).ok_or("truncated WAV fmt chunk")?;
                 let pcm = tag == 1 || (tag == 0xfffe && f.get(24..40) == Some(&KSDATAFORMAT_SUBTYPE_PCM[..]));
-                if !pcm {
-                    return Err("Only mono/stereo PCM WAV supported".into());
+                let float = tag == 3 || (tag == 0xfffe && f.get(24..40) == Some(&KSDATAFORMAT_SUBTYPE_FLOAT[..]));
+                if !(pcm || (!pcm_only && float)) {
+                    return Err(if pcm_only {
+                        "Only mono/stereo PCM WAV supported".into()
+                    } else {
+                        "Only mono/stereo PCM or IEEE float WAV supported".into()
+                    });
                 }
                 fmt = Some((tag, rate, channels, bits));
                 r.seek(SeekFrom::Current(i64::try_from(padded).unwrap_or(i64::MAX) - f.len() as i64)).map_err(|e| e.to_string())?;
@@ -1031,6 +1050,30 @@ pub fn wav_info<R: Read + Seek>(mut r: R) -> std::result::Result<WavInfo, String
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_float_probe_reads_what_the_pcm_probe_refuses() {
+        let u16le = |v: u16| v.to_le_bytes();
+        let u32le = |v: u32| v.to_le_bytes();
+        let mut wav = b"RIFF".to_vec();
+        wav.extend_from_slice(&u32le(36));
+        wav.extend_from_slice(b"WAVEfmt ");
+        wav.extend_from_slice(&u32le(16));
+        wav.extend_from_slice(&u16le(3)); // wFormatTag: IEEE float
+        wav.extend_from_slice(&u16le(1)); // mono
+        wav.extend_from_slice(&u32le(48_000));
+        wav.extend_from_slice(&u32le(192_000));
+        wav.extend_from_slice(&u16le(4));
+        wav.extend_from_slice(&u16le(32));
+        wav.extend_from_slice(b"data");
+        wav.extend_from_slice(&u32le(400));
+        let cursor = || std::io::Cursor::new(wav.clone());
+        let pcm = wav_info(cursor()).unwrap_err();
+        assert!(pcm.contains("PCM"), "unexpected error: {pcm}");
+        let info = wav_info_ex(cursor(), false).unwrap();
+        assert_eq!((info.channels, info.sample_rate, info.frames), (1, 48_000, 100));
+        assert!(wav_info_ex(cursor(), true).is_err(), "the lenient probe must not change the AAF rule");
+    }
 
     #[test]
     fn rationals_reduce_and_round_like_python() {

@@ -1297,6 +1297,81 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     serde_json::to_value(plan).map_err(|e| EngineError::Io(e.to_string()))
 }
 
+/// Upper bound on the session container file; the audio itself is only header-probed here.
+#[cfg(not(target_arch = "wasm32"))]
+const PTX_LIMIT: u64 = 64 * 1024 * 1024;
+
+/// Reads the session file itself: checked open, canonical path, bounded bytes, and the stem
+/// the plan falls back to as its session name.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn open_ptx_session(path: &str) -> Result<(Vec<u8>, String, PathBuf)> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let canonical = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    crate::file_access::check_read(&canonical).map_err(EngineError::Io)?;
+    let stem = canonical.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let bytes = read_interchange_file(&canonical, PTX_LIMIT)?;
+    Ok((bytes, stem, canonical))
+}
+
+/// Search roots for `.ptx` media names, all canonical: an explicit media folder when given, the
+/// session's own folder, and its `Audio Files` subfolder (the layout the format uses).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn ptx_search_roots(session: &Path, media_dir: Option<&str>) -> Result<Vec<PathBuf>> {
+    let mut roots = Vec::new();
+    if let Some(dir) = media_dir {
+        crate::file_access::check_read(dir).map_err(EngineError::Io)?;
+        roots.push(std::fs::canonicalize(dir).map_err(|e| EngineError::Io(format!("media folder {}: {e}", Path::new(dir).display())))?);
+    }
+    let parent = std::fs::canonicalize(session.parent().unwrap_or(Path::new("."))).map_err(|e| EngineError::Io(format!("session folder: {e}")))?;
+    roots.push(parent.clone());
+    let audio = parent.join("Audio Files");
+    if audio.is_dir() {
+        roots.extend(std::fs::canonicalize(&audio).ok());
+    }
+    roots.dedup();
+    Ok(roots)
+}
+
+/// Resolves media names against the search roots. A name from the session file is hostile
+/// input: only a plain file name is accepted, and the resolved file must sit directly in a
+/// root, so neither `..`, a separator nor a symlinked subfolder can lead outside.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct PtxSearch {
+    pub(crate) roots: Vec<PathBuf>,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl soundcraft_interchange::ptx::PtxMediaResolver for PtxSearch {
+    fn resolve(&mut self, name: &str) -> std::result::Result<soundcraft_interchange::ptx::PtxMediaInfo, soundcraft_interchange::ptx::PtxMediaError> {
+        use soundcraft_interchange::{
+            aaf::wav_info_ex,
+            ptx::{PtxMediaError, PtxMediaInfo},
+        };
+        if name.is_empty() || name.len() > 200 || name.contains('/') || name.contains('\\') || name.starts_with('.') {
+            return Err(PtxMediaError::Invalid("media name is not a plain file name".into()));
+        }
+        for root in &self.roots {
+            let chosen = root.join(name);
+            let Ok(resolved) = std::fs::canonicalize(&chosen) else { continue };
+            if resolved.parent() != Some(root.as_path()) {
+                return Err(PtxMediaError::Invalid(format!("media escapes the search folders: {name}")));
+            }
+            crate::file_access::check_read(&resolved).map_err(PtxMediaError::Invalid)?;
+            let file = std::fs::File::open(&resolved).map_err(|e| PtxMediaError::Invalid(format!("{}: {e}", resolved.display())))?;
+            // Session media may be IEEE float; the inventory only reports channels, frames and rate.
+            let info =
+                wav_info_ex(std::io::BufReader::new(file), false).map_err(|e| PtxMediaError::Invalid(format!("{}: {e}", resolved.display())))?;
+            return Ok(PtxMediaInfo {
+                path: resolved.display().to_string(),
+                channels: info.channels,
+                frames: info.frames,
+                sample_rate: info.sample_rate,
+            });
+        }
+        Err(PtxMediaError::Missing(name.to_string()))
+    }
+}
+
 /// Resolves AAF locators to local WAV files, optionally relinking by exact file name.
 #[cfg(not(target_arch = "wasm32"))]
 pub struct LocalMedia {
