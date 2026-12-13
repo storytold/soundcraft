@@ -108,7 +108,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "start": {},
                 "end": {},
                 "normalize": {"type": "boolean"},
-                "source": {"type": "string", "description": "Main mix (default) or a bus name."},
+                "source": {"type": "string", "description": "Use \"main\" for the main mix (the default when omitted), or pass a bus name."},
                 "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
                 "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
             }),
@@ -351,6 +351,22 @@ mod tests {
                 assert_eq!(t["annotations"]["openWorldHint"], true, "{name} openWorldHint");
             }
         }
+    }
+
+    #[test]
+    fn tools_list_advertises_optional_bounce_mix_options() {
+        let text = reply(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let response: Value = serde_json::from_str(text.trim()).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let bounce = tools.iter().find(|tool| tool["name"] == "bounce_mix").unwrap();
+        let schema = &bounce["inputSchema"];
+        let properties = &schema["properties"];
+
+        assert_eq!(schema["required"], json!(["path"]));
+        assert_eq!(properties["source"]["type"], "string");
+        assert!(properties["source"]["description"].as_str().unwrap().contains("\"main\""));
+        assert_eq!(properties["dither"]["type"], "boolean");
+        assert_eq!(properties["fold_down"]["type"], "string");
     }
 
     #[test]
