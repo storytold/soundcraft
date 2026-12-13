@@ -202,3 +202,40 @@ fn a_long_status_wraps_in_a_narrow_mix_window() {
     assert!(text.max.x <= width, "the status stays inside the window: {text:?}");
     assert!(text.max.y <= 600.0, "and all its lines are on screen: {text:?}");
 }
+
+/// A status of many lines (a file name with line breaks in it) takes a few lines of a short Mix
+/// window at most, so the strips stay in view; all of it is still in the live region.
+#[test]
+fn a_status_of_many_lines_keeps_the_mix_window_in_view() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "Keys", "kind": "instrument"})).unwrap();
+    app.run("window.mix", json!({})).unwrap();
+    let name = (1..=40).map(|i| format!("part {i}")).collect::<Vec<_>>().join("\n");
+    let warning = format!("The sampler's sample isn't in this session: load {name} again");
+    app.ui.say(warning.clone());
+    let height = 320.0;
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(480.0, height))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    let text = h
+        .output()
+        .shapes
+        .iter()
+        .find_map(|s| match &s.shape {
+            Shape::Text(t) if t.galley.job.text.contains("part 1") => Some(t.visual_bounding_rect()),
+            _ => None,
+        })
+        .expect("the Mix window shows the status");
+    assert!(text.height() < height / 4.0, "the status takes a few lines, not the window: {text:?}");
+    let keys = h.query_by_label("Keys").map(|n| n.rect());
+    assert!(keys.is_some_and(|r| r.max.y < text.min.y), "Keys' strip stays in view above it: {keys:?}");
+    assert!(h.query_by(|n| n.value().is_some_and(|v| v == warning)).is_some(), "the live region has all of it");
+}
