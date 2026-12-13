@@ -509,8 +509,7 @@ mod tests {
     };
 
     /// The link the fake `adjust_size` below calls into from a nested event loop, the drop it
-    /// lets start, and the signal that the drop has reached the sizer's lock (or finished
-    /// without needing it).
+    /// lets start, and the signal that the drop has reached the sizer's lock.
     static KILLED_LINK: Mutex<Option<KilledLink>> = Mutex::new(None);
     type KilledLink = (Arc<GuiLink>, std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
@@ -519,8 +518,7 @@ mod tests {
         if let Some((link, start, reached)) = killed {
             // A failure here (the test gave up) only shows as the test's own timeout.
             let _ = start.send(());
-            // The drop let go of the link's lock and waits for the sizer's, which this thread
-            // holds (or it finished without it).
+            // The drop let go of the link's lock and waits for the sizer's, which this thread holds.
             let _ = reached.recv();
             link.close();
             let _ = link.idle();
@@ -549,7 +547,9 @@ mod tests {
         }
         let (start_tx, start) = channel();
         let (reached_tx, reached) = channel();
-        *sizer.on_wait.lock().unwrap_or_else(PoisonError::into_inner) = Some(reached_tx.clone());
+        // Only the drop's wait for the sizer's lock sends this: a drop that skips that wait leaves
+        // the resize waiting, and the test times out.
+        *sizer.on_wait.lock().unwrap_or_else(PoisonError::into_inner) = Some(reached_tx);
         *KILLED_LINK.lock().unwrap_or_else(PoisonError::into_inner) = Some((link.clone(), start_tx, reached));
         let (done_tx, done) = channel::<&str>();
         let resize_done = done_tx.clone();
@@ -564,13 +564,11 @@ mod tests {
         std::thread::spawn(move || {
             start.recv().unwrap();
             link.kill();
-            // A drop that never waits for the sizer's lock signals once it is done.
-            let _ = reached_tx.send(());
             done_tx.send("drop").unwrap();
         });
         let mut finished: Vec<&str> = (0..2).filter_map(|_| done.recv_timeout(Duration::from_secs(10)).ok()).collect();
         finished.sort_unstable();
-        assert_eq!(finished, vec!["drop", "resize"], "the drop and the resize deadlocked");
+        assert_eq!(finished, vec!["drop", "resize"], "the drop and the resize deadlocked, or the drop never waited for the sizer");
     }
 
     #[test]
