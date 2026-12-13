@@ -49,11 +49,15 @@ fn video_only_consolidate_explains_the_zero_result_without_an_edit() {
     assert_eq!(app.engine.undo_history().len(), undo_depth);
 
     app.ui.status.clear();
-    let mixed = app.run("edit.consolidate", json!({"tracks": [video.0, aux.0]})).unwrap();
+    let params = json!({"tracks": [video.0, aux.0]});
+    let mut headless = soundcraft_engine::Engine::new(before.as_ref().clone());
+    let mixed = app.run("edit.consolidate", params.clone()).unwrap();
     assert_eq!(mixed, json!({"consolidated": 0}));
+    assert_eq!(mixed, headless.execute("edit.consolidate", &params).unwrap());
     assert!(app.ui.status.is_empty());
     assert_eq!(app.engine.session(), before.as_ref());
-    assert_eq!(app.engine.undo_history().len(), undo_depth);
+    // The status handling must not add history beyond the existing engine command.
+    assert_eq!(app.engine.undo_history(), headless.undo_history());
 }
 
 #[test]
