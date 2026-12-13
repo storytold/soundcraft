@@ -307,6 +307,18 @@ impl MeterDisplay {
     }
 }
 
+/// What an automation pass needs to end a stretch of writing: the curve each lane had before the
+/// pass wrote it, to step or glide back to, and the levels the pass started with.
+#[derive(Default)]
+pub(crate) struct WritePass {
+    /// Lanes being written now, by track and lane id, with the curve they had before.
+    pub(crate) writing: std::collections::HashMap<(TrackId, String), soundcraft_model::AutomationLane>,
+    /// Each track's fader and send levels when the pass started: what a lane with no points played.
+    pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
+    /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
+    pub(crate) held_over_wrap: bool,
+}
+
 /// An in-progress mouse gesture in the Edit window.
 ///
 /// `GainPoint` drags a clip gain breakpoint (`at` is its offset from the clip start); `GainLine` drags the
@@ -581,6 +593,8 @@ pub struct SoundApp {
     touched_sends: std::collections::HashSet<(TrackId, usize)>,
     /// The pass's last point; `i64::MIN` after a stop or a jump, so the next point erases nothing it skipped.
     last_write_at: Samples,
+    /// How the lanes an automation pass writes end: the curve each had before it was written.
+    write_pass: WritePass,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
