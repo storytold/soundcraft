@@ -99,7 +99,13 @@ const PASTE_WAIT: f64 = 3.0;
 /// if the keyboard has moved elsewhere by the time the text arrives (a click in the same pass, or
 /// on Wayland any time before the read completes), the paste is dropped rather than typed into the
 /// other field. The wait ends with the first paste that arrives, or after [`PASTE_WAIT`].
-pub fn clipboard_keys(ctx: &egui::Context) {
+///
+/// Only the platform's own key presses are converted. A chord automation sends, whether a control
+/// gesture (`scripted`, its positions in this pass's events) or a key the window host injects
+/// (`ui.key`, which marks the whole pass), stays a key: it never becomes a clipboard event, so
+/// nothing it does (a field's copy, selected label text, a paste) reads or writes the system
+/// clipboard. It still reaches [`handle`] as a key when no text field has the keyboard.
+pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
     if cfg!(target_arch = "wasm32") {
         return;
     }
@@ -118,10 +124,14 @@ pub fn clipboard_keys(ctx: &egui::Context) {
     // The same test `handle` uses: a focused session view leaves the chord to the clip commands.
     let editing = crate::framework::widget_has_keyboard(ctx);
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
+    let injected = craft_ui::runtime::windows::WindowHost::of(ctx).injected_pass();
     let paste = ctx.input_mut(|i| {
         let mut paste = false;
         let mut copy = false;
-        for e in &mut i.events {
+        for (index, e) in i.events.iter_mut().enumerate() {
+            if injected || scripted.contains(&index) {
+                continue;
+            }
             let egui::Event::Key { key, pressed: true, modifiers, .. } = e else { continue };
             match clipboard_chord(*key, *modifiers, windows) {
                 // Replaced in place: the field must not also see the key (Shift+Delete would
@@ -751,7 +761,7 @@ mod tests {
         let mut seen = Vec::new();
         let input = egui::RawInput { events, ..Default::default() };
         let mut out = ctx.run_ui(input, |ui| {
-            clipboard_keys(ui.ctx());
+            clipboard_keys(ui.ctx(), &[]);
             seen = ui.ctx().input(|i| i.events.clone());
             ui.add(egui::TextEdit::singleline(text)).request_focus();
         });
@@ -789,7 +799,7 @@ mod tests {
         let pass = |events: Vec<egui::Event>| {
             let mut seen = Vec::new();
             let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                clipboard_keys(ui.ctx());
+                clipboard_keys(ui.ctx(), &[]);
                 seen = ui.ctx().input(|i| i.events.clone());
             });
             out.textures_delta.clear();
@@ -807,13 +817,65 @@ mod tests {
     }
 
     #[test]
+    fn only_the_platforms_own_clipboard_chords_reach_the_system_clipboard() {
+        let ctx = egui::Context::default();
+        let at = |x: f32| egui::pos2(x, 6.0);
+        let button = |x: f32, pressed: bool| egui::Event::PointerButton {
+            pos: at(x),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        // One pass over a selectable label; returns the clipboard text the finished pass sends out.
+        let pass = |events: Vec<egui::Event>, scripted: &[usize]| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                clipboard_keys(ui.ctx(), scripted);
+                ui.label("selected label text");
+            });
+            out.textures_delta.clear();
+            out.platform_output
+                .commands
+                .into_iter()
+                .filter_map(|c| match c {
+                    egui::OutputCommand::CopyText(text) => Some(text),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        pass(Vec::new(), &[]);
+        // Drag across the label to select its text.
+        pass(vec![egui::Event::PointerMoved(at(1.0)), button(1.0, true)], &[]);
+        pass(vec![egui::Event::PointerMoved(at(400.0))], &[]);
+        pass(vec![button(400.0, false)], &[]);
+        assert!(pass(vec![press(Key::C, PC_CTRL)], &[]).iter().any(|t| t.contains("label")), "a user's Ctrl+C copies the selection");
+        assert_eq!(pass(vec![press(Key::C, PC_CTRL)], &[0]), Vec::<String>::new(), "a scripted Ctrl+C copies nothing");
+        // In a text field a scripted chord stays a key: no clipboard event, and the text is untouched.
+        let mut text = String::from("tempo");
+        field_pass(&ctx, &mut text, Vec::new());
+        field_pass(&ctx, &mut text, Vec::new());
+        field_pass(&ctx, &mut text, vec![press(Key::A, PC_CTRL)]);
+        let mut seen = Vec::new();
+        for key in [Key::C, Key::X, Key::V] {
+            let mut out = ctx.run_ui(egui::RawInput { events: vec![press(key, PC_CTRL)], ..Default::default() }, |ui| {
+                clipboard_keys(ui.ctx(), &[0]);
+                seen.extend(ui.ctx().input(|i| i.events.clone()));
+                ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
+            });
+            out.textures_delta.clear();
+            assert!(!out.platform_output.commands.iter().any(|c| matches!(c, egui::OutputCommand::CopyText(_))), "scripted {key:?}");
+        }
+        assert!(seen.iter().all(|e| matches!(e, egui::Event::Key { .. })), "{seen:?}");
+        assert_eq!(text, "tempo", "the scripted cut left the field alone");
+    }
+
+    #[test]
     fn a_focused_session_view_leaves_clipboard_chords_to_the_clip_commands() {
         let ctx = egui::Context::default();
         let view = crate::framework::session_view_id(true);
         let pass = |events: Vec<egui::Event>| {
             let mut seen = Vec::new();
             let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                clipboard_keys(ui.ctx());
+                clipboard_keys(ui.ctx(), &[]);
                 seen = ui.ctx().input(|i| i.events.clone());
                 let rect = ui.available_rect_before_wrap();
                 ui.interact(rect, view, egui::Sense::click()).request_focus();
@@ -841,7 +903,7 @@ mod tests {
         // One pass over two fields; `click` moves the keyboard to field 'a' or 'b' after the input.
         let mut pass = |events: Vec<egui::Event>, click: Option<char>| {
             let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
-                clipboard_keys(ui.ctx());
+                clipboard_keys(ui.ctx(), &[]);
                 let ra = ui.add(egui::TextEdit::singleline(&mut a));
                 let rb = ui.add(egui::TextEdit::singleline(&mut b));
                 match click {

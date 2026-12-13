@@ -961,7 +961,7 @@ fn shared_base64_retains_control_wire_bytes() {
 /// A scripted Cmd/Ctrl+C or X in a text field acts on the field, but what it copies never reaches the OS clipboard
 /// (#1473): the copy from a host key press does.
 #[test]
-fn a_scripted_clipboard_chord_in_a_text_field_does_not_publish_a_copy() {
+fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
     let (mut a, ctx) = (app(), egui::Context::default());
     crate::framework::install_headless(&ctx);
     a.advance_test_clock(Duration::ZERO);
@@ -983,19 +983,26 @@ fn a_scripted_clipboard_chord_in_a_text_field_does_not_publish_a_copy() {
         raw.events.push(egui::Event::Key { key: egui::Key::C, physical_key: None, pressed, repeat: false, modifiers });
     }
     assert_eq!(copies(&frame(&mut a, &ctx, raw)), 1, "a host Ctrl+C in the field copies its text");
-    for key in ["c", "x"] {
+    let scripted = |a: &mut SoundApp, key: &str| {
         let (req, reply) = ControlRequest::new("ui.key", json!({"key": key, "cmd": true}));
-        assert!(handle(&mut a, &ctx, &req).is_none());
+        assert!(handle(a, &ctx, &req).is_none());
         let mut published = 0;
         for _ in 0..64 {
-            if !gesture_pending(&a) {
+            if !gesture_pending(a) {
                 break;
             }
-            published += copies(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+            published += copies(&frame(a, &ctx, raw_input(800.0, 600.0, 8192)));
         }
         assert_eq!(reply.try_recv().unwrap()["ok"], true);
         assert_eq!(published, 0, "scripted {key} published a copy");
+    };
+    for key in ["c", "x"] {
+        scripted(&mut a, key);
     }
-    // The scripted cut still acted on the field.
-    assert!(matches!(&a.dialogs.open, Some(crate::dialogs::Dialog::RenameTrack { name, .. }) if name.is_empty()));
+    // A scripted chord stays a key in the field: it is no clipboard event, so the cut did nothing.
+    assert!(matches!(&a.dialogs.open, Some(crate::dialogs::Dialog::RenameTrack { name, .. }) if name == "Keys"));
+    // With nothing focused the chord runs Edit › Copy on the clips, and still writes no system clipboard.
+    a.dialogs.open = None;
+    warm(&mut a, &ctx);
+    scripted(&mut a, "c");
 }
