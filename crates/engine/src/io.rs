@@ -86,6 +86,13 @@ const O_NONBLOCK: i32 = if cfg!(all(
     ))
 )) {
     0x800
+} else if cfg!(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6")
+)) {
+    0x80
+} else if cfg!(all(any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64"))) {
+    0x4000
 } else if cfg!(any(
     target_os = "macos",
     target_os = "ios",
@@ -1464,7 +1471,14 @@ mod exclusive_tests {
         let dir = scratch("capped-pipe");
         let pipe = dir.join("plugins.json");
         if std::process::Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success()) {
-            let err = read_file_capped(&pipe, 64).unwrap_err().to_string();
+            // On a worker, so a read that waits for a writer fails the test instead of hanging the suite.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let at = pipe.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_file_capped(&at, 64).map_err(|e| e.to_string()));
+            });
+            let read = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the read waited on the pipe");
+            let err = read.unwrap_err();
             assert!(err.contains("not a regular file"), "{err}");
         }
         std::fs::write(dir.join("ok.json"), b"{}").unwrap();
