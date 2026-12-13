@@ -72,6 +72,7 @@ mod toolbar_fit;
 mod toolbar_scroll;
 mod toolbar_tempo;
 mod track_height;
+mod track_inspector;
 mod track_list;
 mod track_name_menu;
 mod track_preset_state;

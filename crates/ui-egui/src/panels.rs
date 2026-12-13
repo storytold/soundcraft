@@ -11,6 +11,7 @@ mod clips;
 mod history;
 mod memory;
 mod plugins;
+mod track_inspector;
 mod tracks;
 mod transport;
 
@@ -27,6 +28,7 @@ pub mod midi_editor;
 pub mod sampler_window;
 pub mod score_editor;
 pub mod video_window;
+pub(crate) use track_inspector::track_inspector;
 pub mod windows;
 
 fn panel_header(ui: &mut Ui, title: &str) {
