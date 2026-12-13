@@ -7,6 +7,8 @@
 //! recording as before. Sessions held by the engine carry [`NO_INPUT_MARKER`], so a "no input"
 //! saved by this build stays "no input" when it is opened again.
 
+use std::collections::{HashMap, VecDeque};
+
 use soundcraft_model::{ChannelFormat, Route, Session, TrackKind};
 
 /// Set in `edit.flags` of every session the engine holds: its `Route::None` audio inputs mean
@@ -29,29 +31,64 @@ pub fn first_input(format: ChannelFormat) -> Route {
     Route::Hardware(input_name(1, format.channels().max(1)))
 }
 
-/// Give Track New the unused, complete input paths in channel order for this width.
-/// After filling them all, cycle through the built-in paths. Formats wider than the
-/// picker keep their existing first path. This catalog is independent of the live device.
-pub(crate) fn inputs_for_new_tracks(s: &Session, format: ChannelFormat, count: usize) -> Vec<Route> {
-    let width = format.channels().max(1);
-    let path_count = (NUMBERED_INPUT_COUNT / width).max(1);
-    let mut paths: Vec<_> = (0..path_count).map(|index| (input_name(index * width + 1, width), false)).collect();
-    let mut next = 0;
-    for track in &s.tracks {
-        if track.kind == TrackKind::Audio
-            && track.format.channels() == width
-            && let Route::Hardware(input) = &track.mixer.input
-            && let Some(index) = paths.iter().position(|(name, _)| name.eq_ignore_ascii_case(input))
-        {
-            paths[index].1 = true;
-            next = (index + 1) % path_count;
+/// The zero-based starting channel named by a hardware input route.
+pub(crate) fn hardware_input_start(name: &str) -> Option<usize> {
+    name.trim_start_matches("In ").split(['-', ' ']).next()?.parse::<usize>().ok().map(|n| n.saturating_sub(1))
+}
+
+/// Input assignment shared by all rows of one Track New command.
+#[derive(Default)]
+pub(crate) struct NewTrackInputs {
+    by_width: HashMap<usize, InputPaths>,
+}
+
+impl NewTrackInputs {
+    pub(crate) fn for_row(&mut self, session: &Session, format: ChannelFormat, count: usize) -> Vec<Route> {
+        let width = format.channels().max(1);
+        let paths = self.by_width.entry(width).or_insert_with(|| InputPaths::new(session, width));
+        (0..count).map(|_| Route::Hardware(input_name(paths.next() * width + 1, width))).collect()
+    }
+}
+
+struct InputPaths {
+    count: usize,
+    unused: VecDeque<usize>,
+    next: usize,
+}
+
+impl InputPaths {
+    fn new(session: &Session, width: usize) -> Self {
+        // Wider formats keep the first path. The picker list is independent of the live device.
+        let count = (NUMBERED_INPUT_COUNT / width).max(1);
+        let mut used = vec![false; count];
+        let mut next = 0;
+        for track in &session.tracks {
+            if track.kind == TrackKind::Audio
+                && track.format.channels() == width
+                && let Route::Hardware(input) = &track.mixer.input
+                && let Some(start) = hardware_input_start(input)
+                && start.is_multiple_of(width)
+                && let Some(used) = used.get_mut(start / width)
+            {
+                *used = true;
+                next = (start / width + 1) % count;
+            }
         }
+        let unused: VecDeque<_> = used.iter().enumerate().filter_map(|(index, used)| (!used).then_some(index)).collect();
+        if !unused.is_empty() {
+            next = 0;
+        }
+        Self { count, unused, next }
     }
-    if paths.iter().any(|(_, used)| !used) {
-        next = 0;
+
+    fn next(&mut self) -> usize {
+        if let Some(index) = self.unused.pop_front() {
+            return index;
+        }
+        let index = self.next;
+        self.next = (self.next + 1) % self.count;
+        index
     }
-    let unused = paths.iter().filter(|(_, used)| !used);
-    unused.chain(paths.iter().cycle().skip(next)).take(count).map(|(name, _)| Route::Hardware(name.clone())).collect()
 }
 
 /// Give the new track `id`, if it is an audio track, its first input path (Pro Tools assigns
@@ -135,6 +172,45 @@ mod tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert_eq!(e.session().tracks.len(), 1, "all rows undo together");
         assert_eq!(input(&e, existing), Route::Hardware("In 2".into()));
+    }
+
+    #[test]
+    fn track_new_reserves_a_picker_input_for_its_track_width() {
+        let mut e = Engine::default();
+        let existing = new_track(&mut e, "stereo");
+        e.execute("track.input", &json!({"tracks": [existing.0], "input": "In 1", "create_bus": false})).unwrap();
+        let mono = new_track(&mut e, "mono");
+        let stereo = new_track(&mut e, "stereo");
+        assert_eq!(input(&e, existing), Route::Hardware("In 1".into()));
+        assert_eq!(input(&e, mono), Route::Hardware("In 1".into()), "a different width has its own paths");
+        assert_eq!(input(&e, stereo), Route::Hardware("In 3-4".into()));
+
+        e.execute("mix.record_arm", &json!({"tracks": [existing.0, mono.0, stereo.0], "value": true})).unwrap();
+        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT);
+        assert_eq!(
+            plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
+            vec![(existing, vec![0, 1]), (mono, vec![0]), (stereo, vec![2, 3])]
+        );
+    }
+
+    #[test]
+    fn track_new_wraps_at_the_same_input_across_rows_as_in_one_row() {
+        let create = |params: serde_json::Value| {
+            let mut e = Engine::default();
+            let existing = new_track(&mut e, "mono");
+            e.execute("track.input", &json!({"tracks": [existing.0], "input": "In 8", "create_bus": false})).unwrap();
+            let result = e.execute("track.new", &params).unwrap();
+            let routes: Vec<_> = result["tracks"].as_array().unwrap().iter().map(|id| input(&e, TrackId(id.as_u64().unwrap()))).collect();
+            e.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(e.session().tracks.len(), 1);
+            assert_eq!(input(&e, existing), Route::Hardware("In 8".into()));
+            routes
+        };
+        let single = create(json!({"format": "mono", "count": 10}));
+        let rows = create(json!({"rows": [{"format": "mono", "count": 7}, {"format": "mono", "count": 3}]}));
+        let expected = ["In 1", "In 2", "In 3", "In 4", "In 5", "In 6", "In 7", "In 1", "In 2", "In 3"];
+        assert_eq!(single, expected.map(|name| Route::Hardware(name.into())));
+        assert_eq!(rows, single);
     }
 
     #[test]

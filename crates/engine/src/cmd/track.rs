@@ -3,6 +3,7 @@ use super::{
     CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
 };
 
+use crate::no_input::NewTrackInputs;
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind};
@@ -250,6 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// Creates either one legacy row or several validated rows as one command.
 fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
+    let mut inputs = NewTrackInputs::default();
     let ids = if let Some(rows) = p.get("rows") {
         let rows = rows.as_array().ok_or_else(|| bad("track.new", "`rows` must be an array"))?;
         if rows.is_empty() || rows.len() > 128 {
@@ -267,18 +269,18 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let mut ids = Vec::new();
         for row in rows {
-            ids.extend(new_track_row(e, row)?);
+            ids.extend(new_track_row(e, row, &mut inputs)?);
         }
         ids
     } else {
-        new_track_row(e, p)?
+        new_track_row(e, p, &mut inputs)?
     };
     e.session_mut().edit.selected_tracks = ids.clone();
     Ok(json!({"tracks": ids}))
 }
 
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
-fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
+fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
     let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
     let kind = match str_param(p, "kind") {
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
@@ -313,7 +315,7 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
         }
     };
     let s = e.session_mut();
-    let mut inputs = (kind == TrackKind::Audio).then(|| crate::no_input::inputs_for_new_tracks(s, format, count)).into_iter().flatten();
+    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count)).into_iter().flatten();
     let mut ids = Vec::new();
     for _ in 0..count {
         let id = s.add_track(kind, format, name.as_deref());
