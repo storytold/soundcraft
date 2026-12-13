@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-13 · **Change:** minor (G-03: `.ptx` version read by whole-file majority scan; import report categorises every skip; marker/automation/routing/MIDI sections proven absent from the decoded structure; previously minor: G-03: `.ptx` sessions import fully — merged tracks, clips, sources and constant tempo with media kept as references; `.ptf` investigated and refused; previously minor: G-03: `.ptx` sessions import as a shell — name, sample rate and a probed media inventory; previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-13 · **Change:** minor (G-03: `.ptx` clip positions reconstructed from verified record fields — regions at their X offset, comp alternatives counted per region, tracks joined by trailer GUID/name/base region — and the newer `44`-era flag shapes verified on two sessions; previously minor: G-03: `.ptx` version read by whole-file majority scan; import report categorises every skip; marker/automation/routing/MIDI sections proven absent from the decoded structure; previously minor: G-03: `.ptx` sessions import fully — merged tracks, clips, sources and constant tempo with media kept as references; `.ptf` investigated and refused; previously minor: G-03: `.ptx` sessions import as a shell — name, sample rate and a probed media inventory; previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -17,7 +17,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** No channel routing or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
 | G-02 | **Alpha blocker.** MIDI devices: input works (checked on Linux only); no output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
-| G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import; `.ptx` imports tracks, clips, sources and constant tempo but not clip positions, automation or routing; no AAF/OMF export, OMF import or `.ptx` layout) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
+| G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import; `.ptx` imports tracks, clips at verified positions, sources and constant tempo, but not take selection, automation or routing; no AAF/OMF export, OMF import or `.ptx` layout) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build; AU editors missing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 10–15 |
 | G-06 | Sources decoded whole into RAM (recording to disk is done: #84, #888) | Performance | [hardware-parity.md](hardware-parity.md) | 15–25 |
@@ -118,14 +118,21 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   into the destination session through the same merge path the strict AAF import uses: media stay
   as external references and stream from disk when they can, otherwise they decode under a 512 MiB
   cap; the constant tempo lands at tick 0 of an empty session, and the report says when it could
-  not be applied. Clip start positions are not part of the decoded structure, so clips land in
-  end-to-end file order; every skipped clip is accounted for in a named bucket that sums to the
-  clip total, and the report categorises media that is missing, invalid or off-rate. The container
-  reader refuses anything without the session magic; media names from the file are treated as
-  hostile input (plain names only, resolved inside the search folders). Checked on four real
+  not be applied. Clip positions are reconstructed from verified record fields: a region starts at
+  its X sample offset with its length, and a comp alternative of a placed region is counted, never
+  stacked, because the selected take is not stored in a decodable field; the flag shapes carrying
+  those fields were verified on 100% of media-resolved records of the sessions where the shape
+  appears (a `33` era and a newer `44` era, the latter on two independent sessions), and shapes
+  whose fields fail the verified formulas are reported, never placed. Every clip is attributed to
+  a track by its trailer GUID (matched byte-exactly against the track table), then by unique name,
+  then by its base region's track. Every skipped clip is accounted for in a named bucket that sums
+  to the clip total, and the report categorises media that is missing, invalid or off-rate. The
+  container reader refuses anything without the session magic; media names from the file are treated
+  as hostile input (plain names only, resolved inside the search folders). Checked on four real
   reference sessions of four eras (9–112 tracks), including a 112-track session importing 229 media
   files without copying any of them; the version, tempo, media and skip counts of each import were
-  verified against the files.
+  verified against the files, and the placed clips of the two largest sessions were checked span by
+  span against the media frame counts.
 - **Investigated (2026-12-13): `.ptf` sessions.** Files from the older era carry the same 17-byte
   container header, but their body is obfuscated per file in a way we could not reverse: no
   repeating XOR key, no zero filler to derive a key from, and repeated saves of one session differ
@@ -135,8 +142,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and varying gain (bypassed; only static gain is kept); original
   transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import and export; the `.ptx`
-  clip start positions (the per-clip records carry lengths and an 18-value class enum, no positions;
-  proven across 2,800+ records of one session), tempo change maps (only the constant block exists),
+  comp-take selection (a placed region and its alternatives share a slot; no field marks the
+  selected take, so one clip per region is placed and the alternatives are counted), tempo change maps (only the constant block exists),
   markers, time signatures, automation, routing, playlists, takes and MIDI (the strings that look
   like these are track names or embedded plugin state — no records of them were found in the
   decoded structure of any session checked), clip fades and gains (the per-clip trailer varies only
@@ -328,6 +335,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-13 | minor | G-03: `.ptx` clip positions reconstructed — region records give the timeline start and length, comp-alternative records the source offset and shared slot, verified on 100% of media-resolved records of the sessions where each flag shape appears (including the newer `44` era on two independent sessions); tracks joined by trailer GUID, unique name or base region; placed spans cross-checked against media frame counts on the two largest reference sessions; estimates unchanged |
 | 2026-12-13 | minor | G-03: `.ptx` version read by whole-file majority scan of the length-prefixed records; the report categorises every skip (media missing/invalid/off-rate, clip records per reason); marker, time-signature, automation, routing, playlist, take and MIDI sections proven absent from the decoded structure; four reference sessions re-validated; estimates unchanged |
 | 2026-12-13 | minor | G-03: `.ptx` full import — track table, clip records and sources merged through the AAF merge path, media kept as external references, constant tempo onto empty sessions; `.ptf` investigated and refused at the magic check; estimates unchanged |
 | 2026-12-11 | minor | G-02: `setup.midi_input_devices` switches the devices in the app (#1753); estimates unchanged |

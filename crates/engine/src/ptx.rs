@@ -43,6 +43,7 @@ fn analyze(path: &str, media_dir: Option<&str>) -> Result<Value> {
         "media_total": report.media_total, "media_kept": report.media_kept,
         "tracks": report.track_total, "clips": report.clip_total, "clips_placed": report.clip_imported,
         "plan_tracks": report.plan.tracks.len(), "plan_clips": report.plan.tracks.iter().map(|t| t.clips.len()).sum::<usize>(),
+        "plugin_presets": report.plugin_presets, "plugin_names": report.plugin_names, "plugin_state_chunks": report.plugin_state_chunks,
         "skipped": skipped,
         "sources": sources, "warnings": report.plan.warnings}))
 }
@@ -107,6 +108,7 @@ fn import(destination: &Session, params: &Value) -> Result<(Session, Value)> {
     let skipped = skipped_json(&report);
     let (version, media_total, media_kept) = (report.version, report.media_total, report.media_kept);
     let (track_total, clip_total, clip_imported) = (report.track_total, report.clip_total, report.clip_imported);
+    let (plugin_presets, plugin_names, plugin_state_chunks) = (report.plugin_presets, report.plugin_names.clone(), report.plugin_state_chunks);
     let built = soundcraft_interchange::build_session(report.plan).map_err(|e| bad(e.to_string()))?;
     let empty = destination.tracks.is_empty() && destination.sources.is_empty();
     let tempo = report.tempo;
@@ -133,6 +135,9 @@ fn import(destination: &Session, params: &Value) -> Result<(Session, Value)> {
     out["media_kept"] = json!(media_kept);
     out["clips"] = json!(clip_total);
     out["clips_placed"] = json!(clip_imported);
+    out["plugin_presets"] = json!(plugin_presets);
+    out["plugin_names"] = json!(plugin_names);
+    out["plugin_state_chunks"] = json!(plugin_state_chunks);
     out["skipped"] = skipped;
     out["tracks_decoded"] = json!(track_total);
     out["tracks_merged"] = json!(tracks_merged);
@@ -154,6 +159,9 @@ fn skipped_json(report: &soundcraft_interchange::ptx::PtxReport) -> Value {
         "clips_unverified": sk.unverified,
         "clips_channel_mismatch": sk.channel_mismatch,
         "clips_overflow": sk.overflow,
+        "clips_source_pool": sk.source_pool,
+        "clips_comp_alternative": sk.comp_alternative,
+        "clips_unrecognized": sk.unrecognized,
     })
 }
 

@@ -39,14 +39,17 @@ fn track_rec(guid: [u8; 8], kind: u8, seq: u8, name: &str) -> Vec<u8> {
     out
 }
 
-/// Own-work clip record: the verified skeleton, `[u32 len][name]`, a 5-byte flag and a `u24`.
-fn clip_rec(name: &str, frames: u32) -> Vec<u8> {
+/// Own-work clip record: the verified skeleton, `[u32 len][name]`, the 5-byte base-region flag,
+/// and the verified tail: length, X = Y = timeline start, all `u24`.
+fn clip_rec(name: &str, start: u32, frames: u32) -> Vec<u8> {
     let mut out = vec![0x5a, 0x02, 0x00, 0x60, 0x00, 0x00, 0x00, 0x29, 0x26, 0x5a, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x28, 0x26];
     out.extend_from_slice(&(name.len() as u32).to_le_bytes());
     out.extend_from_slice(name.as_bytes());
-    out.extend_from_slice(&[0u8; 5]);
-    out.extend_from_slice(&[frames as u8, (frames >> 8) as u8, (frames >> 16) as u8]);
-    out.push(0xfe);
+    out.extend_from_slice(&[0x00, 0x00, 0x30, 0x33, 0x00]);
+    let u24 = |v: u32| vec![v as u8, (v >> 8) as u8, (v >> 16) as u8];
+    out.extend_from_slice(&u24(frames));
+    out.extend_from_slice(&u24(start));
+    out.extend_from_slice(&u24(start));
     out
 }
 
@@ -174,8 +177,9 @@ fn import_merges_sources_and_adopts_the_shell_as_one_undo_step() {
 
 #[test]
 fn tracks_and_clips_merge_into_the_session() {
-    // One audio track row and one clip record naming it; the clip points at kick.wav.
-    let structure = [track_rec([0x11; 8], 0, 0, "Kick"), clip_rec("Kick", 22_050)].concat();
+    // One audio track row and one clip record naming it; the clip points at kick.wav and
+    // starts at its verified X offset.
+    let structure = [track_rec([0x11; 8], 0, 0, "Kick"), clip_rec("Kick", 1_000, 22_050)].concat();
     let f = Fixture::new(&structure);
     let mut e = Engine::default();
     let report = e.execute("file.import_ptx", &json!({"path": f.ptx})).unwrap();

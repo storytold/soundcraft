@@ -968,6 +968,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         sources: b.sources,
         tracks: plan_tracks,
         warnings: b.warnings,
+        allow_overlapping_clips: false,
     })
 }
 

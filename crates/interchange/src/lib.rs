@@ -46,6 +46,11 @@ pub struct Plan {
     pub sources: Vec<Media>,
     pub tracks: Vec<ImportTrack>,
     pub warnings: Vec<String>,
+    /// Some source DAWs stack clips on one track and sum the overlap in playback. When set, the
+    /// builder keeps that overlap (clips still need positive length and a source window); the
+    /// default stays the strict edit-list contract every other reader upholds.
+    #[serde(default)]
+    pub allow_overlapping_clips: bool,
 }
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,7 +184,7 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             let start = c.start.samples(sr.hz())?;
             let end = c.end.samples(sr.hz())?;
             let offset = c.offset.samples(sr.hz())?;
-            if end <= start || start < previous_end {
+            if end <= start || (!plan.allow_overlapping_clips && start < previous_end) {
                 return Err(invalid("zero/negative duration or overlapping/out-of-order clips"));
             }
             let length = end - start;
@@ -210,6 +215,7 @@ mod tests {
             timecode_start: Rational(3600, 1),
             frame_rate: Some(TimecodeRate { rate: Rational(25, 1), drop: false }),
             warnings: vec![],
+            allow_overlapping_clips: false,
             sources: vec![Media { key: "s".into(), name: "src".into(), path: "a.wav".into(), channels: 1, frames: 480000, sample_rate: 48000 }],
             tracks: vec![ImportTrack {
                 name: "DX".into(),
@@ -277,6 +283,32 @@ mod tests {
         assert!(Rational(1, 0).samples(48000).is_err());
         assert!(Rational(i64::MAX, 1).samples(48000).is_err());
         assert!(Rational(-1, 1).samples(48000).is_err());
+    }
+    #[test]
+    fn overlap_is_refused_by_default_and_kept_when_the_plan_allows_it() {
+        let stacked = || {
+            let mut p = plan();
+            p.tracks[0].clips.push(ImportClip {
+                name: "stack".into(),
+                source: "s".into(),
+                start: Rational(2, 1),
+                end: Rational(4, 1),
+                offset: Rational(0, 1),
+            });
+            p
+        };
+        assert!(build_session(stacked()).is_err(), "the strict edit-list contract must refuse overlap");
+        let mut p = stacked();
+        p.allow_overlapping_clips = true;
+        let s = build_session(p).unwrap().session;
+        let clips = s.tracks[0].clips();
+        assert_eq!(clips.len(), 2);
+        assert!(clips[0].range().overlaps(&clips[1].range()), "the stacked clip must keep its overlap");
+        // Positive length stays mandatory even when overlap is allowed.
+        let mut p = stacked();
+        p.allow_overlapping_clips = true;
+        p.tracks[0].clips[0].end = p.tracks[0].clips[0].start;
+        assert!(build_session(p).is_err());
     }
     #[test]
     fn stereo_names_and_order_are_preserved() {

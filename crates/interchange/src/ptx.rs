@@ -10,28 +10,43 @@
 //! - the track table repeats `2a 00 00 00` + 8-byte GUID + packed id (`u32` LE; high byte is the
 //!   track kind, low 16 bits the table position) + `00` + `[u32 len][name]` rows;
 //! - clip records use the skeleton `5a 02 00 ?? ?? ?? ?? 29 26 5a 01 00 ?? ?? ?? ?? 28 26`
-//!   (the four `??` bytes are free); the newer generations observed open with `5a 05`/`5a 02`
-//!   instead of `5a 02`/`5a 01` and nothing else about the layout changes. Then
-//!   `[u32 len][name]`, a 5-byte era flag and a `u24` followed by a marker byte. The `u24` is
-//!   accepted only when it is cross-checked against the resolved media: `1 <= u24 <= frames` of
-//!   the source the clip name points at (comp clips point at their base source by stripping a
-//!   `-NN` suffix, keeping the tail's extension so the newer `-02.L` naming resolves too);
-//! - a clip is attributed to a track only when its name (or the base source its comp suffix
-//!   points at) matches exactly one track name, case-insensitively; the `2a 00 00 00` + track
-//!   GUID rows that trail clips were tested as grouping markers on two independent sessions and
-//!   point at wrong tracks, so they are deliberately not consulted;
+//!   (the four `??` bytes are free); the generations observed open with `5a 02`/`5a 01`,
+//!   `5a 05`/`5a 02` or `5a 0b`/`5a 05` and nothing else about the layout changes (verified by
+//!   comparing the same session across its saved generations). Then `[u32 len][name]`, a 5-byte
+//!   era flag and three `u24` fields. Their meaning depends on the flag shape, all verified over
+//!   the real sessions studied: `00 00 30 33 00` is a region (X = Y = timeline start in samples,
+//!   window starts at source offset 0, length in the first `u24`); `?? 30 30 33 08` is a comp
+//!   alternative of its base region (X = source-file offset, Y = timeline end = base start +
+//!   length); `00 00 30 00 00` with X = 0xfffe and Y = 0 is a media-inventory entry, not a
+//!   timeline clip. Newer sessions carry a `44` era in the same field: `?? 30 30 44 08` passes the
+//!   same take formulas (verified on 100% of media-resolved records of two independent sessions)
+//!   and `00 00 30 44 00` is that era's media-inventory entry (its length equals the media's
+//!   frame count in every record where the media is present). Every placed field is cross-checked
+//!   against the resolved media (`offset + length <= frames` of the source the clip name points
+//!   at; comp clips point at their base source by stripping a `-NN` suffix, keeping the tail's
+//!   extension so the newer `-02.L` naming resolves too). Flag shapes outside these (e.g.
+//!   `00 20 30 33 08`, `01 30 20 44 08`) occur but their fields do not follow the verified
+//!   formulas and are reported, never guessed;
+//! - a clip is attributed to a track by the `2a 00 00 00` + GUID trailer inside its record when
+//!   that GUID equals a track-table row (verified to match exactly on two independent sessions),
+//!   then by a unique name match (the clip's stem, or the base source its comp suffix points at,
+//!   matching exactly one track name, case-insensitively), then by its base region's assignment;
 //! - a constant-tempo block is anchored by `5a 03 00 5f 00 00 00 28 20 "Tempo"` and holds,
 //!   relative to the anchor start, an `f64` base tempo at +68, an `f64` session sample rate at
 //!   +94 and an optional `f64` tempo override at +102; the override wins when it is in range,
 //!   the rate must equal the dominant session rate, and the block may appear twice (the second
 //!   copy carries no override). Generations without the block report no tempo;
 //!
-//! What could **not** be decoded from the samples studied: clip start positions in the
-//! arrangement, marker positions, tempo *change* maps (only the constant tempo is stored in
-//! the blocks seen), automation curves, routing internals, playlists and MIDI. Older session
-//! generations carry no clip records at all. The plan therefore places each accepted clip end
-//! to end on its track in file order, and `warnings` state exactly what was and was not decoded
-//! (see the honesty rule for partial imports).
+//! Plugin state is detected and reported as metadata only: `<PluginName>` preset records (and
+//! their XML) plus `MdChun` binary state chunks are counted and named in `warnings`, but preset
+//! parameters are not imported — another product's plugin instances cannot be recreated here.
+//!
+//! What could **not** be decoded from the samples studied: which comp alternative of a region is
+//! the selected take (no field marks it, so only one clip per region is placed and the
+//! alternatives are counted), marker positions, tempo *change* maps (only the constant tempo is
+//! stored in the blocks seen), automation curves, routing internals, playlists and MIDI. Older
+//! session generations carry no clip records at all; `warnings` state exactly what was and was
+//! not decoded (see the honesty rule for partial imports).
 //!
 //! No filesystem access happens here: the caller passes the raw file bytes and a [`PtxMediaResolver`]
 //! that turns a media name into checked properties (typically a WAV header read).
@@ -77,6 +92,14 @@ const MAX_TRACKS: usize = 2_048;
 const MAX_CLIP_RECORDS: usize = 20_000;
 /// Longest track or clip name accepted (the on-disk length prefix is a `u32`).
 const MAX_ROW_NAME: usize = 63;
+/// Cap on plugin preset records counted from one session.
+const MAX_PLUGIN_PRESETS: usize = 1_000;
+/// Cap on distinct plugin names carried in the report.
+const MAX_PLUGIN_NAMES: usize = 32;
+/// Marker of the binary plugin-state chunk used by the generations that store no preset XML.
+const PLUGIN_CHUNK: &[u8; 6] = b"MdChun";
+/// Marker of a plugin preset record: `<PluginName>` inside the preset XML tree.
+const PLUGIN_XML: &[u8] = b"<PluginName>";
 /// Anchor of the constant-tempo block, relative to which the tempo fields sit at fixed offsets.
 const TEMPO_ANCHOR: &[u8] = &[0x5a, 0x03, 0x00, 0x5f, 0x00, 0x00, 0x00, 0x28, 0x20, b'T', b'e', b'm', b'p', b'o'];
 /// Byte offsets of the `f64` fields inside the tempo block, relative to the anchor start.
@@ -268,6 +291,42 @@ fn media_names(decoded: &[u8]) -> Vec<String> {
 }
 
 /// Little-endian helpers that cannot panic: every caller bounds the slice first.
+/// Plugin state present in the file: the number of `<PluginName>` preset records (their XML also
+/// carries preset names and parameters, which are not imported), the distinct plugin names among
+/// them (deduplicated, capped) and the number of binary `MdChun` state chunks for generations
+/// that store no preset XML. Both scans are bounded.
+fn plugin_metadata(decoded: &[u8]) -> (usize, Vec<String>, usize) {
+    let mut count = 0usize;
+    let mut names: Vec<String> = Vec::new();
+    let mut pos = 0usize;
+    while count < MAX_PLUGIN_PRESETS {
+        let Some(rel) = decoded[pos..].iter().position(|&b| b == b'<').map(|o| pos + o) else { break };
+        pos = rel + 1;
+        if rel + PLUGIN_XML.len() > decoded.len() || &decoded[rel..rel + PLUGIN_XML.len()] != PLUGIN_XML {
+            continue;
+        }
+        count += 1;
+        let start = rel + PLUGIN_XML.len();
+        let end = decoded[start..].iter().position(|&b| b == b'<' || b == 0).map_or(decoded.len(), |o| start + o);
+        let token = &decoded[start..end.min(start + MAX_ROW_NAME)];
+        if token.is_empty() || !printable(token) {
+            continue;
+        }
+        let name = String::from_utf8_lossy(token).into_owned();
+        if names.len() < MAX_PLUGIN_NAMES && !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    let mut chunks = 0usize;
+    let mut pos = 0usize;
+    while chunks < MAX_PLUGIN_PRESETS {
+        let Some(rel) = decoded[pos..].windows(PLUGIN_CHUNK.len()).position(|w| w == PLUGIN_CHUNK).map(|o| pos + o) else { break };
+        chunks += 1;
+        pos = rel + PLUGIN_CHUNK.len();
+    }
+    (count, names, chunks)
+}
+
 fn le_u32(d: &[u8], o: usize) -> u32 {
     u32::from(d[o]) | (u32::from(d[o + 1]) << 8) | (u32::from(d[o + 2]) << 16) | (u32::from(d[o + 3]) << 24)
 }
@@ -320,6 +379,8 @@ fn session_tempo(decoded: &[u8], hz: u32) -> Option<f64> {
 
 /// One validated row of the session track table.
 struct TrackRec {
+    /// The row's 8-byte GUID; clip trailers repeat track GUIDs to attribute clips.
+    guid: [u8; 8],
     /// High byte of the packed id: 0 audio, 2 auxiliary/fx return, 5 master output.
     kind: u8,
     name: String,
@@ -353,34 +414,47 @@ fn track_records(decoded: &[u8]) -> Vec<TrackRec> {
             continue;
         }
         let packed = le_u32(decoded, off + 12);
-        out.push(TrackRec { kind: (packed >> 24) as u8, name: String::from_utf8_lossy(name).into_owned() });
+        out.push(TrackRec { guid, kind: (packed >> 24) as u8, name: String::from_utf8_lossy(name).into_owned() });
     }
     out
 }
 
-/// One clip record: the name and the `u24` that follows the 5-byte era flag. The `u24` is a
-/// hint only; [`read_ptx`] accepts it solely after cross-checking it against the resolved media.
+/// One clip record: the name, the 5-byte era flag and the three `u24` fields that follow it
+/// (length, X, Y). Every generation observed stores the same three fields at the same offsets;
+/// their meaning depends on the flag (see [`ClipKind`]). `guid` is the 8-byte GUID of the first
+/// `2a 00 00 00` row inside the record's extent (up to the next record), the track trailer.
 struct ClipRec {
     name: String,
-    frames: u32,
+    flag: [u8; 5],
+    len: u32,
+    x: u32,
+    y: u32,
+    guid: Option<[u8; 8]>,
 }
+
+/// How far past a record's name the trailer scan and the position fields reach.
+const CLIP_TAIL: usize = 14;
+/// Cap on the bytes scanned for a record's trailer when no following record bounds it.
+const MAX_TRAILER_SCAN: usize = 512;
 
 /// True when the 18 bytes at `o` match the clip skeleton with the four counter slots free.
-/// Two generations exist: the older one opens with `5a 02 ... 5a 01`, the newer one with
-/// `5a 05 ... 5a 02`; the remaining fixed bytes and the counter slots are shared.
+/// Three generations exist: `5a 02 ... 5a 01`, `5a 05 ... 5a 02` and `5a 0b ... 5a 05`; the
+/// remaining fixed bytes and everything after the name are shared between them.
 fn skeleton_at(d: &[u8], o: usize) -> bool {
     const FIXED: [(usize, u8); 8] = [(0, 0x5a), (2, 0x00), (7, 0x29), (8, 0x26), (9, 0x5a), (11, 0x00), (16, 0x28), (17, 0x26)];
-    if !FIXED.iter().all(|&(i, b)| d[o + i] == b) {
+    if o + 18 > d.len() || !FIXED.iter().all(|&(i, b)| d[o + i] == b) {
         return false;
     }
-    (d[o + 1], d[o + 10]) == (0x02, 0x01) || (d[o + 1], d[o + 10]) == (0x05, 0x02)
+    matches!((d[o + 1], d[o + 10]), (0x02, 0x01) | (0x05, 0x02) | (0x0b, 0x05))
 }
 
-/// Clip records in file order: skeleton, `[u32 len][printable name]`, 5-byte flag, `u24`, marker.
+/// Clip records in file order: skeleton, `[u32 len][printable name]`, 5-byte flag, then three
+/// `u24` fields (length, X, Y). Each record's trailer GUID is the first `2a 00 00 00` row within
+/// its extent (the next record's start, or a bounded scan past the name).
 fn clip_records(decoded: &[u8]) -> Vec<ClipRec> {
-    let mut out: Vec<ClipRec> = Vec::new();
+    let mut hits: Vec<(usize, usize)> = Vec::new(); // (record start, name end)
     let mut at = 0usize;
-    while out.len() < MAX_CLIP_RECORDS {
+    while hits.len() < MAX_CLIP_RECORDS {
         let Some(rel) = decoded[at..].iter().position(|&b| b == 0x5a).map(|o| at + o) else { break };
         at = rel + 1;
         if rel + 22 > decoded.len() || !skeleton_at(decoded, rel) {
@@ -391,18 +465,82 @@ fn clip_records(decoded: &[u8]) -> Vec<ClipRec> {
             continue;
         }
         let nstart = rel + 22;
-        if nstart + nlen + 9 > decoded.len() {
+        if nstart + nlen + CLIP_TAIL > decoded.len() {
             continue;
         }
         let name = &decoded[nstart..nstart + nlen];
         if !printable(name) {
             continue;
         }
-        let name_end = nstart + nlen;
-        out.push(ClipRec { name: String::from_utf8_lossy(name).into_owned(), frames: le_u24(decoded, name_end + 5) });
-        at = name_end + 9;
+        hits.push((rel, nstart + nlen));
+        at = nstart + nlen + CLIP_TAIL;
+    }
+    let mut out: Vec<ClipRec> = Vec::with_capacity(hits.len());
+    for (i, &(rel, name_end)) in hits.iter().enumerate() {
+        let extent_end = hits.get(i + 1).map_or((name_end + MAX_TRAILER_SCAN).min(decoded.len()), |&(next, _)| next);
+        let mut guid = None;
+        let scan_end = extent_end.min(name_end + MAX_TRAILER_SCAN);
+        let probe = name_end + CLIP_TAIL;
+        if let Some(off) =
+            decoded[probe..scan_end].windows(4).position(|w| w == b"\x2a\x00\x00\x00").map(|o| probe + o).filter(|&off| off + 12 <= decoded.len())
+        {
+            let mut arr = [0u8; 8];
+            arr.copy_from_slice(&decoded[off + 4..off + 12]);
+            guid = Some(arr);
+        }
+        let ne = name_end;
+        out.push(ClipRec {
+            name: String::from_utf8_lossy(&decoded[rel + 22..name_end]).into_owned(),
+            flag: [decoded[ne], decoded[ne + 1], decoded[ne + 2], decoded[ne + 3], decoded[ne + 4]],
+            len: le_u24(decoded, ne + 5),
+            x: le_u24(decoded, ne + 8),
+            y: le_u24(decoded, ne + 11),
+            guid,
+        });
     }
     out
+}
+
+/// What a clip record's fields mean, decided by the 5-byte era flag and the X/Y sentinels.
+enum ClipKind {
+    /// A media-inventory entry (`X` = 0xfffe sentinel, `Y` = 0): a source listing, not a timeline clip.
+    Pool,
+    /// A region on the timeline: `X` = `Y` = timeline start in samples, length in `len`, source window starts at 0.
+    Base,
+    /// A comp alternative of its base region: `X` = source-file offset, `Y` = timeline end,
+    /// length in `len`; it shares the base's timeline slot.
+    Take,
+    /// Any other flag or sentinel shape: not understood, reported, never guessed.
+    Unrecognized,
+}
+
+/// Classify a clip record. The flag shapes are the ones verified across the real sessions:
+/// `00 00 30 33 00` base, `?? 30 30 (33|44) 08` take (the first byte varies within a family),
+/// `00 00 30 00 00` media-pool entry, and `00 00 30 44 00` the media-pool entry of the newer
+/// `44` era (its `len` equals the media's frame count in every record of two sessions where
+/// the era appears, and its take records pass the same offset/length guards as the `33` era).
+/// Variants such as `00 20 30 33 08`, `01 30 10 33 08` or `01 30 20 44 08` occur but their
+/// fields do not follow the verified formulas; they stay unrecognized.
+fn clip_kind(c: &ClipRec) -> ClipKind {
+    if c.flag == [0x00, 0x00, 0x30, 0x00, 0x00] && c.x == 0xff_fe && c.y == 0 {
+        return ClipKind::Pool;
+    }
+    if c.flag == [0x00, 0x00, 0x30, 0x44, 0x00] {
+        return ClipKind::Pool;
+    }
+    if c.flag == [0x00, 0x00, 0x30, 0x33, 0x00] && c.x == c.y && c.x != 0xff_ffff {
+        return ClipKind::Base;
+    }
+    if c.flag[1] == 0x30 && c.flag[2] == 0x30 && matches!(c.flag[3], 0x33 | 0x44) && c.flag[4] == 0x08 {
+        return ClipKind::Take;
+    }
+    ClipKind::Unrecognized
+}
+
+/// The family a clip belongs to: its stem, or for a `-NN` suffix the base stem it points at.
+fn family_stem(name: &str) -> String {
+    let stem = row_stem(name);
+    base_of(&stem).unwrap_or(stem)
 }
 
 /// File stem of a media or clip name: lowercased, without any directory part or `.wav` suffix.
@@ -458,17 +596,33 @@ fn name_candidates(stem: &str) -> Vec<String> {
     out
 }
 
-/// For every clip record, the index of the track its name points at: the one track whose name
-/// matches one of the clip's stem candidates. A clip that matches no track, or more than one,
-/// comes back as `None` and is reported unattributed.
+/// For every clip record, the index of its track. Three keys, in order of trust:
+/// 1. the record's trailer GUID, when it equals a track-table row GUID (verified to match
+///    exactly on two independent sessions);
+/// 2. a unique name match: the one track whose name matches one of the clip's stem candidates;
+/// 3. the base region's assignment: a `-NN` take whose own name matches nothing inherits the
+///    track of the clip record whose stem is its base.
+///
+/// A clip that matches nothing comes back as `None` and is reported unattributed.
 fn clip_track_assignment(tracks: &[TrackRec], clips: &[ClipRec]) -> Vec<Option<usize>> {
+    let mut by_guid: HashMap<[u8; 8], usize> = HashMap::new();
+    for (i, t) in tracks.iter().enumerate() {
+        by_guid.entry(t.guid).or_insert(i);
+    }
     let mut by_name: HashMap<String, Vec<usize>> = HashMap::new();
     for (i, t) in tracks.iter().enumerate() {
         by_name.entry(t.name.to_ascii_lowercase()).or_default().push(i);
     }
-    clips
+    let mut by_clip_stem: HashMap<String, usize> = HashMap::new();
+    for (ci, c) in clips.iter().enumerate() {
+        by_clip_stem.entry(row_stem(&c.name)).or_insert(ci);
+    }
+    let named: Vec<Option<usize>> = clips
         .iter()
         .map(|c| {
+            if let Some(&ti) = c.guid.and_then(|g| by_guid.get(&g)) {
+                return Some(ti);
+            }
             let mut found: Option<usize> = None;
             for cand in name_candidates(&row_stem(&c.name)) {
                 for &ti in by_name.get(&cand).into_iter().flatten() {
@@ -480,6 +634,17 @@ fn clip_track_assignment(tracks: &[TrackRec], clips: &[ClipRec]) -> Vec<Option<u
                 }
             }
             found
+        })
+        .collect();
+    named
+        .iter()
+        .enumerate()
+        .map(|(ci, slot)| {
+            if slot.is_some() {
+                return *slot;
+            }
+            let stem = row_stem(&clips[ci].name);
+            base_of(&stem).and_then(|base| by_clip_stem.get(&base).copied()).and_then(|bi| named[bi])
         })
         .collect()
 }
@@ -534,6 +699,14 @@ pub struct PtxReport {
     /// Constant session tempo when the file's tempo block stores one and its rate matches
     /// the dominant session rate; `None` for generations without the block.
     pub tempo: Option<f64>,
+    /// `<PluginName>` preset records detected in the file (instances, not distinct names).
+    pub plugin_presets: usize,
+    /// Distinct plugin names among the detected presets (deduplicated, capped); metadata only —
+    /// preset parameters are not imported because another product's plugin state cannot be
+    /// recreated here.
+    pub plugin_names: Vec<String>,
+    /// Binary plugin-state chunks (`MdChun`) for generations that store presets without XML.
+    pub plugin_state_chunks: usize,
     /// Media named by the session but never found on disk.
     pub media_missing: usize,
     /// Media found but structurally unusable (bad channel count, zero or absurd length, bad rate).
@@ -643,14 +816,25 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
     }
 
     let (tracks, import_tracks, struct_warns, clip_total, clip_imported, clips_skipped) = assemble_structure(&decoded, &sources, dominant);
+    let (plugin_presets, plugin_names, plugin_state_chunks) = plugin_metadata(&decoded);
 
     let mut warnings = struct_warns;
     warnings.extend(invalid_warns);
     warnings.extend(missing_warns);
     warnings.extend(mixed_warns);
+    if plugin_presets > 0 || plugin_state_chunks > 0 {
+        let names = if plugin_names.is_empty() { String::from("names not recoverable") } else { plugin_names.join(", ") };
+        warnings.push(format!(
+            "Plugin state detected: {} preset record(s) and {} binary state chunk(s); plugin name(s): {names}. Preset parameters were not imported: another product's plugin instances cannot be recreated here, so only this metadata is preserved and reported.",
+            plugin_presets, plugin_state_chunks
+        ));
+    }
 
     let media_kept = sources.len();
     Ok(PtxReport {
+        plugin_presets,
+        plugin_names,
+        plugin_state_chunks,
         plan: Plan {
             schema_version: 1,
             name: name.to_string(),
@@ -660,6 +844,9 @@ pub fn read_ptx(data: &[u8], opts: &PtxOptions, resolver: &mut dyn PtxMediaResol
             sources,
             tracks: import_tracks,
             warnings,
+            // The source DAW stacks clips on a track and sums the overlap in playback; the
+            // decoder keeps that stacking instead of flattening it away.
+            allow_overlapping_clips: true,
         },
         version,
         media_total: names.len(),
@@ -684,6 +871,13 @@ pub struct SkipCounts {
     pub unverified: usize,
     pub channel_mismatch: usize,
     pub overflow: usize,
+    /// Records that list a media file (the `X` = 0xfffe source-pool entries), not timeline clips.
+    pub source_pool: usize,
+    /// Comp alternatives of a region whose slot is already filled by its base or an earlier take;
+    /// the selected take is not stored in a decodable field, so stacking them would double audio.
+    pub comp_alternative: usize,
+    /// Records whose flag or position shape matches none of the verified layouts.
+    pub unrecognized: usize,
 }
 
 /// Parse the track table and clip records, assign clips to tracks and place the accepted ones
@@ -703,9 +897,13 @@ fn assemble_structure(decoded: &[u8], sources: &[Media], hz: u32) -> (Vec<TrackR
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); tracks.len()];
     let mut counts = SkipCounts::default();
     for (ci, slot) in assignment.iter().enumerate() {
-        match slot {
-            Some(ti) => buckets[*ti].push(ci),
-            None => counts.unassigned += 1,
+        match clip_kind(&clips[ci]) {
+            ClipKind::Pool => counts.source_pool += 1,
+            ClipKind::Unrecognized => counts.unrecognized += 1,
+            _ => match slot {
+                Some(ti) => buckets[*ti].push(ci),
+                None => counts.unassigned += 1,
+            },
         }
     }
 
@@ -725,16 +923,42 @@ fn assemble_structure(decoded: &[u8], sources: &[Media], hz: u32) -> (Vec<TrackR
         }
         let mut channels: Option<u16> = None;
         let mut placed: Vec<ImportClip> = Vec::new();
-        let mut cursor: i64 = 0;
+        // One clip per region family per track: a base and its comp takes share a timeline
+        // slot, and overlapping clips sum in playback, so alternatives are counted, not stacked.
+        let mut families: HashSet<String> = HashSet::new();
         for &ci in &buckets[ti] {
             let c = &clips[ci];
+            let family = family_stem(&c.name);
+            if families.contains(&family) {
+                counts.comp_alternative += 1;
+                continue;
+            }
             let stem = row_stem(&c.name);
             let Some(&si) = by_stem.get(&stem).or_else(|| base_of(&stem).and_then(|b| by_stem.get(b.as_str()))) else {
                 counts.no_media += 1;
                 continue;
             };
-            if c.frames == 0 || u64::from(c.frames) > sources[si].frames {
-                counts.unverified += 1;
+            // Rational is seconds: frames at the session rate, not raw frame counts.
+            let (start, end, off) = match clip_kind(c) {
+                ClipKind::Base => {
+                    if c.len == 0 || u64::from(c.len) > sources[si].frames {
+                        counts.unverified += 1;
+                        continue;
+                    }
+                    let end = i64::from(c.x) + i64::from(c.len);
+                    (i64::from(c.x), end, 0i64)
+                }
+                ClipKind::Take => {
+                    if c.len == 0 || c.y < c.len || u64::from(c.x) + u64::from(c.len) > sources[si].frames {
+                        counts.unverified += 1;
+                        continue;
+                    }
+                    (i64::from(c.y) - i64::from(c.len), i64::from(c.y), i64::from(c.x))
+                }
+                ClipKind::Pool | ClipKind::Unrecognized => continue,
+            };
+            if end > MAX_POSITION {
+                counts.overflow += 1;
                 continue;
             }
             match channels {
@@ -745,20 +969,14 @@ fn assemble_structure(decoded: &[u8], sources: &[Media], hz: u32) -> (Vec<TrackR
                 }
                 Some(_) => {}
             }
-            let len = i64::from(c.frames);
-            if cursor + len > MAX_POSITION {
-                counts.overflow += 1;
-                continue;
-            }
-            // Rational is seconds: frames at the session rate, not raw frame counts.
+            families.insert(family);
             placed.push(ImportClip {
                 name: c.name.clone(),
                 source: sources[si].key.clone(),
-                start: Rational(cursor, i64::from(hz)),
-                end: Rational(cursor + len, i64::from(hz)),
-                offset: Rational(0, 1),
+                start: Rational(start, i64::from(hz)),
+                end: Rational(end, i64::from(hz)),
+                offset: Rational(off, i64::from(hz)),
             });
-            cursor += len;
         }
         match channels {
             Some(ch) => {
@@ -782,16 +1000,24 @@ fn assemble_structure(decoded: &[u8], sources: &[Media], hz: u32) -> (Vec<TrackR
         );
     } else {
         warnings.push(format!(
-            "The plan carries {} track(s) and {} placed clip(s). Clip start positions are not part of the decoded structure: placed clips sit end to end on their track in file order. A clip is attributed to a track only when its name matches exactly one track name. Marker, tempo change map, automation, routing, playlist and MIDI records were not found in the decoded structure of this generation: the strings that look like them are track names or plugin state, so nothing of the kind was imported.",
+            "The plan carries {} track(s) and {} placed clip(s). Clip positions come from the record fields verified on real sessions: a region starts at its X sample offset; a comp alternative of an already-placed region is counted, never stacked, because the selected take is not stored in a decodable field. Clips are attributed to a track by trailer GUID first, then by unique name match, then by their base region's track. Marker, tempo change map, automation, routing, playlist and MIDI records were not found in the decoded structure of this generation, so nothing of the kind was imported.",
             import_tracks.len(),
             clips_imported
         ));
     }
-    let skipped = counts.unassigned + counts.on_excluded_track + counts.no_media + counts.unverified + counts.channel_mismatch + counts.overflow;
+    let skipped = counts.unassigned
+        + counts.on_excluded_track
+        + counts.no_media
+        + counts.unverified
+        + counts.channel_mismatch
+        + counts.overflow
+        + counts.source_pool
+        + counts.comp_alternative
+        + counts.unrecognized;
     if skipped > 0 {
         let mut parts: Vec<String> = Vec::new();
         if counts.unassigned > 0 {
-            parts.push(format!("{} whose name does not match a track uniquely", counts.unassigned));
+            parts.push(format!("{} whose name and trailer match no track uniquely", counts.unassigned));
         }
         if counts.on_excluded_track > 0 {
             parts.push(format!("{} attributed to a master or unknown-kind row", counts.on_excluded_track));
@@ -800,13 +1026,22 @@ fn assemble_structure(decoded: &[u8], sources: &[Media], hz: u32) -> (Vec<TrackR
             parts.push(format!("{} whose media is missing or was skipped", counts.no_media));
         }
         if counts.unverified > 0 {
-            parts.push(format!("{} whose length could not be verified against the media", counts.unverified));
+            parts.push(format!("{} whose length or window could not be verified against the media", counts.unverified));
         }
         if counts.channel_mismatch > 0 {
             parts.push(format!("{} with a channel layout unlike the track", counts.channel_mismatch));
         }
         if counts.overflow > 0 {
             parts.push(format!("{} beyond the session time limit", counts.overflow));
+        }
+        if counts.source_pool > 0 {
+            parts.push(format!("{} media-inventory entries (not timeline clips)", counts.source_pool));
+        }
+        if counts.comp_alternative > 0 {
+            parts.push(format!("{} comp alternatives of an already-placed region", counts.comp_alternative));
+        }
+        if counts.unrecognized > 0 {
+            parts.push(format!("{} with a flag or position shape this reader does not understand", counts.unrecognized));
         }
         warnings.push(format!("Skipped clip records: {}.", parts.join(", ")));
     }
@@ -1133,26 +1368,47 @@ mod tests {
         out
     }
 
-    /// Own-work fixture: one clip record (skeleton + name + era flag + u24 + marker byte),
-    /// optionally followed by a trailing `2a 00 00 00` row. Attribution ignores that row on
-    /// purpose (tested to point at wrong tracks); including it proves the independence.
-    fn clip_rec(name: &str, flag: [u8; 5], frames: u32, owner: Option<&[u8]>) -> Vec<u8> {
-        let mut out = vec![0x5a, 0x02, 0x00, 0x60, 0x00, 0x00, 0x00, 0x29, 0x26, 0x5a, 0x01, 0x00, 0x40, 0x00, 0x00, 0x00, 0x28, 0x26];
+    /// Little-endian `u24`.
+    fn u24(v: u32) -> [u8; 3] {
+        [(v & 0xff) as u8, ((v >> 8) & 0xff) as u8, ((v >> 16) & 0xff) as u8]
+    }
+
+    /// Own-work fixture: one clip record in the on-disk shape — the skeleton of the given
+    /// generation pair, `[u32 len][name]`, the 5-byte flag and the three `u24` fields (length,
+    /// X, Y). The optional trailer is a track-table row inside the record's extent.
+    fn clip_rec_gen(skel: (u8, u8), name: &str, flag: [u8; 5], len: u32, x: u32, y: u32, trailer: Option<&[u8]>) -> Vec<u8> {
+        let mut out = vec![0x5a, skel.0, 0x00, 0x60, 0x00, 0x00, 0x00, 0x29, 0x26, 0x5a, skel.1, 0x00, 0x40, 0x00, 0x00, 0x00, 0x28, 0x26];
         out.extend_from_slice(&(name.len() as u32).to_le_bytes());
         out.extend_from_slice(name.as_bytes());
         out.extend_from_slice(&flag);
-        out.extend_from_slice(&[frames as u8, (frames >> 8) as u8, (frames >> 16) as u8]);
-        out.push(0xfe);
-        if let Some(row) = owner {
+        out.extend_from_slice(&u24(len));
+        out.extend_from_slice(&u24(x));
+        out.extend_from_slice(&u24(y));
+        if let Some(row) = trailer {
             out.extend_from_slice(row);
         }
         out
     }
 
+    /// The fixture generation pair, the one most real sessions store.
+    fn clip_rec(name: &str, flag: [u8; 5], len: u32, x: u32, y: u32, trailer: Option<&[u8]>) -> Vec<u8> {
+        clip_rec_gen((0x02, 0x01), name, flag, len, x, y, trailer)
+    }
+
     const G1: [u8; 8] = [0x11; 8];
     const G2: [u8; 8] = [0x22; 8];
-    const FLAG_BASE: [u8; 5] = [0x00, 0x00, 0x30, 0x00, 0x00];
-    const FLAG_COMP: [u8; 5] = [0x00, 0x30, 0x30, 0x33, 0x08];
+    /// The verified flag shapes: a base region, a comp take, a media-pool entry, and a shape
+    /// this reader does not understand.
+    const FLAG_BASE: [u8; 5] = [0x00, 0x00, 0x30, 0x33, 0x00];
+    const FLAG_TAKE: [u8; 5] = [0x00, 0x30, 0x30, 0x33, 0x08];
+    const FLAG_POOL: [u8; 5] = [0x00, 0x00, 0x30, 0x00, 0x00];
+    const FLAG_WEIRD: [u8; 5] = [0x00, 0x20, 0x30, 0x33, 0x08];
+    /// The newer `44` era: same take formulas, and a pool entry without the 0xfffe sentinel.
+    const FLAG_TAKE44: [u8; 5] = [0x01, 0x30, 0x30, 0x44, 0x08];
+    const FLAG_TAKE44_B: [u8; 5] = [0x00, 0x30, 0x30, 0x44, 0x08];
+    const FLAG_POOL44: [u8; 5] = [0x00, 0x00, 0x30, 0x44, 0x00];
+    /// A `44`-era shape whose fields fail the verified formulas in real sessions.
+    const FLAG_WEIRD44: [u8; 5] = [0x01, 0x30, 0x20, 0x44, 0x08];
 
     #[test]
     fn track_rows_become_plan_tracks_and_other_kinds_are_excluded() {
@@ -1179,102 +1435,177 @@ mod tests {
     }
 
     #[test]
-    fn verified_clip_lengths_place_end_to_end_and_the_rest_is_reported() {
+    fn clip_positions_come_from_the_verified_record_fields() {
         let mut payload = evaw("A.wav");
-        let marker = track_rec(G1, 0, 1, "A");
-        payload.extend(marker.clone());
-        // Comp first: its window of the base source ("A-01" -> "A.wav") is verified against the media.
-        payload.extend(clip_rec("A-01", FLAG_COMP, 100_000, Some(&marker)));
-        payload.extend(clip_rec("A", FLAG_BASE, 480_000, Some(&marker)));
-        payload.extend(clip_rec("A-99", FLAG_BASE, 999_999, Some(&marker)));
-        payload.extend(clip_rec("Ghost", FLAG_BASE, 12_345, Some(&marker)));
-        payload.extend(clip_rec("A-00", FLAG_BASE, 0, Some(&marker)));
+        payload.extend(evaw("B.wav"));
+        payload.extend(evaw("C.wav"));
+        payload.extend(track_rec(G1, 0, 1, "A"));
+        payload.extend(track_rec(G2, 0, 2, "B"));
+        payload.extend(track_rec([0x33; 8], 0, 3, "C"));
+        // A comp take: X = 50_000 source-file offset, Y = 200_000 timeline end, len = 100_000.
+        payload.extend(clip_rec("A-01", FLAG_TAKE, 100_000, 50_000, 200_000, None));
+        // A base region: X = Y = timeline start 300_000, len = 60_000, source window at 0.
+        payload.extend(clip_rec("B", FLAG_BASE, 60_000, 300_000, 300_000, None));
+        // A second take of the "B" family: the base already filled the family's timeline slot.
+        payload.extend(clip_rec("B-02", FLAG_TAKE, 10_000, 5_000, 20_000, None));
+        // A media-inventory entry (X = 0xfffe sentinel), not a timeline clip.
+        payload.extend(clip_rec("A", FLAG_POOL, 480_000, 0xff_fe, 0, None));
+        // A base longer than its media: not verifiable, skipped.
+        payload.extend(clip_rec("C-99", FLAG_BASE, 999_999, 0, 0, None));
+        // A flag shape this reader does not understand.
+        payload.extend(clip_rec("Weird", FLAG_WEIRD, 1_000, 0, 0, None));
         let raw = encode_ptx(&body(true, &payload));
-        let mut stub = Stub::new(&[("A.wav", Ok(Stub::ok("A.wav", 2, 48_000)))]);
+        let mut stub = Stub::new(&[
+            ("A.wav", Ok(Stub::ok("A.wav", 2, 48_000))),
+            ("B.wav", Ok(Stub::ok("B.wav", 2, 48_000))),
+            ("C.wav", Ok(Stub::ok("C.wav", 2, 48_000))),
+        ]);
         let report = read_ptx(&raw, &OPTS, &mut stub).unwrap();
-        assert_eq!(report.clip_total, 5);
+        assert_eq!(report.clip_total, 6);
         assert_eq!(report.clip_imported, 2);
-        let track = &report.plan.tracks[0];
-        let clips: Vec<(&str, i64, i64)> = track
-            .clips
-            .iter()
-            .map(|c| {
-                let Rational(s, _) = c.start;
-                let Rational(e, _) = c.end;
-                assert!(matches!(c.offset, Rational(0, 1)), "offset must stay zero: {:?}", c.offset);
-                (c.name.as_str(), s, e - s)
-            })
-            .collect();
-        assert_eq!(clips, [("A-01", 0, 100_000), ("A", 100_000, 480_000)], "placement or length wrong: {clips:?}");
-        assert_eq!(track.channels, 2);
-        assert!(track.clips.iter().all(|c| c.source == report.plan.sources[0].key));
+        assert_eq!(report.clips_skipped.comp_alternative, 1);
+        assert_eq!(report.clips_skipped.source_pool, 1);
+        assert_eq!(report.clips_skipped.unverified, 1);
+        assert_eq!(report.clips_skipped.unrecognized, 1);
+        let spans = |t: &ImportTrack| -> Vec<(i64, i64, i64)> {
+            t.clips
+                .iter()
+                .map(|c| {
+                    let Rational(s, hz) = c.start;
+                    let Rational(e, _) = c.end;
+                    let Rational(o, _) = c.offset;
+                    assert_eq!(hz, 48_000);
+                    (s, e - s, o)
+                })
+                .collect()
+        };
+        let track_a = report.plan.tracks.iter().find(|t| t.name == "A").unwrap();
+        let track_b = report.plan.tracks.iter().find(|t| t.name == "B").unwrap();
+        assert_eq!(spans(track_a), [(100_000, 100_000, 50_000)], "take placement wrong");
+        assert_eq!(spans(track_b), [(300_000, 60_000, 0)], "base placement wrong");
+        assert!(track_a.clips[0].source == report.plan.sources[0].key, "clip must reference the A source");
         let joined = report.plan.warnings.join("\n");
-        assert!(joined.contains("1 whose name does not match a track uniquely"), "unattributed skip missing: {joined}");
-        assert!(joined.contains("2 whose length could not be verified"), "unverified skip missing: {joined}");
-        assert!(joined.contains("end to end"), "placement honesty missing: {joined}");
-        let built = crate::build_session(report.plan).unwrap();
-        assert_eq!(built.report.handles.len(), 2);
-    }
-
-    #[test]
-    fn the_newer_generation_skeleton_and_channel_suffix_name_resolve() {
-        let mut payload = evaw("A.L.wav");
-        let marker = track_rec(G1, 0, 1, "A.L");
-        payload.extend(marker.clone());
-        // Newer-generation skeleton: `5a 05`/`5a 02`; everything after it is shared. The comp
-        // name keeps the channel extension, which must resolve back to the `A.L` source.
-        let mut rec = vec![0x5a, 0x05, 0x00, 0x60, 0x00, 0x00, 0x00, 0x29, 0x26, 0x5a, 0x02, 0x00, 0x40, 0x00, 0x00, 0x00, 0x28, 0x26];
-        rec.extend_from_slice(&6u32.to_le_bytes());
-        rec.extend_from_slice(b"A-01.L");
-        rec.extend_from_slice(&FLAG_COMP);
-        rec.extend_from_slice(&[0xa0, 0x86, 0x01, 0x00]); // u24 = 100_000
-        rec.push(0xfe);
-        rec.extend_from_slice(&marker);
-        payload.extend(rec);
-        let raw = encode_ptx(&body(true, &payload));
-        let mut stub = Stub::new(&[("A.L.wav", Ok(Stub::ok("A.L.wav", 1, 480_000)))]);
-        let report = read_ptx(&raw, &OPTS, &mut stub).unwrap();
-        assert_eq!(report.clip_imported, 1, "warnings: {:?}", report.plan.warnings);
-        let track = &report.plan.tracks[0];
-        assert_eq!(track.clips.len(), 1);
-        let Rational(s, _) = track.clips[0].start;
-        let Rational(e, _) = track.clips[0].end;
-        assert_eq!((s, e - s), (0, 100_000), "placement wrong: {s} {e}");
-        assert_eq!(track.channels, 1);
+        assert!(joined.contains("1 comp alternatives of an already-placed region"), "comp bucket missing: {joined}");
+        assert!(joined.contains("1 media-inventory entries (not timeline clips)"), "pool bucket missing: {joined}");
+        assert!(joined.contains("1 whose length or window could not be verified"), "unverified bucket missing: {joined}");
+        assert!(joined.contains("1 with a flag or position shape this reader does not understand"), "unrecognized bucket missing: {joined}");
         crate::build_session(report.plan).unwrap();
     }
 
     #[test]
-    fn a_clip_matching_no_or_several_tracks_is_unattributed() {
+    fn the_newer_44_era_takes_and_pool_entries_are_recognized() {
         let mut payload = evaw("A.wav");
-        payload.extend(evaw("Solo.wav"));
+        payload.extend(evaw("B.wav"));
         payload.extend(track_rec(G1, 0, 1, "A"));
-        payload.extend(track_rec(G2, 0, 2, "A")); // duplicate name: matches are ambiguous
-        payload.extend(track_rec([0x33; 8], 0, 3, "Solo"));
-        // "Ghost" matches nothing; "A-01" matches both "A" rows; "Solo" matches one.
-        payload.extend(clip_rec("Ghost", FLAG_BASE, 1_000, None));
-        payload.extend(clip_rec("A-01", FLAG_BASE, 1_000, None));
-        payload.extend(clip_rec("Solo", FLAG_BASE, 1_000, Some(&track_rec([0x33; 8], 0, 3, "Solo"))));
+        payload.extend(track_rec(G2, 0, 2, "B"));
+        // A 44-era take: start = Y - len = 150_000, end = Y = 250_000, source offset X = 70_000.
+        payload.extend(clip_rec("A-01", FLAG_TAKE44, 100_000, 70_000, 250_000, None));
+        // A second 44-era shape of the same formula (flag[0] varies within a family).
+        payload.extend(clip_rec("B-01", FLAG_TAKE44_B, 40_000, 5_000, 60_000, None));
+        // A 44-era pool entry (no 0xfffe sentinel in this era).
+        payload.extend(clip_rec("A", FLAG_POOL44, 480_000, 0, 0, None));
+        // A 44-era shape whose fields fail the verified formulas: must stay unrecognized.
+        payload.extend(clip_rec("A", FLAG_WEIRD44, 100_000, 10_000, 200_000, None));
         let raw = encode_ptx(&body(true, &payload));
-        let mut stub = Stub::new(&[("A.wav", Ok(Stub::ok("A.wav", 2, 48_000))), ("Solo.wav", Ok(Stub::ok("Solo.wav", 2, 48_000)))]);
+        let mut stub = Stub::new(&[("A.wav", Ok(Stub::ok("A.wav", 2, 480_000))), ("B.wav", Ok(Stub::ok("B.wav", 2, 480_000)))]);
         let report = read_ptx(&raw, &OPTS, &mut stub).unwrap();
-        assert_eq!(report.clip_imported, 1, "the unique match must be attributed: {:?}", report.plan.warnings);
-        let names: Vec<Vec<&str>> = report.plan.tracks.iter().map(|t| vec![t.name.as_str()]).collect();
-        assert_eq!(names, [["A"], ["A"], ["Solo"]], "track rows must all survive: {names:?}");
+        assert_eq!(report.clip_imported, 2, "warnings: {:?}", report.plan.warnings);
+        assert_eq!(report.clips_skipped.source_pool, 1);
+        assert_eq!(report.clips_skipped.unrecognized, 1);
+        let track_a = report.plan.tracks.iter().find(|t| t.name == "A").unwrap();
+        let Rational(s, _) = track_a.clips[0].start;
+        let Rational(e, _) = track_a.clips[0].end;
+        let Rational(o, _) = track_a.clips[0].offset;
+        assert_eq!((s, e - s, o), (150_000, 100_000, 70_000), "44-era take placement wrong");
+        let track_b = report.plan.tracks.iter().find(|t| t.name == "B").unwrap();
+        let Rational(s, _) = track_b.clips[0].start;
+        let Rational(e, _) = track_b.clips[0].end;
+        assert_eq!((s, e - s), (20_000, 40_000), "second 44-era take placement wrong");
         let joined = report.plan.warnings.join("\n");
-        assert!(joined.contains("2 whose name does not match a track uniquely"), "unattributed skip missing: {joined}");
+        assert!(joined.contains("1 media-inventory entries (not timeline clips)"), "pool bucket missing: {joined}");
+        assert!(joined.contains("1 with a flag or position shape this reader does not understand"), "unrecognized bucket missing: {joined}");
+        crate::build_session(report.plan).unwrap();
+    }
+
+    #[test]
+    fn the_newer_generation_skeletons_and_channel_suffix_names_resolve() {
+        // Both newer generation pairs are accepted; everything after the name is shared. The
+        // comp name keeps the channel extension, which must resolve back to the `A.L` source.
+        for skel in [(0x05u8, 0x02u8), (0x0b, 0x05)] {
+            let mut payload = evaw("A.L.wav");
+            payload.extend(track_rec(G1, 0, 1, "A.L"));
+            payload.extend(clip_rec_gen(skel, "A-01.L", FLAG_TAKE, 100_000, 20_000, 150_000, None));
+            let raw = encode_ptx(&body(true, &payload));
+            let mut stub = Stub::new(&[("A.L.wav", Ok(Stub::ok("A.L.wav", 1, 480_000)))]);
+            let report = read_ptx(&raw, &OPTS, &mut stub).unwrap();
+            assert_eq!(report.clip_imported, 1, "skel {skel:?}: {:?}", report.plan.warnings);
+            let track = &report.plan.tracks[0];
+            assert_eq!(track.channels, 1);
+            let Rational(s, _) = track.clips[0].start;
+            let Rational(e, _) = track.clips[0].end;
+            let Rational(o, _) = track.clips[0].offset;
+            assert_eq!((s, e - s, o), (50_000, 100_000, 20_000), "placement wrong, skel {skel:?}");
+            crate::build_session(report.plan).unwrap();
+        }
+    }
+
+    #[test]
+    fn clips_are_attributed_by_trailer_guid_then_name_then_base_region() {
+        let mut payload = evaw("Echo.wav");
+        payload.extend(track_rec(G1, 0, 1, "A"));
+        // "Echo": its name matches no track; only its trailer GUID attributes it.
+        payload.extend(clip_rec("Echo", FLAG_BASE, 500, 1_000, 1_000, Some(&track_rec(G1, 0, 1, "A"))));
+        // "Echo-3": no name match and no trailer, so it inherits the track of the "Echo" base
+        // record. That family's slot is already filled, so it is counted, never stacked.
+        payload.extend(clip_rec("Echo-3", FLAG_TAKE, 400, 10, 600, None));
+        // A media-inventory entry, not a timeline clip.
+        payload.extend(clip_rec("Pool1", FLAG_POOL, 480_000, 0xff_fe, 0, None));
+        // "Nowhere": matches no track by any key.
+        payload.extend(clip_rec("Nowhere", FLAG_BASE, 500, 1_000, 1_000, None));
+        let raw = encode_ptx(&body(true, &payload));
+        let mut stub = Stub::new(&[("Echo.wav", Ok(Stub::ok("Echo.wav", 2, 48_000)))]);
+        let report = read_ptx(&raw, &OPTS, &mut stub).unwrap();
+        assert_eq!(report.clip_total, 4);
+        assert_eq!(report.clip_imported, 1);
+        assert_eq!(report.clips_skipped.unassigned, 1);
+        assert_eq!(report.clips_skipped.comp_alternative, 1);
+        assert_eq!(report.clips_skipped.source_pool, 1);
+        let track = &report.plan.tracks[0];
+        assert_eq!(track.clips.len(), 1);
+        assert_eq!(track.clips[0].name, "Echo");
+        let joined = report.plan.warnings.join("\n");
+        assert!(joined.contains("1 whose name and trailer match no track uniquely"), "unattributed skip missing: {joined}");
+        crate::build_session(report.plan).unwrap();
+    }
+
+    #[test]
+    fn a_trailer_guid_overrides_a_different_name_match() {
+        let mut payload = evaw("A.wav");
+        payload.extend(track_rec(G1, 0, 1, "A"));
+        payload.extend(track_rec(G2, 0, 2, "B"));
+        // The name says "A", the trailer says GUID G2 (track "B"): the trailer wins.
+        payload.extend(clip_rec("A", FLAG_BASE, 500, 1_000, 1_000, Some(&track_rec(G2, 0, 2, "B"))));
+        let raw = encode_ptx(&body(true, &payload));
+        let mut stub = Stub::new(&[("A.wav", Ok(Stub::ok("A.wav", 2, 48_000)))]);
+        let report = read_ptx(&raw, &OPTS, &mut stub).unwrap();
+        assert_eq!(report.clip_imported, 1, "warnings: {:?}", report.plan.warnings);
+        let on_b = report.plan.tracks.iter().find(|t| t.name == "B").unwrap();
+        assert_eq!(on_b.clips.len(), 1, "the GUID join must beat the name match: {:?}", report.plan.warnings);
+        let on_a = report.plan.tracks.iter().find(|t| t.name == "A").unwrap();
+        assert!(on_a.clips.is_empty(), "the clip must not follow its name: {:?}", report.plan.warnings);
+        crate::build_session(report.plan).unwrap();
     }
 
     #[test]
     fn clips_of_a_different_channel_layout_are_skipped_not_merged() {
-        // One track "A" takes both clips by name: the comp resolves to the mono `A.L` source,
-        // the plain clip to the stereo `A` source. The mismatching layout is skipped, never merged.
+        // One track "A" takes both clips by name: the `-01.L` clip resolves to the mono `A.L`
+        // source, the plain clip to the stereo `A` source. The mismatching layout is skipped,
+        // never merged.
         let mut payload = evaw("A.L.wav");
         payload.extend(evaw("A.wav"));
-        let marker = track_rec(G1, 0, 1, "A");
-        payload.extend(marker.clone());
-        payload.extend(clip_rec("A-01.L", FLAG_BASE, 1_000, Some(&marker)));
-        payload.extend(clip_rec("A-02", FLAG_BASE, 2_000, Some(&marker)));
+        payload.extend(track_rec(G1, 0, 1, "A"));
+        payload.extend(clip_rec("A-01.L", FLAG_BASE, 1_000, 100_000, 100_000, None));
+        payload.extend(clip_rec("A-02", FLAG_BASE, 2_000, 200_000, 200_000, None));
         let raw = encode_ptx(&body(true, &payload));
         let mut stub = Stub::new(&[
             ("A.L.wav", Ok(PtxMediaInfo { path: "/media/A.L.wav".into(), channels: 1, frames: 480_000, sample_rate: 48_000 })),
@@ -1285,9 +1616,29 @@ mod tests {
         assert_eq!(track.channels, 1, "the first verified clip fixes the track layout");
         assert_eq!(track.clips.len(), 1);
         assert_eq!(track.clips[0].name, "A-01.L");
+        assert_eq!(report.clips_skipped.channel_mismatch, 1);
         let joined = report.plan.warnings.join("\n");
         assert!(joined.contains("1 with a channel layout unlike the track"), "mismatch skip missing: {joined}");
         crate::build_session(report.plan).unwrap();
+    }
+
+    #[test]
+    fn plugin_state_is_detected_and_reported_not_imported() {
+        let mut payload = evaw("A.wav");
+        payload.extend(
+            br#"<PresetChunkXMLTree version="2"><PluginName>Compressor Nine Thousand</PluginName><Preset Name="Loud"/></PresetChunkXMLTree>"#,
+        );
+        payload.extend(b"MdChun");
+        let raw = encode_ptx(&body(true, &payload));
+        let mut stub = Stub::new(&[("A.wav", Ok(Stub::ok("A.wav", 2, 48_000)))]);
+        let report = read_ptx(&raw, &OPTS, &mut stub).unwrap();
+        assert_eq!(report.plugin_presets, 1);
+        assert_eq!(report.plugin_names, vec!["Compressor Nine Thousand".to_string()]);
+        assert_eq!(report.plugin_state_chunks, 1);
+        let joined = report.plan.warnings.join("\n");
+        assert!(joined.contains("Plugin state detected"), "plugin warning missing: {joined}");
+        assert!(joined.contains("Compressor Nine Thousand"), "plugin name missing: {joined}");
+        assert!(joined.contains("were not imported"), "honesty missing: {joined}");
     }
 
     #[test]
