@@ -16,7 +16,7 @@ use std::sync::mpsc::{Receiver, TryRecvError, channel};
 #[derive(Default)]
 pub struct MediaCatalog {
     /// The folders as edited in Preferences and not applied yet.
-    draft: Option<(Settings, Settings)>,
+    draft: Option<(Settings, Settings, bool)>,
     page: usize,
     pub(crate) announcement: String,
     scan: Option<Scan>,
@@ -58,7 +58,7 @@ impl MediaCatalog {
         (self.scan, self.files, self.problems, self.page) = (None, Vec::new(), Vec::new(), 0);
     }
 
-    pub(crate) fn session_opened(&mut self) {
+    pub(crate) fn search_after_load(&mut self) {
         self.scan = None;
         self.look_for_missing = Some(PendingSearch { roots: file_access::current() });
     }
@@ -86,7 +86,6 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
         Ok(_) => {
             app.media.announcement.clear();
             app.media.scan = Some(Scan { stop, rx });
-            app.engine.catalog_busy = true;
         }
         Err(e) => app.ui.status = e.to_string(),
     }
@@ -94,7 +93,6 @@ pub fn start(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Takes in a finished search. Called once a frame from `logic`.
 pub(crate) fn step(app: &mut SoundApp, ctx: &egui::Context) {
-    app.engine.catalog_busy = app.media.scanning();
     // A search that began before the session was opened didn't look for what it is missing.
     if !app.media.scanning()
         && let Some(search) = app.media.look_for_missing.take()
@@ -150,7 +148,8 @@ const SECTION: [&str; 4] = ["Media Catalog", "Enable Media Catalog", "Media Fold
 
 /// The body of Preferences' Media Catalog section.
 pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
-    let mut media = app.media.draft.as_ref().map(|(_, edited)| edited.clone()).unwrap_or_else(|| app.engine.media_catalog.clone());
+    let mut explicit = app.media.draft.as_ref().is_some_and(|(_, _, explicit)| *explicit);
+    let mut media = app.media.draft.as_ref().map(|(_, edited, _)| edited.clone()).unwrap_or_else(|| app.engine.media_catalog.clone());
     let before = media.clone();
     ui.checkbox(&mut media.enabled, text("Enable Media Catalog"))
         .on_hover_text(text("Find identified recordings in folders on this computer when they aren't where a session saved them."));
@@ -167,6 +166,7 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
                         .checkbox(&mut preferred, text("Prefer"))
                         .on_hover_text(text("Play from this folder when several hold the same recording."));
                     if named(check, &label).changed() {
+                        explicit = true;
                         media.preferred = preferred.then(|| folder.clone());
                     }
                     if named(ui.small_button(text("Remove")), &crate::localized_format!("Remove {folder}", folder = shown)).clicked() {
@@ -178,7 +178,10 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
         });
         if let Some(i) = remove {
             let gone = media.folders.remove(i);
-            media.preferred = media.preferred.take().filter(|p| *p != gone);
+            if media.preferred.as_ref() == Some(&gone) {
+                media.preferred = None;
+                explicit = false;
+            }
         }
         if let Some(pick) = &app.services.pick_folder
             && ui.button(text("Add Media Folder…")).clicked()
@@ -189,14 +192,14 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
         }
     });
     if media != before {
-        let base = app.media.draft.take().map_or(before, |(base, _)| base);
-        app.media.draft = Some((base, media));
+        let base = app.media.draft.take().map_or(before, |(base, _, _)| base);
+        app.media.draft = Some((base, media, explicit));
     }
 }
 
 /// Applies the folders edited in Preferences. False when they were refused (the status line says why).
 pub(crate) fn apply_draft(app: &mut SoundApp) -> bool {
-    let Some((base, edited)) = app.media.draft.take() else { return true };
+    let Some((base, edited, explicit)) = app.media.draft.take() else { return true };
     // Apply only the edits made here. Automation may have changed other folders while the dialog was open.
     let mut current = app.engine.media_catalog.clone();
     if base.enabled != edited.enabled {
@@ -208,13 +211,13 @@ pub(crate) fn apply_draft(app: &mut SoundApp) -> bool {
             current.folders.push(f.clone());
         }
     }
-    if base.preferred != edited.preferred {
+    if explicit && base.preferred != edited.preferred {
         current.preferred = edited.preferred.clone();
     } else if current.preferred.as_ref().is_some_and(|p| !current.folders.contains(p)) {
         current.preferred = None;
     }
     if current != app.engine.media_catalog && app.run("media.configure", json!(current)).is_err() {
-        app.media.draft = Some((base, edited));
+        app.media.draft = Some((base, edited, explicit));
         return false;
     }
     true
@@ -311,6 +314,12 @@ fn source_row(app: &SoundApp, ui: &mut egui::Ui, index: usize) {
             let label = crate::localized_format!("{name}: offline", name = src.name);
             let shown = ui.add(egui::Label::new(egui::RichText::new(&label).color(Tokens::current().text)).truncate()).on_hover_text(why);
             named(shown, &format!("{label}. {why}"));
+        }
+        Some(Ok(path))
+            if app.engine.session().pool.get(src.id).and_then(|audio| soundcraft_mix::streamed(audio)).is_some_and(|s| s.playback_error()) =>
+        {
+            let label = crate::localized_format!("{name}: playback read failed", name = src.name);
+            ui.add(egui::Label::new(label).truncate()).on_hover_text(path.display().to_string());
         }
         Some(Ok(path)) => {
             ui.add(egui::Label::new(&src.name).truncate()).on_hover_text(path.display().to_string());

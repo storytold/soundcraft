@@ -164,8 +164,20 @@ fn opening_a_session_looks_for_its_moved_recordings_in_the_background() {
     std::fs::rename(&hidden, dir.media().join("renamed.wav")).unwrap();
     h.state_mut().run("session.open", json!({"path": session})).unwrap();
     settle(&mut h, "second search", online);
+    // A warm on-disk index and a confined, in-memory index both defer verification.
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let roots = AutomationRoots::new(&[&dir.0], &[]).unwrap().unwrap();
+    for scope in [None, Some(&roots)] {
+        confine(scope, || h.state_mut().run("session.open", json!({"path": session}))).unwrap();
+        assert!(!online(h.state()), "no candidate lookup on the opening thread");
+        settle(&mut h, "deferred lookup", online);
+    }
     assert!(!h.state().engine.is_dirty());
     h.get_by_label("Linked Media");
+    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("file.import_session_data", json!({"path":session})).unwrap();
+    assert!(!online(h.state()));
+    settle(&mut h, "imported recording", online);
 }
 
 #[test]
@@ -189,6 +201,33 @@ fn import_audio_links_its_file_only_when_asked() {
         settle(&mut h, "import", |app| app.engine.session().sources.len() > before);
         assert_eq!(h.state().engine.session().sources[before].reference.external, link, "each import is asked anew");
     }
+}
+
+#[test]
+fn removing_the_old_preferred_folder_keeps_automations_new_preference() {
+    let dir = Scratch::new("remove");
+    let mut h = harness(Services::default());
+    let other = dir.0.join("Other");
+    std::fs::create_dir(&other).unwrap();
+    let config = |preferred: &Path| json!({"enabled":true,"folders":[dir.media(),other],"preferred":preferred});
+    h.state_mut().run("media.configure", config(&dir.media())).unwrap();
+    h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+    h.state_mut().ui.show_preferences = true;
+    h.run_steps(3);
+    let label = format!("Remove {}", dir.media().display());
+    h.get_by_label(&label).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(&label).focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.query_by_label(&label).is_none(), "A was removed from the draft");
+    h.state_mut().run("media.configure", config(&other)).unwrap();
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    let settings = &h.state().engine.media_catalog;
+    assert_eq!(settings.folders, vec![other.clone()]);
+    assert_eq!(settings.preferred, Some(other));
 }
 
 #[test]
@@ -258,4 +297,32 @@ fn queued_links_keep_their_scope_and_document() {
     h.state_mut().run("session.new", json!({})).unwrap();
     settle(&mut h, "new session", |app| !app.imports.busy());
     assert!(h.state().engine.session().sources.is_empty());
+}
+
+#[test]
+fn linked_media_reports_a_background_read_failure() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = Scratch::new("playback");
+    let take = dir.take("take.wav");
+    let mut h = harness(Services::default());
+    configure(&mut h, &dir.media());
+    h.state_mut().run("file.import_audio", json!({"path": take, "link": true})).unwrap();
+    let broken = Arc::new(AtomicBool::new(false));
+    let fail = broken.clone();
+    let audio = soundcraft_mix::open_streamed_mono(&take, 48_000, 4800, move |_, n| {
+        if fail.load(Ordering::Relaxed) { Err("verification failed".into()) } else { Ok(vec![0.25; n]) }
+    })
+    .unwrap();
+    let stream = soundcraft_mix::streamed(&audio).unwrap();
+    let session = h.state_mut().engine.session_mut();
+    let src = &session.sources[0];
+    let label = format!("{}: playback read failed", src.name);
+    session.pool.insert(src.id, audio);
+    broken.store(true, Ordering::Relaxed);
+    soundcraft_mix::cue_streams(session, &[0]);
+    settle(&mut h, "failed read", |_| stream.playback_error());
+    h.get_by_label("Linked Media").click();
+    h.run_steps(10);
+    h.get_by_label(&label);
 }

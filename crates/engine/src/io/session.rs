@@ -608,6 +608,61 @@ mod save_tests {
     }
     #[cfg(any(unix, windows))]
     #[test]
+    fn identified_wave_above_the_stream_channel_limit_decodes_in_memory() {
+        use craft_audio::{BwfInfo, BwfUmid, EncodeOptions};
+        let dir = Scratch::new("wide");
+        let file = dir.0.join("wide.wav");
+        let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([4; 16])));
+        let width = usize::from(soundcraft_mix::MAX_STREAM_CHANNELS) + 1;
+        let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 256]; width] }, &opts).unwrap();
+        std::fs::write(&file, wav).unwrap();
+        let mut e = Engine::default();
+        e.execute("media.configure", &json!({"enabled":true,"folders":[dir.0]})).unwrap();
+        let _threshold = StreamThreshold::set(1);
+        e.execute("file.import_audio", &json!({"link":true,"path":file})).unwrap();
+        let src = &e.session().sources[0];
+        assert!(src.media_identity.is_some());
+        let audio = e.session().pool.get(src.id).unwrap();
+        assert_eq!(audio.buffer.channels.len(), width);
+        assert_eq!(audio.frames(), 256);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn undoing_sampler_clear_after_recovery_restores_real_samples() {
+        use craft_audio::{BwfInfo, BwfUmid, EncodeOptions};
+        let dir = Scratch::new("sampler-undo");
+        let file = dir.0.join("take.wav");
+        let session = dir.0.join("Mix.scraft");
+        let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([5; 16])));
+        let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]] }, &opts).unwrap();
+        std::fs::write(&file, &wav).unwrap();
+        let mut e = Engine::default();
+        e.execute("media.configure", &json!({"enabled":true,"folders":[dir.0]})).unwrap();
+        e.execute("file.import_audio", &json!({"link":true,"path":file})).unwrap();
+        let id = e.session().sources[0].id;
+        e.execute("track.new", &json!({"kind":"instrument","format":"stereo"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        crate::io::load_sampler_bytes(&mut e, t, "tone.wav", &wav).unwrap();
+        e.session_mut().track_mut(t).unwrap().instrument.as_mut().unwrap().sample = Some(id);
+        e.execute("session.save", &json!({"path":session})).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let _threshold = StreamThreshold::set(1);
+        e.execute("session.open", &json!({"path":session})).unwrap();
+        assert!(!e.session().pool.contains(id));
+        e.execute("mix.sampler_clear", &json!({"track":t.0})).unwrap();
+        e.execute("session.save", &json!({})).unwrap();
+        std::fs::write(dir.0.join("moved.wav"), wav).unwrap();
+        e.execute("media.refresh", &json!({})).unwrap();
+        assert!(e.undo());
+        assert_eq!(e.session().track(t).unwrap().instrument.as_ref().unwrap().sample, Some(id));
+        let sample = e.session().pool.get(id).unwrap();
+        assert_eq!(sample.frames(), 4096);
+        assert!(sample.buffer.channels[0][0] > 0.2);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
     fn identified_pcm_streams_on_link_reopen_and_recovery() {
         use craft_audio::{BwfInfo, BwfUmid, EncodeOptions};
         use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};

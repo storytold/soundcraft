@@ -220,6 +220,17 @@ pub fn file_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
+/// A Media Folder may be on a disconnected drive. Reject a known non-directory,
+/// checking the caller's read scope before inspecting the path.
+#[cfg(any(unix, windows))]
+fn check_media_folder(path: &Path) -> Result<()> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_dir()) {
+        return Err(EngineError::Io(format!("{} is not a directory", path.display())));
+    }
+    Ok(())
+}
+
 /// The file a path stored in the session file `session` refers to, or why it is not opened.
 ///
 /// Every path a session names (audio sources, movies) goes through here before it reaches the

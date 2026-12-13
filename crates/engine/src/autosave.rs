@@ -353,6 +353,7 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     {
         r.media_catalog = e.media_catalog.clone();
         r.catalog_index = e.catalog_index.clone();
+        r.defer_catalog = e.defer_catalog;
     }
     let session = left.dir.join(SESSION);
     let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
@@ -661,6 +662,7 @@ mod tests {
         let mut e = Engine::default();
         e.execute("file.import_audio", &json!({"path":wav,"link":true})).unwrap();
         e.execute("session.save", &json!({"path":song})).unwrap();
+        backdate(&song);
         let mut a = Autosave::create(&dir.join("Autosave"), "Song").unwrap();
         a.write(e.session(), e.path.as_deref(), None).unwrap();
         drop(a);

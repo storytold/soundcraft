@@ -2,7 +2,7 @@ use craft_audio::{AudioBuffer, CodecId, Container, DecodeOptions, Decoder};
 use soundcraft_model::SourceAudio;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, RwLock, RwLockReadGuard, TryLockError, Weak};
 
 /// Frames per block a streamed source is read and cached in.
@@ -11,7 +11,8 @@ pub const STREAM_BLOCK: usize = 1 << 15;
 pub const STREAM_CACHE_BLOCKS: usize = 32;
 /// Frames summed up by one (min, max) pair of a streamed source's [`StreamedAudio::overview`].
 pub const OVERVIEW_FRAMES: usize = 256;
-const MAX_STREAM_CHANNELS: u16 = 64;
+/// Wider PCM recordings must be decoded in memory.
+pub const MAX_STREAM_CHANNELS: u16 = 64;
 const AHEAD: u64 = 6;
 const CUED: u64 = 2;
 /// Playback positions read ahead of in one render round: one per clip of the source that plays
@@ -110,6 +111,7 @@ pub struct StreamedAudio {
     gate: Mutex<()>,
     misses: AtomicU64,
     failed: AtomicU64,
+    playback_error: AtomicBool,
     overview: Vec<Vec<(f32, f32)>>,
     power: Vec<Vec<f32>>,
 }
@@ -178,6 +180,11 @@ impl StreamedAudio {
     /// Samples the audio thread wanted before they were read: each played as silence.
     pub fn misses(&self) -> u64 {
         self.misses.load(Ordering::Relaxed)
+    }
+
+    /// A background read failed since this stream opened. Cache misses alone do not set this.
+    pub fn playback_error(&self) -> bool {
+        self.playback_error.load(Ordering::Relaxed)
     }
 
     pub fn read_failures(&self) -> u64 {
@@ -699,6 +706,8 @@ fn worker_step() {
             read_any = true;
             if let Some(b) = st.read_block(idx) {
                 st.store(idx, b);
+            } else {
+                st.playback_error.store(true, Ordering::Relaxed);
             }
         }
         if !read_any {
@@ -843,6 +852,7 @@ fn register(
         gate: Mutex::new(()),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
+        playback_error: AtomicBool::new(false),
         overview,
         power,
     });
@@ -1178,6 +1188,23 @@ mod tests {
         assert!(out.iter().flatten().all(|&v| v == 0.0));
         let n = read_failures(&s);
         assert!((1..=2).contains(&n), "a failure per block, not per sample: {n}");
+    }
+
+    #[test]
+    fn a_failed_background_block_is_visible_without_charging_an_export() {
+        let broken = Arc::new(AtomicBool::new(false));
+        let fail = broken.clone();
+        let audio = open_streamed_mono(Path::new("take.mxf"), 48_000, STREAM_BLOCK as u64, move |_, n| {
+            if fail.load(Ordering::Relaxed) { Err("verification failed".into()) } else { Ok(vec![0.5; n]) }
+        })
+        .unwrap();
+        let stream = streamed(&audio).unwrap();
+        assert!(!stream.playback_error());
+        broken.store(true, Ordering::Relaxed);
+        assert!(stream.cue(0));
+        worker_step();
+        assert!(stream.playback_error());
+        assert_eq!(stream.read_failures(), 0);
     }
 
     #[test]

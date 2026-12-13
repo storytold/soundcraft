@@ -21,6 +21,8 @@ impl SoundApp {
                 if id == "media.configure" {
                     self.ui.media_catalog = self.engine.media_catalog.clone();
                     self.media.forget();
+                } else if id == "file.import_session_data" && v["missing"].as_array().is_some_and(|files| !files.is_empty()) {
+                    self.media.search_after_load();
                 }
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).

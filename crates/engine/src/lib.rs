@@ -216,9 +216,9 @@ pub struct Engine {
     /// they are searched whenever they are needed.
     #[cfg(any(unix, windows))]
     pub catalog_index: Option<std::path::PathBuf>,
-    /// The Media Folders are being searched now: opening a session doesn't wait for it.
+    /// The host searches for missing recordings in the background after opening a session.
     #[cfg(any(unix, windows))]
-    pub catalog_busy: bool,
+    pub defer_catalog: bool,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -280,7 +280,7 @@ impl Engine {
             #[cfg(any(unix, windows))]
             catalog_index: None,
             #[cfg(any(unix, windows))]
-            catalog_busy: false,
+            defer_catalog: false,
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),

@@ -41,7 +41,7 @@ impl Settings {
             if !folder.is_absolute() || folder.components().any(|p| p == Component::ParentDir) {
                 return Err(error(format!("{}: a Media Folder needs a full path", folder.display())));
             }
-            file_access::check_read(folder).map_err(error)?;
+            super::check_media_folder(folder)?;
         }
         if self.preferred.as_ref().is_some_and(|p| !self.folders.contains(p)) {
             return Err(error("the preferred folder must be one of the Media Folders"));
@@ -103,13 +103,14 @@ pub(crate) fn identify(path: &Path, settings: &Settings) -> Option<MediaIdentity
 pub(crate) struct Finder {
     settings: Settings,
     index: Option<PathBuf>,
-    busy: bool,
     catalog: Option<std::result::Result<Catalog, String>>,
 }
 
 impl Finder {
     pub(crate) fn new(e: &Engine) -> Self {
-        Self { settings: e.media_catalog.clone(), index: e.catalog_index.clone(), busy: e.catalog_busy, catalog: None }
+        let mut settings = e.media_catalog.clone();
+        settings.enabled &= !e.defer_catalog;
+        Self { settings, index: e.catalog_index.clone(), catalog: None }
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -119,9 +120,6 @@ impl Finder {
     /// A verified copy of the recording, and its digest. With `expected`, only those exact bytes
     /// count; without it, every copy must hold the same bytes.
     pub(crate) fn find(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
-        if self.busy {
-            return Err(error("the Media Folders are being searched"));
-        }
         let (settings, index) = (&self.settings, self.index.as_deref());
         let catalog = self.catalog.get_or_insert_with(|| {
             let open = || -> Result<Catalog> {
@@ -221,7 +219,13 @@ pub(crate) fn load(path: &Path, identity: &MediaIdentity, expected: Option<[u8; 
             let bwf = info.bwf.as_ref().filter(|b| b.umid.as_deref() == Some(id)).ok_or_else(|| fail(&other))?;
             let metadata = (FileFormat::Wav, stamp_at_rate(bwf.time_reference, info.sample_rate, rate));
             let samples = info.frames.saturating_mul(u64::from(info.channels));
-            if !whole && info.sample_rate == rate && samples >= threshold && dec.length_known() && info.codec == craft_audio::CodecId::Pcm {
+            if !whole
+                && info.channels <= soundcraft_mix::MAX_STREAM_CHANNELS
+                && info.sample_rate == rate
+                && samples >= threshold
+                && dec.length_known()
+                && info.codec == craft_audio::CodecId::Pcm
+            {
                 let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, None, dec)
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
@@ -298,7 +302,14 @@ impl Refresh {
         e.media_catalog.validate()?;
         let s = e.session();
         let missing = s.sources.iter().filter(|src| src.media_identity.is_some() && !s.pool.contains(src.id)).cloned().collect();
-        let samples = s.tracks.iter().filter_map(|t| t.instrument.as_ref().and_then(|i| i.sample)).collect();
+        // apply() also restores audio in saved and historical sessions. Undo can bring a
+        // cleared Sampler back, and the instrument needs the full buffer.
+        let samples = [s, e.saved.as_ref()]
+            .into_iter()
+            .chain(e.undo.iter().chain(&e.redo).map(|entry| entry.doc.as_ref()))
+            .flat_map(|doc| doc.tracks.iter())
+            .filter_map(|t| t.instrument.as_ref()?.sample)
+            .collect();
         Ok(Self {
             settings: e.media_catalog.clone(),
             index: e.catalog_index.clone(),
@@ -320,7 +331,7 @@ impl Refresh {
         let report = catalog.scan(&self.settings.folders, ScanMode::Incremental, &mut cancelled).map_err(error)?;
         let files = catalog.inventory().map_err(error)?;
         let files = files.into_iter().map(|(_, path, m)| MediaFile { path, audio: m.kind == MediaKind::Audio, codec: m.codec }).collect();
-        let mut finder = Finder { settings: self.settings, index: self.index, busy: false, catalog: Some(Ok(catalog)) };
+        let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)) };
         let mut found = Vec::new();
         let mut cache = HashMap::new();
         for src in self.missing {

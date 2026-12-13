@@ -15,7 +15,7 @@ impl SoundApp {
         self.dialogs.session_replaced();
         #[cfg(any(unix, windows))]
         {
-            self.media.session_opened();
+            self.media.search_after_load();
             self.imports.cancel_links();
         }
     }

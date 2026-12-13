@@ -239,6 +239,12 @@ fn media_folders_are_checked_before_they_are_used() {
     let (_tmp, dir) = scratch();
     let mut e = Engine::default();
     assert!(e.execute("media.refresh", &json!({})).is_err(), "off until it is turned on");
+    let file = dir.join("regular");
+    fs::write(&file, b"not a folder").unwrap();
+    let offline = dir.join("disconnected");
+    run(&mut e, "media.configure", json!({"folders":[offline]}));
+    assert!(e.execute("media.configure", &json!({"enabled":true,"folders":[dir,file]})).is_err());
+    assert_eq!(e.media_catalog.folders, vec![offline]);
     for bad in [json!({"enabled": true, "folders": ["relative"]}), json!({"enabled": true, "folders": [dir], "preferred": dir.join("elsewhere")})] {
         assert!(e.execute("media.configure", &bad).is_err(), "{bad}");
         assert!(!e.media_catalog.enabled);
