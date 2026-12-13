@@ -1861,6 +1861,15 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Fit to Window" => "Ajustar à janela",
         "Follow Session Settings" => "Seguir as configurações da sessão",
         "Function Tool Tips" => "Dicas de função das ferramentas",
+        "Show unavailable settings" => "Mostrar configurações indisponíveis",
+        "Choose the app's light or dark appearance, or follow the system setting." => {
+            "Escolha a aparência clara ou escura do aplicativo ou siga a configuração do sistema."
+        }
+        "Reduce optional animation and decoration during playback or all the time." => {
+            "Reduza animações e enfeites opcionais durante a reprodução ou o tempo todo."
+        }
+        "Set how many recent edits can be undone." => "Defina quantas edições recentes podem ser desfeitas.",
+        "Choose the starting level for new sends in the Mix window." => "Escolha o nível inicial dos novos envios na janela Mix.",
         "Gain Reduction Meter Type" => "Tipo de medidor de redução de ganho",
         "General Color" => "Cor geral",
         "Global MIDI Playback Offset" => "Deslocamento global da reprodução MIDI",
