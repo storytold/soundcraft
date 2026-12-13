@@ -222,6 +222,7 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
+        soundcraft_dsp::offline::set_src_quality(preferences::src_quality(&self.ui.src_quality));
         // The OS theme `before_input` read for this frame, so craft-ui's root and this palette agree; a frame without
         // that hook (an offscreen render), or one whose hook ran in Dark or Light, reads it here, and only for Follow
         // System.

@@ -94,6 +94,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.src_quality", "Sample Rate Conversion Quality", "", None),
     ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
@@ -1046,6 +1047,17 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             };
             app.ui.reduce_visual_effects = mode;
             json!({"mode": mode.id()})
+        }
+        "ui.src_quality" => {
+            // `{quality}` sets it; without, it is read back.
+            if let Some(v) = p.get("quality") {
+                let Some(q) = v.as_str().and_then(soundcraft_dsp::offline::SrcQuality::parse) else {
+                    return Some(Err("`quality` is low, medium, good, better or best".into()));
+                };
+                app.ui.src_quality = q.id().into();
+                soundcraft_dsp::offline::set_src_quality(q);
+            }
+            json!({"quality": crate::preferences::src_quality(&app.ui.src_quality).id()})
         }
         "ui.undo_levels" => {
             if let Some(levels) = p.get("levels").and_then(Value::as_u64) {

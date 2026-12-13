@@ -172,16 +172,35 @@ impl PreferencesPage {
 }
 
 /// Values edited in the window before the user applies or cancels them.
+/// The Sample Rate Conversion Quality stored as `id` (the default for an unknown one).
+pub fn src_quality(id: &str) -> soundcraft_dsp::offline::SrcQuality {
+    soundcraft_dsp::offline::SrcQuality::parse(id).unwrap_or_default()
+}
+
+/// The name Preferences gives a Sample Rate Conversion Quality.
+const fn src_quality_label(q: soundcraft_dsp::offline::SrcQuality) -> &'static str {
+    use soundcraft_dsp::offline::SrcQuality;
+    match q {
+        SrcQuality::Low => "Low (Fastest)",
+        SrcQuality::Medium => "Medium",
+        SrcQuality::Good => "Good",
+        SrcQuality::Better => "Better",
+        SrcQuality::Best => "Best (Slowest)",
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PreferencesDraft {
     theme: ThemeMode,
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    src_quality: soundcraft_dsp::offline::SrcQuality,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    src_quality_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -192,10 +211,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            src_quality: src_quality(&app.ui.src_quality),
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            src_quality_edited: false,
         }
     }
 
@@ -213,6 +234,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.src_quality_edited {
+            self.src_quality = src_quality(&app.ui.src_quality);
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -221,6 +245,7 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.src_quality_edited |= self.src_quality != before.src_quality;
     }
 }
 
@@ -254,6 +279,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    SrcQuality,
 }
 
 impl Control {
@@ -270,6 +296,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::SrcQuality => "Sample Rate Conversion Quality",
         }
     }
 
@@ -289,6 +316,10 @@ impl Control {
             Self::SendsDefault => {
                 let levels = SendsDefault::ALL.map(|level| both(level.label())).join(" ");
                 format!("{} {levels}", both(self.label()))
+            }
+            Self::SrcQuality => {
+                let choices = soundcraft_dsp::offline::SrcQuality::ALL.map(|q| both(src_quality_label(q))).join(" ");
+                format!("{} {choices}", both(self.label()))
             }
             _ => both(self.label()),
         }
@@ -651,7 +682,7 @@ const PROCESSING: &[Section] = &[
             Control::Check("Import Sliced Loops as Clip Groups"),
             Control::Check("Automatically Create Fades"),
             Control::Radios("Desktop Drag-and-Drop Conforms to Session Tempo", &["No Files", "Tagged Loop Files Only", "All Files"]),
-            Control::Choice("Sample Rate Conversion Quality", "Highest"),
+            Control::SrcQuality,
         ],
     },
     Section {
@@ -904,6 +935,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.src_quality", json!({"quality": draft.src_quality.id()}));
             open = false;
             discard_drafts(app);
         }
@@ -1158,6 +1190,19 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::SrcQuality => {
+            egui::ComboBox::new(id, label("Sample Rate Conversion Quality"))
+                .selected_text(crate::localization::text(src_quality_label(draft.src_quality)))
+                .show_ui(ui, |ui| {
+                    for q in soundcraft_dsp::offline::SrcQuality::ALL {
+                        ui.selectable_value(&mut draft.src_quality, q, crate::localization::text(src_quality_label(q)));
+                    }
+                })
+                .response
+                .on_hover_text(crate::localization::text(
+                    "How audio imported or recorded at another sample rate is converted to the session's: higher keeps more of the top of the band and lets less alias through, and takes longer.",
+                ));
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1604,6 +1649,27 @@ mod tests {
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
         }
+    }
+
+    /// Sample Rate Conversion Quality is a working choice, applied on OK to the conversion itself.
+    #[test]
+    fn src_quality_applies_on_ok_and_sets_the_conversion() {
+        use soundcraft_dsp::offline::{SrcQuality, src_quality as current};
+        let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+        harness.state_mut().ui.preferences_page = PreferencesPage::Processing;
+        harness.run_steps(4);
+        harness.get_by_value("Better").click();
+        harness.run_steps(2);
+        harness.get_by_label("Best (Slowest)").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.src_quality, "better", "staged until OK");
+        harness.get_by_label("OK").click();
+        harness.run_steps(2);
+        assert_eq!(harness.state().ui.src_quality, "best");
+        assert_eq!(current(), SrcQuality::Best, "imports convert at it");
+        assert!(harness.state_mut().run("ui.src_quality", json!({"quality": "fastest"})).is_err());
+        assert_eq!(harness.state_mut().run("ui.src_quality", json!({"quality": "better"})).unwrap()["quality"], "better");
+        assert_eq!(current(), SrcQuality::Better);
     }
 
     /// Escape closes an open choice popup before it can cancel the complete window.

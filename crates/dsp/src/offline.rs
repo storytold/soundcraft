@@ -171,6 +171,72 @@ fn bessel_i0(x: f64) -> f64 {
 const SINC_ZC: f64 = 32.0;
 const SINC_RES: usize = 512;
 
+/// How carefully offline sample-rate conversion ([`resample`]) works: a longer kernel and a
+/// stronger window keep more of the top of the band and let less alias through, and take longer.
+/// [`SrcQuality::Better`] is the kernel `resample` always used.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SrcQuality {
+    Low,
+    Medium,
+    Good,
+    #[default]
+    Better,
+    Best,
+}
+
+impl SrcQuality {
+    pub const ALL: [SrcQuality; 5] = [SrcQuality::Low, SrcQuality::Medium, SrcQuality::Good, SrcQuality::Better, SrcQuality::Best];
+
+    pub const fn id(self) -> &'static str {
+        match self {
+            SrcQuality::Low => "low",
+            SrcQuality::Medium => "medium",
+            SrcQuality::Good => "good",
+            SrcQuality::Better => "better",
+            SrcQuality::Best => "best",
+        }
+    }
+
+    pub fn parse(id: &str) -> Option<SrcQuality> {
+        SrcQuality::ALL.into_iter().find(|q| q.id() == id)
+    }
+
+    /// The kernel's zero crossings on each side and its Kaiser window's beta.
+    const fn kernel(self) -> (f64, f64) {
+        match self {
+            SrcQuality::Low => (8.0, 5.0),
+            SrcQuality::Medium => (16.0, 6.5),
+            SrcQuality::Good => (24.0, 8.0),
+            SrcQuality::Better => (SINC_ZC, 9.0),
+            SrcQuality::Best => (64.0, 12.0),
+        }
+    }
+
+    const fn index(self) -> u8 {
+        match self {
+            SrcQuality::Low => 0,
+            SrcQuality::Medium => 1,
+            SrcQuality::Good => 2,
+            SrcQuality::Better => 3,
+            SrcQuality::Best => 4,
+        }
+    }
+}
+
+/// The quality [`resample`] converts at, for the whole process (the app's Processing preference).
+static SRC_QUALITY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(SrcQuality::Better.index());
+
+/// Set the quality [`resample`] converts at from now on, on every thread.
+pub fn set_src_quality(q: SrcQuality) {
+    SRC_QUALITY.store(q.index(), std::sync::atomic::Ordering::Relaxed);
+}
+
+/// The quality [`resample`] converts at.
+pub fn src_quality() -> SrcQuality {
+    let i = SRC_QUALITY.load(std::sync::atomic::Ordering::Relaxed);
+    SrcQuality::ALL.into_iter().find(|q| q.index() == i).unwrap_or_default()
+}
+
 /// Precomputed one-sided windowed-sinc kernel for a given cutoff (fraction of input Nyquist).
 struct SincTable {
     table: Vec<f32>,
@@ -179,10 +245,14 @@ struct SincTable {
 
 impl SincTable {
     fn new(cutoff: f64) -> Self {
+        Self::with_quality(cutoff, SrcQuality::Better)
+    }
+
+    fn with_quality(cutoff: f64, quality: SrcQuality) -> Self {
+        let (zero_crossings, beta) = quality.kernel();
         let cutoff = cutoff.clamp(0.01, 1.0);
-        let half_width = SINC_ZC / cutoff;
+        let half_width = zero_crossings / cutoff;
         let n = (half_width * SINC_RES as f64).ceil() as usize + 2;
-        let beta = 9.0;
         let i0b = bessel_i0(beta);
         let table = (0..n)
             .map(|i| {
@@ -328,14 +398,20 @@ pub fn resampled_len(len: usize, from: u32, to: u32) -> usize {
     ((len as f64 * (f64::from(to) / f64::from(from))).round() as usize).min(MAX_OFFLINE_SAMPLES)
 }
 
-/// High-quality windowed-sinc sample-rate conversion from `from` Hz to `to` Hz.
+/// Windowed-sinc sample-rate conversion from `from` Hz to `to` Hz, at the quality set with
+/// [`set_src_quality`].
 pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
+    resample_with(ch, from, to, src_quality())
+}
+
+/// Windowed-sinc sample-rate conversion from `from` Hz to `to` Hz at `quality`.
+pub fn resample_with(ch: &[Vec<f32>], from: u32, to: u32, quality: SrcQuality) -> Vec<Vec<f32>> {
     if from == 0 || to == 0 || from == to {
         return ch.to_vec();
     }
     let ratio = f64::from(to) / f64::from(from);
     let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
-    let table = SincTable::new(cutoff);
+    let table = SincTable::with_quality(cutoff, quality);
     let bank = Polyphase::new(from, to, &table);
     ch.iter()
         .map(|c| {
@@ -375,14 +451,20 @@ pub struct StreamResampler {
 }
 
 impl StreamResampler {
-    /// Converts `channels` channels from `from` Hz to `to` Hz.
+    /// Converts `channels` channels from `from` Hz to `to` Hz, at the quality set with
+    /// [`set_src_quality`].
     pub fn new(channels: usize, from: u32, to: u32) -> StreamResampler {
+        StreamResampler::with_quality(channels, from, to, src_quality())
+    }
+
+    /// Converts `channels` channels from `from` Hz to `to` Hz at `quality`.
+    pub fn with_quality(channels: usize, from: u32, to: u32, quality: SrcQuality) -> StreamResampler {
         let kernel = if from == 0 || to == 0 || from == to {
             StreamKernel::Same
         } else {
             let ratio = f64::from(to) / f64::from(from);
             let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
-            let table = SincTable::new(cutoff);
+            let table = SincTable::with_quality(cutoff, quality);
             match Polyphase::new(from, to, &table) {
                 Some(bank) => StreamKernel::Bank(bank),
                 None => StreamKernel::Table { table, ratio },
@@ -1036,6 +1118,24 @@ mod tests {
     }
 
     #[test]
+    fn streamed_resampling_converts_at_the_chosen_quality() {
+        let x: Vec<f32> = (0..6_001).map(|i| (i as f32 * 0.37).sin() * 0.5).collect();
+        for q in SrcQuality::ALL {
+            for (from, to) in [(48_000, 44_100), (44_101, 96_000)] {
+                let whole = resample_with(std::slice::from_ref(&x), from, to, q).remove(0);
+                let mut r = StreamResampler::with_quality(1, from, to, q);
+                let mut got = Vec::new();
+                for part in x.chunks(1_000) {
+                    got.extend(r.push(&[part.to_vec()]).remove(0));
+                }
+                got.extend(r.finish().remove(0));
+                assert_eq!(got.len(), whole.len(), "{q:?} {from}->{to}");
+                assert!(got.iter().zip(&whole).all(|(a, b)| (a - b).abs() <= 1e-6), "{q:?} {from}->{to}");
+            }
+        }
+    }
+
+    #[test]
     fn streamed_resampling_ignores_channels_past_its_own() {
         for (from, to) in [(48_000, 48_000), (44_100, 48_000)] {
             let mut r = StreamResampler::new(1, from, to);
@@ -1061,6 +1161,45 @@ mod tests {
             r.push(&[vec![0.25; 4_096]]);
         }
         assert!(r.buf[0].len() < 2 * 4_096, "held {} samples", r.buf[0].len());
+    }
+
+    /// Each step up in quality keeps a tone near the top of the band closer to the ideal and lets
+    /// less of a tone above the new Nyquist alias through; Better is the kernel resample always had.
+    #[test]
+    fn higher_src_quality_keeps_the_band_cleaner() {
+        let tone = |hz: f64, rate: f64, n: usize| -> Vec<f32> { (0..n).map(|i| (2.0 * PI * hz * i as f64 / rate).sin() as f32 * 0.5).collect() };
+        let rms = |x: &[f32]| (x.iter().map(|v| f64::from(*v) * f64::from(*v)).sum::<f64>() / x.len() as f64).sqrt();
+        let n = 48_000;
+        // A 19 kHz tone, 48 → 44.1 kHz: the error against the ideal tone, away from the edges.
+        let pass = |q| {
+            let out = resample_with(&[tone(19_000.0, 48_000.0, n)], 48_000, 44_100, q).remove(0);
+            let ideal = tone(19_000.0, 44_100.0, out.len());
+            let mid = 4_000..out.len() - 4_000;
+            let err: Vec<f32> = out[mid.clone()].iter().zip(&ideal[mid]).map(|(a, b)| a - b).collect();
+            rms(&err)
+        };
+        // A 23 kHz tone, above 44.1 kHz's Nyquist: what is left of it is aliasing.
+        let alias = |q| {
+            let out = resample_with(&[tone(23_000.0, 48_000.0, n)], 48_000, 44_100, q).remove(0);
+            rms(&out[4_000..out.len() - 4_000])
+        };
+        let errors: Vec<f64> = SrcQuality::ALL.iter().map(|q| pass(*q)).collect();
+        let aliases: Vec<f64> = SrcQuality::ALL.iter().map(|q| alias(*q)).collect();
+        for w in errors.windows(2) {
+            assert!(w[1] < w[0], "passband error falls with quality: {errors:?}");
+        }
+        for w in aliases.windows(2) {
+            assert!(w[1] < w[0], "aliasing falls with quality: {aliases:?}");
+        }
+        let x = tone(1_000.0, 48_000.0, 3_000);
+        assert_eq!(
+            resample_with(std::slice::from_ref(&x), 48_000, 44_100, SrcQuality::Better),
+            resample(std::slice::from_ref(&x), 48_000, 44_100),
+            "Better is the default"
+        );
+        for q in SrcQuality::ALL {
+            assert_eq!(SrcQuality::parse(q.id()), Some(q));
+        }
     }
 
     /// The polyphase bank gives what the per-tap kernel gives (it only moves where the weights

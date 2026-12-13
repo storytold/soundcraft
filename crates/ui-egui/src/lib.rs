@@ -231,6 +231,9 @@ pub struct UiState {
     pub ui_scale: f32,
     /// MIDI input ports switched off in Setup, by name (all others are used).
     pub midi_inputs_off: Vec<String>,
+    /// Preferences › Processing › Sample Rate Conversion Quality, by id (`ui.src_quality`): how
+    /// audio imported or recorded at another rate is converted to the session's.
+    pub src_quality: String,
 }
 
 impl UiState {
@@ -323,6 +326,7 @@ impl Default for UiState {
             window_maximized: false,
             ui_scale: 1.0,
             midi_inputs_off: Vec::new(),
+            src_quality: soundcraft_dsp::offline::SrcQuality::default().id().into(),
         }
     }
 }
