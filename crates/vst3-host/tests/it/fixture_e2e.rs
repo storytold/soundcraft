@@ -2,7 +2,7 @@
 //! install it as a `.vst3` bundle in a temp folder, then scan → instantiate → process → params →
 //! notes.
 
-use soundcraft_dsp::{Category, Taper, Unit};
+use soundcraft_dsp::{Availability, Category, Taper, Unit};
 
 use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
@@ -133,6 +133,11 @@ fn synth_plays_notes_at_their_offsets() {
     assert!(info.params.is_empty());
     let mut p = soundcraft_vst3_host::create(&id).unwrap();
     p.prepare(48_000.0, 64, 2);
+    let d = p.diagnostics();
+    assert_eq!(
+        (d.active, d.midi_input, d.audio_output, d.state),
+        (Availability::Available, Availability::Available, Availability::Available, Availability::Available)
+    );
     let mut io = vec![vec![9.0f32; 64], vec![9.0f32; 64]];
     p.note_on(10, 60, 127);
     p.note_off(40, 60);

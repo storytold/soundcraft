@@ -2,7 +2,7 @@
 
 use crate::ffi::{EVENT_CAP, Event, GuiLink, Instance, NotePort, PortBuffers, ProcessInput};
 use clap_sys::ext::note_ports::{CLAP_NOTE_DIALECT_CLAP, CLAP_NOTE_DIALECT_MIDI};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport};
+use soundcraft_dsp::{Availability, Plugin, PluginDiagnostics, PluginEditor, PluginInfo, Transport};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
@@ -281,6 +281,15 @@ impl Plugin for ClapPlugin {
     fn set_offline(&mut self, offline: bool) {
         // `clap.render`: plugins without it render the same way either way.
         self.inst.set_render_mode(offline);
+    }
+
+    fn diagnostics(&self) -> PluginDiagnostics {
+        PluginDiagnostics {
+            active: Availability::known(self.inst.is_active() && self.max_block > 0),
+            midi_input: Availability::known(self.notes != NoteMode::None),
+            audio_output: Availability::known(self.out_main.is_some() && self.max_block > 0),
+            state: Availability::known(self.inst.state_link().is_some()),
+        }
     }
 
     fn reset(&mut self) {

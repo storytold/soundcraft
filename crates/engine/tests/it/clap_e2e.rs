@@ -127,3 +127,50 @@ fn clap_state_is_captured_stored_and_restored_before_the_first_block() {
     let half = gain_of(e.session());
     assert!((half - reference / 3.0).abs() < 1e-5, "{half} vs {}", reference / 3.0);
 }
+
+#[test]
+fn clap_instrument_status_reports_hosted_facts_and_probes_sound() {
+    install_fixture();
+    let synth = "clap:org.soundcraft.test.synth";
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument"})).unwrap();
+    let t = e.session().tracks.last().unwrap().id;
+    e.execute("mix.instrument", &json!({"track": t.0, "plugin": synth})).unwrap();
+
+    let r = e
+        .execute(
+            "mix.instrument_status",
+            &json!({"track": t.0, "probe": {"frames": 1024, "sample_rate": 48000, "midi": [{"note": 60, "offset": 10, "length": 500}]}}),
+        )
+        .unwrap();
+    assert_eq!(r["plugin"]["format"], "clap");
+    assert_eq!(r["plugin"]["discovered"], true);
+    assert_eq!(r["instance"]["status"], "loaded");
+    assert_eq!(r["buses"]["active"], "available");
+    assert_eq!(r["buses"]["midi_input"], "available");
+    assert_eq!(r["buses"]["audio_output"], "available");
+    assert_eq!(r["state"]["status"], "not_present");
+    assert_eq!(r["program"]["status"], "unknown");
+    assert_eq!(r["probe"]["non_finite"], 0);
+    assert!(r["probe"]["peak"].as_f64().unwrap() > 0.5, "{r}");
+    assert_eq!(r["readiness"], "probe_non_silent");
+
+    // The synth fixture has no state extension: unsupported stays explicit. A hand-edited session
+    // can still carry a state-capable plugin id; through it, valid and refused blobs are separate.
+    e.session_mut().track_mut(t).unwrap().instrument.as_mut().unwrap().set_state_bytes(&[0xff; 16]);
+    let r = e.execute("mix.instrument_status", &json!({"track": t.0, "probe": false})).unwrap();
+    assert_eq!(r["state"]["accepted"], false);
+    assert_eq!(r["state"]["status"], "unsupported");
+    let gain = "clap:org.soundcraft.test.gain";
+    let valid = soundcraft_clap_host::create(gain).unwrap().save_state().unwrap();
+    let ins = e.session_mut().track_mut(t).unwrap().instrument.as_mut().unwrap();
+    ins.plugin = gain.to_string();
+    ins.set_state_bytes(&valid);
+    let r = e.execute("mix.instrument_status", &json!({"track": t.0, "probe": false})).unwrap();
+    assert_eq!(r["state"]["accepted"], true);
+    assert_eq!(r["state"]["status"], "accepted");
+    e.session_mut().track_mut(t).unwrap().instrument.as_mut().unwrap().set_state_bytes(&[0xff; 16]);
+    let r = e.execute("mix.instrument_status", &json!({"track": t.0, "probe": false})).unwrap();
+    assert_eq!(r["state"]["accepted"], false);
+    assert_eq!(r["state"]["status"], "rejected");
+}

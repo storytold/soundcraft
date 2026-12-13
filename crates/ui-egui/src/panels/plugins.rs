@@ -15,6 +15,96 @@ fn window_view(ins: &soundcraft_model::Insert) -> soundcraft_model::Insert {
     }
 }
 
+/// The hosted-instrument readiness check, kept in the plugin window so automation and the GUI
+/// expose the same `mix.instrument_status` facts. The cached result is explicitly refreshed by a
+/// button: instantiating a hosted plugin on every paint would be expensive and is not realtime work
+/// a drawing pass should hide.
+fn instrument_status_panel(app: &mut SoundApp, ui: &mut Ui, tid: soundcraft_model::TrackId, ins: &soundcraft_model::Insert) {
+    let key = egui::Id::unique(("instrument-status", tid.0, ins.plugin.as_str()));
+    ui.label(egui::RichText::new(crate::localization::text("Instrument status")).strong());
+    ui.horizontal(|ui| {
+        if ui.button(crate::localization::text("Check instrument")).clicked() {
+            let checked = app.engine.execute("mix.instrument_status", &json!({"track": tid.0, "probe": false}));
+            let v = match checked {
+                Ok(mut v) => {
+                    v["revision_at_check"] = json!(app.engine.revision);
+                    v
+                }
+                Err(e) => json!({"readiness": "error", "error": e.to_string(), "revision_at_check": app.engine.revision}),
+            };
+            ui.ctx().data_mut(|d| d.insert_persisted(key, v));
+        }
+        let probe = ui
+            .button(crate::localization::text("Probe sound"))
+            .on_hover_text(crate::localization::text("Render one MIDI note offline and report peak, RMS and non-finite samples"));
+        if probe.clicked() {
+            let checked = app.engine.execute(
+                "mix.instrument_status",
+                &json!({"track": tid.0, "probe": {"frames": 4800, "sample_rate": app.engine.session().sample_rate.as_f64(), "timeout_ms": 2000}}),
+            );
+            let v = match checked {
+                Ok(mut v) => {
+                    v["revision_at_check"] = json!(app.engine.revision);
+                    v
+                }
+                Err(e) => json!({"readiness": "error", "error": e.to_string(), "revision_at_check": app.engine.revision}),
+            };
+            ui.ctx().data_mut(|d| d.insert_persisted(key, v));
+        }
+    });
+    let Some(v) = ui.ctx().data_mut(|d| d.get_persisted::<serde_json::Value>(key)) else {
+        ui.label(crate::localization::text("No instrument check yet."));
+        return;
+    };
+    if let Some(err) = v.get("error").and_then(|e| e.as_str()) {
+        ui.label(crate::localized_format!("Instrument check failed: {error}", error = err));
+        return;
+    }
+    if v.get("revision_at_check").and_then(|r| r.as_u64()) != Some(app.engine.revision) {
+        ui.label(crate::localization::text("The session changed after this check."));
+    }
+    let value = |path: &[&str]| {
+        let mut at = &v;
+        for key in path {
+            at = at.get(key)?;
+        }
+        at.as_str().map(str::to_string).or_else(|| at.as_bool().map(|b| b.to_string()))
+    };
+    if let Some(v) = value(&["readiness"]) {
+        let said = ui.label(crate::localized_format!("Readiness: {value}", value = v.replace('_', " ")));
+        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
+    if let Some(v) = value(&["instance", "status"]) {
+        ui.label(crate::localized_format!("Instance: {value}", value = v.replace('_', " ")));
+    }
+    if let Some(v) = value(&["buses", "midi_input"]) {
+        ui.label(crate::localized_format!("MIDI input: {value}", value = v.replace('_', " ")));
+    }
+    if let Some(v) = value(&["buses", "audio_output"]) {
+        ui.label(crate::localized_format!("Audio output: {value}", value = v.replace('_', " ")));
+    }
+    if let Some(v) = value(&["state", "status"]) {
+        ui.label(crate::localized_format!("Stored state: {value}", value = v.replace('_', " ")));
+    }
+    if let Some(v) = value(&["program", "status"]) {
+        ui.label(crate::localized_format!("Program: {value}", value = v.replace('_', " ")));
+    }
+    if let Some(probe) = v.get("probe").filter(|p| !p.is_null()) {
+        let peak =
+            probe.get("peak").and_then(|x| x.as_f64()).map(|x| format!("{x:.6}")).unwrap_or_else(|| crate::localization::text("unknown").to_string());
+        let rms =
+            probe.get("rms").and_then(|x| x.as_f64()).map(|x| format!("{x:.6}")).unwrap_or_else(|| crate::localization::text("unknown").to_string());
+        let non_finite = probe.get("non_finite").and_then(|x| x.as_u64()).unwrap_or(0);
+        let silent = probe.get("silent").and_then(|x| x.as_bool()).unwrap_or(false);
+        ui.label(crate::localized_format!("Probe peak {peak}, RMS {rms}, non-finite {non_finite}", peak = peak, rms = rms, non_finite = non_finite));
+        ui.label(crate::localization::text(if silent {
+            "The probe was silent; silence alone does not mean the instrument is invalid."
+        } else {
+            "The probe produced audio."
+        }));
+    }
+}
+
 /// Draw plugin windows for instrument and insert slots that still exist, removing closed ones from
 /// the list. Each window's title says its track, slot and whether it is the reusable or a kept
 /// window (#2242), and its first control switches that.
@@ -134,6 +224,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                     egui::RichText::new(crate::localization::text("Load and edit sounds in the plugin's own editor."))
                         .color(Tokens::current().text_dim),
                 );
+                instrument_status_panel(app, ui, tid, &ins);
                 return;
             }
             if instrument && ins.plugin == crate::sampler_window::SAMPLER {

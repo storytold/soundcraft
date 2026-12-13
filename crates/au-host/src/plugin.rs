@@ -1,7 +1,7 @@
 //! `AuPlugin`: a loaded Audio Unit behind the safe `soundcraft_dsp::Plugin` trait.
 
 use crate::ffi::Instance;
-use soundcraft_dsp::{Plugin, PluginInfo, Transport};
+use soundcraft_dsp::{Availability, Plugin, PluginDiagnostics, PluginInfo, Transport};
 
 /// Most MIDI events queued between two blocks (extra events are dropped).
 const EVENT_CAP: usize = 1024;
@@ -98,6 +98,15 @@ impl Plugin for AuPlugin {
         // Re-send every value so a re-initialized unit matches the session.
         for (&id, &v) in self.ids.iter().zip(&self.values) {
             self.inst.set_param(id, v);
+        }
+    }
+
+    fn diagnostics(&self) -> PluginDiagnostics {
+        PluginDiagnostics {
+            active: Availability::known(self.inst.is_ready()),
+            midi_input: Availability::known(self.takes_midi),
+            audio_output: Availability::known(self.inst.channels() > 0),
+            state: Availability::Unknown,
         }
     }
 
