@@ -237,9 +237,10 @@ pub(crate) fn midi_take_span(
 /// confirmed stop, is exclusive, and the heard position it was read at can be the position of the
 /// last event recorded (the output latency grew in between): the range then ends just after the
 /// last event, never past `limit` (the punch-out). Events before the stop leave the end where it
-/// was, an empty range stays empty, and a loop take covers its loop.
+/// was. An empty range (stopped at or before the punch-in) grows only for an event at its start:
+/// what was played before it stays out. A loop take covers its loop.
 pub(crate) fn span_keeping_captured(range: Range, pass: MidiPass, limit: Option<Samples>, events: &[MidiTakeEvent]) -> Range {
-    if pass != MidiPass::Linear || range.is_empty() {
+    if pass != MidiPass::Linear {
         return range;
     }
     let limit = limit.unwrap_or(Samples::MAX);
@@ -390,6 +391,13 @@ mod tests {
         // A take that is still empty (stopped in the pre-roll) stays empty.
         let none = midi_take_span(None, Some(punch), 0, 2_048, stop(300, 400)).0;
         assert!(span_keeping_captured(none, MidiPass::Linear, Some(punch.end), &[note_on(200)]).is_empty());
+        // A key pressed right at the punch-in, with the stop confirmed at that same position: the
+        // take is the one sample of that note, not nothing. One just before the punch-in stays out.
+        let late = Range::new(896, 4_000);
+        let at_in = midi_take_span(None, Some(late), 0, 2_048, stop(896, 2_048)).0;
+        assert!(at_in.is_empty());
+        assert_eq!(span_keeping_captured(at_in, MidiPass::Linear, Some(late.end), &[note_on(896)]), Range::new(896, 897));
+        assert!(span_keeping_captured(at_in, MidiPass::Linear, Some(late.end), &[note_on(895)]).is_empty());
         // A loop take covers its loop whatever was played.
         let l = Range::new(0, 96_000);
         let looped = MidiPass::Loop { stopped: Some(848), marked: true };
