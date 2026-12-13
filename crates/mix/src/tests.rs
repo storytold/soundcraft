@@ -2806,3 +2806,60 @@ fn a_track_that_stops_being_monitored_does_not_replay_its_delay_compensation() {
         assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the input delayed for compensation played after monitoring stopped");
     }
 }
+
+#[test]
+fn a_hosted_instrument_muted_by_its_vca_wakes_nothing_downstream() {
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+    s.track_mut(vca).unwrap().mixer.mute = true;
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.level_db = 0.0;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.sends[0] = Some(send);
+    tr.mixer.vca = Some(vca.0);
+    let aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, aux) <= 1e-6, "an aux behind a VCA-muted instrument sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries what a VCA-muted instrument sends to");
+    // The VCA opens: the send carries the instrument to the aux.
+    s.track_mut(vca).unwrap().mixer.mute = false;
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux behind an open VCA is silent");
+}
+
+#[test]
+fn muting_a_delayed_hosted_instrument_lets_nothing_past_the_master_inserts() {
+    // A latent insert on a silent audio track delays the instrument for compensation; the main
+    // mix goes through a master gain insert that turns it well down.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    s.edit.delay_compensation = true;
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    eng.adopt(vec![PreparedInstance {
+        track: audio,
+        slot: 0,
+        id: "clap:test.lat".into(),
+        ch: 1,
+        plugin: Box::new(Lat(256, soundcraft_dsp::create("gain").unwrap())),
+    }]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    let mut down = Insert::new("gain");
+    down.params.insert("gain".into(), -24.0);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(down);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let loudest = |out: &[Vec<f32>]| out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    let through_master = loudest(&out);
+    assert!(through_master > 1e-3, "the instrument is not heard");
+    // Muted while its delay holds audio: none of that reaches the output past the master gain.
+    s.track_mut(t).unwrap().mixer.mute = true;
+    for b in 3..5 {
+        eng.render(&s, b * 512, 512, &mut out);
+        assert!(loudest(&out) <= through_master * 1.01, "block {b}: delayed audio skipped the master inserts");
+    }
+}

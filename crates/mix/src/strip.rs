@@ -71,6 +71,8 @@ pub(crate) struct Strip {
     pub(crate) on_instrument_route: bool,
     /// The last block left this strip silent off an instrument's route.
     pub(crate) silenced: bool,
+    /// The last block found this strip on an instrument's route but muted.
+    pub(crate) route_muted: bool,
     pub(crate) gr: f32,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
@@ -177,6 +179,7 @@ impl Strip {
             muted: false,
             on_instrument_route: false,
             silenced: false,
+            route_muted: false,
             gr: 0.0,
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
