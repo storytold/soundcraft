@@ -129,11 +129,19 @@ impl Finder {
         choose(self.candidates(identity)?, &self.settings, expected)
     }
 
-    /// Where the recording is now: at `path`, or in the Media Folders. No audio is read at `path`.
+    /// Where the recording is now: at `path`, or in the Media Folders. No audio is decoded.
     pub(crate) fn peek(&mut self, identity: &MediaIdentity, path: &Path) -> Result<PathBuf> {
         let there = file_access::check_read(path).map_err(error).and_then(|()| Catalog::identify(path).map_err(error));
         match there {
-            Ok(Some((id, info))) if id == key(identity) && info.kind == MediaKind::Audio => Ok(path.to_owned()),
+            Ok(Some((id, info))) if id == key(identity) && info.kind == MediaKind::Audio => {
+                // Only hash the hint when there are catalog entries to compare.
+                self.check_copies(identity, path, || {
+                    let mut hash = blake3::Hasher::new();
+                    hash.update_reader(super::open_regular(path)?).map_err(error)?;
+                    Ok(*hash.finalize().as_bytes())
+                })?;
+                Ok(path.to_owned())
+            }
             _ if self.enabled() => self.find(identity, None).map(|(path, _)| path),
             _ => Err(error(format!("{}: not found", path.display()))),
         }
@@ -142,10 +150,19 @@ impl Finder {
     /// An error when a Media Folder holds other audio under the identity of the file at `path`,
     /// whose digest is `digest`.
     pub(crate) fn agrees(&mut self, identity: &MediaIdentity, path: &Path, digest: [u8; 32]) -> Result<()> {
+        self.check_copies(identity, path, || Ok(digest))
+    }
+
+    fn check_copies(&mut self, identity: &MediaIdentity, path: &Path, digest: impl FnOnce() -> Result<[u8; 32]>) -> Result<()> {
         if !self.enabled() {
             return Ok(());
         }
-        let others: Vec<_> = self.candidates(identity).unwrap_or_default().into_iter().filter(|c| c.blake3 != digest).collect();
+        let candidates = self.candidates(identity)?;
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        let digest = digest()?;
+        let others: Vec<_> = candidates.into_iter().filter(|c| c.blake3 != digest).collect();
         if others.is_empty() {
             return Ok(());
         }

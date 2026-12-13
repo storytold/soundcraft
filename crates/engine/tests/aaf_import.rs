@@ -1277,23 +1277,104 @@ fn a_source_at_another_rate_is_refused_for_its_rate_and_the_preview_names_both_r
     assert!(warnings.iter().any(|w| w.contains("its audio is 96000 Hz")), "{warnings:?}");
 }
 
+#[cfg(any(unix, windows))]
+fn recordings(f: &MonoWavAaf) -> impl Fn(usize, i32) -> Vec<u8> + use<> {
+    use craft_media::mxf::{OpAtomPcm, PackageIds, Umid, write_opatom_pcm};
+    use std::fs;
+    let dir = std::path::absolute(&f.dir).unwrap();
+    let aaf = dir.join("Separate mono.aaf");
+    let named = craft_aaf::aaf::read_with_file_references(&fs::read(&aaf).unwrap(), &Default::default(), &mut Default::default()).unwrap();
+    move |i: usize, sign: i32| {
+        let ids = PackageIds { file: Umid(named.file_references[&i].file_package_umid), ..PackageIds::from_seed("turnover", "dialogue") };
+        let opts = OpAtomPcm { sample_rate: 48000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
+        write_opatom_pcm(&opts, &(0..96000).map(|n| sign * (1_000_000 + (n % 251) * 20_000)).collect::<Vec<_>>()).unwrap()
+    }
+}
+
+#[cfg(any(unix, windows))]
+fn direct_mxf() -> (MonoWavAaf, Engine, Value) {
+    let f = MonoWavAaf::mxf();
+    let dir = std::path::absolute(&f.dir).unwrap();
+    let media = dir.join("Media");
+    std::fs::create_dir(&media).unwrap();
+    let recording = recordings(&f);
+    std::fs::write(media.join("Dialogue.A1.mxf"), recording(0, 1)).unwrap();
+    std::fs::write(media.join("other.mxf"), recording(0, -1)).unwrap();
+    let mut e = Engine::default();
+    e.execute("media.configure", &json!({"enabled": true, "folders": [media]})).unwrap();
+    (f, e, json!({"path": dir.join("Separate mono.aaf"), "media_dir": media}))
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn direct_mxf_preview_reports_conflicting_copies() {
+    let (_f, mut e, args) = direct_mxf();
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    assert!(preview["warnings"].to_string().contains("conflict"), "{}", preview["warnings"]);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn direct_mxf_never_trusts_a_failed_catalog_lookup() {
+    let (f, mut e, args) = direct_mxf();
+    e.catalog_index = Some(f.dir.join("Separate mono.aaf").join("invalid.db"));
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    let import = json!({"plan": preview["plan"], "media_dir": args["media_dir"], "selected": [0]});
+    let report = e.execute("file.import_aaf", &import).unwrap();
+    assert!(report["offline"].to_string().contains("catalog"), "{report}");
+    assert!(e.session().pool.is_empty());
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn direct_mxf_conflict_survives_save_and_reopen_until_resolved() {
+    let (f, mut e, args) = direct_mxf();
+    let preview = e.execute("file.preview_aaf", &args).unwrap();
+    let import = json!({"plan": preview["plan"], "media_dir": args["media_dir"], "selected": [0]});
+    let report = e.execute("file.import_aaf", &import).unwrap();
+    assert!(report["offline"].to_string().contains("conflict"), "{report}");
+    let session = json!({"path": f.dir.join("conflict.scraft")});
+    e.execute("session.save", &session).unwrap();
+    let mut without_catalog = Engine::default();
+    without_catalog.execute("session.open", &session).unwrap();
+    assert!(without_catalog.session().pool.is_empty());
+    for defer in [true, false] {
+        e.defer_catalog = defer;
+        e.execute("session.open", &session).unwrap();
+        assert!(e.session().pool.is_empty());
+        assert!(e.session().sources[0].reference.digest.is_none());
+    }
+    std::fs::remove_file(f.dir.join("Media/other.mxf")).unwrap();
+    e.execute("media.refresh", &json!({})).unwrap();
+    assert!(!e.session().pool.is_empty());
+    assert!(e.session().sources[0].reference.digest.is_some());
+}
+
+#[cfg(unix)]
+#[test]
+fn direct_mxf_rejects_symlink_outside_the_selected_folder() {
+    let (f, mut e, args) = direct_mxf();
+    let link = f.dir.join("Media/Dialogue.A1.mxf");
+    let outside = f.dir.join("outside.mxf");
+    let plan = e.execute("file.preview_aaf", &args).unwrap();
+    std::fs::rename(&link, &outside).unwrap();
+    std::os::unix::fs::symlink(outside, link).unwrap();
+    assert!(e.execute("file.preview_aaf", &args).is_err());
+    let import = json!({"plan": plan["plan"], "media_dir": args["media_dir"], "selected": [0]});
+    assert!(e.execute("file.import_aaf", &import).is_err());
+}
+
 /// An AAF's MXF recordings are found by file package wherever they are in the Media Folders. The
 /// edits of one that is missing, or that two files disagree on, come in offline and come online in
 /// place when it turns up.
 #[cfg(any(unix, windows))]
 #[test]
 fn mxf_recordings_are_found_by_file_package_and_missing_ones_come_online_later() {
-    use craft_media::mxf::{OpAtomPcm, PackageIds, Umid, write_opatom_pcm};
     use std::fs;
     let f = MonoWavAaf::mxf();
     let dir = std::path::absolute(&f.dir).unwrap();
     let aaf = dir.join("Separate mono.aaf");
-    let named = craft_aaf::aaf::read_with_file_references(&fs::read(&aaf).unwrap(), &Default::default(), &mut Default::default()).unwrap();
-    let recording = |i: usize, sign: i32| {
-        let ids = PackageIds { file: Umid(named.file_references[&i].file_package_umid), ..PackageIds::from_seed("turnover", "dialogue") };
-        let opts = OpAtomPcm { sample_rate: 48000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
-        write_opatom_pcm(&opts, &(0..96000).map(|n| sign * (1_000_000 + (n % 251) * 20_000)).collect::<Vec<_>>()).unwrap()
-    };
+    let recording = recordings(&f);
     let (first, second) = (recording(0, 1), recording(1, -1));
     let (stage, media, turnover) = (dir.join("Stage"), dir.join("Media"), dir.join("turnover.scraft"));
     fs::create_dir(&stage).unwrap();

@@ -16,8 +16,8 @@ pub(super) struct Located {
     pub offline: Vec<String>,
 }
 
-/// Says where each MXF recording of `plan` is to be looked for, and which aren't found now. Their
-/// audio isn't read: the import checks them again.
+/// Says where each MXF recording of `plan` is to be looked for, and which aren't found now. Preview
+/// can hash competing copies but never decodes them. Import checks them again.
 pub(super) fn locate(engine: &Engine, plan: &mut Plan, media_dir: &str) -> Result<Located> {
     let mut finder = Finder::for_import(engine);
     let mut found = Located { linked: 0, offline: Vec::new() };
@@ -50,6 +50,11 @@ pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<S
         }
     };
     crate::file_access::check_read(&path).map_err(bad)?;
+    // A missing hint is valid for offline edits. An existing entry must resolve
+    // inside the selected folder or one of the explicitly enabled Media Folders.
+    if path.try_exists().map_err(|e| bad(e.to_string()))? && !engine.media_catalog.holds(&path) {
+        crate::io::check_in_media_dir(&path, media_dir)?;
+    }
     path.to_str().map(str::to_owned).ok_or_else(|| bad(format!("{}: its name isn't valid Unicode", path.display())))
 }
 

@@ -169,9 +169,20 @@ impl SourceReader {
     #[cfg(any(unix, windows))]
     fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, whole: bool) -> Found {
         use super::managed::load_source;
+        // A digestless AAF path is only a hint. Import may have refused it
+        // because copies disagreed. Never grant it a digest by reopening.
+        let unresolved = src.reference.digest.is_none() && matches!(src.media_identity, Some(soundcraft_model::MediaIdentity::Mxf { .. }));
+        if unresolved && !self.finder.enabled() {
+            return Err("unverified MXF recording: scan Media Folders to resolve it".into());
+        }
         let why = match saved {
             Ok(path) => match load_source(src, &path, self.rate, whole) {
-                Ok(loaded) => return Ok((path, loaded.audio, Some(loaded.digest))),
+                Ok(loaded) => {
+                    if unresolved && let Some(identity) = &src.media_identity {
+                        self.finder.agrees(identity, &path, loaded.digest).map_err(|err| err.to_string())?;
+                    }
+                    return Ok((path, loaded.audio, Some(loaded.digest)));
+                }
                 Err(err) => err.to_string(),
             },
             Err(why) => why,
