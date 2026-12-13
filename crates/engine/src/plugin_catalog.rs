@@ -295,6 +295,9 @@ pub struct PluginMarks {
     /// The inserts this run couldn't save to the recent list, newest first: laid over the file's list, and merged
     /// into it at the next save (only these, never a stale copy of the whole list).
     unsaved_recent: Vec<String>,
+    /// The inserts a call's roots kept out of the file (it may not write there), newest first: listed for the rest of
+    /// the run, but never written by a later save, which may run with more access than that call had.
+    denied_recent: Vec<String>,
     /// Counts the changes made through this engine (marks, settings, recent inserts, scans), so a window can tell
     /// that a command from elsewhere changed what it shows.
     changes: u64,
@@ -395,6 +398,7 @@ impl PluginMarks {
             marks.apply(change);
         }
         merge_recent(&mut marks.recent, &self.unsaved_recent);
+        merge_recent(&mut marks.recent, &self.denied_recent);
         marks
     }
 
@@ -431,7 +435,7 @@ impl PluginMarks {
 
     /// [`Self::saved`], for a call that could (`readable`) or could not read the folder.
     pub fn saved_as(&self, readable: bool) -> bool {
-        self.dir.is_some() && readable && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_empty()
+        self.dir.is_some() && readable && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_empty() && self.denied_recent.is_empty()
     }
 
     /// Puts a plugin first in the recent list and saves it, holding the lock file but never waiting for it (an
@@ -439,6 +443,8 @@ impl PluginMarks {
     /// this run, is saved with the next one, and the reason comes back.
     pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
         self.changes += 1;
+        // A call that may not write the file: its insert is never saved later on its behalf.
+        let denied = self.dir.as_ref().is_some_and(|d| crate::file_access::check_write(d.join(PREFS_FILE)).is_err());
         // Taken out while this save runs, so the shared write below doesn't put them ahead of this insert.
         let pending = std::mem::take(&mut self.unsaved_recent);
         let saved = (|| {
@@ -462,9 +468,10 @@ impl PluginMarks {
         })();
         if saved.is_err() {
             self.unsaved_recent = pending;
-            self.unsaved_recent.retain(|r| r != id);
-            self.unsaved_recent.insert(0, id.to_string());
-            self.unsaved_recent.truncate(RECENT_CAP);
+            let list = if denied { &mut self.denied_recent } else { &mut self.unsaved_recent };
+            list.retain(|r| r != id);
+            list.insert(0, id.to_string());
+            list.truncate(RECENT_CAP);
         }
         saved
     }
@@ -580,6 +587,7 @@ impl PluginMarks {
         self.disk = next;
         self.content = Some(hash(text.as_bytes()));
         self.unsaved_recent.clear();
+        self.denied_recent.retain(|r| !self.disk.recent.contains(r));
         Ok(())
     }
 }
