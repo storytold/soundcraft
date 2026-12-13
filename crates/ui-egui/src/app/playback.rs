@@ -30,6 +30,11 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        // Retrospective Record keeps the last playback only; a relocate while playing goes on with it.
+        if !self.engine.transport.playing && !self.engine.transport.recording {
+            self.collect_retro();
+            self.retro.begin(from, looped.filter(|l| soundcraft_playback::loops(*l)));
+        }
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
@@ -65,6 +70,9 @@ impl SoundApp {
         self.engine.transport.playing = false;
         if self.engine.transport.recording {
             self.finish_recording();
+        } else if self.engine.transport.playing {
+            self.collect_retro();
+            self.retro.end(self.engine.transport.position);
         }
         self.sim = None;
         self.play_loop = None;

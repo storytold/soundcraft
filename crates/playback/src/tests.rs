@@ -1260,7 +1260,7 @@ fn midi_played_outside_a_record_pass_is_kept_for_retrospective_record() {
     let (mut st, tx, feed, ..) = keyboard_session();
     feed.set_clock(1);
     let mut retro = Vec::new();
-    // Stopped: kept with when it arrived.
+    // Stopped: nothing is kept.
     feed.set_clock(5_000);
     feed.receive(0, &[0x90, 60, 100]);
     heard(&mut st, 1);
@@ -1268,8 +1268,7 @@ fn midi_played_outside_a_record_pass_is_kept_for_retrospective_record() {
     feed.receive(0, &[0x80, 60, 0]);
     heard(&mut st, 1);
     assert_eq!(feed.take_retro(&mut retro), 0);
-    assert_eq!(retro.iter().map(|e| (e.playing, e.at, e.status)).collect::<Vec<_>>(), [(false, 5_000, 0x90), (false, 6_000, 0x80)]);
-    retro.clear();
+    assert!(retro.is_empty(), "nothing is captured while the transport stands still");
     // Playing, not recording: kept where it was heard, as a take would place it.
     tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2048];
@@ -1279,7 +1278,7 @@ fn midi_played_outside_a_record_pass_is_kept_for_retrospective_record() {
     feed.receive(0, &[0x80, 64, 0]);
     st.fill(&mut out, 2);
     feed.take_retro(&mut retro);
-    assert_eq!(retro.iter().map(|e| (e.playing, e.at, e.status)).collect::<Vec<_>>(), [(true, 48_000 + 1023, 0x90), (true, 48_000 + 2047, 0x80)]);
+    assert_eq!(retro.iter().map(|e| (e.at, e.status)).collect::<Vec<_>>(), [(48_000 + 1023, 0x90), (48_000 + 2047, 0x80)]);
     let mut rec = Vec::new();
     feed.take_recorded(&mut rec);
     assert!(rec.is_empty(), "nothing is recorded outside a pass");

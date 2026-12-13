@@ -98,21 +98,19 @@ recordings.
 
 ## Retrospective Record
 
-What you play on a MIDI input outside a record pass is kept, so a part played along without
-recording is not lost. **Event › Retrospective Record** (Option-Shift-Z) turns it into a clip on each
+What you play on a MIDI input while the transport runs without recording is kept, so a part played
+along is not lost. **Event › Retrospective Record** (Option-Shift-Z) turns it into a clip on each
 record-enabled or input-monitored MIDI or instrument track whose input took it (with none of those,
-on the first selected MIDI or instrument track):
+on the first selected MIDI or instrument track). The notes go where you heard them on the timeline,
+as a record pass would have put them, and the clip spans the playback, from where it started to
+where it stopped.
 
-- Played while the transport ran: the notes go where you heard them on the timeline, as a record
-  pass would have put them. The clip starts on the bar line before the first note.
-- Played while the transport stood still: the clip starts at the edit insertion point and the notes
-  keep the spacing they were played with.
-
-SoundCraft keeps one stretch of playing: from one Play to its Stop, or the time stopped in between.
-The first note of a new stretch starts it over (a key let go after Stop still belongs to the
-playback it was pressed in). It holds up to 16,384 messages, dropping the oldest. A record pass
-empties it, and so does Retrospective Record once it made a clip. Input Quantize applies, and Event ›
-Restore Performance brings back the notes as played. One **Undo** removes the clip.
+Only the last playback is kept: a new Play starts over, whether or not you play anything in it.
+Nothing is kept while the transport stands still. A key still down at Stop gets the shortest note
+(a key let go after Stop is not seen). It holds up to 16,384 messages, dropping the oldest. A record
+pass empties it, and so does Retrospective Record once it made a clip, so a second Retrospective
+Record adds nothing. Input Quantize applies, and Event › Restore Performance brings back the notes as
+played. One **Undo** removes the clip.
 
 ## If something is lost
 

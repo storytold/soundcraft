@@ -7,51 +7,43 @@ use soundcraft_playback::midi::{MidiInputs, RetroMidi};
 
 /// What was played on the MIDI inputs outside record passes, for Event › Retrospective Record.
 ///
-/// It holds one stretch of playing: everything played while the transport ran from one Play to
-/// its Stop, or while it stood still between two passes. The first note played in a new stretch
-/// starts the buffer over; the releases of keys held from the stretch before do not. At most
+/// It holds the last playback only: what was played from one Play to its Stop, with where that
+/// playback started and stopped. Nothing is kept while the transport stands still. A new Play
+/// starts the buffer over, whether or not anything is played in it. At most
 /// [`soundcraft_engine::io::MAX_RETRO_EVENTS`] events, the oldest leaving first. A record pass
 /// empties it, and so does Retrospective Record once it made a clip from it.
 #[derive(Debug, Default)]
 pub(crate) struct RetroBuffer {
     events: std::collections::VecDeque<RetroMidi>,
-    /// The stretch the events are from: played (with the number of the playback) or stood still
-    /// (with the number of the stop).
-    run: Option<(bool, u64)>,
-    /// Playbacks started and stops so far, as the UI saw the transport.
-    plays: u64,
-    stops: u64,
-    was_playing: bool,
+    /// The last playback: where it started, and where it stopped (`None` while it runs).
+    pass: Option<(Samples, Option<Samples>)>,
+    /// The loop the playback went round, if any.
+    looped: Option<Range>,
     /// Events that did not reach the buffer (the audio thread's queue was full).
     lost: u64,
 }
 
 impl RetroBuffer {
-    /// Follow the transport: a playback that starts or stops begins a new stretch.
-    fn transport(&mut self, playing: bool) {
-        if playing != self.was_playing {
-            self.was_playing = playing;
-            if playing {
-                self.plays += 1;
-            } else {
-                self.stops += 1;
-            }
+    /// A playback starts at `from` (round `looped`, if any): what came before is let go.
+    pub(crate) fn begin(&mut self, from: Samples, looped: Option<Range>) {
+        self.clear();
+        self.pass = Some((from, None));
+        self.looped = looped;
+    }
+
+    /// The playback stopped at `at`.
+    pub(crate) fn end(&mut self, at: Samples) {
+        if let Some((_, stop)) = &mut self.pass {
+            stop.get_or_insert(at);
         }
     }
 
-    /// Keep `got`, collected from the audio thread.
+    /// Keep `got`, collected from the audio thread (played while a playback ran).
     fn keep(&mut self, got: &[RetroMidi]) {
+        if self.pass.is_none() {
+            return;
+        }
         for e in got {
-            let run = (e.playing, if e.playing { self.plays } else { self.stops });
-            if self.run != Some(run) {
-                // A key let go after the stretch it was played in belongs to that one.
-                let release = matches!((e.status & 0xF0, e.data1 & 0x7F, e.data2 & 0x7F), (0x80, _, _) | (0x90, _, 0) | (0xB0, 64, 0..=63));
-                if release {
-                    continue;
-                }
-                self.clear();
-                self.run = Some(run);
-            }
             self.events.push_back(*e);
             if self.events.len() > soundcraft_engine::io::MAX_RETRO_EVENTS {
                 self.events.pop_front();
@@ -61,7 +53,8 @@ impl RetroBuffer {
 
     pub(crate) fn clear(&mut self) {
         self.events.clear();
-        self.run = None;
+        self.pass = None;
+        self.looped = None;
         self.lost = 0;
     }
 
@@ -228,27 +221,26 @@ impl SoundApp {
     }
 
     /// Take in what the audio thread kept of MIDI played outside record passes.
-    fn collect_retro(&mut self) {
+    pub(crate) fn collect_retro(&mut self) {
         let Some(m) = &self.midi_inputs else { return };
         let mut got = Vec::new();
         let lost = m.feed().take_retro(&mut got);
-        self.retro.transport(self.engine.transport.playing);
         self.retro.keep(&got);
         self.retro.lost = self.retro.lost.saturating_add(u64::from(lost));
     }
 
     /// Event › Retrospective Record without notes passed in: a clip from what was played on the
-    /// MIDI inputs since the last record pass ([`RetroBuffer`]). Played while the transport ran,
-    /// the notes go where they were heard on the timeline; played while it stood still, they start
-    /// at the edit insertion point and keep their spacing. Each record-enabled or input-monitored
-    /// MIDI or instrument track gets what its input took, as a record pass would give it; when
-    /// there is none, the `track` passed or the first selected MIDI or instrument track does.
+    /// MIDI inputs during the last playback ([`RetroBuffer`]), the notes where they were heard, the
+    /// clip from where that playback started to where it stopped. A key still down at Stop gets the
+    /// shortest note. Each record-enabled or input-monitored MIDI or instrument track gets what its
+    /// input took, as a record pass would give it; when there is none, the `track` passed or the
+    /// first selected MIDI or instrument track does.
     pub(crate) fn retro_record_command(&mut self, p: &serde_json::Value) -> Result<serde_json::Value, String> {
         use soundcraft_engine::io::MidiTakeEvent;
         self.collect_retro();
         if self.retro.is_empty() {
-            let message = "Retrospective Record: nothing was played on a MIDI input since the last record pass".to_string();
-            self.ui.status = crate::localization::text("Retrospective Record: nothing was played on a MIDI input since the last record pass").into();
+            let message = "Retrospective Record: nothing was played on a MIDI input during the last playback".to_string();
+            self.ui.status = crate::localization::text("Retrospective Record: nothing was played on a MIDI input during the last playback").into();
             return Ok(json!({"recorded": 0, "reason": message}));
         }
         let s = self.engine.session();
@@ -277,32 +269,41 @@ impl SoundApp {
             };
             inputs = vec![(t, s.track(t).map_or(soundcraft_model::Route::None, |x| x.mixer.input.clone()))];
         }
-        let sr = s.sample_rate;
-        let playing = self.retro.events.front().is_some_and(|e| e.playing);
-        let first = self.retro.events.front().map_or(0, |e| e.at);
-        let insertion = s.edit.selection.start.max(0);
-        let at = |e: &RetroMidi| {
-            if playing {
-                e.at
-            } else {
-                // Microseconds after the first event, at the session's rate.
-                let us = e.at.saturating_sub(first).max(0);
-                insertion.saturating_add((us as f64 * sr.as_f64() / 1e6).round() as i64)
-            }
+        let mut events: Vec<MidiTakeEvent> =
+            self.retro.events.iter().map(|e| MidiTakeEvent { at: e.at, device: e.port, status: e.status, data1: e.data1, data2: e.data2 }).collect();
+        // A key still down at Stop (let go after it) ends where it started: the shortest note.
+        let is_on = |e: &MidiTakeEvent| e.status & 0xF0 == 0x90 && e.data2 & 0x7F != 0;
+        let releases = |e: &MidiTakeEvent, on: &MidiTakeEvent| {
+            e.device == on.device
+                && e.status & 0x0F == on.status & 0x0F
+                && e.data1 & 0x7F == on.data1 & 0x7F
+                && (e.status & 0xF0 == 0x80 || (e.status & 0xF0 == 0x90 && e.data2 & 0x7F == 0))
         };
-        let events: Vec<MidiTakeEvent> =
-            self.retro.events.iter().map(|e| MidiTakeEvent { at: at(e), device: e.port, status: e.status, data1: e.data1, data2: e.data2 }).collect();
+        let mut i = 0;
+        while i < events.len() {
+            let on = events[i];
+            if is_on(&on)
+                && !events[i + 1..].iter().any(|e| {
+                    releases(e, &on)
+                        || (is_on(e) && e.device == on.device && e.status & 0x0F == on.status & 0x0F && e.data1 & 0x7F == on.data1 & 0x7F)
+                })
+            {
+                events.insert(i + 1, MidiTakeEvent { status: 0x80 | (on.status & 0x0F), data2: 0, ..on });
+                i += 1;
+            }
+            i += 1;
+        }
         let lo = events.iter().map(|e| e.at).min().unwrap_or(0);
         let hi = events.iter().map(|e| e.at).max().unwrap_or(0);
-        // Played along: the clip starts on the bar line before the first note, as a quantize grid
-        // lines up with the music from there. Played while stopped: at the insertion point.
-        let start = if playing {
-            let tick = s.tempo.samples_to_ticks(lo, sr);
-            s.tempo.tick_to_samples(s.tempo.bar_start_tick(s.tempo.bar_beat_at_tick(tick).bar).min(tick).max(0), sr).min(lo)
-        } else {
-            insertion
+        // The clip spans the playback: from where it started to where it stopped (still playing:
+        // to the playhead). Round a loop, the loop.
+        let (from, stop) = self.retro.pass.unwrap_or((lo, None));
+        let stop = stop.unwrap_or(self.engine.transport.position);
+        let (start, end) = match self.retro.looped {
+            Some(l) => (l.start.min(from), l.end),
+            None => (from.min(lo), stop.max(hi.saturating_add(1))),
         };
-        let range = Range::new(start.max(0), hi.saturating_add(1).max(start.max(0) + 1));
+        let range = Range::new(start.max(0), end.max(start.max(0) + 1));
         let devices: Vec<String> = self
             .midi_inputs
             .as_ref()
@@ -449,8 +450,8 @@ mod tests {
         use soundcraft_model::{ClipContent, TrackId};
         use soundcraft_playback::midi::RetroMidi;
 
-        fn ev(playing: bool, at: i64, status: u8, data1: u8, data2: u8) -> RetroMidi {
-            RetroMidi { at, playing, port: 0, status, data1, data2 }
+        fn ev(at: i64, status: u8, data1: u8, data2: u8) -> RetroMidi {
+            RetroMidi { at, port: 0, status, data1, data2 }
         }
 
         fn app() -> (SoundApp, TrackId, TrackId) {
@@ -461,8 +462,8 @@ mod tests {
             (app, keys, idle)
         }
 
-        /// (start, length, note starts in ticks) of each clip on `t`.
-        fn clips(app: &SoundApp, t: TrackId) -> Vec<(i64, i64, Vec<i64>)> {
+        /// (start, length, (note start, length) in ticks) of each clip on `t`.
+        fn clips(app: &SoundApp, t: TrackId) -> Vec<(i64, i64, Vec<(i64, i64)>)> {
             app.engine
                 .session()
                 .track(t)
@@ -470,64 +471,67 @@ mod tests {
                 .clips()
                 .iter()
                 .map(|c| match &c.content {
-                    ClipContent::Midi { sequence } => (c.start, c.length, sequence.notes.iter().map(|n| n.start).collect()),
+                    ClipContent::Midi { sequence } => (c.start, c.length, sequence.notes.iter().map(|n| (n.start, n.length)).collect()),
                     _ => (c.start, c.length, vec![]),
                 })
                 .collect()
         }
 
         #[test]
-        fn notes_played_along_go_where_they_were_heard() {
+        fn the_clip_spans_the_playback_with_the_notes_where_they_were_heard() {
             let (mut app, keys, idle) = app();
-            app.retro.transport(true);
-            // 120 bpm at 48 kHz: a beat is 24 000 samples, 960 ticks. Bar 2 starts at 96 000.
-            app.retro.keep(&[
-                ev(true, 120_000, 0x90, 60, 100),
-                ev(true, 132_000, 0x80, 60, 0),
-                ev(true, 144_000, 0x90, 64, 90),
-                ev(true, 150_000, 0x80, 64, 0),
-            ]);
+            // 120 bpm at 48 kHz: a beat is 24 000 samples, 960 ticks.
+            app.retro.begin(96_000, None);
+            app.retro.keep(&[ev(120_000, 0x90, 60, 100), ev(132_000, 0x80, 60, 0), ev(144_000, 0x90, 64, 90), ev(150_000, 0x80, 64, 0)]);
+            app.retro.end(192_000);
             let r = app.run("event.retrospective_record", json!({})).unwrap();
             assert_eq!(r["recorded"], 2);
-            assert_eq!(clips(&app, keys), [(96_000, 54_001, vec![960, 1920])], "from the bar line, the notes where they were played");
+            assert_eq!(clips(&app, keys), [(96_000, 96_000, vec![(960, 480), (1920, 240)])], "from play start to Stop");
             assert!(clips(&app, idle).is_empty(), "only the record-enabled track");
-            assert!(app.retro.is_empty(), "used once");
             assert_eq!(app.engine.undo_label(), Some("Retrospective Record"));
             app.run("edit.undo", json!({})).unwrap();
             assert!(clips(&app, keys).is_empty(), "one undo step");
         }
 
         #[test]
-        fn notes_played_while_stopped_start_at_the_insertion_point() {
+        fn a_second_retrospective_record_adds_no_notes() {
             let (mut app, keys, _) = app();
-            app.run("edit.select", json!({"tracks": [keys.0], "start": 48_000})).unwrap();
-            // Arrival times in microseconds: half a second apart is 24 000 samples.
-            app.retro.keep(&[
-                ev(false, 7_000_000, 0x90, 60, 100),
-                ev(false, 7_250_000, 0x80, 60, 0),
-                ev(false, 7_500_000, 0x90, 62, 100),
-                ev(false, 7_750_000, 0x80, 62, 0),
-            ]);
+            app.retro.begin(0, None);
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(36_000, 0x80, 60, 0)]);
+            app.retro.end(48_000);
             app.run("event.retrospective_record", json!({})).unwrap();
-            assert_eq!(clips(&app, keys), [(48_000, 36_001, vec![0, 960])]);
+            assert!(app.retro.is_empty(), "used once");
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 0);
+            assert_eq!(clips(&app, keys).len(), 1);
         }
 
         #[test]
-        fn a_new_stretch_of_playing_starts_the_buffer_over_but_late_releases_do_not() {
+        fn only_the_last_playback_is_kept_and_nothing_while_stopped() {
             let (mut app, keys, _) = app();
-            app.retro.transport(true);
-            app.retro.keep(&[ev(true, 120_000, 0x90, 60, 100)]);
-            app.retro.transport(false);
-            // The key let go after Stop belongs to the playback: it neither starts nor joins a new stretch.
-            app.retro.keep(&[ev(false, 9_000_000, 0x80, 60, 0)]);
-            assert_eq!(app.retro.events.len(), 1);
+            // Played while stopped (no playback): nothing is kept.
+            app.retro.keep(&[ev(0, 0x90, 62, 100)]);
+            assert!(app.retro.is_empty());
+            app.retro.begin(0, None);
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(36_000, 0x80, 60, 0)]);
+            app.retro.end(48_000);
+            // A later playback with nothing played lets the first one go.
+            app.retro.begin(96_000, None);
+            app.retro.end(144_000);
+            let r = app.run("event.retrospective_record", json!({})).unwrap();
+            assert_eq!(r["recorded"], 0);
+            assert!(clips(&app, keys).is_empty());
+        }
+
+        #[test]
+        fn a_key_released_after_stop_is_the_shortest_note() {
+            let (mut app, keys, _) = app();
+            app.retro.begin(0, None);
+            app.retro.keep(&[ev(24_000, 0x90, 60, 100), ev(30_000, 0x90, 64, 100), ev(36_000, 0x80, 64, 0)]);
+            // Key 60 is let go after Stop: the audio thread keeps nothing then.
+            app.retro.end(48_000);
             app.run("event.retrospective_record", json!({})).unwrap();
-            assert_eq!(clips(&app, keys).len(), 1);
-            // Played while stopped, then a new playback: only the playback is kept.
-            app.retro.keep(&[ev(false, 9_500_000, 0x90, 62, 100)]);
-            app.retro.transport(true);
-            app.retro.keep(&[ev(true, 200_000, 0x90, 64, 100)]);
-            assert_eq!(app.retro.events.iter().map(|e| e.data1).collect::<Vec<_>>(), [64]);
+            assert_eq!(clips(&app, keys), [(0, 48_000, vec![(960, 1), (1200, 240)])]);
         }
 
         #[test]
@@ -538,7 +542,8 @@ mod tests {
             assert!(app.ui.status.contains("nothing was played"), "{}", app.ui.status);
             app.run("mix.record_arm", json!({"tracks": [keys.0], "value": false})).unwrap();
             app.run("edit.select", json!({"tracks": []})).unwrap();
-            app.retro.keep(&[ev(false, 1, 0x90, 60, 100)]);
+            app.retro.begin(0, None);
+            app.retro.keep(&[ev(1, 0x90, 60, 100)]);
             assert!(app.run("event.retrospective_record", json!({})).is_err(), "no record-enabled, monitored or selected track");
             // A script that passes notes gets the engine's command, as before.
             let r = app.run("event.retrospective_record", json!({"track": keys.0, "notes": [{"pitch": 60, "start_ticks": 0}]})).unwrap();
