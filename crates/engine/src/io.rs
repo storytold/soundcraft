@@ -1074,74 +1074,180 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
 
 /// Writes the audio of `st`, a take played from disk at `rate`, to a new 32-bit float WAV in
 /// `dir` named as [`store_wav`] names it, a block at a time: no more than a block is held, however
-/// long the take. The file is made through the write roots' check; a failure removes the part
-/// written. As in [`store_wav`], a file of that name already there that holds the same bytes and
-/// may be read is used instead (a copy of the session saved again into the same folder): the new
-/// file is compared with it a chunk at a time and removed. Returns the file's name and whether it
-/// is new.
+/// long the take. As in [`store_wav`], a regular file of that name already there that may be read
+/// and holds exactly the bytes the take would be written as is used instead (a copy of the session
+/// saved again into the same folder). That is checked before anything is written: the take is
+/// encoded again and compared with the file as it goes, so a match needs no room for another copy.
+/// Any other name in use, a link included, is passed over without being opened or asked about. The
+/// new file is made through the write roots' check, never over an existing one; a failure removes
+/// the part written. Returns the file's name and whether it is new.
 #[cfg(not(target_arch = "wasm32"))]
 fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
     let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
-    let mut taken = Vec::new();
     for k in 0..10_000u32 {
         let path = dir.join(name(k));
-        let Some(f) = create_new_file(&path)? else {
-            taken.push(k);
+        if std::fs::symlink_metadata(&path).is_ok() {
+            if holds_streamed(&path, st, rate) {
+                return Ok((name(k), false));
+            }
             continue;
-        };
+        }
+        let Some(f) = create_new_file(&path)? else { continue };
+        #[cfg(test)]
+        STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
         if let Err(err) = write_streamed(f, st, rate) {
             remove_written(&path);
             return Err(EngineError::Io(format!("{}: {err}", path.display())));
-        }
-        // A new copy that cannot be removed (another program holds it open) stays and is used:
-        // the save then reports the file it wrote rather than leaving it behind unnamed.
-        if let Some(&same) = taken.iter().find(|&&t| same_file_bytes(&dir.join(name(t)), &path))
-            && std::fs::remove_file(&path).is_ok()
-        {
-            return Ok((name(same), false));
         }
         return Ok((name(k), true));
     }
     Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
 }
 
-/// Whether `old` is a regular file of its own (not a link, and not `new` itself under another
-/// name), may be read, and holds exactly the bytes of `new`, read a chunk at a time.
+#[cfg(test)]
+thread_local! {
+    /// New files [`store_streamed`] has made on this thread.
+    static STREAMED_OUTPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// New files the saves on this thread have made for takes played from disk.
+#[cfg(test)]
+pub(crate) fn streamed_outputs() -> usize {
+    STREAMED_OUTPUTS.with(std::cell::Cell::get)
+}
+
+/// Whether the file at `path` is a regular file (not a link) that may be read and holds exactly
+/// the bytes [`write_streamed`] would write for `st`. The comparison stops at the first difference.
 #[cfg(not(target_arch = "wasm32"))]
-fn same_file_bytes(old: &Path, new: &Path) -> bool {
-    use std::io::Read;
-    if !std::fs::symlink_metadata(old).is_ok_and(|m| m.file_type().is_file()) || file_key(old) == file_key(new) {
+fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
         return false;
     }
-    let (Ok(mut a), Ok(mut b)) = (open_read(old), std::fs::File::open(new)) else { return false };
-    if !matches!((a.metadata(), b.metadata()), (Ok(x), Ok(y)) if x.len() == y.len()) {
-        return false;
-    }
-    let (mut x, mut y) = (vec![0u8; 1 << 16], vec![0u8; 1 << 16]);
-    loop {
-        let Ok(n) = a.read(&mut x) else { return false };
-        if n == 0 {
-            return b.read(&mut y[..1]).is_ok_and(|m| m == 0);
-        }
-        if b.read_exact(&mut y[..n]).is_err() || x[..n] != y[..n] {
+    let Ok(file) = open_read(path) else { return false };
+    let Ok(len) = file.metadata().map(|m| m.len()) else { return false };
+    let mut same = SameBytes { file, len, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false };
+    encode_streamed(&mut same, st, rate).is_ok() && same.matches()
+}
+
+/// How much of the start of a file [`SameBytes`] holds back: the encoder writes its header there
+/// first with a placeholder length and writes it again at the end.
+#[cfg(not(target_arch = "wasm32"))]
+const SAME_HEAD: u64 = 1 << 16;
+
+/// Where an encoder writes when its output is only compared with `file`, a block at a time.
+/// Bytes past [`SAME_HEAD`] must come in order and are compared as they come; the bytes before it
+/// are kept (at most [`SAME_HEAD`] of them) and compared at the end. A write that differs fails,
+/// which stops the encoder.
+#[cfg(not(target_arch = "wasm32"))]
+struct SameBytes {
+    file: OpenFile,
+    len: u64,
+    head: Vec<u8>,
+    pos: u64,
+    end: u64,
+    /// The next byte past the head to be compared.
+    next: u64,
+    chunk: Vec<u8>,
+    differs: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SameBytes {
+    fn compare_tail(&mut self, bytes: &[u8]) -> bool {
+        use std::io::{Read, Seek};
+        let n = bytes.len() as u64;
+        if self.pos != self.next || self.pos.saturating_add(n) > self.len {
             return false;
         }
+        if self.next == SAME_HEAD && self.file.seek(std::io::SeekFrom::Start(SAME_HEAD)).is_err() {
+            return false;
+        }
+        self.chunk.resize(bytes.len(), 0);
+        if self.file.read_exact(&mut self.chunk).is_err() || self.chunk != bytes {
+            return false;
+        }
+        self.next += n;
+        true
+    }
+
+    /// Whether everything written matches the whole file.
+    fn matches(mut self) -> bool {
+        use std::io::{Read, Seek};
+        let head = self.end.min(SAME_HEAD) as usize;
+        if self.differs || self.end != self.len || self.head.len() != head || (self.end > SAME_HEAD && self.next != self.end) {
+            return false;
+        }
+        let mut start = vec![0u8; head];
+        self.file.seek(std::io::SeekFrom::Start(0)).is_ok() && self.file.read_exact(&mut start).is_ok() && start == self.head
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Write for SameBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.differs {
+            return Err(std::io::Error::other("differs"));
+        }
+        let split = usize::try_from(SAME_HEAD.saturating_sub(self.pos)).unwrap_or(usize::MAX).min(buf.len());
+        let (head, tail) = buf.split_at(split);
+        if !head.is_empty() {
+            let at = self.pos as usize;
+            if self.head.len() < at {
+                self.head.resize(at, 0);
+            }
+            let keep = (self.head.len() - at).min(head.len());
+            self.head[at..at + keep].copy_from_slice(&head[..keep]);
+            self.head.extend_from_slice(&head[keep..]);
+            self.pos += head.len() as u64;
+        }
+        if !tail.is_empty() {
+            if !self.compare_tail(tail) {
+                self.differs = true;
+                return Err(std::io::Error::other("differs"));
+            }
+            self.pos += tail.len() as u64;
+        }
+        self.end = self.end.max(self.pos);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Seek for SameBytes {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let pos = match to {
+            std::io::SeekFrom::Start(p) => Some(p),
+            std::io::SeekFrom::End(d) => self.end.checked_add_signed(d),
+            std::io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = pos.ok_or_else(|| std::io::Error::other("seek out of range"))?;
+        Ok(self.pos)
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
-    use std::io::Write;
+    let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
+    w.get_ref().sync_all().map_err(|e| e.to_string())
+}
+
+/// Encodes `st` at `rate` into `out` as a 32-bit float WAV, a block at a time.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<W, String> {
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
     let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
-    let mut enc = craft_audio::FileEncoder::new(std::io::BufWriter::new(f), &opts, rate, width).map_err(|e| e.to_string())?;
+    let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| e.to_string())?;
     st.for_each_block(&mut |block| match block.first().map_or(0, Vec::len) {
         0 => Ok(()),
         n => enc.write(block, n).map_err(|e| e.to_string()),
     })?;
     let mut w = enc.finish().map_err(|e| e.to_string())?;
     w.flush().map_err(|e| e.to_string())?;
-    w.get_ref().sync_all().map_err(|e| e.to_string())
+    Ok(w)
 }
 
 /// Audio files decoded so far, by path: a session may name one file thousands of times.

@@ -768,9 +768,29 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
     let copy = dir.join("Copy");
     let path = copy.join("Song.scraft").to_string_lossy().into_owned();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let opened = crate::io::streamed_outputs();
     assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the second copy writes no audio");
+    assert_eq!(crate::io::streamed_outputs(), opened, "the match is found before any new file is made");
     assert_eq!(files_in(&copy.join("Audio Files")), 1, "one copy of the take");
     assert_eq!(st.whole_reads(), 0);
+    // A file of that name that differs anywhere, in its header or far into its audio, is not it.
+    let saved = std::fs::read_dir(copy.join("Audio Files")).unwrap().next().unwrap().unwrap().path();
+    let bytes = std::fs::read(&saved).unwrap();
+    for at in [8, bytes.len() - 3] {
+        let mut changed = bytes.clone();
+        changed[at] ^= 1;
+        std::fs::write(&saved, &changed).unwrap();
+        assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1, "a changed file at byte {at} is not reused");
+        assert_eq!(files_in(&copy.join("Audio Files")), 2);
+        for f in std::fs::read_dir(copy.join("Audio Files")).unwrap() {
+            let f = f.unwrap().path();
+            if f != saved {
+                std::fs::remove_file(f).unwrap();
+            }
+        }
+    }
+    std::fs::write(&saved, &bytes).unwrap();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 0, "the file put back is reused");
     let mut r = Engine::default();
     assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
     drop((st, _limit, e, r));
@@ -778,11 +798,21 @@ fn a_repeated_session_copy_reuses_its_copy_of_a_long_import() {
 }
 
 /// A link left in the destination that names the file a save is about to write is never taken
-/// for a copy of the take: once the new file exists the link would read it, so it would match
-/// itself and the take would be removed. (Skipped where links cannot be made.)
+/// for a copy of the take, and its name is passed over. (Skipped where links cannot be made.)
 #[test]
 fn a_link_to_the_new_copy_is_never_reused_for_a_long_import() {
-    let dir = fresh_dir("import-copy-link");
+    copy_beside_a_dangling_link("import-copy-link", false);
+}
+
+/// The same with the automation roots in force: a link whose target is missing is passed over
+/// before the write roots are asked about it, so it never fails the save.
+#[test]
+fn a_dangling_link_is_passed_over_under_the_automation_roots() {
+    copy_beside_a_dangling_link("import-copy-link-roots", true);
+}
+
+fn copy_beside_a_dangling_link(tag: &str, confined: bool) {
+    let dir = fresh_dir(tag);
     let flac = tone_flac(&dir, "long.flac");
     let _limit = crate::io::ImportLimit::set(10_000);
     let mut e = Engine::default();
@@ -810,8 +840,10 @@ fn a_link_to_the_new_copy_is_never_reused_for_a_long_import() {
         return;
     }
     let path = dir.join("Copy").join("Song.scraft").to_string_lossy().into_owned();
-    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1, "the take is written");
-    assert!(target.is_file(), "the new copy stays");
+    let roots = if confined { crate::file_access::AutomationRoots::new(&[&dir], &[&dir]).unwrap() } else { None };
+    let written = crate::file_access::confine(roots.as_ref(), || crate::io::save_session_copy(&e, &path));
+    assert_eq!(written.unwrap(), 1, "the take is written");
+    assert!(target.is_file(), "the take is written under the next free name");
     let mut r = Engine::default();
     assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new(), "the copy opens with its take");
     drop((_limit, e, r));
