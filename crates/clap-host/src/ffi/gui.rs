@@ -384,10 +384,14 @@ impl GuiLink {
                 // The window notifications this resize causes are not user resizes.
                 let _applying = g.sizer.as_ref().map(|s| s.applying());
                 hostwin::resize(win.raw(), f64::from(w), f64::from(h));
-                // SAFETY: live plugin with a created embedded GUI, main thread.
-                let told = GuiLink::vt(&g).and_then(|v| v.set_size).map(|f| unsafe { f(g.plugin, w, h) });
                 if let Some(s) = &g.sizer {
-                    s.requested(w, h, told);
+                    s.requested(w, h);
+                }
+                if let Some(f) = GuiLink::vt(&g).and_then(|v| v.set_size) {
+                    // SAFETY: live plugin with a created embedded GUI, main thread. The size is
+                    // the plugin's own request, which it may already have applied and so decline
+                    // here: its answer changes nothing.
+                    unsafe { f(g.plugin, w, h) };
                 }
             }
             if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
