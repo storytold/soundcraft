@@ -277,13 +277,15 @@ pub(crate) fn rename_preset(from: &std::path::Path, to: &std::path::Path) -> std
             let _ = std::fs::remove_file(to);
         }),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
-        Err(_) => copy_to_new(from, to),
+        Err(_) => copy_to_new(from, to, || {}),
     }
 }
 
 /// Moves a file's bytes to `to`, which is made new (refused if anything is there, however it got there), then
-/// removes `from`. A failure on the way leaves `from` as it was and no half-written `to`.
-fn copy_to_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+/// removes `from`. A failure on the way leaves `from` as it was and no half-written `to`. When `from` changed after
+/// the copy (another window saved it), it isn't removed: both files are kept and the error says so.
+/// `before_remove` runs between the copy and the check (a test changes `from` there).
+fn copy_to_new(from: &std::path::Path, to: &std::path::Path, before_remove: impl FnOnce()) -> std::io::Result<()> {
     use std::io::Write;
     let bytes = std::fs::read(from)?;
     let mut out = std::fs::File::create_new(to)?;
@@ -293,6 +295,10 @@ fn copy_to_new(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<
         return Err(error);
     }
     drop(out);
+    before_remove();
+    if std::fs::read(from)? != bytes {
+        return Err(std::io::Error::other("the preset was saved again while it was being renamed; both copies are kept"));
+    }
     std::fs::remove_file(from).inspect_err(|_| {
         let _ = std::fs::remove_file(to);
     })
@@ -370,11 +376,26 @@ mod tests {
         let (a, b, c) = (dir.join("A.json"), dir.join("B.json"), dir.join("C.json"));
         std::fs::write(&a, b"a").unwrap();
         std::fs::write(&b, b"b").unwrap();
-        assert!(super::copy_to_new(&a, &b).is_err(), "B is there");
+        assert!(super::copy_to_new(&a, &b, || {}).is_err(), "B is there");
         assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"a".to_vec(), b"b".to_vec()), "both as they were");
-        super::copy_to_new(&a, &c).unwrap();
+        super::copy_to_new(&a, &c, || {}).unwrap();
         assert!(!a.exists(), "moved away");
         assert_eq!(std::fs::read(&c).unwrap(), b"a".to_vec(), "with its bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preset saved again between the copy and the removal isn't removed: the newer save and the copy both stay.
+    #[test]
+    fn a_preset_saved_during_the_copy_is_kept() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-copy-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("A.json"), dir.join("B.json"));
+        std::fs::write(&a, b"old").unwrap();
+        let err = super::copy_to_new(&a, &b, || std::fs::write(&a, b"newer save").unwrap()).unwrap_err();
+        assert!(err.to_string().contains("both copies are kept"), "{err}");
+        assert_eq!(std::fs::read(&a).unwrap(), b"newer save".to_vec(), "the newer save stays");
+        assert_eq!(std::fs::read(&b).unwrap(), b"old".to_vec(), "beside the copy");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
