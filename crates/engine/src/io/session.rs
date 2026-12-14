@@ -17,7 +17,10 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     }
     let (fresh, written, p) = write_session(e.session(), path, false)?;
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
-    *e.session_mut() = fresh;
+    let before = std::mem::replace(e.session_mut(), fresh);
+    let mut held = std::mem::take(&mut e.locked_takes);
+    held.follow_save(&before, e.session());
+    e.locked_takes = held;
     rebind_streams(e.session_mut(), &p);
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();

@@ -1274,3 +1274,127 @@ fn shuffle_clear_holds_only_the_track_with_a_locked_clip_in_the_range() {
     assert_eq!(clips(&e, a), [(0, 20_000), (50_000, 2_000)]);
     assert_eq!(clips(&e, b), [(0, 10_000), (30_000, 2_000)]);
 }
+
+/// A session folder with a held take: an edit-locked clip on track `t`, one step on another track,
+/// then a pass whose take was recorded into `<dir>/Audio Files/Take_01.wav` and held over the clip.
+fn held_take_in_folder(name: &str) -> (Engine, TrackId, std::path::PathBuf, SourceId) {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Audio Files")).unwrap();
+    let take = dir.join("Audio Files").join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    soundcraft_engine::io::save_session(&mut e, dir.join("s.scraft").to_str().unwrap()).unwrap();
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    new_track(&mut e);
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take)], None).is_empty(), "the take is held");
+    let id = e.session().sources.iter().find(|s| s.name == "Take_01").map(|s| s.id).unwrap();
+    (e, t, dir, id)
+}
+
+/// The source the clip placed at 12 000 on `t` plays, and the samples of that source's audio.
+fn placed_take(e: &Engine, t: TrackId) -> (SourceId, Vec<f32>) {
+    let id = e.session().track(t).unwrap().clips().iter().find(|c| c.start == 12_000).and_then(Clip::source).expect("the take is placed");
+    let audio = e.session().pool.get(id).expect("with its audio");
+    let buf = soundcraft_mix::whole(audio).unwrap();
+    (id, buf.buffer.channels[0].clone())
+}
+
+/// Save rewrites a take's path to one inside the session folder (`Audio Files/…`). A held take still names
+/// that same file: Place Held Takes places it with its own audio after a Save, and after Undo and Redo
+/// made after the Save.
+#[test]
+fn a_held_take_is_placed_after_a_save() {
+    for steps in [&[][..], &[true][..], &[true, false][..], &[true, true][..]] {
+        let (mut e, t, dir, id) = held_take_in_folder(&format!("save-{}", steps.len()));
+        let path = dir.join("s.scraft");
+        soundcraft_engine::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+        let saved = e.session().source(id).map(|s| s.path.clone());
+        assert_eq!(saved.as_deref(), Some("Audio Files/Take_01.wav"), "Save keeps the file and names it inside the folder");
+        for &undo in steps {
+            assert!(if undo { e.undo() } else { e.redo() }, "{steps:?}");
+            assert!(e.session().sources.iter().any(|s| s.name == "Take_01"), "{steps:?}: the file stays in the Clip List");
+            assert_eq!(e.locked_takes.held.len(), 1, "{steps:?}: the take is still held");
+        }
+        let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+        assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{steps:?}: {placed}");
+        assert!(no_overlap(&e, t), "{steps:?}: {:?}", locks(&e, t));
+        let (src, samples) = placed_take(&e, t);
+        assert_eq!(e.session().source(src).map(|s| s.name.as_str()), Some("Take_01"), "{steps:?}: the take plays its own file");
+        assert_eq!(samples.len(), 24_000, "{steps:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+/// Save As to another folder copies the take's file there; the held take follows it and is placed from the
+/// copy, with the same audio.
+#[test]
+fn a_held_take_is_placed_after_save_as_to_another_folder() {
+    let (mut e, t, dir, id) = held_take_in_folder("save-as");
+    let audio = soundcraft_mix::whole(e.session().pool.get(id).unwrap()).unwrap().buffer.channels[0].clone();
+    let other = dir.with_file_name(format!("{}-copy", dir.file_name().unwrap().to_str().unwrap()));
+    let _ = std::fs::remove_dir_all(&other);
+    soundcraft_engine::io::save_session(&mut e, other.join("s.scraft").to_str().unwrap()).unwrap();
+    let file = e.session().source(id).map(|s| other.join(&s.path)).unwrap();
+    assert!(file.starts_with(other.join("Audio Files")) && file.is_file(), "Save As copies the take: {}", file.display());
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
+    let (src, samples) = placed_take(&e, t);
+    assert_eq!(src, id, "the take plays its own file");
+    assert_eq!(samples, audio, "with the take's audio");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&other);
+}
+
+/// Place Held Takes that places nothing (every take is left out) changes nothing and adds no undo step.
+#[test]
+fn placing_held_takes_that_places_nothing_adds_no_undo_step() {
+    let (mut e, t, dir, _) = held_take_in_folder("nothing");
+    e.session_mut().sources.retain(|s| s.name != "Take_01");
+    let before = locks(&e, t);
+    let steps = e.undo_history().len();
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(0), Some(1)), "{placed}");
+    assert_eq!(locks(&e, t), before);
+    assert_eq!(e.undo_history().len(), steps, "no undo step: {:?}", e.undo_history());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A held take stays placeable through the other ways a session is written and read: an autosave or a
+/// Save Session Copy In leaves the open session's names as they were, and the first Save of a session made
+/// after the pass still lets Undo back to steps from before any Save keep the take's file. Opening a session
+/// replaces the one the take was held in, and the take is let go with it.
+#[test]
+fn a_held_take_stays_placeable_through_autosave_a_first_save_and_reopen() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-first-save-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("Audio Files")).unwrap();
+    let take = dir.join("Audio Files").join("Take_01.wav");
+    std::fs::write(&take, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    new_track(&mut e);
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take)], None).is_empty(), "the take is held");
+    let id = e.session().sources.iter().find(|s| s.name == "Take_01").map(|s| s.id).unwrap();
+    soundcraft_engine::io::save_copy(&e, dir.join("autosave").join("s.scraft").to_str().unwrap()).unwrap();
+    soundcraft_engine::io::save_session_copy(&e, dir.join("copy").join("s.scraft").to_str().unwrap()).unwrap();
+    let path = dir.join("s.scraft");
+    soundcraft_engine::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+    assert_eq!(e.session().source(id).map(|s| s.path.as_str()), Some("Audio Files/Take_01.wav"));
+    for step in ["undo the step before the pass", "undo the lock"] {
+        assert!(e.undo(), "{step}");
+        assert!(e.session().source(id).is_some() && e.session().pool.get(id).is_some(), "{step}: the file stays, with its audio");
+    }
+    assert!(e.redo() && e.redo());
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
+    assert_eq!(placed_take(&e, t).0, id, "the take plays its own file");
+    // A pass held in another session, then a session opened from disk: nothing held is carried over.
+    let (mut e2, _, dir2, _) = held_take_in_folder("reopen");
+    soundcraft_engine::io::save_session(&mut e2, dir2.join("s.scraft").to_str().unwrap()).unwrap();
+    soundcraft_engine::io::open_session(&mut e2, dir2.join("s.scraft")).unwrap();
+    assert!(e2.locked_takes.held.is_empty(), "the reopened session holds no take");
+    assert!(e2.execute("transport.place_held_takes", &json!({})).is_err(), "nothing to place");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::remove_dir_all(&dir2);
+}

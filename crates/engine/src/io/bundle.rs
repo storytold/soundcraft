@@ -43,7 +43,10 @@ pub(super) fn save_session_bundle(e: &mut Engine, path: &str) -> Result<usize> {
     let file = format!("{}.{BUNDLE_EXTENSION}", sanitize_name(&fresh.name));
     write_file(&file, &bytes)?;
     let written = fresh.sources.iter().filter(|x| fresh.pool.get(x.id).is_some()).count();
-    *e.session_mut() = fresh;
+    let before = std::mem::replace(e.session_mut(), fresh);
+    let mut held = std::mem::take(&mut e.locked_takes);
+    held.follow_save(&before, e.session());
+    e.locked_takes = held;
     e.path = Some(file);
     e.mark_clean();
     Ok(written)

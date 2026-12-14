@@ -9,6 +9,7 @@
 use super::{Clip, Engine, Range, Samples, Session, TrackId};
 use crate::edit;
 use soundcraft_model::{ClipContent, ClipId, SourceId};
+use std::path::{Path, PathBuf};
 
 /// What a record pass does with an audio take that would change an edit-locked clip: the
 /// `over_edit_locked` of `transport.record`. A MIDI take does not ask: it is recorded into the clip.
@@ -67,9 +68,11 @@ pub struct HeldTake {
     /// together or not at all.
     pub take: usize,
     pub clip: Clip,
-    /// The path of the clip's file, for an audio take: which file the clip's source id names. Undo
-    /// and Redo can bring back another file under that id, and then the take's file is kept under a
-    /// new one ([`LockedTakes::keep_files`]).
+    /// The clip's file, for an audio take, in full (a path the session names inside its folder is
+    /// taken there): which file the clip's source id names. Save names it anew (inside the session
+    /// folder, or a copy in another one for Save As), and the take follows ([`LockedTakes::follow_save`]).
+    /// Undo and Redo can bring back another file under that id, and then the take's file is kept under
+    /// a new one ([`LockedTakes::keep_files`]).
     pub file: Option<String>,
     pub locked: Vec<String>,
 }
@@ -133,13 +136,16 @@ impl LockedTakes {
         let mut moved: Vec<(SourceId, SourceId)> = Vec::new();
         for h in &mut self.held {
             let (Some(id), Some(path)) = (h.clip.source(), h.file.as_deref()) else { continue };
-            if after.source(id).is_some_and(|src| src.path == path) {
+            if names_file(after, id, path) {
                 continue;
             }
-            let Some(src) = before.source(id).filter(|src| src.path == path) else { continue };
+            let Some(src) = before.source(id).filter(|_| names_file(before, id, path)) else { continue };
             let to = match moved.iter().find(|m| m.0 == id) {
                 Some(m) => m.1,
                 None => {
+                    // `after` may name files from another folder, or from none (a step before the
+                    // first Save): the file put back is named in full unless it is found the same.
+                    let file = if is_file(after, &src.path, path) { src.path.clone() } else { path.to_string() };
                     let s = std::sync::Arc::make_mut(after);
                     let to = if s.source(id).is_none() {
                         s.next_id = s.next_id.max(id.0.saturating_add(1));
@@ -147,7 +153,7 @@ impl LockedTakes {
                     } else {
                         SourceId(s.alloc())
                     };
-                    s.sources.push(soundcraft_model::Source { id: to, ..src.clone() });
+                    s.sources.push(soundcraft_model::Source { id: to, path: file, ..src.clone() });
                     if let Some(audio) = before.pool.get(id) {
                         s.pool.insert(to, std::sync::Arc::clone(audio));
                     }
@@ -160,6 +166,40 @@ impl LockedTakes {
             }
         }
     }
+
+    /// Save replaced `before` with `after`, which names the files anew: inside the session folder,
+    /// or copies in another folder for Save As. A held take whose id named its file in `before`
+    /// follows that id to the file `after` names.
+    pub(crate) fn follow_save(&mut self, before: &Session, after: &Session) {
+        for h in &mut self.held {
+            let (Some(id), Some(file)) = (h.clip.source(), h.file.as_mut()) else { continue };
+            if names_file(before, id, file)
+                && let Some(src) = after.source(id)
+            {
+                *file = file_at(after, &src.path).to_string_lossy().into_owned();
+            }
+        }
+    }
+}
+
+/// Where `path`, as `s` names a file, is: a path relative to the session (what Save writes) is
+/// inside the session's folder.
+fn file_at(s: &Session, path: &str) -> PathBuf {
+    match &s.folder {
+        Some(dir) if Path::new(path).is_relative() => dir.join(path),
+        _ => PathBuf::from(path),
+    }
+}
+
+/// Whether `path`, as `s` names a file, is `file` (a held take's, [`HeldTake::file`]), however
+/// the session names it.
+fn is_file(s: &Session, path: &str, file: &str) -> bool {
+    path == file || super::same_path(&file_at(s, path), Path::new(file))
+}
+
+/// Whether source `id` of `s` names `file`.
+fn names_file(s: &Session, id: SourceId, file: &str) -> bool {
+    s.source(id).is_some_and(|src| is_file(s, &src.path, file))
 }
 
 impl HeldTake {
@@ -217,7 +257,7 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
             s.track(track).map_or((0, String::new()), |t| (t.active_playlist, t.playlist().map_or_else(String::new, |p| p.name.clone())));
         let take = locks.report.held.last().map_or(0, |h| h.take + 1);
         let held = clips.into_iter().map(|clip| HeldTake {
-            file: clip.source().and_then(|id| s.source(id)).map(|src| src.path.clone()),
+            file: clip.source().and_then(|id| s.source(id)).map(|src| file_at(s, &src.path).to_string_lossy().into_owned()),
             track,
             playlist: Some(playlist),
             before_deletes: Vec::new(),
@@ -247,7 +287,7 @@ fn destination(s: &Session, h: &HeldTake) -> Option<usize> {
     let playlist = h.playlist?;
     let t = s.track(h.track)?;
     let named = t.playlists.get(playlist).is_some_and(|p| p.name == h.playlist_name);
-    let file = h.clip.source().is_none_or(|id| s.source(id).is_some_and(|src| h.file.as_deref().is_none_or(|path| src.path == path)));
+    let file = h.clip.source().is_none_or(|id| h.file.as_deref().map_or(s.source(id).is_some(), |path| names_file(s, id, path)));
     (named && file).then_some(playlist)
 }
 
@@ -281,16 +321,23 @@ pub struct PlacedHeldTakes {
 /// Place the takes held by the last record pass, each on the playlist it was recorded on, cutting
 /// the edit-locked clips they cover (the pieces stay edit-locked). A take is placed whole: one of
 /// whose clips has lost its track, its playlist or its file is left out, all its clips with it.
-/// The takes are no longer held afterwards.
+/// The takes are no longer held afterwards. When every take is left out, the session is not
+/// touched, so the command makes no undo step.
 pub fn place_held_takes(e: &mut Engine) -> PlacedHeldTakes {
     let held = std::mem::take(&mut e.locked_takes.held);
     let mut out = PlacedHeldTakes::default();
-    let s = e.session_mut();
+    let mut placeable = Vec::new();
     for take in held.chunk_by(|a, b| (a.take, a.track) == (b.take, b.track)) {
-        let Some(playlists) = take.iter().map(|h| destination(s, h)).collect::<Option<Vec<usize>>>() else {
-            out.left_out += 1;
-            continue;
-        };
+        match take.iter().map(|h| destination(e.session(), h)).collect::<Option<Vec<usize>>>() {
+            Some(playlists) => placeable.push((take, playlists)),
+            None => out.left_out += 1,
+        }
+    }
+    if placeable.is_empty() {
+        return out;
+    }
+    let s = e.session_mut();
+    for (take, playlists) in placeable {
         for (h, playlist) in take.iter().zip(playlists) {
             let mut clip = h.clip.clone();
             clip.id = s.new_clip_id();
