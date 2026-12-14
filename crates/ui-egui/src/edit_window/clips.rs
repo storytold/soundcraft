@@ -85,7 +85,7 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
     }
     // The Session's own Grid origin: Timecode lines count from the session's timecode start.
     let origin = if grid.scale() == GridScale::Timecode { s.timecode_start } else { 0 };
-    let lines = |g: GridValue| match g {
+    let lines_up_to = |g: GridValue, max: usize| match g {
         GridValue::FeetFrames(v) => v.lines(view.start, view.end, sr, rate, s.feet_frames_start(), max),
         _ => g
             .lines(view.start.saturating_add(origin), view.end.saturating_add(origin), sr, map, rate, max)
@@ -93,13 +93,17 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
             .map(|at| at.saturating_sub(origin))
             .collect(),
     };
+    let lines = |g: GridValue| lines_up_to(g, max);
     // Dotted and triplet lines restart at each bar, so their gaps are uneven: step through plain values.
     let mut g = match grid {
         GridValue::Note { value, .. } => GridValue::Note { value, dotted: false, triplet: false },
         g => g,
     };
     loop {
-        if wide(g) {
+        // A musical value's step at the view's start can be a short bar before a tempo change while
+        // the lines actually drawn are far enough apart, so when the quick check fails it is judged
+        // by its first two visible lines; any narrow gap still fails the full check below.
+        if wide(g) || (g.scale() == GridScale::BarsBeats && spaced(&lines_up_to(g, 2), spp)) {
             let candidate = lines(g);
             if spaced(&candidate, spp) {
                 return candidate;

@@ -2941,3 +2941,28 @@ fn coarse_bar_grid_measures_real_gaps_across_a_tempo_change() {
     assert!(lines.windows(2).all(|p| (p[1] - p[0]) as f64 / spp > super::clips::GRID_MIN_PX), "{lines:?}");
     assert_eq!(&lines[..2], [bar(0), bar(2)], "every 2nd bar is wide enough here, so it is the spacing drawn");
 }
+
+/// The same tempo map with the view starting halfway through the short first bar: the bar's length
+/// at the view's start is under the drawing spacing, but the bar lines actually visible are wide
+/// enough apart, so every bar is drawn from the next one on rather than every 2nd.
+#[test]
+fn coarse_bar_grid_measures_visible_lines_when_scrolled_into_a_short_bar() {
+    let mut s = Session::default();
+    let sr = s.sample_rate;
+    s.tempo.set_tempo(0, 240.0).unwrap();
+    let bar2 = s.tempo.bar_start_tick(s.tempo.first_bar() + 1);
+    s.tempo.set_tempo(bar2, 60.0).unwrap();
+    let spp = sr.as_f64() / 2.4;
+    (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) =
+        (GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: false }, true, spp);
+    let bar = |n: i64| s.tempo.tick_to_samples(s.tempo.bar_start_tick(s.tempo.first_bar() + n), sr);
+    let width = 1600.0;
+    let start = bar(1) / 2;
+    let view = Range::new(start, start + soundcraft_time::to_samples(width * spp));
+    let lines = super::clips::visible_grid(&s, view, width as usize);
+    assert!(lines.windows(2).all(|p| (p[1] - p[0]) as f64 / spp > super::clips::GRID_MIN_PX), "{lines:?}");
+    assert_eq!(&lines[..2], [bar(1), bar(2)], "each visible bar is wide enough apart, so none is skipped");
+    // Starting at zero still rejects the short first bar.
+    let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+    assert_eq!(&super::clips::visible_grid(&s, view, width as usize)[..2], [bar(0), bar(2)]);
+}
