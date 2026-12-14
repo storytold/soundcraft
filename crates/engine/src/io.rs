@@ -120,7 +120,6 @@ mod aaf_output {
         {
             check_acl(target, staged.path())?;
             staged.persist(target).map_err(|e| e.error)?;
-            super::sync_dir(dir);
         }
         #[cfg(windows)]
         {
@@ -1243,7 +1242,7 @@ fn replace_with(tmp: &Path, file: &Path, written: std::io::Result<()>) -> Result
     Ok(())
 }
 
-/// Persist the linked files and, for a new folder, its entry in the parent before publication.
+/// Persist export directory entries, including the parent entry for a newly created directory.
 #[cfg(unix)]
 fn sync_export_dir(dir: &Path, created: bool) -> Result<()> {
     let sync = |path: &Path| {

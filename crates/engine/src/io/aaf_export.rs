@@ -266,5 +266,13 @@ fn write_all(
     }
     let (bytes, changed) = write(&export.document, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
     publish(destination, &bytes)?;
+    // The AAF is visible now. Returning an error here would roll back its linked WAVs.
+    #[cfg(unix)]
+    {
+        let parent = destination.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if let Err(error) = super::sync_export_dir(parent, false) {
+            export.notes.push(format!("AAF written, but its directory could not be synced. A power failure could lose the export ({error})."));
+        }
+    }
     Ok((bytes.len(), changed))
 }
