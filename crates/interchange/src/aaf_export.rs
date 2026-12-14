@@ -6,7 +6,7 @@
 
 use craft_aaf::model::{CClip, CItem, CKind, CMarker, CTrack, CTransition, Composition, Document, Gain, MAX_TIME, Source, units_to_ticks};
 use craft_aaf::time::{FrameRate, Tick};
-use soundcraft_model::{Clip, ClipContent, ClipId, Fade, FadeShape, MarkerKind, Session, SourceId, Track, TrackId, TrackKind};
+use soundcraft_model::{Clip, ClipContent, ClipId, Fade, FadeShape, MarkerKind, Session, SourceAudio, SourceId, Track, TrackId, TrackKind};
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 
@@ -15,7 +15,7 @@ use std::collections::{BTreeMap, HashMap};
 pub enum Media {
     /// One channel of a file in the session's audio pool.
     Pool { source: SourceId, channel: usize },
-    /// A time-stretched clip, rendered for this export by [`Media::render`] when it is written,
+    /// A time-stretched clip, rendered for this export by the caller when it is written,
     /// so building the document holds no rendered audio.
     Stretched {
         source: SourceId,
@@ -27,25 +27,6 @@ pub enum Media {
         stretch: f64,
         frames: usize,
     },
-}
-
-impl Media {
-    /// The samples of a [`Media::Stretched`] item, with the same linear interpolation the mixer
-    /// plays; `None` for pool audio or audio that went offline.
-    pub fn render(&self, session: &Session) -> Option<Vec<f32>> {
-        let Media::Stretched { source, channel, offset, skip, stretch, frames } = *self else { return None };
-        let samples = session.pool.get(source)?.buffer.channels.get(channel)?;
-        let at = |i: i64| usize::try_from(i).ok().and_then(|i| samples.get(i)).copied().unwrap_or(0.0);
-        let rendered = (0..frames)
-            .map(|rel| {
-                let f = offset as f64 + skip.saturating_add(i64::try_from(rel).unwrap_or(i64::MAX)) as f64 / stretch;
-                let x = f.floor();
-                let (a, b) = (at(x as i64), at((x as i64).saturating_add(1)));
-                a + (b - a) * (f - x) as f32
-            })
-            .collect();
-        Some(rendered)
-    }
 }
 
 #[derive(Debug)]
@@ -123,6 +104,7 @@ impl Placed<'_> {
 
 struct Builder<'a> {
     session: &'a Session,
+    source_frames: fn(&SourceAudio) -> usize,
     rate: i64,
     sources: Vec<Source>,
     media: Vec<Media>,
@@ -197,7 +179,7 @@ impl<'a> Builder<'a> {
             self.notes.add("Muted clips were left out", &clip.name);
             return None;
         }
-        let Some(frames) = self.session.pool.get(source).map(|a| i64::try_from(a.frames()).unwrap_or(i64::MAX)) else {
+        let Some(frames) = self.session.pool.get(source).map(|a| i64::try_from((self.source_frames)(a)).unwrap_or(i64::MAX)) else {
             self.notes.add("Clips whose audio is offline were left out", &clip.name);
             return None;
         };
@@ -265,7 +247,7 @@ impl<'a> Builder<'a> {
         let count = audio.buffer.channels.len();
         // The mixer feeds a track channel from the source channel of the same index, wrapping.
         let channel = channel.checked_rem(count)?;
-        let frames = audio.buffer.channels.get(channel)?.len();
+        let frames = (self.source_frames)(audio);
         if p.stretched {
             self.notes.add(
                 "Time-stretched clips were rendered into new audio, exactly the clip's length (no handles) and without the original time stamp",
@@ -398,7 +380,7 @@ impl<'a> Builder<'a> {
         }
     }
 
-    fn markers(&mut self, only: Option<&[TrackId]>) -> Vec<CMarker> {
+    fn markers(&mut self, included: &std::collections::HashSet<TrackId>) -> Vec<CMarker> {
         let session = self.session;
         let mut markers = Vec::new();
         for m in &session.markers {
@@ -415,7 +397,7 @@ impl<'a> Builder<'a> {
             }
             // A track marker belongs to its track: it goes out only with it.
             if let Some(track) = m.track
-                && only.is_some_and(|ids| !ids.contains(&track))
+                && !included.contains(&track)
             {
                 self.notes.add("Track markers of tracks not exported were left out", &m.name);
                 continue;
@@ -464,8 +446,14 @@ fn frame_rate(session: &Session) -> FrameRate {
 /// AAF composition. Refused when a clip or marker lies past what AAF times can hold (about 3.3
 /// days), where the writer would move it.
 pub fn build(session: &Session, only: Option<&[TrackId]>) -> Result<Export, String> {
+    build_with_frames(session, only, SourceAudio::frames)
+}
+
+/// Map disk-backed recordings using their actual duration without loading samples.
+pub fn build_with_frames(session: &Session, only: Option<&[TrackId]>, source_frames: fn(&SourceAudio) -> usize) -> Result<Export, String> {
     let mut b = Builder {
         session,
+        source_frames,
         rate: i64::from(session.sample_rate.hz()).max(1),
         sources: Vec::new(),
         media: Vec::new(),
@@ -476,17 +464,21 @@ pub fn build(session: &Session, only: Option<&[TrackId]>) -> Result<Export, Stri
         clips: 0,
         too_far: Cell::new(false),
     };
+    let mut included = std::collections::HashSet::new();
     let mut tracks = Vec::new();
     for track in session.tracks.iter().filter(|t| only.is_none_or(|ids| ids.contains(&t.id))) {
         match track.kind {
             // Inactive tracks are not heard here, and AAF cannot mark a track inactive.
             TrackKind::Audio if track.inactive => b.notes.add("Inactive tracks were left out", &track.name),
-            TrackKind::Audio => b.track(track, &mut tracks),
+            TrackKind::Audio => {
+                included.insert(track.id);
+                b.track(track, &mut tracks)
+            }
             TrackKind::Midi | TrackKind::Instrument | TrackKind::Video => b.notes.add("MIDI, instrument and video tracks were left out", &track.name),
             TrackKind::Aux | TrackKind::Master | TrackKind::Vca | TrackKind::Folder => {}
         }
     }
-    let markers = b.markers(only);
+    let markers = b.markers(&included);
     let rate = frame_rate(session);
     let (num, den) = session.frame_rate.rational();
     if b.too_far.get() {

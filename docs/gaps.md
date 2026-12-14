@@ -107,8 +107,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   local references before expanding objects.
 - **Done (2026-12-08):** AAF export (`file.export_aaf`) of audio tracks, clips, clip gain, fades,
   crossfades and markers, with mono audio as WAV files beside the AAF or embedded in it. It names
-  what did not carry over. Checked by reading the files back with craft-aaf; not yet opened in
-  another DAW.
+  what did not carry over. Disk-backed audio is read in spans. Encoding needs one complete
+  mono channel at a time, limited to 134,217,728 samples. Embedded PCM is limited to 2 GiB.
+  Checked by reading the files back with craft-aaf. Third-party DAW verification remains open.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
 - Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in

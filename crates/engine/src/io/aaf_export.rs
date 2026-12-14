@@ -7,9 +7,9 @@ use super::{
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, BwfInfo, EncodeFormat, EncodeOptions};
 use serde_json::{Value, json};
-use soundcraft_interchange::aaf_export::{Export, Media, build, write};
+use soundcraft_interchange::aaf_export::{Export, Media, build_with_frames, write};
+use soundcraft_mix::{source_frames, source_span, streamed};
 use soundcraft_model::{BitDepthSetting, Session, TrackId};
-use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 /// The most audio an AAF holds inside itself: it is assembled in memory.
@@ -37,15 +37,52 @@ fn bits_param(session: &Session, p: &Value, notes: &mut Vec<String>) -> Result<u
     }
 }
 
-fn samples<'a>(session: &'a Session, media: &Media) -> Result<Cow<'a, [f32]>> {
-    let gone = || bad("the audio to export is no longer loaded");
-    match media {
-        // On wasm32 a `Vec<f32>` holds at most `isize::MAX` bytes: refuse instead of aborting.
-        Media::Stretched { frames, .. } if *frames > isize::MAX as usize / std::mem::size_of::<f32>() => {
-            Err(bad("a stretched clip is too long to render on this platform: export it unstretched"))
+// The encoder builds a complete mono WAV. Bound that allocation even for very long
+// disk recordings and extreme stretches. Only the current channel is materialized.
+const MAX_CHANNEL_FRAMES: usize = (512 << 20) / std::mem::size_of::<f32>();
+
+fn samples(session: &Session, media: &Media) -> Result<Vec<f32>> {
+    let (Media::Pool { source, channel } | Media::Stretched { source, channel, .. }) = *media;
+    let audio = session.pool.get(source).ok_or_else(|| bad("the audio to export is no longer loaded"))?;
+    let length = source_frames(audio);
+    let resident = audio.channel(channel).ok_or_else(|| bad("missing audio channel"))?;
+    let on_disk = streamed(audio).is_some();
+    let mut block = Vec::new();
+    let mut start = 0;
+    // Read forward in bounded spans. A short read inside the known recording is
+    // an error, while interpolation beyond its end uses silence like playback.
+    let mut at = |i: i64| -> Result<f32> {
+        let Ok(i) = usize::try_from(i) else { return Ok(0.0) };
+        if i >= length {
+            return Ok(0.0);
         }
-        Media::Stretched { .. } => media.render(session).map(Cow::Owned).ok_or_else(gone),
-        Media::Pool { source, channel } => session.pool.get(*source).and_then(|a| a.channel(*channel)).map(Cow::Borrowed).ok_or_else(gone),
+        if !on_disk {
+            return resident.get(i).copied().ok_or_else(|| bad("incomplete audio channel"));
+        }
+        if i < start || i - start >= block.len() {
+            // Keep one frame of overlap for fractional positions across a block boundary.
+            start = i.saturating_sub(1);
+            let size = (length - start).min(16_384);
+            block = source_span(audio, start, size)
+                .map_err(bad)?
+                .into_iter()
+                .nth(channel)
+                .filter(|b| b.len() == size)
+                .ok_or_else(|| bad("incomplete audio recording"))?;
+        }
+        Ok(block[i - start])
+    };
+    match *media {
+        Media::Pool { .. } if !on_disk => Ok(resident.to_vec()),
+        Media::Pool { .. } => (0..length).map(|i| at(i as i64)).collect(),
+        Media::Stretched { offset, skip, stretch, frames, .. } => (0..frames)
+            .map(|rel| {
+                let f = offset as f64 + skip.saturating_add(rel as i64) as f64 / stretch;
+                let x = f.floor();
+                let (a, b) = (at(x as i64)?, at((x as i64).saturating_add(1))?);
+                Ok(a + (b - a) * (f - x) as f32)
+            })
+            .collect(),
     }
 }
 
@@ -53,12 +90,14 @@ fn samples<'a>(session: &'a Session, media: &Media) -> Result<Cow<'a, [f32]>> {
 fn frames(session: &Session, media: &Media) -> usize {
     match media {
         Media::Stretched { frames, .. } => *frames,
-        Media::Pool { source, channel } => session.pool.get(*source).and_then(|a| a.channel(*channel)).map_or(0, <[f32]>::len),
+        Media::Pool { source, .. } => session.pool.get(*source).map_or(0, |a| source_frames(a)),
     }
 }
 
-fn wav(session: &Session, media: &Media, bits: u16) -> Result<Vec<u8>> {
-    let buffer = AudioBuffer { sample_rate: session.sample_rate.hz(), channels: vec![samples(session, media)?.into_owned()] };
+fn wav(session: &Session, media: &Media, bits: u16, clipped: &mut bool) -> Result<Vec<u8>> {
+    let samples = samples(session, media)?;
+    *clipped |= samples.iter().any(|x| x.abs() > 1.0);
+    let buffer = AudioBuffer { sample_rate: session.sample_rate.hz(), channels: vec![samples] };
     // No dither: audio already at this depth keeps its bits.
     let mut options = EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(if bits == 16 { BitDepth::Int16 } else { BitDepth::Int24 });
     // A pool file keeps its recording's time stamp, which editors use to find alternate takes.
@@ -98,7 +137,7 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
         },
     };
     let session = e.session();
-    let mut export = build(session, only).map_err(bad)?;
+    let mut export = build_with_frames(session, only, source_frames).map_err(bad)?;
     if export.clips == 0 && export.markers == 0 {
         // Say why: every clip may have been left out (muted, offline, inactive track).
         let why = if export.notes.is_empty() { String::new() } else { format!(" ({})", export.notes.join("; ")) };
@@ -113,14 +152,9 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
     if embedded && total > MAX_EMBEDDED_BYTES {
         return Err(bad("too much audio to embed in one AAF: export with audio files instead"));
     }
-    let mut clipped = false;
-    for media in &export.media {
-        clipped |= samples(session, media)?.iter().any(|x| x.abs() > 1.0);
+    if export.media.iter().any(|media| frames(session, media) > MAX_CHANNEL_FRAMES) {
+        return Err(bad("an audio channel is too long to encode in memory: split the recording before exporting"));
     }
-    if clipped {
-        export.notes.push("Audio above full scale was clipped to fit integer samples".into());
-    }
-
     let mut written = Written::default();
     let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(false);
     let result = write_all(session, path, bits, embedded, replace, &mut export, &mut written);
@@ -167,9 +201,10 @@ fn write_all(
     export: &mut Export,
     written: &mut Written,
 ) -> Result<(usize, Vec<String>)> {
+    let mut clipped = false;
     if embedded {
         for (source, media) in export.document.sources.iter_mut().zip(&export.media) {
-            let file = wav(session, media, bits)?;
+            let file = wav(session, media, bits, &mut clipped)?;
             source.embedded = Some(pcm(&file).ok_or_else(|| bad("could not encode the audio"))?.to_vec());
         }
     } else if !export.media.is_empty() {
@@ -190,7 +225,7 @@ fn write_all(
         }
         let mut names = ClipNames::default();
         for (source, media) in export.document.sources.iter_mut().zip(&export.media) {
-            let bytes = wav(session, media, bits)?;
+            let bytes = wav(session, media, bits, &mut clipped)?;
             let (mut file, created) = create_clip_file(&dir, &sanitize_name(&source.name), &mut names)?;
             written.files.push(created.clone());
             std::io::Write::write_all(&mut file, &bytes).map_err(|e| bad(format!("{}: {e}", created.display())))?;
@@ -198,6 +233,9 @@ fn write_all(
             // Relative to the AAF, so the two can be moved together.
             source.path = Some(format!("{folder}/{name}"));
         }
+    }
+    if clipped {
+        export.notes.push("Audio above full scale was clipped to fit integer samples".into());
     }
     let (bytes, changed) = write(&export.document, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
     // Without `replace`, a file that appeared while the audio was written is left alone.

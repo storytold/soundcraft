@@ -38,6 +38,9 @@ fn engine(format: ChannelFormat, clips: &[(i64, i64, i64)]) -> Engine {
         frames: FRAMES as u64,
         sample_rate: RATE as u32,
         format: FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: true,
     });
@@ -205,6 +208,9 @@ fn markers_and_a_chosen_track_are_exported() {
     assert!(at.contains(&("Verse", 3_200)), "{at:?}");
     assert!(!at.iter().any(|(name, _)| *name == "Other's cue"), "{at:?}");
     assert!(notes(&reply).contains("rounded to the nearest timecode frame: Drop"), "{reply}");
+    e.session_mut().tracks.iter_mut().find(|t| t.id == other).unwrap().inactive = true;
+    let (_, doc) = export(&mut e, &dir.join("inactive.aaf"), json!({}));
+    assert!(!doc.compositions[0].markers.iter().any(|m| m.name == "Other's cue"));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -277,6 +283,13 @@ fn what_aaf_cannot_place_or_name_is_refused() {
     let too_far = e.execute("file.export_aaf", &json!({"path": dir.join("f.aaf")}));
     assert!(too_far.is_err(), "{too_far:?}");
     assert!(!dir.join("f.aaf").exists());
+    let clip = &mut clips_of(&mut e)[0];
+    clip.start = 0;
+    clip.stretch = 10_000.0;
+    clip.length = 200_000_000;
+    let too_long = e.execute("file.export_aaf", &json!({"path":dir.join("long.aaf")})).unwrap_err();
+    assert!(too_long.to_string().contains("too long to encode"), "{too_long}");
+    assert!(!dir.join("long Audio Files").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -356,5 +369,71 @@ fn a_failed_export_takes_its_new_audio_folder_away() {
     let failed = e.execute("file.export_aaf", &json!({"path": path, "replace": true}));
     assert!(failed.is_err(), "{failed:?}");
     assert!(!dir.join("x Audio Files").exists());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn streamed_stereo_matches_resident_audio_in_linked_and_embedded_exports() {
+    use craft_audio::{BitDepth, EncodeFormat, EncodeOptions};
+    let dir = scratch("stream");
+    let path = dir.join("source.wav");
+    let mut e = engine(ChannelFormat::Stereo, &[(0, 4000, 300), (5000, 3000, 16000)]);
+    clips_of(&mut e)[1].stretch = 2.0;
+    let project = dir.join("edit.scraft");
+    e.execute("session.save", &json!({"path":project})).unwrap();
+    let mut e = Engine::default();
+    e.execute("session.open", &json!({"path":project})).unwrap();
+    let id = e.session().sources[0].id;
+    let options = EncodeOptions::new(EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
+    std::fs::write(&path, craft_audio::encode(&e.session().pool.get(id).unwrap().buffer, &options).unwrap()).unwrap();
+    let (_, expected) = export(&mut e, &dir.join("expected.aaf"), json!({"audio":"embedded","bit_depth":24}));
+    let stream = soundcraft_mix::open_streamed(&path, RATE as u32, 0).unwrap().unwrap();
+    assert!(soundcraft_mix::streamed(&stream).is_some());
+    e.session_mut().pool.insert(id, stream);
+    for mode in ["files", "embedded"] {
+        let (_, doc) = export(&mut e, &dir.join(format!("{mode}.aaf")), json!({"audio":mode,"bit_depth":24}));
+        assert_eq!(doc.sources.len(), 4);
+        for channel in 0..2 {
+            assert_eq!(positions(&doc, channel), positions(&expected, channel));
+        }
+        for (source, reference) in doc.sources.iter().zip(&expected.sources) {
+            let pcm = reference.embedded.as_ref().unwrap();
+            if mode == "embedded" {
+                assert_eq!(source.embedded.as_ref().unwrap(), pcm);
+            } else {
+                let bytes = std::fs::read(dir.join(source.path.as_ref().unwrap())).unwrap();
+                let (_, wav) = craft_audio::decode(&bytes, Some("wav")).unwrap();
+                assert_eq!(wav.channels[0].len() * 3, pcm.len());
+                for (sample, b) in wav.channels[0].iter().zip(pcm.as_chunks::<3>().0) {
+                    let want = (i32::from_le_bytes([0, b[0], b[1], b[2]]) >> 8) as f32 / 8_388_608.0;
+                    assert!((sample - want).abs() < 1e-6);
+                }
+            }
+        }
+    }
+    drop(e);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn a_failed_stream_read_rolls_back_the_export() {
+    let dir = scratch("stream-error");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1000, 0)]);
+    let id = e.session().sources[0].id;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let offline = Arc::new(AtomicBool::new(false));
+    let flag = offline.clone();
+    let stream = soundcraft_mix::open_streamed_mono(&dir.join("missing.wav"), RATE as u32, FRAMES as u64, move |_, len| {
+        if flag.load(Ordering::Relaxed) { Err("recording unavailable".into()) } else { Ok(vec![0.5; len]) }
+    })
+    .unwrap();
+    offline.store(true, Ordering::Relaxed);
+    e.session_mut().pool.insert(id, stream);
+    let target = dir.join("old.aaf");
+    std::fs::write(&target, b"keep").unwrap();
+    let err = e.execute("file.export_aaf", &json!({"path":target,"audio":"files","replace":true})).unwrap_err();
+    assert!(err.to_string().contains("recording unavailable"), "{err}");
+    assert_eq!(std::fs::read(target).unwrap(), b"keep");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
