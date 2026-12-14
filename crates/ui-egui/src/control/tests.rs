@@ -532,6 +532,34 @@ fn a_timed_out_scripted_key_does_not_run_and_the_next_key_works() {
     assert_eq!(a.engine.undo_history().len(), depth - 1, "a completed key still undoes exactly once");
 }
 
+/// A scripted key whose press was delivered but whose release had not run when it timed out must
+/// not leave the key or its modifier held.
+#[test]
+fn a_key_timed_out_between_its_press_and_release_leaves_nothing_held() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let (req, _reply) = ControlRequest::new("ui.key", json!({"key": "a", "shift": true}));
+    assert!(handle(&mut a, &ctx, &req).is_none());
+    // One pass delivers the press; the release is the request's next step.
+    let mut pressed = false;
+    for _ in 0..8 {
+        let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+        if ctx.input(|i| i.keys_down.contains(&egui::Key::A)) {
+            pressed = true;
+            break;
+        }
+    }
+    assert!(pressed, "the press reached a pass before the release");
+    a.advance_test_clock(Duration::from_secs(16));
+    for _ in 0..4 {
+        let _ = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    }
+    assert!(!gesture_pending(&a));
+    assert!(ctx.input(|i| !i.keys_down.contains(&egui::Key::A) && !i.modifiers.shift), "the expired key and its modifier are released");
+}
+
 /// The framework takes Escape out of egui's event list; the key is still acknowledged.
 #[test]
 fn a_scripted_escape_is_acknowledged() {

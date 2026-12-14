@@ -2,6 +2,23 @@
 /// AI-assisted, not native-reviewed.
 pub(super) fn translate(source: &str) -> Option<&'static str> {
     Some(match source {
+        "AAF with embedded audio" => "AAF s vloženým zvukem",
+        "Type: AAF • external PCM WAV" => "Typ: AAF • externí PCM WAV",
+        "Cannot import: {}" => "Nelze importovat: {}",
+        "{tracks} new tracks • {sources} audio sources" => "Nových stop: {tracks} • zvukových zdrojů: {sources}",
+        "Multichannel" => "Vícekanálová",
+        "Unspecified" => "Neurčená",
+        "Copy full sources when saving" => "Při ukládání kopírovat celé zdroje",
+        "Clips retain all available audio before and after each edit." => "Klipy si ponechají veškerý dostupný zvuk před každým střihem i za ním.",
+        "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => {
+            "Přenáší se statické zesílení klipů a délky přechodů. Efekty a přibližné převody najdete ve varováních importu."
+        }
+        "Expanded folder. Clips are shown on their tracks." => "Rozbalená složka. Klipy jsou zobrazeny ve svých stopách.",
+        "Collapsed folder. No clips on the active playlists." => "Sbalená složka. V aktivních playlistech nejsou žádné klipy.",
+        "Collapsed folder. No clips in view." => "Sbalená složka. V zobrazení nejsou žádné klipy.",
+        "From {start} to {end}." => "Od {start} do {end}.",
+        "Collapsed folder. Clips play at these times. {times}" => "Sbalená složka. Klipy se přehrávají v těchto úsecích. {times}",
+        "{name} clip preview" => "{name}, náhled klipů",
         "+ Marker" => "+ Značka",
         "+ Selection" => "+ Výběr",
         "+" => "+",
@@ -329,6 +346,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "No engine" => "Žádný engine",
         "default buffer" => "výchozí buffer",
+        "Device default ({} samples)" => "výchozí buffer zařízení ({} vzorků)",
         "Bus name: {name}" => "Název sběrnice: {name}",
         "Model" => "Model",
         "Version" => "Verze",
@@ -600,6 +618,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Machine Track Arming" => "Příprava stop zařízení k nahrávání",
         "Machine Track Arming Profiles..." => "Profily přípravy stop zařízení k nahrávání…",
         "Main Counter" => "Hlavní počítadlo",
+        "Make Active" => "Aktivovat",
         "Make Inactive" => "Deaktivovat",
         "Marker Controls" => "Ovládání značek",
         "Marker Displays" => "Zobrazení značek",
@@ -775,6 +794,14 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Strip Silence" => "Odstranit ticho",
         "Sync Point" => "Synchronizační bod",
         "Synchronization" => "Synchronizace",
+        "AI Agents" => "AI agenti",
+        "Let AI agents use this window" => "Povolit AI agentům používat toto okno",
+        "These settings are saved as you change them; Cancel doesn't undo them." => {
+            "Tato nastavení se ukládají při každé změně; tlačítko Zrušit je nevrátí zpět."
+        }
+        "Browse… isn't available on this page yet: type the folder's path." => {
+            "Tlačítko Procházet… na této stránce zatím není k dispozici: zadejte cestu ke složce."
+        }
         "System Usage" => "Využití systému",
         "TCE Edit to Timeline Selection" => "Časově přizpůsobit výběr pro úpravy výběru na časové ose",
         "Tab to Transient" => "Tabulátorem na transient",
@@ -994,6 +1021,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Instrument for {}" => "Nástroj pro {}",
         "Insert {} for {}" => "Insert {} pro {}",
         "Group for {}" => "Skupina pro {}",
+        "{} folder" => "{} (složka)",
+        "{} folder: {}" => "{} (složka): {}",
         "In 1-{}" => "Vstup 1–{}",
         "Send {} for {}" => "Odeslání {} pro {}",
         "Send {} · {}" => "Odeslání {} · {}",
@@ -1060,6 +1089,23 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Deselect All" => "Zrušit celý výběr",
         "Duplicate Playlist" => "Duplikovat playlist",
         "Edit Memory Location" => "Upravit paměťovou pozici",
+        "Marker" => "Značka",
+        "Color" => "Barva",
+        "No color" => "Bez barvy",
+        "Original color" => "Původní barva",
+        "Ruler" => "Pravítko",
+        "Red" => "Červená",
+        "Orange" => "Oranžová",
+        "Yellow" => "Žlutá",
+        "Green" => "Zelená",
+        "Teal" => "Modrozelená",
+        "Blue" => "Modrá",
+        "Purple" => "Fialová",
+        "Pink" => "Růžová",
+        "Another memory location already has this number." => "Toto číslo už má jiná paměťová pozice.",
+        "The start is not a position." => "Začátek není platná pozice.",
+        "The end is not a position." => "Konec není platná pozice.",
+        "The end is before the start." => "Konec je před začátkem.",
         "Edit Mode" => "Režim úprav",
         "Edit Note" => "Upravit notu",
         "Edit Tool" => "Nástroj úprav",
