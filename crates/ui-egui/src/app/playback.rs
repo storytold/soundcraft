@@ -323,9 +323,11 @@ impl SoundApp {
     ///
     /// How writing ends: a lane let go of in Touch returns to the curve it had before the pass over
     /// [`TOUCH_RETURN`]; at Stop a Touch or Latch lane steps straight back to that curve just after
-    /// the stop point; a Write track switches to Latch. At a loop wrap each Touch or Latch lane ends
-    /// with that step at the loop end and the next round writes only where it is touched again (a
-    /// fader still held over the wrap counts once it is let go and grabbed again).
+    /// the stop point (a glide back still running is cut there too); a Write track switches to
+    /// Latch. At a loop wrap each Touch or Latch lane ends with that step at the loop end and the
+    /// next round writes only where it is touched again (a fader still held over the wrap counts
+    /// once it is let go and grabbed again). Before its first written point a lane keeps the curve,
+    /// or for a lane with no points the level, it had before the pass.
     pub(crate) fn write_automation(&mut self) {
         use soundcraft_model::AutomationMode as M;
         let playing = self.is_playing();
@@ -335,7 +337,7 @@ impl SoundApp {
         if !self.pointer_down {
             self.write_pass.held_over_wrap = false;
         }
-        if !playing && self.touched.is_empty() && self.touched_sends.is_empty() {
+        if !playing && self.touched.is_empty() && self.touched_sends.is_empty() && !self.write_pass.wrote {
             self.last_write_at = i64::MIN;
             self.write_pass = crate::WritePass::default();
             return;
@@ -354,6 +356,7 @@ impl SoundApp {
             from = i64::MIN;
         }
         let points = self.pass_points();
+        self.write_pass.wrote |= !points.is_empty();
         if playing {
             self.release_lanes(&points, pos, from);
         }
@@ -363,7 +366,15 @@ impl SoundApp {
             self.put_point(*t, param, pos, *v, since);
         }
         if !playing {
-            self.finish_pass(&points, pos);
+            self.finish_pass(&points, pos, from);
+        }
+    }
+
+    /// The pointer is up: a gesture's undo merge ends, unless a running automation pass has
+    /// written, which keeps itself and what is dragged during it one step until Stop.
+    pub(crate) fn end_idle_merge(&mut self) {
+        if !self.wants_keyboard && self.touched.is_empty() && self.touched_sends.is_empty() && !self.write_pass.wrote {
+            self.engine.end_merge();
         }
     }
 
@@ -418,19 +429,24 @@ impl SoundApp {
         points
     }
 
-    /// Starts writing a lane at `at`: keeps the curve it has now, to step or glide back to, and pins
-    /// that curve just before `at`, so what plays before the first written point stays as it was.
-    /// Returns whether the lane starts here.
+    /// Starts writing a lane at `at`: keeps the curve it has now (or, grabbed again after a Touch
+    /// release this round, the one it had before that), to step or glide back to, and pins that
+    /// curve just before `at`, so what plays before the first written point stays as it was. A lane
+    /// with no points is pinned at the level it played. Returns whether the lane starts here.
     fn begin_lane(&mut self, t: TrackId, param: &str, at: Samples) -> bool {
         let key = (t, param.to_string());
         if self.write_pass.writing.contains_key(&key) {
             return false;
         }
         let Some(p) = soundcraft_model::AutoParam::parse(param) else { return false };
-        let lane = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(p));
-        let pinned = !lane.points.is_empty() && at > 0;
+        let lane = match self.write_pass.returning.iter().position(|r| r.0 == key) {
+            Some(i) => self.write_pass.returning.remove(i).1,
+            None => self.engine.session().track(t).and_then(|tr| tr.lane(&p)).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(p)),
+        };
         self.write_pass.writing.insert(key, lane);
-        if pinned && let Some(curve) = self.curve_before(t, param, at - 1) {
+        if at > 0
+            && let Some(curve) = self.curve_before(t, param, at - 1)
+        {
             self.put_point(t, param, at - 1, curve, i64::MIN);
         }
         true
@@ -474,6 +490,45 @@ impl SoundApp {
                 self.put_point(t, &param, pos, held, from);
                 self.put_point(t, &param, back, curve, pos);
             }
+            let key = (t, param);
+            if let Some(lane) = self.write_pass.writing.remove(&key) {
+                self.write_pass.returning.push((key, lane, back));
+            }
+        }
+    }
+
+    /// Stop or the loop end at `step` cuts the Touch glides still running there: each holds the
+    /// value it reached on the sample before `step` and steps back to the curve from before the
+    /// pass at `step`, with that curve's points restored up to where the glide would have ended.
+    fn cut_glides(&mut self, step: Samples) {
+        let last = step.saturating_sub(1);
+        for ((t, param), lane, back) in std::mem::take(&mut self.write_pass.returning) {
+            let Some(p) = soundcraft_model::AutoParam::parse(&param).filter(|_| back >= step) else { continue };
+            let Some(level) = self.write_pass.levels.get(&(t, param.clone())).copied().or_else(|| self.level_now(t, &param)) else { continue };
+            let reached = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).map_or(level, |l| l.value_at(last, level));
+            let clear = serde_json::json!({"track": t.0, "param": param, "start": step, "end": back.saturating_add(1)});
+            let _ = self.engine.execute_merged("automation.clear", &clear, PASS);
+            self.put_point(t, &param, last, reached, i64::MIN);
+            self.put_point(t, &param, step, lane.value_at(step, level), i64::MIN);
+            for pt in lane.points.iter().filter(|pt| pt.at > step && pt.at <= back) {
+                self.put_point(t, &param, pt.at, pt.value, i64::MIN);
+            }
+        }
+    }
+
+    /// Stop at `pos`: a lane let go of since the last write (still being written, but no longer
+    /// touched) holds its value to `pos`, from `from`, so it then steps back like a Latch lane.
+    fn release_at_stop(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
+        let released: Vec<(TrackId, String)> =
+            self.write_pass.writing.keys().filter(|(t, param)| !points.iter().any(|p| p.0 == *t && p.1 == *param)).cloned().collect();
+        let after = pos.saturating_add(1);
+        for (t, param) in released {
+            if let Some(held) = self.level_now(t, &param) {
+                self.put_point(t, &param, pos, held, from);
+            }
+            if let Some(curve) = self.curve_before(t, &param, after) {
+                self.put_point(t, &param, after, curve, i64::MIN);
+            }
             self.write_pass.writing.remove(&(t, param));
         }
     }
@@ -484,6 +539,7 @@ impl SoundApp {
     fn end_round(&mut self, end: Samples, from: Samples) {
         use soundcraft_model::AutomationMode as M;
         let mode = |s: &soundcraft_model::Session, t: TrackId| s.track(t).map(|tr| tr.mixer.automation_mode);
+        self.cut_glides(end);
         let keys: Vec<(TrackId, String)> = self.write_pass.writing.keys().cloned().collect();
         for (t, param) in keys {
             if let Some(held) = self.level_now(t, &param) {
@@ -504,10 +560,13 @@ impl SoundApp {
     }
 
     /// Stop ended the pass at `pos`: Touch and Latch lanes step back to the curve they had just
-    /// after it, and Write tracks switch to Latch so the next pass doesn't write over everything.
-    fn finish_pass(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples) {
+    /// after it (a lane let go of since the last write too, and a Touch glide still running is cut
+    /// there), and Write tracks switch to Latch so the next pass doesn't write over everything.
+    fn finish_pass(&mut self, points: &[(TrackId, String, f32, soundcraft_model::AutomationMode)], pos: Samples, from: Samples) {
         use soundcraft_model::AutomationMode as M;
         let after = pos.saturating_add(1);
+        self.release_at_stop(points, pos, from);
+        self.cut_glides(after);
         let mut written = Vec::new();
         for (t, param, _, m) in points {
             if *m == M::Write {

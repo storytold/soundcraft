@@ -240,10 +240,7 @@ impl SoundApp {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
-            // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard && self.touched.is_empty() && self.touched_sends.is_empty() {
-                self.engine.end_merge();
-            }
+            self.end_idle_merge();
         }
         self.watch_output();
         self.watch_input();

@@ -1965,3 +1965,99 @@ fn a_touch_held_across_the_loop_wrap_writes_nothing_after_it() {
     let past_end = kick_volume(&app, 6 * sec + sec / 10);
     assert!((past_end - -10.0).abs() < 0.5, "past the loop end the old curve plays ({past_end})");
 }
+
+/// A lane with no points plays the fader level; a pass that writes into it keeps that level before
+/// its first written point instead of the written value.
+#[test]
+fn a_pass_into_an_empty_lane_keeps_the_fader_level_before_it() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.run("automation.clear", json!({"track": "Kick", "param": "volume"})).unwrap();
+    app.run("mix.volume", json!({"track": kick.0, "db": -10.0})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 36);
+    stop_pass(&mut app);
+    let before = kick_volume(&app, 2 * sec);
+    assert!((before - -10.0).abs() < 0.5, "before the first written point the fader level plays ({before})");
+}
+
+/// A looped Latch pass is one undo step, even when a round with nothing touched lets the pointer-up
+/// tick run in between.
+#[test]
+fn a_looped_latch_pass_touched_in_two_rounds_is_one_undo_step() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    let undo = app.engine.undo_history().len();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20); // round 1, 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    app.end_idle_merge();
+    play_frames(&mut app, 70); // round 2, 2.5 s: the wrap ended round 1's latch
+    app.end_idle_merge();
+    grab_fader(&mut app, kick, -5.0);
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    app.end_idle_merge();
+    play_frames(&mut app, 10);
+    stop_pass(&mut app);
+    assert_eq!(app.engine.undo_history().len(), undo + 1, "the pass and its touches are one undo step");
+}
+
+/// Letting go in Touch and stopping before the next write still ends the lane at the stop point
+/// and steps back to the old curve just after it.
+#[test]
+fn a_touch_released_right_before_stop_steps_back_at_stop() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 20); // held until 4 s
+    let_go(&mut app);
+    let stop = stop_pass(&mut app);
+    assert!((kick_volume(&app, stop) - -30.0).abs() < 0.5, "the held value is written up to the stop point");
+    let after = kick_volume(&app, stop + sec / 10);
+    assert!((after - -10.0).abs() < 0.5, "just after the stop point the old curve plays again ({after})");
+}
+
+/// Stop during the glide back after a Touch release cuts the glide at the stop point: the old
+/// curve plays just after it, not the rest of the glide.
+#[test]
+fn stop_during_a_touch_glide_cuts_it_at_the_stop_point() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 20); // held until 4 s
+    let_go(&mut app);
+    play_frames(&mut app, 2); // 0.1 s into the 0.25 s glide
+    let stop = stop_pass(&mut app);
+    let after = kick_volume(&app, stop + sec / 20);
+    assert!((after - -10.0).abs() < 0.5, "just after the stop point the old curve plays, not the glide ({after})");
+    assert!((kick_volume(&app, 12 * sec) - -5.0).abs() < 0.5, "the old curve further on is unchanged");
+}
+
+/// The loop end cuts a Touch glide still running there, like Stop does.
+#[test]
+fn the_loop_end_cuts_a_touch_glide_running_past_it() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 70); // round 1, 5.5 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 8); // held until 5.9 s
+    let_go(&mut app);
+    play_frames(&mut app, 20); // round 2, about 2.9 s
+    stop_pass(&mut app);
+    let past_end = kick_volume(&app, 6 * sec + sec / 20);
+    assert!((past_end - -10.0).abs() < 0.5, "past the loop end the old curve plays, not the glide ({past_end})");
+}

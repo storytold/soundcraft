@@ -317,6 +317,13 @@ pub(crate) struct WritePass {
     pub(crate) levels: std::collections::HashMap<(TrackId, String), f32>,
     /// A fader still held when the loop wrapped writes nothing until it is let go and grabbed again.
     pub(crate) held_over_wrap: bool,
+    /// Lanes let go of in Touch this round: the curve they had before, and where their glide back
+    /// to it ends. Stop or the loop end cuts a glide still running, and a lane grabbed again
+    /// returns to that same curve.
+    pub(crate) returning: Vec<((TrackId, String), soundcraft_model::AutomationLane, soundcraft_time::Samples)>,
+    /// The pass has written a point: the pass and what is dragged during it stay one undo step
+    /// until Stop, through rounds where nothing is touched.
+    pub(crate) wrote: bool,
 }
 
 /// An in-progress mouse gesture in the Edit window.
