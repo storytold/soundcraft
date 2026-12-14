@@ -1110,6 +1110,62 @@ mod tests {
         }
     }
 
+    /// Recalling a memory location without a place (kind `none`) during a record pass changes
+    /// nothing: recording goes on, and with Insertion Follows Playback on the insertion is where
+    /// the transport stopped after Stop, as if nothing had been recalled.
+    #[test]
+    fn a_location_without_a_place_recalled_during_a_record_pass_leaves_the_insertion_to_playback() {
+        let mut app = midi_pass();
+        app.run("markers.add", json!({"at": 96_000, "number": 1, "kind": "none"})).unwrap();
+        app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+        app.run("markers.recall", json!({"number": 1})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert!(app.engine.transport.recording, "recording goes on");
+        app.handle_transport(0.25);
+        let stopped = app.engine.transport.position;
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        assert_eq!(app.engine.session().edit.selection, Range::point(stopped), "the insertion follows playback");
+    }
+
+    /// The keys that move the insertion to the previous or next clip edge (L and ' in keyboard
+    /// focus) and the MIDI keyboard's step input move the insertion as Tab does: during a record
+    /// pass recording goes on, the transport stays on its way, and the insertion is there after
+    /// Stop.
+    #[test]
+    fn clip_edge_keys_and_step_input_during_a_record_pass_move_only_the_insertion() {
+        for how in ["next clip edge", "previous clip edge", "step input"] {
+            let mut app = midi_pass();
+            let t = app.engine.session().tracks[0].id;
+            app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+            let clip = app.run("midi.new_clip", json!({"track": t.0, "start": 48_000, "end": 96_000})).unwrap()["clip"].as_u64().unwrap();
+            app.run("midi.new_clip", json!({"track": t.0, "start": 480_000, "end": 528_000})).unwrap();
+            app.run("edit.select", json!({"tracks": [t.0], "start": 240_000, "end": 240_000, "exact": true})).unwrap();
+            let pressed = app.engine.transport.position;
+            let want = match how {
+                "next clip edge" => {
+                    crate::shortcuts::tab_clip(&mut app, false);
+                    480_000
+                }
+                "previous clip edge" => {
+                    crate::shortcuts::tab_clip(&mut app, true);
+                    96_000
+                }
+                _ => {
+                    crate::panels::windows::step_input(&mut app, soundcraft_model::ClipId(clip), 60);
+                    app.engine.session().edit.selection.start
+                }
+            };
+            assert_ne!(want, 240_000, "{how}: the insertion moved");
+            app.handle_transport(1.0 / 60.0);
+            assert!(app.engine.transport.recording, "{how}: recording goes on");
+            assert!(app.engine.transport.position >= pressed, "{how}: the transport stays on its way");
+            app.run("transport.stop", json!({})).unwrap();
+            app.handle_transport(1.0 / 60.0);
+            assert_eq!(app.engine.session().edit.selection, Range::point(want), "{how}: the insertion is there after Stop");
+        }
+    }
+
     /// With Insertion Follows Playback on, a selection made in the track area during a record
     /// pass (a drag) is kept after Stop; a pass with no selection change leaves the insertion
     /// where the transport stopped.

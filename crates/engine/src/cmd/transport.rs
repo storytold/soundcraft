@@ -1,6 +1,6 @@
 //! Transport commands. They update the session's stopped playhead and queue requests for the
 //! host's audio engine (which may be absent when headless).
-use super::{CommandSpec, always, bad, f64_or, position_param};
+use super::{CommandSpec, always, bad, bool_or, f64_or, position_param};
 
 use crate::{Engine, Result, TransportRequest, cmd};
 use serde_json::{Value, json};
@@ -35,9 +35,9 @@ pub fn specs() -> Vec<CommandSpec> {
             let at = cur(e) + d;
             move_to(e, at, TransportRequest::Step(at))
         }),
-        cmd!(noundo "transport.locate", "Locate", [], None, "{at: position}", always, |e, p| {
-            let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?;
-            locate(e, at.max(0))
+        cmd!(noundo "transport.locate", "Locate", [], None, "{at: position, cue?: bool} — a locate during a record pass ends the pass there and the transport plays on from `at`. With cue, the move is a move of the edit selection (as Tab's): during a pass the transport stays put and recording goes on, and the selection applies after Stop; otherwise it is a locate", always, |e, p| {
+            let at = position_param(e, "transport.locate", p, "at")?.ok_or_else(|| bad("transport.locate", "`at` required"))?.max(0);
+            if bool_or(p, "cue", false) { move_to(e, at, TransportRequest::Cue(at)) } else { locate(e, at) }
         }),
         cmd!(noundo "transport.status", "Transport Status", [], None, "{}", always, |e, _| Ok(json!(e.transport))),
     ]

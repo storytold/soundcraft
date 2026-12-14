@@ -494,8 +494,9 @@ fn move_selection_track(app: &mut SoundApp, dir: i64) {
     }
 }
 
-/// Tab to the previous/next clip boundary on the selected tracks (L / ').
-fn tab_clip(app: &mut SoundApp, back: bool) {
+/// Tab to the previous/next clip boundary on the selected tracks (L / '). It moves the insertion as
+/// Tab does: during a record pass recording goes on, and the insertion applies after Stop.
+pub(crate) fn tab_clip(app: &mut SoundApp, back: bool) {
     let s = app.engine.session();
     let at = s.edit.selection.start;
     let mut edges: Vec<i64> =
@@ -503,7 +504,7 @@ fn tab_clip(app: &mut SoundApp, back: bool) {
     edges.sort_unstable();
     let next = if back { edges.iter().rev().find(|e| **e < at).copied() } else { edges.iter().find(|e| **e > at).copied() };
     if let Some(n) = next {
-        let _ = app.run("transport.locate", json!({"at": n}));
+        let _ = app.run("transport.locate", json!({"at": n, "cue": true}));
     }
 }
 
