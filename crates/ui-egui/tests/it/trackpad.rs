@@ -112,6 +112,33 @@ fn pinch_and_cmd_scroll_zoom_around_the_pointer_and_shift_scroll_pans() {
     assert_eq!(r.app.edit_layout.scroll_y, scroll_y);
 }
 
+#[test]
+fn alt_scroll_zooms_around_the_centred_playhead_without_scrolling_tracks() {
+    let mut r = Rig::new(1400.0);
+    let tl = r.timeline();
+    let (x, y) = (tl.min.x + 120.0, tl.center().y);
+    let at = 480_000;
+    r.app.engine.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+    r.app.engine.execute("edit.select", &json!({"start": at, "end": at})).unwrap();
+    r.app.engine.execute("view.scroll", &json!({"to": 400_000})).unwrap();
+    r.frames(2);
+    let scroll_y = r.app.edit_layout.scroll_y;
+    let spp_before = r.view().0;
+    let cursor_col = |r: &Rig| (at - r.view().1) as f64 / r.view().0;
+    r.send("ui.scroll", json!({"x": x, "y": y, "dy": 100.0, "alt": true}));
+    let spp_in = r.view().0;
+    assert!(spp_in < spp_before, "Alt+scroll up should zoom in: {spp_before} -> {spp_in}");
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "Alt+scroll must not scroll tracks vertically");
+    assert!((cursor_col(&r) - f64::from(tl.width()) * 0.5).abs() < 2.0, "playhead at {}px, expected ~{}px", cursor_col(&r), tl.width() * 0.5);
+    r.send("ui.scroll", json!({"x": x, "y": y, "dy": -100.0, "alt": true}));
+    let spp_out = r.view().0;
+    assert!(spp_out > spp_in, "Alt+scroll down should zoom out: {spp_in} -> {spp_out}");
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "Alt+scroll out must not scroll tracks vertically");
+    assert!((cursor_col(&r) - f64::from(tl.width()) * 0.5).abs() < 2.0, "playhead at {}px, expected ~{}px", cursor_col(&r), tl.width() * 0.5);
+    r.send("ui.scroll", json!({"x": x, "y": y, "dy": -60.0}));
+    assert!(r.app.edit_layout.scroll_y > scroll_y, "plain vertical scroll should work again after Alt+scroll");
+}
+
 /// SoundCraft unbinds the runtime's pane keys, so F6 reaches its own shortcuts.
 #[test]
 fn f6_chooses_the_trim_tool_from_the_keyboard_and_from_the_control_channel() {

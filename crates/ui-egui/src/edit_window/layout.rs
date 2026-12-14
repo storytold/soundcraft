@@ -90,6 +90,9 @@ pub struct EditLayout {
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
+    /// Whether the active wheel/trackpad scroll gesture is Option/Alt-zooming the timeline.
+    #[serde(skip)]
+    pub(super) alt_zoom: bool,
 }
 
 impl EditLayout {

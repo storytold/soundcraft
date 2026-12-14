@@ -22,14 +22,38 @@ pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
     }
 }
 
+fn is_alt_zoom_mods(m: egui::Modifiers) -> bool {
+    m.alt && !m.shift && !m.ctrl && !m.command
+}
+
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
-    let (delta, zoom, pointer, scrolling) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling()));
-    let mut swipe = if scrolling { app.edit_layout.swipe } else { egui::Vec2::ZERO };
-    if swipe.max_elem() < 6.0 {
+    let zoom_speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
+    let (delta, zoom, pointer, scrolling, wheel_alt, cur_alt) = ui.input(|i| {
+        let wheel_alt = i.events.iter().rev().find_map(|e| match e {
+            egui::Event::MouseWheel { modifiers, .. } => Some(is_alt_zoom_mods(*modifiers)),
+            _ => None,
+        });
+        (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling(), wheel_alt, is_alt_zoom_mods(i.modifiers))
+    });
+    let alt_zoom = match wheel_alt {
+        Some(v) => v,
+        None if scrolling => app.edit_layout.alt_zoom || cur_alt,
+        None => false,
+    };
+    app.edit_layout.alt_zoom = alt_zoom;
+    let mut swipe = if scrolling && !alt_zoom { app.edit_layout.swipe } else { egui::Vec2::ZERO };
+    if !alt_zoom && swipe.max_elem() < 6.0 {
         swipe += delta.abs();
     }
     app.edit_layout.swipe = swipe;
     let Some(p) = pointer.filter(|_| tl.is_positive() && ui.rect_contains_pointer(area)) else { return };
+    if alt_zoom {
+        if delta.y != 0.0 {
+            let factor = f64::from((zoom_speed * delta.y).exp());
+            let _ = app.engine.execute("view.zoom_by", &json!({"factor": factor, "width_px": tl.width()}));
+        }
+        return;
+    }
     if zoom != 1.0 {
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
     }
