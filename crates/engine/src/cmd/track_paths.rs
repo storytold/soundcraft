@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Tracks Using Path",
             [],
             None,
-            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it (by its output or a send) or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input",
+            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it (by its output or a send) or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input. Returns {tracks, hidden, opened, unreachable}: `unreachable` lists the tracks using the path that cannot be shown, being nested in more than 64 folders; the others are still shown",
             has_tracks,
             |e, p| show(e, p, false)
         ),
@@ -184,11 +184,12 @@ fn within_reach(index: &HashMap<TrackId, &Track>, t: &Track) -> bool {
     false
 }
 
-/// Whether Show only can show every track in `users`: when it cannot, it refuses rather than hide
-/// the other tracks, and the menu offers it disabled. One predicate for both, so they agree.
-fn show_only_reaches(s: &Session, users: &HashSet<TrackId>) -> bool {
+/// The tracks in `users`, in session order, that no Show can show (see `within_reach`). Show
+/// reports them; Show only refuses when there is any, rather than hide the other tracks, and the
+/// menu offers it disabled then. One check for all three, so they agree.
+fn unreachable_users(s: &Session, users: &HashSet<TrackId>) -> Vec<TrackId> {
     let index: HashMap<TrackId, &Track> = s.tracks.iter().map(|t| (t.id, t)).collect();
-    s.tracks.iter().filter(|t| users.contains(&t.id)).all(|t| within_reach(&index, t))
+    s.tracks.iter().filter(|t| users.contains(&t.id) && !within_reach(&index, t)).map(|t| t.id).collect()
 }
 
 /// The `(hidden, folder_open)` Show (`only` false) or Show only (`only` true) leaves track `t`
@@ -218,7 +219,7 @@ pub fn path_view(s: &Session, path: &PathRef) -> PathView {
     let users: HashSet<TrackId> = tracks_using_path(s, path).into_iter().collect();
     let folders = folders_holding(s, &users);
     let changes = |only| s.tracks.iter().any(|t| show_target(t, &users, &folders, only) != (t.hidden, t.folder_open));
-    PathView { users: users.len(), show: changes(false), show_only: changes(true) && show_only_reaches(s, &users) }
+    PathView { users: users.len(), show: changes(false), show_only: changes(true) && unreachable_users(s, &users).is_empty() }
 }
 
 /// Shows the tracks using the path, opening the folders that hold them; with `only`, also hides
@@ -229,8 +230,10 @@ fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
     let (_, tracks) = users(e, p, id)?;
     let s = e.session();
     let users: HashSet<TrackId> = tracks.iter().copied().collect();
-    // Show only must not hide the other tracks unless every track using the path is then shown.
-    if only && !show_only_reaches(s, &users) {
+    // Show only must not hide the other tracks unless every track using the path is then shown;
+    // Show shows the others and names these.
+    let unreachable = unreachable_users(s, &users);
+    if only && !unreachable.is_empty() {
         return Err(bad(id, "a track using this path is nested in too many folders to be shown, so no track was hidden"));
     }
     let folders = folders_holding(s, &users);
@@ -242,7 +245,7 @@ fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
             (t.hidden, t.folder_open) = target(t);
         }
     }
-    Ok(json!({"tracks": tracks, "hidden": hidden, "opened": opened}))
+    Ok(json!({"tracks": tracks, "hidden": hidden, "opened": opened, "unreachable": unreachable}))
 }
 
 #[cfg(test)]
@@ -421,6 +424,32 @@ mod tests {
         assert_eq!(e.session().tracks, before, "nothing was hidden or opened");
         assert!(e.session().track_shown(e.session().track(TrackId(vox)).unwrap()), "Vox is still shown");
         assert_eq!((e.undo_history(), e.redo_label().map(str::to_string)), (undo, redo), "Undo and Redo are unchanged");
+    }
+
+    /// Show still shows the tracks using the path that it can, and names in `unreachable` the
+    /// one nested in more folders than a track can be shown through, so a caller can tell the
+    /// result is partial; a Show that reaches every user reports none.
+    #[test]
+    fn show_names_the_tracks_using_the_path_that_it_cannot_show() {
+        let (mut e, [kick, snare, _, vox, _]) = engine();
+        let mut parent = None;
+        for i in 0..64 {
+            let f = new_track(&mut e, &format!("F{i}"), "folder");
+            if let Some(p) = parent {
+                e.session_mut().tracks.iter_mut().find(|t| t.id.0 == f).unwrap().folder = Some(TrackId(p));
+            }
+            parent = Some(f);
+        }
+        e.session_mut().tracks.iter_mut().find(|t| t.id.0 == kick).unwrap().folder = parent.map(TrackId);
+        e.execute("track.hide", &json!({"tracks": [kick, snare, vox], "hidden": true})).unwrap();
+        let r = e.execute("track.show_using_path", &json!({"path": "Drums"})).unwrap();
+        let unreachable: Vec<u64> = r["unreachable"].as_array().expect("an `unreachable` list").iter().filter_map(Value::as_u64).collect();
+        assert_eq!(unreachable, [kick], "{r}");
+        let s = e.session();
+        assert!(s.track_shown(s.track(TrackId(snare)).unwrap()), "the reachable user is shown");
+        assert!(!s.track_shown(s.track(TrackId(kick)).unwrap()), "Kick cannot be shown");
+        let r = e.execute("track.show_using_path", &json!({"path": "main"})).unwrap();
+        assert_eq!(r["unreachable"], json!([]), "every user of main is shown: {r}");
     }
 
     /// A bus named like a hardware input stays a different path from that input.
