@@ -102,28 +102,30 @@ fn download_model(e: &mut Engine, p: &Value) -> Result<Value> {
     let cmd = "transcript.download_model";
     let m = model_param(cmd, p)?;
     let dir = models_dir(e, cmd)?;
+    // `size` is the model's size on disk, not what this call transferred: files already there and
+    // verified are kept, not fetched again
     if models::installed(&dir, m) {
-        return Ok(json!({"model": m.id, "installed": true, "downloaded": 0}));
+        return Ok(json!({"model": m.id, "installed": true, "size": m.size()}));
     }
-    let bytes = fetch(&dir, m).map_err(|err| bad(cmd, format!("{}: {err}", m.name)))?;
-    Ok(json!({"model": m.id, "installed": models::installed(&dir, m), "downloaded": bytes}))
+    // the download writes there itself, so the automation write roots are checked first
+    crate::file_access::check_write(models::model_dir(&dir, m)).map_err(|err| bad(cmd, err))?;
+    fetch(&dir, m).map_err(|err| bad(cmd, format!("{}: {err}", m.name)))?;
+    Ok(json!({"model": m.id, "installed": models::installed(&dir, m), "size": m.size()}))
 }
 
-/// Download `m` into `dir`, returning how many bytes were fetched.
+/// Download the missing files of `m` into `dir`.
 #[cfg(feature = "speech-download")]
-fn fetch(dir: &Path, m: &models::ModelInfo) -> std::result::Result<u64, String> {
+fn fetch(dir: &Path, m: &models::ModelInfo) -> std::result::Result<(), String> {
     let manifest = m.manifest();
     let mut consent = craft_asr::Consent::new();
     // running the command is the consent: the host showed the size, source and licence first
     consent.accept(&manifest).map_err(|err| err.to_string())?;
-    let mut fetched = 0;
-    craft_asr::download_with(&consent, &manifest, &models::model_dir(dir, m), &craft_asr::HttpTransport::new(), &mut |done, _| fetched = done)
-        .map_err(|err| err.to_string())?;
-    Ok(fetched)
+    craft_asr::download_with(&consent, &manifest, &models::model_dir(dir, m), &craft_asr::HttpTransport::new(), &mut |_, _| {})
+        .map_err(|err| err.to_string())
 }
 
 #[cfg(not(feature = "speech-download"))]
-fn fetch(_: &Path, _: &models::ModelInfo) -> std::result::Result<u64, String> {
+fn fetch(_: &Path, _: &models::ModelInfo) -> std::result::Result<(), String> {
     Err("model downloads are not available in this build (built without the `speech-download` feature)".into())
 }
 
@@ -172,8 +174,14 @@ fn transcribe_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         if !matches!(clip.content, ClipContent::Audio { .. }) {
             return Err(bad(cmd, format!("clip {} has no audio", id.0)));
         }
-        // the clip as heard on its track: gain, envelope and fades applied
+        // the recogniser takes at most `MAX_SAMPLES` (an hour) and the resampler drops the rest
+        // without a word: refuse a longer clip rather than return part of it as the whole
         let range = clip.range();
+        let seconds = (range.end - range.start) as f64 / f64::from(rate);
+        if seconds > craft_asr::audio::MAX_SAMPLES as f64 / f64::from(asr::SAMPLE_RATE) {
+            return Err(bad(cmd, format!("clip {} ({}) is {:.0} minutes long; transcription takes up to 60", id.0, clip.name, seconds / 60.0)));
+        }
+        // the clip as heard on its track: gain, envelope and fades applied
         let audio = crate::io::render_track_checked(s, track, range, &clip.name, soundcraft_mix::render_clips)?;
         let mono = asr::downmix(&audio);
         let speech = craft_asr::audio::resample_linear(&mono, rate, asr::SAMPLE_RATE);

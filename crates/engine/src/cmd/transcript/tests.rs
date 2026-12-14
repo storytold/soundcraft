@@ -84,3 +84,33 @@ fn removing_a_model_leaves_other_files_alone() {
     assert!(folder.join("notes.txt").exists(), "a file the catalogue does not list was deleted");
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn a_clip_longer_than_the_recogniser_takes_is_refused_not_cut_short() {
+    let (mut e, _) = engine_with_clip(0);
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Interview"));
+    let id = s.new_clip_id();
+    // past the recogniser's hour: the clip's length is what counts, so no hour of audio is needed
+    let long = craft_asr::audio::MAX_SAMPLES as i64 / asr::SAMPLE_RATE as i64 * RATE as i64 + RATE as i64;
+    crate::edit::place_clip(s, t, Clip::audio(id, "interview", SourceId(7), 0, 0, long));
+    let err = e.execute("transcript.clips", &json!({"clip": id.0})).unwrap_err().to_string();
+    assert!(err.contains("interview"), "the refusal should name the clip: {err}");
+}
+
+#[test]
+fn a_download_outside_the_automation_write_roots_is_refused_before_it_starts() {
+    let (mut e, _) = engine_with_clip(0);
+    let base = std::env::temp_dir().join(format!("soundcraft-asr-roots-{}", std::process::id()));
+    let (allowed, models_dir) = (base.join("allowed"), base.join("settings").join("speech-models"));
+    std::fs::create_dir_all(&allowed).unwrap();
+    std::fs::create_dir_all(&models_dir).unwrap();
+    e.speech_models = Some(models_dir.clone());
+    let roots = crate::file_access::AutomationRoots::new(&[allowed.as_path()], &[allowed.as_path()]).unwrap();
+    let err = crate::file_access::confine(roots.as_ref(), || e.execute("transcript.download_model", &json!({}))).unwrap_err().to_string();
+    let folder = models::model_dir(&models_dir, models::find(models::DEFAULT_MODEL).unwrap());
+    // refused for the model's folder, before anything is fetched or created there
+    assert!(err.contains(&folder.display().to_string()), "{err}");
+    assert!(!folder.exists(), "the model folder was created outside the write roots");
+    let _ = std::fs::remove_dir_all(&base);
+}

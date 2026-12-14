@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-11 · **Change:** minor (G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-14 · **Change:** minor (G-18: audio clips transcribe to timed words with a local speech model; previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -251,13 +251,12 @@ field-recorder conform. ≈ 30–50 h.
 
 ### G-18. Speech-to-text
 
-Pro Tools transcribes dialogue to a searchable transcript (upgraded in 2026.4). We have a
-settings command only. Needs an openly licensed local speech model. ≈ 30–50 h.
-
-Started: `transcript.models`, `transcript.download_model`, `transcript.remove_model` and
-`transcript.clips` transcribe audio clips locally with `craft-asr` (Whisper models, downloaded
-on request) and return timed words on the session timeline. Still to do: saving transcripts
-with the session, a transcript lane in the edit window, and searching transcripts.
+Pro Tools transcribes dialogue to a searchable transcript (upgraded in 2026.4).
+`transcript.models`, `transcript.download_model`, `transcript.remove_model` and
+`transcript.clips` transcribe audio clips of up to an hour locally with `craft-asr` (Whisper
+models, downloaded on request) and return timed words on the session timeline. Still to do:
+saving transcripts with the session, a transcript lane in the edit window, searching
+transcripts, and wiring `setup.transcription_settings` to the model and language used. ≈ 30–50 h.
 
 ### G-19. UI feel
 

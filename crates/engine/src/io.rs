@@ -692,7 +692,11 @@ pub(crate) fn remove_named_files(dir: &Path, names: &[&str]) -> Result<u64> {
     let mut freed = 0;
     for name in names {
         let path = dir.join(name);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+        let meta = match std::fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(EngineError::Io(format!("{}: {err}", path.display()))),
+        };
         if !meta.is_file() {
             continue;
         }
@@ -700,7 +704,10 @@ pub(crate) fn remove_named_files(dir: &Path, names: &[&str]) -> Result<u64> {
         std::fs::remove_file(&path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         freed += meta.len();
     }
-    let _ = std::fs::remove_dir(dir);
+    // the folder too, once empty, if it may be written; a folder that is not empty stays
+    if crate::file_access::check_write(dir).is_ok() {
+        let _ = std::fs::remove_dir(dir);
+    }
     Ok(freed)
 }
 
