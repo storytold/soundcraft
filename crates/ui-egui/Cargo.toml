@@ -48,6 +48,7 @@ craft-automation = { workspace = true, features = ["agents", "ui"] }
 craft-control = { workspace = true, features = ["agents"] }
 
 [dev-dependencies]
+craft-asr.workspace = true
 egui_kittest = { workspace = true, features = ["wgpu", "snapshot"] }
 
 [lints]

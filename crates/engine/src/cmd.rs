@@ -35,7 +35,7 @@ mod surround;
 mod tab;
 pub(crate) mod track;
 mod track_more;
-mod transcript;
+pub mod transcript;
 mod transport;
 mod video;
 mod view;

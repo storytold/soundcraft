@@ -41,6 +41,7 @@ pub mod preferences;
 pub mod shortcuts;
 pub mod theme;
 pub mod toolbar;
+pub mod transcription;
 pub mod updates_ui;
 pub mod video_track;
 pub mod waveform;
@@ -605,6 +606,8 @@ pub struct SoundApp {
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
+    /// Speech models and transcriptions running on threads of their own.
+    pub transcription: transcription::TranscriptionState,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
     #[cfg(any(unix, windows))]

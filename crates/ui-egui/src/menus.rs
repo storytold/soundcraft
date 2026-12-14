@@ -15,6 +15,8 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("app.checkForUpdates", "Check for Updates…", "", None),
     ("ui.dock", "Arrange Panel", "", None),
     ("ui.dock.reset", "Reset Panel Layout", "Window > Reset Panel Layout", None),
+    ("window.speech_models", "Speech Models...", "", None),
+    ("ui.transcribe_clips", "Transcribe Clips", "Clip > Transcription > Transcribe Clips", None),
     ("window.mix", "Mix", "Window > Mix", Some("Cmd+=")),
     ("window.edit", "Edit", "Window > Edit", Some("Cmd+=")),
     ("window.toggle_mix_edit", "Toggle Mix/Edit", "", Some("Cmd+=")),
@@ -278,6 +280,8 @@ pub fn tree() -> Vec<MenuNode> {
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         clip.children.rotate_right(1);
     }
+    // Not in the incumbent catalog: speech to text on the selected clips (gap G-18).
+    insert_path(&mut roots, "Clip > Transcription > Transcribe Clips");
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
     }
@@ -437,7 +441,8 @@ pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) 
             Some(i)
                 if i.starts_with("window.")
                     || i.starts_with("view.mix_section")
-                    || matches!(i, "audiosuite.process" | "ui.dock" | "ui.dock.reset") =>
+                    || matches!(i, "audiosuite.process" | "ui.dock" | "ui.dock.reset")
+                    || (i == "ui.transcribe_clips" && !app.transcription.transcribing()) =>
             {
                 true
             }
@@ -579,6 +584,7 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Playback Engine...", "window.playback_engine"),
     ("Setup > MIDI > MIDI Input Devices...", "window.playback_engine"),
     ("Setup > I/O...", "window.io_setup"),
+    ("Setup > Speech Models...", "window.speech_models"),
     ("Setup > Keyboard Shortcuts...", "window.shortcuts"),
     ("Setup > Session", "setup.session"),
     ("Event > Beat Detective", "window.beat_detective"),
@@ -674,6 +680,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id, p));
+    }
+    if let Some(r) = crate::transcription::run(app, id, p) {
+        return Some(r);
     }
     if let Some(v) = crate::extra_windows::run(app, id, p) {
         return Some(Ok(v));
