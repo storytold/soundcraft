@@ -39,10 +39,11 @@ fn params(d: &Dialog, reader: &craft_behavior::Reader) -> Vec<Param> {
     let absolute = |decimals: usize| craft_behavior::NumberCodec::new(reader.clone().leading_plus_absolute(true), decimals);
     match d {
         Dialog::Number { cmd, key, value, suffix, .. } => {
-            // A command that takes only whole numbers (Repeat's count) gets a whole field in its range.
+            // A command that takes only whole numbers (Repeat's count) gets a whole field in its range. It commits
+            // a typed fraction rounded, so the count it shows is the count OK runs.
             if let Some((low, high)) = super::whole_count(cmd) {
                 let kind = ParamKind::number(Some(low), Some(high), *value, 1.0, 0);
-                return vec![Param::new("value", text("Value"), kind).codec(absolute(0)).unit_label(text(suffix))];
+                return vec![Param::new("value", text("Value"), kind).codec(absolute(0)).unit_label(text(suffix)).whole_only()];
             }
             // Whole counts step by one; a shift in seconds by a tenth.
             let step = if key == "by_seconds" { 0.1 } else { 1.0 };
