@@ -326,11 +326,12 @@ impl SoundApp {
     ///
     /// How writing ends: a lane let go of in Touch returns to the curve it had before the pass over
     /// [`TOUCH_RETURN`]; at Stop a Touch or Latch lane steps straight back to that curve just after
-    /// the stop point (a glide back still running is cut there too); a Write track switches to
-    /// Latch. At a loop wrap each Touch or Latch lane ends with that step at the loop end and the
-    /// next round writes only where it is touched again (a fader still held over the wrap counts
-    /// once it is let go and grabbed again). Before its first written point a lane keeps the curve,
-    /// or for a lane with no points the level, it had before the pass.
+    /// the stop point (a glide back still running is cut there too, and where a locate leaves
+    /// from); a Write track switches to Latch. At a loop wrap each Touch or Latch lane ends with
+    /// that step at the loop end and the next round writes only where it is touched again (a fader
+    /// still held over the wrap counts once it is let go and grabbed again). Before its first
+    /// written point a lane keeps the curve, or for a lane with no points the level, it had before
+    /// the pass.
     pub(crate) fn write_automation(&mut self) {
         use soundcraft_model::AutomationMode as M;
         let playing = self.is_playing();
@@ -511,9 +512,10 @@ impl SoundApp {
         }
     }
 
-    /// Stop or the loop end at `step` cuts the Touch glides still running there: each holds the
-    /// value it reached on the sample before `step` and steps back to the curve from before the
-    /// pass at `step`, with that curve's points restored up to where the glide would have ended.
+    /// Stop, a locate while playing or the loop end at `step` cuts the Touch glides still running
+    /// there: each holds the value it reached on the sample before `step` and steps back to the
+    /// curve from before the pass at `step`, with that curve's points restored up to where the
+    /// glide would have ended.
     fn cut_glides(&mut self, step: Samples) {
         for ((t, param), lane, back) in std::mem::take(&mut self.write_pass.returning) {
             self.cut_glide(t, &param, &lane, back, step);
@@ -656,6 +658,8 @@ impl SoundApp {
                 }
                 TransportRequest::PlayFrom(at) => {
                     if self.is_playing() {
+                        // A Touch glide back still running ends where the playhead leaves, as at a locate.
+                        self.cut_glides(self.engine.transport.position);
                         // Playing on from `at` drops the end and loop of the earlier selection.
                         if let Some(p) = &self.player {
                             soundcraft_mix::cue_streams(self.engine.session(), &[at]);
@@ -695,6 +699,9 @@ impl SoundApp {
                 }
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
+                        // A Touch glide back still running ends where the playhead leaves, as at
+                        // Stop, so no glide reaches back over the ride before it.
+                        self.cut_glides(self.engine.transport.position);
                         if let Some(p) = &self.player {
                             // One round for both places, so the loop start keeps the destination's cue.
                             match self.play_loop.filter(|looped| looped.start != at) {

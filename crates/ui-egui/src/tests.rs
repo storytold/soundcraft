@@ -2106,3 +2106,31 @@ fn a_touch_fader_grabbed_again_during_its_glide_keeps_the_glide_and_the_old_curv
     assert!((notch - -50.0).abs() < 0.5, "the old notch past the stop point plays again ({notch})");
     assert!((kick_volume(&app, sec * 424 / 100) - -10.0).abs() < 0.5);
 }
+
+/// A locate back during the glide after a Touch release ends the glide where the playhead left:
+/// grabbing the fader again, or stopping, before the release point keeps the ride written before
+/// the locate.
+#[test]
+fn a_locate_back_during_a_touch_glide_keeps_the_ride_before_it() {
+    for regrab in [true, false] {
+        let (mut app, kick, sec) = kick_ride("touch");
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20); // held until 4 s
+        let_go(&mut app);
+        play_frames(&mut app, 2); // the release is written at 4.05 s, the glide ends at 4.3 s; 4.1 s
+        app.run("transport.locate", json!({"at": sec * 205 / 100})).unwrap();
+        play_frames(&mut app, 1);
+        if regrab {
+            grab_fader(&mut app, kick, -20.0);
+            play_frames(&mut app, 1);
+        }
+        stop_pass(&mut app);
+        let ride = kick_volume(&app, sec * 35 / 10);
+        assert!((ride - -30.0).abs() < 0.5, "the ride before the locate stays (regrab {regrab}: {ride})");
+        let past = kick_volume(&app, sec * 45 / 10);
+        assert!((past - -10.0).abs() < 0.5, "past the glide the old curve plays (regrab {regrab}: {past})");
+    }
+}
