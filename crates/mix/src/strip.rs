@@ -74,8 +74,8 @@ pub(crate) struct Strip {
     pub(crate) on_instrument_route: bool,
     /// The last block left this strip silent off an instrument's route.
     pub(crate) silenced: bool,
-    /// The last block found this strip on an instrument's route but muted.
-    pub(crate) route_muted: bool,
+    /// What muted this strip on an instrument's route in the last block, if anything.
+    pub(crate) route_muted: RouteMute,
     pub(crate) gr: f32,
     /// The static fader level (dB) the previous block ended on, so a fader move between blocks
     /// ramps across the next block instead of stepping. `None` before the first block and while
@@ -187,7 +187,7 @@ impl Strip {
             mute_gated: false,
             on_instrument_route: false,
             silenced: false,
-            route_muted: false,
+            route_muted: RouteMute::Open,
             gr: 0.0,
             fader_db: None,
             clip_fx: HashMap::new(),
@@ -262,6 +262,19 @@ pub(crate) struct LiveInput<'a> {
     /// Stopped and kept running only for hosted instruments ([`crate::MixEngine::instruments_only`]).
     pub(crate) instruments_only: bool,
     pub(crate) recording: bool,
+}
+
+/// What closed a strip's route while the stopped engine runs for hosted instruments.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum RouteMute {
+    /// Not muted (or not on an instrument's route).
+    Open,
+    /// Its own mute, solo or a VCA's: the fader is down and its sends are skipped, but the
+    /// pre-fader copy goes on carrying audio into the pre-fader delay line.
+    Fader,
+    /// Its Mute lane closed the whole block: the audio and the pre-fader copy are silenced and
+    /// the sends are not skipped.
+    Lane,
 }
 
 /// The block being rendered: where it starts, its length, and whether any track is soloed.

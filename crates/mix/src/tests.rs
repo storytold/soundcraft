@@ -3107,6 +3107,57 @@ fn a_stop_where_the_mute_lane_closes_lets_no_delayed_audio_past_the_master_inser
 }
 
 #[test]
+fn audio_a_pre_fader_send_held_under_one_mute_does_not_leak_when_another_takes_over() {
+    // A hosted generator goes to a bus nobody reads, with a 0 dB pre-fader send to an aux; a
+    // quiet hosted instrument feeds the same aux, so the aux stays on the route. A latent insert
+    // on a silent audio track gives the generator 256 samples of alignment.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    s.edit.delay_compensation = true;
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.level_db = 0.0;
+    send.pre_fader = true;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.sends[0] = Some(send);
+    tr.mixer.mute = true;
+    let quiet = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let tr = s.track_mut(quiet).unwrap();
+    tr.instrument = Some(Insert::new("clap:test.live"));
+    tr.mixer.output = Route::Bus(fx);
+    eng.adopt(vec![
+        PreparedInstance {
+            track: audio,
+            slot: 0,
+            id: "clap:test.lat".into(),
+            ch: 1,
+            plugin: Box::new(Lat(256, soundcraft_dsp::create("gain").unwrap())),
+        },
+        PreparedInstance { track: quiet, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin: soundcraft_dsp::create("gain").unwrap() },
+    ]);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    // Muted by its own mute (stopped: every block renders the same position).
+    (0..4).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the muted generator's send is heard");
+    // Its mute comes off and its Mute lane closes it for the whole block instead.
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Mute);
+    lane.set_point(0, 1.0);
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.mute = false;
+    tr.automation.push(lane);
+    for b in 0..2 {
+        eng.render(&s, 0, 512, &mut out);
+        let loudest = out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(loudest <= 1e-6, "block {b} after the switch: audio held under the old mute reached the aux ({loudest})");
+    }
+}
+
+#[test]
 fn muting_a_delayed_hosted_instrument_lets_nothing_past_the_master_inserts() {
     // A latent insert on a silent audio track delays the instrument for compensation; the main
     // mix goes through a master gain insert that turns it well down.

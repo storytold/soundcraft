@@ -98,8 +98,8 @@ pub use stream::{
     read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures, whole,
 };
 use strip::{
-    Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, hosted_instrument_working, note_insert_latency, process_strip,
-    strip_channels, strip_format,
+    Block, BusBuf, LiveInput, RouteMute, SlotCtx, Strip, apply_params, contain_failure, hosted_instrument_working, note_insert_latency,
+    process_strip, strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -313,7 +313,7 @@ impl MixEngine {
             }
             s.held.clear();
             s.chase = true;
-            s.route_muted = false;
+            s.route_muted = RouteMute::Open;
             s.fader_db = None;
             s.live.clear();
             s.align.clear();
@@ -496,7 +496,7 @@ impl MixEngine {
         } else {
             // Its delay lines fill again meanwhile: a strip found muted at the next such stop
             // has to let them go then.
-            work.iter_mut().for_each(|(_, st)| st.route_muted = false);
+            work.iter_mut().for_each(|(_, st)| st.route_muted = RouteMute::Open);
         }
         self.busses = busses;
         // Delay compensation: align every strip to the slowest. Direct-to-main outputs also wait
@@ -660,7 +660,7 @@ impl MixEngine {
             if instruments_only {
                 route_onward(t, &mut st, &self.busses, &mut self.instrument_busses, &mut self.instrument_main, blk, [align, 0]);
             } else {
-                st.route_muted = false;
+                st.route_muted = RouteMute::Open;
             }
             let ch = st.buf.len();
             st.align.set(align, ch);
@@ -869,7 +869,7 @@ fn send_carries(
 /// reaches, through its output and the sends [`MixEngine::route_strip`] will not skip. A muted
 /// strip (its own mute, solo or a VCA's: the value the fader used; or its Mute lane closed for
 /// the whole block, which silenced its audio and its pre-fader tap) reaches nothing. When it
-/// turns muted, what its delay compensation holds is let go, so none of it reaches an output
+/// turns muted, or what mutes it changes, what its delay compensation holds is let go, so none of it reaches an output
 /// that the marking no longer keeps awake (the master inserts would be passed by). `align` is
 /// the alignment delay the strip's post- and pre-fader sends will be given in this block, so a
 /// send's mute lane is read at the same source positions [`MixEngine::route_strip`] gates.
@@ -883,13 +883,20 @@ fn route_onward(
     align: [usize; 2],
 ) {
     let Block { pos, frames, .. } = blk;
-    let muted = st.on_instrument_route && (st.muted || st.mute_gated);
-    if muted && !st.route_muted {
+    let mute = match st.on_instrument_route {
+        true if st.muted => RouteMute::Fader,
+        true if st.mute_gated => RouteMute::Lane,
+        _ => RouteMute::Open,
+    };
+    let muted = mute != RouteMute::Open;
+    // A change of what mutes it clears too: under the fader's mute the pre-fader delay line
+    // still fills, and a lane's mute does not skip the sends that would play it out.
+    if muted && mute != st.route_muted {
         st.align.clear();
         st.align_pre.clear();
         st.out_extra.clear();
     }
-    st.route_muted = muted;
+    st.route_muted = mute;
     if !st.on_instrument_route || muted {
         return;
     }
