@@ -1228,6 +1228,13 @@ impl CleanQDsp {
             b.last_place = b.place;
         }
 
+        // Dynamics off (or a type without them): the detector and envelope rest at silence, so
+        // switching dynamics back on starts from the signal then, not a level heard before.
+        if !(b.dyn_ && b.type_ <= TYPE_HIGH_SHELF) {
+            b.env = 0.0;
+            clear_bq(&mut b.det);
+        }
+
         let mut g = b.gain_t;
 
         if b.dyn_ && b.type_ <= TYPE_HIGH_SHELF {
