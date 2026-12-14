@@ -1,7 +1,11 @@
 //! Write the session as AAF: the interchange crate maps it, this module encodes the audio, either
 //! into the AAF or as WAV files beside it, and calls craft-aaf's writer.
 
-use super::{ClipNames, create_clip_file, make_export_dir, remove_created, remove_empty_dir, sanitize_name, write_new_file, written_path};
+use super::{
+    ClipNames,
+    aaf_output::{Destination, destination, publish},
+    create_clip_file, make_export_dir, remove_created, remove_empty_dir, sanitize_name,
+};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, BwfInfo, EncodeFormat, EncodeOptions};
 use serde_json::{Value, json};
@@ -195,35 +199,6 @@ struct Written {
     new_dir: Option<String>,
 }
 
-struct Destination {
-    path: PathBuf,
-    #[cfg(any(unix, windows))]
-    original: Option<(same_file::Handle, super::AafStamp)>,
-}
-
-// Resolve a link once, before writing any WAVs. A later retarget must not redirect the AAF.
-fn destination(path: &str, replace: bool) -> Result<Destination> {
-    crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    let path = if replace && !cfg!(target_arch = "wasm32") { written_path(path)? } else { PathBuf::from(path) };
-    crate::file_access::check_write(&path).map_err(EngineError::Io)?;
-    #[cfg(any(unix, windows))]
-    let original = if replace && path.try_exists().map_err(|e| bad(e.to_string()))? {
-        if !std::fs::symlink_metadata(&path).map_err(|e| bad(e.to_string()))?.is_file() {
-            return Err(bad(format!("{}: not a regular file", path.display())));
-        }
-        let file = std::fs::OpenOptions::new().write(true).open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
-        let stamp = super::AafStamp::new(&file)?;
-        Some((same_file::Handle::from_file(file).map_err(|e| bad(e.to_string()))?, stamp))
-    } else {
-        None
-    };
-    Ok(Destination {
-        path,
-        #[cfg(any(unix, windows))]
-        original,
-    })
-}
-
 // Leave room for the collision suffix "-10000" and ".wav" on byte-limited filesystems.
 // Channel suffixes are part of the source name. Keep them when shortening a long stem.
 fn sidecar_stem(name: &str) -> String {
@@ -256,7 +231,10 @@ fn write_all(
     } else if !export.media.is_empty() {
         let target = &destination.path;
         let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("Export");
-        let folder = format!("{stem} Audio Files");
+        // Bound the component in bytes without splitting a UTF-8 character.
+        let suffix = " Audio Files";
+        let stem = &stem[..stem.floor_char_boundary(255 - suffix.len())];
+        let folder = format!("{stem}{suffix}");
         // A lossy name would put the audio in another folder than the one the AAF's locators name.
         let dir = target.parent().unwrap_or_else(|| Path::new("")).join(&folder);
         let dir = dir.to_str().ok_or_else(|| bad(format!("the audio folder's path is not valid Unicode: {}", dir.display())))?.to_owned();
@@ -285,133 +263,4 @@ fn write_all(
     let (bytes, changed) = write(&export.document, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
     publish(destination, &bytes)?;
     Ok((bytes.len(), changed))
-}
-
-fn publish(destination: &Destination, bytes: &[u8]) -> Result<()> {
-    let target = &destination.path;
-    #[cfg(any(unix, windows))]
-    if let Some((original, stamp)) = &destination.original {
-        use std::io::Write;
-        crate::file_access::check_write(target).map_err(EngineError::Io)?;
-        return stage_replacement(target, original, stamp, |file| file.write_all(bytes)).map_err(|e| bad(format!("{}: {e}", target.display())));
-    }
-    // Exclusive creation also protects a destination that appeared during encoding.
-    let path = target.to_str().ok_or_else(|| bad("the AAF path is not valid Unicode"))?;
-    write_new_file(path, bytes)
-}
-
-#[cfg(any(unix, windows))]
-fn stage_replacement(
-    target: &Path,
-    original: &same_file::Handle,
-    stamp: &super::AafStamp,
-    write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    use std::io::{Error, ErrorKind};
-    let meta = std::fs::symlink_metadata(target)?;
-    if !meta.is_file() {
-        return Err(Error::other("not a regular file"));
-    }
-    if meta.permissions().readonly() {
-        return Err(ErrorKind::PermissionDenied.into());
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        if original.as_file().metadata()?.nlink() > 1 {
-            return Err(super::hard_link_export_error());
-        }
-    }
-    #[cfg(windows)]
-    let _checked = super::open_existing_export(target)?;
-    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-    write(staged.as_file_mut())?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::{MetadataExt, PermissionsExt};
-        let new = staged.as_file().metadata()?;
-        if (meta.uid(), meta.gid()) != (new.uid(), new.gid()) {
-            return Err(Error::other("cannot preserve AAF ownership; choose a new export path"));
-        }
-        staged.as_file().set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
-    }
-    staged.as_file().sync_all()?;
-    let current = std::fs::symlink_metadata(target)?;
-    if !current.is_file()
-        || current.permissions() != meta.permissions()
-        || same_file::Handle::from_path(target)? != *original
-        || stamp.check_unchanged().is_err()
-    {
-        return Err(Error::other("AAF changed during export; choose a new path or try again"));
-    }
-    #[cfg(unix)]
-    {
-        staged.persist(target).map_err(|e| e.error)?;
-        super::sync_dir(dir);
-    }
-    #[cfg(windows)]
-    {
-        // ReplaceFile carries the destination's access control list across the replacement.
-        let tmp = staged.into_temp_path();
-        let text = |p: &Path| p.to_str().map(str::to_owned).ok_or(ErrorKind::InvalidInput);
-        winsafe::ReplaceFile(&text(target)?, &text(&tmp)?, None, winsafe::co::REPLACEFILE::default()).map_err(|e| Error::other(e.to_string()))?;
-    }
-    Ok(())
-}
-
-#[cfg(all(test, any(unix, windows)))]
-mod tests {
-    use super::*;
-    use std::io::Write;
-
-    #[test]
-    fn aaf_export_partial_write_keeps_previous_file_and_removes_stage() {
-        let dir = tempfile::tempdir().unwrap();
-        let target = dir.path().join("old.aaf");
-        std::fs::write(&target, b"good").unwrap();
-        let dest = destination(target.to_str().unwrap(), true).unwrap();
-        let (original, stamp) = dest.original.as_ref().unwrap();
-        let err = stage_replacement(&target, original, stamp, |file| {
-            file.write_all(b"partial")?;
-            Err(std::io::Error::other("simulated full disk"))
-        })
-        .unwrap_err();
-        assert_eq!(err.to_string(), "simulated full disk");
-        assert_eq!(std::fs::read(&target).unwrap(), b"good");
-        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-    }
-
-    #[test]
-    fn aaf_export_does_not_overwrite_an_intervening_save() {
-        let dir = tempfile::tempdir().unwrap();
-        let file = dir.path().join("project.aaf");
-        std::fs::write(&file, b"old").unwrap();
-        let dest = destination(file.to_str().unwrap(), true).unwrap();
-        std::fs::write(&file, b"later edit").unwrap();
-        assert!(publish(&dest, b"export").is_err());
-        assert_eq!(std::fs::read(&file).unwrap(), b"later edit");
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn aaf_export_retargeted_link_does_not_redirect_publication() {
-        use std::os::unix::fs::symlink;
-        let dir = tempfile::tempdir().unwrap();
-        let first = dir.path().join("first.aaf");
-        let second = dir.path().join("second.aaf");
-        let link = dir.path().join("link.aaf");
-        std::fs::write(&first, b"old").unwrap();
-        std::fs::write(&second, b"other").unwrap();
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o640)).unwrap();
-        symlink(&first, &link).unwrap();
-        let resolved = destination(link.to_str().unwrap(), true).unwrap();
-        std::fs::remove_file(&link).unwrap();
-        symlink(&second, &link).unwrap();
-        publish(&resolved, b"updated").unwrap();
-        assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o640);
-        assert_eq!(std::fs::read(first).unwrap(), b"updated");
-        assert_eq!(std::fs::read(link).unwrap(), b"other");
-    }
 }

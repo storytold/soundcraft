@@ -12,6 +12,230 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 mod aaf_export;
+mod aaf_output {
+    use super::{write_new_file, written_path};
+    use crate::{EngineError, Result};
+    #[cfg(any(unix, windows))]
+    use std::path::Path;
+    use std::path::PathBuf;
+
+    fn bad(message: impl Into<String>) -> EngineError {
+        EngineError::Io(message.into())
+    }
+
+    pub(super) struct Destination {
+        pub(super) path: PathBuf,
+        #[cfg(any(unix, windows))]
+        original: Option<(same_file::Handle, super::AafStamp)>,
+    }
+
+    // Resolve a link once, before writing any WAVs. A later retarget must not redirect the AAF.
+    pub(super) fn destination(path: &str, replace: bool) -> Result<Destination> {
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        let path = if replace && !cfg!(target_arch = "wasm32") { written_path(path)? } else { PathBuf::from(path) };
+        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+        #[cfg(any(unix, windows))]
+        let original = if replace && path.try_exists().map_err(|e| bad(e.to_string()))? {
+            if !std::fs::symlink_metadata(&path).map_err(|e| bad(e.to_string()))?.is_file() {
+                return Err(bad(format!("{}: not a regular file", path.display())));
+            }
+            let file = std::fs::OpenOptions::new().write(true).open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+            let stamp = super::AafStamp::new(&file)?;
+            Some((same_file::Handle::from_file(file).map_err(|e| bad(e.to_string()))?, stamp))
+        } else {
+            None
+        };
+        Ok(Destination {
+            path,
+            #[cfg(any(unix, windows))]
+            original,
+        })
+    }
+
+    pub(super) fn publish(destination: &Destination, bytes: &[u8]) -> Result<()> {
+        let target = &destination.path;
+        #[cfg(any(unix, windows))]
+        if let Some((original, stamp)) = &destination.original {
+            use std::io::Write;
+            crate::file_access::check_write(target).map_err(EngineError::Io)?;
+            return stage_replacement(target, original, stamp, |file| file.write_all(bytes)).map_err(|e| bad(format!("{}: {e}", target.display())));
+        }
+        // Exclusive creation also protects a destination that appeared during encoding.
+        let path = target.to_str().ok_or_else(|| bad("the AAF path is not valid Unicode"))?;
+        write_new_file(path, bytes)
+    }
+
+    #[cfg(any(unix, windows))]
+    fn stage_replacement(
+        target: &Path,
+        original: &same_file::Handle,
+        stamp: &super::AafStamp,
+        write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
+    ) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        let meta = std::fs::symlink_metadata(target)?;
+        if !meta.is_file() {
+            return Err(Error::other("not a regular file"));
+        }
+        if meta.permissions().readonly() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            if original.as_file().metadata()?.nlink() > 1 {
+                return Err(super::hard_link_export_error());
+            }
+        }
+        #[cfg(windows)]
+        let _checked = super::open_existing_export(target)?;
+        let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(unix)]
+        check_acl(target, staged.path())?;
+        write(staged.as_file_mut())?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
+            let new = staged.as_file().metadata()?;
+            if (meta.uid(), meta.gid()) != (new.uid(), new.gid()) {
+                return Err(Error::other("cannot preserve AAF ownership; choose a new export path"));
+            }
+            staged.as_file().set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
+        }
+        staged.as_file().sync_all()?;
+        let current = std::fs::symlink_metadata(target)?;
+        if !current.is_file()
+            || current.permissions() != meta.permissions()
+            || same_file::Handle::from_path(target)? != *original
+            || stamp.check_unchanged().is_err()
+        {
+            return Err(Error::other("AAF changed during export; choose a new path or try again"));
+        }
+        #[cfg(unix)]
+        {
+            check_acl(target, staged.path())?;
+            staged.persist(target).map_err(|e| e.error)?;
+            super::sync_dir(dir);
+        }
+        #[cfg(windows)]
+        {
+            // ReplaceFile carries the destination's access control list across the replacement.
+            let tmp = staged.into_temp_path();
+            let text = |p: &Path| p.to_str().map(str::to_owned).ok_or(ErrorKind::InvalidInput);
+            winsafe::ReplaceFile(&text(target)?, &text(&tmp)?, None, winsafe::co::REPLACEFILE::default()).map_err(|e| Error::other(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    // Mode bits cannot represent a named user, deny entry or inherited ACL.
+    // Refuse both an existing ACL and one inherited by the temporary file.
+    #[cfg(unix)]
+    fn check_acl(target: &Path, stage: &Path) -> std::io::Result<()> {
+        for path in [target, stage] {
+            #[cfg(any(target_os = "linux", target_os = "android"))]
+            let plain = match rustix::fs::getxattr_query(path, "system.posix_acl_access") {
+                Err(rustix::io::Errno::NODATA) => true,
+                Err(e) => return Err(e.into()),
+                Ok(_) => false,
+            };
+            #[cfg(target_os = "macos")]
+            let plain = exacl::getfacl(path, None)?.is_empty();
+            #[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+            let plain = {
+                let _ = path;
+                false
+            };
+            if !plain {
+                return Err(std::io::Error::other("cannot preserve AAF access control list; choose a new export path"));
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(all(test, any(unix, windows)))]
+    mod tests {
+        use super::*;
+        use std::io::Write;
+
+        #[test]
+        fn aaf_export_partial_write_keeps_previous_file_and_removes_stage() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("old.aaf");
+            std::fs::write(&target, b"good").unwrap();
+            let dest = destination(target.to_str().unwrap(), true).unwrap();
+            let (original, stamp) = dest.original.as_ref().unwrap();
+            let err = stage_replacement(&target, original, stamp, |file| {
+                file.write_all(b"partial")?;
+                Err(std::io::Error::other("simulated full disk"))
+            })
+            .unwrap_err();
+            assert_eq!(err.to_string(), "simulated full disk");
+            assert_eq!(std::fs::read(&target).unwrap(), b"good");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+
+        #[test]
+        fn aaf_export_does_not_overwrite_an_intervening_save() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("project.aaf");
+            std::fs::write(&file, b"old").unwrap();
+            let dest = destination(file.to_str().unwrap(), true).unwrap();
+            std::fs::write(&file, b"later edit").unwrap();
+            assert!(publish(&dest, b"export").is_err());
+            assert_eq!(std::fs::read(&file).unwrap(), b"later edit");
+        }
+
+        #[cfg(unix)]
+        #[test]
+        fn aaf_export_retargeted_link_does_not_redirect_publication() {
+            use std::os::unix::fs::symlink;
+            let dir = tempfile::tempdir().unwrap();
+            let first = dir.path().join("first.aaf");
+            let second = dir.path().join("second.aaf");
+            let link = dir.path().join("link.aaf");
+            std::fs::write(&first, b"old").unwrap();
+            std::fs::write(&second, b"other").unwrap();
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&first, std::fs::Permissions::from_mode(0o640)).unwrap();
+            symlink(&first, &link).unwrap();
+            let resolved = destination(link.to_str().unwrap(), true).unwrap();
+            std::fs::remove_file(&link).unwrap();
+            symlink(&second, &link).unwrap();
+            publish(&resolved, b"updated").unwrap();
+            assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o640);
+            assert_eq!(std::fs::read(first).unwrap(), b"updated");
+            assert_eq!(std::fs::read(link).unwrap(), b"other");
+        }
+
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        #[test]
+        fn aaf_export_refuses_to_drop_access_acl() {
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("restricted.aaf");
+            std::fs::write(&file, b"old").unwrap();
+            #[cfg(target_os = "macos")]
+            exacl::setfacl(&[&file], &[exacl::AclEntry::deny_user("nobody", exacl::Perm::READ, None)], None).unwrap();
+            #[cfg(target_os = "linux")]
+            {
+                // Linux POSIX ACL xattr v2: owner rw, named user r, group none, mask r, other none.
+                let mut acl = 2u32.to_le_bytes().to_vec();
+                for (tag, perm, id) in [(1u16, 6u16, u32::MAX), (2, 4, 65534), (4, 0, u32::MAX), (16, 4, u32::MAX), (32, 0, u32::MAX)] {
+                    acl.extend(tag.to_le_bytes());
+                    acl.extend(perm.to_le_bytes());
+                    acl.extend(id.to_le_bytes());
+                }
+                rustix::fs::setxattr(&file, "system.posix_acl_access", &acl, rustix::fs::XattrFlags::empty()).unwrap();
+            }
+            let dest = destination(file.to_str().unwrap(), true).unwrap();
+            let err = publish(&dest, b"replacement").unwrap_err();
+            assert!(err.to_string().contains("access control list"), "{err}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"old");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        }
+    }
+}
+
 pub(crate) use aaf_export::export_aaf;
 mod bundle;
 mod import;

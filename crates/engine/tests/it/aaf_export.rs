@@ -482,3 +482,16 @@ fn aaf_replace_refuses_hard_links_and_removes_new_audio() {
     assert_eq!(std::fs::read(&target).unwrap(), b"original");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
 }
+
+#[test]
+fn long_aaf_stem_keeps_linked_media_reachable() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
+    let path = dir.path().join(format!("{}.aaf", "映".repeat(83)));
+    let (_, document) = export(&mut e, &path, json!({}));
+    let relative = document.sources[0].path.as_ref().unwrap();
+    let audio = dir.path().join(relative);
+    assert!(audio.is_file());
+    let preview = Engine::default().execute("file.preview_aaf", &json!({"path":path,"media_dir":audio.parent().unwrap()})).unwrap();
+    assert_eq!(preview["tracks"][0]["clips"], 1);
+}
