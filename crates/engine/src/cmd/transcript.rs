@@ -1,0 +1,199 @@
+//! Speech to text (gaps G-18): transcribe clips with craft-asr's local recognisers, and list,
+//! download and remove the speech models they run on.
+//!
+//! Recognition runs on this machine; the audio never leaves it. A model is downloaded only by
+//! `transcript.download_model`, which hosts run after showing the size, source and licence that
+//! `transcript.models` reports: running the command is the consent. Without the `whisper` feature
+//! the commands still list the catalogue and say that this build cannot transcribe.
+//!
+//! This first step returns the words; it does not store them in the session yet.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use craft_asr::transcribe::{self as asr, Options, Transcriber, models};
+use serde_json::{Value, json};
+use soundcraft_model::{ClipContent, ClipId};
+
+use super::{CommandSpec, always, bad, clip_ids_param, str_param};
+use crate::{Engine, Result, cmd};
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![
+        cmd!(
+            query "transcript.models",
+            "Speech Models",
+            [],
+            None,
+            "{} — the speech models this build knows: id, name, languages, size in bytes, licence, author, source and whether each is installed; `transcribe` and `download` say whether this build can run and fetch them",
+            always,
+            list_models
+        ),
+        cmd!(
+            noundo "transcript.download_model",
+            "Download Speech Model",
+            [],
+            None,
+            "{model?: 'whisper-base'} — downloads the model into the speech-model folder, checking each file's size and SHA-256; show its size, source and licence (transcript.models) before running this",
+            always,
+            download_model
+        ),
+        cmd!(
+            noundo "transcript.remove_model",
+            "Remove Speech Model",
+            [],
+            None,
+            "{model?: 'whisper-base'} — deletes a downloaded model's files (only the catalogue's own files)",
+            always,
+            remove_model
+        ),
+        cmd!(
+            query "transcript.clips",
+            "Transcribe Clips",
+            [],
+            None,
+            "{clips?: [ids], clip?: id, model?: 'whisper-base', language?: 'en'} (default: the selected clips) — the words spoken in each audio clip as heard (gain and fades applied), with start and end in session samples; changes nothing",
+            always,
+            transcribe_clips
+        ),
+    ]
+}
+
+/// The speech-model folder: the engine's [`Engine::speech_models`], set by the app from its
+/// settings folder.
+fn models_dir(e: &Engine, cmd: &str) -> Result<PathBuf> {
+    e.speech_models.clone().ok_or_else(|| bad(cmd, "no folder for speech models (the app has no settings folder)"))
+}
+
+fn model_param(cmd: &str, p: &Value) -> Result<&'static models::ModelInfo> {
+    let id = str_param(p, "model").unwrap_or(models::DEFAULT_MODEL);
+    models::find(id).ok_or_else(|| bad(cmd, format!("unknown speech model `{id}` (transcript.models lists them)")))
+}
+
+fn list_models(e: &mut Engine, _: &Value) -> Result<Value> {
+    let dir = e.speech_models.clone();
+    let list: Vec<Value> = models::catalogue()
+        .iter()
+        .map(|m| {
+            json!({
+                "id": m.id,
+                "name": m.name,
+                "multilingual": m.multilingual,
+                "description": m.description,
+                "size": m.size(),
+                "license": m.license,
+                "license_url": m.license_url,
+                "author": m.author,
+                "source": m.source,
+                "installed": dir.as_deref().is_some_and(|d| models::installed(d, m)),
+            })
+        })
+        .collect();
+    Ok(json!({
+        "models": list,
+        "default": models::DEFAULT_MODEL,
+        "transcribe": asr::available(),
+        "download": cfg!(feature = "speech-download"),
+        "dir": dir.map(|d| d.to_string_lossy().into_owned()),
+    }))
+}
+
+fn download_model(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "transcript.download_model";
+    let m = model_param(cmd, p)?;
+    let dir = models_dir(e, cmd)?;
+    if models::installed(&dir, m) {
+        return Ok(json!({"model": m.id, "installed": true, "downloaded": 0}));
+    }
+    let bytes = fetch(&dir, m).map_err(|err| bad(cmd, format!("{}: {err}", m.name)))?;
+    Ok(json!({"model": m.id, "installed": models::installed(&dir, m), "downloaded": bytes}))
+}
+
+/// Download `m` into `dir`, returning how many bytes were fetched.
+#[cfg(feature = "speech-download")]
+fn fetch(dir: &Path, m: &models::ModelInfo) -> std::result::Result<u64, String> {
+    let manifest = m.manifest();
+    let mut consent = craft_asr::Consent::new();
+    // running the command is the consent: the host showed the size, source and licence first
+    consent.accept(&manifest).map_err(|err| err.to_string())?;
+    let mut fetched = 0;
+    craft_asr::download_with(&consent, &manifest, &models::model_dir(dir, m), &craft_asr::HttpTransport::new(), &mut |done, _| fetched = done)
+        .map_err(|err| err.to_string())?;
+    Ok(fetched)
+}
+
+#[cfg(not(feature = "speech-download"))]
+fn fetch(_: &Path, _: &models::ModelInfo) -> std::result::Result<u64, String> {
+    Err("model downloads are not available in this build (built without the `speech-download` feature)".into())
+}
+
+fn remove_model(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "transcript.remove_model";
+    let m = model_param(cmd, p)?;
+    let dir = models::model_dir(&models_dir(e, cmd)?, m);
+    // only the catalogue's files and the download's provenance sidecar: nothing else in the folder
+    let names: Vec<&str> = m.files.iter().map(|f| f.name).chain(["manifest.json"]).collect();
+    let freed = crate::io::remove_named_files(&dir, &names).map_err(|err| bad(cmd, err.to_string()))?;
+    Ok(json!({"model": m.id, "freed": freed}))
+}
+
+/// The recogniser for `p`: the engine's own [`Engine::transcriber`] when one is set (tests and
+/// agents that bring their own transcript), otherwise the downloaded model.
+fn transcriber(e: &Engine, cmd: &str, p: &Value) -> Result<Arc<dyn Transcriber>> {
+    if let Some(t) = &e.transcriber {
+        return Ok(Arc::clone(t));
+    }
+    let m = model_param(cmd, p)?;
+    if !asr::available() {
+        return Err(bad(cmd, "this build cannot transcribe (built without the `whisper` feature)"));
+    }
+    let dir = models_dir(e, cmd)?;
+    if !models::installed(&dir, m) {
+        return Err(bad(cmd, format!("{} is not downloaded yet (transcript.download_model)", m.name)));
+    }
+    asr::load(&dir, m.id).map_err(|err| bad(cmd, err.to_string()))
+}
+
+fn transcribe_clips(e: &mut Engine, p: &Value) -> Result<Value> {
+    let cmd = "transcript.clips";
+    let ids: Vec<ClipId> = clip_ids_param(e, p);
+    if ids.is_empty() {
+        return Err(bad(cmd, "no clips: pass `clips`, or select audio clips"));
+    }
+    let t = transcriber(e, cmd, p)?;
+    let opts = Options { language: str_param(p, "language").map(str::to_string), ..Options::default() };
+    let s = e.session();
+    let rate = s.sample_rate.hz();
+    let mut out = Vec::new();
+    for id in ids {
+        let Some((track, clip)) = s.find_clip(id) else {
+            return Err(bad(cmd, format!("no clip {}", id.0)));
+        };
+        if !matches!(clip.content, ClipContent::Audio { .. }) {
+            return Err(bad(cmd, format!("clip {} has no audio", id.0)));
+        }
+        // the clip as heard on its track: gain, envelope and fades applied
+        let range = clip.range();
+        let audio = crate::io::render_track_checked(s, track, range, &clip.name, soundcraft_mix::render_clips)?;
+        let mono = asr::downmix(&audio);
+        let speech = craft_asr::audio::resample_linear(&mono, rate, asr::SAMPLE_RATE);
+        let words = t.transcribe(&speech, &opts, &mut |_, _| true).map_err(|err| bad(cmd, format!("clip {}: {err}", id.0)))?;
+        let at = |tick: craft_time::Tick| range.start + ticks_to_samples(tick, rate);
+        let list: Vec<Value> = words
+            .words
+            .iter()
+            .map(|w| json!({"text": w.text, "start": at(w.start), "end": at(w.end), "confidence": w.confidence, "speaker": w.speaker}))
+            .collect();
+        out.push(json!({"clip": id.0, "track": track.0, "language": words.language, "speakers": words.speakers.len(), "words": list}));
+    }
+    Ok(json!({"model": t.id(), "clips": out}))
+}
+
+/// Media time in ticks as samples at `rate`, rounded to the nearest sample.
+fn ticks_to_samples(t: craft_time::Tick, rate: u32) -> i64 {
+    let per_second = craft_time::TICKS_PER_SECOND as i128;
+    ((t.0 as i128 * rate as i128 + per_second / 2) / per_second) as i64
+}
+
+#[cfg(test)]
+mod tests;

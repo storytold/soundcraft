@@ -32,16 +32,24 @@ fn load_engine(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliErro
     if let Some(save) = args.save_path() {
         unicode(&save)?;
     }
-    if let Some(p) = &args.input {
+    let mut e = if let Some(p) = &args.input {
         let mut e = Engine::default();
         let missing = soundcraft_engine::io::open_session(&mut e, p)?;
         warn_missing(err, &missing);
-        Ok(e)
+        e
     } else if args.demo {
-        Ok(soundcraft_engine::demo::demo_engine())
+        soundcraft_engine::demo::demo_engine()
     } else {
-        Ok(Engine::default())
-    }
+        Engine::default()
+    };
+    e.speech_models = speech_models();
+    Ok(e)
+}
+
+/// Where speech models are downloaded to and loaded from: `speech-models` in SoundCraft's
+/// settings folder, shared with the app.
+pub(crate) fn speech_models() -> Option<std::path::PathBuf> {
+    soundcraft_automation::profile::config_dir().map(|d| d.join("speech-models"))
 }
 
 fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), CliError> {

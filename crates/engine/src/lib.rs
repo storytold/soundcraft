@@ -219,6 +219,12 @@ pub struct Engine {
     /// The host searches for missing recordings in the background after opening a session.
     #[cfg(any(unix, windows))]
     pub defer_catalog: bool,
+    /// The folder speech models are downloaded to and loaded from (`transcript.*`); set by the
+    /// app from its settings folder. `None`: no models.
+    pub speech_models: Option<std::path::PathBuf>,
+    /// A recogniser that replaces the downloaded models for `transcript.clips` (tests, and agents
+    /// that bring their own transcript).
+    pub transcriber: Option<std::sync::Arc<dyn craft_asr::transcribe::Transcriber>>,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -281,6 +287,8 @@ impl Engine {
             catalog_index: None,
             #[cfg(any(unix, windows))]
             defer_catalog: false,
+            speech_models: None,
+            transcriber: None,
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
