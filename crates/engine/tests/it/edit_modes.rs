@@ -951,6 +951,8 @@ fn the_record_call_that_ends_a_pass_keeps_its_choice_over_edit_locked_clips() {
     for (start, end) in [("place", json!({})), ("keep", json!({"over_edit_locked": "place"})), ("ask", json!({"over_edit_locked": "keep"}))] {
         let mut e = Engine::default();
         run(&mut e, "transport.record", json!({"over_edit_locked": start}));
+        // The host takes the request and starts the pass.
+        e.transport_requests.clear();
         e.transport.recording = true;
         let r = e.execute("transport.record", &end).unwrap();
         assert_eq!(e.over_edit_locked, OverEditLocked::parse(start).unwrap(), "{start} then {end}");

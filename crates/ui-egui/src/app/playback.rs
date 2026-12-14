@@ -446,6 +446,15 @@ impl SoundApp {
         }
     }
 
+    /// Start a record pass with `over` as its choice over edit-locked clips. A pass that a Stop queued
+    /// before this Record ended was finished with its own choice.
+    fn start_record_pass(&mut self, over: soundcraft_engine::io::OverEditLocked) {
+        self.start_recording();
+        if self.engine.transport.recording {
+            self.engine.over_edit_locked = over;
+        }
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
@@ -502,7 +511,7 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::Record => {
+                TransportRequest::Record(over) => {
                     if self.engine.transport.recording {
                         // Punching out ends the take; while playing, the transport keeps
                         // running, like QuickPunch. `finish_recording` places the take
@@ -513,7 +522,7 @@ impl SoundApp {
                             self.stop_play();
                         }
                     } else {
-                        self.start_recording();
+                        self.start_record_pass(over);
                     }
                 }
                 TransportRequest::Locate(at) => {
@@ -656,7 +665,7 @@ mod tests {
         // Punch out two seconds in: the playhead must keep its place, not restart from the top.
         app.start_play(96_000, None, None);
         app.engine.transport.recording = true;
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         assert!(!app.engine.transport.recording, "the take ends");
         assert!(app.punch.is_none(), "the punch clears");
@@ -677,11 +686,40 @@ mod tests {
         app.start_play(96_000, None, None);
         app.engine.transport.playing = false;
         app.engine.transport.recording = true;
-        app.engine.transport_requests.push(TransportRequest::Record);
+        app.engine.transport_requests.push(TransportRequest::Record(Default::default()));
         app.handle_transport(1.0 / 60.0);
         assert!(!app.engine.transport.recording);
         assert!(!app.is_playing());
         assert_eq!(app.engine.transport.position, 96_000, "the playhead stays where it stopped");
+    }
+
+    /// A Stop and a Record that reach the window in one frame while a pass runs (a control client
+    /// sends both before the window handles either): the Stop ends the pass with the pass's choice
+    /// over edit-locked clips, and the Record starts the next pass with its own.
+    #[test]
+    fn a_record_queued_behind_a_stop_starts_its_pass_with_its_own_choice() {
+        use soundcraft_engine::io::OverEditLocked;
+        use soundcraft_playback::midi::MidiInputs;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track.0], "value": true})).unwrap();
+        app.run("transport.record", json!({"over_edit_locked": "place"})).unwrap();
+        app.handle_transport(1.0 / 6000.0);
+        assert!(app.engine.transport.recording, "the first pass runs");
+        app.run("transport.stop", json!({})).unwrap();
+        let r = app.run("transport.record", json!({"over_edit_locked": "keep"})).unwrap();
+        assert_eq!(r["over_edit_locked"], "keep", "the reply names the choice of the pass the call starts");
+        assert_eq!(app.engine.over_edit_locked, OverEditLocked::Place, "the running pass keeps its choice until it ends");
+        app.handle_transport(1.0 / 6000.0);
+        assert!(app.engine.transport.recording, "the Record started the next pass");
+        assert_eq!(app.engine.over_edit_locked, OverEditLocked::Keep, "the next pass has the Record's choice");
+        let r = app.run("transport.record", json!({"over_edit_locked": "ask"})).unwrap();
+        assert_eq!(r["over_edit_locked"], "keep", "a punch-out keeps the pass's choice");
+        app.handle_transport(1.0 / 6000.0);
+        assert!(!app.engine.transport.recording);
+        assert_eq!(app.engine.over_edit_locked, OverEditLocked::Keep);
     }
 
     /// Record the edit selection `from..to` on the armed tracks with `params`, playing a short note

@@ -100,7 +100,9 @@ pub enum TransportRequest {
     PlayFrom(Samples),
     Stop,
     TogglePlay,
-    Record,
+    /// Record, or punch out of the running pass. A Record that starts a pass gives it this choice
+    /// over edit-locked clips ([`Engine::over_edit_locked`]); one that ends a pass keeps the pass's.
+    Record(io::OverEditLocked),
     Locate(Samples),
     PlaySelection,
     Pause,

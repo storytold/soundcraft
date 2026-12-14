@@ -13,7 +13,8 @@ use std::path::{Path, PathBuf};
 
 /// What a record pass does with an audio take that would change an edit-locked clip: the
 /// `over_edit_locked` of `transport.record`. A MIDI take does not ask: it is recorded into the clip.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OverEditLocked {
     /// Hold the take off the timeline ([`HeldTake`]): what a pass nobody can be asked about does.
     #[default]

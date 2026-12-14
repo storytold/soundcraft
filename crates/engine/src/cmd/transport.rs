@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
-        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass. The call that starts the pass chooses: during a pass the choice is kept and the param only checked. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way. A time-locked clip is always cut around the take. Returns the choice in effect", always, record),
+        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass. The call that starts the pass chooses: during a pass the choice is kept and the param only checked; a call queued behind a Stop starts the next pass with its own choice. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way. A time-locked clip is always cut around the take. Returns the choice in effect for the pass the call starts or ends", always, record),
         cmd!(query "transport.held_takes", "Held Takes", [], None, "{} — the takes the last record pass held because they would change an edit-locked clip: track, start, end, kind (audio: a MIDI take is never held) and the edit-locked clips they cover. They are held until the next record pass ends or the session is replaced; while held, a take's file stays in the Clip List through Undo and Redo; Undo or Redo that takes a take's track away lets that take go", always, held_takes),
         cmd!(
             "transport.place_held_takes",
@@ -62,12 +62,31 @@ fn record(e: &mut Engine, p: &Value) -> Result<Value> {
             .and_then(OverEditLocked::parse)
             .ok_or_else(|| bad("transport.record", "`over_edit_locked` must be \"keep\", \"place\" or \"ask\""))?,
     };
-    // The call that starts the pass chooses; one that ends it (a punch-out) keeps that choice.
-    if !e.transport.recording {
+    // The call that starts the pass chooses; one that ends it (a punch-out) keeps that choice. The
+    // request carries the choice, and the host gives it to the pass when the request starts one: a
+    // Stop queued before it ends the running pass first, with that pass's choice.
+    let (running, choice) = pass_after_queue(e);
+    if !running && !e.transport.recording {
         e.over_edit_locked = over;
     }
-    e.transport_requests.push(TransportRequest::Record);
-    Ok(json!({"over_edit_locked": e.over_edit_locked.name()}))
+    e.transport_requests.push(TransportRequest::Record(over));
+    Ok(json!({"over_edit_locked": if running { choice } else { over }.name()}))
+}
+
+/// Whether a record pass runs once the host has taken the requests queued so far, and the choice
+/// over edit-locked clips it then has. A Stop, a Pause, Play/Stop and a session reset end a pass; a
+/// Record ends one or starts one with its own choice.
+fn pass_after_queue(e: &Engine) -> (bool, OverEditLocked) {
+    let (mut running, mut choice) = (e.transport.recording, e.over_edit_locked);
+    for r in &e.transport_requests {
+        match r {
+            TransportRequest::Stop | TransportRequest::Pause | TransportRequest::TogglePlay | TransportRequest::ResetSession => running = false,
+            TransportRequest::Record(over) if !running => (running, choice) = (true, *over),
+            TransportRequest::Record(_) => running = false,
+            _ => {}
+        }
+    }
+    (running, choice)
 }
 
 fn held_takes(e: &mut Engine, _: &Value) -> Result<Value> {

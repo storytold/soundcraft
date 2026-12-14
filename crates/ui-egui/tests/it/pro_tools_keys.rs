@@ -152,7 +152,7 @@ fn f12_records_ctrl_tab_goes_back_off_macos_and_cmd_alt_tab_toggles_tab_to_trans
     for (os, cmd) in OSES {
         let (ctx, mut app) = rig(os);
         press(&ctx, &mut app, Key::F12, Modifiers::NONE);
-        assert_eq!(app.engine.transport_requests.last(), Some(&TransportRequest::Record), "{os:?}");
+        assert_eq!(app.engine.transport_requests.last(), Some(&TransportRequest::Record(soundcraft_engine::io::OverEditLocked::Ask)), "{os:?}");
 
         let clip = app.engine.session().track_by_name("Kick").unwrap().clips()[0].range();
         let mid = clip.start + clip.len() / 2;
