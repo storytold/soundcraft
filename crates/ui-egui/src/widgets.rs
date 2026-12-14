@@ -333,14 +333,16 @@ pub(crate) fn selector_box_named(ui: &mut Ui, width: f32, height: f32, text: &st
     resp.on_hover_text(tooltip)
 }
 
-/// Rotary knob for pan / send pan (-1..1). Drag vertically; double-click resets.
+/// Rotary knob for pan / send pan (-1..1). Drag vertically; double-click resets. While Ctrl
+/// (Command on a Mac) is held, a drag turns it a tenth as far, as on a [`fader`].
 pub fn pan_knob(ui: &mut Ui, size: f32, value: &mut f32, tip: &str) -> Response {
     let t = Tokens::current();
     let (r, resp) = ui.allocate_exact_size(vec2(size, size), Sense::click_and_drag());
     resp.widget_info(|| egui::WidgetInfo::slider(ui.is_enabled(), f64::from(*value), tip));
     if resp.dragged() {
         let d = resp.drag_delta();
-        *value = (*value + (d.x - d.y) * 0.01).clamp(-1.0, 1.0);
+        let fine = ui.input(|i| i.modifiers.command || i.modifiers.ctrl);
+        *value = (*value + (d.x - d.y) * if fine { 0.001 } else { 0.01 }).clamp(-1.0, 1.0);
     }
     if resp.double_clicked() {
         *value = 0.0;
@@ -430,6 +432,40 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
         let color = zones.iter().find(|z| held <= z.1).map_or(t.meter_red, |z| z.2);
         p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(held) - 1.0..=y(held) + 1.0), 0.0, color);
     }
+}
+
+/// The clip light along the top of the meter (or row of meters) drawn in `r`, as a control: while it is lit, a click or
+/// the keyboard clears it. Returns true when a lit light was pressed. `name` names the meter for screen readers, which
+/// also hear whether the light is lit. An unlit light takes no clicks and no keyboard focus, except that a light which
+/// holds the focus keeps it: pressing it by keyboard turns it dark on the focused control rather than dropping the focus.
+pub fn clip_light(ui: &mut Ui, r: Rect, id: egui::Id, clip: bool, name: &str) -> bool {
+    // Taller than the 3-point light itself, so it is easy to hit.
+    let band = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 6.0));
+    let live = clip || ui.memory(|m| m.has_focus(id));
+    let resp = ui.interact(band, id, if live { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, live, clip, crate::localized_format!("{name} clip light", name = name)));
+    if resp.has_focus() {
+        focus_ring(ui.painter(), band);
+    }
+    let pressed = clip && resp.clicked();
+    if clip {
+        resp.on_hover_text(crate::localization::text("Clipped: click to clear the clip lights"));
+    }
+    pressed
+}
+
+/// The two tones of [`focus_ring`], outer then inner: one of them stands out from whatever the ring sits on (a panel,
+/// a dark meter body, a lit or dark clip light), and they stand out from each other, in both themes.
+pub(crate) fn focus_ring_colors(t: &Tokens) -> [Color32; 2] {
+    [t.text, t.window_bg]
+}
+
+/// A two-tone keyboard-focus outline drawn just outside `r`, for small controls whose surroundings change between
+/// light and dark (a clip light sits between a panel and a meter body).
+fn focus_ring(p: &Painter, r: Rect) {
+    let [outer, inner] = focus_ring_colors(&Tokens::current());
+    p.rect_stroke(r.expand(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Outside);
+    p.rect_stroke(r.expand(2.0), 0.0, Stroke::new(1.0, outer), StrokeKind::Outside);
 }
 
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
@@ -548,10 +584,11 @@ struct FineDrag {
 }
 
 /// A horizontal slider that moves a tenth as far for the same drag while Ctrl (Command on a Mac)
-/// is held, as a [`fader`] does, on the rail and on the value box. Pressing or releasing the key
-/// during a drag on the rail or the value box leaves the value where it is, and the drag goes on
-/// from there. The value box shows the decimal places that a tenth of a point's step needs, and a
-/// drag on the rail that the key has touched rounds the value to them.
+/// is held, as a [`fader`] does, on the rail and on the value box. A press on the rail with the
+/// key held, and pressing or releasing the key during a drag on the rail or the value box, leave
+/// the value where it is, and the drag goes on from there. The value box shows the decimal places
+/// that a tenth of a point's step needs, and a drag on the rail that the key has touched rounds
+/// the value to them.
 pub fn fine_slider(ui: &mut Ui, value: &mut f64, range: std::ops::RangeInclusive<f64>, text: &str) -> Response {
     FineSlider::new(value, range).text(text).show(ui)
 }
@@ -566,11 +603,18 @@ pub struct FineSlider<'a> {
     logarithmic: bool,
     integer: bool,
     default: Option<f64>,
+    suffix: &'a str,
 }
 
 impl<'a> FineSlider<'a> {
     pub fn new(value: &'a mut f64, range: std::ops::RangeInclusive<f64>) -> Self {
-        Self { value, range, text: "", id_salt: None, show_value: true, logarithmic: false, integer: false, default: None }
+        Self { value, range, text: "", id_salt: None, show_value: true, logarithmic: false, integer: false, default: None, suffix: "" }
+    }
+
+    /// Text after the number in the value box, as `egui::Slider::suffix`.
+    pub fn suffix(mut self, suffix: &'a str) -> Self {
+        self.suffix = suffix;
+        self
     }
 
     /// The value that an Alt-click (Option-click on a Mac) on the slider or its value box sets,
@@ -615,7 +659,7 @@ impl<'a> FineSlider<'a> {
     }
 
     pub fn show(self, ui: &mut Ui) -> Response {
-        let Self { value, range, text, id_salt, show_value, logarithmic, integer, default } = self;
+        let Self { value, range, text, id_salt, show_value, logarithmic, integer, default, suffix } = self;
         let id = ui.scope_id().with(("fine_slider", id_salt.unwrap_or(text)));
         let before = *value;
         let (fine, x) = ui.input(|i| (i.modifiers.command || i.modifiers.ctrl, i.pointer.interact_pos().map(|p| p.x)));
@@ -644,12 +688,16 @@ impl<'a> FineSlider<'a> {
         if let (Some(d), Some(x)) = (&mut drag, x) {
             if d.fine != fine || reset {
                 *d = FineDrag { x, value: *value, fine, relative: true, pass };
+            } else if d.relative && x == d.x {
+                // Until the pointer moves, the value stays at the anchor as it was, unrounded.
+                *value = d.value;
             } else if d.relative {
                 let moved = at(along(d.value) + f64::from(x - d.x) / travel * scale);
                 let moved = if show_value || integer { egui::emath::round_to_decimals(moved, decimals) } else { moved };
                 *value = moved.clamp(lo, hi);
             }
         }
+        let start = *value;
         let hold = reset || drag.is_some_and(|d| d.relative);
         let speed = per_point(*value) * scale;
         let mut slider = egui::Slider::from_get_set(range, |v| {
@@ -663,6 +711,7 @@ impl<'a> FineSlider<'a> {
         .show_value(show_value)
         .logarithmic(log)
         .min_decimals(decimals)
+        .suffix(suffix)
         .text(text);
         if integer {
             slider = slider.integer();
@@ -689,6 +738,11 @@ impl<'a> FineSlider<'a> {
         }
         let rail = Rect::from_min_size(resp.rect.min, vec2(ui.spacing().slider_width, resp.rect.height()));
         let on_rail = resp.dragged() && ui.input(|i| i.pointer.press_origin()).is_some_and(|p| rail.contains(p));
+        // On the pass that starts a drag, egui has already set the value under the pointer. A drag
+        // that starts with the key held keeps the value from before the press instead.
+        if on_rail && drag.is_none() && fine {
+            *value = start;
+        }
         let next = match (on_rail, drag, x) {
             (true, Some(d), _) => Some(FineDrag { pass, ..d }),
             (true, None, Some(x)) => Some(FineDrag { x, value: *value, fine, relative: fine, pass }),
@@ -814,8 +868,9 @@ pub fn surround_panner(ui: &mut Ui, size: f32, speakers: &[PannerSpeaker], puck:
     edit
 }
 
-/// A bank of thin vertical peak meters, one per channel, labelled underneath (rotated text).
-pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], labels: &[String], clip: bool) {
+/// A bank of thin vertical peak meters, one per channel with its peak hold (`holds`, matched by
+/// index), labelled underneath (rotated text).
+pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], holds: &[f32], labels: &[String], clip: bool) {
     let n = levels.len().max(1);
     let label_h = 16.0;
     let mr = Rect::from_min_max(r.min, pos2(r.max.x, r.max.y - label_h));
@@ -824,7 +879,7 @@ pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], labels: &[String], clip: bo
     for (i, lv) in levels.iter().enumerate() {
         let x = mr.min.x + i as f32 * (w + gap);
         let br = Rect::from_min_size(pos2(x, mr.min.y), vec2(w, mr.height()));
-        meter(ui, br, *lv, *lv, clip);
+        meter(ui, br, *lv, holds.get(i).copied().unwrap_or(*lv), clip);
         if let Some(l) = labels.get(i) {
             let galley = ui.painter().layout_no_wrap(l.clone(), regular(7.0), Tokens::current().text_dim);
             let gw = galley.size().x;
@@ -1208,6 +1263,60 @@ mod selector_visual_regressions {
                         "text must leave room for the dropdown arrow"
                     );
                 }
+            }
+        }
+    }
+
+    /// A focused clip light shows a focus outline, lit or dark, so Tab and Enter leave a visible mark; an unfocused
+    /// one shows none. Each tone of the outline is 3:1 or better against the other, and at least one is 3:1 or better
+    /// against every surface around a clip light, in both themes.
+    #[test]
+    fn a_focused_clip_light_draws_a_focus_outline_that_stands_out() {
+        // The rendering below reads the process-wide palette, which the appearance tests switch.
+        let _palette = crate::theme::lock_test_palette();
+        fn lum(c: Color32) -> f64 {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        let contrast = |a: Color32, b: Color32| (lum(a).max(lum(b)) + 0.05) / (lum(a).min(lum(b)) + 0.05);
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let [outer, inner] = focus_ring_colors(&t);
+            assert!(contrast(outer, inner) >= 3.0, "{name}: the outline's tones are too close");
+            for (what, surface) in [
+                ("panel", t.panel_bg),
+                ("window", t.window_bg),
+                ("strip", t.strip_bg),
+                ("toolbar", t.toolbar_bg),
+                ("meter", t.meter_bg),
+                ("lit light", t.meter_red),
+                ("dark light", t.meter_clip_off),
+            ] {
+                let best = contrast(outer, surface).max(contrast(inner, surface));
+                assert!(best >= 3.0, "{name}: the outline is {best:.2}:1 against the {what}");
+            }
+        }
+        let id = egui::Id::unique("clip-light-under-test");
+        for clip in [true, false] {
+            for focused in [true, false] {
+                let mut h = egui_kittest::Harness::builder().build_ui_state(
+                    |ui, ring: &mut Option<Color32>| {
+                        *ring = Some(focus_ring_colors(&Tokens::current())[0]);
+                        let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(12.0, 60.0));
+                        clip_light(ui, r, id, clip, "Kick");
+                    },
+                    None,
+                );
+                if focused {
+                    h.ctx.memory_mut(|m| m.request_focus(id));
+                }
+                h.run_steps(2);
+                let outer = h.state().unwrap();
+                let drawn =
+                    h.output().shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.stroke.color == outer && r.stroke.width > 0.0));
+                assert_eq!(drawn, focused, "lit: {clip}, focused: {focused}");
             }
         }
     }

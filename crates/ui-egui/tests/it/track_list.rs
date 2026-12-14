@@ -9,13 +9,19 @@ struct Rig {
     ctx: egui::Context,
     app: SoundApp,
     shapes: Vec<ClippedShape>,
+    modifiers: egui::Modifiers,
 }
 
 impl Rig {
     fn new() -> Rig {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 6})).unwrap();
-        let mut r = Rig { ctx: egui::Context::default(), app: SoundApp::new(engine, None, Services::default()), shapes: Vec::new() };
+        let mut r = Rig {
+            ctx: egui::Context::default(),
+            app: SoundApp::new(engine, None, Services::default()),
+            shapes: Vec::new(),
+            modifiers: Default::default(),
+        };
         soundcraft_ui_egui::framework::install_headless(&r.ctx);
         for _ in 0..4 {
             r.frame(vec![]);
@@ -61,10 +67,30 @@ impl Rig {
             .expect("text not in the Tracks list")
     }
 
+    /// The visibility dot on `name`'s row of the Tracks list.
+    fn dot(&self, name: &str) -> Pos2 {
+        let y = self
+            .shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Text(t) if t.galley.text() == name && t.pos.x < 150.0 => Some(t.galley.rect.translate(t.pos.to_vec2()).center().y),
+                _ => None,
+            })
+            .expect("text not in the Tracks list");
+        self.shapes
+            .iter()
+            .find_map(|c| match &c.shape {
+                Shape::Circle(dot) if dot.center.x < 150.0 && (dot.center.y - y).abs() < 2.0 => Some(dot.center),
+                _ => None,
+            })
+            .expect("no visibility dot on the row")
+    }
+
     fn press(&mut self, at: Pos2, pressed: bool) {
         self.frame(vec![
+            Event::ModifiersChanged(self.modifiers),
             Event::PointerMoved(at),
-            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() },
+            Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: self.modifiers },
         ]);
     }
 
@@ -112,6 +138,131 @@ fn a_track_inside_a_folder_is_indented_in_the_track_list() {
     let folder = r.app.engine.session().tracks.iter().find(|track| track.is_folder()).unwrap();
 
     assert!(r.text_x(&child_name) > r.text_x(&folder.name), "child is not indented under the folder");
+}
+
+/// #2020: a nested row shifts as a whole, its visibility dot with its name, and a click on the dot
+/// where it is drawn still hides the track.
+#[test]
+fn a_nested_rows_visibility_dot_moves_with_it_and_still_hides_the_track() {
+    let mut r = Rig::new();
+    let child = r.order()[1];
+    let child_name = r.app.engine.session().track(child).unwrap().name.clone();
+    r.app.run("track.move_to_new_folder", json!({"tracks": [child.0], "name": "Folder"})).unwrap();
+    r.frame(vec![]);
+    let folder = r.app.engine.session().tracks.iter().find(|track| track.is_folder()).unwrap().name.clone();
+
+    let at = r.dot(&child_name);
+    assert!(at.x > r.dot(&folder).x, "the nested row's dot is not indented under the folder's");
+    r.press(at, true);
+    r.press(at, false);
+    assert!(r.app.engine.session().track(child).unwrap().hidden, "clicking the drawn dot did not hide the track");
+}
+
+impl Rig {
+    /// Whether the Tracks list has a row naming `name`.
+    fn listed(&self, name: &str) -> bool {
+        self.shapes.iter().any(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text() == name && t.pos.x < 150.0))
+    }
+
+    /// Track names in session order.
+    fn names(&self) -> Vec<String> {
+        self.app.engine.session().tracks.iter().map(|t| t.name.clone()).collect()
+    }
+
+    fn click(&mut self, at: Pos2) {
+        self.press(at, true);
+        self.press(at, false);
+        self.frame(vec![]);
+    }
+}
+
+/// Puts the tracks at session indices 1 and 2 in "Inner", and "Inner" in "Outer", returning the
+/// two member names.
+fn nested_folders(r: &mut Rig) -> [String; 2] {
+    let names = r.names();
+    let members = [names[1].clone(), names[2].clone()];
+    r.app.run("track.move_to_new_folder", json!({"tracks": [members[0], members[1]], "name": "Inner"})).unwrap();
+    r.app.run("track.move_to_new_folder", json!({"tracks": ["Inner"], "name": "Outer"})).unwrap();
+    r.frame(vec![]);
+    members
+}
+
+/// The Tracks list follows the folder state the Edit window sets, and its own arrow sets it:
+/// a closed folder's members, at any depth, have no row, and the folder's row stays.
+#[test]
+fn the_tracks_list_leaves_out_closed_folder_members_and_its_arrow_opens_and_closes_folders() {
+    let mut r = Rig::new();
+    let [a, b] = nested_folders(&mut r);
+    assert!(r.listed(&a) && r.listed(&b) && r.listed("Inner"), "open folders list their members");
+
+    // Closed from elsewhere (the Edit window header runs this same command): the list follows.
+    r.app.run("track.folder_toggle", json!({"track": "Inner", "open": false})).unwrap();
+    r.frame(vec![]);
+    assert!(!r.listed(&a) && !r.listed(&b), "a closed folder's members left the list");
+    assert!(r.listed("Inner") && r.listed("Outer"));
+
+    // The outer folder's arrow, just right of its visibility dot, closes it: its open subfolder
+    // goes too.
+    r.app.run("track.folder_toggle", json!({"track": "Inner", "open": true})).unwrap();
+    r.frame(vec![]);
+    let arrow = r.dot("Outer") + vec2(11.0, 0.0);
+    r.click(arrow);
+    let outer_open = |r: &Rig| r.app.engine.session().track_by_name("Outer").unwrap().folder_open;
+    assert!(!outer_open(&r), "the arrow closed the folder for every view");
+    assert!(!r.listed("Inner") && !r.listed(&a), "members of an open folder inside a closed one left the list");
+    r.click(arrow);
+    assert!(outer_open(&r) && r.listed("Inner") && r.listed(&a), "the arrow opened it again");
+}
+
+/// With a closed folder's members left out, a row dropped just below the folder lands after
+/// those members, not among them.
+#[test]
+fn dropping_a_row_below_a_closed_folder_lands_after_its_members() {
+    let mut r = Rig::new();
+    let [a, b] = nested_folders(&mut r);
+    r.app.run("track.folder_toggle", json!({"track": "Outer", "open": false})).unwrap();
+    r.frame(vec![]);
+    let first = r.names()[0].clone();
+    let below_outer = r.dot("Outer") + vec2(30.0, 5.0);
+    r.drag(r.dot(&first) + vec2(30.0, 0.0), below_outer);
+    let names = r.names();
+    let at = |n: &str| names.iter().position(|x| x == n).unwrap();
+    assert!(at(&first) > at(&a) && at(&first) > at(&b), "the moved track landed among the hidden members: {names:?}");
+    assert!(at(&first) > at("Outer") && at(&first) > at("Inner"));
+}
+
+/// Dropping a closed folder's row in the gap just below itself leaves the session as it was, rather
+/// than moving the folder after its own hidden members.
+#[test]
+fn dropping_a_closed_folder_just_below_itself_moves_nothing() {
+    let mut r = Rig::new();
+    nested_folders(&mut r);
+    r.app.run("track.folder_toggle", json!({"track": "Outer", "open": false})).unwrap();
+    r.frame(vec![]);
+    let before = r.order();
+    let outer = r.row(r.names().iter().position(|n| n == "Outer").unwrap());
+    r.drag(outer, outer + vec2(0.0, 8.0));
+    assert_eq!(r.order(), before, "the drop moved a track");
+}
+
+/// A Shift-click range in the list covers only the rows it lists: the hidden members of a closed
+/// folder between the two rows are not selected.
+#[test]
+fn a_shift_click_range_in_the_tracks_list_skips_closed_folder_members() {
+    let mut r = Rig::new();
+    let [a, b] = nested_folders(&mut r);
+    r.app.run("track.folder_toggle", json!({"track": "Inner", "open": false})).unwrap();
+    r.frame(vec![]);
+    let names = r.names();
+    let (first, last) = (names[0].clone(), names.last().unwrap().clone());
+    r.click(r.dot(&first) + vec2(30.0, 0.0));
+    r.modifiers = egui::Modifiers::SHIFT;
+    r.click(r.dot(&last) + vec2(30.0, 0.0));
+    r.modifiers = egui::Modifiers::NONE;
+    let s = r.app.engine.session();
+    let selected: Vec<&str> = s.edit.selected_tracks.iter().filter_map(|t| s.track(*t)).map(|t| t.name.as_str()).collect();
+    assert!(selected.contains(&first.as_str()) && selected.contains(&last.as_str()) && selected.contains(&"Inner"), "{selected:?}");
+    assert!(!selected.contains(&a.as_str()) && !selected.contains(&b.as_str()), "hidden members were selected: {selected:?}");
 }
 
 #[test]
