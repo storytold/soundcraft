@@ -61,7 +61,7 @@ impl eframe::App for App {
         self.0.guarded(|app| app.logic(ctx));
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.3 {
-            menu.sync(&self.0);
+            menu.sync(&mut self.0);
         }
         // Files dropped on the window: audio on an instrument track or a Sampler window loads
         // the sampler; otherwise sessions open and audio/MIDI import.
@@ -329,6 +329,15 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 }
 
 fn main() -> eframe::Result {
+    // A plugin-scan helper, started by the app itself to load one plugin file out of process
+    // (`soundcraft_vst3_host::isolated`): answer and exit before anything else, so it never opens
+    // a window, the user's log file or a launch profile.
+    let helper_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) =
+        soundcraft_vst3_host::isolated::worker_main(&helper_args).or_else(|| soundcraft_clap_host::isolated::worker_main(&helper_args))
+    {
+        std::process::exit(code);
+    }
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     // The compiled identity, so About and diagnostics report the Nightly feed version verbatim.
     soundcraft_ui_egui::set_build_version(env!("SOUNDCRAFT_BUILT_VERSION").to_owned());
@@ -369,8 +378,24 @@ fn main() -> eframe::Result {
         }
     }
 
-    let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    // Scan VST3 and CLAP plugins in helper copies of this program, so one that crashes while it loads
+    // costs that plugin, not the session, and keep the results beside the log for next time.
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let dir = env.config_dir.as_deref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-scan"));
+            soundcraft_vst3_host::isolated::enable(exe.clone(), dir.as_ref().map(|d| d.join("vst3.json")));
+            soundcraft_clap_host::isolated::enable(exe, dir.map(|d| d.join("clap.json")));
+        }
+        Err(e) => log::warn!("plugins are scanned in-process: cannot find this program's path: {e}"),
+    }
+
+    let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
     let prefs = load_prefs(&env).unwrap_or_default();
+    #[cfg(any(unix, windows))]
+    {
+        engine.media_catalog = prefs.media_catalog.clone();
+        engine.catalog_index = env.config_dir.as_ref().map(|d| d.join("media-catalog.sqlite"));
+    }
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(os_window::name_for(os_window::identity()))

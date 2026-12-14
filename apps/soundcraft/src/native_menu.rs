@@ -17,13 +17,14 @@ use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem,
 use objc2::MainThreadMarker;
 use objc2_app_kit::{NSApplication, NSEventModifierFlags, NSEventType, NSPasteboard};
 use objc2_foundation::NSString;
+use soundcraft_ui_egui::menus::dynamic::{self, Action, Contents, Entry};
 use soundcraft_ui_egui::shortcuts::{self, KeyEquivalentInput};
 use soundcraft_ui_egui::{SoundApp, menus};
 use std::sync::mpsc::{Receiver, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-struct Entry {
+struct Leaf {
     item: CheckMenuItem,
     command: Option<String>,
     path: String,
@@ -40,9 +41,21 @@ struct Chosen {
     key_down: Option<(egui::Modifiers, bool)>,
 }
 
+/// One of `menus::dynamic::SUBMENUS` (Open Recent, Instrument): its Cocoa submenu, rebuilt
+/// whenever what it should show changes.
+struct Dynamic {
+    /// Its index in `SUBMENUS`, and in what `dynamic::submenus` returns.
+    index: usize,
+    submenu: Submenu,
+    /// What it shows now; `None` until first filled, and after a click.
+    shown: Option<Contents>,
+    actions: Vec<(MenuId, Action)>,
+}
+
 pub struct NativeMenu {
     menu: Menu,
-    entries: Vec<Entry>,
+    entries: Vec<Leaf>,
+    dynamic: Vec<Dynamic>,
     events: Receiver<Chosen>,
     /// Items chosen by a click, run by `process`.
     clicks: Vec<MenuId>,
@@ -150,6 +163,7 @@ impl NativeMenu {
         let mut native = Self {
             menu,
             entries: Vec::new(),
+            dynamic: Vec::new(),
             events,
             clicks: Vec::new(),
             keys: Vec::new(),
@@ -211,6 +225,13 @@ impl NativeMenu {
             } else {
                 submenu.append(&self.add_branch(app, child, aliases)?)?;
             }
+            // After its entry, leaf or submenu (`File > Open` is a submenu), as the egui menu bar
+            // places it. Filled on the first `sync`.
+            for (index, d) in dynamic::SUBMENUS.iter().enumerate().filter(|(_, d)| d.after == child.path) {
+                let dynamic = Submenu::new(soundcraft_ui_egui::localization::text(d.label), false);
+                submenu.append(&dynamic)?;
+                self.dynamic.push(Dynamic { index, submenu: dynamic, shown: None, actions: Vec::new() });
+            }
         }
         Ok(submenu)
     }
@@ -222,7 +243,7 @@ impl NativeMenu {
         let (key, accelerator) = shortcut.and_then(|s| Some((shortcuts::menu_key_equivalent(s)?.1, s.parse::<Accelerator>().ok()?))).unzip();
         let item = CheckMenuItem::new(label, enabled, checked, accelerator);
         parent.append(&item)?;
-        self.entries.push(Entry { item, command, path: path.into(), enabled, checked, key });
+        self.entries.push(Leaf { item, command, path: path.into(), enabled, checked, key });
         Ok(())
     }
 
@@ -271,6 +292,12 @@ impl NativeMenu {
             {
                 let ns = NSApplication::sharedApplication(mtm);
                 if id == "hide" { ns.hide(None) } else { ns.hideOtherApplications(None) }
+            } else if let Some(action) = self.dynamic.iter().flat_map(|d| &d.actions).find(|(item, _)| item == &id).map(|(_, a)| a.clone()) {
+                // Cocoa flips a clicked item's check mark: rebuild from the app's state.
+                for d in &mut self.dynamic {
+                    d.shown = None;
+                }
+                dynamic::run(app, &action);
             } else if let Some(entry) = self.entries.iter().find(|e| e.item.id() == &id)
                 && let Some(command) = &entry.command
                 && menus::item_state(app, &entry.path, Some(command)).0
@@ -286,7 +313,7 @@ impl NativeMenu {
     }
 
     /// Refresh after engine/control changes; avoid touching Cocoa items with unchanged state.
-    pub fn sync(&mut self, app: &SoundApp) {
+    pub fn sync(&mut self, app: &mut SoundApp) {
         let now = std::time::Instant::now();
         // A text field in the window that has the keyboard: the main window's, or another one's
         // (egui keeps focus per window, and a field keeps it while its window is in the back).
@@ -324,7 +351,56 @@ impl NativeMenu {
                 entry.checked = checked;
             }
         }
+        let wanted = dynamic::submenus(app);
+        for d in &mut self.dynamic {
+            let Some(want) = wanted.get(d.index) else { continue };
+            if d.shown.as_ref() != Some(want)
+                && let Err(e) = d.rebuild(want)
+            {
+                log::warn!("menu bar: {e}");
+            }
+        }
     }
+}
+
+impl Dynamic {
+    fn rebuild(&mut self, want: &Contents) -> muda::Result<()> {
+        while self.submenu.remove_at(0).is_some() {}
+        self.actions.clear();
+        // Mark it shown first: a failure part way is logged once, not retried every sync.
+        self.shown = Some(want.clone());
+        self.submenu.set_text(literal(&want.title));
+        self.submenu.set_enabled(want.enabled);
+        append(&self.submenu, &want.entries, &mut self.actions)
+    }
+}
+
+/// `text` as muda shows it: muda takes `&` as a mnemonic marker and drops it, so a session or
+/// vendor called "R&B" would read "RB"; `&&` shows one `&`.
+fn literal(text: &str) -> String {
+    text.replace('&', "&&")
+}
+
+/// Adds `entries` to `parent`, noting the action of each item that has one.
+fn append(parent: &Submenu, entries: &[Entry], actions: &mut Vec<(MenuId, Action)>) -> muda::Result<()> {
+    for e in entries {
+        match e {
+            Entry::Item { label, enabled, checked, action } => {
+                let item = CheckMenuItem::new(literal(label), *enabled, *checked, None);
+                parent.append(&item)?;
+                if let Some(a) = action {
+                    actions.push((item.id().clone(), a.clone()));
+                }
+            }
+            Entry::Submenu { label, entries } => {
+                let sub = Submenu::new(literal(label), true);
+                append(&sub, entries, actions)?;
+                parent.append(&sub)?;
+            }
+            Entry::Separator => parent.append(&PredefinedMenuItem::separator())?,
+        }
+    }
+    Ok(())
 }
 
 impl Drop for NativeMenu {
