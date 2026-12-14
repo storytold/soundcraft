@@ -24,6 +24,10 @@ impl SoundApp {
                 } else if id == "file.import_session_data" && v["missing"].as_array().is_some_and(|files| !files.is_empty()) {
                     self.media.search_after_load();
                 }
+                #[cfg(any(unix, windows))]
+                if id == "file.import_aaf" && v["offline"].as_array().is_some_and(|o| !o.is_empty()) {
+                    self.media.search_after_load();
+                }
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
