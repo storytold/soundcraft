@@ -504,3 +504,38 @@ fn ctrl_s_saves_while_a_strip_silence_value_box_is_being_edited() {
     h.run_steps(2);
     assert_ne!(h.state().dialogs.open_name(), Some("strip_silence"), "Ctrl+S asked where to save the new session");
 }
+
+/// Presses Ctrl+S and then Delete in one input pass while Extract has the focus.
+fn ctrl_s_then_delete_in_one_pass(h: &mut Harness<'static, SoundApp>) {
+    let events = &mut h.input_mut().events;
+    events.push(Event::Key { key: Key::S, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::COMMAND });
+    events.push(Event::Key { key: Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+}
+
+/// Ctrl+S on an unsaved session opens Save Session As, which holds back the shortcuts: a Delete
+/// later in the same input pass belongs to that prompt, so it must not clear the selected audio
+/// behind it.
+#[test]
+fn delete_after_ctrl_s_in_the_same_pass_clears_nothing_behind_the_save_prompt() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::Button, "Extract").focus();
+    h.run_steps(2);
+    let history = h.state().engine.undo_history();
+    ctrl_s_then_delete_in_one_pass(&mut h);
+    h.run_steps(2);
+    let open = h.state().dialogs.open_name();
+    assert!(open.is_some_and(|d| d != "strip_silence"), "Ctrl+S asked where to save: {open:?}");
+    assert_eq!(clips(&h, track), before, "Delete cleared nothing");
+    assert_eq!(h.state().engine.undo_history(), history, "and added no undo step");
+}
+
+/// The control: with Extract focused and no prompt opened first, Delete clears the selection.
+#[test]
+fn delete_with_strip_silence_focused_clears_the_selection() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.get_by_role_and_label(Role::Button, "Extract").focus();
+    h.run_steps(2);
+    h.event(Event::Key { key: Key::Delete, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert!(covered(&clips(&h, track)) < covered(&before), "Delete cleared the selected audio");
+}

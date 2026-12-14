@@ -65,6 +65,11 @@ fn dialog_open(app: &SoundApp) -> bool {
     app.dialogs.open.is_some() || app.ui.show_preferences
 }
 
+/// Whether an open dialog holds back every shortcut: one that does not float, or Preferences.
+fn shortcuts_held(app: &SoundApp) -> bool {
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences
+}
+
 /// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
 pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
     !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session())
@@ -84,7 +89,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
     app.dialogs.focus_before = ctx.memory(|m| m.focused());
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
-    if wants_keys || (app.dialogs.open.is_some() && !floating) || app.ui.show_preferences {
+    if wants_keys || shortcuts_held(app) {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -110,6 +115,12 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let focused = floating && crate::framework::widget_has_keyboard(ctx);
     let typing = in_window && ctx.text_edit_focused();
     for (key, physical, mods, repeat) in events {
+        // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
+        // a new session) ends the pass: the keys after it belong to that dialog, not to the session
+        // behind it, and the focus state read above no longer applies.
+        if shortcuts_held(app) {
+            break;
+        }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
         // the keys a focused control acts on itself (see `kept_by_focus`). Tab with Ctrl, Alt or
         // Cmd moves the edit cursor between clip boundaries, as it does with no window open.
