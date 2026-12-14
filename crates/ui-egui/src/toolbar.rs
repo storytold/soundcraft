@@ -769,7 +769,7 @@ fn tempo_value(app: &mut SoundApp, ui: &mut Ui, right: f32, y: f32, bpm: f64) {
 /// Draws the main-output meter and its monitoring switch.
 fn output_meter(app: &mut SoundApp, ui: &mut Ui) {
     let mut mono_listen = app.mono_listen;
-    if ui.checkbox(&mut mono_listen, crate::localization::text("Mono")).changed() {
+    if ui.checkbox(&mut mono_listen, crate::localization::text("Mono Listen")).changed() {
         let _ = app.run("ui.mono_listen", json!({"value": mono_listen}));
     }
     let (r, _) = ui.allocate_exact_size(vec2(26.0, 64.0), Sense::hover());

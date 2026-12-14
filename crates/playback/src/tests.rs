@@ -171,6 +171,7 @@ fn mono_listen_folds_live_stereo_and_restores_stereo_when_disabled() {
         playing: AtomicBool::new(false),
         speed: AtomicU32::new(1000),
         meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
     });
     let (tx, rx) = channel();
     let mut state = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
@@ -188,6 +189,12 @@ fn mono_listen_folds_live_stereo_and_restores_stereo_when_disabled() {
     let mono = render(&mut state);
     let expected = (stereo[0] + stereo[1]) * 0.5;
     assert!(mono.iter().all(|sample| (sample - expected).abs() < 1e-6), "{mono:?}");
+
+    let mut surround = [1.0; 6 * 32];
+    state.fill(&mut surround, 6);
+    let frame = surround.last_chunk::<6>().unwrap();
+    assert_eq!(&frame[..2], &mono);
+    assert_eq!(&frame[2..], &[0.0; 4], "only the monitor pair should sound");
 
     tx.send(Cmd::MonoListen(false)).unwrap();
     assert_eq!(render(&mut state), stereo);

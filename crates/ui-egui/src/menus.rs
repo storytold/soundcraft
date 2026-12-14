@@ -623,6 +623,10 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    if id == "ui.mono_listen" {
+        let _ = app.run(id, json!({"value": !app.mono_listen}));
+        return;
+    }
     if id == "file.import_aaf" || path == "File > Import > Session Data..." {
         let _ = crate::aaf_import::command(app, &json!({}));
         return;
@@ -1029,6 +1033,16 @@ mod tests {
         assert!(message.contains("ArtCraft Launcher"), "unexpected refusal: {message}");
         assert_eq!(app.ui.status, message);
         assert!(app.run("help.checkForUpdates", json!({})).is_err());
+    }
+
+    #[test]
+    fn mono_listen_toggles_from_the_palette_but_queries_only_read_it() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        for enabled in [true, false] {
+            invoke_menu(&mut app, "ui.mono_listen", "");
+            assert_eq!(app.run("ui.mono_listen", json!({})).unwrap()["value"], enabled);
+            assert_eq!(app.mono_listen, enabled);
+        }
     }
 
     /// Re-selecting Preferences through either menu keeps its modal window open.
