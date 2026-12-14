@@ -355,3 +355,57 @@ fn f4_pressed_before_f1_leaves_the_kind_of_grid_alone() {
     let ed = &app.engine.session().edit;
     assert_eq!((ed.edit_mode, ed.flag(SNAP_TO_GRID), ed.flag(RELATIVE_GRID)), (EditMode::Shuffle, true, false));
 }
+
+#[test]
+fn macos_ctrl_click_snaps_clip_start_and_ctrl_cmd_click_snaps_clip_end_to_insertion() {
+    let (mut app, ctx, track_id, ids) = app("slip", "smart", &[(4 * SEC, 2 * SEC)]);
+    ctx.set_os(egui::os::OperatingSystem::Mac);
+    let step = |ctx: &egui::Context, app: &mut SoundApp, mut events: Vec<Event>, modifiers: Modifiers| {
+        events.insert(0, Event::ModifiersChanged(modifiers));
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        })
+        .textures_delta
+        .clear();
+    };
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+
+    // Place insertion point at 1 second.
+    app.engine.execute("edit.select", &json!({"tracks": [track_id.0], "start": SEC, "end": SEC})).unwrap();
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+
+    let row = app.edit_layout.rows.iter().find(|(i, _)| *i == track_id.0).unwrap().1;
+    let tl = edit_window::rect(app.edit_layout.timeline);
+    let bot_y = row[1] + (row[3] - row[1]) * 0.75;
+    let clip_pos = pos2(edit_window::x_of(app.engine.session(), tl, 5 * SEC), bot_y);
+    let ctrl = Modifiers { ctrl: true, ..Modifiers::NONE };
+
+    // Control + Click on bottom half of clip (delivered as Secondary by craft-ui's ControlClick) snaps clip start to 1s.
+    step(&ctx, &mut app, vec![Event::PointerMoved(clip_pos)], ctrl);
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: clip_pos, button: PointerButton::Secondary, pressed: true, modifiers: ctrl }], ctrl);
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: clip_pos, button: PointerButton::Secondary, pressed: false, modifiers: ctrl }], ctrl);
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert_eq!(app.engine.session().find_clip(ids[0]).unwrap().1.start, SEC, "Ctrl+click should snap clip start to insertion");
+    assert!(!egui::Popup::is_any_open(&ctx), "Ctrl+click on clip must not open context menu");
+
+    // Move insertion point to 6 seconds, then Control + Command + Click on bottom half snaps clip end to 6s (start = 4s).
+    app.engine.execute("edit.select", &json!({"tracks": [track_id.0], "start": 6 * SEC, "end": 6 * SEC})).unwrap();
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let moved_pos = pos2(edit_window::x_of(app.engine.session(), tl, 2 * SEC), bot_y);
+    let ctrl_cmd = Modifiers { ctrl: true, command: true, mac_cmd: true, ..Modifiers::NONE };
+    step(&ctx, &mut app, vec![Event::PointerMoved(moved_pos)], ctrl_cmd);
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: moved_pos, button: PointerButton::Primary, pressed: true, modifiers: ctrl_cmd }], ctrl_cmd);
+    step(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: moved_pos, button: PointerButton::Primary, pressed: false, modifiers: ctrl_cmd }],
+        ctrl_cmd,
+    );
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let c = app.engine.session().find_clip(ids[0]).unwrap().1;
+    assert_eq!(c.end(), 6 * SEC, "Ctrl+Cmd+click should snap clip end to insertion");
+    assert_eq!(c.start, 4 * SEC);
+    assert!(!egui::Popup::is_any_open(&ctx));
+}
