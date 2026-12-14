@@ -1243,6 +1243,20 @@ fn replace_with(tmp: &Path, file: &Path, written: std::io::Result<()>) -> Result
     Ok(())
 }
 
+/// Persist the linked files and, for a new folder, its entry in the parent before publication.
+#[cfg(unix)]
+fn sync_export_dir(dir: &Path, created: bool) -> Result<()> {
+    let sync = |path: &Path| {
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        std::fs::File::open(path).and_then(|d| d.sync_all()).map_err(|e| EngineError::Io(format!("{}: {e}", path.display())))
+    };
+    sync(dir)?;
+    if created {
+        sync(dir.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    }
+    Ok(())
+}
+
 fn sync_dir(dir: &Path) {
     let dir = if dir.as_os_str().is_empty() { Path::new(".") } else { dir };
     let _ = std::fs::File::open(dir).and_then(|d| d.sync_all());

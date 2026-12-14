@@ -259,13 +259,7 @@ fn write_all(
         }
         // The WAVs and their directory entries must be durable before the AAF references them.
         #[cfg(unix)]
-        {
-            std::fs::File::open(&dir).and_then(|d| d.sync_all()).map_err(|e| bad(format!("{dir}: {e}")))?;
-            if created {
-                let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-                std::fs::File::open(parent).and_then(|d| d.sync_all()).map_err(|e| bad(format!("{}: {e}", parent.display())))?;
-            }
-        }
+        super::sync_export_dir(Path::new(&dir), created)?;
     }
     if clipped {
         export.notes.push("Audio above full scale was clipped to fit integer samples".into());
