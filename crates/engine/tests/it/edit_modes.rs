@@ -1016,6 +1016,147 @@ fn a_midi_take_over_an_edit_locked_clip_replaces_its_notes_and_keeps_the_lock() 
     }
 }
 
+/// A MIDI instrument track and its first clip, recorded over `range` with one short note at its start.
+fn midi_clip(range: soundcraft_time::Range) -> (Engine, TrackId, ClipId) {
+    use soundcraft_engine::io::{MidiTakeEvent, add_midi_recording};
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"name": "Keys", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap());
+    run(&mut e, "mix.record_arm", json!({"tracks": [t.0], "value": true}));
+    let note = [
+        MidiTakeEvent { at: range.start, device: 0, status: 0x90, data1: 48, data2: 100 },
+        MidiTakeEvent { at: range.start + 2_400, device: 0, status: 0x80, data1: 48, data2: 0 },
+    ];
+    add_midi_recording(&mut e, range, &note, &[], false);
+    let id = e.session().track(t).unwrap().clips()[0].id;
+    (e, t, id)
+}
+
+/// Each clip of `t`: (start, end, its notes of pitch 60 as (start, end) in session ticks).
+fn midi_notes(e: &Engine, t: TrackId) -> Vec<(i64, i64, Vec<(i64, i64)>)> {
+    let s = e.session();
+    let at = |c: &Clip, tick: i64| s.tempo.samples_to_ticks(c.start, s.sample_rate) + tick;
+    s.track(t)
+        .unwrap()
+        .clips()
+        .iter()
+        .map(|c| {
+            let notes = match &c.content {
+                soundcraft_model::ClipContent::Midi { sequence } => {
+                    sequence.notes.iter().filter(|n| n.pitch == 60).map(|n| (at(c, n.start), at(c, n.end()))).collect()
+                }
+                _ => Vec::new(),
+            };
+            (c.start, c.end(), notes)
+        })
+        .collect()
+}
+
+/// A note of a MIDI take that sounds across the start or the end of the edit-locked clip it is recorded into
+/// keeps sounding to its end: the piece of the take on the other side of that edge holds the rest of it.
+#[test]
+fn a_midi_note_held_across_an_edit_locked_clips_edge_keeps_sounding() {
+    use soundcraft_engine::io::{MidiTakeEvent, add_midi_recording};
+    use soundcraft_time::Range;
+    let note = |at, end| {
+        [
+            MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 },
+            MidiTakeEvent { at: end, device: 0, status: 0x80, data1: 60, data2: 0 },
+        ]
+    };
+    // (the take, its note, what the track holds after it): across the clip's end, then across its start.
+    let cases = [
+        (
+            Range::new(72_000, 120_000),
+            note(84_000, 108_000),
+            vec![(48_000, 96_000, vec![(84_000, 96_000)]), (96_000, 120_000, vec![(96_000, 108_000)])],
+        ),
+        (Range::new(24_000, 72_000), note(36_000, 60_000), vec![(24_000, 48_000, vec![(36_000, 48_000)]), (48_000, 96_000, vec![(48_000, 60_000)])]),
+    ];
+    for (take, played, expected) in cases {
+        let (mut e, t, id) = midi_clip(Range::new(48_000, 96_000));
+        run(&mut e, "clip.edit_lock", json!({"clips": [id.0]}));
+        add_midi_recording(&mut e, take, &played, &[], false);
+        let ticks = |at: i64| e.session().tempo.samples_to_ticks(at, e.session().sample_rate);
+        let expected: Vec<_> =
+            expected.into_iter().map(|(a, b, n)| (a, b, n.into_iter().map(|(x, y)| (ticks(x), ticks(y))).collect::<Vec<_>>())).collect();
+        assert_eq!(midi_notes(&e, t), expected, "{take:?}");
+    }
+}
+
+/// A MIDI take recorded into an edit-locked MIDI clip replaces what every clip over the recorded range holds: a
+/// clip laid over the locked one (an ordinary paste keeps a locked clip whole), time-locked or not, is cut around
+/// the take and keeps its lock, so it never plays with the take.
+#[test]
+fn a_midi_take_into_an_edit_locked_clip_also_clears_a_clip_laid_over_it() {
+    use soundcraft_engine::io::{MidiTakeEvent, add_midi_recording};
+    use soundcraft_time::Range;
+    for lock in [None, Some("clip.time_lock")] {
+        let (mut e, t, host) = midi_clip(Range::new(0, 96_000));
+        // Another clip with a note of pitch 60 every quarter second, over 0.5–1.5 s of the first one.
+        let notes: Vec<MidiTakeEvent> = (0..4)
+            .flat_map(|k| {
+                let at = 24_000 + 12_000 * k;
+                [
+                    MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 },
+                    MidiTakeEvent { at: at + 2_400, device: 0, status: 0x80, data1: 60, data2: 0 },
+                ]
+            })
+            .collect();
+        run(&mut e, "clip.edit_lock", json!({"clips": [host.0]}));
+        let t2 = TrackId(e.execute("track.new", &json!({"name": "Other", "kind": "instrument"})).unwrap()["tracks"][0].as_u64().unwrap());
+        run(&mut e, "mix.record_arm", json!({"tracks": [t.0], "value": false}));
+        run(&mut e, "mix.record_arm", json!({"tracks": [t2.0], "value": true}));
+        add_midi_recording(&mut e, Range::new(24_000, 72_000), &notes, &[], false);
+        let mut over = e.session().track(t2).unwrap().clips()[0].clone();
+        over.id = e.session_mut().new_clip_id();
+        e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips.push(over.clone());
+        e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().sort();
+        if let Some(lock) = lock {
+            run(&mut e, lock, json!({"clips": [over.id.0]}));
+        }
+        run(&mut e, "mix.record_arm", json!({"tracks": [t2.0], "value": false}));
+        run(&mut e, "mix.record_arm", json!({"tracks": [t.0], "value": true}));
+        // A take from 0.75 to 1.25 s with a note of pitch 61.
+        let take = [
+            MidiTakeEvent { at: 40_000, device: 0, status: 0x90, data1: 61, data2: 100 },
+            MidiTakeEvent { at: 42_400, device: 0, status: 0x80, data1: 61, data2: 0 },
+        ];
+        add_midi_recording(&mut e, Range::new(36_000, 60_000), &take, &[], false);
+        let case = format!("{lock:?}");
+        let laid: Vec<_> = midi_notes(&e, t).into_iter().filter(|c| c.0 != 0 || c.1 != 96_000).collect();
+        let ticks = |at: i64| e.session().tempo.samples_to_ticks(at, e.session().sample_rate);
+        let starts: Vec<i64> = laid.iter().flat_map(|c| c.2.iter().map(|n| n.0)).collect();
+        assert_eq!(starts, [ticks(24_000), ticks(60_000)], "{case}: the laid-over clip lost its notes in the take: {laid:?}");
+        assert_eq!(laid.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), [(24_000, 36_000), (60_000, 72_000)], "{case}: cut around the take");
+        let clips = e.session().track(t).unwrap().clips().to_vec();
+        let host_clip = clips.iter().find(|c| c.id == host).unwrap();
+        assert!(host_clip.edit_locked && (host_clip.start, host_clip.end()) == (0, 96_000), "{case}: the locked clip keeps place and lock");
+        assert!(clips.iter().filter(|c| c.id != host).all(|c| c.time_locked == lock.is_some()), "{case}: the pieces keep their lock");
+    }
+}
+
+/// A MIDI clip that is both edit- and time-locked counts as edit-locked: a MIDI take is recorded into it, the clip
+/// is not cut, and it keeps both locks.
+#[test]
+fn a_midi_take_is_recorded_into_a_clip_with_both_locks() {
+    use soundcraft_engine::io::{MidiTakeEvent, add_midi_recording};
+    use soundcraft_time::Range;
+    let (mut e, t, id) = midi_clip(Range::new(0, 96_000));
+    run(&mut e, "clip.edit_lock", json!({"clips": [id.0]}));
+    run(&mut e, "clip.time_lock", json!({"clips": [id.0]}));
+    let take = [
+        MidiTakeEvent { at: 40_000, device: 0, status: 0x90, data1: 60, data2: 100 },
+        MidiTakeEvent { at: 42_400, device: 0, status: 0x80, data1: 60, data2: 0 },
+    ];
+    add_midi_recording(&mut e, Range::new(36_000, 60_000), &take, &[], false);
+    let clips = e.session().track(t).unwrap().clips().to_vec();
+    assert_eq!(clips.len(), 1, "recorded into the clip, not cut: {clips:?}");
+    assert_eq!((clips[0].id, clips[0].start, clips[0].end(), clips[0].edit_locked, clips[0].time_locked), (id, 0, 96_000, true, true));
+    let ticks = |at: i64| e.session().tempo.samples_to_ticks(at, e.session().sample_rate);
+    assert_eq!(midi_notes(&e, t)[0].2, [(ticks(40_000), ticks(42_400))]);
+    assert!(e.locked_takes.held.is_empty());
+}
+
 /// A loop pass held over an edit-locked clip goes back to the playlist it was recorded on: the next pass made
 /// a new playlist and was placed there, and placing the held pass leaves that one as it is.
 #[test]

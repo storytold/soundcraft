@@ -4,8 +4,9 @@
 //! the take replaces what it covers and the clip is cut around it, each piece keeping its lock and
 //! position. An edit lock keeps the clip's content: an audio take is only placed that way when the
 //! pass allows it ([`OverEditLocked`]); otherwise it is held off the timeline ([`HeldTake`]). A MIDI
-//! take is recorded into an edit-locked MIDI clip directly ([`edit::record_midi_take`]): the clip
-//! keeps its place and lock and its notes over the recorded range give way, so nothing is held or asked.
+//! take is recorded into an edit-locked MIDI clip directly ([`edit::record_midi_take`]), time-locked
+//! too or not: the clip keeps its place and locks and its notes over the recorded range give way, so
+//! nothing is held or asked.
 use super::{Clip, Engine, Range, Samples, Session, TrackId};
 use crate::edit;
 use soundcraft_model::{ClipContent, ClipId, SourceId};
