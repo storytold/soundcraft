@@ -1076,11 +1076,7 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
         return write_file(path, bytes);
     }
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    let named = Path::new(path);
-    let file = match std::fs::symlink_metadata(named) {
-        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?,
-        _ => named.to_path_buf(),
-    };
+    let file = followed_link(Path::new(path))?;
     let replaced = match std::fs::metadata(&file) {
         Ok(m) if !m.is_file() => return Err(EngineError::Io(format!("{}: not a regular file", file.display()))),
         Ok(m) if m.permissions().readonly() => {
@@ -1092,6 +1088,11 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
     #[cfg(all(unix, not(target_os = "linux")))]
     if replaced.is_some() {
         return write_in_place(&file, bytes, std::io::Write::write_all);
+    }
+    // A copy an interrupted in-place save left beside a preset that is gone guards nothing now; it
+    // goes before a new file could take the old one's place.
+    if replaced.is_none() {
+        discard_saving_copy(&file)?;
     }
     for tmp in temp_names(&file) {
         crate::file_access::check_write(&tmp).map_err(EngineError::Io)?;
@@ -1112,7 +1113,9 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
         let kept = keep_permissions(&f, &file, replaced.as_ref());
         let written = kept.and_then(|()| std::io::Write::write_all(&mut f, bytes)).and_then(|()| f.sync_all());
         drop(f);
-        return swap_in(&tmp, &file, written, replaced.is_some());
+        swap_in(&tmp, &file, written, replaced.is_some())?;
+        // The file a copy beside it guarded has just been replaced by another.
+        return discard_saving_copy(&file);
     }
     Err(EngineError::Io(format!("{}: no free name to write the new file through", file.display())))
 }
@@ -1239,11 +1242,12 @@ fn keep_access_rules(_file: &std::fs::File, _old: &Path, _same_group: bool) -> s
 }
 
 /// Writes `bytes` over `file` in place, so it stays the same file with every access rule it has.
-/// The old contents are first copied to a private file beside it, synced, and only then given the
-/// name [`saving_backup`]; the copy is removed once the new contents are synced. So whenever that
-/// name exists, it holds the whole old file, and the file itself may be cut short: if this process
-/// stops mid-write, the next open ([`recover_interrupted_save`]) or save puts the old contents
-/// back. If the write fails they are written back at once and the copy removed; if even that fails,
+/// The old contents, with the new ones and which file they are for, are first written to a private
+/// file beside it, synced, and only then renamed to [`saving_backup`]; the copy is removed once the
+/// new contents are synced. So whenever that name holds a copy, it is whole, and the file itself
+/// may be cut short: if this process stops mid-write, the next open ([`recover_interrupted_save`])
+/// or save puts the old contents back, unless the file is by then another or holds either whole
+/// version. If the write fails they are written back at once and the copy removed; if even that fails,
 /// the copy is kept and the error names it. The file is locked while it is written, so two saves
 /// of it can't mix, and it ends at the last byte written. `write` puts the new bytes in the opened
 /// file.
@@ -1280,16 +1284,21 @@ pub(crate) fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std:
     target.read_to_end(&mut old).map_err(|err| failed(&err))?;
     let backup = saving_backup(file);
     crate::file_access::check_write(&backup).map_err(EngineError::Io)?;
+    let held = target.metadata().map_err(|err| failed(&err))?;
+    let record = encode_saving_copy(held.dev(), held.ino(), &old, bytes);
     let dir = file.parent().unwrap_or(Path::new(""));
     let mut copied = false;
     for name in temp_names(file) {
         crate::file_access::check_write(&name).map_err(EngineError::Io)?;
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&name) {
             Ok(mut copy) => {
-                // The copy only takes the name a reopen looks for once it is whole and synced; a
-                // link never replaces an entry already there.
-                let kept = copy.write_all(&old).and_then(|()| copy.sync_all()).and_then(|()| std::fs::hard_link(&name, &backup));
-                let _ = std::fs::remove_file(&name);
+                // The copy only takes the name a reopen looks for once it is whole and synced. A
+                // rename works on every file system a save can write to, unlike a hard link; any
+                // copy that was there was put back or dropped above.
+                let kept = copy.write_all(&record).and_then(|()| copy.sync_all()).and_then(|()| std::fs::rename(&name, &backup));
+                if kept.is_err() {
+                    let _ = std::fs::remove_file(&name);
+                }
                 kept.map_err(|err| failed(&err))?;
                 copied = true;
                 break;
@@ -1334,26 +1343,69 @@ fn saving_backup(file: &Path) -> PathBuf {
     PathBuf::from(name)
 }
 
+/// `path`, or the file it links to: a save writes through a link at the name it is given.
+fn followed_link(path: &Path) -> Result<PathBuf> {
+    match std::fs::symlink_metadata(path) {
+        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display()))),
+        _ => Ok(path.to_path_buf()),
+    }
+}
+
+/// What starts every copy [`write_in_place`] keeps, so a file of another kind under its name is
+/// never written over a preset.
+#[cfg(unix)]
+const SAVING_COPY_MAGIC: &[u8] = b"soundcraft copy while saving 1\n";
+
+/// A copy [`write_in_place`] keeps: which file it is for (device and inode, as a save in place keeps
+/// them), then the file's old contents and the new ones being written.
+#[cfg(all(unix, any(test, not(target_os = "linux"))))]
+fn encode_saving_copy(dev: u64, ino: u64, old: &[u8], new: &[u8]) -> Vec<u8> {
+    let mut record = SAVING_COPY_MAGIC.to_vec();
+    record.extend_from_slice(format!("{dev} {ino} {} {}\n", old.len(), new.len()).as_bytes());
+    record.extend_from_slice(old);
+    record.extend_from_slice(new);
+    record
+}
+
+/// Reads back [`encode_saving_copy`]: `(dev, ino, old, new)`, or `None` for anything else.
+#[cfg(unix)]
+fn decode_saving_copy(record: &[u8]) -> Option<(u64, u64, &[u8], &[u8])> {
+    let rest = record.strip_prefix(SAVING_COPY_MAGIC)?;
+    let end = rest.iter().position(|b| *b == b'\n')?;
+    let fields: Vec<u64> = std::str::from_utf8(&rest[..end]).ok()?.split(' ').map(str::parse).collect::<std::result::Result<_, _>>().ok()?;
+    let &[dev, ino, old_len, new_len] = fields.as_slice() else { return None };
+    let body = &rest[end + 1..];
+    let (old_len, new_len) = (usize::try_from(old_len).ok()?, usize::try_from(new_len).ok()?);
+    if old_len.checked_add(new_len)? != body.len() {
+        return None;
+    }
+    let (old, new) = body.split_at(old_len);
+    Some((dev, ino, old, new))
+}
+
 /// Puts back a file that a save replacing it in place ([`write_in_place`]) stopped writing
-/// partway, as when the app quit mid-save: the synced copy of its old contents is written back and
-/// removed. A file with no such copy beside it is left alone, as is one a save is still writing.
-/// Reading a file such a save may have written starts here.
+/// partway, as when the app quit mid-save: the old contents the copy beside it holds are written
+/// back and the copy removed. A link is followed as a save follows it. A file with no copy beside it
+/// is left alone, as is one a save is still writing. Reading a file such a save may have written
+/// starts here.
 #[cfg(unix)]
 pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
-    let file = path.as_ref();
-    if std::fs::symlink_metadata(saving_backup(file)).is_err() {
+    let named = path.as_ref();
+    let file = followed_link(named)?;
+    if std::fs::symlink_metadata(saving_backup(&file)).is_err() {
         return Ok(());
     }
-    crate::file_access::check_write(file).map_err(EngineError::Io)?;
+    crate::file_access::check_write(named).map_err(EngineError::Io)?;
+    crate::file_access::check_read(named).map_err(EngineError::Io)?;
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
-    let mut target = std::fs::OpenOptions::new().read(true).write(true).open(file).map_err(|err| failed(&err))?;
+    let mut target = std::fs::OpenOptions::new().read(true).write(true).open(&file).map_err(|err| failed(&err))?;
     // The same checks as a save: only this one regular file is written back.
     let m = target.metadata().map_err(|err| failed(&err))?;
     if !m.is_file() || std::os::unix::fs::MetadataExt::nlink(&m) > 1 {
         return Err(failed(&"not a single regular file, so the copy an interrupted save kept is not put back"));
     }
     match target.try_lock() {
-        Ok(()) => restore_saving_backup(&mut target, file),
+        Ok(()) => restore_saving_backup(&mut target, &file),
         // The save that made the copy is still running and removes it itself.
         Err(std::fs::TryLockError::WouldBlock) => Ok(()),
         Err(std::fs::TryLockError::Error(err)) => Err(failed(&err)),
@@ -1366,11 +1418,35 @@ pub(crate) fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
     Ok(())
 }
 
-/// With `target`, the opened `file`, locked: if a [`saving_backup`] is beside it, writes its
-/// contents back over the file, syncs it and removes the copy.
+/// Removes a copy [`write_in_place`] left beside `file` once that file has been replaced by another
+/// or is gone, so the copy is never written over the new one.
+#[cfg(unix)]
+fn discard_saving_copy(file: &Path) -> Result<()> {
+    let backup = saving_backup(file);
+    match std::fs::symlink_metadata(&backup) {
+        Ok(m) if m.is_dir() => Ok(()),
+        Ok(_) => {
+            crate::file_access::check_write(&backup).map_err(EngineError::Io)?;
+            std::fs::remove_file(&backup).map_err(|err| EngineError::Io(format!("{}: {err}", backup.display())))?;
+            sync_dir(file.parent().unwrap_or(Path::new("")));
+            Ok(())
+        }
+        Err(_) => Ok(()),
+    }
+}
+
+#[cfg(not(unix))]
+fn discard_saving_copy(_file: &Path) -> Result<()> {
+    Ok(())
+}
+
+/// With `target`, the opened `file`, locked: if a copy [`write_in_place`] kept is beside it, and
+/// the file is still the one it was made for and holds neither whole version, writes the old
+/// contents back and syncs them. The copy is removed in every case but a refusal.
 #[cfg(unix)]
 fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> {
-    use std::io::{Seek as _, Write as _};
+    use std::io::{Read as _, Seek as _, Write as _};
+    use std::os::unix::fs::MetadataExt as _;
     let backup = saving_backup(file);
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", backup.display()));
     let held = match std::fs::symlink_metadata(&backup) {
@@ -1379,23 +1455,41 @@ fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> 
         Err(err) => return Err(failed(&err)),
     };
     // Only a plain file this save made is trusted, never a link planted under its name.
-    if !held.is_file() || std::os::unix::fs::MetadataExt::nlink(&held) > 1 {
+    if !held.is_file() || held.nlink() > 1 {
         return Err(failed(&"left by an interrupted save, but not a single regular file; move it away to save again"));
     }
     crate::file_access::check_read(&backup).map_err(EngineError::Io)?;
-    let old = std::fs::read(&backup).map_err(|err| failed(&err))?;
+    let record = std::fs::read(&backup).map_err(|err| failed(&err))?;
+    let Some((dev, ino, old, new)) = decode_saving_copy(&record) else {
+        return Err(failed(&"not a copy this SoundCraft kept while saving; move it away to save again"));
+    };
+    let drop_copy = || {
+        std::fs::remove_file(&backup).map_err(|err| failed(&err))?;
+        sync_dir(file.parent().unwrap_or(Path::new("")));
+        Ok(())
+    };
+    let now = target.metadata().map_err(|err| failed(&err))?;
+    // Since replaced by another file (deleted and saved again, or saved over by rename): the copy
+    // guards nothing now.
+    if (now.dev(), now.ino()) != (dev, ino) {
+        return drop_copy();
+    }
+    let mut current = Vec::new();
+    target.rewind().and_then(|_| target.read_to_end(&mut current)).map_err(|err| failed(&err))?;
+    // Whole as it was, or whole as saved (the save got that far, but not to removing the copy).
+    if current == old || current == new {
+        return drop_copy();
+    }
     let restored = (|| {
         target.set_len(0)?;
         target.rewind()?;
-        target.write_all(&old)?;
+        target.write_all(old)?;
         target.sync_all()
     })();
     restored.map_err(|err| {
         EngineError::Io(format!("{}: putting back the contents an interrupted save kept in {} failed: {err}", file.display(), backup.display()))
     })?;
-    std::fs::remove_file(&backup).map_err(|err| failed(&err))?;
-    sync_dir(file.parent().unwrap_or(Path::new("")));
-    Ok(())
+    drop_copy()
 }
 
 /// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.

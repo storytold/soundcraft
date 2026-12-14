@@ -852,6 +852,80 @@ fn an_interrupted_in_place_preset_save_is_recovered_when_it_is_opened() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A copy an interrupted save left behind never overwrites a newer preset: not after the preset
+/// was deleted and saved again, not after it was replaced by another file, and not when the save
+/// had finished writing and only stopped before removing the copy. A preset reached through a link
+/// is put back like any other.
+#[cfg(unix)]
+#[test]
+fn a_stale_copy_from_an_interrupted_save_never_overwrites_a_newer_preset() {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join(format!("sc-attr-preset-stale-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vox.json");
+    let path = file.to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume"]);
+    let save = |e: &mut Engine, name: &str| {
+        e.execute("track.group_attributes_save_preset", &json!({"path": path, "name": name, "attributes": ["pan"], "replace": true})).unwrap();
+    };
+    let loaded = |e: &mut Engine, at: &str| {
+        e.execute("track.group_attributes_load_preset", &json!({"path": at})).unwrap()["name"].as_str().map(str::to_string)
+    };
+    let quit_after = |stop: usize| {
+        let interrupted = std::panic::catch_unwind(|| {
+            crate::io::write_in_place(&file, b"{\"format\": \"a preset that never lands\"}", |f, bytes| {
+                f.write_all(&bytes[..stop.min(bytes.len())])?;
+                panic!("the app quit during the save")
+            })
+        });
+        assert!(interrupted.is_err());
+    };
+    let left_beside = |dir: &std::path::Path| std::fs::read_dir(dir).unwrap().count();
+
+    // Deleted after the interruption and saved again.
+    save(&mut e, "Old");
+    quit_after(5);
+    std::fs::remove_file(&file).unwrap();
+    save(&mut e, "Fresh");
+    assert_eq!(loaded(&mut e, &path).as_deref(), Some("Fresh"), "the new preset stays");
+    assert_eq!(left_beside(&dir), 1, "the stale copy went with the save");
+
+    // Replaced by another file (as a save by rename does), then opened.
+    let fresh = std::fs::read(&file).unwrap();
+    quit_after(5);
+    let other = dir.join("other.json");
+    std::fs::write(&other, &fresh).unwrap();
+    std::fs::rename(&other, &file).unwrap();
+    assert_eq!(loaded(&mut e, &path).as_deref(), Some("Fresh"), "the file that replaced it stays");
+    assert_eq!(left_beside(&dir), 1);
+
+    // The save wrote everything and stopped only before removing its copy.
+    let mut done = linked_pair(&["volume"]);
+    let keys = dir.join("keys.json");
+    done.execute("track.group_attributes_save_preset", &json!({"path": keys.to_string_lossy(), "name": "Keys", "attributes": ["pan"]})).unwrap();
+    let keys_bytes = std::fs::read(&keys).unwrap();
+    std::fs::remove_file(&keys).unwrap();
+    let interrupted = std::panic::catch_unwind(|| {
+        crate::io::write_in_place(&file, &keys_bytes, |f, bytes| {
+            f.write_all(bytes)?;
+            panic!("the app quit before the copy was removed")
+        })
+    });
+    assert!(interrupted.is_err());
+    assert_eq!(loaded(&mut e, &path).as_deref(), Some("Keys"), "a whole new preset is kept, not rolled back");
+    assert_eq!(left_beside(&dir), 1);
+
+    // Opened through a link: the file the link names is put back.
+    let link = dir.join("link.json");
+    std::os::unix::fs::symlink(&file, &link).unwrap();
+    quit_after(5);
+    assert_eq!(loaded(&mut e, &link.to_string_lossy()).as_deref(), Some("Keys"), "the old preset came back through the link");
+    assert_eq!(std::fs::read(&file).unwrap(), keys_bytes);
+    assert_eq!(left_beside(&dir), 2, "the preset and the link, no copy");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Group attribute presets: what is saved loads back the same, from a list or from a group, and a
 /// file this build can't use is refused with the reason.
 #[test]
