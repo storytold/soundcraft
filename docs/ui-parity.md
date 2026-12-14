@@ -53,6 +53,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Window configurations, Tile/Cascade | 🟡 | Configurations ✅; Tile/Cascade in PR #151 |
 | Plugin windows | 🟡 | Generic parameter sliders; Pro Tools plugins have bespoke GUIs (#138 asks for skeuomorphic design); multi-page plugin views (#6); Alt/Option-click returns a parameter to its default |
 | A plugin opens when it's inserted | ✅ | #486; a hosted plugin's own editor, else its plugin window |
+| One reusable plugin window, kept extras | ✅ | #2242; a click on an insert shows it in the reusable window, a second click closes it, Shift-click keeps an extra window, Keep this window switches; `window.plugin`, `window.plugin_close`, `window.plugin_keep`. Instrument slots too. A plugin's own editor closes with its slot's window and comes forward with it; a click still opens SoundCraft's window, not the plugin's editor (#1043) |
 | Command palette (Search) | ✅ | Over every command |
 
 ## Look and meters
