@@ -155,3 +155,55 @@ fn a_stretched_clip_crossfaded_at_both_ends_stays_inside_its_file() {
     assert!(b.source_offset() + (b.length - 1) / 3 < 500, "B reads past its file: {b:?}");
     assert_eq!(b.end(), 2199);
 }
+
+/// The last file frame a clip plays from (the mixer reads `offset + rel / stretch`).
+fn last_frame(c: &Clip) -> i64 {
+    (c.source_offset() as f64 + (c.length - 1) as f64 / c.stretch).floor() as i64
+}
+
+/// A 0..1000 with no audio past its end, butted against B at 1000 that plays `frames` frames
+/// stretched by `stretch` from `offset`; Create Fades over 900..1100 gives back B.
+fn extend_b(stretch: f64, offset: i64, length: i64, frames: u64) -> Clip {
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    s.sources.push(source(1, 1000));
+    s.sources.push(source(2, frames));
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    let mut cb = Clip::audio(b, "b", SourceId(2), offset, 1000, length);
+    cb.stretch = stretch;
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips = vec![Clip::audio(a, "a", SourceId(1), 0, 0, 1000), cb];
+    // Refused when B has no audio before its start either; B is then left as it was.
+    let _ = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 1100}));
+    e.session().find_clip(b).unwrap().1.clone()
+}
+
+#[test]
+fn extending_a_stretched_clip_start_keeps_its_end_inside_its_file() {
+    // B plays its 433-frame file at a third of the speed from frame 99 and ends on frame 432.
+    // Extending its start by the full 100 would move the offset by a rounded 33 frames, to 66,
+    // and its last sample would come from frame 433, past the file.
+    let b = extend_b(3.0, 99, 1002, 433);
+    assert!(last_frame(&b) < 433, "B reads past its file: {b:?}");
+    assert!(b.start < 1000 && b.fade_in.len == 1000 - b.start, "B still crossfades into A: {b:?}");
+}
+
+#[test]
+fn extending_a_stretched_clip_start_never_leaves_its_file() {
+    for stretch in [0.5, 0.75, 1.0, 1.5, 2.0, 2.5, 3.0, 7.0 / 3.0] {
+        for offset in [0, 1, 2, 33, 34, 99, 100] {
+            for length in [1000, 1001, 1002, 1003] {
+                // Files that end on B's last frame, or one frame later.
+                let tight = (offset as f64 + (length - 1) as f64 / stretch).floor() as u64 + 1;
+                for frames in [tight, tight + 1] {
+                    let b = extend_b(stretch, offset, length, frames);
+                    assert!(
+                        b.source_offset() >= 0 && last_frame(&b) < frames as i64,
+                        "stretch {stretch}, offset {offset}, length {length}, {frames} frames: {b:?}"
+                    );
+                    assert_eq!(b.end(), 1000 + length, "B keeps its end");
+                }
+            }
+        }
+    }
+}

@@ -582,6 +582,16 @@ fn timeline_len(n: Samples, stretch: f64) -> Samples {
     if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (n as f64 * stretch).floor() as Samples } else { n }
 }
 
+/// The last file frame a clip plays from: the mixer reads `offset + rel / stretch`.
+fn last_frame(c: &Clip) -> Samples {
+    let rel = c.length.saturating_sub(1);
+    if c.stretch.is_finite() && c.stretch > 0.0 && (c.stretch - 1.0).abs() >= 1e-9 {
+        (c.source_offset() as f64 + rel as f64 / c.stretch).floor() as Samples
+    } else {
+        c.source_offset().saturating_add(rel)
+    }
+}
+
 /// Source samples covered by `length` timeline samples of a clip with the given `stretch`.
 fn source_len(length: Samples, stretch: f64) -> Samples {
     if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (length as f64 / stretch).round() as Samples } else { length }
@@ -1006,6 +1016,13 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         let after = n.map_or(0, |n| timeline_len(n.saturating_sub(c.source_offset()), c.stretch).saturating_sub(c.length));
         (after.max(0), timeline_len(c.source_offset(), c.stretch).max(0))
     };
+    // Whether `c`, extended from `was`, still plays every sample from inside its file. Extending
+    // a stretched clip's start rounds its offset, so a whole handle can shift the end past the
+    // file by a frame; a clip that already read past it may not read further.
+    let inside = |c: &Clip, was: &Clip| {
+        let Some(n) = material.iter().find(|m| m.0 == c.id).and_then(|m| m.1) else { return true };
+        c.source_offset() >= was.source_offset().min(0) && last_frame(c) <= last_frame(was).max(n - 1)
+    };
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return out };
     pl.sort();
     let mut xfaded: Vec<ClipId> = Vec::new();
@@ -1019,9 +1036,24 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             let after = range.end.min(b.end()) - boundary;
             let a_handle = handles(&a).0;
             let b_handle = handles(&b).1;
-            // Extend each clip into the other's territory using its handles.
-            let ext_a = after.min(a_handle).max(0);
-            let ext_b = before.min(b_handle).max(0);
+            // Extend each clip into the other's territory using its handles, as far as it stays
+            // inside its file.
+            let ext_a = (0..=after.min(a_handle).max(0))
+                .rev()
+                .find(|&e| {
+                    let mut t = a.clone();
+                    t.length += e;
+                    inside(&t, &a)
+                })
+                .unwrap_or(0);
+            let ext_b = (0..=before.min(b_handle).max(0))
+                .rev()
+                .find(|&e| {
+                    let mut t = b.clone();
+                    t.trim_start_to(b.start - e);
+                    inside(&t, &b)
+                })
+                .unwrap_or(0);
             // Neither clip gets a plain fade at this boundary either: that would dip there.
             xfaded.push(a.id);
             xfaded.push(b.id);
