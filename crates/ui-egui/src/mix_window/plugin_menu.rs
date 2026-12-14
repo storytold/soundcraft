@@ -256,17 +256,28 @@ struct MenuPlugin {
 /// id picked. Each format is scanned the first time its submenu opens, then cached by its host.
 fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     let mut picked = None;
-    ui.menu_button(crate::localization::text("CLAP"), |ui| {
-        let list = soundcraft_clap_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
-        if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No CLAP plugins found") {
-            picked = Some(p);
+    ui.menu_button(crate::localization::text("CLAP"), |ui| match soundcraft_clap_host::scan_in_background() {
+        soundcraft_clap_host::ScanState::Ready(list) => {
+            let list = list.into_iter().filter(|d| d.is_instrument == instruments);
+            if let Some(p) =
+                vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No CLAP plugins found")
+            {
+                picked = Some(p);
+            }
         }
+        // The scan runs in helper processes; the menu keeps drawing and fills in when it ends.
+        soundcraft_clap_host::ScanState::Scanning { done, total } => scanning_label(ui, done, total),
     });
-    ui.menu_button(crate::localization::text("VST3"), |ui| {
-        let list = soundcraft_vst3_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
-        if let Some(p) = vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found") {
-            picked = Some(p);
+    ui.menu_button(crate::localization::text("VST3"), |ui| match soundcraft_vst3_host::scan_in_background() {
+        soundcraft_vst3_host::ScanState::Ready(list) => {
+            let list = list.into_iter().filter(|d| d.is_instrument == instruments);
+            if let Some(p) =
+                vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found")
+            {
+                picked = Some(p);
+            }
         }
+        soundcraft_vst3_host::ScanState::Scanning { done, total } => scanning_label(ui, done, total),
     });
     if cfg!(target_os = "macos") {
         ui.menu_button(crate::localization::text("Audio Units"), |ui| {
@@ -278,6 +289,13 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
         });
     }
     picked
+}
+
+/// A submenu's placeholder while that format's scan runs in the background; repaints until it ends.
+fn scanning_label(ui: &mut Ui, done: usize, total: usize) {
+    let text = crate::localization::text("Scanning plugins…");
+    ui.label(if total == 0 { text.to_string() } else { format!("{text} {done} / {total}") });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
 }
 
 /// One submenu per vendor (as Pro Tools lists plug-ins by manufacturer), each list scrolling
