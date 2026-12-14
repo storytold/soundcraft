@@ -37,3 +37,12 @@ fn the_loudness_window_opens_and_reads_nothing_before_playback() {
     h.run_steps(2);
     assert!(h.query_by_label("Integrated").is_none());
 }
+
+/// Hide All Floating Windows hides the Loudness window with the others.
+#[test]
+fn hide_all_floating_windows_hides_the_loudness_window() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    assert_eq!(app.run("window.loudness", json!({})).unwrap(), json!({"value": true}));
+    app.run("window.hide_floating", json!({})).unwrap();
+    assert_eq!(app.run("window.loudness", json!({})).unwrap(), json!({"value": true}), "it was hidden, so this shows it again");
+}

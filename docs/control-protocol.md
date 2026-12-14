@@ -117,8 +117,12 @@ also `null` while the transport is stopped. `available` is `false` when the app 
 measure with, and then every value is `null`. `meters.loudness_reset` starts the measurement again and
 answers the cleared reading, so "reset, play the range, read" measures that range.
 `window.loudness {"value"?: bool}` shows or hides the Loudness window, which shows the same readings.
+Hide All Floating Windows (`window.hide_floating`) hides it too.
 Without the app there is no playing mix to measure: `file.bounce` reports the `lufs` of the range it
-renders.
+renders. The two can differ a little: a bounce of a range also renders the tail that plugin latency
+leaves after the range's end, which playback of the range stops before; and for a main of 7.1 or wider
+the bounce does not yet weight the speakers as this meter does (#2257), so there the readings agree
+exactly only for stereo and 5.1.
 
 Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
 insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the
