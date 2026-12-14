@@ -368,6 +368,27 @@ fn enter_with_a_click_outside_the_window_in_the_same_pass_does_not_strip() {
     assert_eq!(h.state().engine.undo_history(), history, "and adds no undo step");
 }
 
+/// With the Strip Silence button itself focused, a click on a bare part of the app outside the
+/// window and an Enter in the same input pass: egui would take the Enter as a click on the focused
+/// button before the outside press clears its focus, so the window drops the key instead.
+#[test]
+fn enter_on_the_focused_strip_button_with_a_click_outside_in_the_same_pass_does_not_strip() {
+    let (mut h, track, before) = strip_silence_dialog();
+    let history = h.state().engine.undo_history();
+    let at = egui::pos2(1590.0, 8.0);
+    h.get_by_role_and_label(Role::Button, "Strip Silence").focus();
+    h.event(Event::PointerMoved(at));
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Strip Silence").is_focused());
+    let button = |pressed| Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+    let enter = Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE };
+    h.input_mut().events.extend([button(true), button(false), enter]);
+    h.step();
+    h.run_steps(2);
+    assert_eq!(clips(&h, track), before, "the Enter strips nothing");
+    assert_eq!(h.state().engine.undo_history(), history, "and adds no undo step");
+}
+
 /// The control: an Enter with one of Strip Silence's own value boxes focused presses Strip.
 #[test]
 fn enter_in_a_strip_silence_value_box_strips() {

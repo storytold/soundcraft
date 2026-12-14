@@ -622,6 +622,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ctx.input_mut(|i| {
             i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }))
         });
+        // A fresh Enter or Space it cannot claim (another panel had the focus, or a click this pass
+        // landed outside it) must not reach its own focused button either: egui takes the key as a
+        // click on that button before the outside press clears its focus.
+        if !floating_window_owns_enter(app, ctx) {
+            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, .. })));
+        }
     }
     let shown = window.show(ctx, |ui| {
             // Escape owns the whole frame: no focused button or other control may act first.
