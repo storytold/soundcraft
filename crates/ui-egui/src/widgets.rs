@@ -235,10 +235,12 @@ pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &st
 ///
 /// egui counts a press held longer than its click window as no click at all, so `clicked()` alone
 /// would let a held key do nothing. Sensing drags too turns such a press into a drag, which ends
-/// on the release; letting go off the key cancels it, as with a click.
+/// on the release; letting go off the key cancels it, as with a click. Only the primary button
+/// acts, as with a click.
 pub fn acts_on_release(resp: &Response) -> bool {
     let resp = resp.interact(Sense::click_and_drag());
-    resp.clicked() || (resp.drag_stopped() && resp.interact_pointer_pos().is_some_and(|p| resp.interact_rect.contains(p)))
+    resp.clicked()
+        || (resp.drag_stopped_by(egui::PointerButton::Primary) && resp.interact_pointer_pos().is_some_and(|p| resp.interact_rect.contains(p)))
 }
 
 /// A compact close/delete button whose cross is painted, not typeset.
@@ -1364,17 +1366,22 @@ mod release_tests {
 
     /// Press on `from`, wait `secs` in steps of a tenth, let go on `to`; returns how often it acted.
     fn press(from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
+        press_with(PointerButton::Primary, from, to, secs)
+    }
+
+    /// [`press`] with `button`.
+    fn press_with(button: PointerButton, from: Pos2, to: impl FnOnce(Pos2) -> Pos2, secs: f64) -> usize {
         let mut h = key();
         let at = h.get_by_label("Rewind").rect().center();
         let from = if from == Pos2::ZERO { at } else { from };
         after(&mut h, 0.1, Event::PointerMoved(from));
-        after(&mut h, 0.1, Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+        after(&mut h, 0.1, Event::PointerButton { pos: from, button, pressed: true, modifiers: Modifiers::NONE });
         for _ in 0..(secs / 0.1).round() as usize {
             after(&mut h, 0.1, Event::PointerMoved(from));
         }
         let to = to(at);
         after(&mut h, 0.1, Event::PointerMoved(to));
-        after(&mut h, 0.1, Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        after(&mut h, 0.1, Event::PointerButton { pos: to, button, pressed: false, modifiers: Modifiers::NONE });
         for _ in 0..3 {
             after(&mut h, 0.1, Event::PointerMoved(to));
         }
@@ -1390,6 +1397,17 @@ mod release_tests {
             assert_eq!(press(Pos2::ZERO, |at| at + vec2(0.0, 200.0), secs), 0, "held {secs} s, let go off the key");
         }
         assert_eq!(press(Pos2::new(300.0, 300.0), |at| at, 2.0), 0, "a press that started off the key");
+    }
+
+    /// Only the primary button acts: a secondary or middle press let go over the key does nothing,
+    /// however long it was held, as with a click.
+    #[test]
+    fn a_transport_key_ignores_other_buttons() {
+        for button in [PointerButton::Secondary, PointerButton::Middle] {
+            for secs in [0.0, 2.0] {
+                assert_eq!(press_with(button, Pos2::ZERO, |at| at, secs), 0, "{button:?}, held {secs} s");
+            }
+        }
     }
 
     /// Enter on the focused key acts once, as a click does.
