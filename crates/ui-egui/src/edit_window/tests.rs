@@ -265,6 +265,108 @@ fn hold_clears_when_playhead_returns_or_transport_stops() {
     );
 }
 
+#[test]
+fn continuous_scroll_tracks_centered_playhead_and_pauses_on_manual_pan() {
+    // 1000 px wide at 100 samples/px -> half-window is 50_000 samples.
+    assert_eq!(centered_scroll(10_000, 1000.0, 100.0), 0);
+    assert_eq!(centered_scroll(200_000, 1000.0, 100.0), 150_000);
+
+    // Stopped: Continuous does not auto-scroll.
+    let base = FollowFrame {
+        playing: false,
+        mode_follow: true,
+        playhead_visible: true,
+        cur: 0,
+        last_scroll: 0,
+        last_follow_to: None,
+        hold: false,
+        pos: 200_000,
+    };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, base, 1000.0, 100.0), (false, None));
+
+    // Playing: continuously centres the playhead.
+    let playing = FollowFrame { playing: true, ..base };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, playing, 1000.0, 100.0), (false, Some(150_000)));
+
+    // Manual pan away during playback pauses Continuous follow.
+    let panned = FollowFrame { cur: 300_000, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 201_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, panned, 1000.0, 100.0), (true, None));
+
+    // A playhead-centred zoom changes `cur` to the new centred target -> keeps following.
+    let zoomed = FollowFrame { cur: 175_000, last_scroll: 150_000, last_follow_to: Some(150_000), pos: 200_000, ..playing };
+    assert_eq!(follow_mode_update(ScrollFollowMode::Continuous, zoomed, 1000.0, 50.0), (false, None));
+
+    // Center Playhead locks to centre even when stopped.
+    assert_eq!(follow_mode_update(ScrollFollowMode::Center, base, 1000.0, 100.0), (false, Some(150_000)));
+}
+
+#[test]
+fn continuous_scrolling_moves_timeline_continuously_during_playback() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "continuous"})).unwrap();
+    h.state_mut().run("transport.play", json!({"from": 480_000})).unwrap();
+    h.run_steps(4);
+    let scroll_1 = h.state().engine.session().edit.zoom.scroll;
+    let pos_1 = h.state().position();
+    let tl = timeline(&h);
+    let x_1 = x_of(h.state().engine.session(), tl, pos_1);
+    assert!((x_1 - tl.center().x).abs() < 2.0, "continuous mode should hold playhead centred: x={x_1}, center={}", tl.center().x);
+
+    h.run_steps(6);
+    let scroll_2 = h.state().engine.session().edit.zoom.scroll;
+    let pos_2 = h.state().position();
+    let x_2 = x_of(h.state().engine.session(), tl, pos_2);
+    assert!(pos_2 > pos_1 && scroll_2 > scroll_1, "timeline should scroll continuously right-to-left: scroll {scroll_1} -> {scroll_2}");
+    assert!((x_2 - tl.center().x).abs() < 2.0, "playhead stays centred as timeline scrolls: x={x_2}, center={}", tl.center().x);
+}
+
+#[test]
+fn center_playhead_locks_view_blocks_click_navigation_and_draws_heavier_line() {
+    let mut h = harness(2);
+    h.state_mut().run("view.zoom_set", json!({"samples_per_px": 100.0})).unwrap();
+    h.state_mut().run("options.scrolling", json!({"mode": "center"})).unwrap();
+    h.state_mut().run("transport.locate", json!({"at": 480_000})).unwrap();
+    h.run_steps(3);
+
+    let tl = timeline(&h);
+    let x_before = x_of(h.state().engine.session(), tl, h.state().position());
+    assert!((x_before - tl.center().x).abs() < 2.0, "center mode should centre stopped playhead: x={x_before}, center={}", tl.center().x);
+
+    // Clicking on a track lane or on a timebase ruler must NOT navigate the playhead.
+    let lane_click_pos = pos2(tl.min.x + 80.0, row(&h, 0).center().y);
+    click(&mut h, lane_click_pos);
+    h.run_steps(2);
+    assert_eq!(h.state().position(), 480_000, "clicking a track lane must not navigate in Center Playhead mode");
+
+    let ruler_click_pos = pos2(tl.min.x + 120.0, tl.min.y - 10.0);
+    click(&mut h, ruler_click_pos);
+    h.run_steps(2);
+    assert_eq!(h.state().position(), 480_000, "clicking a ruler must not navigate in Center Playhead mode");
+
+    // Fast Forward / Rewind still move the playhead and keep the timeline centred on it.
+    h.state_mut().run("transport.fast_forward", json!({"seconds": 2.0})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().position(), 480_000 + 96_000);
+    let x_ff = x_of(h.state().engine.session(), tl, h.state().position());
+    assert!((x_ff - tl.center().x).abs() < 2.0, "fast-forward should keep playhead centred: x={x_ff}, center={}", tl.center().x);
+
+    h.state_mut().run("transport.rewind", json!({"seconds": 1.0})).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().position(), 480_000 + 48_000);
+    let x_rw = x_of(h.state().engine.session(), tl, h.state().position());
+    assert!((x_rw - tl.center().x).abs() < 2.0, "rewind should keep playhead centred: x={x_rw}, center={}", tl.center().x);
+
+    // Heavier 3.0 pt playhead line is drawn across the timeline even while stopped.
+    let heavy_lines = h
+        .output()
+        .shapes
+        .iter()
+        .filter(|c| matches!(c.shape, Shape::LineSegment { points, stroke } if (stroke.width - 3.0).abs() < 0.01 && (points[0].x - tl.center().x).abs() < 2.0 && points[1].y - points[0].y > tl.height() * 0.5))
+        .count();
+    assert_eq!(heavy_lines, 1, "Center Playhead should draw a heavier 3.0 pt vertical playhead line");
+}
+
 /// Cancel Zoom Toggle with Zoom Toggle already off keeps the scroll position a pending toggle-off restores.
 #[test]
 fn a_cancel_with_zoom_toggle_off_keeps_the_scroll_to_restore() {

@@ -1,7 +1,7 @@
-use super::layout::track_height;
+use super::layout::{track_height, x_of};
 use super::tracks::in_edit_window;
 use super::universe::content_end;
-use super::{Rect, Samples, Sense, SoundApp, Tokens, TrackId, Ui, json, pos2, vec2};
+use super::{Gesture, Rect, Samples, Sense, SoundApp, Tokens, TrackId, Ui, json, pos2, vec2};
 
 /// Scroll Into View: track `id` to the top, as far as the scroll bar reaches. A track the Edit
 /// window doesn't show (hidden, or in a closed folder) leaves the view where it is.
@@ -34,7 +34,7 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         let _ = app.engine.execute("view.zoom_by", &json!({"factor": zoom, "x": p.x.clamp(tl.min.x, tl.max.x) - tl.min.x}));
     }
     let horizontal = swipe.x > swipe.y;
-    if horizontal && delta.x != 0.0 {
+    if horizontal && delta.x != 0.0 && app.engine.session().edit.scrolling != "center" {
         pan(app, -f64::from(delta.x));
     }
     if !horizontal && delta.y != 0.0 {
@@ -68,7 +68,7 @@ pub(super) fn hscrollbar(app: &mut SoundApp, ui: &mut Ui, sb: Rect, tl: Rect) {
     let thumb = Rect::from_min_size(pos2(sb.min.x + sb.width() * off, sb.min.y + 3.0), vec2((sb.width() * frac).max(24.0), sb.height() - 6.0));
     ui.painter().rect_filled(thumb, 3.0, t.button_hi);
     let resp = ui.interact(sb, ui.scope_id().with("hscroll"), Sense::drag());
-    if resp.dragged() {
+    if resp.dragged() && s.edit.scrolling != "center" {
         let dx = resp.drag_delta().x / sb.width();
         let by_px = f64::from(dx) * total / s.edit.zoom.samples_per_px;
         pan(app, by_px);
@@ -110,7 +110,110 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
     }
 }
 
+/// Edit-window auto-scroll mode for [`follow_mode_update`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScrollFollowMode {
+    None,
+    Page,
+    Continuous,
+    Center,
+}
+
+impl ScrollFollowMode {
+    pub(super) fn parse(mode: &str) -> Self {
+        match mode {
+            "page" => Self::Page,
+            "continuous" => Self::Continuous,
+            "center" => Self::Center,
+            _ => Self::None,
+        }
+    }
+}
+
+/// Scroll target that places `pos` at the horizontal centre of a timeline of `width_px`
+/// at `samples_per_px`, clamped to the non-negative timeline range.
+pub(super) fn centered_scroll(pos: Samples, width_px: f32, samples_per_px: f64) -> Samples {
+    let half = soundcraft_time::to_samples(f64::from(width_px.max(0.0)) * 0.5 * samples_per_px.max(0.01));
+    pos.saturating_sub(half).clamp(0, soundcraft_engine::cmd::MAX_POSITION)
+}
+
+/// Next follow state for any Edit Window Scrolling mode: `(hold, follow_to)`.
+///
+/// - `None` (`none` / `after_playback`): never scrolls while playing (stopping in `after_playback`
+///   banks to the stopped position in `stop_play`).
+/// - `Page`: delegates to [`follow_update`], banking when the playhead leaves the window.
+/// - `Continuous`: while playing, scrolls continuously so the timeline glides right-to-left past
+///   the centred playhead; manual horizontal pans pause follow until playback restarts or the mode
+///   is re-selected, while playhead-centred zooms keep following.
+/// - `Center`: tape-style fixed centre playhead both while playing and when stopped.
+pub(super) fn follow_mode_update(mode: ScrollFollowMode, frame: FollowFrame, width_px: f32, samples_per_px: f64) -> (bool, Option<Samples>) {
+    match mode {
+        ScrollFollowMode::None => (false, None),
+        ScrollFollowMode::Page => follow_update(FollowFrame { mode_follow: true, ..frame }),
+        ScrollFollowMode::Continuous => {
+            if !frame.playing {
+                return (false, None);
+            }
+            let target = centered_scroll(frame.pos, width_px, samples_per_px);
+            let tol = soundcraft_time::to_samples(samples_per_px.max(0.01) * 2.0).max(2);
+            let moved_outside = frame.cur != frame.last_scroll && Some(frame.cur) != frame.last_follow_to && (frame.cur - target).abs() > tol;
+            if moved_outside {
+                return (true, None);
+            }
+            if frame.hold {
+                return (true, None);
+            }
+            (false, (target != frame.cur).then_some(target))
+        }
+        ScrollFollowMode::Center => {
+            let target = centered_scroll(frame.pos, width_px, samples_per_px);
+            (false, (target != frame.cur).then_some(target))
+        }
+    }
+}
+
+/// Apply Edit Window Scrolling before rulers and tracks are drawn so the waveforms, rulers,
+/// and playhead render against the exact same scroll position on every frame.
+pub(super) fn follow_playhead(app: &mut SoundApp, tl: Rect) {
+    if !tl.is_positive() || matches!(app.gesture, Some(Gesture::Scrub { .. })) {
+        return;
+    }
+    let playing = app.is_playing();
+    let pos = app.position().max(0);
+    let (mode, cur, spp, visible) = {
+        let s = app.engine.session();
+        let x = x_of(s, tl, pos);
+        (ScrollFollowMode::parse(&s.edit.scrolling), s.edit.zoom.scroll, s.edit.zoom.samples_per_px, x >= tl.min.x && x <= tl.max.x)
+    };
+    if !playing && mode != ScrollFollowMode::Center {
+        return;
+    }
+    let layout = &mut app.edit_layout;
+    let (hold, follow_to) = follow_mode_update(
+        mode,
+        FollowFrame {
+            playing,
+            mode_follow: mode != ScrollFollowMode::None,
+            playhead_visible: visible,
+            cur,
+            last_scroll: layout.last_scroll,
+            last_follow_to: layout.last_follow_to,
+            hold: layout.follow_hold,
+            pos,
+        },
+        tl.width(),
+        spp,
+    );
+    layout.follow_hold = hold;
+    layout.last_scroll = follow_to.unwrap_or(cur);
+    layout.last_follow_to = follow_to;
+    if let Some(at) = follow_to {
+        let _ = app.engine.execute("view.scroll", &json!({"to": at}));
+    }
+}
+
 /// One frame's inputs to [`follow_update`].
+#[derive(Clone, Copy)]
 pub(super) struct FollowFrame {
     pub(super) playing: bool,
     pub(super) mode_follow: bool,

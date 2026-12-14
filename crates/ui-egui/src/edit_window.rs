@@ -62,8 +62,8 @@ use rulers::{arrow_half, selection_marker_colour, selection_markers};
 use rulers::{column_titles, draw_rulers, views_button};
 pub use scroll::zoom_toggle;
 #[cfg(test)]
-use scroll::{FollowFrame, follow_update};
-use scroll::{follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
+use scroll::{FollowFrame, ScrollFollowMode, centered_scroll, follow_mode_update, follow_update};
+use scroll::{follow_playhead, follow_zoom_toggle, hscrollbar, scroll_and_zoom, scroll_into_view};
 pub(crate) use tracks::{click_track, height_targets, track_context_menu};
 use tracks::{in_edit_window, track_row};
 use universe::universe;
@@ -180,6 +180,7 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     follow_zoom_toggle(app);
     ui.painter().rect_filled(full, 0.0, t.window_bg);
     scroll_and_zoom(app, ui, full, tl);
+    follow_playhead(app, tl);
     draw_rulers(app, ui, rulers_rect, tl, &rulers);
     views_button(app, ui, rulers_rect);
     column_titles(ui, app.engine.session(), rulers_rect, &cols);

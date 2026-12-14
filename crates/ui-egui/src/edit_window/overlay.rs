@@ -2,8 +2,7 @@ use super::drag::move_landings;
 use super::input::midi_clip_span;
 use super::layout::x_of;
 use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane, stripe};
-use super::scroll::{FollowFrame, follow_update};
-use super::{Color32, EditMode, Gesture, Rect, Samples, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, pos2, rgb};
+use super::{Color32, EditMode, Gesture, Rect, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, pos2, rgb};
 use soundcraft_model::MemoryLocation;
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
@@ -14,16 +13,11 @@ pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
 
 /// Selection overlay, insertion point and playhead across rulers and tracks.
 /// The insertion point stays drawn while playing, beside the moving playhead.
-/// While playing, auto-scroll keeps the playhead in view for the follow
-/// modes (`page`/`continuous`/`center`) — but any outside view move (a manual
-/// pan, scrollbar, universe jump, or programmatic scroll) pauses it, so the
-/// timeline can be inspected anywhere during playback. Scrolling back to the
-/// playhead, stopping/starting, or re-selecting a scrolling mode resumes the
-/// follow. `none` and `after_playback` never scroll during playback.
+/// In Center Playhead mode, a heavier tape-style playhead is drawn continuously (playing or stopped).
 pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     let t = Tokens::current();
-    let mut scroll_to: Option<Samples> = None;
     let s = app.engine.session();
+    let center_mode = s.edit.scrolling == "center";
     let painter = ui.painter().with_clip_rect(area);
     if s.edit.flag("view.marker.ruler_lines") {
         for m in &s.markers {
@@ -40,7 +34,7 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     let sel = s.edit.selection;
     // The insertion point blinks while playing too, standing still at its place
     // while the playhead (its own colour) moves on, like the incumbent.
-    if sel.is_empty() {
+    if sel.is_empty() && !center_mode {
         let x = x_of(s, tl, sel.start);
         let now = ui.input(|i| i.time);
         let (id, key) = (ui.scope_id().with("insertion_blink"), (sel.start, s.edit.selected_tracks.clone()));
@@ -62,30 +56,18 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         }
         ui.ctx().request_repaint_after_secs(((1.0 - phase.fract()) / 2.0) as f32);
     }
-    if app.is_playing() {
+    if center_mode {
+        let x = x_of(s, tl, app.position());
+        let color = if app.engine.transport.recording { t.playhead } else { t.accent };
+        painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(3.0, color));
+        painter.add(Shape::convex_polygon(
+            vec![pos2(x - 6.0, area.min.y), pos2(x + 6.0, area.min.y), pos2(x, area.min.y + 7.0)],
+            color,
+            Stroke::NONE,
+        ));
+    } else if app.is_playing() {
         let x = x_of(s, tl, app.position());
         painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.5, playhead_colour(&t, app.engine.transport.recording)));
-        // Session reads first (owned copies), then the layout mutation: the
-        // two borrow disjoint fields.
-        let pos = app.position();
-        let cur = s.edit.zoom.scroll;
-        let mode_follow = matches!(s.edit.scrolling.as_str(), "page" | "continuous" | "center");
-        let visible = x >= tl.min.x && x <= tl.max.x;
-        let layout = &mut app.edit_layout;
-        let (hold, follow_to) = follow_update(FollowFrame {
-            playing: true,
-            mode_follow,
-            playhead_visible: visible,
-            cur,
-            last_scroll: layout.last_scroll,
-            last_follow_to: layout.last_follow_to,
-            hold: layout.follow_hold,
-            pos,
-        });
-        layout.follow_hold = hold;
-        layout.last_scroll = cur;
-        layout.last_follow_to = follow_to;
-        scroll_to = follow_to;
     }
     // Outline of where a clip move lands (the lanes draw the clips themselves there).
     if let Some(Gesture::MoveClips(drag)) = &app.gesture {
@@ -123,9 +105,6 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
             if matches!(gesture, Gesture::TrimStart { .. }) { (*to).min(c.end().saturating_sub(1)) } else { (*to).max(c.start.saturating_add(1)) };
         let x = x_of(s, tl, to);
         painter.line_segment([pos2(x, r[1]), pos2(x, r[3])], Stroke::new(2.0, Color32::WHITE));
-    }
-    if let Some(at) = scroll_to {
-        let _ = app.engine.execute("view.scroll", &json!({"to": at}));
     }
     if matches!(app.gesture, Some(Gesture::Fade { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);

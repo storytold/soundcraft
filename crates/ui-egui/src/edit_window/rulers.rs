@@ -404,9 +404,10 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
             _ => {
                 if let Some(f) = fmt {
                     timebase_ruler(&painter, &s, &RulerRow { tl, row, view, bottom: i + 1 == rulers.len() }, f, s.frame_rate);
-                    // Clicking a timebase ruler locates.
+                    // Clicking a timebase ruler locates, except in tape-style Center Playhead mode.
                     let resp = ui.interact(row, ui.scope_id().with(("ruler", id.as_str())), Sense::click_and_drag());
-                    if (resp.clicked() || resp.dragged())
+                    if s.edit.scrolling != "center"
+                        && (resp.clicked() || resp.dragged())
                         && let Some(p) = resp.interact_pointer_pos()
                     {
                         let at = sample_at(&s, tl, p.x).max(0);

@@ -311,11 +311,12 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
         ui.ctx().request_repaint();
     } else if resp.drag_started() {
         app.gesture = match eff {
-            Tool::Selector | Tool::Smart => {
+            Tool::Selector | Tool::Smart if s.edit.scrolling != "center" => {
                 // A Shift-press may have moved the selection earlier in this pass, so read it now, not from `s`.
                 let live = app.engine.session_arc();
                 Some(select_gesture(&live, track.id, snap(&live, at_origin), mods.shift))
             }
+            Tool::Selector | Tool::Smart => None,
             Tool::Grabber => hit.as_ref().map(|c| Gesture::MoveClips(ClipDrag::new(ui.ctx(), s, app.engine.revision, c.id, track.id, at_origin))),
             Tool::Trim => hit.as_ref().map(|c| match near_edge(inp, c) {
                 Some(false) => Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() },
@@ -542,6 +543,9 @@ fn select_gesture(s: &Session, track: TrackId, at: Samples, extend: bool) -> Ges
 }
 
 fn place_insertion(app: &mut SoundApp, ui: &Ui, s: &Session, track: TrackId, at: Samples, extend: bool) {
+    if s.edit.scrolling == "center" {
+        return;
+    }
     let at = snap(s, at);
     let sel = s.edit.selection;
     let params = if extend && s.edit.selected_tracks.contains(&track) {
