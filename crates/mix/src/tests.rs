@@ -2879,6 +2879,46 @@ fn a_send_muted_by_automation_wakes_its_aux_only_in_blocks_where_it_opens() {
 }
 
 #[test]
+fn a_send_mute_lane_is_read_at_the_aligned_source_positions_while_stopped() {
+    // A latent insert on a silent audio track delays the instrument by 512 samples for delay
+    // compensation, so in the block at 512 its send carries source positions 0..=511. The Send
+    // Mute lane steps at 512: only the aligned span decides whether the aux wakes.
+    let aux_heard = |muted_before: f32| {
+        let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+        s.edit.delay_compensation = true;
+        let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+        eng.adopt(vec![PreparedInstance {
+            track: audio,
+            slot: 0,
+            id: "clap:test.lat".into(),
+            ch: 1,
+            plugin: Box::new(Lat(512, soundcraft_dsp::create("gain").unwrap())),
+        }]);
+        let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+        let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+        send.level_db = 0.0;
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::SendMute(0));
+        lane.set_point(0, muted_before);
+        lane.set_point(512, 1.0 - muted_before);
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.output = Route::Bus(unused);
+        tr.mixer.sends[0] = Some(send);
+        tr.automation.push(lane);
+        let aux = with_generator(&mut s, TrackKind::Aux);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        // Stopped: every block renders the same position.
+        (0..3).for_each(|_| eng.render(&s, 512, 512, &mut out));
+        assert!(metered(&eng, t) > 0.01, "the instrument is not processed");
+        metered(&eng, aux) > 0.01
+    };
+    assert!(!aux_heard(1.0), "muted over the aligned span 0..=511, the aux woke for the open span 512..=1023");
+    assert!(aux_heard(0.0), "open over the aligned span 0..=511, the aux stayed asleep for the muted span 512..=1023");
+}
+
+#[test]
 fn a_track_that_stops_being_monitored_does_not_replay_its_delay_compensation() {
     // A latent insert on the hosted instrument (routed away from the main mix) delays every other
     // track: the monitored audio track's input waits in its alignment delay.
