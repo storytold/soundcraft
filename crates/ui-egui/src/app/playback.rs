@@ -60,12 +60,14 @@ impl SoundApp {
             p.set_speed(1.0);
             p.stop();
         }
+        // Stopped before the takes are placed: a long take then plays from its file, which the
+        // engine opens only once the transport no longer runs.
+        self.engine.transport.playing = false;
         if self.engine.transport.recording {
             self.finish_recording();
         }
         self.sim = None;
         self.play_loop = None;
-        self.engine.transport.playing = false;
         self.engine.transport.recording = false;
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
@@ -642,6 +644,40 @@ mod tests {
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
+        let _ = std::fs::remove_file(&take);
+    }
+
+    /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,
+    /// and is read into memory when a punch-out places it while the transport runs on.
+    #[test]
+    fn a_long_take_streams_after_stop_but_not_after_a_punch_out() {
+        let take = std::env::temp_dir().join(format!("soundcraft-long-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let long = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1 << 23]] };
+        std::fs::write(&take, craft_audio::encode(&long, &opts).unwrap()).unwrap();
+        drop(long);
+        for punch_out in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.record_start = 0;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            });
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            app.engine.transport_requests.push(if punch_out { TransportRequest::Record } else { TransportRequest::Stop });
+            app.handle_transport(1.0 / 60.0);
+            assert_eq!(app.is_playing(), punch_out);
+            let s = app.engine.session();
+            let src = s.sources.last().expect("the take is placed");
+            let streamed = soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).is_some();
+            assert_eq!(streamed, !punch_out, "punch-out: {punch_out}");
+        }
         let _ = std::fs::remove_file(&take);
     }
 

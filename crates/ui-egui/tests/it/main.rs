@@ -82,5 +82,6 @@ mod tracks_scroll_bar;
 mod unloop_dialog;
 mod value_forms;
 mod waveform;
+mod window_configurations;
 mod window_shortcuts;
 mod zoom_toggle;

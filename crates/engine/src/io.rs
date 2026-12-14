@@ -120,6 +120,22 @@ fn open_regular(path: &Path) -> Result<RegularFile> {
     Ok(file)
 }
 
+/// The audio file at `path` as its headers describe it ([`craft_audio::Decoder::probe`]), read
+/// through a checked handle ([`read_file`]'s checks): a WAV or AIFF is not read past its headers;
+/// a file whose headers give no length is decoded to count it. (In the browser, which has no
+/// files to read in place, the file is read whole first.)
+pub(crate) fn probe_file(path: &Path) -> Result<craft_audio::AudioInfo> {
+    #[cfg(target_arch = "wasm32")]
+    let info = craft_audio::probe(&read_file(path)?, None);
+    #[cfg(not(target_arch = "wasm32"))]
+    let info = {
+        crate::file_access::check_read(path).map_err(EngineError::Io)?;
+        let file = open_regular(path)?;
+        craft_audio::Decoder::open(file, None, &craft_audio::DecodeOptions::default()).and_then(craft_audio::Decoder::probe)
+    };
+    info.map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
 /// [`read_file`] for a file that must lie inside `root` (a canonical folder): the file is opened
 /// once, and the bytes come from that handle only after the handle is shown to be the file the
 /// path resolves to inside `root`. A file swapped in for the path after a check by name is
