@@ -3,10 +3,10 @@
 SoundCraft plays MIDI keyboards and pads through its instruments and records what is played into
 MIDI clips.
 
-**Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM). It has been
-played and recorded on Linux only; on macOS and Windows the code builds but has not been tried
-with a device yet. There is no MIDI input on FreeBSD or in the web version. MIDI output, MIDI
-clock and loop or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
+**Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM).
+See [MIDI input verification](#midi-input-verification) for which paths were tested.
+There is no MIDI input on FreeBSD or in the web version. MIDI output, MIDI clock, and loop
+or merge recording are not there yet (see [gaps.md](gaps.md), G-02).
 
 ## 1. Switch a device on
 
@@ -116,3 +116,25 @@ and `midi_events_dropped`. See [control-protocol.md](control-protocol.md).
 
 `setup.midi_input_devices {"enable": [names], "disable": [names]}` switches devices as the
 checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
+
+## MIDI input verification
+
+- Linux: live play was checked with an Akai MPK mini 3; recording used a virtual input.
+- Earlier macOS and Windows virtual-input recording and timing runs are in
+  [#1994](https://github.com/storytold/soundcraft/pull/1994). Physical controller results in
+  [#1475](https://github.com/storytold/soundcraft/issues/1475) were reported on candidate builds.
+- **2026-12-14, macOS 27.2.1 (Apple silicon):** native desktop build of
+  [`54ea9b82`](https://github.com/storytold/soundcraft/commit/54ea9b8283bc3ddcc6136bcdfc749b9b648cdb4d).
+  Audio output was Dolby Audio Bridge at 48 kHz and 512 frames. A virtual CoreMIDI source sent
+  nine MIDI 1.0 messages to an instrument track set to channel 1: three note-on/off pairs,
+  CC1, and a channel-2 note-on/off pair as a control. SoundCraft reported nine messages
+  received and zero dropped. The take and its MIDI export kept only notes 60, 64 and 67,
+  their velocities (96, 84 and 72), their note-offs, and CC1 value 50. A disarmed track
+  recorded nothing. After disconnecting the source, disarming the track and reopening the
+  session, the saved clip drove the built-in subtractive synth during transport playback.
+  The Mix meter showed signal only with the clip unmuted; a separate offline bounce was
+  silent when muted and non-silent when unmuted.
+
+This macOS check verifies record, save, reopen and playback through a virtual input. It does
+not retest a physical controller, drivers, or Windows playback on the same revision. The
+[alpha gate](roadmap.md#alpha-gate) remains open.

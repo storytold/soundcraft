@@ -16,7 +16,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | # | Gap | Dimension | Doc | Est. (h) |
 |---|---|---|---|---:|
 | G-01 | **Alpha blocker.** No channel routing or duplex low-latency path (device, rate and buffer choice done; ASIO opt-in) | Hardware | [hardware-parity.md](hardware-parity.md) | 15–25 |
-| G-02 | **Alpha blocker.** MIDI devices: input works (checked on Linux only); no output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
+| G-02 | **Alpha blocker.** MIDI devices: virtual input tested; physical record/playback checks on current macOS and Windows builds remain. No output, clock or loop/merge recording | Hardware / MIDI | [hardware-parity.md](hardware-parity.md) | 12–22 |
 | G-03 | **Alpha blocker.** Session exchange remains incomplete (strict external-WAV AAF import only; no AAF/OMF export, OMF import or `.ptx`) | File formats | [file-format-parity.md](file-format-parity.md) | 50–90 |
 | G-04 | Open correctness bugs in features counted as done (~25 issues) | Stability | this file | 25–40 |
 | G-05 | (Entitlement part: alpha blocker for the mix row) Third-party VST3s blocked in the signed macOS build; AU editors missing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 10–15 |
@@ -86,8 +86,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   full input queue releases the notes of its device and marks the take incomplete. The device
   switches (Setup › Playback Engine, also opened by Setup › MIDI › MIDI Input Devices) are app
   preferences. User guide: [midi-input.md](midi-input.md). On Linux, live play was checked with
-  a hardware keyboard (Akai MPK mini 3) and recording with a virtual one;
-  **not yet on macOS or Windows** (type-checked only).
+  a hardware keyboard (Akai MPK mini 3) and recording with a virtual one. macOS virtual
+  recording and saved-clip playback passed on main; earlier Windows virtual recording was
+  measured. See [MIDI input verification](midi-input.md#midi-input-verification). Current hardware checks and
+  Windows record-and-playback verification are still needed.
 - **Done (2026-11-25):** in the app, `setup.midi_input_devices` switches the devices themselves, as
   the Playback Engine's switches do, and replies with each device's state (#1753). Headless, it
   still only stores the names in the session and replies `applied: false`.
