@@ -67,6 +67,9 @@ impl SoundApp {
         self.play_loop = None;
         self.engine.transport.playing = false;
         self.engine.transport.recording = false;
+        // An automation pass ends here, not on the next frame: a Play queued after this Stop
+        // starts a new pass instead of carrying this one on.
+        self.write_automation();
         let stop_at = self.engine.transport.position;
         // Snapshot the session flags first: `session_mut` below needs a
         // mutable borrow, so no session borrow may span it.
@@ -432,19 +435,30 @@ impl SoundApp {
     /// Starts writing a lane at `at`: keeps the curve it has now (or, grabbed again after a Touch
     /// release this round, the one it had before that), to step or glide back to, and pins that
     /// curve just before `at`, so what plays before the first written point stays as it was. A lane
-    /// with no points is pinned at the level it played. Returns whether the lane starts here.
+    /// with no points is pinned at the level it played. Grabbed again while its glide back is still
+    /// running, the glide is cut at `at` as Stop cuts it: it keeps the value it reached just before
+    /// `at`, and the old curve's points it cleared after `at` come back for the new ride to replace
+    /// as it goes. Returns whether the lane starts here.
     fn begin_lane(&mut self, t: TrackId, param: &str, at: Samples) -> bool {
         let key = (t, param.to_string());
         if self.write_pass.writing.contains_key(&key) {
             return false;
         }
         let Some(p) = soundcraft_model::AutoParam::parse(param) else { return false };
-        let lane = match self.write_pass.returning.iter().position(|r| r.0 == key) {
-            Some(i) => self.write_pass.returning.remove(i).1,
-            None => self.engine.session().track(t).and_then(|tr| tr.lane(&p)).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(p)),
+        let (lane, cut) = match self.write_pass.returning.iter().position(|r| r.0 == key) {
+            Some(i) => {
+                let (_, lane, back) = self.write_pass.returning.remove(i);
+                let cut = self.cut_glide(t, param, &lane, back, at);
+                (lane, cut)
+            }
+            None => (
+                self.engine.session().track(t).and_then(|tr| tr.lane(&p)).cloned().unwrap_or_else(|| soundcraft_model::AutomationLane::new(p)),
+                false,
+            ),
         };
         self.write_pass.writing.insert(key, lane);
-        if at > 0
+        if !cut
+            && at > 0
             && let Some(curve) = self.curve_before(t, param, at - 1)
         {
             self.put_point(t, param, at - 1, curve, i64::MIN);
@@ -501,19 +515,26 @@ impl SoundApp {
     /// value it reached on the sample before `step` and steps back to the curve from before the
     /// pass at `step`, with that curve's points restored up to where the glide would have ended.
     fn cut_glides(&mut self, step: Samples) {
-        let last = step.saturating_sub(1);
         for ((t, param), lane, back) in std::mem::take(&mut self.write_pass.returning) {
-            let Some(p) = soundcraft_model::AutoParam::parse(&param).filter(|_| back >= step) else { continue };
-            let Some(level) = self.write_pass.levels.get(&(t, param.clone())).copied().or_else(|| self.level_now(t, &param)) else { continue };
-            let reached = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).map_or(level, |l| l.value_at(last, level));
-            let clear = serde_json::json!({"track": t.0, "param": param, "start": step, "end": back.saturating_add(1)});
-            let _ = self.engine.execute_merged("automation.clear", &clear, PASS);
-            self.put_point(t, &param, last, reached, i64::MIN);
-            self.put_point(t, &param, step, lane.value_at(step, level), i64::MIN);
-            for pt in lane.points.iter().filter(|pt| pt.at > step && pt.at <= back) {
-                self.put_point(t, &param, pt.at, pt.value, i64::MIN);
-            }
+            self.cut_glide(t, &param, &lane, back, step);
         }
+    }
+
+    /// Cuts one Touch glide back to `lane` (the curve from before the pass) that would end at
+    /// `back`, at `step`: see [`Self::cut_glides`]. Returns false if the glide had already ended.
+    fn cut_glide(&mut self, t: TrackId, param: &str, lane: &soundcraft_model::AutomationLane, back: Samples, step: Samples) -> bool {
+        let last = step.saturating_sub(1);
+        let Some(p) = soundcraft_model::AutoParam::parse(param).filter(|_| back >= step) else { return false };
+        let Some(level) = self.write_pass.levels.get(&(t, param.to_string())).copied().or_else(|| self.level_now(t, param)) else { return false };
+        let reached = self.engine.session().track(t).and_then(|tr| tr.lane(&p)).map_or(level, |l| l.value_at(last, level));
+        let clear = serde_json::json!({"track": t.0, "param": param, "start": step, "end": back.saturating_add(1)});
+        let _ = self.engine.execute_merged("automation.clear", &clear, PASS);
+        self.put_point(t, param, last, reached, i64::MIN);
+        self.put_point(t, param, step, lane.value_at(step, level), i64::MIN);
+        for pt in lane.points.iter().filter(|pt| pt.at > step && pt.at <= back) {
+            self.put_point(t, param, pt.at, pt.value, i64::MIN);
+        }
+        true
     }
 
     /// Stop at `pos`: a lane let go of since the last write (still being written, but no longer

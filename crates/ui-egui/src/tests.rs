@@ -2061,3 +2061,48 @@ fn the_loop_end_cuts_a_touch_glide_running_past_it() {
     let past_end = kick_volume(&app, 6 * sec + sec / 20);
     assert!((past_end - -10.0).abs() < 0.5, "past the loop end the old curve plays, not the glide ({past_end})");
 }
+
+/// Stop and Play handled in the same batch of transport requests: the pass ends at the Stop, so a
+/// Write track is in Latch for the pass the Play starts.
+#[test]
+fn stop_then_play_in_one_batch_ends_the_pass_at_the_stop() {
+    let (mut app, kick, sec) = kick_ride("write");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.run("transport.stop", json!({})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.write_automation();
+    assert!(app.is_playing());
+    assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+}
+
+/// Grabbing a Touch fader again during its glide back cuts the glide there: the sample before the
+/// new ride keeps the glide's value, and the old curve the glide had replaced comes back past the
+/// stop point.
+#[test]
+fn a_touch_fader_grabbed_again_during_its_glide_keeps_the_glide_and_the_old_curve() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    // A notch inside the glide back from the release written at 4.05 s, which ends at 4.3 s.
+    for (at, v) in [(sec * 424 / 100, -10.0), (sec * 426 / 100, -50.0), (sec * 428 / 100, -10.0)] {
+        app.run("automation.set_point", json!({"track": "Kick", "at": at, "value": v})).unwrap();
+    }
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 20); // held until 4 s
+    let_go(&mut app);
+    play_frames(&mut app, 2); // the release is written at 4.05 s; 4.1 s
+    grab_fader(&mut app, kick, -20.0);
+    play_frames(&mut app, 1); // the ride starts at 4.15 s, 0.1 s into the glide
+    let regrab = app.engine.transport.position;
+    play_frames(&mut app, 1); // 4.2 s
+    stop_pass(&mut app);
+    let before = kick_volume(&app, regrab - 1);
+    assert!((before - -22.0).abs() < 0.5, "the sample before the new ride keeps the glide's value ({before})");
+    let notch = kick_volume(&app, sec * 426 / 100);
+    assert!((notch - -50.0).abs() < 0.5, "the old notch past the stop point plays again ({notch})");
+    assert!((kick_volume(&app, sec * 424 / 100) - -10.0).abs() < 0.5);
+}
