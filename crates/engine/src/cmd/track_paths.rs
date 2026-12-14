@@ -184,6 +184,13 @@ fn within_reach(index: &HashMap<TrackId, &Track>, t: &Track) -> bool {
     false
 }
 
+/// Whether Show only can show every track in `users`: when it cannot, it refuses rather than hide
+/// the other tracks, and the menu offers it disabled. One predicate for both, so they agree.
+fn show_only_reaches(s: &Session, users: &HashSet<TrackId>) -> bool {
+    let index: HashMap<TrackId, &Track> = s.tracks.iter().map(|t| (t.id, t)).collect();
+    s.tracks.iter().filter(|t| users.contains(&t.id)).all(|t| within_reach(&index, t))
+}
+
 /// The `(hidden, folder_open)` Show (`only` false) or Show only (`only` true) leaves track `t`
 /// with: users shown, the folders holding them open; with `only`, every other track hidden, those
 /// folders included (an open folder shows its tracks even when its own row is hidden).
@@ -199,17 +206,19 @@ pub struct PathView {
     pub users: usize,
     /// Show would change something.
     pub show: bool,
-    /// Show only would change something.
+    /// Show only would change something and can show every track using the path, so the
+    /// command would not refuse it.
     pub show_only: bool,
 }
 
-/// The tracks using `path`, and whether Show and Show only would change anything: one pass over
-/// the session, as the menu is built every frame it stays open.
+/// The tracks using `path`, whether Show would change anything, and whether Show only would
+/// change anything and be accepted: one pass over the session, as the menu is built every frame
+/// it stays open.
 pub fn path_view(s: &Session, path: &PathRef) -> PathView {
     let users: HashSet<TrackId> = tracks_using_path(s, path).into_iter().collect();
     let folders = folders_holding(s, &users);
     let changes = |only| s.tracks.iter().any(|t| show_target(t, &users, &folders, only) != (t.hidden, t.folder_open));
-    PathView { users: users.len(), show: changes(false), show_only: changes(true) }
+    PathView { users: users.len(), show: changes(false), show_only: changes(true) && show_only_reaches(s, &users) }
 }
 
 /// Shows the tracks using the path, opening the folders that hold them; with `only`, also hides
@@ -221,11 +230,8 @@ fn show(e: &mut Engine, p: &Value, only: bool) -> Result<Value> {
     let s = e.session();
     let users: HashSet<TrackId> = tracks.iter().copied().collect();
     // Show only must not hide the other tracks unless every track using the path is then shown.
-    if only {
-        let index: HashMap<TrackId, &Track> = s.tracks.iter().map(|t| (t.id, t)).collect();
-        if s.tracks.iter().any(|t| users.contains(&t.id) && !within_reach(&index, t)) {
-            return Err(bad(id, "a track using this path is nested in too many folders to be shown, so no track was hidden"));
-        }
+    if only && !show_only_reaches(s, &users) {
+        return Err(bad(id, "a track using this path is nested in too many folders to be shown, so no track was hidden"));
     }
     let folders = folders_holding(s, &users);
     let target = |t: &Track| show_target(t, &users, &folders, only);
@@ -408,6 +414,8 @@ mod tests {
         let (undo, redo) = (e.undo_history(), e.redo_label().map(str::to_string));
         let before = e.session().tracks.clone();
         assert!(e.session().track_shown(e.session().track(TrackId(vox)).unwrap()));
+        let bus = e.session().bus_by_name("Drums").unwrap().id;
+        assert!(!path_view(e.session(), &PathRef::Bus(bus)).show_only, "the menu offers Show only disabled, as the command refuses it");
         let err = e.execute("track.show_only_using_path", &json!({"path": "Drums"}));
         assert!(err.is_err(), "Show only refuses when it cannot show its target: {err:?}");
         assert_eq!(e.session().tracks, before, "nothing was hidden or opened");

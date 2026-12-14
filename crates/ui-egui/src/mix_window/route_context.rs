@@ -411,6 +411,31 @@ mod tests {
         assert!(h.state().engine.session().track(vox).unwrap().hidden, "Vox is hidden, so opening Kit keeps it out of view");
     }
 
+    /// When a track using the path is nested in more folders than a track can be shown through
+    /// (as a hostile file can hold), the command refuses Show only, so the menu offers it
+    /// disabled; Select stays enabled, and nothing is hidden.
+    #[test]
+    fn show_only_is_disabled_when_a_track_using_the_path_cannot_be_shown() {
+        let (mut h, [kick, snare, _, vox]) = harness(MainWindow::Mix);
+        let app = h.state_mut();
+        let mut parent = None;
+        for i in 0..64 {
+            let f = TrackId(app.run("track.new", json!({"name": format!("F{i}"), "kind": "folder"})).unwrap()["tracks"][0].as_u64().unwrap());
+            if let Some(p) = parent {
+                app.engine.session_mut().tracks.iter_mut().find(|t| t.id == f).unwrap().folder = Some(p);
+            }
+            parent = Some(f);
+        }
+        app.engine.session_mut().tracks.iter_mut().find(|t| t.id == kick).unwrap().folder = parent;
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Output for Snare").click_secondary();
+        h.run_steps(2);
+        assert!(h.get_by_role_and_label(Role::Button, "Show only tracks using this path").accesskit_node().is_disabled(), "Show only is disabled");
+        assert!(!h.get_by_role_and_label(Role::Button, "Select tracks using this path").accesskit_node().is_disabled());
+        let s = h.state().engine.session();
+        assert!(!s.track(snare).unwrap().hidden && !s.track(vox).unwrap().hidden, "nothing was hidden");
+    }
+
     /// A hardware input has no name of its own to change: Rename is disabled there, while the
     /// track entries still work.
     #[test]
