@@ -253,8 +253,7 @@ impl Drop for LogicFolder {
 }
 
 /// Issue #2504: a Logic Pro export was refused at its timecode slot, and then at its sound
-/// definition, its gain effects and its master clips. Its tracks and edits now import, and the
-/// levels it carries are said to be left out.
+/// definition, its gain effects and its master clips. Its tracks and edits now import.
 #[test]
 fn a_logic_pro_export_imports_its_tracks_and_edits() {
     let f = LogicFolder::new();
@@ -269,16 +268,65 @@ fn a_logic_pro_export_imports_its_tracks_and_edits() {
     let sources: Vec<_> = plan["sources"].as_array().unwrap().iter().map(|s| s["name"].as_str().unwrap()).collect();
     assert_eq!(sources, ["Synthetic door.L.wav", "Synthetic door.R.wav"]);
     let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
-    // One edit a side has a level envelope with points; the envelope without points is no level.
-    assert!(warnings.iter().any(|w| w.starts_with("Clip levels are not transferred: 2 edit(s)")), "{warnings:?}");
     assert!(warnings.iter().any(|w| w.starts_with("Timecode is clocked in samples: its rate is read as 24 fps")), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.contains("Skipped non-audio slot")), "{warnings:?}");
 
     let mut e = Engine::default();
     e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": f.dir, "selected": [0, 1]})).unwrap();
     let tracks: Vec<Vec<_>> = e.session().tracks.iter().map(|t| t.clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect()).collect();
-    let edits = vec![(24000, 36000, 12000), (66000, 24000, 48000)];
+    let edits = vec![(24000, 36000, 12000), (66000, 24000, 48000), (96000, 19200, 0), (120000, 19200, 24000)];
     assert_eq!(tracks, [edits.clone(), edits]);
+}
+
+/// Issue #2508: Logic Pro writes its volume automation as a level envelope on each edit. The
+/// edits came in at their source level; each envelope is now the clip's gain line.
+#[test]
+fn the_level_envelopes_of_a_logic_pro_export_become_clip_gain_lines() {
+    let f = LogicFolder::new();
+    let preview = f.preview().unwrap();
+    let warnings: Vec<_> = preview["warnings"].as_array().unwrap().iter().map(|w| w.as_str().unwrap()).collect();
+    // Three edits a side have an envelope with points: 2, 3 and 101 of them, of which 2, 2 and 4 are kept.
+    let note = "Level envelopes became clip gain lines on 6 edit(s) (Logic Pro writes volume automation this way): 212 control points, 16 kept";
+    assert!(warnings.iter().any(|w| w.starts_with(note)), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.contains("not transferred: ") && w.contains("edit(s)")), "{warnings:?}");
+
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": f.dir, "selected": [0, 1]})).unwrap();
+    let close = |a: f32, b: f32| (a - b).abs() < 0.01;
+    for track in &e.session().tracks {
+        let [plain, sloped, level, ramp] = track.clips() else { panic!("four edits") };
+        // An envelope without points is no level.
+        assert!(plain.gain_db == 0.0 && plain.gain_env.is_empty());
+        // Three quarters of the source's level at the start of the edit, a quarter at its end.
+        let [(0, start), (24000, end)] = sloped.gain_env.as_slice() else { panic!("{:?}", sloped.gain_env) };
+        assert!(sloped.gain_db == 0.0 && close(*start, -2.499) && close(*end, -12.041), "{:?}", sloped.gain_env);
+        // One level throughout is the clip's gain, with no line to draw.
+        assert!(close(level.gain_db, -6.021) && level.gain_env.is_empty(), "{} {:?}", level.gain_db, level.gain_env);
+        // A ramp written as a hundred steps is the four points that shape it; twice the source's level is +6 dB.
+        let [(0, a), (9600, b), (19008, c), (19200, d)] = ramp.gain_env.as_slice() else { panic!("{:?}", ramp.gain_env) };
+        assert!(close(*a, 0.0) && close(*b, -24.0) && close(*c, -24.0) && close(*d, 6.021), "{:?}", ramp.gain_env);
+        // Between the kept points the line is where the steps were.
+        assert!(close(ramp.env_db_at(4800), -12.0), "{}", ramp.env_db_at(4800));
+    }
+}
+
+/// An envelope is read as straight lines between its points. One that says it is anything else
+/// (steps, a curve) is refused by name, not drawn wrong.
+#[test]
+fn a_level_envelope_that_is_not_linear_is_refused() {
+    // Linear interpolation's identifier as the file stores it.
+    let linear = [0xa4, 0x85, 0x6c, 0x5b, 0xde, 0x0e, 0xd3, 0x11, 0x80, 0xa9, 0x00, 0x60, 0x08, 0x14, 0x3e, 0x6f];
+    let mut bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/logic-pro-shape.aaf")).unwrap();
+    let mut found = 0;
+    let mut at = 0;
+    while let Some(i) = bytes[at..].windows(linear.len()).position(|w| w == linear) {
+        bytes[at + i] ^= 0xff;
+        at += i + linear.len();
+        found += 1;
+    }
+    assert!(found > 4, "the interpolation is named by its definition and by each envelope: {found}");
+    let error = LogicFolder::with(bytes).preview().unwrap_err().to_string();
+    assert!(error.contains("Unsupported level envelope in Door -L: only linear interpolation is read"), "{error}");
 }
 
 /// Only the gain effect Logic Pro puts on each edit is looked through: an edit inside any other

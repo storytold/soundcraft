@@ -81,6 +81,17 @@ pub struct ImportClip {
     pub start: Rational,
     pub end: Rational,
     pub offset: Rational,
+    /// The clip's gain line, in order of time; empty for a clip at its source's level.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub level: Vec<LevelPoint>,
+}
+/// A point of a clip's gain line.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LevelPoint {
+    /// Seconds from the clip's start.
+    pub at: Rational,
+    pub db: f32,
 }
 #[derive(Debug, Serialize)]
 pub struct HandleReport {
@@ -190,7 +201,8 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
             if source_end > *frames as i64 {
                 return Err(invalid("clip extends beyond source; refusing truncated handles"));
             }
-            let clip = Clip::audio(ClipId(s.alloc()), &c.name, *source, offset, start, length);
+            let mut clip = Clip::audio(ClipId(s.alloc()), &c.name, *source, offset, start, length);
+            gain_line(&mut clip, &c.level, sr.hz())?;
             track.playlist_mut().ok_or_else(|| invalid("missing playlist"))?.clips.push(clip);
             report.handles.push(HandleReport { clip: c.name.clone(), before: offset, after: *frames as i64 - source_end });
             previous_end = end;
@@ -199,6 +211,25 @@ pub fn build_session(plan: Plan) -> Result<Imported> {
     }
     s.comments = "Imported by soundcraft-interchange schema v1; see accompanying import report for limitations.".into();
     Ok(Imported { session: s, report })
+}
+
+/// Give `clip` the gain line `level`. One level throughout is the clip's gain; a line that
+/// changes is its gain envelope.
+fn gain_line(clip: &mut Clip, level: &[LevelPoint], hz: u32) -> Result<()> {
+    let mut line: Vec<(i64, f32)> = Vec::with_capacity(level.len());
+    for point in level {
+        let at = point.at.samples(hz)?;
+        if !(-144.0..=36.0).contains(&point.db) || at > clip.length || line.last().is_some_and(|(before, _)| at <= *before) {
+            return Err(invalid("clip level outside the gain line's range, off the clip or out of order"));
+        }
+        line.push((at, point.db));
+    }
+    match line.as_slice() {
+        [] => {}
+        [(_, first), rest @ ..] if rest.iter().all(|(_, db)| db == first) => clip.gain_db = *first,
+        _ => clip.gain_env = line,
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -231,6 +262,7 @@ mod tests {
                     start: Rational(1, 1),
                     end: Rational(3, 1),
                     offset: Rational(2, 1),
+                    level: vec![],
                 }],
             }],
         }
@@ -267,6 +299,7 @@ mod tests {
                 start: Rational(n * 1001, 24000),
                 end: Rational((n + 1) * 1001, 24000),
                 offset: Rational(n * 1001, 24000),
+                level: vec![],
             })
             .collect();
         let s = build_session(p).unwrap().session;
@@ -298,5 +331,30 @@ mod tests {
         let s = build_session(p).unwrap().session;
         assert_eq!(s.tracks.iter().map(|t| t.name.as_str()).collect::<Vec<_>>(), vec!["DX", "DX"]);
         assert_eq!(s.tracks[0].channels(), 2);
+    }
+
+    /// A plan's clip with the gain line `level` (seconds from its start as [n, d], dB), built.
+    fn with_level(level: &[((i64, i64), f32)]) -> Result<Clip> {
+        let mut p = plan();
+        p.tracks[0].clips[0].level = level.iter().map(|&((n, d), db)| LevelPoint { at: Rational(n, d), db }).collect();
+        Ok(build_session(p)?.session.tracks[0].clips()[0].clone())
+    }
+
+    #[test]
+    fn a_clip_level_is_its_gain_when_flat_and_its_gain_line_when_not() {
+        let flat = with_level(&[((0, 1), -6.0), ((2, 1), -6.0)]).unwrap();
+        assert!(flat.gain_db == -6.0 && flat.gain_env.is_empty());
+        let line = with_level(&[((0, 1), 0.0), ((1, 2), -12.0), ((2, 1), 3.0)]).unwrap();
+        assert_eq!((line.gain_db, line.gain_env.as_slice()), (0.0, [(0, 0.0), (24000, -12.0), (96000, 3.0)].as_slice()));
+    }
+
+    #[test]
+    fn a_clip_level_off_the_clip_out_of_order_or_out_of_range_is_refused() {
+        // The clip is two seconds long.
+        assert!(with_level(&[((0, 1), 0.0), ((3, 1), -6.0)]).is_err());
+        assert!(with_level(&[((1, 1), 0.0), ((1, 2), -6.0)]).is_err());
+        assert!(with_level(&[((1, 1), 0.0), ((1, 1), -6.0)]).is_err());
+        assert!(with_level(&[((0, 1), 0.0), ((1, 1), 40.0)]).is_err());
+        assert!(with_level(&[((0, 1), 0.0), ((1, 1), f32::NAN)]).is_err());
     }
 }
