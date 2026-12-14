@@ -194,8 +194,8 @@ pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
 }
 
-/// Adds a folder to the search path and merges its plugins into the cache. Returns how many
-/// plugins the folder holds.
+/// Adds a folder to the search path and returns how many plugins it holds. A cached scan takes
+/// the folder's plugins now; with none cached, the next scan reads the folder with every other root.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
 }
