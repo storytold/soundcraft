@@ -617,6 +617,23 @@ fn strip_silence_form(
     (action, rename_from)
 }
 
+fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bool) {
+    if !floating {
+        return;
+    }
+    // The floating window stays open with its button focused, so a held Enter (or Space) would
+    // press that button again on every repeat and rerun its scan. Only a fresh press counts.
+    ctx.input_mut(|i| {
+        i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }))
+    });
+    // A fresh Enter or Space it cannot claim (a click this pass landed outside it) must not reach
+    // its own focused button either: egui takes the key as a click on that button before the
+    // outside press clears its focus. Keys aimed at other windows' controls are left alone.
+    if focus_in_floating_window(app, ctx) && !floating_window_owns_enter(app, ctx) {
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, .. })));
+    }
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -701,19 +718,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     } else {
         window.anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
     };
-    if d.floats() {
-        // The floating window stays open with its button focused, so a held Enter (or Space) would
-        // press that button again on every repeat and rerun its scan. Only a fresh press counts.
-        ctx.input_mut(|i| {
-            i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }))
-        });
-        // A fresh Enter or Space it cannot claim (a click this pass landed outside it) must not reach
-        // its own focused button either: egui takes the key as a click on that button before the
-        // outside press clears its focus. Keys aimed at other windows' controls are left alone.
-        if focus_in_floating_window(app, ctx) && !floating_window_owns_enter(app, ctx) {
-            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, .. })));
-        }
-    }
+    filter_floating_dialog_keys(app, ctx, d.floats());
     let shown = window.hidden_when(shared, &mut hidden).show(ctx, |ui| {
             // Escape owns the whole frame: no focused button or other control may act first.
             if esc {
