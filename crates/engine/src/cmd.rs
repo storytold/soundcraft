@@ -48,7 +48,7 @@ mod tab;
 pub(crate) mod track;
 pub(crate) mod track_more;
 mod track_paths;
-mod transcript;
+pub mod transcript;
 mod transport;
 mod video;
 pub(crate) mod view;
