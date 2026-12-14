@@ -79,6 +79,7 @@ mod track_preset_state;
 mod trackpad;
 mod tracks_list_folders;
 mod tracks_scroll_bar;
+mod transport_view_menu;
 mod unloop_dialog;
 mod value_forms;
 mod waveform;
