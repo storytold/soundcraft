@@ -129,7 +129,10 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 let lane = lane_rect(t, rect(*row), tl);
                 let after = i.checked_sub(1).and_then(|j| points.get(j)).map_or(0, |pt| pt.at.saturating_add(1));
                 let before = points.get(i + 1).map_or(Samples::MAX, |pt| pt.at.saturating_sub(1));
-                let to = snap(&s, at).clamp(after, before.max(after));
+                // `automation.clear` can't name a point at the last possible position on its own: the
+                // range would be empty, and an empty range clears the whole lane. Such a point keeps
+                // its place, and only its value follows the drag.
+                let to = if from.saturating_add(1) > soundcraft_time::MAX_POSITION { *from } else { snap(&s, at).clamp(after, before.max(after)) };
                 let value = auto_value(lane, lane_range(t, param), p.y);
                 if to != *from || points.get(i).is_some_and(|pt| (pt.value - value).abs() > 1e-6) {
                     let (key, pid) = (format!("breakpoint:{}", track.0), automation_id(param));
