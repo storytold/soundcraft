@@ -389,6 +389,7 @@ fn main() -> eframe::Result {
         engine.media_catalog = prefs.media_catalog.clone();
         engine.catalog_index = env.config_dir.as_ref().map(|d| d.join("media-catalog.sqlite"));
     }
+    engine.speech_models = env.config_dir.as_ref().map(|d| d.join("speech-models"));
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(os_window::name_for(os_window::identity()))

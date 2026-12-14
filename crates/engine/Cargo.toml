@@ -7,6 +7,12 @@ license.workspace = true
 rust-version.workspace = true
 repository.workspace = true
 
+[features]
+# Speech to text on this machine (craft-asr's Whisper on candle).
+whisper = ["craft-asr/candle"]
+# Downloading speech models over HTTPS (checked size and SHA-256).
+speech-download = ["craft-asr/download"]
+
 [dependencies]
 craft-aaf.workspace = true
 soundcraft-interchange.workspace = true
@@ -28,6 +34,8 @@ serde_json.workspace = true
 thiserror.workspace = true
 log.workspace = true
 craft-docpath.workspace = true
+craft-asr.workspace = true
+craft-time.workspace = true
 
 # Media Folders (`io::managed`) need a file system.
 [target.'cfg(any(unix, windows))'.dependencies]
