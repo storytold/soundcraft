@@ -583,15 +583,20 @@ fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
                 // The click that starts editing was placed on the shortened text, where a point past the ellipsis
                 // maps into the hidden lines: place the clicked end on the whole text, which shows from now on. A
                 // Shift-click keeps the end it selects from, where it was on the whole text. A plain click leaves the
-                // editor a bare caret, so a range here is the word or line a double- or triple-click selected; the
-                // editor reads that from the whole text, so it is kept.
+                // editor a bare caret, so a range here is the word or line a double- or triple-click selected. The
+                // editor found it from a point on the shortened text, so it is kept only when it holds the point
+                // clicked on the whole text; past the ellipsis it would be a hidden word, so the caret goes to that point.
                 if let Some(at) = out.response.interact_pointer_pos().filter(|_| !editing && out.response.has_focus()) {
                     let shift = ui.input(|i| i.modifiers.shift);
                     let full = comments_layout(ui, &c, out.galley.job.wrap.max_width, false);
                     let clicked = full.cursor_from_pos(at - out.galley_pos);
+                    let holds_click = |r: egui::text::CCursorRange| {
+                        let [lo, hi] = r.sorted_cursors();
+                        !r.is_empty() && (lo.index..=hi.index).contains(&clicked.index)
+                    };
                     let range = match (before.or(out.state.cursor.char_range()), out.state.cursor.char_range()) {
                         (Some(r), _) if shift => Some(egui::text::CCursorRange::two(r.secondary, clicked)),
-                        (_, Some(selected)) if !selected.is_empty() => None,
+                        (_, Some(selected)) if holds_click(selected) => None,
                         _ => Some(egui::text::CCursorRange::one(clicked)),
                     };
                     if let Some(range) = range {

@@ -444,6 +444,36 @@ fn a_quick_double_click_into_the_box_selects_the_word() {
     assert_eq!(saved, "alpha Z\ngamma", "the typing replaced the double-clicked word");
 }
 
+/// A quick double-click past the ellipsis of a shortened comment's sixth line selects no hidden word: the caret
+/// goes to the end of that line, as for a single click there.
+#[test]
+fn a_quick_double_click_past_the_ellipsis_selects_no_hidden_word() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    let text = (1..=10).map(|n| format!("line{n:02}")).collect::<Vec<_>>().join("\n");
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": text})).unwrap();
+    h.run_steps(4);
+    let (rows, _, elided) = painted_rows(&h, &text);
+    assert!(elided, "the comment is shortened to six lines");
+    let at = egui::pos2(rows[5].1.max.x + 3.0, rows[5].1.center().y);
+    assert!(rect_of(&h, "Comments for Keys").contains(at), "the click lands in the box");
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            h.input_mut().events.push(click);
+        }
+    }
+    h.run_steps(3);
+    h.event(egui::Event::Text("X".into()));
+    h.run_steps(2);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
+    let lines: Vec<&str> = saved.lines().collect();
+    assert_eq!(lines.get(5).copied(), Some("line06X"), "typed after the sixth line: {saved:?}");
+    assert_eq!(lines.get(6).copied(), Some("line07"), "the hidden seventh line is untouched: {saved:?}");
+}
+
 /// Clicks at `at` with `modifiers` held, letting the box settle after.
 fn click(h: &mut Harness<'_, SoundApp>, at: egui::Pos2, modifiers: Modifiers) {
     h.event(egui::Event::ModifiersChanged(modifiers));
