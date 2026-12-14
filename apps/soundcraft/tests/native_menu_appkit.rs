@@ -114,8 +114,16 @@ fn main() {
     fn check(menu: &NSMenu, node: &menus::MenuNode, aliases: &[(&str, &str)], shown: &mut usize) {
         // AppKit adds its own items to the end of the Edit menu (Start Dictation, Emoji & Symbols).
         assert!(menu.numberOfItems() >= node.children.len() as isize, "{}", node.label);
-        for (i, child) in node.children.iter().enumerate() {
-            let item = menu.itemAtIndex(i as isize).expect("an item per menu node");
+        // The menu's own items, after which a filled-in submenu (Open Recent, Instrument) may follow.
+        let mut at = 0;
+        for child in &node.children {
+            let item = menu.itemAtIndex(at).expect("an item per menu node");
+            at += 1;
+            for _ in menus::dynamic::SUBMENUS.iter().filter(|d| d.after == child.path) {
+                let filled = menu.itemAtIndex(at).expect("the filled-in submenu after its item");
+                assert!(filled.keyEquivalent().to_string().is_empty(), "{} has a key equivalent", child.path);
+                at += 1;
+            }
             if !child.children.is_empty() {
                 check(&item.submenu().expect("a submenu"), child, aliases, shown);
                 continue;
