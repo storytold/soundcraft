@@ -58,6 +58,16 @@ pub fn instance_specs(s: &Session) -> Vec<InstanceSpec> {
     out
 }
 
+/// Borrow the hosted plugin's slot identity without cloning its ID or decoding saved state.
+/// Instruments get at least two channels; inserts use the strip width. Empty, unavailable and
+/// built-in slots return `None`. This checks identity, not whether the instance is active.
+pub fn hosted_slot_identity(s: &Session, track: TrackId, slot: usize) -> Option<(&str, usize)> {
+    let t = s.track(track)?;
+    let ch = strip_channels(t, main_channels(s));
+    let (ins, ch) = if slot == INSTRUMENT_SLOT { (t.instrument.as_ref()?, ch.max(2)) } else { (t.mixer.inserts.get(slot)?.as_ref()?, ch) };
+    is_third_party(&ins.plugin).then_some((ins.plugin.as_str(), ch))
+}
+
 /// A plugin made by [`create_instance`].
 pub struct NewInstance {
     pub plugin: Box<dyn Plugin>,

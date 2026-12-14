@@ -3,6 +3,14 @@ use serde_json::json;
 use soundcraft_model::TrackId;
 
 #[test]
+fn replacing_the_document_cancels_an_editor_open_even_with_matching_ids() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.pending_open = Some((TrackId(1), 0, "clap:repeat".into()));
+    app.document_replaced();
+    assert!(app.pending_open.is_none());
+}
+
+#[test]
 fn new_session_stops_playback_and_the_old_clock() {
     for (command, params) in [
         ("session.new", json!({"name": "New project", "sample_rate": 96_000})),

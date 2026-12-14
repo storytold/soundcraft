@@ -1,5 +1,5 @@
-use super::callback::{AudioState, Fault, guarded_block};
-use super::{Arc, AudioConfig, Cmd, Plugin, Receiver, Sender, Shared, devices, mark_audio_thread};
+use super::callback::{Fault, guarded_block};
+use super::{Arc, AudioConfig, Cmd, OutputState, Publication, Receiver, Sender, Shared, StateSlot, SyncSender, devices, mark_audio_thread};
 
 /// Start a freshly built output stream. `false` when the device refuses to start it, so the caller
 /// treats it like a stream that failed to build and tries the next configuration.
@@ -23,7 +23,9 @@ pub(crate) fn running_buffer(stream: &impl cpal::traits::StreamTrait) -> Option<
 pub(crate) struct Opened {
     pub(crate) stream: cpal::Stream,
     pub(crate) tx: Sender<Cmd>,
-    pub(crate) grx: Receiver<Vec<Box<dyn Plugin>>>,
+    pub(crate) grx: Receiver<Box<Publication>>,
+    pub(crate) state_slot: StateSlot,
+    pub(crate) publication_tx: SyncSender<Box<Publication>>,
     pub(crate) fault: Arc<Fault>,
 }
 
@@ -50,7 +52,7 @@ pub(crate) fn first_started<A: std::fmt::Debug, S, E: std::fmt::Display>(
 pub(crate) fn build_output<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
-    mut state: AudioState,
+    state_slot: &StateSlot,
     channels: usize,
     fault: &Arc<Fault>,
     shared: &Arc<Shared>,
@@ -59,9 +61,9 @@ where
     T: cpal::SizedSample + cpal::FromSample<f32>,
 {
     use cpal::traits::DeviceTrait;
+    let running = Arc::clone(state_slot);
     let frame = channels.max(1);
-    let mut scratch = vec![0.0f32; 8192 * frame];
-    let chunk = scratch.len();
+    let chunk = 8192 * frame;
     let (failed, guard, gone) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault));
     let host = device.id().ok().map(|id| id.host().name());
     #[cfg(not(target_arch = "wasm32"))]
@@ -74,6 +76,14 @@ where
             guard.output_latency.observe(super::OutputLatency::report_of(host, t.playback.checked_duration_since(t.callback)));
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
+            let Ok(mut slot) = running.try_lock() else {
+                data.fill(T::from_sample(0.0));
+                return;
+            };
+            let Some(OutputState { state, scratch }) = slot.as_mut() else {
+                data.fill(T::from_sample(0.0));
+                return;
+            };
             for out in data.chunks_mut(chunk) {
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));

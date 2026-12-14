@@ -66,14 +66,19 @@ impl SoundApp {
     /// plugin's own editor with it. The editor belongs to that window (#2242): it closes when the
     /// window moves on to another insert or closes.
     pub(super) fn open_inserted(&mut self) {
-        let Some((track, slot)) = self.pending_open.take() else { return };
-        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).as_ref()?.as_ref().map(|i| i.plugin.clone()))
-        else {
+        let Some((track, slot, plugin)) = self.pending_open.take() else { return };
+        let current = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot)?.as_ref());
+        if current.is_none_or(|insert| insert.plugin != plugin) {
             return;
-        };
+        }
+        if soundcraft_mix::is_third_party(&plugin) && self.player.as_ref().is_some_and(|p| p.editor_deferred(track, slot)) {
+            self.pending_open = Some((track, slot, plugin));
+            return;
+        }
         self.show_plugin_window((track, slot), false);
         if soundcraft_mix::is_third_party(&plugin)
             && let Some(p) = &self.player
+            && !p.output_unavailable()
             && p.has_editor(track, slot)
             && let Err(e) = p.open_editor(track, slot)
         {
@@ -104,7 +109,7 @@ impl SoundApp {
         };
         let (edits, states) = editor_changes(
             &mut self.editor_states,
-            p.idle(),
+            p.idle_for(self.engine.session()),
             p.changed_states(),
             |(t, slot)| !p.editor_open(t, slot),
             |due| p.capture_states_of(due),
