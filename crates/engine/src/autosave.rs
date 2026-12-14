@@ -353,6 +353,7 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     {
         r.media_catalog = e.media_catalog.clone();
         r.catalog_index = e.catalog_index.clone();
+        r.defer_catalog = e.defer_catalog;
     }
     let session = left.dir.join(SESSION);
     let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
@@ -360,7 +361,7 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     let mut s = r.session().clone();
     let unfinished = unfinished_takes(e, left, &s, &mut missing);
     if let Some(home) = left.origin.as_deref().and_then(|o| Path::new(o).parent()) {
-        for src in s.sources.iter_mut().filter(|src| !src.unsaved) {
+        for src in s.sources.iter_mut().filter(|src| !src.unsaved && !crate::io::linked(src)) {
             if let Ok(rel) = Path::new(&src.path).strip_prefix(home) {
                 src.path = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
             }
@@ -674,6 +675,31 @@ mod tests {
         let mut r = Engine::default();
         assert_eq!(recover(&mut r, &leftovers(&dir.join("Autosave"))[0]).unwrap(), Vec::<String>::new());
         assert_eq!(r.session().sources, e.session().sources);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn recovered_link_in_the_session_folder_survives_save_and_reopen() {
+        let dir = folder("autosave-link-home");
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("linked.wav");
+        let song = dir.join("Song.scraft");
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5; 4_800]] };
+        std::fs::write(&wav, craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()).unwrap();
+        let mut e = Engine::default();
+        e.execute("file.import_audio", &json!({"path":wav,"link":true})).unwrap();
+        e.execute("session.save", &json!({"path":song})).unwrap();
+        backdate(&song);
+        let mut a = Autosave::create(&dir.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let mut r = Engine::default();
+        assert!(recover(&mut r, &leftovers(&dir.join("Autosave"))[0]).unwrap().is_empty());
+        r.execute("session.save", &json!({})).unwrap();
+        let mut opened = Engine::default();
+        assert_eq!(opened.execute("session.open", &json!({"path":song})).unwrap()["missing"], json!([]));
+        assert_eq!(Path::new(&opened.session().sources[0].path), wav);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

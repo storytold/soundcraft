@@ -216,9 +216,9 @@ pub struct Engine {
     /// they are searched whenever they are needed.
     #[cfg(any(unix, windows))]
     pub catalog_index: Option<std::path::PathBuf>,
-    /// The Media Folders are being searched now: opening a session doesn't wait for it.
+    /// The host searches for missing recordings in the background after opening a session.
     #[cfg(any(unix, windows))]
-    pub catalog_busy: bool,
+    pub defer_catalog: bool,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -280,7 +280,7 @@ impl Engine {
             #[cfg(any(unix, windows))]
             catalog_index: None,
             #[cfg(any(unix, windows))]
-            catalog_busy: false,
+            defer_catalog: false,
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
@@ -366,18 +366,27 @@ impl Engine {
     /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
     /// lose it again.
     #[cfg(any(unix, windows))]
-    pub(crate) fn update_media(&mut self, mut change: impl FnMut(&mut Session)) {
+    pub(crate) fn update_media(&mut self, waiting: impl Fn(&Session) -> bool, mut change: impl FnMut(&mut Session)) {
+        let mut update = |doc: &mut Arc<Session>| {
+            if !waiting(doc) {
+                return false;
+            }
+            change(Arc::make_mut(doc));
+            true
+        };
         let clean = Arc::ptr_eq(&self.saved, &self.doc);
         for entry in self.undo.iter_mut().chain(&mut self.redo) {
-            change(Arc::make_mut(&mut entry.doc));
+            update(&mut entry.doc);
         }
-        change(Arc::make_mut(&mut self.doc));
+        let changed = update(&mut self.doc);
         if clean {
             self.saved = Arc::clone(&self.doc);
         } else {
-            change(Arc::make_mut(&mut self.saved));
+            update(&mut self.saved);
         }
-        self.revision = self.revision.wrapping_add(1);
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
     }
 
     /// Like `session_mut`, for `edit.zoom` only and without bumping `revision`.

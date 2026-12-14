@@ -170,20 +170,27 @@ fn the_io_columns_route_menus_stay_open_while_searching() {
     assert!(h.query_by_label("no output").is_some(), "a click in the menu's search closed the Output menu");
 }
 
+/// #2017: a send's letter picks its destination; its name, like its fader icon, opens its level.
 #[test]
-fn only_a_sends_fader_icon_opens_its_level() {
+fn a_sends_letter_picks_its_destination_and_its_name_opens_its_level() {
     let (mut h, snare, row) = harness("Snare", "medium", "view.edit_sends_ae");
     let send_a = |x: f32| pos2(row[0] + HEADER_W + x, row[1] + 8.5);
 
-    // The right of the name, where the level used to start, picks the destination.
-    click(&mut h, send_a(50.0));
+    // The letter, at the slot's left, picks the destination.
+    let slot = h.get_by_label("a, Send A for Snare").rect();
+    click(&mut h, pos2(slot.min.x + 4.0, slot.center().y));
     assert!(h.query_by_label("DESTINATION").is_some());
     assert_eq!(h.state().ui.send_window, None);
     click(&mut h, pos2(800.0, 990.0));
 
-    click(&mut h, send_a(65.5));
+    // The right of the name opens the level.
+    click(&mut h, send_a(50.0));
     assert_eq!(h.state().ui.send_window, Some((snare, 0)));
     assert!(h.query_by_label("DESTINATION").is_none());
+
+    // So does the fader icon; a second click closes the window.
+    click(&mut h, send_a(65.5));
+    assert_eq!(h.state().ui.send_window, None);
 }
 
 /// The I/O column's "vol" and "pan" rows, for a track whose row is `row`.

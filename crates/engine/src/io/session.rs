@@ -29,6 +29,9 @@ fn rebind_streams(s: &mut Session, saved: &Path) {
     let rate = s.sample_rate.hz();
     let mut files = DecodedFiles::new();
     for src in s.sources.clone() {
+        if linked(&src) {
+            continue;
+        }
         let Some(st) = s.pool.get(src.id).and_then(|a| soundcraft_mix::streamed(a)) else { continue };
         let Ok(abs) = stored_path(&src.path, saved) else { continue };
         // A save that left the media where it was keeps the take that was opened, even when
@@ -107,7 +110,7 @@ pub(crate) struct SourceReader {
     files: DecodedFiles,
     #[cfg(any(unix, windows))]
     finder: super::managed::Finder,
-    /// The identified recordings read so far, by the path and digest saved for them.
+    /// The verified recordings read so far, by the path and digest saved for them.
     #[cfg(any(unix, windows))]
     recordings: std::collections::HashMap<(String, Option<[u8; 32]>), Vec<(Source, Found)>>,
 }
@@ -144,7 +147,7 @@ impl SourceReader {
     fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
         let saved = stored_path(&src.path, links).map_err(|why| format!("{}: {why}", src.path));
         #[cfg(any(unix, windows))]
-        if let Some(identity) = src.media_identity.clone() {
+        if src.media_identity.is_some() || (src.reference.external && src.reference.digest.is_some()) {
             let key = (src.path.clone(), src.reference.digest);
             let same = |x: &Source| {
                 x.media_identity == src.media_identity && (x.frames, x.channels, x.sample_rate) == (src.frames, src.channels, src.sample_rate)
@@ -152,32 +155,48 @@ impl SourceReader {
             if let Some((_, found)) = self.recordings.get(&key).and_then(|r| r.iter().find(|(x, _)| same(x))) {
                 return found.clone();
             }
-            let found = self.find_recording(src, &identity, saved);
+            let found = self.find_recording(src, saved, whole);
             self.recordings.entry(key).or_default().push((src.clone(), found.clone()));
             return found;
         }
+        // Legacy external links without either a digest or an ID still open by path.
         let path = saved?;
         let audio = decode_file(&mut self.files, &path, self.rate, whole)?;
         Ok((path, audio, None))
     }
 
-    /// A recording is played from where it was saved while it is there, and from the Media Folders
-    /// when it isn't.
+    /// Only an embedded identity allows searching Media Folders after the saved path fails.
     #[cfg(any(unix, windows))]
-    fn find_recording(&mut self, src: &Source, identity: &soundcraft_model::MediaIdentity, saved: std::result::Result<PathBuf, String>) -> Found {
+    fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, whole: bool) -> Found {
         use super::managed::load_source;
-        let why = match saved {
-            Ok(path) => match load_source(src, identity, &path, self.rate) {
-                Ok(loaded) => return Ok((path, loaded.audio, Some(loaded.digest))),
+        // A digestless AAF path is only a hint. Import may have refused it
+        // because copies disagreed. Never grant it a digest by reopening.
+        let unresolved = src.reference.digest.is_none() && matches!(src.media_identity, Some(soundcraft_model::MediaIdentity::Mxf { .. }));
+        if unresolved && !self.finder.enabled() {
+            return Err("unverified MXF recording: scan Media Folders to resolve it".into());
+        }
+        let why = match &saved {
+            Ok(path) => match if unresolved {
+                self.finder.load_candidate(src, path, None, self.rate, whole)
+            } else {
+                load_source(src, path, self.rate, whole)
+            } {
+                Ok(loaded) => {
+                    if unresolved && let Some(identity) = &src.media_identity {
+                        self.finder.agrees(identity, path, loaded.digest).map_err(|err| err.to_string())?;
+                    }
+                    return Ok((path.clone(), loaded.audio, Some(loaded.digest)));
+                }
                 Err(err) => err.to_string(),
             },
-            Err(why) => why,
+            Err(why) => why.clone(),
         };
+        let Some(identity) = &src.media_identity else { return Err(why) };
         if !self.finder.enabled() {
             return Err(why);
         }
-        let (path, _) = self.finder.find(identity, src.reference.digest).map_err(|err| format!("{why}; {err}"))?;
-        let loaded = load_source(src, identity, &path, self.rate).map_err(|err| format!("{why}; {err}"))?;
+        let (path, digest) = self.finder.find_saved(identity, src.reference.digest, saved.as_deref().ok()).map_err(|err| format!("{why}; {err}"))?;
+        let loaded = self.finder.load_candidate(src, &path, Some(digest), self.rate, whole).map_err(|err| format!("{why}; {err}"))?;
         Ok((path, loaded.audio, Some(loaded.digest)))
     }
 }
@@ -210,7 +229,7 @@ thread_local! {
     static TEST_STREAM_MIN: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
 }
 
-fn stream_min_samples() -> u64 {
+pub(super) fn stream_min_samples() -> u64 {
     #[cfg(test)]
     if let Some(n) = TEST_STREAM_MIN.with(std::cell::Cell::get) {
         return n;
@@ -598,6 +617,113 @@ mod save_tests {
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();
         assert_eq!(soundcraft_mix::render_range(e.session(), range, 1_024), want);
     }
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn identified_wave_above_the_stream_channel_limit_decodes_in_memory() {
+        use craft_audio::{BwfInfo, BwfUmid, EncodeOptions};
+        let dir = Scratch::new("wide");
+        let file = dir.0.join("wide.wav");
+        let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([4; 16])));
+        let width = usize::from(soundcraft_mix::MAX_STREAM_CHANNELS) + 1;
+        let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 256]; width] }, &opts).unwrap();
+        std::fs::write(&file, wav).unwrap();
+        let mut e = Engine::default();
+        e.execute("media.configure", &json!({"enabled":true,"folders":[dir.0]})).unwrap();
+        let _threshold = StreamThreshold::set(1);
+        e.execute("file.import_audio", &json!({"link":true,"path":file})).unwrap();
+        let src = &e.session().sources[0];
+        assert!(src.media_identity.is_some());
+        let audio = e.session().pool.get(src.id).unwrap();
+        assert_eq!(audio.buffer.channels.len(), width);
+        assert_eq!(audio.frames(), 256);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn undoing_sampler_clear_after_recovery_restores_real_samples() {
+        use craft_audio::{BwfInfo, BwfUmid, EncodeOptions};
+        let dir = Scratch::new("sampler-undo");
+        let file = dir.0.join("take.wav");
+        let session = dir.0.join("Mix.scraft");
+        let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([5; 16])));
+        let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4096]] }, &opts).unwrap();
+        std::fs::write(&file, &wav).unwrap();
+        let mut e = Engine::default();
+        e.execute("media.configure", &json!({"enabled":true,"folders":[dir.0]})).unwrap();
+        e.execute("file.import_audio", &json!({"link":true,"path":file})).unwrap();
+        let id = e.session().sources[0].id;
+        e.execute("track.new", &json!({"kind":"instrument","format":"stereo"})).unwrap();
+        let t = e.session().tracks.last().unwrap().id;
+        crate::io::load_sampler_bytes(&mut e, t, "tone.wav", &wav).unwrap();
+        e.session_mut().track_mut(t).unwrap().instrument.as_mut().unwrap().sample = Some(id);
+        e.execute("session.save", &json!({"path":session})).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let _threshold = StreamThreshold::set(1);
+        e.execute("session.open", &json!({"path":session})).unwrap();
+        assert!(!e.session().pool.contains(id));
+        e.execute("mix.sampler_clear", &json!({"track":t.0})).unwrap();
+        e.execute("session.save", &json!({})).unwrap();
+        std::fs::write(dir.0.join("moved.wav"), wav).unwrap();
+        e.execute("media.refresh", &json!({})).unwrap();
+        assert!(e.undo());
+        assert_eq!(e.session().track(t).unwrap().instrument.as_ref().unwrap().sample, Some(id));
+        let sample = e.session().pool.get(id).unwrap();
+        assert_eq!(sample.frames(), 4096);
+        assert!(sample.buffer.channels[0][0] > 0.2);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn identified_pcm_streams_on_link_reopen_and_recovery() {
+        use craft_audio::{BwfInfo, BwfUmid, EncodeOptions};
+        use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
+        let frames = 4 * soundcraft_mix::STREAM_BLOCK + 51;
+        let opts = EncodeOptions::default().with_bwf(BwfInfo::default().with_umid(BwfUmid::from_material_uuid([9; 16])));
+        let wav = craft_audio::encode(&AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; frames]] }, &opts).unwrap();
+        let ids = PackageIds::from_seed("stream", "Dialogue");
+        let opts = OpAtomPcm { sample_rate: 48_000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
+        let mxf = write_opatom_pcm(&opts, &vec![1_000_000; frames]).unwrap();
+        for (name, bytes) in [("voice.wav", wav), ("boom.mxf", mxf)] {
+            let dir = Scratch::new(name);
+            let file = dir.0.join(name);
+            let session = dir.0.join("Mix.scraft");
+            let moved = dir.0.join(format!("copy-{name}"));
+            std::fs::write(&file, &bytes).unwrap();
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled":true,"folders":[dir.0]})).unwrap();
+            let _threshold = StreamThreshold::set(1 << 15);
+            let linked = e.execute("file.import_audio", &json!({"link":true,"path":file})).unwrap();
+            assert_eq!(linked["imported"][0]["frames"], frames);
+            let check = |e: &Engine| {
+                let src = &e.session().sources[0];
+                assert!(src.media_identity.is_some());
+                let audio = e.session().pool.get(src.id).unwrap();
+                let disk = soundcraft_mix::streamed(audio).expect("identified take should stream");
+                assert_eq!(disk.frames(), frames as u64);
+                assert!(disk.decode_span(frames as u64 - 8, 8).unwrap()[0].iter().all(|x| *x > 0.1));
+                soundcraft_mix::render_range(e.session(), Range::new(0, 4096), 128)
+            };
+            let expected = check(&e);
+            assert!(expected[0].iter().any(|x| *x > 0.01));
+            e.execute("session.save", &json!({"path":session})).unwrap();
+            e.execute("session.open", &json!({"path":session})).unwrap();
+            assert_eq!(check(&e), expected);
+            std::fs::rename(&file, &moved).unwrap();
+            e.execute("session.open", &json!({"path":session})).unwrap();
+            e.execute("media.refresh", &json!({})).unwrap();
+            assert_eq!(check(&e), expected);
+            std::fs::write(&file, b"another file").unwrap();
+            e.execute("session.save", &json!({})).unwrap();
+            assert_eq!(check(&e), expected);
+            let disk = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
+            assert_eq!(disk.path(), moved);
+            let mut changed = bytes;
+            changed[2000] ^= 1;
+            std::fs::write(&moved, changed).unwrap();
+            assert!(disk.decode_span(0, 100).is_err(), "changed bytes must not play");
+        }
+    }
+
     #[test]
     fn a_linked_take_streams_and_stays_where_it_is() {
         let dir = Scratch::new("stream-linked");

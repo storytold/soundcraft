@@ -3,7 +3,10 @@
 
 use craft_audio::{AudioBuffer, BwfInfo, BwfUmid, EncodeOptions, encode};
 use egui::vec2;
-use egui_kittest::{Harness, kittest::Queryable};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
 use serde_json::json;
 use soundcraft_engine::Engine;
 use soundcraft_ui_egui::{Services, SoundApp, UiState, dialogs::Dialog, preferences::PreferencesPage};
@@ -178,8 +181,20 @@ fn opening_a_session_looks_for_its_moved_recordings_in_the_background() {
     std::fs::rename(&hidden, dir.media().join("renamed.wav")).unwrap();
     h.state_mut().run("session.open", json!({"path": session})).unwrap();
     settle(&mut h, "second search", online);
+    // A warm on-disk index and a confined, in-memory index both defer verification.
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let roots = AutomationRoots::new(&[&dir.0], &[]).unwrap().unwrap();
+    for scope in [None, Some(&roots)] {
+        confine(scope, || h.state_mut().run("session.open", json!({"path": session}))).unwrap();
+        assert!(!online(h.state()), "no candidate lookup on the opening thread");
+        settle(&mut h, "deferred lookup", online);
+    }
     assert!(!h.state().engine.is_dirty());
     h.get_by_label("Linked Media");
+    h.state_mut().run("session.new", json!({})).unwrap();
+    h.state_mut().run("file.import_session_data", json!({"path":session})).unwrap();
+    assert!(!online(h.state()));
+    settle(&mut h, "imported recording", online);
 }
 
 #[test]
@@ -242,5 +257,181 @@ fn import_audio_links_its_file_only_when_asked() {
         let before = h.state().engine.session().sources.len();
         settle(&mut h, "import", |app| app.engine.session().sources.len() > before);
         assert_eq!(h.state().engine.session().sources[before].reference.external, link, "each import is asked anew");
+    }
+}
+
+#[test]
+fn removing_the_old_preferred_folder_keeps_automations_new_preference() {
+    let dir = Scratch::new("remove");
+    let mut h = harness(Services::default());
+    let other = dir.0.join("Other");
+    std::fs::create_dir(&other).unwrap();
+    let config = |preferred: &Path| json!({"enabled":true,"folders":[dir.media(),other],"preferred":preferred,"record_to":preferred});
+    h.state_mut().run("media.configure", config(&dir.media())).unwrap();
+    h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+    h.state_mut().ui.show_preferences = true;
+    h.run_steps(3);
+    let label = format!("Remove {}", dir.media().display());
+    h.get_by_label(&label).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(&label).focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert!(h.query_by_label(&label).is_none(), "A was removed from the draft");
+    h.state_mut().run("media.configure", config(&other)).unwrap();
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    let settings = &h.state().engine.media_catalog;
+    assert_eq!(settings.folders, vec![other.clone()]);
+    assert_eq!(settings.preferred, Some(other.clone()));
+    assert_eq!(settings.record_to, Some(other));
+}
+
+#[test]
+fn accepting_a_preference_keeps_a_folder_added_by_automation() {
+    let dir = Scratch::new("concurrent");
+    let mut h = harness(Services::default());
+    configure(&mut h, &dir.media());
+    h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+    h.state_mut().ui.show_preferences = true;
+    h.run_steps(3);
+    let label = format!("Prefer {}", dir.media().display());
+    h.get_by_label(&label).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(&label).focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+    let second = dir.0.join("Other");
+    std::fs::create_dir(&second).unwrap();
+    h.state_mut().run("media.configure", json!({"enabled":true,"folders":[dir.media(),second]})).unwrap();
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    let settings = &h.state().engine.media_catalog;
+    assert_eq!(settings.folders, vec![dir.media(), second]);
+    assert_eq!(settings.preferred, Some(dir.media()));
+}
+
+#[test]
+fn keyboard_reaches_recordings_on_another_page() {
+    let dir = Scratch::new("pages");
+    for i in 0..9 {
+        dir.take(&format!("take{i}.wav"));
+    }
+    let mut h = harness(Services::default());
+    configure(&mut h, &dir.media());
+    h.run_steps(2);
+    h.get_by_label("Linked Media").click();
+    h.run_steps(5);
+    h.get_by_label("Scan Media Folders").click();
+    h.run_steps(1);
+    settle(&mut h, "scan", |app| !app.media.scanning());
+    h.get_by_role_and_label(egui::accesskit::Role::Status, &h.state().ui.status);
+    assert!(h.query_by_label("Link take8.wav").is_none());
+    for label in ["Next page", "Link take8.wav"] {
+        h.get_by_label(label).focus();
+        h.run_steps(2);
+        h.key_press(egui::Key::Enter);
+        h.run_steps(3);
+    }
+    settle(&mut h, "link", |app| !app.imports.busy() && !app.engine.session().sources.is_empty());
+    assert!(h.state().engine.session().sources[0].path.ends_with("take8.wav"));
+}
+
+#[test]
+fn switching_documents_cancels_a_queued_media_folder_copy() {
+    let dir = Scratch::new("queued-copy");
+    let path = dir.take("original.wav");
+    let mut h = harness(Services::default());
+    configure(&mut h, &dir.media());
+    soundcraft_ui_egui::import::start(h.state_mut(), json!({"path":path,"media_folder":dir.media()}));
+    h.state_mut().run("session.new", json!({})).unwrap();
+    settle(&mut h, "cancelled copy", |app| !app.imports.busy());
+    assert!(h.state().engine.session().sources.is_empty());
+    assert_eq!(std::fs::read_dir(dir.media()).unwrap().count(), 1);
+}
+
+#[test]
+fn queued_links_keep_their_scope_and_document() {
+    use soundcraft_engine::file_access::{AutomationRoots, confine};
+    let dir = Scratch::new("queued");
+    let path = dir.take("take.wav");
+    let mut h = harness(Services::default());
+    let params = json!({"path":path,"link":true});
+    confine(Some(&AutomationRoots::none()), || soundcraft_ui_egui::import::start(h.state_mut(), params.clone()));
+    settle(&mut h, "denied link", |app| !app.imports.busy());
+    assert!(h.state().engine.session().sources.is_empty());
+    soundcraft_ui_egui::import::start(h.state_mut(), params);
+    h.run_steps(1);
+    h.state_mut().run("session.new", json!({})).unwrap();
+    settle(&mut h, "new session", |app| !app.imports.busy());
+    assert!(h.state().engine.session().sources.is_empty());
+}
+
+#[test]
+fn linked_media_reports_a_background_read_failure() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = Scratch::new("playback");
+    let take = dir.take("take.wav");
+    let mut h = harness(Services::default());
+    configure(&mut h, &dir.media());
+    h.state_mut().run("file.import_audio", json!({"path": take, "link": true})).unwrap();
+    let broken = Arc::new(AtomicBool::new(false));
+    let fail = broken.clone();
+    let audio = soundcraft_mix::open_streamed_mono(&take, 48_000, 4800, move |_, n| {
+        if fail.load(Ordering::Relaxed) { Err("verification failed".into()) } else { Ok(vec![0.25; n]) }
+    })
+    .unwrap();
+    let stream = soundcraft_mix::streamed(&audio).unwrap();
+    let session = h.state_mut().engine.session_mut();
+    let src = &session.sources[0];
+    let label = format!("{}: playback read failed", src.name);
+    session.pool.insert(src.id, audio);
+    broken.store(true, Ordering::Relaxed);
+    soundcraft_mix::cue_streams(session, &[0]);
+    settle(&mut h, "failed read", |_| stream.playback_error());
+    h.get_by_label("Linked Media").click();
+    h.run_steps(10);
+    h.get_by_label(&label);
+}
+
+#[test]
+fn explicit_preference_wins_only_while_the_folder_survives() {
+    let dir = Scratch::new("explicit");
+    let a = dir.media();
+    let b = dir.0.join("Other");
+    std::fs::create_dir(&b).unwrap();
+    for remove in [false, true] {
+        let mut h = harness(Services::default());
+        h.state_mut().run("media.configure", json!({"enabled":true,"folders":[a,b],"preferred":a})).unwrap();
+        h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+        h.state_mut().ui.show_preferences = true;
+        h.run_steps(3);
+        let mut choose = |folder: &Path| {
+            let label = format!("Prefer {}", folder.display());
+            h.get_by_label(&label).scroll_to_me();
+            h.run_steps(3);
+            h.get_by_label(&label).focus();
+            h.run_steps(2);
+            h.key_press(egui::Key::Space);
+            h.run_steps(3);
+            assert_eq!(h.get_by_label(&label).accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+        };
+        choose(&b);
+        if remove {
+            h.state_mut().run("media.configure", json!({"enabled":true,"folders":[a]})).unwrap();
+        } else {
+            choose(&a);
+            h.state_mut().run("media.configure", json!({"enabled":true,"folders":[a,b],"preferred":b})).unwrap();
+        }
+        h.get_by_label("OK").click();
+        h.run_steps(3);
+        assert!(!h.state().ui.show_preferences);
+        let settings = &h.state().engine.media_catalog;
+        assert_eq!(settings.preferred.as_ref(), (!remove).then_some(&a));
+        assert_eq!(settings.folders.contains(&b), !remove);
     }
 }

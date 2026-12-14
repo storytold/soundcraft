@@ -95,7 +95,7 @@ fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: 
         name: stem.clone(),
         path: stored,
         channels: audio.buffer.num_channels(),
-        frames: audio.frames() as u64,
+        frames: soundcraft_mix::source_frames(&audio) as u64,
         sample_rate: s.sample_rate.hz(),
         format,
         media_identity: None,
@@ -156,9 +156,9 @@ pub(crate) type MediaCopy = craft_media_catalog::PendingWave;
 pub(crate) struct Link {
     /// Its full path.
     pub(super) path: String,
-    /// What identifies the recording in it, and the digest of its bytes.
-    #[cfg(any(unix, windows))]
-    pub(super) identity: Option<(soundcraft_model::MediaIdentity, [u8; 32])>,
+    /// Only recordings with an embedded identity in a Media Folder can be relocated.
+    identity: Option<soundcraft_model::MediaIdentity>,
+    digest: [u8; 32],
 }
 
 impl Link {
@@ -166,7 +166,7 @@ impl Link {
     #[cfg(any(unix, windows))]
     pub(super) fn to_wave(wave: &craft_media_catalog::PublishedWave) -> Result<Link> {
         let path = wave.path.to_str().ok_or_else(|| EngineError::Io(format!("{}: its name isn't valid Unicode", wave.path.display())))?;
-        Ok(Link { path: path.to_owned(), identity: Some((soundcraft_model::MediaIdentity::BroadcastWave(wave.umid), wave.digest)) })
+        Ok(Link { path: path.to_owned(), identity: Some(soundcraft_model::MediaIdentity::BroadcastWave(wave.umid)), digest: wave.digest })
     }
 
     /// Makes `src` play from the file.
@@ -175,16 +175,12 @@ impl Link {
         src.reference.external = true;
         src.reference.location = Some(Ok(PathBuf::from(&self.path)));
         src.path = self.path;
-        #[cfg(any(unix, windows))]
-        if let Some((identity, digest)) = self.identity {
-            src.media_identity = Some(identity);
-            src.reference.digest = Some(digest);
-        }
+        src.media_identity = self.identity;
+        src.reference.digest = Some(self.digest);
     }
 
     /// Why a session couldn't open the file again ([`stored_path`]).
     pub(crate) fn refusal(&self, session: Option<&str>) -> Option<String> {
-        #[cfg(any(unix, windows))]
         if self.identity.is_some() {
             return None;
         }
@@ -210,7 +206,7 @@ impl DecodedImport {
 
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
-        self.audio.frames()
+        soundcraft_mix::source_frames(&self.audio)
     }
 }
 
@@ -263,21 +259,23 @@ pub fn decode_into(path: &str, rate: u32, folders: &super::managed::Settings, fo
 pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) -> Result<DecodedImport> {
     let full = std::path::absolute(path).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
     let stored = full.to_str().ok_or_else(|| EngineError::Io(format!("{path}: its name isn't valid Unicode")))?.to_owned();
-    let Some(identity) = super::managed::identify(&full, folders) else {
-        return Ok(DecodedImport { link: Some(Link { path: stored, identity: None }), ..decode_import(path, rate)? });
-    };
-    let loaded = super::managed::load(&full, &identity, None, rate)?;
+    crate::file_access::check_read(&full).map_err(EngineError::Io)?;
+    if stored_path(&stored, &full).as_deref() != Ok(full.as_path()) {
+        return Err(EngineError::Io(format!("{path}: the session cannot preserve this linked path")));
+    }
+    let identity = super::managed::identify(&full, folders);
+    let loaded = super::managed::load(&full, identity.as_ref(), None, rate, false)?;
     Ok(DecodedImport {
         key: file_key(&full),
         rate,
         metadata: loaded.metadata,
         audio: loaded.audio,
-        link: Some(Link { path: stored, identity: Some((identity, loaded.digest)) }),
+        link: Some(Link { path: stored, identity, digest: loaded.digest }),
         copy: None,
     })
 }
 
-fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64) {
+pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64) {
     (FileFormat::of(info), info.bwf.as_ref().map_or(0, |b| stamp_at_rate(b.time_reference, info.sample_rate, rate)))
 }
 
