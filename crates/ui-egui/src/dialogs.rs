@@ -1806,6 +1806,44 @@ mod tests {
         assert!(app.engine.session().tracks.is_empty(), "then the track");
     }
 
+    /// A menu command that waits for the take, picked where its greyed-out item is not checked
+    /// (Search, or `ui.menu.invoke` from the control port), is refused as its shortcut is: New
+    /// Session and Open Session reach no save question, which would stop the take, and Track ›
+    /// New... opens no dialog; the take goes on and the status line says why. After Stop the menu
+    /// opens New Tracks again.
+    #[test]
+    fn a_blocked_menu_command_during_a_pass_leaves_the_take_running() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let keys = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        // A modified session: New and Open would ask whether to save it first.
+        app.run("track.rename", json!({"track": keys.0, "name": "Lead"})).unwrap();
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.midi_take.push(RecordedMidi { at: 2_400, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.handle_transport(0.5);
+        for (id, path) in [
+            ("session.new", "File > New Session..."),
+            ("session.open", "File > Open Session..."),
+            ("ui.new_tracks_dialog", "Track > New..."),
+            ("track.create_click", "Track > Create Click Track"),
+        ] {
+            app.ui.status.clear();
+            crate::menus::invoke_menu(&mut app, id, path);
+            assert!(app.engine.transport.recording, "{id}: the take goes on");
+            assert!(app.dialogs.open.is_none(), "{id}: no dialog or save question");
+            assert!(app.ui.status.contains("stop recording first"), "{id}: {}", app.ui.status);
+        }
+        assert_eq!(app.engine.session().tracks.len(), 1);
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        crate::menus::invoke_menu(&mut app, "ui.new_tracks_dialog", "Track > New...");
+        assert_eq!(app.dialogs.open_name(), Some("new_tracks"), "after Stop the menu opens New Tracks");
+    }
+
     /// A shortcut for a command that waits for the take (New Session, Open Session, New Tracks) is
     /// refused during the pass, as its greyed-out menu item is: the take goes on, no dialog or
     /// save question opens, and the status line says why. After Stop the shortcut opens its dialog.

@@ -21,8 +21,9 @@ fn nothing_replaces_or_quits_a_session_while_it_records() {
     assert!(e.execute("session.close", &json!({})).is_ok());
 }
 
-/// During a record pass tracks are not added, duplicated or deleted, and an undo or redo that
-/// would take a track away waits for Stop, whether or not that track is in record. An undo that
+/// During a record pass the Track menu's commands that add, duplicate, delete or split tracks
+/// wait for Stop, and so does an undo or redo that would take a track away, whether or not that
+/// track is in record. An undo that
 /// leaves the tracks goes on.
 #[test]
 fn a_record_pass_keeps_its_tracks() {
@@ -33,9 +34,15 @@ fn a_record_pass_keeps_its_tracks() {
     e.execute("track.new", &json!({"name": "Spare"})).unwrap();
     e.execute("track.rename", &json!({"track": keys, "name": "Lead"})).unwrap();
     e.transport.recording = true;
-    for (id, params) in
-        [("track.new", json!({"kind": "audio"})), ("track.duplicate", json!({"tracks": [keys]})), ("track.delete", json!({"tracks": [keys]}))]
-    {
+    for (id, params) in [
+        ("track.new", json!({"kind": "audio"})),
+        ("track.duplicate", json!({"tracks": [keys]})),
+        ("track.delete", json!({"tracks": [keys]})),
+        ("track.create_click", json!({})),
+        ("track.split_into_mono", json!({"tracks": [keys]})),
+        ("track.extract_midi", json!({"tracks": [keys]})),
+        ("track.move_to_new_folder", json!({"tracks": [keys], "name": "Folder"})),
+    ] {
         assert!(e.blocked_while_recording(id), "{id}: the menu item is greyed out");
         assert!(disabled(e.execute(id, &params)), "{id}");
     }
