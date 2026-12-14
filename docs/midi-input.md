@@ -120,8 +120,12 @@ checkboxes do; the reply lists each device's `name`, `enabled` and `open`.
 ## MIDI input verification
 
 - Linux: live play was checked with an Akai MPK mini 3; recording used a virtual input.
-- Earlier macOS and Windows virtual-input recording and timing runs are in
-  [#1994](https://github.com/storytold/soundcraft/pull/1994). Physical controller results in
+- The original macOS timing reproducer in
+  [#1893](https://github.com/storytold/soundcraft/issues/1893#current-behaviour) lists a CoreMIDI
+  virtual source for MIDI input and a Fireface UFX hardware loopback for audio.
+  [#1994](https://github.com/storytold/soundcraft/pull/1994#platforms) reports the macOS
+  loopback follow-up without naming its MIDI source, and explicitly names teVirtualMIDI
+  for the Windows runs. Physical controller results in
   [#1475](https://github.com/storytold/soundcraft/issues/1475) were reported on candidate builds.
 - **2026-12-14, macOS 27.2.1 (Apple silicon):** native desktop build of
   [`54ea9b82`](https://github.com/storytold/soundcraft/commit/54ea9b8283bc3ddcc6136bcdfc749b9b648cdb4d).
