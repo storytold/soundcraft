@@ -3,6 +3,7 @@
 //! Tests that switch the process-wide Light/Dark palette, and `recovery.rs` (whose autosave locks
 //! leak into child processes other tests start), are separate binaries in `tests/`.
 
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 mod appearance;
 mod audio_device;
 mod auto_rename;
@@ -85,3 +86,4 @@ mod waveform;
 mod window_configurations;
 mod window_shortcuts;
 mod zoom_toggle;
+}} // wingman:host

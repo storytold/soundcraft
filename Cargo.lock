@@ -6578,6 +6578,7 @@ version = "0.21.0"
 dependencies = [
  "chrono",
  "clap",
+ "craft-ai-agents",
  "craft-audio",
  "craft-control",
  "craft-nightly",
@@ -6650,6 +6651,7 @@ dependencies = [
  "clap",
  "clap_complete",
  "clap_mangen",
+ "craft-ai-agents",
  "craft-audio",
  "log",
  "same-file",
@@ -6681,6 +6683,7 @@ dependencies = [
  "blake3",
  "cfb",
  "craft-aaf",
+ "craft-ai-agents",
  "craft-audio",
  "craft-docpath",
  "craft-media",
@@ -6780,6 +6783,7 @@ dependencies = [
 name = "soundcraft-ui-egui"
 version = "0.21.0"
 dependencies = [
+ "craft-ai-agents",
  "craft-audio",
  "craft-automation",
  "craft-behavior",

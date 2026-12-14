@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+::core::cfg_select! { craft_wingman => { ::craft_ai_agents::wingman::host!(); } _ => {
 mod bounce;
 mod clap_e2e;
 mod commit_multichannel;
@@ -25,3 +26,4 @@ mod sysex_import;
 mod time_key_signatures;
 mod track_name_collisions;
 mod trim_to_selection;
+}} // wingman:host

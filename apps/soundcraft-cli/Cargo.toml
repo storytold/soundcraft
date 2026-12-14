@@ -18,6 +18,7 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
+craft-ai-agents.workspace = true
 soundcraft-vst3-host.workspace = true
 soundcraft-clap-host.workspace = true
 soundcraft-engine.workspace = true
@@ -34,3 +35,7 @@ same-file.workspace = true
 [dev-dependencies]
 clap_complete.workspace = true
 clap_mangen.workspace = true
+
+[features]
+default = ["wingman"]
+wingman = ["soundcraft-automation/wingman", "soundcraft-engine/wingman"]
