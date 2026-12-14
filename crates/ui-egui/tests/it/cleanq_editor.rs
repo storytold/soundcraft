@@ -368,6 +368,55 @@ fn every_control_is_named_and_the_tab_key_reaches_the_card() {
     }
 }
 
+#[test]
+fn clicks_on_the_band_card_stay_on_the_card() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    let close = h.get_by_label("Close the band card").rect();
+    // The card's head between the band's name and Close, and its padding right of Close: no
+    // control there, only the card over the graph.
+    let spots = [close.center() - vec2(40.0, 0.0), close.right_center() + vec2(5.0, 0.0)];
+    let before = params(&h, track);
+    let n = steps(&h);
+    for spot in spots {
+        click_at(&mut h, spot, PointerButton::Primary);
+        assert!(h.query_by_label("Close the band card").is_some(), "a click on the card keeps it open");
+        double_click_at(&mut h, spot);
+        assert!(h.query_by_label("Close the band card").is_some(), "so does a double click");
+    }
+    assert!(changed(&before, &params(&h, track)).is_empty(), "the graph under the card adds no band");
+    assert_eq!(steps(&h), n);
+
+    // A band hidden under the card: the wheel and a double click there do not reach its node.
+    h.state_mut()
+        .engine
+        .execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b02_on": 2.0, "b02_freq": 1600.0}}))
+        .unwrap();
+    h.run_steps(3);
+    let hidden = node(&h, 2).center();
+    let card = Rect::from_min_max(close.left_top() - vec2(220.0, 10.0), close.right_bottom() + vec2(10.0, 120.0));
+    assert!(card.contains(hidden), "band 2's node {hidden:?} sits under the card {card:?}");
+    let before = params(&h, track);
+    move_to(&mut h, hidden);
+    h.event(wheel_event(1.0));
+    h.run_steps(2);
+    double_click_at(&mut h, hidden);
+    assert!(changed(&before, &params(&h, track)).is_empty(), "the hidden band keeps its Q and stays static");
+    assert!(h.query_by_label("Close the band card").is_some());
+}
+
+#[test]
+fn close_shuts_the_card_for_good() {
+    let (mut h, _) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Close the band card").click();
+    h.run_steps(4);
+    assert!(h.query_by_label("Close the band card").is_none(), "the card stays closed");
+    assert!(h.get_by_label("Frequency response").is_focused(), "the focus goes back to the graph");
+}
+
 fn wheel_event(lines: f32) -> Event {
     Event::MouseWheel {
         unit: egui::MouseWheelUnit::Line,

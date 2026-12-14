@@ -131,6 +131,10 @@ pub(super) fn band_card(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Edito
     p.rect_filled(card, CornerRadius::same(8), al(c.card, 0.97 * alpha));
     p.rect_stroke(card, CornerRadius::same(8), Stroke::new(1.0, c.card_edge), StrokeKind::Inside);
     let inner = Rect::from_min_max(pos2(card.left() + PAD, card.top() + PAD), pos2(card.right() - PAD, card.bottom() - PAD));
+    // The card owns its whole area, claimed before its controls so they sit on top: a click,
+    // double click, drag or wheel on its padding and gaps stops here instead of reaching the graph
+    // and the nodes under it. Not a focus stop: the controls inside are.
+    let _ = ui.interact(card, ui.scope_id().with(("cleanq-card-area", b.slot)), Sense::CLICK | Sense::DRAG);
     let mut cui = ui.new_child(UiBuilder::new().max_rect(card).id_salt(("cleanq-card", b.slot)));
     style_fields(&mut cui, &c);
     body(app, &mut cui, cx, st, b, inner);
@@ -165,8 +169,10 @@ fn body(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV, inn
     let cresp = button(ui, close, &c, Btn::new("").name(tr("Close the band card")));
     glyphs::cross(ui.painter(), close.center(), 3.5, widgets::ink(&c, &cresp, false));
     if cresp.clicked() {
+        // The focus goes to the graph, not the node: a node taking the focus selects its band,
+        // which would open the card again.
         select(st, None);
-        st.focus_node = Some(slot);
+        st.focus_graph = true;
     }
     let p = ui.painter().clone();
     let dot = pos2(head.left() + 6.0, head.center().y);

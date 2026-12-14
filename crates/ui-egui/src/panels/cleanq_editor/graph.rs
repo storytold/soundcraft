@@ -189,6 +189,9 @@ pub(super) fn interact(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor
     // The graph itself: a click on the ground clears the selection, a double click adds a bell there.
     let bg = ui.interact(cx.graph, ui.scope_id().with("cleanq-graph"), Sense::click());
     bg.widget_info(|| WidgetInfo::labeled(Role::Canvas, true, tr("Frequency response")));
+    if std::mem::take(&mut st.focus_graph) {
+        bg.request_focus();
+    }
     if bg.double_clicked()
         && let Some(at) = bg.interact_pointer_pos()
         && geo.plot.contains(at)

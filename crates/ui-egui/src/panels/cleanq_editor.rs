@@ -223,6 +223,8 @@ struct Editor {
     total: Vec<f32>,
     /// A node to give the keyboard focus to on the next frame.
     focus_node: Option<usize>,
+    /// Give the keyboard focus to the graph on the next frame (the band card's Close).
+    focus_graph: bool,
 }
 
 impl Default for Editor {
@@ -244,6 +246,7 @@ impl Default for Editor {
             curves: Vec::new(),
             total: Vec::new(),
             focus_node: None,
+            focus_graph: false,
         }
     }
 }
