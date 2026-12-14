@@ -97,3 +97,37 @@ fn a_range_that_also_makes_a_fade_skips_the_boundary_without_audio_and_says_so()
     assert_eq!((a.end(), b.start), (1000, 1000), "the clips stay butted");
     assert_eq!((a.fade_out.len, b.fade_in.len), (0, 0));
 }
+
+#[test]
+fn a_stretched_clip_counts_its_handles_in_timeline_samples() {
+    // A plays its 1000-frame file at half speed, so its 1000 timeline samples use 500 file frames
+    // and 1000 timeline samples of audio remain past its end.
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    s.sources.push(source(1, 1000));
+    s.sources.push(source(2, 2000));
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    let mut ca = Clip::audio(a, "a", SourceId(1), 0, 0, 1000);
+    ca.stretch = 2.0;
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips = vec![ca, Clip::audio(b, "b", SourceId(2), 0, 1000, 1000)];
+    let r = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 1100})).unwrap();
+    assert_eq!(r["skipped"].as_u64().unwrap_or(0), 0, "{r}");
+    assert_eq!(fade_spans(&e, [a, b]), ((1000, 1100), (1000, 1100)));
+
+    // B plays at half speed from file frame 100: 200 timeline samples of audio before its start.
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    s.sources.push(source(1, 1000));
+    s.sources.push(source(2, 2000));
+    let (a, b) = (s.new_clip_id(), s.new_clip_id());
+    let mut cb = Clip::audio(b, "b", SourceId(2), 100, 1000, 1000);
+    cb.stretch = 2.0;
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips = vec![Clip::audio(a, "a", SourceId(1), 0, 0, 1000), cb];
+    let r = e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 1100})).unwrap();
+    assert_eq!(r["skipped"].as_u64().unwrap_or(0), 0, "{r}");
+    assert_eq!(fade_spans(&e, [a, b]), ((900, 1000), (900, 1000)));
+    let b = e.session().find_clip(b).unwrap().1.clone();
+    assert_eq!(b.source_offset(), 50, "B starts 100 timeline samples earlier, 50 file frames");
+}

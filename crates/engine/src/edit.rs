@@ -576,6 +576,12 @@ pub fn trim_end_to(s: &mut Session, track: TrackId, at: Samples) -> usize {
     n
 }
 
+/// Timeline samples that `n` file samples of a clip with the given `stretch` play for, rounded down
+/// so a clip extended by them never reads past its file.
+fn timeline_len(n: Samples, stretch: f64) -> Samples {
+    if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (n as f64 * stretch).floor() as Samples } else { n }
+}
+
 /// Source samples covered by `length` timeline samples of a clip with the given `stretch`.
 fn source_len(length: Samples, stretch: f64) -> Samples {
     if stretch.is_finite() && stretch > 0.0 && (stretch - 1.0).abs() >= 1e-9 { (length as f64 / stretch).round() as Samples } else { length }
@@ -987,9 +993,17 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
     if range.is_empty() {
         return out;
     }
-    let handles: Vec<(ClipId, Samples)> = {
+    // Handles in timeline samples, (after the end, before the start): the mixer plays a stretched
+    // clip from `offset + rel / stretch`, so each file sample spans `stretch` timeline samples.
+    let handles: Vec<(ClipId, Samples, Samples)> = {
         let Some(tr) = s.track(track) else { return out };
-        tr.clips().iter().map(|c| (c.id, material_len(s, c).map_or(0, |n| n.saturating_sub(c.source_offset()).saturating_sub(c.length)))).collect()
+        tr.clips()
+            .iter()
+            .map(|c| {
+                let after = material_len(s, c).map_or(0, |n| timeline_len(n.saturating_sub(c.source_offset()), c.stretch).saturating_sub(c.length));
+                (c.id, after.max(0), timeline_len(c.source_offset(), c.stretch).max(0))
+            })
+            .collect()
     };
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return out };
     pl.sort();
@@ -1003,7 +1017,7 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
             let before = boundary - range.start.max(a.start);
             let after = range.end.min(b.end()) - boundary;
             let a_handle = handles.iter().find(|h| h.0 == a.id).map_or(0, |h| h.1);
-            let b_handle = b.source_offset();
+            let b_handle = handles.iter().find(|h| h.0 == b.id).map_or(0, |h| h.2);
             // Extend each clip into the other's territory using its handles.
             let ext_a = after.min(a_handle).max(0);
             let ext_b = before.min(b_handle).max(0);
