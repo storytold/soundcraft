@@ -570,7 +570,11 @@ fn a_template_keeps_its_own_rate_and_refuses_a_different_one() {
     opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": null})).unwrap();
     assert_eq!(opened.session().sample_rate.hz(), 44_100);
     let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": "44100"})).unwrap_err().to_string();
-    assert!(err.contains("must be a number") && !err.contains("48000"), "{err}");
+    assert!(err.contains("must be a") && !err.contains("48000"), "{err}");
+    // A fraction is not taken for the whole rate it rounds to; the same rate written as a float is.
+    let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 44_100.4})).unwrap_err().to_string();
+    assert!(err.contains("whole number"), "{err}");
+    opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 44_100.0})).unwrap();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

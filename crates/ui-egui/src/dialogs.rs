@@ -36,7 +36,8 @@ use value_forms::HiddenWhen as _;
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
     // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
-    NewSession { name: String, sample_rate: u32, demo: bool, template: String },
+    // `error`: why the last Create failed, shown in the form so it can be corrected.
+    NewSession { name: String, sample_rate: u32, demo: bool, template: String, error: String },
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
@@ -252,7 +253,9 @@ impl Dialogs {
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
-            "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() },
+            "session.new" => {
+                Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new(), error: String::new() }
+            }
             "file.bounce_mix" => {
                 let dir = e
                     .path
@@ -436,6 +439,71 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
             }
         }
     });
+}
+
+/// The New Session dialog's fields, borrowed from [`Dialog::NewSession`].
+struct NewSessionFields<'a> {
+    name: &'a mut String,
+    sample_rate: &'a mut u32,
+    demo: &'a mut bool,
+    template: &'a mut String,
+    error: &'a mut String,
+}
+
+/// The New Session form; the `session.new` params once Create is pressed.
+fn new_session_form(app: &mut SoundApp, ui: &mut egui::Ui, f: NewSessionFields<'_>, enter: bool) -> Option<Value> {
+    let NewSessionFields { name, sample_rate, demo, template, error } = f;
+    ui.horizontal(|ui| {
+        ui.label(crate::localization::text("Name"));
+        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
+    });
+    let before = template.clone();
+    template_row(app, ui, template);
+    // A changed template is a new attempt: the last one's error no longer applies.
+    if *template != before {
+        error.clear();
+    }
+    let from_template = !template.trim().is_empty();
+    // A template keeps its own rate and content: these apply to a blank or demo session.
+    ui.add_enabled_ui(!from_template, |ui| {
+        egui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
+            for r in soundcraft_time::SampleRate::COMMON {
+                ui.selectable_value(sample_rate, r, format!("{r} Hz"));
+            }
+        });
+        crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
+    });
+    // Always present, so filling in or clearing the template, checking the demo, or a
+    // failed Create changes its words and a screen reader says them.
+    let what = new_session_status(error, from_template, *demo);
+    let colour = if error.is_empty() { Tokens::current().text_dim } else { Tokens::current().text };
+    let said = ui.label(egui::RichText::new(&what).color(colour));
+    ui.ctx().accesskit_node_builder(said.id, |node| {
+        node.set_role(egui::accesskit::Role::Status);
+        node.set_label(what.as_str());
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+    if !buttons(ui, "Create", enter) {
+        return None;
+    }
+    Some(if from_template {
+        json!({"name": name, "template": template.trim()})
+    } else {
+        json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }})
+    })
+}
+
+/// The words under the New Session form's choices: why the last Create failed, or what Create makes.
+fn new_session_status(error: &str, from_template: bool, demo: bool) -> String {
+    if !error.is_empty() {
+        error.to_string()
+    } else if from_template {
+        crate::localization::text("The template's tracks, routing and settings, with no clips, at the template's sample rate.").to_string()
+    } else if demo {
+        crate::localized_format!("The demo session, at its own sample rate of {hz} Hz.", hz = soundcraft_engine::demo::SAMPLE_RATE.hz())
+    } else {
+        crate::localization::text("No template: a blank session at the sample rate chosen.").to_string()
+    }
 }
 
 /// The New Session dialog's template file: typed, or picked with Browse….
@@ -677,41 +745,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(("track.new".into(), params));
                     }
                 }
-                Dialog::NewSession { name, sample_rate, demo, template } => {
-                    ui.horizontal(|ui| {
-                        ui.label(crate::localization::text("Name"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
-                    });
-                    template_row(app, ui, template);
-                    let from_template = !template.trim().is_empty();
-                    // A template keeps its own rate and content: these apply to a blank or demo session.
-                    ui.add_enabled_ui(!from_template, |ui| {
-                        egui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
-                            for r in soundcraft_time::SampleRate::COMMON {
-                                ui.selectable_value(sample_rate, r, format!("{r} Hz"));
-                            }
-                        });
-                        crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
-                    });
-                    // Always present, so filling in or clearing the template changes its words and a
-                    // screen reader says what the disabled controls mean.
-                    let what = crate::localization::text(if from_template {
-                        "The template's tracks, routing and settings, with no clips, at the template's sample rate."
-                    } else {
-                        "No template: a blank session, or the demo, at the sample rate chosen."
-                    });
-                    let said = ui.label(egui::RichText::new(what).color(Tokens::current().text_dim));
-                    ui.ctx().accesskit_node_builder(said.id, |node| {
-                        node.set_role(egui::accesskit::Role::Status);
-                        node.set_label(what);
-                        node.set_live(egui::accesskit::Live::Polite);
-                    });
-                    if buttons(ui, "Create", enter) {
-                        let params = if from_template {
-                            json!({"name": name, "template": template.trim()})
-                        } else {
-                            json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }})
-                        };
+                Dialog::NewSession { name, sample_rate, demo, template, error } => {
+                    if let Some(params) = new_session_form(app, ui, NewSessionFields { name, sample_rate, demo, template, error }, enter) {
                         action = Some(("session.new".into(), params));
                     }
                 }
@@ -1014,7 +1049,12 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
                 Ok(_) => {}
-                Err(e) => app.ui.status = e,
+                // A New Session that failed (a template that can't be used) keeps its form, with what
+                // was typed and why, so the path can be corrected.
+                Err(e) => {
+                    keep = cmd == "session.new" && kept_with_error(&mut d, &e);
+                    app.ui.status = e;
+                }
             }
         }
     }
@@ -1028,6 +1068,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if keep {
         app.dialogs.open = Some(d);
     }
+}
+
+/// A New Session form whose Create failed (a template that can't be used) stays open with what
+/// was typed and `why`, so the path can be corrected. False for any other dialog.
+fn kept_with_error(d: &mut Dialog, why: &str) -> bool {
+    let Dialog::NewSession { error, .. } = d else { return false };
+    why.clone_into(error);
+    true
 }
 
 /// Runs a dialog's command, or what `SaveChanges` carries on with.
@@ -1479,7 +1527,13 @@ mod tests {
         app.dialogs.set(Dialog::Group { id: None, name: "Group".into(), edit: true, mix: true, members: vec![(1, "Kick".into(), true)] });
         app.document_replaced();
         assert!(app.dialogs.open.is_none(), "Create Group must not group tracks of the new session");
-        app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() });
+        app.dialogs.set(Dialog::NewSession {
+            name: "Untitled".into(),
+            sample_rate: 48_000,
+            demo: false,
+            template: String::new(),
+            error: String::new(),
+        });
         app.document_replaced();
         assert_eq!(app.dialogs.open_name(), Some("new_session"), "a dialog without session ids stays open");
     }

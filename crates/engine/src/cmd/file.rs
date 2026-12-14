@@ -261,7 +261,7 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
             crate::new_session_view(&mut s);
             s
         }
-        Some(path) => template_session(path, requested_rate(p, sr)?)?,
+        Some(path) => template_session(path, requested_rate(p)?)?,
     };
     s.name = name;
     if let Some(b) = p.get("bit_depth") {
@@ -276,14 +276,21 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
 }
 
-/// The sample rate `p` asks for by number, or `None` when it names none; another type is refused,
-/// so a template is never measured against a rate the caller didn't give.
-fn requested_rate(p: &Value, sr: SampleRate) -> Result<Option<SampleRate>> {
-    match p.get("sample_rate") {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Number(_)) => Ok(Some(sr)),
-        Some(other) => Err(bad("session.new", format!("`sample_rate` must be a number of Hz, not {other}"))),
-    }
+/// The sample rate `p` asks for, or `None` when it names none. Only a whole number of Hz is a
+/// rate: any other value is refused rather than rounded or defaulted, so a template is never
+/// measured against a rate the caller didn't give.
+fn requested_rate(p: &Value) -> Result<Option<SampleRate>> {
+    let refused = |v: &Value| bad("session.new", format!("`sample_rate` must be a whole number of Hz, not {v}"));
+    let hz = match p.get("sample_rate") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v @ Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f <= f64::from(u32::MAX)).map(|f| f as u64))
+            .and_then(|hz| u32::try_from(hz).ok())
+            .ok_or_else(|| refused(v))?,
+        Some(v) => return Err(refused(v)),
+    };
+    SampleRate::new(hz).map(Some).map_err(|err| bad("session.new", err.to_string()))
 }
 
 /// What a template keeps of `s`: its tracks, routing and settings, without clips or media, or

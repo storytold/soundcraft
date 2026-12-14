@@ -348,7 +348,7 @@ fn file_new_starts_from_a_template_picked_by_keyboard() {
         let node = h.get_by_role_and_label(Role::Status, words);
         assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&node).live(), egui::accesskit::Live::Polite);
     };
-    status(&h, "No template: a blank session, or the demo, at the sample rate chosen.");
+    status(&h, "No template: a blank session at the sample rate chosen.");
     enter_on(&mut h, "Browse…");
     assert!(matches!(&h.state().dialogs.open, Some(Dialog::NewSession { template, .. }) if *template == file.to_string_lossy()));
     status(&h, "The template's tracks, routing and settings, with no clips, at the template's sample rate.");
@@ -359,4 +359,48 @@ fn file_new_starts_from_a_template_picked_by_keyboard() {
     assert!(s.tracks.iter().all(|t| t.clips().is_empty()), "no clips");
     assert!(h.state().engine.path.is_none());
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_template_that_cannot_be_used_keeps_the_new_session_form_open() {
+    let missing = std::env::temp_dir().join(format!("sc-ui-template-missing-{}", std::process::id())).join("Gone.scraft");
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let tracks = app.engine.session().tracks.len();
+    let template = missing.to_string_lossy().into_owned();
+    app.dialogs.open =
+        Some(Dialog::NewSession { name: "Song B".into(), sample_rate: 48_000, demo: false, template: template.clone(), error: String::new() });
+    let mut h = harness(app);
+    enter_on(&mut h, "Create");
+    // The form stays with what was typed, says why, and the open session is untouched.
+    assert!(
+        matches!(&h.state().dialogs.open, Some(Dialog::NewSession { name, template: t, error, .. })
+            if name == "Song B" && *t == template && error.contains("cannot use the template")),
+        "{:?}",
+        h.state().dialogs.open
+    );
+    let error = match &h.state().dialogs.open {
+        Some(Dialog::NewSession { error, .. }) => error.clone(),
+        _ => unreachable!(),
+    };
+    let node = h.get_by_role_and_label(Role::Status, &error);
+    assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&node).live(), egui::accesskit::Live::Polite);
+    assert_eq!(h.state().engine.session().tracks.len(), tracks);
+}
+
+#[test]
+fn the_new_session_status_gives_the_demo_its_own_rate() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.dialogs.open =
+        Some(Dialog::NewSession { name: "Untitled".into(), sample_rate: 44_100, demo: false, template: String::new(), error: String::new() });
+    let mut h = harness(app);
+    let status = |h: &Harness<'_, SoundApp>| {
+        let all: Vec<String> = h.query_all_by_role(Role::Status).filter_map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).label()).collect();
+        all.into_iter().find(|l| l.contains("template") || l.contains("demo")).unwrap_or_default()
+    };
+    let blank = status(&h);
+    enter_on_widget(&mut h, Role::CheckBox, "Start from the demo session");
+    let demo = status(&h);
+    assert_ne!(demo, blank, "checking the demo changes what the status says");
+    let rate = soundcraft_engine::demo::SAMPLE_RATE.hz().to_string();
+    assert!(demo.contains(&rate) && !demo.contains("chosen"), "the demo's own rate, not the one chosen: {demo}");
 }
