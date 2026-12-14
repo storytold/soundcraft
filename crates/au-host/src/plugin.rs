@@ -283,7 +283,12 @@ impl Plugin for AuPlugin {
         if !link.has_view() {
             return None;
         }
-        link.listen(&self.ids);
+        // Without a listener, edits made in the view would never reach the session: offer no view,
+        // so the plugin window keeps its generic sliders, which do.
+        if !link.listen(&self.ids) {
+            log::warn!("{}: no parameter listener; the unit's own view is not offered", self.info.id);
+            return None;
+        }
         Some(Box::new(AuEditor { link, info: self.info, ids: self.ids.clone() }))
     }
 

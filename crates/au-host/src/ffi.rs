@@ -941,10 +941,28 @@ impl Edits {
         self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Adds an edit to a queue that is held. When the queue is full, the newest value still
+    /// wins for a parameter that is already in it; an edit of any other parameter is dropped.
+    fn add(q: &mut Vec<(u32, f32)>, id: u32, value: f32) {
+        if q.len() < EDIT_CAP {
+            q.push((id, value));
+        } else if let Some(last) = q.iter_mut().rev().find(|e| e.0 == id) {
+            last.1 = value;
+        }
+    }
+
+    /// Moves the edit kept aside, if any, to the end of a queue that is held: it is older than
+    /// anything added from now on.
+    fn settle(&self, q: &mut Vec<(u32, f32)>) {
+        let missed = self.missed.swap(NO_EDIT, std::sync::atomic::Ordering::AcqRel);
+        if missed != NO_EDIT {
+            Self::add(q, (missed >> 32) as u32, f32::from_bits(missed as u32));
+        }
+    }
+
     /// Never waits. An edit that arrives while the queue is held is kept aside (the newest one
-    /// only) for the next `take`; one that arrives when the queue is full is dropped.
+    /// only) and takes its place in the queue before any later edit.
     fn push(&self, id: u32, value: f32) {
-        use std::sync::atomic::Ordering::Release;
         if !value.is_finite() {
             return;
         }
@@ -952,36 +970,27 @@ impl Edits {
             Ok(q) => q,
             Err(std::sync::TryLockError::Poisoned(q)) => q.into_inner(),
             Err(std::sync::TryLockError::WouldBlock) => {
-                self.missed.store(u64::from(id) << 32 | u64::from(value.to_bits()), Release);
+                self.missed.store(u64::from(id) << 32 | u64::from(value.to_bits()), std::sync::atomic::Ordering::Release);
                 return;
             }
         };
-        if q.len() < EDIT_CAP {
-            q.push((id, value));
-        }
+        self.settle(&mut q);
+        Self::add(&mut q, id, value);
     }
 
     /// The edits so far, oldest first; the queue keeps its room.
     fn take(&self) -> Vec<(u32, f32)> {
-        let mut out: Vec<(u32, f32)> = self.queue().drain(..).collect();
-        // An edit kept aside arrived while the queue was held, so after everything drained.
-        let missed = self.missed.swap(NO_EDIT, std::sync::atomic::Ordering::AcqRel);
-        if missed != NO_EDIT {
-            out.push(((missed >> 32) as u32, f32::from_bits(missed as u32)));
-        }
-        out
+        let mut q = self.queue();
+        self.settle(&mut q);
+        q.drain(..).collect()
     }
 
     /// Forgets what was heard for one parameter: the host is about to write it, and an older
     /// edit must not come back over the newer value.
     fn forget(&self, id: u32) {
-        use std::sync::atomic::Ordering::{AcqRel, Acquire};
-        self.queue().retain(|&(i, _)| i != id);
-        let missed = self.missed.load(Acquire);
-        if missed != NO_EDIT && (missed >> 32) as u32 == id {
-            // Lost only to a newer edit, which stays.
-            let _ = self.missed.compare_exchange(missed, NO_EDIT, AcqRel, Acquire);
-        }
+        let mut q = self.queue();
+        self.settle(&mut q);
+        q.retain(|&(i, _)| i != id);
     }
 }
 
@@ -1109,12 +1118,14 @@ impl StateLink {
         st == 0 && size as usize >= 2 * std::mem::size_of::<CFTypeRef>()
     }
 
-    /// Starts hearing edits of the parameters `ids` (once; later calls do nothing).
-    pub fn listen(&self, ids: &[u32]) {
+    /// Starts hearing edits of the parameters `ids` (once; later calls do nothing). False when
+    /// the system gave no listener: edits made in the view would not be heard.
+    pub fn listen(&self, ids: &[u32]) -> bool {
         let mut g = self.lock();
         if let (Some(unit), None) = (g.unit, &g.listener) {
             g.listener = Listener::new(unit, ids);
         }
+        g.listener.is_some()
     }
 
     /// The parameter edits made by others (the view) since the last call, as `(id, value)`.
@@ -1575,6 +1586,31 @@ mod tests {
         }
         assert_eq!(e.take(), vec![(7, 0.1), (2, 0.5)]);
         assert!(e.take().is_empty());
+    }
+
+    #[test]
+    fn an_edit_kept_aside_comes_before_a_later_edit_of_the_same_parameter() {
+        let e = Edits::default();
+        {
+            let _held = e.queue(); // a host write to another parameter, say
+            e.push(0, 0.25);
+        }
+        e.push(0, 0.5);
+        assert_eq!(e.take(), vec![(0, 0.25), (0, 0.5)], "the session ends on the newer value");
+    }
+
+    #[test]
+    fn a_full_queue_still_takes_the_newest_value_of_a_parameter_it_holds() {
+        let e = Edits::default();
+        for i in 0..EDIT_CAP {
+            e.push(i as u32, 1.0);
+        }
+        e.push(5, 0.3);
+        e.push(EDIT_CAP as u32 + 1, 0.3); // not in the queue: dropped
+        let got = e.take();
+        assert_eq!(got.len(), EDIT_CAP);
+        assert_eq!(got.get(5), Some(&(5, 0.3)));
+        assert!(got.iter().all(|e| e.0 != EDIT_CAP as u32 + 1));
     }
 
     #[test]
