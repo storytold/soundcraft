@@ -889,6 +889,45 @@ fn shuffle_trim_feedback_respects_the_pointer_limit_at_sample_zero() {
 }
 
 #[test]
+fn trim_feedback_does_not_offer_to_shorten_a_one_sample_clip() {
+    use egui::CursorIcon;
+
+    let (mut h, a, _) = trim_harness("slip", 1);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.zoom.samples_per_px = 0.25;
+    s.edit.zoom.scroll = 48_000 - 32;
+    for (offset, length, cursor, label) in [
+        (0, 1, CursorIcon::NotAllowed, "Cannot trim the start"),
+        (1, 1, CursorIcon::ResizeWest, "Trim the start to the left only"),
+        (0, 2, CursorIcon::ResizeEast, "Trim the start to the right only"),
+        (1, 2, CursorIcon::ResizeHorizontal, "Trim the start in either direction"),
+    ] {
+        *h.state_mut().engine.session_mut().find_clip_mut(a).unwrap() = Clip::audio(a, "A", soundcraft_model::SourceId(900), offset, 48_000, length);
+        h.run_steps(2);
+        h.hover_at(pos2(clip_x(&h, 48_000) + 1.0, row(&h, 0).center().y));
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, cursor, "{label}");
+        assert!(h.query_by_label(label).is_some(), "{label}");
+    }
+}
+
+#[test]
+fn trim_feedback_at_the_minimum_length_respects_the_next_clip() {
+    use egui::CursorIcon;
+
+    let (mut h, a, b) = trim_harness("slip", 1);
+    let s = h.state_mut().engine.session_mut();
+    let end = s.find_clip(a).unwrap().1.end();
+    let feedback = |s: &Session| super::input::trim_feedback(s, s.find_clip(a).unwrap().1, false);
+    assert_eq!(ops::trimmed_clip(s, a, None, Some(end - 1), false).unwrap().end(), end);
+    assert_eq!(feedback(s), Some((CursorIcon::ResizeEast, "Trim the end to the right only")));
+
+    s.find_clip_mut(b).unwrap().start = end;
+    assert_eq!(ops::trimmed_clip(s, a, None, Some(end + 1), false).unwrap().end(), end);
+    assert_eq!(feedback(s), Some((CursorIcon::NotAllowed, "Cannot trim the end")));
+}
+
+#[test]
 fn trim_feedback_follows_neighbour_limits_and_the_active_drag() {
     use egui::CursorIcon;
     use egui_kittest::kittest::NodeT;

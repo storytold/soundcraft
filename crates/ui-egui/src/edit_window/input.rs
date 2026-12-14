@@ -208,18 +208,22 @@ fn trim_at_start(inp: &LaneInput<'_>, clip: &Clip) -> bool {
     near_edge(inp, clip).unwrap_or_else(|| inp.at_origin - clip.start < clip.end() - inp.at_origin)
 }
 
-fn trim_feedback(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(egui::CursorIcon, &'static str)> {
+pub(super) fn trim_feedback(s: &Session, clip: &Clip, at_start: bool) -> Option<(egui::CursorIcon, &'static str)> {
     use egui::CursorIcon;
 
-    let clip = hits.hit.as_ref()?;
-    let at_start = trim_at_start(inp, clip);
-    let (start, end) = ops::trim_extension_bounds(inp.s, clip.id, inp.s.edit.edit_mode == EditMode::Shuffle)?;
-    Some(match at_start {
-        // Pointer drags stop at sample zero even when Shuffle can reveal earlier source audio.
-        true if clip.start <= start.max(0) => (CursorIcon::ResizeEast, "Trim the start to the right only"),
-        false if clip.end() == end => (CursorIcon::ResizeWest, "Trim the end to the left only"),
-        true => (CursorIcon::ResizeHorizontal, "Trim the start in either direction"),
-        false => (CursorIcon::ResizeHorizontal, "Trim the end in either direction"),
+    let (start, end) = ops::trim_extension_bounds(s, clip.id, s.edit.edit_mode == EditMode::Shuffle)?;
+    // Both trims keep at least one sample. Even in Shuffle, the pointer stops at sample zero.
+    let shorten = clip.length > 1;
+    let extend = if at_start { clip.start > start.max(0) } else { clip.end() < end };
+    Some(match (at_start, shorten, extend) {
+        (true, true, true) => (CursorIcon::ResizeHorizontal, "Trim the start in either direction"),
+        (true, true, false) => (CursorIcon::ResizeEast, "Trim the start to the right only"),
+        (true, false, true) => (CursorIcon::ResizeWest, "Trim the start to the left only"),
+        (true, false, false) => (CursorIcon::NotAllowed, "Cannot trim the start"),
+        (false, true, true) => (CursorIcon::ResizeHorizontal, "Trim the end in either direction"),
+        (false, true, false) => (CursorIcon::ResizeWest, "Trim the end to the left only"),
+        (false, false, true) => (CursorIcon::ResizeEast, "Trim the end to the right only"),
+        (false, false, false) => (CursorIcon::NotAllowed, "Cannot trim the end"),
     })
 }
 
@@ -501,7 +505,11 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
-    let trim = if resp.hovered() && !resp.dragged() && eff == Tool::Trim { trim_feedback(&inp, &hits) } else { None };
+    let trim = if resp.hovered() && !resp.dragged() && eff == Tool::Trim {
+        hits.hit.as_ref().and_then(|clip| trim_feedback(&s, clip, trim_at_start(&inp, clip)))
+    } else {
+        None
+    };
     if resp.hovered() {
         let icon = match eff {
             Tool::Trim => trim.map_or(egui::CursorIcon::ResizeHorizontal, |(icon, _)| icon),
