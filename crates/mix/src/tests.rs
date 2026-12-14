@@ -2733,6 +2733,56 @@ fn an_instrument_track_without_a_working_instance_stays_silent_while_another_kee
 }
 
 #[test]
+fn a_bent_synth_disarmed_and_rearmed_while_a_hosted_instrument_runs_plays_at_its_own_pitch() {
+    // A hosted instrument keeps the stopped engine running; the built-in synth on another track
+    // is armed, bent live (or not), disarmed (its track goes silent) and armed again. A key
+    // played then must sound at the synth's own pitch: the live bend may not stay on it.
+    let crossings = |bend: bool| {
+        let (mut s, _, mut eng) = instruments_only_engine("gain");
+        let synth = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(synth).unwrap();
+        tr.instrument = Some(Insert::new("subtractive_synth"));
+        tr.mixer.record_arm = true;
+        let ev = |status, data1, data2| LiveMidi { offset: 0, port: 0, status, data1, data2 };
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        // Armed (monitoring): a device bends the pitch full up.
+        eng.instruments_only = false;
+        if bend {
+            eng.midi.push(ev(0xE0, 0x7F, 0x7F));
+        }
+        eng.render(&s, 0, 512, &mut out);
+        eng.midi.clear();
+        // Disarmed: nothing is monitored, only the hosted instrument keeps the engine running.
+        s.track_mut(synth).unwrap().mixer.record_arm = false;
+        eng.instruments_only = true;
+        (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+        // Armed again, a key goes down and is held.
+        s.track_mut(synth).unwrap().mixer.record_arm = true;
+        eng.instruments_only = false;
+        eng.render(&s, 0, 512, &mut out);
+        eng.midi.push(ev(0x90, 84, 100));
+        eng.render(&s, 0, 512, &mut out);
+        eng.midi.clear();
+        let mut count = 0usize;
+        let mut last = 0.0f32;
+        for _ in 0..8 {
+            eng.render(&s, 0, 512, &mut out);
+            for &x in &out[0] {
+                if x != 0.0 {
+                    count += usize::from((x > 0.0) != (last > 0.0) && last != 0.0);
+                    last = x;
+                }
+            }
+        }
+        count
+    };
+    let own = crossings(false);
+    let after_bend = crossings(true);
+    assert!(own > 50, "the held key is not heard: {own} crossings");
+    assert!(after_bend.abs_diff(own) * 100 <= own, "the live bend stayed on the synth: {after_bend} crossings against {own}");
+}
+
+#[test]
 fn live_notes_left_on_a_track_that_lost_its_instrument_end_when_monitoring_stops() {
     let (mut s, _, mut eng) = instruments_only_engine("gain");
     let keys = with_generator(&mut s, TrackKind::Instrument);

@@ -555,12 +555,20 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let silent = live.instruments_only && !strip.on_instrument_route;
     if silent {
         // Live notes left from before (monitoring stopped, or the instrument went away) end
-        // here: nothing else would release them, and they would keep the track sounding.
+        // here: nothing else would release them, and they would keep the track sounding. Live
+        // controllers (a bend, a mod wheel) are let go as when a track stops playing live input,
+        // so the next block that runs the instrument sets them again from the clips; without
+        // that a bend would still be on it when the track is armed again.
         if strip.live.touched() {
-            if let Some(i) = &mut strip.instrument {
-                i.plugin.all_notes_off();
+            match &mut strip.instrument {
+                Some(i) => {
+                    i.plugin.all_notes_off();
+                    if strip.live.release(i.plugin.as_mut()) {
+                        strip.restore_controllers = true;
+                    }
+                }
+                None => strip.live.clear(),
             }
-            strip.live.clear();
         }
         // Nothing of this strip reaches a bus, so it takes no part in a bus's signal age, and
         // its gain-reduction meter rests.
