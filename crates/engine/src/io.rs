@@ -1181,11 +1181,28 @@ fn write_export_checked(_path: &Path, _bytes: &[u8]) -> std::io::Result<()> {
 /// and the same handle for the check and write; no replacement means the destination DACL stays.
 #[cfg(windows)]
 fn write_export_checked(path: &Path, mut bytes: &[u8]) -> std::io::Result<()> {
-    use winsafe::{HFILE, co};
+    let io_error = |err: winsafe::co::ERROR| std::io::Error::other(err.to_string());
     // Let std retain its Windows filename normalization and create missing destinations without
     // truncation. Canonicalization then supplies a verbatim path, including long and UNC paths,
     // to the raw Win32 wrapper. The handle below is checked before any existing bytes change.
     let _opened = std::fs::OpenOptions::new().write(true).create(true).truncate(false).open(path)?;
+    let file = open_existing_export(path)?;
+    file.SetEndOfFile().map_err(io_error)?;
+    while !bytes.is_empty() {
+        // Win32 takes a DWORD length. Small bounded writes also handle short writes correctly.
+        let count = file.WriteFile(&bytes[..bytes.len().min(64 * 1024)]).map_err(io_error)? as usize;
+        if count == 0 {
+            return Err(std::io::ErrorKind::WriteZero.into());
+        }
+        bytes = &bytes[count..];
+    }
+    Ok(())
+}
+
+/// Check a Windows export destination without changing its contents.
+#[cfg(windows)]
+fn open_existing_export(path: &Path) -> std::io::Result<winsafe::guard::CloseHandleGuard<winsafe::HFILE>> {
+    use winsafe::{HFILE, co};
     let absolute = std::fs::canonicalize(path)?;
     let path = absolute.to_str().filter(|p| !p.contains('\0')).ok_or(std::io::ErrorKind::InvalidInput)?;
     let io_error = |err: winsafe::co::ERROR| std::io::Error::other(err.to_string());
@@ -1209,16 +1226,7 @@ fn write_export_checked(path: &Path, mut bytes: &[u8]) -> std::io::Result<()> {
         0 => return Err(std::io::ErrorKind::Unsupported.into()),
         _ => return Err(hard_link_export_error()),
     }
-    file.SetEndOfFile().map_err(io_error)?;
-    while !bytes.is_empty() {
-        // Win32 takes a DWORD length. Small bounded writes also handle short writes correctly.
-        let count = file.WriteFile(&bytes[..bytes.len().min(64 * 1024)]).map_err(io_error)? as usize;
-        if count == 0 {
-            return Err(std::io::ErrorKind::WriteZero.into());
-        }
-        bytes = &bytes[count..];
-    }
-    Ok(())
+    Ok(file)
 }
 
 /// Unpack a bundle: the one `.scraft` at its top level and the files beside it, by relative path.

@@ -1,9 +1,7 @@
 //! Write the session as AAF: the interchange crate maps it, this module encodes the audio, either
 //! into the AAF or as WAV files beside it, and calls craft-aaf's writer.
 
-use super::{
-    ClipNames, create_clip_file, make_export_dir, remove_created, remove_empty_dir, sanitize_name, write_file, write_new_file, written_path,
-};
+use super::{ClipNames, create_clip_file, make_export_dir, remove_created, remove_empty_dir, sanitize_name, write_new_file, written_path};
 use crate::{Engine, EngineError, Result};
 use craft_audio::{AudioBuffer, BitDepth, BwfInfo, EncodeFormat, EncodeOptions};
 use serde_json::{Value, json};
@@ -150,14 +148,19 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
     // Sized before anything is rendered: stretched clips are rendered one at a time below.
     let total = export.media.iter().fold(0u64, |sum, m| sum.saturating_add((frames(session, m) as u64).saturating_mul(u64::from(bits / 8))));
     if embedded && total > MAX_EMBEDDED_BYTES {
-        return Err(bad("too much audio to embed in one AAF: export with audio files instead"));
+        return Err(bad(if web {
+            "too much audio to embed in one AAF: export fewer tracks or use the desktop app with linked audio files"
+        } else {
+            "too much audio to embed in one AAF: export with audio files instead"
+        }));
     }
     if export.media.iter().any(|media| frames(session, media) > MAX_CHANNEL_FRAMES) {
         return Err(bad("an audio channel is too long to encode in memory: split the recording before exporting"));
     }
     let mut written = Written::default();
     let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(false);
-    let result = write_all(session, path, bits, embedded, replace, &mut export, &mut written);
+    let target = destination(path, replace)?;
+    let result = write_all(session, &target, bits, embedded, replace, &mut export, &mut written);
     let (bytes, changed) = match result {
         Ok(ok) => ok,
         Err(error) => {
@@ -192,9 +195,35 @@ struct Written {
     new_dir: Option<String>,
 }
 
+// Resolve a link once, before writing any WAVs. A later retarget must not redirect the AAF.
+fn destination(path: &str, replace: bool) -> Result<PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(path.into());
+    }
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let target = if replace { written_path(path)? } else { PathBuf::from(path) };
+    crate::file_access::check_write(&target).map_err(EngineError::Io)?;
+    Ok(target)
+}
+
+// Leave room for the collision suffix "-10000" and ".wav" on byte-limited filesystems.
+// Channel suffixes are part of the source name. Keep them when shortening a long stem.
+fn sidecar_stem(name: &str) -> String {
+    let (base, suffix) = match name.rsplit_once('.') {
+        Some((base, tail)) if matches!(tail, "L" | "R") || (tail.len() <= 5 && tail.parse::<u16>().is_ok()) => (base, &name[base.len()..]),
+        _ => (name, ""),
+    };
+    let mut stem = sanitize_name(base);
+    while stem.len() + suffix.len() > 255 - "-10000.wav".len() {
+        stem.pop();
+    }
+    stem.push_str(suffix);
+    stem
+}
+
 fn write_all(
     session: &Session,
-    path: &str,
+    target: &Path,
     bits: u16,
     embedded: bool,
     replace: bool,
@@ -208,8 +237,6 @@ fn write_all(
             source.embedded = Some(pcm(&file).ok_or_else(|| bad("could not encode the audio"))?.to_vec());
         }
     } else if !export.media.is_empty() {
-        // `write_file` follows a link to the AAF, so the audio goes beside the file it points to.
-        let target = written_path(path)?;
         let stem = target.file_stem().and_then(|s| s.to_str()).unwrap_or("Export");
         let folder = format!("{stem} Audio Files");
         // A lossy name would put the audio in another folder than the one the AAF's locators name.
@@ -226,9 +253,9 @@ fn write_all(
         let mut names = ClipNames::default();
         for (source, media) in export.document.sources.iter_mut().zip(&export.media) {
             let bytes = wav(session, media, bits, &mut clipped)?;
-            let (mut file, created) = create_clip_file(&dir, &sanitize_name(&source.name), &mut names)?;
+            let (mut file, created) = create_clip_file(&dir, &sidecar_stem(&source.name), &mut names)?;
             written.files.push(created.clone());
-            std::io::Write::write_all(&mut file, &bytes).map_err(|e| bad(format!("{}: {e}", created.display())))?;
+            std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all()).map_err(|e| bad(format!("{}: {e}", created.display())))?;
             let name = created.file_name().and_then(|n| n.to_str()).ok_or_else(|| bad("audio file name is not valid text"))?;
             // Relative to the AAF, so the two can be moved together.
             source.path = Some(format!("{folder}/{name}"));
@@ -238,11 +265,101 @@ fn write_all(
         export.notes.push("Audio above full scale was clipped to fit integer samples".into());
     }
     let (bytes, changed) = write(&export.document, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
-    // Without `replace`, a file that appeared while the audio was written is left alone.
-    if replace {
-        write_file(path, &bytes)?
-    } else {
-        write_new_file(path, &bytes)?
-    }
+    publish(target, replace, &bytes)?;
     Ok((bytes.len(), changed))
+}
+
+fn publish(target: &Path, replace: bool, bytes: &[u8]) -> Result<()> {
+    #[cfg(not(any(unix, windows)))]
+    if replace {
+        return super::write_file(target.to_str().ok_or_else(|| bad("the AAF path is not valid Unicode"))?, bytes);
+    }
+    #[cfg(any(unix, windows))]
+    if replace && target.try_exists().map_err(|e| bad(e.to_string()))? {
+        use std::io::Write;
+        crate::file_access::check_write(target).map_err(EngineError::Io)?;
+        return stage_replacement(target, |file| file.write_all(bytes)).map_err(|e| bad(format!("{}: {e}", target.display())));
+    }
+    // Exclusive creation also protects a destination that appeared during encoding.
+    let path = target.to_str().ok_or_else(|| bad("the AAF path is not valid Unicode"))?;
+    write_new_file(path, bytes)
+}
+
+#[cfg(any(unix, windows))]
+fn stage_replacement(target: &Path, write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>) -> std::io::Result<()> {
+    use std::io::{Error, ErrorKind};
+    let meta = std::fs::symlink_metadata(target)?;
+    if !meta.is_file() {
+        return Err(Error::other("not a regular file"));
+    }
+    if meta.permissions().readonly() {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let opened = std::fs::OpenOptions::new().write(true).open(target)?;
+        if opened.metadata()?.nlink() > 1 {
+            return Err(super::hard_link_export_error());
+        }
+    }
+    #[cfg(windows)]
+    let _checked = super::open_existing_export(target)?;
+    let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut staged = tempfile::NamedTempFile::new_in(dir)?;
+    write(staged.as_file_mut())?;
+    staged.as_file().sync_all()?;
+    #[cfg(unix)]
+    {
+        staged.persist(target).map_err(|e| e.error)?;
+        super::sync_dir(dir);
+    }
+    #[cfg(windows)]
+    {
+        // ReplaceFile carries the destination's access control list across the replacement.
+        let tmp = staged.into_temp_path();
+        let text = |p: &Path| p.to_str().map(str::to_owned).ok_or(ErrorKind::InvalidInput);
+        winsafe::ReplaceFile(&text(target)?, &text(&tmp)?, None, winsafe::co::REPLACEFILE::default()).map_err(|e| Error::other(e.to_string()))?;
+    }
+    Ok(())
+}
+
+#[cfg(all(test, any(unix, windows)))]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn aaf_export_partial_write_keeps_previous_file_and_removes_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let target = dir.path().join("old.aaf");
+        std::fs::write(&target, b"good").unwrap();
+        let err = stage_replacement(&target, |file| {
+            file.write_all(b"partial")?;
+            Err(std::io::Error::other("simulated full disk"))
+        })
+        .unwrap_err();
+        assert_eq!(err.to_string(), "simulated full disk");
+        assert_eq!(std::fs::read(&target).unwrap(), b"good");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn aaf_export_retargeted_link_does_not_redirect_publication() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let first = dir.path().join("first.aaf");
+        let second = dir.path().join("second.aaf");
+        let link = dir.path().join("link.aaf");
+        std::fs::write(&first, b"old").unwrap();
+        std::fs::write(&second, b"other").unwrap();
+        symlink(&first, &link).unwrap();
+        let resolved = destination(link.to_str().unwrap(), true).unwrap();
+        std::fs::remove_file(&link).unwrap();
+        symlink(&second, &link).unwrap();
+        publish(&resolved, true, b"updated").unwrap();
+        assert_eq!(std::fs::read(first).unwrap(), b"updated");
+        assert_eq!(std::fs::read(link).unwrap(), b"other");
+    }
 }

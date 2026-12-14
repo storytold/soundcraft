@@ -437,3 +437,36 @@ fn a_failed_stream_read_rolls_back_the_export() {
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn long_stereo_names_survive_repeated_linked_exports() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Stereo, &[(0, 1_000, 10)]);
+    e.session_mut().sources[0].name = format!("{}A", "音".repeat(83));
+    let path = dir.path().join("edit.aaf");
+    let mut files = std::collections::HashSet::new();
+    for replace in [false, true] {
+        let (_, doc) = export(&mut e, &path, json!({"replace": replace}));
+        assert_eq!(doc.sources.len(), 2);
+        for source in doc.sources {
+            let file = dir.path().join(source.path.unwrap());
+            assert!(file.file_name().unwrap().to_str().unwrap().len() <= 255);
+            assert!(file.is_file() && files.insert(file));
+        }
+    }
+}
+
+#[test]
+fn aaf_replace_refuses_hard_links_and_removes_new_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 10)]);
+    let original = dir.path().join("old.aaf");
+    let target = dir.path().join("edit.aaf");
+    std::fs::write(&original, b"original").unwrap();
+    std::fs::hard_link(&original, &target).unwrap();
+    let error = e.execute("file.export_aaf", &json!({"path":target,"replace":true})).unwrap_err();
+    assert!(error.to_string().contains("hard-linked"), "{error}");
+    assert_eq!(std::fs::read(&original).unwrap(), b"original");
+    assert_eq!(std::fs::read(&target).unwrap(), b"original");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+}
