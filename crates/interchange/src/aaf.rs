@@ -983,6 +983,13 @@ pub fn read_turnover(bytes: &[u8], options: &AafOptions, media: &mut dyn MediaRe
     cut.sources.iter().any(op_atom).then(|| turnover_plan(cut, options, media))
 }
 
+/// Read linked WAV and OP-Atom edits from an open AAF. Leave the file handle and
+/// media access policy to the host, which can retry older WAV files via [`read_aaf`].
+pub fn read_turnover_from(reader: impl Read + Seek + Send + 'static, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
+    let cut = turnover::read_from(reader, options.composition).map_err(|e| fail(e.to_string()))?;
+    turnover_plan(cut, options, media)
+}
+
 /// Whether the descriptor names an MXF file. The locator can only say so for a file the descriptor
 /// gives as bare PCM.
 fn op_atom(src: &turnover::FileSource) -> bool {
@@ -991,6 +998,9 @@ fn op_atom(src: &turnover::FileSource) -> bool {
 }
 
 fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
+    // Preserve the old WAV-only channel rules. Mixed MXF turnovers already allow
+    // editorial channel numbers on independent mono recordings.
+    let wav_only = !cut.sources.iter().any(op_atom);
     let mut warnings = cut.warnings;
     warnings.push("AAF imports audio edits. Plugins, routing and automation are not transferred.".into());
     let mut sources: Vec<Media> = Vec::new();
@@ -1013,6 +1023,9 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             let path = locator.and_then(Result::ok).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_default();
             (path, 1, Some(identity))
         } else {
+            if wav_only && src.physical_track.unwrap_or(0) > 1 {
+                return Err(fail("Physical channel selection / split stereo unsupported"));
+            }
             let locator = locator.ok_or_else(|| fail(format!("{}: no file locator", src.name)))??;
             let info = match media.resolve(&locator) {
                 Ok(info) => info,
@@ -1025,6 +1038,9 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             };
             if let Some(from) = info.relinked_from {
                 warnings.push(format!("Relinked {from} -> {}", info.path));
+            }
+            if !matches!(info.channels, 1 | 2) {
+                return Err(fail("Only mono/stereo PCM WAV supported"));
             }
             if info.sample_rate != src.sample_rate || info.frames != src.frames {
                 return Err(fail("Descriptor/file sample rates or lengths differ"));

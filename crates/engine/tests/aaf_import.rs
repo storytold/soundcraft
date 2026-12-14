@@ -548,6 +548,19 @@ impl Drop for MonoWavAaf {
 }
 
 #[test]
+fn linked_wav_preview_uses_the_shared_seekable_plan() {
+    use soundcraft_interchange::aaf::{AafOptions, read_turnover_from};
+    let f = MonoWavAaf::new(1);
+    let dir = f.dir.canonicalize().unwrap();
+    let reader = std::fs::File::open(dir.join("Separate mono.aaf")).unwrap();
+    let options = AafOptions { composition: None, base_dir: &dir, default_name: "Separate mono" };
+    let mut media = soundcraft_engine::io::LocalMedia { media_dir: Some(dir.clone()) };
+    let plan = read_turnover_from(reader, &options, &mut media).unwrap();
+    assert_eq!(plan.sources.len(), 2);
+    assert_eq!(f.preview().unwrap()["plan"], json!(plan));
+}
+
+#[test]
 fn separate_mono_pcm_wav_aaf_imports_one_mono_track_per_file() {
     let f = MonoWavAaf::new(1);
     let preview = f.preview().unwrap();

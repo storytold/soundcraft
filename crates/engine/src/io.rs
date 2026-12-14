@@ -1286,8 +1286,9 @@ impl AafStamp {
 /// recordings are only named, not looked for.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
-    use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover};
-    let (file, aaf) = open_aaf(path, media_dir)?;
+    use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover_from};
+    use std::io::Seek;
+    let (mut file, aaf) = open_aaf(path, media_dir)?;
     if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
     }
@@ -1296,17 +1297,14 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
     let mut media = LocalMedia { media_dir: Some(media_dir) };
-    let mut bytes = Vec::new();
-    std::io::Read::read_to_end(&mut std::io::Read::take(file, 512 * 1024 * 1024), &mut bytes).map_err(|e| EngineError::Io(e.to_string()))?;
-    let plan = match read_turnover(&bytes, &options, &mut media) {
-        Some(Ok(plan)) => Ok(plan),
-        turnover => {
-            // Its WAVs alone may still be readable, as they are in an AAF without MXF recordings.
-            let wavs = read_aaf(std::io::Cursor::new(&bytes), &options, &mut media);
-            match turnover {
-                Some(Err(why)) => wavs.map_err(|_| why),
-                _ => wavs,
-            }
+    let reader = file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?;
+    let plan = match read_turnover_from(reader, &options, &mut media) {
+        Ok(plan) => Ok(plan),
+        Err(why) => {
+            // The older WAV reader can still accept some files. A clone shares its position
+            // with the authorized handle, so rewind before trying that reader.
+            file.rewind().map_err(|e| EngineError::Io(e.to_string()))?;
+            read_aaf(std::io::BufReader::new(file), &options, &mut media).map_err(|_| why)
         }
     };
     let plan = plan.map_err(|e| EngineError::Io(e.to_string()))?;
