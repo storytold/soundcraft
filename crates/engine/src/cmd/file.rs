@@ -261,7 +261,7 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
             crate::new_session_view(&mut s);
             s
         }
-        Some(path) => template_session(path, p.get("sample_rate").map(|_| sr))?,
+        Some(path) => template_session(path, requested_rate(p, sr)?)?,
     };
     s.name = name;
     if let Some(b) = p.get("bit_depth") {
@@ -276,7 +276,18 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
 }
 
-/// What a template keeps of `s`: its tracks, routing and settings, without clips or media.
+/// The sample rate `p` asks for by number, or `None` when it names none; another type is refused,
+/// so a template is never measured against a rate the caller didn't give.
+fn requested_rate(p: &Value, sr: SampleRate) -> Result<Option<SampleRate>> {
+    match p.get("sample_rate") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(_)) => Ok(Some(sr)),
+        Some(other) => Err(bad("session.new", format!("`sample_rate` must be a number of Hz, not {other}"))),
+    }
+}
+
+/// What a template keeps of `s`: its tracks, routing and settings, without clips or media, or
+/// anything kept for a clip or file (MIDI performances, Auto Rename schemes, the selection of them).
 fn strip_to_template(s: &mut Session) {
     for t in &mut s.tracks {
         for pl in &mut t.playlists {
@@ -286,6 +297,10 @@ fn strip_to_template(s: &mut Session) {
     s.sources.clear();
     s.videos.clear();
     s.room_tone = None;
+    s.midi_originals.clear();
+    s.auto_names.clear();
+    s.edit.selected_clips.clear();
+    s.edit.selected_sources.clear();
 }
 
 /// The session the template file at `path` starts, read with the checks and size limit any

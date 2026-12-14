@@ -566,6 +566,11 @@ fn a_template_keeps_its_own_rate_and_refuses_a_different_one() {
     assert_eq!(opened.session().bit_depth, soundcraft_model::BitDepthSetting::Int16, "an explicit bit depth still applies");
     let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 48_000})).unwrap_err().to_string();
     assert!(err.contains("44100") && err.contains("48000"), "the refusal names both rates: {err}");
+    // `null` names no rate; a string is not a rate, and is not taken for the default one.
+    opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": null})).unwrap();
+    assert_eq!(opened.session().sample_rate.hz(), 44_100);
+    let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": "44100"})).unwrap_err().to_string();
+    assert!(err.contains("must be a number") && !err.contains("48000"), "{err}");
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -602,5 +607,33 @@ fn a_template_that_cannot_be_used_is_refused_and_the_open_session_stays() {
     assert_eq!(e.session().to_json().unwrap(), before);
     assert_eq!(e.path.as_deref(), Some(open.to_string_lossy().as_ref()));
     assert!(e.is_dirty(), "the unsaved change is still there");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_template_carries_no_midi_performances_or_selected_clips() {
+    let dir = template_dir("midi");
+    // A session holding what is kept for its clips: an original MIDI performance and a selection.
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id;
+    let source = e.session().sources[0].id;
+    {
+        let s = e.session_mut();
+        s.midi_originals.insert(clip.0, soundcraft_midi::Sequence::default());
+        s.edit.selected_clips = vec![clip];
+        s.edit.selected_sources = vec![source];
+    }
+    let empty = |s: &Session| s.midi_originals.is_empty() && s.edit.selected_clips.is_empty() && s.edit.selected_sources.is_empty();
+    // Save As Template leaves them out of the file.
+    let template = dir.join("T.scraft");
+    e.execute("session.save_template", &json!({"path": template.to_string_lossy()})).unwrap();
+    assert!(empty(&Session::from_json(&std::fs::read_to_string(&template).unwrap()).unwrap()), "Save As Template kept them");
+    // A full session used as a template doesn't bring them into the new session either.
+    let full = dir.join("Full.scraft");
+    e.execute("session.save_as", &json!({"path": full.to_string_lossy()})).unwrap();
+    assert!(!empty(&Session::from_json(&std::fs::read_to_string(&full).unwrap()).unwrap()), "the full session has them");
+    let mut opened = Engine::default();
+    opened.execute("session.new", &json!({"template": full.to_string_lossy()})).unwrap();
+    assert!(empty(opened.session()), "the new session kept them");
     let _ = std::fs::remove_dir_all(&dir);
 }

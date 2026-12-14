@@ -693,9 +693,19 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         });
                         crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
                     });
-                    if from_template {
-                        ui.label(crate::localization::text("The template's tracks, routing and settings, with no clips, at the template's sample rate."));
-                    }
+                    // Always present, so filling in or clearing the template changes its words and a
+                    // screen reader says what the disabled controls mean.
+                    let what = crate::localization::text(if from_template {
+                        "The template's tracks, routing and settings, with no clips, at the template's sample rate."
+                    } else {
+                        "No template: a blank session, or the demo, at the sample rate chosen."
+                    });
+                    let said = ui.label(egui::RichText::new(what).color(Tokens::current().text_dim));
+                    ui.ctx().accesskit_node_builder(said.id, |node| {
+                        node.set_role(egui::accesskit::Role::Status);
+                        node.set_label(what);
+                        node.set_live(egui::accesskit::Live::Polite);
+                    });
                     if buttons(ui, "Create", enter) {
                         let params = if from_template {
                             json!({"name": name, "template": template.trim()})

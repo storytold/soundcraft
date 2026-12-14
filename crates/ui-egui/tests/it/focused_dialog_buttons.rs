@@ -343,8 +343,15 @@ fn file_new_starts_from_a_template_picked_by_keyboard() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
     menus::invoke_menu(&mut app, "session.new", "File > New...");
     let mut h = harness(app);
+    // A live region says what the rate and demo choices do, and changes when a template is picked.
+    let status = |h: &Harness<'_, SoundApp>, words: &str| {
+        let node = h.get_by_role_and_label(Role::Status, words);
+        assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&node).live(), egui::accesskit::Live::Polite);
+    };
+    status(&h, "No template: a blank session, or the demo, at the sample rate chosen.");
     enter_on(&mut h, "Browse…");
     assert!(matches!(&h.state().dialogs.open, Some(Dialog::NewSession { template, .. }) if *template == file.to_string_lossy()));
+    status(&h, "The template's tracks, routing and settings, with no clips, at the template's sample rate.");
     enter_on(&mut h, "Create");
     assert_eq!(h.state().dialogs.open_name(), None);
     let s = h.state().engine.session();
