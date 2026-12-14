@@ -810,6 +810,48 @@ fn relative_links_keep_offsets_clamp_and_stay_in_their_slot() {
     assert_eq!(track(&e, "B").mixer.inserts[1].as_ref().unwrap().params["gain"], 0.0, "insert B of B is not linked");
 }
 
+/// A save that replaced a preset in place and stopped halfway (the app quit mid-write) leaves the
+/// preset cut short, but opening it again puts the old preset back from the synced copy, and the
+/// next save goes through.
+#[cfg(unix)]
+#[test]
+fn an_interrupted_in_place_preset_save_is_recovered_when_it_is_opened() {
+    use std::io::Write as _;
+    let dir = std::env::temp_dir().join(format!("sc-attr-preset-crash-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("vox.json");
+    let path = file.to_string_lossy().into_owned();
+    let mut e = linked_pair(&["volume"]);
+    e.execute("track.group_attributes_save_preset", &json!({"path": path, "name": "Vox", "attributes": ["pan"]})).unwrap();
+    let saved = std::fs::read(&file).unwrap();
+
+    let quit_halfway = std::panic::catch_unwind(|| {
+        crate::io::write_in_place(&file, b"{\"format\": \"a preset that never lands\"}", |f, bytes| {
+            f.write_all(&bytes[..bytes.len() / 2])?;
+            panic!("the app quit during the save")
+        })
+    });
+    assert!(quit_halfway.is_err());
+    assert_ne!(std::fs::read(&file).unwrap(), saved, "the preset itself was left cut short");
+
+    let r = e.execute("track.group_attributes_load_preset", &json!({"path": path})).unwrap();
+    assert_eq!((r["name"].as_str(), &r["attributes"]), (Some("Vox"), &json!(["pan"])), "the old preset came back");
+    assert_eq!(std::fs::read(&file).unwrap(), saved);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the copy was removed once it was put back");
+
+    let _ = std::panic::catch_unwind(|| {
+        crate::io::write_in_place(&file, b"cut", |f, _| -> std::io::Result<()> {
+            f.write_all(b"cu")?;
+            panic!("quit again")
+        })
+    });
+    crate::io::write_in_place(&file, b"new", |f, bytes| f.write_all(bytes)).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), b"new", "a save after an interrupted one goes through");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Group attribute presets: what is saved loads back the same, from a list or from a group, and a
 /// file this build can't use is refused with the reason.
 #[test]

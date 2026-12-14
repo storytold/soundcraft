@@ -506,6 +506,8 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     // Any file the command could write over counts, even one the read root hides: the check then
     // can't read it, and it is kept.
     if !p.get("replace").and_then(Value::as_bool).unwrap_or(false) && crate::io::writable_entry_found(&path) {
+        // A save that stopped partway is put back first, so the preset checked is whole.
+        crate::io::recover_interrupted_save(&path)?;
         let held = crate::io::read_text(&path)
             .ok()
             .and_then(|text| serde_json::from_str::<Value>(&text).ok())
@@ -532,6 +534,8 @@ fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
 fn load_attribute_preset(_: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "track.group_attributes_load_preset";
     let path = str_param(p, "path").ok_or_else(|| bad(CMD, "`path` required"))?.to_string();
+    // A save that stopped partway, as when the app quit mid-write, left the old preset beside it.
+    crate::io::recover_interrupted_save(&path)?;
     let text = crate::io::read_text(&path)?;
     let v: Value = serde_json::from_str(&text).map_err(|err| crate::EngineError::Io(format!("{path}: {err}")))?;
     if v.get("format").and_then(Value::as_str) != Some(ATTRIBUTE_PRESET_FORMAT) {

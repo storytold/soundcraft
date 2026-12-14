@@ -1239,12 +1239,16 @@ fn keep_access_rules(_file: &std::fs::File, _old: &Path, _same_group: bool) -> s
 }
 
 /// Writes `bytes` over `file` in place, so it stays the same file with every access rule it has.
-/// The old contents are first copied to a private file beside it. If the write fails they are
-/// written back and the copy removed; if even that fails, the copy is kept and the error names
-/// it. The file is locked while it is written, so two saves of it can't mix, and it ends at the
-/// last byte written. `write` puts the new bytes in the opened file.
+/// The old contents are first copied to a private file beside it, synced, and only then given the
+/// name [`saving_backup`]; the copy is removed once the new contents are synced. So whenever that
+/// name exists, it holds the whole old file, and the file itself may be cut short: if this process
+/// stops mid-write, the next open ([`recover_interrupted_save`]) or save puts the old contents
+/// back. If the write fails they are written back at once and the copy removed; if even that fails,
+/// the copy is kept and the error names it. The file is locked while it is written, so two saves
+/// of it can't mix, and it ends at the last byte written. `write` puts the new bytes in the opened
+/// file.
 #[cfg(all(unix, any(test, not(target_os = "linux"))))]
-fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
+pub(crate) fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, &[u8]) -> std::io::Result<()>) -> Result<()> {
     use std::io::{Read as _, Seek as _, Write as _};
     use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
     let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
@@ -1268,26 +1272,35 @@ fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, 
     if let Err(std::fs::TryLockError::WouldBlock) = target.try_lock() {
         return Err(failed(&"another save of this file is still running"));
     }
+    // A save that stopped partway left the old contents beside the file: they go back first, so
+    // the copy made below is of a whole file.
+    restore_saving_backup(&mut target, file)?;
+    target.rewind().map_err(|err| failed(&err))?;
     let mut old = Vec::new();
     target.read_to_end(&mut old).map_err(|err| failed(&err))?;
-    let mut backup = None;
+    let backup = saving_backup(file);
+    crate::file_access::check_write(&backup).map_err(EngineError::Io)?;
+    let dir = file.parent().unwrap_or(Path::new(""));
+    let mut copied = false;
     for name in temp_names(file) {
         crate::file_access::check_write(&name).map_err(EngineError::Io)?;
         match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&name) {
             Ok(mut copy) => {
-                if let Err(err) = copy.write_all(&old).and_then(|()| copy.sync_all()) {
-                    let _ = std::fs::remove_file(&name);
-                    return Err(failed(&err));
-                }
-                backup = Some(name);
+                // The copy only takes the name a reopen looks for once it is whole and synced; a
+                // link never replaces an entry already there.
+                let kept = copy.write_all(&old).and_then(|()| copy.sync_all()).and_then(|()| std::fs::hard_link(&name, &backup));
+                let _ = std::fs::remove_file(&name);
+                kept.map_err(|err| failed(&err))?;
+                copied = true;
                 break;
             }
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(failed(&err)),
         }
     }
-    let Some(backup) = backup else { return Err(failed(&"no free name to keep the old file under")) };
-    let dir = file.parent().unwrap_or(Path::new(""));
+    if !copied {
+        return Err(failed(&"no free name to keep the old file under"));
+    }
     sync_dir(dir);
     let drop_backup = |result: Result<()>| {
         let _ = std::fs::remove_file(&backup);
@@ -1310,6 +1323,79 @@ fn write_in_place(file: &Path, bytes: &[u8], write: impl Fn(&mut std::fs::File, 
         Ok(()) => drop_backup(Err(failed(&err))),
         Err(lost) => Err(failed(&format!("{err}; putting the old contents back failed too ({lost}), so they are kept in {}", backup.display()))),
     }
+}
+
+/// The name [`write_in_place`] keeps a whole, synced copy of a file's old contents under while it
+/// writes the file. It exists only while a save runs, or after one stopped partway.
+#[cfg(unix)]
+fn saving_backup(file: &Path) -> PathBuf {
+    let mut name = file.as_os_str().to_os_string();
+    name.push(".old-while-saving");
+    PathBuf::from(name)
+}
+
+/// Puts back a file that a save replacing it in place ([`write_in_place`]) stopped writing
+/// partway, as when the app quit mid-save: the synced copy of its old contents is written back and
+/// removed. A file with no such copy beside it is left alone, as is one a save is still writing.
+/// Reading a file such a save may have written starts here.
+#[cfg(unix)]
+pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
+    let file = path.as_ref();
+    if std::fs::symlink_metadata(saving_backup(file)).is_err() {
+        return Ok(());
+    }
+    crate::file_access::check_write(file).map_err(EngineError::Io)?;
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", file.display()));
+    let mut target = std::fs::OpenOptions::new().read(true).write(true).open(file).map_err(|err| failed(&err))?;
+    // The same checks as a save: only this one regular file is written back.
+    let m = target.metadata().map_err(|err| failed(&err))?;
+    if !m.is_file() || std::os::unix::fs::MetadataExt::nlink(&m) > 1 {
+        return Err(failed(&"not a single regular file, so the copy an interrupted save kept is not put back"));
+    }
+    match target.try_lock() {
+        Ok(()) => restore_saving_backup(&mut target, file),
+        // The save that made the copy is still running and removes it itself.
+        Err(std::fs::TryLockError::WouldBlock) => Ok(()),
+        Err(std::fs::TryLockError::Error(err)) => Err(failed(&err)),
+    }
+}
+
+/// No save on these systems writes a file in place, so there is nothing to put back.
+#[cfg(not(unix))]
+pub(crate) fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
+    Ok(())
+}
+
+/// With `target`, the opened `file`, locked: if a [`saving_backup`] is beside it, writes its
+/// contents back over the file, syncs it and removes the copy.
+#[cfg(unix)]
+fn restore_saving_backup(target: &mut std::fs::File, file: &Path) -> Result<()> {
+    use std::io::{Seek as _, Write as _};
+    let backup = saving_backup(file);
+    let failed = |err: &dyn std::fmt::Display| EngineError::Io(format!("{}: {err}", backup.display()));
+    let held = match std::fs::symlink_metadata(&backup) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(failed(&err)),
+    };
+    // Only a plain file this save made is trusted, never a link planted under its name.
+    if !held.is_file() || std::os::unix::fs::MetadataExt::nlink(&held) > 1 {
+        return Err(failed(&"left by an interrupted save, but not a single regular file; move it away to save again"));
+    }
+    crate::file_access::check_read(&backup).map_err(EngineError::Io)?;
+    let old = std::fs::read(&backup).map_err(|err| failed(&err))?;
+    let restored = (|| {
+        target.set_len(0)?;
+        target.rewind()?;
+        target.write_all(&old)?;
+        target.sync_all()
+    })();
+    restored.map_err(|err| {
+        EngineError::Io(format!("{}: putting back the contents an interrupted save kept in {} failed: {err}", file.display(), backup.display()))
+    })?;
+    std::fs::remove_file(&backup).map_err(|err| failed(&err))?;
+    sync_dir(file.parent().unwrap_or(Path::new("")));
+    Ok(())
 }
 
 /// The names [`write_file_replacing`] tries, in order, for the file it writes beside `file`.
