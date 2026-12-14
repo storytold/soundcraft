@@ -2,7 +2,7 @@
 //! the media folder or the Media Folders, checks that it is the recording the AAF means, and keeps
 //! the edits of one it can't find, which come online when the Media Folders are searched later.
 use super::bad;
-use crate::io::managed::{self, Finder};
+use crate::io::managed::Finder;
 use crate::{Engine, Result};
 use soundcraft_interchange::{Media, Plan};
 use soundcraft_model::{MediaIdentity, Source, SourceAudio};
@@ -19,7 +19,7 @@ pub(super) struct Located {
 /// Says where each MXF recording of `plan` is to be looked for, and which aren't found now. Preview
 /// can hash competing copies but never decodes them. Import checks them again.
 pub(super) fn locate(engine: &Engine, plan: &mut Plan, media_dir: &str) -> Result<Located> {
-    let mut finder = Finder::for_import(engine);
+    let mut finder = Finder::for_import(engine, Path::new(media_dir));
     let mut found = Located { linked: 0, offline: Vec::new() };
     for media in &mut plan.sources {
         let Some(identity) = media.file_reference.clone() else { continue };
@@ -81,17 +81,14 @@ pub(super) fn load(finder: &mut Finder, src: &mut Source, rate: u32) -> Option<A
 fn find(finder: &mut Finder, src: &Source, rate: u32) -> Result<(PathBuf, [u8; 32], Arc<SourceAudio>)> {
     let identity = src.media_identity.as_ref().ok_or_else(|| bad("not a recording"))?;
     let path = PathBuf::from(&src.path);
-    // The plan has already established one mono channel at the session rate.
-    // Demand exactly that many frames before decoding or building an overview.
-    let read = |path: &Path, digest| managed::load(path, Some(identity), digest, rate, false, Some(src.frames));
-    match read(&path, None) {
+    match finder.load_aaf(src, &path, None, rate) {
         Ok(direct) => {
             finder.agrees(identity, &path, direct.digest)?;
             Ok((path, direct.digest, direct.audio))
         }
         Err(why) if !finder.enabled() => Err(why),
         Err(why) => {
-            let found = finder.find(identity, None).and_then(|(path, digest)| Ok((read(&path, Some(digest))?, path)));
+            let found = finder.find(identity, None).and_then(|(path, digest)| Ok((finder.load_aaf(src, &path, Some(digest), rate)?, path)));
             let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
             Ok((path, loaded.digest, loaded.audio))
         }

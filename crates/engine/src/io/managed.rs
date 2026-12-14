@@ -2,9 +2,8 @@
 //! (a Broadcast Wave or MXF file-package UMID), so a recording moved between drives is found
 //! again and a different file at its old path is not taken for it.
 //!
-//! The folders belong to this computer ([`Settings`]), never to a session. Only
-//! [`Refresh`] searches them: opening a session looks identified audio up in what the last search
-//! found, and only when it isn't where the session saved it.
+//! The folders belong to this computer ([`Settings`]), never to a session. A refresh or an
+//! unverified MXF lookup searches them. Saved digests can use the last scan.
 
 mod verified;
 use std::collections::HashMap;
@@ -104,19 +103,62 @@ pub(crate) struct Finder {
     settings: Settings,
     index: Option<PathBuf>,
     catalog: Option<std::result::Result<Catalog, String>>,
+    scanned: bool,
+    import_root: Option<PathBuf>,
 }
 
 impl Finder {
     pub(crate) fn new(e: &Engine) -> Self {
-        let mut finder = Self::for_import(e);
+        let mut finder = Self::base(e);
         finder.settings.enabled &= !e.defer_catalog;
         finder
     }
 
     /// During AAF import there is no trusted digest yet. Check for conflicting copies
     /// before accepting the first one, even in hosts that defer session-open searches.
-    pub(crate) fn for_import(e: &Engine) -> Self {
-        Self { settings: e.media_catalog.clone(), index: e.catalog_index.clone(), catalog: None }
+    pub(crate) fn for_import(e: &Engine, media_dir: &Path) -> Self {
+        Self { import_root: super::canonical_path(media_dir).ok(), ..Self::base(e) }
+    }
+
+    fn base(e: &Engine) -> Self {
+        Self { settings: e.media_catalog.clone(), index: e.catalog_index.clone(), catalog: None, scanned: false, import_root: None }
+    }
+
+    /// Check the selected folder on the opened file, then keep that handle.
+    fn open_candidate(&self, path: &Path) -> Result<super::RegularFile> {
+        file_access::check_read(path).map_err(error)?;
+        let file = super::open_regular(path)?;
+        self.check_opened(path, &file)?;
+        Ok(file)
+    }
+
+    fn check_opened(&self, path: &Path, file: &super::RegularFile) -> Result<()> {
+        use same_file::Handle;
+        let resolved = super::canonical_path(path)?;
+        file_access::check_read(&resolved).map_err(error)?;
+        let direct = self.import_root.as_deref().is_some_and(|root| resolved.parent() == Some(root));
+        if !direct && !self.settings.holds(&resolved) {
+            return Err(error(format!("{}: outside the selected folders", path.display())));
+        }
+        let opened = Handle::from_file(file.try_clone().map_err(error)?).map_err(error)?;
+        if opened != Handle::from_file(super::open_regular(&resolved)?).map_err(error)? {
+            return Err(error(format!("{}: changed while opening", path.display())));
+        }
+        Ok(())
+    }
+
+    /// AAF preflight charged the declared source length. Verify it before
+    /// allocating a decoded buffer or building a streamed waveform overview.
+    pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
+        let file = self.open_candidate(path)?;
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, false, Some(src.frames))?;
+        check_source(src, path, rate, loaded)
+    }
+
+    pub(crate) fn load_candidate(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
+        let file = self.open_candidate(path)?;
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, whole, None)?;
+        check_source(src, path, rate, loaded)
     }
 
     pub(crate) fn enabled(&self) -> bool {
@@ -126,20 +168,55 @@ impl Finder {
     /// A verified copy of the recording, and its digest. With `expected`, only those exact bytes
     /// count; without it, every copy must hold the same bytes.
     pub(crate) fn find(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
-        choose(self.candidates(identity)?, &self.settings, expected)
+        choose(self.candidates(identity, expected.is_none() && matches!(identity, MediaIdentity::Mxf { .. }))?, &self.settings, expected)
+    }
+
+    /// A rejected AAF hint survives in the session path, even outside the catalog.
+    /// It can veto a substitution, never supply playback outside the Media Folders.
+    /// A hint refused by the host path resolver is absent. Never open its raw text.
+    pub(crate) fn find_saved(&mut self, identity: &MediaIdentity, expected: Option<[u8; 32]>, saved: Option<&Path>) -> Result<(PathBuf, [u8; 32])> {
+        let (path, digest) = self.find(identity, expected)?;
+        if expected.is_none()
+            && let MediaIdentity::Mxf { file_package_umid, .. } = identity
+            && let Some(saved) = saved
+            && path != saved
+        {
+            file_access::check_read(saved).map_err(error)?;
+            if saved.try_exists().map_err(error)? {
+                let parent = saved.parent().ok_or_else(|| error("missing MXF folder"))?;
+                let hint = Self {
+                    settings: Settings::default(),
+                    index: None,
+                    catalog: None,
+                    scanned: false,
+                    import_root: Some(super::canonical_path(parent)?),
+                };
+                let file = hint.open_candidate(saved)?;
+                let mxf = mxf::open(&file).map_err(error)?;
+                if mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).is_some() && file_digest(file)? != digest {
+                    return Err(error(format!(
+                        "conflict: {} and {} have the same recording ID and different audio",
+                        saved.display(),
+                        path.display()
+                    )));
+                }
+            }
+        }
+        Ok((path, digest))
     }
 
     /// Where the recording is now: at `path`, or in the Media Folders. No audio is decoded.
     pub(crate) fn peek(&mut self, identity: &MediaIdentity, path: &Path) -> Result<PathBuf> {
-        let there = file_access::check_read(path).map_err(error).and_then(|()| Catalog::identify(path).map_err(error));
+        let there = self.open_candidate(path).and_then(|file| {
+            let MediaIdentity::Mxf { file_package_umid, .. } = identity else { return Err(error("not an MXF recording")) };
+            let mxf = mxf::open(&file).map_err(error)?;
+            mxf.op_atom_track_by_package(file_package_umid, TrackKind::Sound).ok_or_else(|| error("wrong MXF package"))?;
+            Ok(file)
+        });
         match there {
-            Ok(Some((id, info))) if id == key(identity) && info.kind == MediaKind::Audio => {
+            Ok(file) => {
                 // Only hash the hint when there are catalog entries to compare.
-                self.check_copies(identity, path, || {
-                    let mut hash = blake3::Hasher::new();
-                    hash.update_reader(super::open_regular(path)?).map_err(error)?;
-                    Ok(*hash.finalize().as_bytes())
-                })?;
+                self.check_copies(identity, path, || file_digest(file))?;
                 Ok(path.to_owned())
             }
             _ if self.enabled() => self.find(identity, None).map(|(path, _)| path),
@@ -157,7 +234,7 @@ impl Finder {
         if !self.enabled() {
             return Ok(());
         }
-        let candidates = self.candidates(identity)?;
+        let candidates = self.candidates(identity, true)?;
         if candidates.is_empty() {
             return Ok(());
         }
@@ -170,25 +247,39 @@ impl Finder {
     }
 
     /// The audio files of the recording in the Media Folders.
-    fn candidates(&mut self, identity: &MediaIdentity) -> Result<Vec<Candidate>> {
-        let (settings, index) = (&self.settings, self.index.as_deref());
-        let catalog = self.catalog.get_or_insert_with(|| {
+    fn candidates(&mut self, identity: &MediaIdentity, unverified: bool) -> Result<Vec<Candidate>> {
+        // A saved digest needs only a lookup. Refresh once before trusting new bytes.
+        if self.catalog.is_none() || (unverified && !self.scanned) {
             let open = || -> Result<Catalog> {
-                let (mut catalog, kept) = open_catalog(index)?;
-                if !kept {
-                    settings.validate()?;
-                    catalog.scan(&settings.folders, ScanMode::Incremental, || false).map_err(error)?;
+                let (mut catalog, kept) = open_catalog(self.index.as_deref())?;
+                if !kept || unverified {
+                    self.settings.validate()?;
+                    catalog.scan(&self.settings.folders, ScanMode::Incremental, || false).map_err(error)?;
                 }
                 Ok(catalog)
             };
-            open().map_err(|err| err.to_string())
-        });
+            self.catalog = Some(open().map_err(|err| err.to_string()));
+            self.scanned = unverified || self.index.is_none() || file_access::current().is_some();
+        }
+        let catalog = self.catalog.as_ref().ok_or_else(|| error("media catalog unavailable"))?;
         let catalog = catalog.as_ref().map_err(|err| error(format!("the media catalog can't be read: {err}")))?;
         let candidates = catalog.lookup(key(identity)).map_err(error)?.candidates;
         // A folder removed since the last search is out of it at once.
         let listed = |root: &Path| self.settings.folders.iter().any(|f| f.components().eq(root.components()));
-        Ok(candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio).collect())
+        let candidates: Vec<_> = candidates.into_iter().filter(|c| listed(&c.root) && c.media.kind == MediaKind::Audio).collect();
+        if unverified && let Some(copy) = candidates.iter().find(|c| matches!(c.availability, Availability::Stale | Availability::Unavailable(_))) {
+            return Err(error(format!("conflict: {} could not be verified. Scan the Media Folders again", copy.path.display())));
+        }
+        Ok(candidates)
     }
+}
+
+fn file_digest(mut file: super::RegularFile) -> Result<[u8; 32]> {
+    // Positional reads on Windows can move the file cursor.
+    std::io::Seek::rewind(&mut file).map_err(error)?;
+    let mut hash = blake3::Hasher::new();
+    hash.update_reader(file).map_err(error)?;
+    Ok(*hash.finalize().as_bytes())
 }
 
 fn choose(found: Vec<Candidate>, settings: &Settings, expected: Option<[u8; 32]>) -> Result<(PathBuf, [u8; 32])> {
@@ -246,7 +337,13 @@ pub(crate) fn linked_cost(frames: u64) -> Option<u64> {
 
 /// Verify and decode from one handle. A linked file always has a digest after import,
 /// even when there is no embedded identity to check or look up in the catalog.
-pub(crate) fn load(
+pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
+    file_access::check_read(path).map_err(error)?;
+    load_open(super::open_regular(path)?, path, identity, expected, rate, whole, None)
+}
+
+fn load_open(
+    file: super::RegularFile,
     path: &Path,
     identity: Option<&MediaIdentity>,
     expected: Option<[u8; 32]>,
@@ -255,8 +352,7 @@ pub(crate) fn load(
     aaf_frames: Option<u64>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
-    file_access::check_read(path).map_err(error)?;
-    let (verified, digest) = verified::Verified::new(super::open_regular(path)?).map_err(|e| fail(&e))?;
+    let (verified, digest) = verified::Verified::new(file).map_err(|e| fail(&e))?;
     if expected.is_some_and(|d| d != digest) {
         return Err(fail(&"its audio changed since the session was saved"));
     }
@@ -344,7 +440,11 @@ pub(crate) fn load(
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the
 /// one the session used.
 pub(crate) fn load_source(src: &Source, path: &Path, rate: u32, whole: bool) -> Result<Loaded> {
-    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, whole, None)?;
+    let loaded = load(path, src.media_identity.as_ref(), src.reference.digest, rate, whole)?;
+    check_source(src, path, rate, loaded)
+}
+
+fn check_source(src: &Source, path: &Path, rate: u32, loaded: Loaded) -> Result<Loaded> {
     let same_length = src.sample_rate != rate || soundcraft_mix::source_frames(&loaded.audio) as u64 == src.frames;
     if !same_length || loaded.audio.buffer.num_channels() != src.channels {
         return Err(error(format!("{}: its length or channels differ from the session's", path.display())));
@@ -364,6 +464,7 @@ pub struct MediaFile {
 /// nothing and reads whole files: an app runs it off the UI thread and gives the result to
 /// [`Refreshed::apply`].
 pub struct Refresh {
+    session_path: Option<PathBuf>,
     settings: Settings,
     index: Option<PathBuf>,
     rate: u32,
@@ -400,6 +501,7 @@ impl Refresh {
             .filter_map(|t| t.instrument.as_ref()?.sample)
             .collect();
         Ok(Self {
+            session_path: e.path.as_deref().map(PathBuf::from),
             settings: e.media_catalog.clone(),
             index: e.catalog_index.clone(),
             rate: s.sample_rate.hz(),
@@ -420,7 +522,7 @@ impl Refresh {
         let report = catalog.scan(&self.settings.folders, ScanMode::Incremental, &mut cancelled).map_err(error)?;
         let files = catalog.inventory().map_err(error)?;
         let files = files.into_iter().map(|(_, path, m)| MediaFile { path, audio: m.kind == MediaKind::Audio, codec: m.codec }).collect();
-        let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)) };
+        let mut finder = Finder { settings: self.settings, index: self.index, catalog: Some(Ok(catalog)), scanned: true, import_root: None };
         let mut found = Vec::new();
         let mut cache = HashMap::new();
         for src in self.missing {
@@ -428,19 +530,32 @@ impl Refresh {
                 return Err(error(craft_media_catalog::Error::Cancelled));
             }
             let Some(identity) = &src.media_identity else { continue };
-            // The lookup and decode depend on the package and observed track, not the source id or old path.
+            // The lookup and decode depend on the package and observed track, and unverified MXFs also depend on the original AAF hint.
             let recording = match identity {
                 MediaIdentity::BroadcastWave(id) => (Some(id.identifier), id.source_pack, None),
                 MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. } => (None, *file_package_umid, *mxf_track_id),
             };
             let whole = self.samples.contains(&src.id);
-            let key = (recording, src.reference.digest, src.sample_rate, src.frames, src.channels, whole);
+            let unverified_mxf = src.reference.digest.is_none() && matches!(identity, MediaIdentity::Mxf { .. });
+            let hint = unverified_mxf.then(|| src.path.clone());
+            let key = (recording, hint, src.reference.digest, src.sample_rate, src.frames, src.channels, whole);
             let loaded = cache
                 .entry(key)
                 .or_insert_with(|| {
+                    // Resolve saved hints just like session open, including absolute paths.
+                    let saved = if unverified_mxf {
+                        match self.session_path.as_deref() {
+                            Some(session) => super::stored_path(&src.path, session).ok(),
+                            None => craft_docpath::resolve_absolute(&src.path, None).ok(),
+                        }
+                    } else {
+                        None
+                    };
                     finder
-                        .find(identity, src.reference.digest)
-                        .and_then(|(path, _)| load_source(&src, &path, self.rate, whole).map(|l| (path, l.digest, l.audio)))
+                        .find_saved(identity, src.reference.digest, saved.as_deref())
+                        .and_then(|(path, digest)| {
+                            finder.load_candidate(&src, &path, Some(digest), self.rate, whole).map(|l| (path, l.digest, l.audio))
+                        })
                         .map_err(|err| err.to_string())
                 })
                 .clone();
@@ -470,6 +585,7 @@ impl Refreshed {
                         && !s.pool.contains(now.id)
                         && now.media_identity == src.media_identity
                         && now.reference.digest == src.reference.digest
+                        && (src.reference.digest.is_some() || now.path == src.path)
                         && (now.sample_rate, now.frames, now.channels) == (src.sample_rate, src.frames, src.channels)
                 })
                 .map(|(_, loaded)| *loaded)
@@ -506,5 +622,69 @@ impl Refreshed {
     /// The result of `media.refresh`.
     pub fn report(&self, online: &[SourceId]) -> Value {
         json!({"files": self.files, "rejected": self.rejected, "offline_folders": self.offline, "brought_online": online})
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
+
+    #[test]
+    fn opened_file_must_match_the_selected_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("inside");
+        std::fs::write(&path, b"selected").unwrap();
+        let other = tempfile::NamedTempFile::new().unwrap();
+        let finder = Finder::for_import(&Engine::default(), dir.path());
+        assert!(finder.open_candidate(&path).is_ok());
+        assert!(finder.check_opened(&path, other.as_file()).is_err());
+    }
+
+    #[test]
+    fn linked_cost_switches_with_the_mxf_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threshold.mxf");
+        let ids = PackageIds::from_seed("threshold", "Dialogue");
+        let opts = OpAtomPcm { sample_rate: 48_000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
+        let threshold = super::super::session::stream_min_samples();
+        for frames in [threshold - 1, threshold, threshold + 1] {
+            std::fs::write(&path, write_opatom_pcm(&opts, &vec![10_000; frames as usize]).unwrap()).unwrap();
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled":true,"folders":[dir.path()]})).unwrap();
+            e.execute("file.import_audio", &json!({"path":path,"link":true})).unwrap();
+            let src = e.session().sources.last().unwrap();
+            let finder = Finder::for_import(&e, dir.path());
+            let loaded = finder.load_aaf(src, &path, None, 48_000).unwrap();
+            assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
+            assert_eq!(linked_cost(frames).unwrap() < frames, frames >= threshold);
+        }
+    }
+
+    #[test]
+    fn changed_audio_after_catalog_selection_is_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("dialogue.mxf");
+        let ids = PackageIds::from_seed("take", "Dialogue");
+        let opts = OpAtomPcm { sample_rate: 48_000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
+        let write = |level| std::fs::write(&path, write_opatom_pcm(&opts, &[level; 4096]).unwrap()).unwrap();
+        write(100_000);
+        let mut e = Engine::default();
+        e.execute("media.configure", &json!({"enabled":true,"folders":[dir.path()]})).unwrap();
+        e.execute("file.import_audio", &json!({"path":path,"link":true})).unwrap();
+        let mut src = e.session().sources.last().unwrap().clone();
+        src.reference.digest = None;
+        let mut finder = Finder::for_import(&e, dir.path());
+        let copy = dir.path().join("copy.mxf");
+        std::fs::copy(&path, &copy).unwrap();
+        let (selected, digest) = finder.find(src.media_identity.as_ref().unwrap(), None).unwrap();
+        let identity = src.media_identity.as_ref().unwrap();
+        finder.agrees(identity, &copy, digest).unwrap();
+        std::fs::write(&selected, write_opatom_pcm(&opts, &[-100_000; 4096]).unwrap()).unwrap();
+        let direct = if selected.ends_with("copy.mxf") { &path } else { &copy };
+        assert!(finder.agrees(identity, direct, digest).is_err());
+        assert!(finder.find(identity, None).is_err());
+        let err = finder.load_candidate(&src, &selected, Some(digest), 48_000, false).err().unwrap();
+        assert!(err.to_string().contains("audio changed"), "{err}");
     }
 }
