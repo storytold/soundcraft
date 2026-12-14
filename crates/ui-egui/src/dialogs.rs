@@ -1931,6 +1931,10 @@ mod tests {
         app.engine.locked_takes = LockedTakes::default();
         assert!(soundcraft_engine::io::add_recording(&mut app.engine, 12_000, vec![(t, later_take)], None).is_empty());
         let later = app.engine.locked_takes.held.clone();
+        assert!(
+            later.len() == 1 && later[0].file.as_deref().is_some_and(|f| f.ends_with("Take_02.wav")),
+            "the later pass holds its own take: {later:?}"
+        );
         dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
         assert!(app.dialogs.open.is_none(), "the question closes");
         assert_eq!(clips(&app), before, "Place never placed the later take");
