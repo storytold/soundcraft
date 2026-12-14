@@ -138,8 +138,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
         // on it too (Space must not also press a focused button). A key no shortcut uses stays
         // with the control, and so does the focus, so a following Enter still presses the focused
-        // button rather than the window's default one.
-        if ran && focused {
+        // button rather than the window's default one. A held Space's auto-repeats run nothing,
+        // but the key is play/stop's, so they stay away from the control too: no space typed into
+        // a value box, no repeated press of a focused button.
+        let held_play = repeat && key == Key::Space && !mods.command && !mods.alt;
+        if (ran || held_play) && focused {
             take_key(ctx, key, mods);
         }
     }

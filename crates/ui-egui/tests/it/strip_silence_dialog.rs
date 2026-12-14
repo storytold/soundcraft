@@ -478,6 +478,30 @@ fn space_in_a_strip_silence_value_box_plays_without_typing_a_space() {
     assert_eq!(value(&h), typed, "no space was typed into the box");
 }
 
+/// Holding Space in a value box: an auto-repeat runs no shortcut (play/stop toggles once, on the
+/// first press), and the space each repeat types stays out of the box too.
+#[test]
+fn a_repeated_space_in_a_strip_silence_value_box_types_no_space() {
+    let (mut h, ..) = strip_silence_dialog();
+    let value = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::SpinButton, "Threshold dB").accesskit_node().value().map(|v| v.to_string());
+    h.get_by_role_and_label(Role::SpinButton, "Threshold dB").click();
+    h.run_steps(2);
+    assert!(h.ctx.text_edit_focused(), "the value box is being edited");
+    let typed = value(&h);
+    let playing = h.state().engine.transport.playing;
+    // egui marks a press as a repeat only while the key is already held, so press Space first and
+    // keep it down. Each press comes with the space it types in the same pass, as from a keyboard.
+    for repeat in [false, true, true] {
+        let events = &mut h.input_mut().events;
+        events.push(Event::Key { key: Key::Space, physical_key: None, pressed: true, repeat, modifiers: Modifiers::NONE });
+        events.push(Event::Text(" ".into()));
+        h.run_steps(1);
+    }
+    h.run_steps(1);
+    assert_ne!(h.state().engine.transport.playing, playing, "the first press ran play/stop, and the repeats didn't undo it");
+    assert_eq!(value(&h), typed, "no space was typed into the box");
+}
+
 /// While a value box is being edited, only its own chords (copy, cut, paste, select all, undo,
 /// redo) stay with it: Ctrl+Tab still moves the edit cursor back to the previous clip boundary.
 #[test]
