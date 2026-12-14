@@ -131,17 +131,19 @@ impl LockedTakes {
     /// `after`'s next id is moved past it, so the take stays placeable with its own audio and no
     /// later file takes its id. When `after` has another file under that id (a step on the Redo
     /// list, which a pass of held takes leaves, made it before the pass), the take's file is put
-    /// back under a new id and the take's clips follow it. The takes whose track went are already
-    /// let go.
+    /// back under a new id and the take's clips follow it. So it is when `after` names the same file
+    /// under that id with other audio: an undone take whose file left the folder, so the held take
+    /// was written under its name. The takes whose track went are already let go.
     pub(crate) fn keep_files(&mut self, before: &Session, after: &mut std::sync::Arc<Session>) {
         // (the id in `before`, the id in `after`) of each file put back.
         let mut moved: Vec<(SourceId, SourceId)> = Vec::new();
         for h in &mut self.held {
             let (Some(id), Some(path)) = (h.clip.source(), h.file.as_deref()) else { continue };
-            if names_file(after, id, path) {
+            let held = names_file(before, id, path);
+            if names_file(after, id, path) && !(held && other_audio(before, after, id)) {
                 continue;
             }
-            let Some(src) = before.source(id).filter(|_| names_file(before, id, path)) else { continue };
+            let Some(src) = before.source(id).filter(|_| held) else { continue };
             let to = match moved.iter().find(|m| m.0 == id) {
                 Some(m) => m.1,
                 None => {
@@ -197,6 +199,15 @@ fn file_at(s: &Session, path: &str) -> PathBuf {
 /// the session names it.
 fn is_file(s: &Session, path: &str, file: &str) -> bool {
     path == file || super::same_path(&file_at(s, path), Path::new(file))
+}
+
+/// Whether source `id` has other audio in `after` than in `before`: another recording under the same
+/// name, not the one held.
+fn other_audio(before: &Session, after: &Session, id: SourceId) -> bool {
+    match (before.pool.get(id), after.pool.get(id)) {
+        (Some(a), Some(b)) => !std::sync::Arc::ptr_eq(a, b),
+        _ => false,
+    }
 }
 
 /// Whether source `id` of `s` names `file`.

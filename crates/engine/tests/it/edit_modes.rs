@@ -914,6 +914,41 @@ fn a_held_take_keeps_its_own_file_when_redo_brings_back_another_of_its_id() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Redo can bring back another recording under the held take's id and path: an undone take whose file left the
+/// folder, so the next take was written under its name. The held take keeps its own audio: its file is put back
+/// under a new id and Place Held Takes places the samples it recorded.
+#[test]
+fn a_held_take_keeps_its_own_audio_when_redo_brings_back_another_recording_at_its_path() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-same-path-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Take_01.wav");
+    let wav = |v: f32| {
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![v; 24_000]] };
+        craft_audio::encode(&buf, &craft_audio::EncodeOptions::default()).unwrap()
+    };
+    std::fs::write(&path, wav(0.25)).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    let t2 = new_track(&mut e);
+    assert_eq!(soundcraft_engine::io::add_recording(&mut e, 0, vec![(t2, path.clone())], None).len(), 1, "the first take is placed");
+    let first = e.session().sources.iter().find(|s| s.name == "Take_01").map(|s| s.id).unwrap();
+    assert!(e.undo(), "undo the first take");
+    // The first take's file leaves the folder, and the next take is written under its name.
+    std::fs::write(&path, wav(0.5)).unwrap();
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, path.clone())], None).is_empty(), "the take is held");
+    let held = e.session().sources.iter().find(|s| s.name == "Take_01").map(|s| s.id).unwrap();
+    assert_eq!(held, first, "the held take's file got the id the undone take had");
+    assert!(e.redo(), "the Redo list is still there");
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
+    let (src, samples) = placed_take(&e, t);
+    assert_ne!(src, first, "the held take's file is under an id of its own");
+    assert!(samples.iter().all(|v| (v - 0.5).abs() < 1e-3), "the take plays the samples it recorded");
+    let first_clip = e.session().track(t2).unwrap().clips().iter().find_map(Clip::source);
+    assert_eq!(first_clip, Some(first), "the first take is back as it was");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Undo of a pass that placed one take and held another takes the placed take away but keeps the held one with its
 /// file: a file imported afterwards gets an id of its own, and Place Held Takes places the take's own audio, not the
 /// imported file's.
