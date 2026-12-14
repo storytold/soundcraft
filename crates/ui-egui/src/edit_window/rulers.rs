@@ -266,7 +266,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     ));
                     painter.text(pos2(x + 8.0, row.center().y), Align2::LEFT_CENTER, &m.name, bold(11.0), t.marker_text);
                 }
-                // Click on the marker ruler: recall a marker; double-click renames it, or adds one.
+                // Click on the marker ruler: recall a marker; double-click edits it, or opens a new one there.
                 let resp = ui.interact(row, ui.scope_id().with(("marker_ruler", lane)), Sense::click());
                 if let Some(p) = resp.interact_pointer_pos() {
                     let hit = s
@@ -276,10 +276,15 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                         .find(|m| (x_of(&s, tl, m.start) - p.x).abs() < 8.0);
                     if resp.double_clicked() {
                         match hit {
-                            Some(m) => app.dialogs.open_rename_marker(m.id, &m.name),
-                            None => {
-                                let _ = app.run("markers.add", json!({"at": sample_at(&s, tl, p.x).max(0), "ruler": lane}));
+                            Some(m) => {
+                                let _ = app.dialogs.open_edit_marker(&app.engine, m.id);
                             }
+                            None => app.dialogs.open_new_marker(
+                                &app.engine,
+                                soundcraft_model::MarkerKind::Marker,
+                                Some(sample_at(&s, tl, p.x).max(0)),
+                                lane,
+                            ),
                         }
                     } else if resp.clicked()
                         && let Some(m) = hit

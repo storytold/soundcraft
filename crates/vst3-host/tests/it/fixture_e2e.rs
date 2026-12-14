@@ -4,7 +4,7 @@
 
 use soundcraft_dsp::{Category, Taper, Unit};
 
-use crate::common::fixture_dir;
+use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
 fn id_of(name: &str) -> String {
     let found = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
@@ -391,4 +391,88 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     // The synth's controller has no view.
     let synth = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Synth")).unwrap();
     assert!(synth.editor_size().is_err());
+}
+
+fn block_of(p: &mut soundcraft_vst3_host::Vst3Plugin, sample: f32) -> f32 {
+    let mut io = vec![vec![sample; 64], vec![sample; 64]];
+    soundcraft_dsp::Plugin::process(p, &mut io, 64);
+    io[0][0]
+}
+
+fn block(p: &mut soundcraft_vst3_host::Vst3Plugin) -> f32 {
+    block_of(p, 1.0)
+}
+
+fn fixture_gain() -> soundcraft_vst3_host::Vst3Plugin {
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Gain")).unwrap();
+    soundcraft_dsp::Plugin::prepare(&mut p, 44_100.0, 256, 2);
+    p
+}
+
+#[test]
+fn reactivate_cycles_processing_and_activation_in_order_and_keeps_params() {
+    let mut p = fixture_gain();
+    soundcraft_dsp::Plugin::set_param(&mut p, "7", 1.5);
+    assert_eq!(block(&mut p), 1.5);
+    let before = take_fixture_calls();
+    assert!(before.contains(&"setProcessing(true)".to_string()), "the first block started processing: {before:?}");
+    p.reactivate().unwrap();
+    assert_eq!(
+        take_fixture_calls(),
+        ["setProcessing(false)", "setActive(false)", "setActive(true)", "setProcessing(true)"],
+        "processing was on, so the four calls, in this order and nothing else"
+    );
+    assert_eq!(soundcraft_dsp::Plugin::param(&p, "7"), Some(1.5), "parameters survive");
+    assert_eq!(block(&mut p), 1.5, "still processes afterwards");
+    p.reactivate().unwrap();
+}
+
+#[test]
+fn reactivate_right_after_prepare_never_stops_processing_that_never_started() {
+    let mut p = fixture_gain();
+    take_fixture_calls();
+    p.reactivate().unwrap();
+    assert_eq!(take_fixture_calls(), ["setActive(false)", "setActive(true)"], "no setProcessing before the first block");
+    block(&mut p);
+    assert_eq!(take_fixture_calls(), ["setProcessing(true)"], "the first block starts processing, as after prepare");
+}
+
+#[test]
+fn reactivate_sends_every_parameter_again_when_the_plugin_forgot_them() {
+    let mut p = fixture_gain();
+    soundcraft_dsp::Plugin::set_param(&mut p, "7", 1.5);
+    assert_eq!(block(&mut p), 1.5, "this block consumed the queued value");
+    set_fixture_activation_mode(false, true);
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 1.5, "the saved value was queued again after the plugin reset itself");
+    set_fixture_activation_mode(false, false);
+}
+
+#[test]
+fn reactivate_after_a_failed_activation_is_refused_without_calling_the_plugin() {
+    let mut p = fixture_gain();
+    block(&mut p);
+    take_fixture_calls();
+    set_fixture_activation_mode(true, false);
+    assert!(p.reactivate().is_err(), "the plugin refused setActive(true)");
+    assert_eq!(take_fixture_calls(), ["setProcessing(false)", "setActive(false)", "setActive(true)"]);
+    assert!(p.reactivate().is_err(), "an inactive plugin is not reactivated");
+    assert!(take_fixture_calls().is_empty(), "the retry did not send setProcessing(false) or anything else");
+    // Preparing again starts it afresh, and reactivation works again.
+    soundcraft_dsp::Plugin::prepare(&mut p, 44_100.0, 256, 2);
+    p.reactivate().unwrap();
+}
+
+#[test]
+fn reactivate_flushes_internal_state_while_state_survives_without_it() {
+    let mut p = fixture_gain();
+    set_fixture_echo_memory(true);
+    // Feed a 1.0 block so the fixture's internal memory holds 1.0.
+    block(&mut p);
+    assert_eq!(block_of(&mut p, 0.0), 1.0, "without reactivate, prior state leaks into silence");
+    // Prime the memory again, then reactivate and verify silence comes back clean.
+    block(&mut p);
+    p.reactivate().unwrap();
+    assert_eq!(block_of(&mut p, 0.0), 0.0, "reactivate clears the fixture's internal state");
+    set_fixture_echo_memory(false);
 }

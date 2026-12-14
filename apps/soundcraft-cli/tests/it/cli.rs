@@ -9,8 +9,8 @@ use serde_json::Value;
 
 fn bin() -> Command {
     let mut cmd = Command::new(crate::common::soundcraft_cli_binary());
-    // No settings folder: plain `mcp` serves the in-process engine whatever this machine's
-    // ArtCraft Launcher switch says.
+    // No settings folder: plain `mcp` serves the in-process engine whatever this machine's agent
+    // settings and ArtCraft Launcher switch say.
     cmd.env("SOUNDCRAFT_NO_PREFS", "1").env("SOUNDCRAFT_CONFIG_DIR", "");
     cmd
 }
@@ -279,6 +279,39 @@ fn plain_mcp_follows_the_launchers_switch() {
     assert!(success, "{stderr}");
     let folders: Value = serde_json::from_str(text(&replies[0])).unwrap();
     assert!(folders["write_folder"].as_str().is_some_and(|f| f.ends_with("elsewhere")), "rooted: {folders}");
+    let _ = std::fs::remove_dir_all(base);
+}
+
+/// Without the suite's `AI-MCP` flag, plain `mcp` follows SoundCraft's own consent: Let AI agents use this window
+/// on Preferences › AI Agents (`connectAgents`, off by default) lets agents into the open window,
+/// so with SoundCraft closed (set to say so) a call answers that it isn't running instead of
+/// working headless; with it off, the call works headless as `mcp` always did. A file without the
+/// setting is off too, whatever Control Port it names. With the flag the setting alone lets
+/// nothing in.
+#[test]
+fn plain_mcp_follows_the_apps_consent_without_the_flag() {
+    let base = tmpdir("consent");
+    let (settings, launcher) = (base.join("settings"), base.join("mcp"));
+    for dir in [&settings, &launcher] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let (settings_s, launcher_s) = (settings.to_str().unwrap(), launcher.to_str().unwrap());
+    let env = |flags: &'static str| [("SOUNDCRAFT_CONFIG_DIR", settings_s), ("CRAFT_FLAGS", flags), ("CRAFT_MCP_DIR", launcher_s)];
+    let save = |saved: Value| std::fs::write(settings.join("agents.json"), saved.to_string()).unwrap();
+    let call = [("inspect_session", serde_json::json!({}))];
+    let reached_for_the_window = |flags: &'static str| {
+        let (success, stderr, replies) = mcp_session_with(None, &env(flags), &[], &call);
+        assert!(success, "{stderr}");
+        replies[0]["result"]["isError"] == true && text(&replies[0]).contains("isn't running")
+    };
+
+    save(serde_json::json!({"whenAppClosed": "error"}));
+    assert!(!reached_for_the_window("-AI-MCP"), "off by default: headless");
+    save(serde_json::json!({"connectAgents": true, "controlPort": 0, "whenAppClosed": "error"}));
+    assert!(reached_for_the_window("-AI-MCP"), "Let AI agents use this window lets agents in without the flag, on any port");
+    assert!(!reached_for_the_window("AI-MCP"), "with the flag only the launcher's switch lets agents in");
+    save(serde_json::json!({"controlPort": 47_391, "whenAppClosed": "error"}));
+    assert!(!reached_for_the_window("-AI-MCP"), "a saved Control Port without the setting lets nothing in");
     let _ = std::fs::remove_dir_all(base);
 }
 

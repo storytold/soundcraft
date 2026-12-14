@@ -9,20 +9,19 @@ input), and every command is reachable from:
 | Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
-| MCP | `soundcraft-cli mcp`: the open window while the ArtCraft Launcher lets agents in, otherwise headless ([mcp.md](mcp.md)) |
+| MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
+| MCP (headless, confined) | Your MCP client starts `soundcraft-cli mcp --automation-read-root DIR --automation-write-root DIR` (installed with `cargo install --path apps/soundcraft-cli --locked`, or the built binary's absolute path): headless, files confined to those folders ([mcp.md](mcp.md)) |
 | MCP (headless) | `soundcraft-cli mcp --headless [--demo]` |
 | MCP (bridged to `--control`, deprecated) | `soundcraft-cli mcp --connect <port>` |
 
 ## The agents channel
 
-While the ArtCraft Launcher's *Settings › AI agents* switch names SoundCraft, the window serves a
-second control channel for agents (the shared Craft agents server): loopback only, on the Control
-Port of *Preferences › AI Agents*, published in the settings folder as `agent-connection.json`. Each
-connection signs in first with the challenge handshake (`auth.challenge` with a client nonce; the
-window proves it holds the token in the settings folder, then the client sends its proof with
-`auth`); requests are limited to 1 MiB. The methods are the ones below. Every request runs inside
-the agent folders (see [mcp.md](mcp.md)); `agent.folders` returns them, and `ui.agent_settings` is
-refused. `soundcraft-cli mcp` is the client; nothing else needs to speak it.
+While SoundCraft lets agents in (*Let AI agents use this window* on *Preferences › AI Agents*; with the suite's
+`AI-MCP` flag, the ArtCraft Launcher's switch instead), the open window serves a second control channel for agents
+(loopback only, `agent-connection.json` in the settings folder, a challenge handshake with the
+token there; requests are limited to 1 MiB). It takes the methods below, every request inside the
+agent folders; `agent.folders` returns them, and `ui.agent_settings` is refused. `soundcraft-cli
+mcp` is its only client; it is not a setup route, see [mcp.md](mcp.md) for that.
 
 ## Isolated automation profiles
 
@@ -56,7 +55,7 @@ Errors: `{"id": 1, "ok": false, "error": "bad parameters for `mix.volume`: no tr
 | `engine.parity` | `{}` | Parity report against the incumbent's menu catalog. |
 | `session.inspect` | `{detail?: "summary"|"full"}` | The document: tracks, clips (with times), inserts (+params when full), sends, routing, automation, markers, groups, busses, sources (`loaded` true when decoded audio is in the pool), selection, zoom (`samples_per_px`, `scroll`), transport, undo and redo labels (each null when there is no step). |
 | `ui.inspect` | `{}` | UI state (`window`, panels, dialogs), window size, playing/position, audio device, MIDI inputs (`midi_inputs`: name, enabled, open; `midi_events`: messages received so far; `midi_events_dropped`: messages a full input queue dropped), and `edit_layout` (timeline rect and every track row's rect, for clicking). |
-| `audio.health` | `{reset?: bool}` | How the realtime audio path keeps up since the output opened (or the last reset): `health` holds `callbacks`, `xruns` (underruns the device reported), `late_callbacks` (callbacks that overran their buffer period; not every one is audible, and the device may report the same overrun as an xrun) and `worst_load` (slowest callback as a share of its buffer period, to 0.001; 1.0 = it overran). Also `device`, `silent`, `sample_rate` and `buffer_frames` (`null`: the device default). The first blocks create plugins and may read late, so a stress run resets once playback is under way. `reset: true` returns the reading and counts afresh from it; no event falls between the two. |
+| `audio.health` | `{reset?: bool}` | How the realtime audio path keeps up since the output opened (or the last reset): `health` holds `callbacks`, `xruns` (underruns the device reported), `late_callbacks` (callbacks that overran their buffer period; not every one is audible, and the device may report the same overrun as an xrun) and `worst_load` (slowest callback as a share of its buffer period, to 0.001; 1.0 = it overran). Also `device`, `silent`, `sample_rate`, `buffer_frames` (the buffer in use: the chosen size, or on the device default the size the stream runs at; `null` when the device reports none) and `buffer_default` (true when a non-silent output is open in Device default mode, that is with no fixed size chosen; on Core Audio the size it runs at can still be an earlier fixed size, #1779). The first blocks create plugins and may read late, so a stress run resets once playback is under way. `reset: true` returns the reading and counts afresh from it; no event falls between the two. |
 | `ui.set` | any `UiState` fields | e.g. `{"window": "Mix", "narrow_mix": true}`. |
 | `ui.menu.list` | `{}` | Every catalog menu path and the command that implements it (or null). |
 | `ui.menu.invoke` | `{path}` or `{id}` | Like clicking the menu item: may open its dialog (e.g. `"Track > New..."`). |
@@ -109,6 +108,21 @@ System to Dark, or on Linux to the desktop's portal setting when one is availabl
 `view.scroll_into_view {"track":"Bass"}` (a track id or name; without it, the first selected
 track) brings the track to the top of the Edit window and the left of the Mix window, the same as
 Scroll Into View in the track name menu. A window not on screen catches up when it is next shown.
+
+Plugin windows (#2242): `window.plugin {"track":"Vox","slot":"a"}` does what a click on a used
+insert does. It shows the plugin in the one reusable window, replacing the plugin it showed (the
+reply's `replaced`), and opens that window if none is open. With `"keep": true` (Shift-click) it
+opens a kept window instead, which stays open while the reusable one changes. A slot whose window
+is already open brings that window to the front. `slot` is the insert number from 0, its letter,
+or `"instrument"`. `window.plugin_close {"track","slot"}` closes a window. `window.plugin_keep
+{"track","slot","kept"}` switches an open window between kept and reusable, as the Keep this
+window toggle does; making one reusable makes the old reusable window kept. Each reply gives the
+slot's `window` (`"reusable"`, `"kept"` or null) and every open window in `windows`. These are
+the window's own commands: `soundcraft-cli run` and a headless MCP session answer that they need
+the open SoundCraft window. A slot whose plugin isn't installed has no window: `window.plugin`
+refuses it. A plugin's own editor belongs to its slot's window: picking a hosted plugin for an
+insert opens both, and the editor closes when the slot leaves the window (Hide All Floating
+Windows included) and comes forward with it.
 
 ## Panel docking
 

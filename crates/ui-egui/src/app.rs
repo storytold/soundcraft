@@ -31,6 +31,12 @@ impl SoundApp {
     /// Build an app around an engine and optional player, initialising UI, recording, autosave, control and
     /// synthetic-input state.
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
+        #[cfg(any(unix, windows))]
+        let engine = {
+            let mut engine = engine;
+            engine.defer_catalog = true;
+            engine
+        };
         SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
@@ -39,6 +45,7 @@ impl SoundApp {
             player,
             recorder: None,
             record_start: 0,
+            record_heard_lag: 0,
             punch: None,
             recorder_failed: false,
             midi_inputs: None,
@@ -99,6 +106,7 @@ impl SoundApp {
             #[cfg(not(target_arch = "wasm32"))]
             agents: None,
             agent_input_roots: None,
+            remote_request: false,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
@@ -136,6 +144,8 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
+            #[cfg(any(unix, windows))]
+            media: Default::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
@@ -148,7 +158,7 @@ impl SoundApp {
         self
     }
 
-    /// Lets agents into this window while the ArtCraft Launcher's switch names SoundCraft.
+    /// Lets agents into this window while they may use it ([`crate::agents::Agents::allowed`]).
     #[cfg(not(target_arch = "wasm32"))]
     pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
         self.agents = Some(agents);
@@ -231,6 +241,8 @@ impl SoundApp {
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
             import::step(self, ctx);
+            #[cfg(any(unix, windows))]
+            crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
         if !self.pointer_down {
@@ -399,8 +411,8 @@ impl SoundApp {
         extra_windows::show(self, &ctx);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
-        palette::show(self, &ctx);
-        dialogs::show(self, &ctx);
+        palette::show(self, ui);
+        dialogs::show(self, ui);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);

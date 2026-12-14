@@ -1,6 +1,6 @@
 # File-format parity
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-11-18 · **Change:** minor (retain SMF SysEx packets across import, sessions and export) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-10 · **Change:** minor (audio linked in place, and found again in Media Folders) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every format Pro Tools reads or writes, and ours. The Pro Tools list comes from the document types
 its bundle declares (`CFBundleDocumentTypes` in Info.plist: names only, nothing else read) and its
@@ -19,12 +19,13 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 |---|---|---|---|---|
 | Pro Tools session `.ptx` (and `.ptf` from 7–9) | native | ❌ | ❌ | Proprietary, undocumented. Owner decision needed on black-box format study (G-03) |
 | Session templates `.ptxt` | read/write | ❌ | ❌ | We have no templates at all (G-16) |
-| AAF (Advanced Authoring Format) | import/export | 🟡 | 🟡 | #40. Strict subset: CompositionMob SourceClip/Filler edits with external mono/stereo PCM WAV; editable clips, handles, relink and timecode mapping. Import does not take gain, fades, transitions, embedded essence, split channels or mixed rates. Export writes audio tracks, clips, clip gain, fades, crossfades and markers as mono media (linked WAV or embedded); not yet tried in another DAW (G-03) |
+| AAF (Advanced Authoring Format) | import/export | 🟡 | 🟡 | #40, #1952. External mono/stereo PCM WAV edits retain full source handles and relink. Embedded packed PCM imports copy complete sources for the selected tracks, with static gain and equal-power transition fades. SoundCraft links mono OP-Atom MXF recordings (#1946) by file package, searches the selected media folder and configured Media Folders, and keeps edits offline until it finds the recordings. Import uses one path per composition. If the composition uses embedded audio, tracks that reference external WAV or MXF are unavailable for import. Both paths support timecode mapping. Export writes tracks, clips, clip gain, fades, crossfades and markers with linked or embedded mono audio. Plugin processing and mixed sample rates remain open (G-03). |
 | OMF | import/export | ❌ | ❌ | Legacy, still delivered by some editors |
 | Media Composer–compatible session | export | ❌ | ❌ | AAF variant |
 | ADM BWF (Dolby Atmos master) | import/export | ❌ | ❌ | G-12 |
 | SoundCraft session `.scraft` + `Audio Files/` | — | ✅ | ✅ | JSON (serde); mutated-file property test loads or fails cleanly; plugin state embedded. Fades save optional `curvature` (-1..1); missing values default to 0 and preserve legacy envelopes |
 | Import Session Data (from another session) | Pro Tools sessions | 🟡 | — | From `.scraft` only |
+| Audio played from outside the session | read/write | 🟡 | 🟡 | `file.import_audio` with `link: true` (#1946). The file is never copied, moved or changed. New links verify the file bytes when reopened. A replacement stays offline. Only files linked from Media Folders with a Broadcast Wave or MXF identity can be found again after a move. Older links without an identity or digest still open by path. Off by default: Setup › Preferences › Operation › Media Catalog. A session with linked audio is saved as format version 3, which older builds refuse to open |
 | Session info as text | export | — | ✅ | `file.export_session_text` |
 | Clip groups `.rgrp` / ours `.scgrp` | read/write | 🟡 | 🟡 | Our own `.scgrp` format; Pro Tools' clip-group files not read |
 | Track presets, fade presets, I/O settings, workspace, sync settings | read/write | ❌ | ❌ | Their equivalents don't exist yet (G-16) |
@@ -46,7 +47,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | CAF | — | ✅ (symphonia) | ❌ | |
 | Sound Designer / SD II | import (legacy) | ❌ | — | Rare today |
 | ReCycle / REX | import | ❌ | — | Loops |
-| MXF audio (OP-Atom, OP1a) | import | ❌ | ❌ | Avid media; FilmCraft has an MXF reader to learn from |
+| MXF audio (OP-Atom, OP1a) | import | 🟡 | ❌ | PCM OP-Atom files in a Media Folder can be linked (#1946), not copied into a session |
 | iXML / polyphonic field-recorder metadata | read | ❌ | ❌ | G-17 |
 | Peak overviews | `.wfm` cache | ✅ (own, in memory) | — | `craft_audio::peaks`; not cached on disk |
 
@@ -89,6 +90,8 @@ complete MIDI or XG playback parity.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-10 | minor | AAF edits of MXF recordings, found by file package and kept when offline (#1946); readiness estimate unchanged |
+| 2026-12-10 | minor | Audio linked in place, and identified recordings found again in the Media Folders (#1946); readiness estimate unchanged |
 | 2026-11-18 | minor | Retain SMF SysEx packets through MIDI import/export and session saves, including SysEx-only tracks; playback forwarding remains unsupported |
 | 2026-11-14 | minor | Strict external-WAV AAF import with editable clips, relink and timecode mapping; export and the wider AAF/OMF feature set remain unsupported; readiness estimate unchanged |
 | 2026-11-11 | minor | Audio formats come from `craft-audio` (craft-libs); `crates/audio-io` is gone. New on import: Opus, AC-3/E-AC-3, `.mov`/`.mka` audio; AAC, ALAC and MP2 no longer go through symphonia; `.aifc` is a writable name |
