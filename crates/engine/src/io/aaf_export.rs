@@ -234,7 +234,8 @@ fn write_all(
         // Bound the component in bytes without splitting a UTF-8 character.
         let suffix = " Audio Files";
         let stem = &stem[..stem.floor_char_boundary(255 - suffix.len())];
-        let folder = format!("{stem}{suffix}");
+        // A colon in the first locator component would be read as a URI scheme.
+        let folder = format!("{}{suffix}", stem.replace(':', "_"));
         // A lossy name would put the audio in another folder than the one the AAF's locators name.
         let dir = target.parent().unwrap_or_else(|| Path::new("")).join(&folder);
         let dir = dir.to_str().ok_or_else(|| bad(format!("the audio folder's path is not valid Unicode: {}", dir.display())))?.to_owned();
@@ -255,6 +256,15 @@ fn write_all(
             let name = created.file_name().and_then(|n| n.to_str()).ok_or_else(|| bad("audio file name is not valid text"))?;
             // Relative to the AAF, so the two can be moved together.
             source.path = Some(format!("{folder}/{name}"));
+        }
+        // The WAVs and their directory entries must be durable before the AAF references them.
+        #[cfg(unix)]
+        {
+            std::fs::File::open(&dir).and_then(|d| d.sync_all()).map_err(|e| bad(format!("{dir}: {e}")))?;
+            if created {
+                let parent = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+                std::fs::File::open(parent).and_then(|d| d.sync_all()).map_err(|e| bad(format!("{}: {e}", parent.display())))?;
+            }
         }
     }
     if clipped {

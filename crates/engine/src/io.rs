@@ -40,6 +40,10 @@ mod aaf_output {
                 return Err(bad(format!("{}: not a regular file", path.display())));
             }
             let file = std::fs::OpenOptions::new().write(true).open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
+            // Serialize cooperating exporters from version capture through publication.
+            // A waiter must reopen the path after a rename, never reuse the old inode.
+            #[cfg(unix)]
+            file.try_lock().map_err(|e| bad(format!("{}: cannot lock AAF for replacement ({e})", path.display())))?;
             let stamp = super::AafStamp::new(&file)?;
             Some((same_file::Handle::from_file(file).map_err(|e| bad(e.to_string()))?, stamp))
         } else {
@@ -120,12 +124,38 @@ mod aaf_output {
         }
         #[cfg(windows)]
         {
-            // ReplaceFile carries the destination's access control list across the replacement.
+            // Keep the old name recoverable even if ReplaceFile only moves the original.
             let tmp = staged.into_temp_path();
+            let target = std::fs::canonicalize(dir)?.join(target.file_name().ok_or(ErrorKind::InvalidInput)?);
+            let replacement = std::fs::canonicalize(&tmp)?;
+            let backup_dir = tempfile::tempdir_in(dir)?;
+            let backup = std::fs::canonicalize(backup_dir.path())?.join("original.aaf");
             let text = |p: &Path| p.to_str().map(str::to_owned).ok_or(ErrorKind::InvalidInput);
-            winsafe::ReplaceFile(&text(target)?, &text(&tmp)?, None, winsafe::co::REPLACEFILE::default()).map_err(|e| Error::other(e.to_string()))?;
+            if let Err(error) =
+                winsafe::ReplaceFile(&text(&target)?, &text(&replacement)?, Some(&text(&backup)?), winsafe::co::REPLACEFILE::default())
+            {
+                return Err(recover_original(&target, backup_dir, Error::other(error.to_string())));
+            }
         }
         Ok(())
+    }
+
+    #[cfg(windows)]
+    fn recover_original(target: &Path, dir: tempfile::TempDir, error: std::io::Error) -> std::io::Error {
+        // Never let TempDir cleanup delete the only copy. A hard link restores the
+        // name without overwriting an intervening save. Keep the backup on failure.
+        let dir = dir.keep();
+        let backup = dir.join("original.aaf");
+        if !matches!(backup.try_exists(), Ok(false)) {
+            if let Err(restore) = std::fs::hard_link(&backup, target) {
+                return std::io::Error::other(format!("{error}; could not restore ({restore}). Check {}", backup.display()));
+            }
+            if let Err(cleanup) = std::fs::remove_file(&backup) {
+                return std::io::Error::other(format!("{error}; restored, extra backup at {} ({cleanup})", backup.display()));
+            }
+        }
+        let _ = std::fs::remove_dir(dir);
+        error
     }
 
     // Mode bits cannot represent a named user, deny entry or inherited ACL.
@@ -157,6 +187,46 @@ mod aaf_output {
     mod tests {
         use super::*;
         use std::io::Write;
+
+        #[cfg(unix)]
+        #[test]
+        fn aaf_export_two_writers_cannot_commit_the_same_version() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mix.aaf");
+            std::fs::write(&path, b"old").unwrap();
+            let name = path.to_str().unwrap();
+            let first = destination(name, true).unwrap();
+            assert!(destination(name, true).is_err());
+            publish(&first, b"first").unwrap();
+            drop(first);
+            assert_eq!(std::fs::read(&path).unwrap(), b"first");
+            publish(&destination(name, true).unwrap(), b"second").unwrap();
+            assert_eq!(std::fs::read(path).unwrap(), b"second");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn aaf_export_restores_displaced_original_without_replacing_a_later_save() {
+            let dir = tempfile::tempdir().unwrap();
+            let target = dir.path().join("mix.aaf");
+            for later in [false, true] {
+                let temp = tempfile::tempdir_in(dir.path()).unwrap();
+                let backup = temp.path().join("original.aaf");
+                std::fs::write(&backup, b"old").unwrap();
+                if later {
+                    std::fs::write(&target, b"new").unwrap();
+                }
+                let err = recover_original(&target, temp, std::io::Error::other("interrupted"));
+                if later {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"new");
+                    assert_eq!(std::fs::read(&backup).unwrap(), b"old");
+                    assert!(err.to_string().contains(backup.to_str().unwrap()));
+                } else {
+                    assert_eq!(std::fs::read(&target).unwrap(), b"old");
+                    assert!(!backup.exists());
+                }
+            }
+        }
 
         #[test]
         fn aaf_export_partial_write_keeps_previous_file_and_removes_stage() {
@@ -490,10 +560,18 @@ pub(crate) fn make_export_dir(dir: &str) -> Result<(bool, bool)> {
     if cfg!(target_arch = "wasm32") {
         return Ok((false, false));
     }
-    let existed = Path::new(dir).is_dir();
-    make_dir(dir)?;
-    let occupied = existed && std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_some());
-    Ok((!existed, occupied))
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    let path = Path::new(dir);
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent).map_err(|e| EngineError::Io(format!("{dir}: {e}")))?;
+    }
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok((true, false)),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
+            Ok((false, std::fs::read_dir(path).is_ok_and(|mut entries| entries.next().is_some())))
+        }
+        Err(e) => Err(EngineError::Io(format!("{dir}: {e}"))),
+    }
 }
 
 /// Best-effort removal of a folder this process has just created, only while it is empty.

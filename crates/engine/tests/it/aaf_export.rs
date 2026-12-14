@@ -495,3 +495,27 @@ fn long_aaf_stem_keeps_linked_media_reachable() {
     let preview = Engine::default().execute("file.preview_aaf", &json!({"path":path,"media_dir":audio.parent().unwrap()})).unwrap();
     assert_eq!(preview["tracks"][0]["clips"], 1);
 }
+
+#[cfg(unix)]
+#[test]
+fn colon_in_aaf_name_does_not_make_the_wav_locator_a_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
+    let path = dir.path().join("mix:one.aaf");
+    let (_, document) = export(&mut e, &path, json!({}));
+    let audio = dir.path().join(document.sources[0].path.as_ref().unwrap());
+    let preview = Engine::default().execute("file.preview_aaf", &json!({"path":path,"media_dir":audio.parent().unwrap()})).unwrap();
+    assert_eq!(preview["tracks"][0]["clips"], 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn replace_aaf_beyond_the_legacy_windows_path_limit() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("a".repeat(140)).join("b".repeat(140));
+    std::fs::create_dir_all(&parent).unwrap();
+    let path = parent.join("mix.aaf");
+    std::fs::write(&path, b"old").unwrap();
+    let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
+    export(&mut e, &path, json!({"audio":"embedded","replace":true}));
+}
