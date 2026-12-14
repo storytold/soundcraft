@@ -116,12 +116,19 @@ pub fn rescan() -> Vec<ClapDescriptor> {
 
 pub fn add_search_dir(dir: &Path) -> usize {
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    add_dir(&mut r, dir)
+}
+
+fn add_dir(r: &mut Registry, dir: &Path) -> usize {
     if !r.extra_dirs.iter().any(|d| d == dir) {
         r.extra_dirs.push(dir.to_path_buf());
     }
     let found = scan_paths(&[dir.to_path_buf()]);
     let n = found.len();
-    let list = r.scanned.get_or_insert_with(Vec::new);
+    // With no cached scan (none yet, or one dropped by `set_system_folders`), the next lookup
+    // scans every root, this folder included; caching only this folder's plugins would hide the
+    // others until a rescan.
+    let Some(list) = r.scanned.as_mut() else { return n };
     for d in found {
         if !list.iter().any(|o| o.id == d.id) {
             list.push(d);
@@ -247,5 +254,18 @@ mod tests {
         assert!(on.contains(&PathBuf::from("added")));
         r.no_system_folders = true;
         assert_eq!(scan_roots(&r), [paths::env_search_paths(), vec![PathBuf::from("added")]].concat());
+    }
+
+    /// A folder added while there is no cached scan (none yet, or one just dropped) does not
+    /// become the whole cache: the next lookup still scans every root.
+    #[test]
+    fn adding_a_folder_without_a_cached_scan_leaves_none_cached() {
+        let mut r = Registry::default();
+        add_dir(&mut r, Path::new("no-such-folder"));
+        assert!(r.scanned.is_none());
+        assert!(r.extra_dirs.contains(&PathBuf::from("no-such-folder")), "the next scan reads it");
+        r.scanned = Some(Vec::new());
+        add_dir(&mut r, Path::new("another-missing-folder"));
+        assert!(r.scanned.is_some(), "a cached scan is kept and takes the folder's plugins");
     }
 }
