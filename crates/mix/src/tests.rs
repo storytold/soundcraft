@@ -2774,6 +2774,50 @@ fn a_muted_send_does_not_wake_the_aux_it_points_at() {
 }
 
 #[test]
+fn a_send_muted_by_automation_wakes_its_aux_only_in_blocks_where_it_opens() {
+    // The instrument's output goes to a bus nobody reads; its only send to the aux is unmuted,
+    // but a Send Mute lane decides what it carries.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.level_db = 0.0;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.sends[0] = Some(send);
+    let aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let set_lane = |s: &mut Session, points: &[(i64, f32)]| {
+        let tr = s.track_mut(t).unwrap();
+        tr.automation.clear();
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::SendMute(0));
+        for &(at, value) in points {
+            lane.set_point(at, value);
+        }
+        tr.automation.push(lane);
+    };
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    // Muted by the lane for every block: the aux stays asleep.
+    set_lane(&mut s, &[(0, 1.0)]);
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, t) > 0.01, "the instrument is not processed");
+    assert!(metered(&eng, aux) <= 1e-6, "an aux reached only through an automation-muted send sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries what an automation-muted send points at");
+    // The lane opens the send partway through the block at 1536: that block wakes the aux.
+    set_lane(&mut s, &[(0, 1.0), (1536 + 256, 0.0)]);
+    eng.render(&s, 1536, 512, &mut out);
+    assert!(metered(&eng, aux) > 0.01, "the aux is silent in the block where its send opens");
+    // Open at the block's start and muted partway through: still carried for part of the block.
+    set_lane(&mut s, &[(0, 0.0), (2048 + 256, 1.0)]);
+    eng.render(&s, 2048, 512, &mut out);
+    assert!(metered(&eng, aux) > 0.01, "the aux is silent in the block where its send closes");
+    // Unmuted by the lane throughout: the aux carries the instrument.
+    set_lane(&mut s, &[(0, 0.0)]);
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux on an automation-open send is silent");
+}
+
+#[test]
 fn a_track_that_stops_being_monitored_does_not_replay_its_delay_compensation() {
     // A latent insert on the hosted instrument (routed away from the main mix) delays every other
     // track: the monitored audio track's input waits in its alignment delay.

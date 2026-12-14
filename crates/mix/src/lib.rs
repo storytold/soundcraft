@@ -480,9 +480,13 @@ impl MixEngine {
             }
         });
         if instruments_only {
+            // The alignment delay `compensate_delay` is about to give each strip, so the sends'
+            // mute lanes are read over the source positions the sends will carry.
+            let lmax_t = slowest_track(s, &work);
             for (i, st) in work.iter_mut() {
                 if let Some(t) = s.tracks.get(*i) {
-                    route_onward(t, st, &busses, &mut self.instrument_busses, &mut self.instrument_main, pos);
+                    let align = lmax_t.saturating_sub(st.latency);
+                    route_onward(t, st, &busses, &mut self.instrument_busses, &mut self.instrument_main, blk, [align, align]);
                 }
             }
         }
@@ -578,7 +582,7 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let lmax_t = slowest_track(s, work);
         let lmax_a =
             if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
         self.track_latency = lmax_t;
@@ -642,11 +646,12 @@ impl MixEngine {
             }
             let live_in = self.live_input();
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
+            let align = if pdc { lmax_a.saturating_sub(st.latency) } else { 0 };
             if instruments_only {
-                route_onward(t, &mut st, &self.busses, &mut self.instrument_busses, &mut self.instrument_main, pos);
+                route_onward(t, &mut st, &self.busses, &mut self.instrument_busses, &mut self.instrument_main, blk, [align, 0]);
             }
             let ch = st.buf.len();
-            st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
+            st.align.set(align, ch);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(0, ch);
@@ -758,10 +763,10 @@ impl MixEngine {
             let clock = age.clock(pos);
             let Route::Bus(b) = &snd.target else { continue };
             let Some(dst) = self.busses.get_mut(b) else { continue };
-            if !send_carries(t, i, snd, src_fmt, dst.fmt, pos) {
+            let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
+            if !send_carries(t, i, snd, ordinary, pos, clock, frames) {
                 continue;
             }
-            let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
             let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
             let gain = db_to_gain(send_level(t, i, snd.level_db, pos));
             dst.age.include(age);
@@ -822,14 +827,29 @@ std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
-/// Whether send `i` of `t` (a strip of format `src`) can carry anything onto a bus of format
-/// `dst` in the block at `pos`: one muted without mute automation that may open it, or at no
-/// gain, carries nothing. [`MixEngine::route_strip`] skips such a send, and so does the
-/// route marking of a stopped engine kept running for hosted instruments.
-fn send_carries(t: &Track, i: usize, snd: &soundcraft_model::SendSlot, src: ChannelFormat, dst: ChannelFormat, pos: Samples) -> bool {
-    let ordinary = !src.is_ambisonic() && !dst.is_ambisonic();
-    let mute_automated = ordinary && send_automation::Reader::for_send(t, AutoParam::SendMute, i, pos).is_some();
-    (mute_automated || !snd.mute) && db_to_gain(send_level(t, i, snd.level_db, pos)) > 0.0
+/// Whether send `i` of `t` can carry anything onto its bus in the block of `frames` at `pos`,
+/// whose source samples sit at `clock` (`ordinary`: neither end is ambisonic, so the send's mute
+/// lane applies): one at no gain
+/// carries nothing, nor one muted throughout the block (by its mute, or by its Send Mute lane
+/// over the same source positions the send's gate reads). [`MixEngine::route_strip`] skips such
+/// a send, and so does the route marking of a stopped engine kept running for hosted instruments.
+fn send_carries(
+    t: &Track,
+    i: usize,
+    snd: &soundcraft_model::SendSlot,
+    ordinary: bool,
+    pos: Samples,
+    clock: send_automation::Clock,
+    frames: usize,
+) -> bool {
+    if db_to_gain(send_level(t, i, snd.level_db, pos)) <= 0.0 {
+        return false;
+    }
+    let start = clock.at(0);
+    match ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, start)).flatten() {
+        Some(mute) => mute.opens_within(start, clock.at(frames.saturating_sub(1))),
+        None => !snd.mute,
+    }
 }
 
 /// Route marking of a stopped engine kept running for hosted instruments, after `st` (of track
@@ -837,8 +857,19 @@ fn send_carries(t: &Track, i: usize, snd: &soundcraft_model::SendSlot, src: Chan
 /// reaches, through its output and the sends [`MixEngine::route_strip`] will not skip. A muted
 /// strip (its own mute, solo or a VCA's: the value the fader used) reaches nothing. When it
 /// turns muted, what its delay compensation holds is let go, so none of it reaches an output
-/// that the marking no longer keeps awake (the master inserts would be passed by).
-fn route_onward(t: &Track, st: &mut Strip, busses: &HashMap<BusId, BusBuf>, reached: &mut Vec<BusId>, main: &mut bool, pos: Samples) {
+/// that the marking no longer keeps awake (the master inserts would be passed by). `align` is
+/// the alignment delay the strip's post- and pre-fader sends will be given in this block, so a
+/// send's mute lane is read at the same source positions [`MixEngine::route_strip`] gates.
+fn route_onward(
+    t: &Track,
+    st: &mut Strip,
+    busses: &HashMap<BusId, BusBuf>,
+    reached: &mut Vec<BusId>,
+    main: &mut bool,
+    blk: Block,
+    align: [usize; 2],
+) {
+    let Block { pos, frames, .. } = blk;
     let muted = st.on_instrument_route && st.muted;
     if muted && !st.route_muted {
         st.align.clear();
@@ -852,7 +883,11 @@ fn route_onward(t: &Track, st: &mut Strip, busses: &HashMap<BusId, BusBuf>, reac
     let src_fmt = strip_format(t, st.buf.len());
     let open_sends = t.mixer.sends.iter().enumerate().filter_map(|(k, x)| x.as_ref().map(|x| (k, x))).filter(|(k, x)| {
         let Route::Bus(b) = &x.target else { return false };
-        busses.get(b).is_some_and(|dst| send_carries(t, *k, x, src_fmt, dst.fmt, pos))
+        let age = if x.pre_fader { st.send_pre_age.delayed(align[1]) } else { st.send_post_age.delayed(align[0]) };
+        busses.get(b).is_some_and(|dst| {
+            let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
+            send_carries(t, *k, x, ordinary, pos, age.clock(pos), frames)
+        })
     });
     for route in std::iter::once(&t.mixer.output).chain(open_sends.map(|(_, x)| &x.target)) {
         match route {
@@ -861,6 +896,12 @@ fn route_onward(t: &Track, st: &mut Strip, busses: &HashMap<BusId, BusBuf>, reac
             _ => {}
         }
     }
+}
+
+/// The slowest insert latency among the independent strips in `work`, which every one of them
+/// is aligned to (zero without delay compensation).
+fn slowest_track(s: &Session, work: &[(usize, Strip)]) -> usize {
+    if s.edit.delay_compensation { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 }
 }
 
 fn is_live(t: &Track) -> bool {
