@@ -416,6 +416,34 @@ fn a_shift_click_keeps_a_caret_below_the_sixth_line() {
     assert_eq!(saved, "Z\nline09\nline10", "the typing replaced the first eight lines");
 }
 
+/// A double-click that reaches a comments box not being edited, both clicks before the next frame, selects the
+/// clicked word as it does while editing, so typing replaces it.
+#[test]
+fn a_quick_double_click_into_the_box_selects_the_word() {
+    let mut h = mix(Views::Comments);
+    let keys = h.state().engine.session().tracks.iter().find(|t| t.name == "Keys").map(|t| t.id.0).unwrap();
+    let text = "alpha beta\ngamma";
+    h.state_mut().run("track.comments", json!({"track": keys, "comments": text})).unwrap();
+    h.run_steps(4);
+    let (rows, _, _) = painted_rows(&h, text);
+    // Inside "beta", the first row's last word.
+    let at = egui::pos2(rows[0].1.max.x - 2.0, rows[0].1.center().y);
+    h.event(egui::Event::PointerMoved(at));
+    h.run_steps(1);
+    // Queued events each get a frame of their own, so the clicks go straight into the next frame's input.
+    for _ in 0..2 {
+        for pressed in [true, false] {
+            let click = egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+            h.input_mut().events.push(click);
+        }
+    }
+    h.run_steps(3);
+    h.event(egui::Event::Text("Z".into()));
+    h.run_steps(2);
+    let saved = h.state().engine.session().tracks.iter().find(|t| t.id.0 == keys).map(|t| t.comments.clone()).unwrap();
+    assert_eq!(saved, "alpha Z\ngamma", "the typing replaced the double-clicked word");
+}
+
 /// Clicks at `at` with `modifiers` held, letting the box settle after.
 fn click(h: &mut Harness<'_, SoundApp>, at: egui::Pos2, modifiers: Modifiers) {
     h.event(egui::Event::ModifiersChanged(modifiers));
