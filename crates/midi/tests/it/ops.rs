@@ -187,3 +187,16 @@ fn split_by_pitch() {
     assert_eq!(inside.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![60, 48]);
     assert_eq!(outside.iter().map(|n| n.pitch).collect::<Vec<_>>(), vec![36, 72]);
 }
+
+/// Velocity and length pick together: a loud staccato line comes out of a soft legato part, and
+/// neither a loud long note nor a soft short one goes with it.
+#[test]
+fn split_by_velocity_and_length() {
+    let note = |velocity, length| Note { velocity, ..n(60, 0, length) };
+    let notes = vec![note(110, 100), note(40, 900), note(110, 900), note(40, 100), note(120, 120)];
+    let loud_staccato = NoteFilter { velocity: (100, 127), length: (0, 240), ..NoteFilter::default() };
+    let (picked, rest) = split_notes_by(&notes, &loud_staccato);
+    assert!(picked.iter().all(|x| x.velocity >= 100 && x.length <= 240), "{picked:?}");
+    assert_eq!(picked.len(), 2);
+    assert_eq!(rest.len(), 3, "the loud long note and the soft short one stay");
+}

@@ -5,6 +5,7 @@ use crate::SoundApp;
 use crate::theme::Tokens;
 use egui::vec2;
 use serde_json::{Value, json};
+use soundcraft_time::TICKS_PER_QUARTER;
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -35,6 +36,16 @@ pub struct OpsState {
     pub rtp_targets: Vec<soundcraft_model::TrackId>,
     pub rtp_loaded: Option<RtpValues>,
     pub identify_bars: u32,
+    /// Select/Split Notes: which criteria are on, and each one's inclusive range (pitch,
+    /// velocity, length in ticks).
+    pub split_by_pitch: bool,
+    pub split_pitch: (i64, i64),
+    pub split_by_velocity: bool,
+    pub split_velocity: (i64, i64),
+    pub split_by_length: bool,
+    pub split_length: (i64, i64),
+    /// What the last Select/Split Notes action did, in words.
+    pub split_result: String,
 }
 
 impl Default for OpsState {
@@ -64,8 +75,24 @@ impl Default for OpsState {
             rtp_targets: Vec::new(),
             rtp_loaded: None,
             identify_bars: 1,
+            split_by_pitch: false,
+            split_pitch: (0, 127),
+            split_by_velocity: true,
+            split_velocity: (100, 127),
+            split_by_length: false,
+            split_length: (0, TICKS_PER_QUARTER / 4),
+            split_result: String::new(),
         }
     }
+}
+
+/// The MIDI Operations window's Select/Split Notes operation.
+pub const SELECT_SPLIT: &str = "select/split notes";
+
+/// Open the MIDI Operations window on Select/Split Notes.
+pub fn open_select_split(app: &mut SoundApp) {
+    app.ops.midi_op = SELECT_SPLIT.into();
+    let _ = app.run("window.midi_ops", json!({"value": true}));
 }
 
 fn result_line(ui: &mut egui::Ui, r: &Result<Value, String>) {
@@ -258,11 +285,15 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
             egui::ComboBox::from_label(crate::localization::text("Operation")).selected_text(crate::localization::text(&app.ops.midi_op)).show_ui(
                 ui,
                 |ui| {
-                    for c in ["quantize", "transpose", "change velocity", "flatten performance", "restore performance"] {
+                    for c in ["quantize", "transpose", "change velocity", SELECT_SPLIT, "flatten performance", "restore performance"] {
                         ui.selectable_value(&mut app.ops.midi_op, c.to_string(), crate::localization::text(c));
                     }
                 },
             );
+            if app.ops.midi_op == SELECT_SPLIT {
+                select_split(app, ui);
+                return;
+            }
             match app.ops.midi_op.as_str() {
                 "quantize" => {
                     egui::ComboBox::from_label(crate::localization::text("Grid")).selected_text(app.ops.quant_grid.clone()).show_ui(ui, |ui| {
@@ -295,6 +326,124 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
             }
         });
     app.ui.show_midi_ops = open;
+}
+
+/// One Select/Split Notes criterion: a checkbox that turns it on, then the range it picks, each
+/// field drawn by `field`.
+fn criterion(ui: &mut egui::Ui, on: &mut bool, names: [&str; 3], range: &mut (i64, i64), field: impl Fn(egui::DragValue<'_>) -> egui::DragValue<'_>) {
+    let [label, from, to] = names.map(crate::localization::text);
+    ui.horizontal(|ui| {
+        crate::widgets::checkbox(ui, on, label);
+        ui.add_enabled_ui(*on, |ui| {
+            ui.add(field(egui::DragValue::new(&mut range.0))).accessible_name(from);
+            ui.label(crate::localization::text("to"));
+            ui.add(field(egui::DragValue::new(&mut range.1))).accessible_name(to);
+        });
+    });
+}
+
+/// A pitch field: the number and its note name ("60 C3"). Typing a number alone works too.
+fn pitch_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    d.range(0..=127)
+        .custom_formatter(|v, _| format!("{v:.0} {}", soundcraft_midi::note_name(v.clamp(0.0, 127.0) as u8)))
+        .custom_parser(|t| t.split_whitespace().next()?.parse().ok())
+}
+
+/// Select/Split Notes: pick the notes inside every range that is on, then select them in the MIDI
+/// Editor, delete them, or move or copy them to a new instrument track.
+fn select_split(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let o = &mut app.ops;
+    criterion(ui, &mut o.split_by_pitch, ["Pitch", "Pitch from", "Pitch to"], &mut o.split_pitch, pitch_field);
+    criterion(ui, &mut o.split_by_velocity, ["Velocity", "Velocity from", "Velocity to"], &mut o.split_velocity, |d| d.range(1..=127));
+    let ticks = format!(" {}", crate::localization::text("ticks"));
+    criterion(ui, &mut o.split_by_length, ["Length", "Length from", "Length to"], &mut o.split_length, |d| {
+        d.range(0..=TICKS_PER_QUARTER * 64).suffix(ticks.as_str())
+    });
+    ui.label(egui::RichText::new(crate::localization::text("A quarter note is 960 ticks; a sixteenth is 240.")).small());
+    ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
+    let mut action = None;
+    ui.horizontal_wrapped(|ui| {
+        for (name, act) in [("Select", "select"), ("Delete", "delete"), ("Move to New Track", "split"), ("Copy to New Track", "copy")] {
+            if ui.button(crate::localization::text(name)).clicked() {
+                action = Some(act);
+            }
+        }
+    });
+    if let Some(act) = action {
+        let r = app.run("event.select_split_notes", select_split_params(&app.ops, act));
+        app.ops.split_result = match r {
+            Ok(v) => select_split_done(app, act, &v),
+            Err(e) => crate::localization::error_text(&e),
+        };
+    }
+    if !app.ops.split_result.is_empty() {
+        let said = ui.label(egui::RichText::new(&app.ops.split_result).small().color(Tokens::current().text_dim));
+        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
+}
+
+/// The `event.select_split_notes` params for `action`, with only the criteria that are on.
+fn select_split_params(o: &OpsState, action: &str) -> Value {
+    let mut p = json!({"action": action});
+    let ranges = [
+        (o.split_by_pitch, "pitch", o.split_pitch),
+        (o.split_by_velocity, "velocity", o.split_velocity),
+        (o.split_by_length, "length", o.split_length),
+    ];
+    for (_, key, (from, to)) in ranges.into_iter().filter(|r| r.0) {
+        p[format!("{key}_from")] = json!(from);
+        p[format!("{key}_to")] = json!(to);
+    }
+    p
+}
+
+/// After a Select/Split Notes action: show a selection in the MIDI Editor, drop one that no longer
+/// points at the same notes, and say what happened.
+fn select_split_done(app: &mut SoundApp, action: &str, v: &Value) -> String {
+    let matched = v["matched"].as_u64().unwrap_or(0);
+    if matched == 0 {
+        return crate::localization::text("No notes match.").into();
+    }
+    match action {
+        "select" => {
+            let target = crate::panels::midi_editor::target_clip(app);
+            let shown: Vec<usize> = target
+                .and_then(|t| v["clips"].as_array()?.iter().find(|c| c["clip"].as_u64() == Some(t.0)))
+                .and_then(|c| serde_json::from_value(c["indices"].clone()).ok())
+                .unwrap_or_default();
+            if let Some(t) = target {
+                app.midi.select_notes(t, shown.clone());
+            }
+            let _ = app.run("window.midi_front", json!({}));
+            if shown.len() as u64 == matched {
+                crate::localized_format!("{count} notes selected.", count = matched)
+            } else {
+                crate::localized_format!(
+                    "{shown} notes selected in the MIDI Editor; {count} match in the selected clips.",
+                    shown = shown.len(),
+                    count = matched
+                )
+            }
+        }
+        "delete" => {
+            app.midi.selected.clear();
+            crate::localized_format!("Deleted {count} notes.", count = matched)
+        }
+        _ => {
+            let s = app.engine.session();
+            let names: Vec<String> = v["tracks"]
+                .as_array()
+                .map(|ts| ts.iter().filter_map(|t| s.track(soundcraft_model::TrackId(t.as_u64()?))).map(|t| t.name.clone()).collect())
+                .unwrap_or_default();
+            let tracks = names.join(", ");
+            if action == "copy" {
+                crate::localized_format!("Copied {count} notes to {tracks}.", count = matched, tracks = tracks)
+            } else {
+                app.midi.selected.clear();
+                crate::localized_format!("Moved {count} notes to {tracks}.", count = matched, tracks = tracks)
+            }
+        }
+    }
 }
 
 fn rtp(app: &mut SoundApp, ctx: &egui::Context) {

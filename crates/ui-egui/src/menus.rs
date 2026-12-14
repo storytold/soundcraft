@@ -636,6 +636,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.run(w, json!({"value": true}));
         return;
     }
+    // The menu item asks which notes first; a programmatic call runs the command as given.
+    if id == "event.select_split_notes" {
+        crate::ops_windows::open_select_split(app);
+        return;
+    }
     if id == "audiosuite.process" {
         let p = params_for(path, id);
         app.ui.audiosuite = p.get("process").and_then(Value::as_str).map(str::to_string);

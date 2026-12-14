@@ -251,9 +251,39 @@ pub fn change_duration(notes: &mut [Note], op: DurationOp) {
     }
 }
 
+/// Which notes Select/Split Notes picks: those inside every range at once. Each range is
+/// inclusive, and its bounds are swapped if reversed. The default picks every note.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteFilter {
+    pub pitch: (u8, u8),
+    pub velocity: (u8, u8),
+    /// Note length in ticks.
+    pub length: (i64, i64),
+}
+
+impl Default for NoteFilter {
+    fn default() -> Self {
+        NoteFilter { pitch: (0, 127), velocity: (0, 127), length: (0, i64::MAX) }
+    }
+}
+
+fn inside<T: PartialOrd>(x: T, (a, b): (T, T)) -> bool {
+    if a <= b { a <= x && x <= b } else { b <= x && x <= a }
+}
+
+impl NoteFilter {
+    pub fn matches(&self, n: &Note) -> bool {
+        inside(n.pitch, self.pitch) && inside(n.velocity, self.velocity) && inside(n.length, self.length)
+    }
+}
+
+/// Select/Split Notes: returns the notes `filter` picks and the rest, both in input order.
+pub fn split_notes_by(notes: &[Note], filter: &NoteFilter) -> (Vec<Note>, Vec<Note>) {
+    notes.iter().partition(|n| filter.matches(n))
+}
+
 /// Select/Split Notes by pitch: returns `(notes with pitch in pitch_from..=pitch_to, the rest)`,
 /// both in input order. The bounds are swapped if reversed.
 pub fn split_notes(notes: &[Note], pitch_from: u8, pitch_to: u8) -> (Vec<Note>, Vec<Note>) {
-    let (lo, hi) = if pitch_from <= pitch_to { (pitch_from, pitch_to) } else { (pitch_to, pitch_from) };
-    notes.iter().partition(|n| (lo..=hi).contains(&n.pitch))
+    split_notes_by(notes, &NoteFilter { pitch: (pitch_from, pitch_to), ..NoteFilter::default() })
 }

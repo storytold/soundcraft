@@ -19,6 +19,8 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// A selection made for a clip the editor hasn't shown yet: applied when it shows that clip.
+    pub pending: Option<(ClipId, Vec<usize>)>,
 }
 
 impl MidiEditorState {
@@ -31,6 +33,19 @@ impl MidiEditorState {
             self.band = None;
         }
         self.clip = Some(id);
+    }
+
+    /// Select `indices` of clip `id`. A clip the editor isn't showing yet keeps the selection
+    /// until it does, so the switch to it doesn't clear it.
+    pub fn select_notes(&mut self, id: ClipId, indices: Vec<usize>) {
+        self.drag = None;
+        self.band = None;
+        if self.clip == Some(id) {
+            self.selected = indices;
+            self.pending = None;
+        } else {
+            self.pending = Some((id, indices));
+        }
     }
 }
 
@@ -238,6 +253,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
         app.midi.switch_clip(cid);
     }
+    if let Some((pending, indices)) = app.midi.pending.take()
+        && pending == cid
+    {
+        app.midi.selected = indices;
+    }
     if ui.rect_contains_pointer(roll) {
         app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
     }
@@ -295,10 +315,11 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations.
+/// The header toolbar: whole-clip MIDI operations, picking notes by pitch, velocity or length,
+/// and moving the selected notes to a new track.
 fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) {
     // Header toolbar: whole-clip MIDI operations.
-    let bar = Rect::from_min_max(pos2(header.max.x - 330.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
+    let bar = Rect::from_min_max(pos2(header.max.x - 480.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
     tb.spacing_mut().item_spacing.x = 4.0;
     let mut op: Option<(&str, serde_json::Value)> = None;
@@ -313,6 +334,27 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
     }
     if tb.small_button(crate::localization::text("Quantize")).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
         op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
+    }
+    let any = !app.midi.selected.is_empty();
+    if tb
+        .add_enabled(any, egui::Button::new(crate::localization::text("To New Track")).small())
+        .on_hover_text(crate::localization::text("Move the selected notes to a new instrument track"))
+        .on_disabled_hover_text(crate::localization::text("Select notes to move them to a new track"))
+        .clicked()
+    {
+        let moved = app.run("midi.notes_to_new_track", json!({"clip": cid.0, "indices": app.midi.selected}));
+        if moved.is_ok() {
+            app.midi.selected.clear();
+            // The form's last result described notes that have now moved.
+            app.ops.split_result.clear();
+        }
+    }
+    if tb
+        .small_button(crate::localization::text("Select…"))
+        .on_hover_text(crate::localization::text("Select notes by pitch, velocity or length"))
+        .clicked()
+    {
+        crate::ops_windows::open_select_split(app);
     }
     if let Some((id, mut p)) = op {
         p["clips"] = json!([cid.0]);

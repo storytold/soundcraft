@@ -7,6 +7,9 @@ use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind};
 
+/// The instrument a new instrument track gets when none is named.
+pub(crate) const DEFAULT_INSTRUMENT: &str = "subtractive_synth";
+
 /// Returns the track command specifications exposed to UI and automation clients.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -322,7 +325,7 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
                 t.ticks_timebase = tb;
             }
             if kind == TrackKind::Instrument {
-                t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| "subtractive_synth".into())));
+                t.instrument = Some(soundcraft_model::Insert::new(instrument.clone().unwrap_or_else(|| DEFAULT_INSTRUMENT.into())));
             }
         }
         if kind == TrackKind::Folder {
