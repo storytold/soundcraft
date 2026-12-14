@@ -553,7 +553,8 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// Show a track where the Edit and Mix windows can reach it: un-hide it, and un-hide and open
 /// every folder it sits in. A track already shown is left alone, so the call adds no undo step.
-/// Refused when the track sits deeper than the model shows a track (`Session::track_shown`).
+/// Refused, changing nothing, whenever the model still wouldn't show the track
+/// (`Session::track_shown`), as when it sits deeper than the model shows a track.
 fn reveal_track(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "track.reveal";
     let t = track_param(e, CMD, p, "track")?.ok_or_else(|| bad(CMD, "`track` required"))?;
@@ -568,9 +569,15 @@ fn reveal_track(e: &mut Engine, p: &Value) -> Result<Value> {
         chain.push(id);
         next = track.folder;
     }
+    let too_deep = || bad(CMD, "the track is in folders nested too deeply to show");
     let s = e.session();
     let changes = chain.iter().enumerate().any(|(i, id)| s.track(*id).is_some_and(|tr| tr.hidden || (i > 0 && !tr.folder_open)));
     if !changes {
+        // No flag stands in the way, but the model may still not show the track (past its depth
+        // limit): that is no reveal to report.
+        if !s.track(t).is_some_and(|tr| s.track_shown(tr)) {
+            return Err(too_deep());
+        }
         return Ok(json!({"track": t, "changed": false}));
     }
     let s = e.session_mut();
@@ -584,7 +591,7 @@ fn reveal_track(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if !s.track(t).is_some_and(|tr| s.track_shown(tr)) {
         // `execute` puts the session back when a command fails.
-        return Err(bad(CMD, "the track is in folders nested too deeply to show"));
+        return Err(too_deep());
     }
     Ok(json!({"track": t, "changed": true}))
 }
@@ -1599,6 +1606,32 @@ mod tests {
         assert!(e.execute("track.reveal", &json!({"track": "Snare"})).is_err());
         assert!(e.session().track_by_name("Snare").unwrap().hidden, "a refused reveal changes nothing");
         assert_eq!(e.undo_label().map(str::to_string), before);
+    }
+
+    /// A reveal that finds no flag to change still checks the track is shown: a track already in
+    /// view is a success with no undo step, but one nested deeper than the model shows, with every
+    /// folder above it open and shown, is refused rather than reported as revealed.
+    #[test]
+    fn reveal_with_nothing_to_change_succeeds_only_when_the_track_is_shown() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Snare"], "name": "D0"})).unwrap();
+        for i in 1..64 {
+            e.execute("track.move_to_new_folder", &json!({"tracks": [format!("D{}", i - 1)], "name": format!("D{i}")})).unwrap();
+        }
+        let snare = e.session().track_by_name("Snare").unwrap().id;
+        let open_and_shown = |e: &Engine| e.session().tracks.iter().all(|t| !t.hidden && (t.kind != TrackKind::Folder || t.folder_open));
+        assert!(open_and_shown(&e), "no flag stands in the way");
+        assert!(!e.session().track_shown(e.session().track(snare).unwrap()), "the model still can't show a track this deep");
+        e.mark_clean();
+        let before = e.undo_label().map(str::to_string);
+
+        let r = e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        assert_eq!(r["changed"], json!(false), "Kick is already in view");
+        let err = e.execute("track.reveal", &json!({"track": "Snare"}));
+        assert!(err.is_err(), "a track the model can't show is not reported as revealed: {err:?}");
+        assert!(open_and_shown(&e), "the refused reveal changed nothing");
+        assert_eq!(e.undo_label().map(str::to_string), before, "neither call added an undo step");
+        assert!(!e.is_dirty());
     }
 
     #[test]
