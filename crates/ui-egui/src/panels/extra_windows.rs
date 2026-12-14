@@ -171,12 +171,10 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
     app.extra.show_renderer = open;
 }
 
-/// Below this a loudness or true-peak value is "nothing measured yet" (the meter reads -144).
-const NOTHING_MEASURED_DB: f32 = -120.0;
-
-/// A measured level, or `None` while there is nothing to report.
+/// A measured level, or `None` while there is nothing to report: the meter reads its floor
+/// (`MIN_DB`) until it has measured something.
 fn measured(db: f32) -> Option<f32> {
-    (db.is_finite() && db > NOTHING_MEASURED_DB).then_some(db)
+    (db.is_finite() && db > soundcraft_dsp::MIN_DB).then_some(db)
 }
 
 /// What `meters.loudness` answers: each value in LUFS (the true peak in dBTP), `null` until it
@@ -371,5 +369,12 @@ mod tests {
     fn a_reading_is_named_by_its_label_and_value() {
         assert_eq!(reading_name("Integrated", -22.25, "LUFS"), "Integrated: -22.2 LUFS");
         assert_eq!(reading_name("True peak", soundcraft_dsp::MIN_DB, "dBTP"), "True peak: not measured");
+    }
+
+    #[test]
+    fn a_very_quiet_peak_above_the_meter_floor_is_still_a_reading() {
+        assert_eq!(measured(-126.0), Some(-126.0));
+        assert_eq!(measured(soundcraft_dsp::MIN_DB), None);
+        assert_eq!(reading_name("True peak", -126.0, "dBTP"), "True peak: -126.0 dBTP");
     }
 }
