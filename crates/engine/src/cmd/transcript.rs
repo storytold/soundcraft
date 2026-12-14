@@ -65,6 +65,13 @@ fn models_dir(e: &Engine, cmd: &str) -> Result<PathBuf> {
     e.speech_models.clone().ok_or_else(|| bad(cmd, "no folder for speech models (the app has no settings folder)"))
 }
 
+/// May the catalogue files of `m` in `dir` be read? Each file is checked, not only the folder, so a
+/// link inside it cannot lead outside the automation read roots.
+fn check_model_read(dir: &Path, m: &models::ModelInfo) -> std::result::Result<(), String> {
+    let folder = models::model_dir(dir, m);
+    m.files.iter().try_for_each(|f| crate::file_access::check_read(folder.join(f.name)))
+}
+
 fn model_param(cmd: &str, p: &Value) -> Result<&'static models::ModelInfo> {
     let id = str_param(p, "model").unwrap_or(models::DEFAULT_MODEL);
     models::find(id).ok_or_else(|| bad(cmd, format!("unknown speech model `{id}` (transcript.models lists them)")))
@@ -85,7 +92,7 @@ fn list_models(e: &mut Engine, _: &Value) -> Result<Value> {
                 "license_url": m.license_url,
                 "author": m.author,
                 "source": m.source,
-                "installed": dir.as_deref().is_some_and(|d| models::installed(d, m)),
+                "installed": dir.as_deref().is_some_and(|d| check_model_read(d, m).is_ok() && models::installed(d, m)),
             })
         })
         .collect();
@@ -104,11 +111,12 @@ fn download_model(e: &mut Engine, p: &Value) -> Result<Value> {
     let dir = models_dir(e, cmd)?;
     // `size` is the model's size on disk, not what this call transferred: files already there and
     // verified are kept, not fetched again
+    // the download reads and writes there itself, so the automation roots are checked first
+    crate::file_access::check_write(models::model_dir(&dir, m)).map_err(|err| bad(cmd, err))?;
+    check_model_read(&dir, m).map_err(|err| bad(cmd, err))?;
     if models::installed(&dir, m) {
         return Ok(json!({"model": m.id, "installed": true, "size": m.size()}));
     }
-    // the download writes there itself, so the automation write roots are checked first
-    crate::file_access::check_write(models::model_dir(&dir, m)).map_err(|err| bad(cmd, err))?;
     fetch(&dir, m).map_err(|err| bad(cmd, format!("{}: {err}", m.name)))?;
     Ok(json!({"model": m.id, "installed": models::installed(&dir, m), "size": m.size()}))
 }
@@ -146,10 +154,11 @@ fn transcriber(e: &Engine, cmd: &str, p: &Value) -> Result<Arc<dyn Transcriber>>
         return Ok(Arc::clone(t));
     }
     let m = model_param(cmd, p)?;
+    let dir = models_dir(e, cmd)?;
+    check_model_read(&dir, m).map_err(|err| bad(cmd, err))?;
     if !asr::available() {
         return Err(bad(cmd, "this build cannot transcribe (built without the `whisper` feature)"));
     }
-    let dir = models_dir(e, cmd)?;
     if !models::installed(&dir, m) {
         return Err(bad(cmd, format!("{} is not downloaded yet (transcript.download_model)", m.name)));
     }
@@ -181,6 +190,9 @@ fn transcribe_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         if seconds > craft_asr::audio::MAX_SAMPLES as f64 / f64::from(asr::SAMPLE_RATE) {
             return Err(bad(cmd, format!("clip {} ({}) is {:.0} minutes long; transcription takes up to 60", id.0, clip.name, seconds / 60.0)));
         }
+        // nor a clip longer than one offline render holds, which would come back cut short too
+        let channels = s.track(track).map_or(1, |t| t.channels());
+        crate::io::refuse_longer(s, cmd, &clip.name, "transcribe", range.end - range.start, crate::io::render_limit(channels))?;
         // the clip as heard on its track: gain, envelope and fades applied
         let audio = crate::io::render_track_checked(s, track, range, &clip.name, soundcraft_mix::render_clips)?;
         let mono = asr::downmix(&audio);

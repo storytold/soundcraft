@@ -59,19 +59,20 @@ fn says_why_it_cannot_transcribe() {
     assert!(e.execute("transcript.clips", &json!({})).is_err());
     // no stand-in and no model downloaded: the error names the download command
     e.transcriber = None;
-    let dir = std::env::temp_dir().join(format!("soundcraft-asr-test-{}", std::process::id()));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     e.speech_models = Some(dir.clone());
     let err = e.execute("transcript.clips", &json!({"clip": id.0})).unwrap_err().to_string();
     assert!(err.contains("download") || err.contains("cannot transcribe"), "{err}");
     let listed = e.execute("transcript.models", &json!({})).unwrap();
     assert!(listed["models"].as_array().is_some_and(|m| !m.is_empty() && m.iter().all(|m| m["installed"] == false)));
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
 fn removing_a_model_leaves_other_files_alone() {
     let (mut e, _) = engine_with_clip(0);
-    let dir = std::env::temp_dir().join(format!("soundcraft-asr-remove-{}", std::process::id()));
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     let m = models::find(models::DEFAULT_MODEL).unwrap();
     let folder = models::model_dir(&dir, m);
     std::fs::create_dir_all(&folder).unwrap();
@@ -82,7 +83,6 @@ fn removing_a_model_leaves_other_files_alone() {
     assert!(r["freed"].as_u64().is_some_and(|n| n > 0));
     assert!(!folder.join(m.files[0].name).exists());
     assert!(folder.join("notes.txt").exists(), "a file the catalogue does not list was deleted");
-    let _ = std::fs::remove_dir_all(dir);
 }
 
 #[test]
@@ -101,7 +101,8 @@ fn a_clip_longer_than_the_recogniser_takes_is_refused_not_cut_short() {
 #[test]
 fn a_download_outside_the_automation_write_roots_is_refused_before_it_starts() {
     let (mut e, _) = engine_with_clip(0);
-    let base = std::env::temp_dir().join(format!("soundcraft-asr-roots-{}", std::process::id()));
+    let tmp = tempfile::tempdir().unwrap();
+    let base = tmp.path();
     let (allowed, models_dir) = (base.join("allowed"), base.join("settings").join("speech-models"));
     std::fs::create_dir_all(&allowed).unwrap();
     std::fs::create_dir_all(&models_dir).unwrap();
@@ -112,5 +113,33 @@ fn a_download_outside_the_automation_write_roots_is_refused_before_it_starts() {
     // refused for the model's folder, before anything is fetched or created there
     assert!(err.contains(&folder.display().to_string()), "{err}");
     assert!(!folder.exists(), "the model folder was created outside the write roots");
-    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn a_clip_longer_than_one_render_holds_is_refused_not_cut_short() {
+    let (mut e, _) = engine_with_clip(0);
+    let s = e.session_mut();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Surround51, Some("Surround interview"));
+    let id = s.new_clip_id();
+    // under the recogniser's hour, but past what one 5.1 render holds
+    let limit = crate::io::render_limit(s.track(t).map_or(1, |t| t.channels())) as i64;
+    let len = limit + RATE as i64;
+    assert!(len < craft_asr::audio::MAX_SAMPLES as i64 / asr::SAMPLE_RATE as i64 * RATE as i64, "the case must sit under the hour");
+    crate::edit::place_clip(s, t, Clip::audio(id, "surround interview", SourceId(7), 0, 0, len));
+    let err = e.execute("transcript.clips", &json!({"clip": id.0})).unwrap_err().to_string();
+    assert!(err.contains("surround interview"), "the refusal should name the clip: {err}");
+}
+
+#[test]
+fn a_model_outside_the_automation_read_roots_is_not_read() {
+    let (mut e, id) = engine_with_clip(0);
+    let tmp = tempfile::tempdir().unwrap();
+    let (allowed, models_dir) = (tmp.path().join("allowed"), tmp.path().join("settings").join("speech-models"));
+    std::fs::create_dir_all(&allowed).unwrap();
+    e.speech_models = Some(models_dir.clone());
+    e.transcriber = None;
+    let roots = crate::file_access::AutomationRoots::new(&[allowed.as_path()], &[allowed.as_path()]).unwrap();
+    let err = crate::file_access::confine(roots.as_ref(), || e.execute("transcript.clips", &json!({"clip": id.0}))).unwrap_err().to_string();
+    let folder = models::model_dir(&models_dir, models::find(models::DEFAULT_MODEL).unwrap());
+    assert!(err.contains(&folder.display().to_string()), "refused for the model's files: {err}");
 }
