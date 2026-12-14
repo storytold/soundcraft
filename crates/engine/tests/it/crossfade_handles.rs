@@ -131,3 +131,27 @@ fn a_stretched_clip_counts_its_handles_in_timeline_samples() {
     let b = e.session().find_clip(b).unwrap().1.clone();
     assert_eq!(b.source_offset(), 50, "B starts 100 timeline samples earlier, 50 file frames");
 }
+
+#[test]
+fn a_stretched_clip_crossfaded_at_both_ends_stays_inside_its_file() {
+    // A 0..1000, B 1000..2000, C 2000..3000. Only B has audio past its edges: it plays its
+    // 500-frame file at a third of the speed from frame 100, so 300 timeline samples before its
+    // start and 200 after its end. Extending its start by 100 moves the offset by a rounded 33
+    // frames, which leaves 199 timeline samples after its end, not 200.
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    s.sources.push(source(1, 1000));
+    s.sources.push(source(2, 500));
+    let (a, b, c) = (s.new_clip_id(), s.new_clip_id(), s.new_clip_id());
+    let mut cb = Clip::audio(b, "b", SourceId(2), 100, 1000, 1000);
+    cb.stretch = 3.0;
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips =
+        vec![Clip::audio(a, "a", SourceId(1), 0, 0, 1000), cb, Clip::audio(c, "c", SourceId(1), 0, 2000, 1000)];
+    e.execute("edit.fades_create", &json!({"tracks": [t.0], "start": 900, "end": 2300})).unwrap();
+    let b = e.session().find_clip(b).unwrap().1.clone();
+    assert_eq!((b.start, b.source_offset()), (900, 67));
+    // The last sample B plays has to come from inside its file: offset + rel / stretch < 500.
+    assert!(b.source_offset() + (b.length - 1) / 3 < 500, "B reads past its file: {b:?}");
+    assert_eq!(b.end(), 2199);
+}

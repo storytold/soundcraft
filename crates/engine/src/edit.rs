@@ -993,17 +993,18 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
     if range.is_empty() {
         return out;
     }
+    // File lengths under each clip; the handles are worked out from the clip as it is when its
+    // boundary comes up, since extending a stretched clip's start rounds its offset.
+    let material: Vec<(ClipId, Option<Samples>)> = {
+        let Some(tr) = s.track(track) else { return out };
+        tr.clips().iter().map(|c| (c.id, material_len(s, c))).collect()
+    };
     // Handles in timeline samples, (after the end, before the start): the mixer plays a stretched
     // clip from `offset + rel / stretch`, so each file sample spans `stretch` timeline samples.
-    let handles: Vec<(ClipId, Samples, Samples)> = {
-        let Some(tr) = s.track(track) else { return out };
-        tr.clips()
-            .iter()
-            .map(|c| {
-                let after = material_len(s, c).map_or(0, |n| timeline_len(n.saturating_sub(c.source_offset()), c.stretch).saturating_sub(c.length));
-                (c.id, after.max(0), timeline_len(c.source_offset(), c.stretch).max(0))
-            })
-            .collect()
+    let handles = |c: &Clip| {
+        let n = material.iter().find(|m| m.0 == c.id).and_then(|m| m.1);
+        let after = n.map_or(0, |n| timeline_len(n.saturating_sub(c.source_offset()), c.stretch).saturating_sub(c.length));
+        (after.max(0), timeline_len(c.source_offset(), c.stretch).max(0))
     };
     let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) else { return out };
     pl.sort();
@@ -1016,8 +1017,8 @@ pub fn create_fades(s: &mut Session, track: TrackId, range: Range, shape: FadeSh
         if b.start == boundary && range.start < boundary && range.end > boundary {
             let before = boundary - range.start.max(a.start);
             let after = range.end.min(b.end()) - boundary;
-            let a_handle = handles.iter().find(|h| h.0 == a.id).map_or(0, |h| h.1);
-            let b_handle = handles.iter().find(|h| h.0 == b.id).map_or(0, |h| h.2);
+            let a_handle = handles(&a).0;
+            let b_handle = handles(&b).1;
             // Extend each clip into the other's territory using its handles.
             let ext_a = after.min(a_handle).max(0);
             let ext_b = before.min(b_handle).max(0);
