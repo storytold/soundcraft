@@ -510,9 +510,12 @@ impl SoundApp {
     }
 
     /// [`Self::locate`], then stop the transport there when that ended a record pass: any pass,
-    /// or only one that was going round a loop when `loop_only`.
-    fn locate_then_stop(&mut self, at: Samples, loop_only: bool) {
+    /// or only one that was going round a loop when `loop_only`. `cue_after` is whether a `Cue`
+    /// follows in the same batch: the selection its command set came after the stop, so the stop
+    /// keeps it.
+    fn locate_then_stop(&mut self, at: Samples, loop_only: bool, cue_after: bool) {
         if self.locate(at).is_some_and(|looped| looped || !loop_only) {
+            self.selection_cued = cue_after;
             self.stop_play();
         }
     }
@@ -521,7 +524,10 @@ impl SoundApp {
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
-        for r in reqs {
+        let mut reqs = reqs.into_iter();
+        while let Some(r) = reqs.next() {
+            // A command queued after this one in the same batch already set the selection.
+            let cue_after = reqs.as_slice().iter().any(|q| matches!(q, TransportRequest::Cue(_)));
             match r {
                 TransportRequest::ResetSession => {
                     if let Some(p) = &self.player {
@@ -599,12 +605,12 @@ impl SoundApp {
                     self.locate(at);
                 }
                 // Rewind or Fast Forward that ends a pass stops a step away from the press.
-                TransportRequest::Step(at) => self.locate_then_stop(at, false),
+                TransportRequest::Step(at) => self.locate_then_stop(at, false, cue_after),
                 // Go to End stops at the end after a loop pass; after a pass in a line it plays on.
-                TransportRequest::GoToEnd(at) => self.locate_then_stop(at, true),
+                TransportRequest::GoToEnd(at) => self.locate_then_stop(at, true, cue_after),
                 // Asked here, not when the command ran: a Record queued just before has started
                 // its pass by now.
-                TransportRequest::ReturnToZero => self.locate_then_stop(0, false),
+                TransportRequest::ReturnToZero => self.locate_then_stop(0, false, cue_after),
                 TransportRequest::PlaySelection => {
                     // A range plays once and stops at its end; an insertion point plays on from
                     // there, as Play does.
@@ -1107,6 +1113,40 @@ mod tests {
             app.handle_transport(1.0 / 60.0);
             assert_eq!(app.position(), 96_000, "at the marker after Stop (insertion follows playback: {follow})");
             assert_eq!(takes(&app), [(192_000, stopped, 2)], "one take, to the Stop");
+        }
+    }
+
+    /// Rewind, Fast Forward or Return to Zero and a marker recall handled in the same frame (a
+    /// control client's batch) keep their order: a recall after the command that ended the
+    /// pass and stopped the transport puts the insertion and the transport at the marker, and one
+    /// before it is overridden by the stop, as when they come in separate frames.
+    #[test]
+    fn a_marker_recall_after_a_stopping_locate_in_the_same_frame_is_kept() {
+        for cmd in ["transport.rewind", "transport.fast_forward", "transport.rtz"] {
+            for recall_first in [false, true] {
+                let mut app = midi_pass();
+                app.run("markers.add", json!({"at": 96_000, "number": 1})).unwrap();
+                app.run("options.insertion_follows_playback", json!({"value": true})).unwrap();
+                let pressed = app.engine.transport.position;
+                if recall_first {
+                    app.run("markers.recall", json!({"number": 1})).unwrap();
+                }
+                app.run(cmd, json!({})).unwrap();
+                if !recall_first {
+                    app.run("markers.recall", json!({"number": 1})).unwrap();
+                }
+                app.handle_transport(1.0 / 60.0);
+                assert!(!app.engine.transport.recording && !app.is_playing(), "{cmd}: the pass ends and the transport stops");
+                let expected = match (recall_first, cmd) {
+                    (false, _) => 96_000,
+                    (true, "transport.rewind") => pressed - 48_000,
+                    (true, "transport.fast_forward") => pressed + 48_000,
+                    (true, _) => 0,
+                };
+                let order = if recall_first { "recall, then the command" } else { "the command, then recall" };
+                assert_eq!(app.engine.session().edit.selection, Range::point(expected), "{cmd}, {order}: the insertion");
+                assert_eq!(app.position(), expected, "{cmd}, {order}: the transport");
+            }
         }
     }
 
