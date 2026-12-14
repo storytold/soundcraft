@@ -5,7 +5,7 @@ use egui::os::OperatingSystem;
 use egui::{Event, Key, Modifiers, Pos2, RawInput, Rect, vec2};
 use serde_json::json;
 use soundcraft_engine::TransportRequest;
-use soundcraft_model::ClipContent;
+use soundcraft_model::{ChannelFormat, ClipContent, TrackKind};
 use soundcraft_ui_egui::{Services, SoundApp, shortcuts};
 
 const MAC_CMD: Modifiers = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
@@ -31,6 +31,63 @@ fn rig(os: OperatingSystem) -> (egui::Context, SoundApp) {
 
 fn start(app: &SoundApp) -> i64 {
     app.engine.session().edit.selection.start
+}
+
+#[test]
+fn selection_audition_chords_queue_the_six_ranges_on_each_platform() {
+    use soundcraft_time::Range;
+
+    for (os, command) in OSES {
+        let (ctx, mut app) = rig(os);
+        app.run("edit.select", json!({"start": 400, "end": 600})).unwrap();
+        app.run("options.pre_roll", json!({"length": 30})).unwrap();
+        app.run("options.post_roll", json!({"length": 20})).unwrap();
+        let command_alt = Modifiers { alt: true, ..command };
+        for (key, mods, from, to) in [
+            (Key::ArrowLeft, Modifiers::ALT, 370, 400),
+            (Key::ArrowRight, command, 600, 620),
+            (Key::ArrowLeft, command, 400, 420),
+            (Key::ArrowLeft, command_alt, 370, 420),
+            (Key::ArrowRight, Modifiers::ALT, 570, 600),
+            (Key::ArrowRight, command_alt, 570, 620),
+        ] {
+            press(&ctx, &mut app, key, mods);
+            assert_eq!(
+                std::mem::take(&mut app.engine.transport_requests),
+                [TransportRequest::Audition(Range::new(from, to))],
+                "{os:?} {key:?} {mods:?}"
+            );
+        }
+        for key in [Key::ArrowLeft, Key::ArrowRight] {
+            press(&ctx, &mut app, key, Modifiers::NONE);
+        }
+        assert!(app.engine.transport_requests.is_empty());
+        assert_eq!(app.engine.session().edit.selection, Range::new(400, 600));
+    }
+}
+
+#[test]
+fn selection_audition_chords_leave_a_focused_text_field_alone() {
+    let (ctx, mut app) = rig(OperatingSystem::Mac);
+    app.run("edit.select", json!({"start": 400, "end": 600})).unwrap();
+    app.run("options.post_roll", json!({"length": 20})).unwrap();
+    let id = egui::Id::unique("audition-test-field");
+    let mut text = String::from("Track name");
+    ctx.run_ui(RawInput::default(), |ui| {
+        ui.add(egui::TextEdit::singleline(&mut text).id(id)).request_focus();
+    })
+    .textures_delta
+    .clear();
+
+    let raw = RawInput { events: keys(Key::ArrowRight, MAC_CMD), ..Default::default() };
+    ctx.run_ui(raw, |ui| {
+        ui.add(egui::TextEdit::singleline(&mut text).id(id));
+        shortcuts::handle(&mut app, ui.ctx());
+        assert_eq!(ui.ctx().memory(|m| m.focused()), Some(id));
+    })
+    .textures_delta
+    .clear();
+    assert!(app.engine.transport_requests.is_empty());
 }
 
 #[test]
@@ -200,8 +257,9 @@ fn window_keys_open_their_windows() {
 fn the_piano_roll_leaves_modified_arrows_to_the_shortcuts() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
-    app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Keys"], "start": 400, "end": 600})).unwrap();
     let ctx = egui::Context::default();
+    ctx.set_os(OperatingSystem::Windows);
     soundcraft_ui_egui::framework::install_headless(&ctx);
     let frame = |app: &mut SoundApp, events: Vec<Event>| {
         let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
@@ -225,14 +283,68 @@ fn the_piano_roll_leaves_modified_arrows_to_the_shortcuts() {
             _ => panic!("not a MIDI clip"),
         }
     };
+    let notes = |app: &SoundApp| {
+        let clip = soundcraft_ui_egui::midi_editor::target_clip(app).unwrap();
+        match &app.engine.session().find_clip(clip).unwrap().1.content {
+            ClipContent::Midi { sequence } => sequence.notes.clone(),
+            _ => panic!("not a MIDI clip"),
+        }
+    };
     let before = pitch(&app);
-    for modifiers in [ALT_SHIFT, Modifiers::ALT, MAC_CMD, Modifiers::CTRL] {
+    let notes_before = notes(&app);
+    app.run("options.post_roll", json!({"length": 20})).unwrap();
+    frame(&mut app, keys(Key::ArrowRight, PC_CTRL));
+    assert_eq!(
+        std::mem::take(&mut app.engine.transport_requests),
+        [TransportRequest::Audition(soundcraft_time::Range::new(600, 620))],
+        "Ctrl+Right auditions the post-roll while the real piano roll is under the pointer"
+    );
+    assert!(!app.is_playing());
+    assert_eq!(app.engine.session().edit.selection, soundcraft_time::Range::new(400, 600));
+    assert_eq!(notes(&app), notes_before, "audition leaves every piano-roll note unchanged");
+    for modifiers in [ALT_SHIFT, Modifiers::ALT, PC_CTRL, Modifiers::CTRL] {
         frame(&mut app, keys(Key::ArrowUp, modifiers));
     }
     frame(&mut app, keys(Key::ArrowRight, Modifiers::SHIFT));
     assert_eq!(pitch(&app), before);
     frame(&mut app, keys(Key::ArrowUp, Modifiers::NONE));
     assert_eq!(pitch(&app), before + 1);
+}
+
+/// The same audition chord remains available when the visible MIDI Editor shows its empty state.
+#[test]
+fn audition_chords_work_over_the_empty_midi_editor_without_creating_or_editing_notes() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let empty_track = app.engine.session_mut().add_track(TrackKind::Midi, ChannelFormat::Mono, Some("Empty MIDI"));
+    app.ui.show_midi_editor = true;
+    app.run("edit.select", json!({"tracks": [empty_track.0], "start": 400, "end": 600})).unwrap();
+    app.run("options.post_roll", json!({"length": 20})).unwrap();
+    let ctx = egui::Context::default();
+    ctx.set_os(OperatingSystem::Mac);
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    let frame = |app: &mut SoundApp, events: Vec<Event>| {
+        let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        })
+        .textures_delta
+        .clear();
+    };
+    for _ in 0..6 {
+        frame(&mut app, vec![]);
+    }
+    let body = ctx.data(|d| d.get_temp::<Rect>(egui::Id::unique("soundcraft-midi-body"))).unwrap();
+    frame(&mut app, vec![Event::PointerMoved(body.center())]);
+    assert!(app.engine.session().track(empty_track).unwrap().clips().is_empty());
+    frame(&mut app, keys(Key::ArrowRight, MAC_CMD));
+    assert_eq!(
+        app.engine.transport_requests,
+        [TransportRequest::Audition(soundcraft_time::Range::new(600, 620))],
+        "Cmd+Right auditions the post-roll over the visible empty-state panel"
+    );
+    assert_eq!(app.engine.session().edit.selection, soundcraft_time::Range::new(400, 600));
+    assert!(app.engine.session().track(empty_track).unwrap().clips().is_empty(), "audition does not create a MIDI clip");
 }
 
 /// Shift+Up moves the selection to the same note an octave above, past intervening notes in the chord.

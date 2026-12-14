@@ -54,6 +54,7 @@ impl SoundApp {
             midi_take_lost: 0,
             midi_take_inputs: Vec::new(),
             play_loop: None,
+            auditioning: false,
             lost_shown: 0,
             take_plan: None,
             ui: UiState::default(),

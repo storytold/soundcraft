@@ -105,6 +105,8 @@ pub enum TransportRequest {
     Record,
     Locate(Samples),
     PlaySelection,
+    /// Audition captured bounds once without moving the edit selection on stop.
+    Audition(soundcraft_time::Range),
     Pause,
     HalfSpeed,
     Scrub(Samples),

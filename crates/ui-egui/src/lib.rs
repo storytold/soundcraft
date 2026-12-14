@@ -436,6 +436,8 @@ pub struct SoundApp {
     midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
+    /// This pass must leave the edit selection alone when it stops.
+    auditioning: bool,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
