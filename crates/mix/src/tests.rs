@@ -3061,6 +3061,52 @@ fn a_hosted_instrument_muted_by_its_mute_lane_wakes_nothing_downstream() {
 }
 
 #[test]
+fn a_stop_where_the_mute_lane_closes_lets_no_delayed_audio_past_the_master_inserts() {
+    // A latent insert on a silent audio track delays the instrument for compensation; the main
+    // mix goes through a master gain insert that turns it well down. The instrument's Mute lane
+    // is closed up to 512, open up to 2048 and closed again from there.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    s.edit.delay_compensation = true;
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    eng.adopt(vec![PreparedInstance {
+        track: audio,
+        slot: 0,
+        id: "clap:test.lat".into(),
+        ch: 1,
+        plugin: Box::new(Lat(256, soundcraft_dsp::create("gain").unwrap())),
+    }]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    let mut down = Insert::new("gain");
+    down.params.insert("gain".into(), -24.0);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(down);
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Mute);
+    for (at, value) in [(0, 1.0), (511, 1.0), (512, 0.0), (2047, 0.0), (2048, 1.0)] {
+        lane.set_point(at, value);
+    }
+    s.track_mut(t).unwrap().automation.push(lane);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let loudest = |out: &[Vec<f32>]| out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+    // Stopped where the lane is closed.
+    (0..2).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    // Played through the open part, as far as the end of the range.
+    eng.monitor_only = false;
+    let mut through_master = 0.0f32;
+    for b in 1..4 {
+        eng.render(&s, b * 512, 512, &mut out);
+        through_master = through_master.max(loudest(&out));
+    }
+    assert!(through_master > 1e-3, "the instrument is not heard while playing");
+    // Playback ends there on its own (no reset), where the lane closes: what the alignment
+    // delay still holds may not reach the output past the master gain.
+    eng.monitor_only = true;
+    for _ in 0..2 {
+        eng.render(&s, 2048, 512, &mut out);
+        assert!(loudest(&out) <= through_master * 1.01, "delayed audio skipped the master inserts after the stop");
+    }
+}
+
+#[test]
 fn muting_a_delayed_hosted_instrument_lets_nothing_past_the_master_inserts() {
     // A latent insert on a silent audio track delays the instrument for compensation; the main
     // mix goes through a master gain insert that turns it well down.

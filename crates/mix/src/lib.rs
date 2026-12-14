@@ -313,6 +313,7 @@ impl MixEngine {
             }
             s.held.clear();
             s.chase = true;
+            s.route_muted = false;
             s.fader_db = None;
             s.live.clear();
             s.align.clear();
@@ -492,6 +493,10 @@ impl MixEngine {
                     route_onward(t, st, &busses, &mut self.instrument_busses, &mut self.instrument_main, blk, [align, align]);
                 }
             }
+        } else {
+            // Its delay lines fill again meanwhile: a strip found muted at the next such stop
+            // has to let them go then.
+            work.iter_mut().for_each(|(_, st)| st.route_muted = false);
         }
         self.busses = busses;
         // Delay compensation: align every strip to the slowest. Direct-to-main outputs also wait
@@ -654,6 +659,8 @@ impl MixEngine {
             let align = if pdc { lmax_a.saturating_sub(st.latency) } else { 0 };
             if instruments_only {
                 route_onward(t, &mut st, &self.busses, &mut self.instrument_busses, &mut self.instrument_main, blk, [align, 0]);
+            } else {
+                st.route_muted = false;
             }
             let ch = st.buf.len();
             st.align.set(align, ch);
