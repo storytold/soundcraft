@@ -880,6 +880,86 @@ fn a_held_take_keeps_its_file_in_the_clip_list_through_undo_and_redo() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A held take's file keeps its own entry when Redo brings back a step whose file had the same id. A pass whose
+/// takes are all held makes no undo step, so the Redo list stays, and a step undone before the pass can hold a
+/// file of the id the take's file got. Redo then brings that file back, and the take's file is kept beside it
+/// under a new id: the take is placed with its own audio, and the other file is left as it was.
+#[test]
+fn a_held_take_keeps_its_own_file_when_redo_brings_back_another_of_its_id() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-redo-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (take, other) = (dir.join("Take_01.wav"), dir.join("Other_01.wav"));
+    std::fs::write(&take, wav_24k()).unwrap();
+    std::fs::write(&other, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    let t2 = new_track(&mut e);
+    assert_eq!(soundcraft_engine::io::add_recording(&mut e, 0, vec![(t2, other)], None).len(), 1);
+    let named = |e: &Engine, name: &str| e.session().sources.iter().filter(|s| s.name == name).map(|s| s.id).collect::<Vec<_>>();
+    let other_id = named(&e, "Other_01");
+    assert!(e.undo(), "undo the other file's pass");
+    assert!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, take)], None).is_empty(), "the take is held");
+    assert_eq!(named(&e, "Take_01"), other_id, "the take's file got the id the undone file had");
+    assert!(e.redo(), "the Redo list is still there");
+    assert_eq!(named(&e, "Other_01"), other_id, "the other file is back as it was");
+    let take_id = named(&e, "Take_01");
+    assert_eq!(take_id.len(), 1, "the take's file stays in the Clip List");
+    assert_ne!(take_id, other_id, "under an id of its own");
+    assert!(e.session().pool.get(take_id[0]).is_some(), "with its audio");
+    assert!(e.session().next_id > take_id[0].0.max(other_id[0].0));
+    let placed = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((placed["placed"].as_u64(), placed["left_out"].as_u64()), (Some(1), Some(0)), "{placed}");
+    let at = e.session().track(t).unwrap().clips().iter().find(|c| c.start == 12_000).and_then(Clip::source);
+    assert_eq!(at, Some(take_id[0]), "the take plays its own file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Undo of a pass that placed one take and held another takes the placed take away but keeps the held one with its
+/// file: a file imported afterwards gets an id of its own, and Place Held Takes places the take's own audio, not the
+/// imported file's.
+#[test]
+fn undo_of_a_pass_then_an_import_never_gives_the_held_take_the_imported_file() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-held-undo-pass-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (held, placed) = (dir.join("Held_01.wav"), dir.join("Placed_01.wav"));
+    std::fs::write(&held, wav_24k()).unwrap();
+    std::fs::write(&placed, wav_24k()).unwrap();
+    let (mut e, t, ids) = long("slip", &[(0, 96_000, 0)]);
+    run(&mut e, "clip.edit_lock", json!({"clips": [ids[0].0]}));
+    let t2 = new_track(&mut e);
+    assert_eq!(soundcraft_engine::io::add_recording(&mut e, 12_000, vec![(t, held), (t2, placed)], None).len(), 1, "one placed");
+    assert_eq!(e.locked_takes.held.len(), 1, "one held");
+    let named = |e: &Engine, name: &str| e.session().sources.iter().filter(|s| s.name == name).map(|s| s.id).collect::<Vec<_>>();
+    let id = named(&e, "Held_01");
+    assert!(e.undo(), "undo the pass");
+    assert!(named(&e, "Placed_01").is_empty(), "the placed take went with the pass");
+    assert_eq!(named(&e, "Held_01"), id, "the held take's file stays");
+    soundcraft_engine::io::import_audio_bytes(&mut e, "Imported.wav", &wav_24k(), None, Some(t2), 200_000).unwrap();
+    assert_ne!(named(&e, "Imported"), id, "the import gets an id of its own");
+    let done = e.execute("transport.place_held_takes", &json!({})).unwrap();
+    assert_eq!((done["placed"].as_u64(), done["left_out"].as_u64()), (Some(1), Some(0)), "{done}");
+    let at = e.session().track(t).unwrap().clips().iter().find(|c| c.start == 12_000).and_then(Clip::source);
+    assert_eq!(at, Some(id[0]), "the take plays its own file");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The pass's choice for a take over an edit-locked clip is made by the call that starts the pass: a
+/// `transport.record` that punches out keeps the choice the pass started with.
+#[test]
+fn the_record_call_that_ends_a_pass_keeps_its_choice_over_edit_locked_clips() {
+    use soundcraft_engine::io::OverEditLocked;
+    for (start, end) in [("place", json!({})), ("keep", json!({"over_edit_locked": "place"})), ("ask", json!({"over_edit_locked": "keep"}))] {
+        let mut e = Engine::default();
+        run(&mut e, "transport.record", json!({"over_edit_locked": start}));
+        e.transport.recording = true;
+        let r = e.execute("transport.record", &end).unwrap();
+        assert_eq!(e.over_edit_locked, OverEditLocked::parse(start).unwrap(), "{start} then {end}");
+        assert_eq!(r["over_edit_locked"], start, "{start} then {end}: returns the choice in effect");
+    }
+    let mut e = Engine::default();
+    assert!(e.execute("transport.record", &json!({"over_edit_locked": "nope"})).is_err(), "a bad choice is still refused");
+}
+
 /// A MIDI take recorded over an edit-locked MIDI clip is never held and never asks: inside the clip it replaces the
 /// clip's notes over the recorded range, and the clip keeps its place, its id and its lock. A note of the clip that
 /// starts before the take and still sounds when it begins ends there. A part of the take outside the clip becomes a

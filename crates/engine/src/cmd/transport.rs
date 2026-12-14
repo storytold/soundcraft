@@ -18,7 +18,7 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(noundo "transport.stop", "Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Stop); Ok(json!({})) }),
         cmd!(noundo "transport.toggle", "Play/Stop", [], Some("Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::TogglePlay); Ok(json!({})) }),
-        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way. A time-locked clip is always cut around the take. Returns the choice in effect", always, record),
+        cmd!(noundo "transport.record", "Record", [], Some("Cmd+Space"), "{over_edit_locked?: \"keep\"|\"place\"|\"ask\"} — what the pass does with an audio take that would change an edit-locked clip: keep (default) holds it off the timeline (its file stays in the Clip List; see transport.held_takes), place cuts the clip around the take (the pieces stay edit-locked), ask holds it and the window asks at the end of the pass. The call that starts the pass chooses: during a pass the choice is kept and the param only checked. A MIDI take is recorded into an edit-locked MIDI clip whatever the choice: the clip keeps its place and lock, and its notes over the recorded range give way. A time-locked clip is always cut around the take. Returns the choice in effect", always, record),
         cmd!(query "transport.held_takes", "Held Takes", [], None, "{} — the takes the last record pass held because they would change an edit-locked clip: track, start, end, kind (audio: a MIDI take is never held) and the edit-locked clips they cover. They are held until the next record pass ends or the session is replaced; while held, a take's file stays in the Clip List through Undo and Redo; Undo or Redo that takes a take's track away lets that take go", always, held_takes),
         cmd!(
             "transport.place_held_takes",
@@ -62,9 +62,12 @@ fn record(e: &mut Engine, p: &Value) -> Result<Value> {
             .and_then(OverEditLocked::parse)
             .ok_or_else(|| bad("transport.record", "`over_edit_locked` must be \"keep\", \"place\" or \"ask\""))?,
     };
-    e.over_edit_locked = over;
+    // The call that starts the pass chooses; one that ends it (a punch-out) keeps that choice.
+    if !e.transport.recording {
+        e.over_edit_locked = over;
+    }
     e.transport_requests.push(TransportRequest::Record);
-    Ok(json!({"over_edit_locked": over.name()}))
+    Ok(json!({"over_edit_locked": e.over_edit_locked.name()}))
 }
 
 fn held_takes(e: &mut Engine, _: &Value) -> Result<Value> {

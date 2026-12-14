@@ -67,6 +67,10 @@ pub struct HeldTake {
     /// together or not at all.
     pub take: usize,
     pub clip: Clip,
+    /// The path of the clip's file, for an audio take: which file the clip's source id names. Undo
+    /// and Redo can bring back another file under that id, and then the take's file is kept under a
+    /// new one ([`LockedTakes::keep_files`]).
+    pub file: Option<String>,
     pub locked: Vec<String>,
 }
 
@@ -120,24 +124,40 @@ impl LockedTakes {
     /// Undo or Redo replaced `before` with `after`: a held take's file that `after` no longer has
     /// (the file came in with the pass, which made no undo step) is put back, with its audio, and
     /// `after`'s next id is moved past it, so the take stays placeable with its own audio and no
-    /// later file takes its id. The takes whose track went are already let go.
-    pub(crate) fn keep_files(&self, before: &Session, after: &mut std::sync::Arc<Session>) {
-        let mut missing: Vec<SourceId> =
-            self.held.iter().filter_map(|h| h.clip.source()).filter(|id| after.source(*id).is_none() && before.source(*id).is_some()).collect();
-        missing.sort_unstable();
-        missing.dedup();
-        if missing.is_empty() {
-            return;
-        }
-        let s = std::sync::Arc::make_mut(after);
-        for id in missing {
-            if let Some(src) = before.source(id) {
-                s.sources.push(src.clone());
+    /// later file takes its id. When `after` has another file under that id (a step on the Redo
+    /// list, which a pass of held takes leaves, made it before the pass), the take's file is put
+    /// back under a new id and the take's clips follow it. The takes whose track went are already
+    /// let go.
+    pub(crate) fn keep_files(&mut self, before: &Session, after: &mut std::sync::Arc<Session>) {
+        // (the id in `before`, the id in `after`) of each file put back.
+        let mut moved: Vec<(SourceId, SourceId)> = Vec::new();
+        for h in &mut self.held {
+            let (Some(id), Some(path)) = (h.clip.source(), h.file.as_deref()) else { continue };
+            if after.source(id).is_some_and(|src| src.path == path) {
+                continue;
             }
-            if let Some(audio) = before.pool.get(id) {
-                s.pool.insert(id, std::sync::Arc::clone(audio));
+            let Some(src) = before.source(id).filter(|src| src.path == path) else { continue };
+            let to = match moved.iter().find(|m| m.0 == id) {
+                Some(m) => m.1,
+                None => {
+                    let s = std::sync::Arc::make_mut(after);
+                    let to = if s.source(id).is_none() {
+                        s.next_id = s.next_id.max(id.0.saturating_add(1));
+                        id
+                    } else {
+                        SourceId(s.alloc())
+                    };
+                    s.sources.push(soundcraft_model::Source { id: to, ..src.clone() });
+                    if let Some(audio) = before.pool.get(id) {
+                        s.pool.insert(to, std::sync::Arc::clone(audio));
+                    }
+                    moved.push((id, to));
+                    to
+                }
+            };
+            if let ClipContent::Audio { source, .. } = &mut h.clip.content {
+                *source = to;
             }
-            s.next_id = s.next_id.max(id.0.saturating_add(1));
         }
     }
 }
@@ -197,6 +217,7 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
             s.track(track).map_or((0, String::new()), |t| (t.active_playlist, t.playlist().map_or_else(String::new, |p| p.name.clone())));
         let take = locks.report.held.last().map_or(0, |h| h.take + 1);
         let held = clips.into_iter().map(|clip| HeldTake {
+            file: clip.source().and_then(|id| s.source(id)).map(|src| src.path.clone()),
             track,
             playlist: Some(playlist),
             before_deletes: Vec::new(),
@@ -220,13 +241,14 @@ pub(crate) fn place_take_clips(s: &mut Session, track: TrackId, clips: Vec<Clip>
 
 /// Where held take `h` can still go: the place among its track's playlists of the playlist it was
 /// recorded on, as followed through Delete Unused Playlists and Undo ([`HeldTake::playlist`]).
-/// None when its track, that playlist or its file is no longer in the session, or when the
-/// playlist at that place no longer has the name it had.
+/// None when its track, that playlist or its file is no longer in the session (the clip's source id
+/// no longer names its file), or when the playlist at that place no longer has the name it had.
 fn destination(s: &Session, h: &HeldTake) -> Option<usize> {
     let playlist = h.playlist?;
     let t = s.track(h.track)?;
     let named = t.playlists.get(playlist).is_some_and(|p| p.name == h.playlist_name);
-    (named && h.clip.source().is_none_or(|src| s.source(src).is_some())).then_some(playlist)
+    let file = h.clip.source().is_none_or(|id| s.source(id).is_some_and(|src| h.file.as_deref().is_none_or(|path| src.path == path)));
+    (named && file).then_some(playlist)
 }
 
 /// The edit-locked clips that placing the held takes would cut now, on the playlists they would go
