@@ -85,13 +85,13 @@ fn the_editor_previews_the_notes_then_selects_them() {
     h.key_press(Key::Enter);
     h.run_steps(3);
     assert!(h.get_by_role_and_label(Role::CheckBox, "Pitch").is_focused(), "opening the popup moves the focus into it");
-    let count = h.get_by_label("2 of 4 notes match.");
+    let count = h.get_by_label("Matching notes: 2 of 4.");
     assert_eq!(count.accesskit_node().live(), egui::accesskit::Live::Polite, "the count changes away from the focus");
 
     // Widening the velocity range only previews.
     h.state_mut().ops.split_velocity = (1, 112);
     h.run_steps(3);
-    assert!(h.query_by_label("3 of 4 notes match.").is_some(), "the count follows the criteria");
+    assert!(h.query_by_label("Matching notes: 3 of 4.").is_some(), "the count follows the criteria");
     assert!(h.state().midi.selected.is_empty(), "the preview selected notes");
     assert_eq!(notes(&mut h, clip), before, "the preview changed notes");
 
@@ -102,7 +102,7 @@ fn the_editor_previews_the_notes_then_selects_them() {
     assert_eq!(selected.len(), 3, "{selected:?}");
     assert!(selected.iter().all(|i| before[*i]["velocity"].as_u64() <= Some(112)), "{selected:?} {before:?}");
     assert_eq!(announced(&h), ["3 notes selected."]);
-    assert!(h.query_by_label("3 of 4 notes match.").is_none(), "Select closed the popup");
+    assert!(h.query_by_label("Matching notes: 3 of 4.").is_none(), "Select closed the popup");
     assert!(h.get_by_role_and_label(Role::Button, "Select…").is_focused(), "the focus is back on the button");
 }
 
@@ -124,12 +124,41 @@ fn escape_discards_the_preview() {
         h.run_steps(3);
         h.state_mut().ops.split_velocity = (1, 127);
         h.run_steps(2);
-        assert!(h.query_by_label("4 of 4 notes match.").is_some(), "keyboard {keyboard}: the popup is open");
+        assert!(h.query_by_label("Matching notes: 4 of 4.").is_some(), "keyboard {keyboard}: the popup is open");
         h.key_press(Key::Escape);
         h.run_steps(3);
-        assert!(h.query_by_label("4 of 4 notes match.").is_none(), "keyboard {keyboard}: Escape closed the popup");
+        assert!(h.query_by_label("Matching notes: 4 of 4.").is_none(), "keyboard {keyboard}: Escape closed the popup");
         assert_eq!(h.state().midi.selected, [0], "keyboard {keyboard}: the preview became the selection");
         let focused = h.get_by_role_and_label(Role::Button, "Select…").is_focused();
         assert_eq!(focused, keyboard, "keyboard {keyboard}: the focus went back to the button");
     }
+}
+
+/// A Delete in the window that leaves the editor's clip alone keeps the notes selected there; one
+/// that removes notes from it drops the selection, whose indices would point at other notes.
+#[test]
+fn the_window_drops_the_editors_selection_only_when_it_changes_that_clip() {
+    let (mut h, clip) = harness();
+    let app = h.state_mut();
+    let other = app.run("midi.new_clip", json!({"track": "Strings", "start": 96_000, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+    app.run("midi.note_add", json!({"clip": other, "pitch": 60, "start_ticks": 0, "length_ticks": 120, "velocity": 10})).unwrap();
+    app.run("edit.select", json!({"clips": [clip, other]})).unwrap();
+    soundcraft_ui_egui::menus::invoke_menu(app, "event.select_split_notes", "Event > MIDI Operations > Select/Split Notes...");
+    h.run_steps(3);
+    assert_eq!(h.state().midi.clip.map(|c| c.0), Some(clip), "the editor shows the first clip");
+    h.state_mut().midi.selected = vec![0];
+    // Only the other clip's note is this soft.
+    h.state_mut().ops.split_velocity = (1, 20);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Delete").click();
+    h.run_steps(3);
+    assert!(notes(&mut h, other).is_empty(), "the other clip's note was deleted");
+    assert_eq!(h.state().midi.selected, [0], "the editor's clip lost no notes");
+    // Both soft notes of the editor's clip.
+    h.state_mut().ops.split_velocity = (1, 50);
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Delete").click();
+    h.run_steps(3);
+    assert_eq!(notes(&mut h, clip).len(), 2, "the soft notes were deleted");
+    assert!(h.state().midi.selected.is_empty(), "the selection still points into the changed clip");
 }

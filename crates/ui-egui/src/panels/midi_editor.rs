@@ -411,11 +411,7 @@ fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Opt
             };
             let picked = soundcraft_engine::cmd::select_split_preview(session, cid, &select_split_params(&app.ops, "select")).ok();
             let matched = picked.as_ref().map_or(0, Vec::len);
-            let count = if matched == 0 {
-                crate::localization::text("No notes match.").to_string()
-            } else {
-                crate::localized_format!("{count} of {total} notes match.", count = matched, total = total)
-            };
+            let count = crate::localized_format!("Matching notes: {count} of {total}.", count = matched, total = total);
             // The preview changes in the roll, away from the focus: say how many it picks.
             let said = ui.label(count);
             ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));

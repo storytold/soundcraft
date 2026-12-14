@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select/Split Notes...",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?, pitch_from?: 0, pitch_to?: 127, velocity_from?: 0, velocity_to?: 127, length_from?: 0, length_to?: ticks | '1/16', '1/8t'…, action?: select|delete|split|copy} — the notes inside every range. select returns their indices per clip; split moves them, and copy copies them, to a new instrument track under each source track",
+            "{clips?, pitch_from?: 0, pitch_to?: 127, velocity_from?: 0, velocity_to?: 127, length_from?: 0, length_to?: ticks | '1/16', '1/8t'…, action?: select|delete|split|copy} — the notes inside every range. Every action returns, per clip, the indices those notes had before it ran; split moves them, and copy copies them, to a new instrument track under each source track. A bound that isn't a number (or, for length, a note value) is refused",
             has_selection,
             select_split
         ),
@@ -322,24 +322,31 @@ enum SplitAction {
     Copy,
 }
 
-/// A note-length bound in ticks, given as ticks or a note value. A value it can't read is an
-/// error, not a default: a wrong bound would pick the wrong notes.
-fn length_bound(p: &Value, key: &str, id: &str) -> Result<Option<i64>> {
-    let ticks = match p.get(key) {
-        None | Some(Value::Null) => return Ok(None),
-        Some(Value::Number(n)) => n.as_i64().or_else(|| n.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64)),
-        Some(Value::String(s)) => note_value_ticks(s),
-        Some(_) => None,
-    };
-    ticks.map(|t| Some(t.max(0))).ok_or_else(|| bad(id, format!("`{key}` must be ticks or a note value such as '1/16'")))
+/// A number, rounded to a whole one.
+fn whole(v: &Value) -> Option<i64> {
+    v.as_i64().or_else(|| v.as_f64().filter(|f| f.is_finite()).map(|f| f.round() as i64))
+}
+
+/// The Select/Split Notes bound under `key`, read by `read`; `None` when it is absent or null. A
+/// value it can't read is an error, not a default: a wrong bound would pick the wrong notes, and
+/// delete or move them.
+fn bound(p: &Value, key: &str, id: &str, read: impl Fn(&Value) -> Option<i64>, what: &str) -> Result<Option<i64>> {
+    match p.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(v) => read(v).map(Some).ok_or_else(|| bad(id, format!("`{key}` must be {what}"))),
+    }
 }
 
 fn note_filter(p: &Value, id: &str) -> Result<NoteFilter> {
-    let byte = |key: &str, d: i64| i64_or(p, key, d).clamp(0, 127) as u8;
+    let byte = |key: &str, d: u8| -> Result<u8> { Ok(bound(p, key, id, whole, "a number")?.map_or(d, |v| v.clamp(0, 127) as u8)) };
+    let length = |key: &str, d: i64| -> Result<i64> {
+        let ticks = |v: &Value| whole(v).or_else(|| note_value_ticks(v.as_str()?));
+        Ok(bound(p, key, id, ticks, "ticks or a note value such as '1/16'")?.map_or(d, |t| t.max(0)))
+    };
     Ok(NoteFilter {
-        pitch: (byte("pitch_from", 0), byte("pitch_to", 127)),
-        velocity: (byte("velocity_from", 0), byte("velocity_to", 127)),
-        length: (length_bound(p, "length_from", id)?.unwrap_or(0), length_bound(p, "length_to", id)?.unwrap_or(i64::MAX)),
+        pitch: (byte("pitch_from", 0)?, byte("pitch_to", 127)?),
+        velocity: (byte("velocity_from", 0)?, byte("velocity_to", 127)?),
+        length: (length("length_from", 0)?, length("length_to", i64::MAX)?),
     })
 }
 
@@ -385,9 +392,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         let ClipContent::Midi { sequence } = &c.content else { continue };
         let indices = picked(&sequence.notes, &filter);
         matched += indices.len();
-        if action == SplitAction::Select {
-            found.push(json!({"clip": cid, "indices": indices}));
-        }
+        found.push(json!({"clip": cid, "indices": indices}));
     }
     if action == SplitAction::Select {
         return Ok(json!({"matched": matched, "action": "select", "clips": found}));
@@ -398,7 +403,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => "split",
     };
     if matched == 0 {
-        return Ok(json!({"matched": 0, "action": name, "tracks": []}));
+        return Ok(json!({"matched": 0, "action": name, "clips": found, "tracks": []}));
     }
     let s = e.session_mut();
     let mut new_tracks: std::collections::BTreeMap<u64, TrackId> = Default::default();
@@ -428,7 +433,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
         };
         super::midi::place_notes(s, nt, &c, hit);
     }
-    Ok(json!({"matched": matched, "action": name, "tracks": new_tracks.values().collect::<Vec<_>>()}))
+    Ok(json!({"matched": matched, "action": name, "clips": found, "tracks": new_tracks.values().collect::<Vec<_>>()}))
 }
 
 fn input_quantize_state(s: &Session) -> Value {
@@ -1152,10 +1157,14 @@ mod tests {
         assert_eq!(notes_of(&e, clip).len(), 5);
     }
 
+    /// A bound it can't read is refused, not read as the full range: a pitch range given as note
+    /// names would otherwise delete every note.
     #[test]
-    fn an_unreadable_length_bound_is_refused() {
+    fn an_unreadable_bound_is_refused() {
         let (mut e, _, clip) = legato_and_staccato();
-        assert!(e.execute("event.select_split_notes", &json!({"length_to": "short", "action": "delete"})).is_err());
+        for (key, value) in [("length_to", "short"), ("pitch_from", "C3"), ("velocity_to", "loud")] {
+            assert!(e.execute("event.select_split_notes", &json!({key: value, "action": "delete"})).is_err(), "{key}: {value}");
+        }
         assert_eq!(notes_of(&e, clip).len(), 5);
     }
 

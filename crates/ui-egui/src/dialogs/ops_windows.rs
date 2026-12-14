@@ -429,38 +429,48 @@ pub(crate) fn select_split_params(o: &OpsState, action: &str) -> Value {
     p
 }
 
-/// After a Select/Split Notes action: show a selection in the MIDI Editor, drop one that no longer
-/// points at the same notes, and say what happened.
+/// The indices an `event.select_split_notes` result `v` gives for the notes that matched in
+/// `clip`, as they were before the action ran.
+fn matched_in(v: &Value, clip: soundcraft_model::ClipId) -> Vec<usize> {
+    v["clips"]
+        .as_array()
+        .and_then(|cs| cs.iter().find(|c| c["clip"].as_u64() == Some(clip.0)))
+        .and_then(|c| serde_json::from_value(c["indices"].clone()).ok())
+        .unwrap_or_default()
+}
+
+/// After a Select/Split Notes action: show a selection in the MIDI Editor, drop one whose notes
+/// the action removed (its indices would point at other notes), and say what happened.
 fn select_split_done(app: &mut SoundApp, action: &str, v: &Value) -> String {
     let matched = v["matched"].as_u64().unwrap_or(0);
     if matched == 0 {
         return crate::localization::text("No notes match.").into();
     }
+    if matches!(action, "delete" | "split") && app.midi.clip.is_some_and(|c| !matched_in(v, c).is_empty()) {
+        app.midi.selected.clear();
+    }
     match action {
         "select" => {
             let target = crate::panels::midi_editor::target_clip(app);
-            let shown: Vec<usize> = target
-                .and_then(|t| v["clips"].as_array()?.iter().find(|c| c["clip"].as_u64() == Some(t.0)))
-                .and_then(|c| serde_json::from_value(c["indices"].clone()).ok())
-                .unwrap_or_default();
+            let shown = target.map(|t| matched_in(v, t)).unwrap_or_default();
             if let Some(t) = target {
                 app.midi.select_notes(t, shown.clone());
             }
             let _ = app.run("window.midi_front", json!({}));
-            if shown.len() as u64 == matched {
-                crate::localized_format!("{count} notes selected.", count = matched)
-            } else {
+            if shown.len() as u64 != matched {
                 crate::localized_format!(
-                    "{shown} notes selected in the MIDI Editor; {count} match in the selected clips.",
-                    shown = shown.len(),
-                    count = matched
+                    "Matching notes: {count} in the selected clips, {shown} selected in the MIDI Editor.",
+                    count = matched,
+                    shown = shown.len()
                 )
+            } else if matched == 1 {
+                crate::localized_format!("1 note selected.")
+            } else {
+                crate::localized_format!("{count} notes selected.", count = matched)
             }
         }
-        "delete" => {
-            app.midi.selected.clear();
-            crate::localized_format!("Deleted {count} notes.", count = matched)
-        }
+        "delete" if matched == 1 => crate::localized_format!("Deleted 1 note."),
+        "delete" => crate::localized_format!("Deleted {count} notes.", count = matched),
         _ => {
             let s = app.engine.session();
             let names: Vec<String> = v["tracks"]
@@ -468,11 +478,11 @@ fn select_split_done(app: &mut SoundApp, action: &str, v: &Value) -> String {
                 .map(|ts| ts.iter().filter_map(|t| s.track(soundcraft_model::TrackId(t.as_u64()?))).map(|t| t.name.clone()).collect())
                 .unwrap_or_default();
             let tracks = names.join(", ");
-            if action == "copy" {
-                crate::localized_format!("Copied {count} notes to {tracks}.", count = matched, tracks = tracks)
-            } else {
-                app.midi.selected.clear();
-                crate::localized_format!("Moved {count} notes to {tracks}.", count = matched, tracks = tracks)
+            match (action, matched) {
+                ("copy", 1) => crate::localized_format!("Copied 1 note to {tracks}.", tracks = tracks),
+                ("copy", _) => crate::localized_format!("Copied {count} notes to {tracks}.", count = matched, tracks = tracks),
+                (_, 1) => crate::localized_format!("Moved 1 note to {tracks}.", tracks = tracks),
+                _ => crate::localized_format!("Moved {count} notes to {tracks}.", count = matched, tracks = tracks),
             }
         }
     }
