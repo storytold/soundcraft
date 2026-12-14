@@ -1734,6 +1734,37 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     assert!((points[0].value + 12.0).abs() < 0.01, "{}", points[0].value);
 }
 
+/// A lane left behind by a replaced plug-in is still drawn. A drag the engine refuses must not
+/// delete the point it started from.
+#[test]
+fn a_refused_breakpoint_drag_keeps_the_point_and_says_why() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let kick = engine.session().track_by_name("Kick").unwrap().id;
+    let param = AutoParam::Plugin { slot: 0, param: "input_gain".into() };
+    engine.execute("track.view", &json!({"track": kick.0, "view": "plugin:a:input_gain"})).unwrap();
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 200.0);
+    h.state_mut().engine.execute("automation.set_point", &json!({"track": kick.0, "param": "plugin:a:input_gain", "at": at, "value": 0.5})).unwrap();
+    h.state_mut().engine.execute("mix.insert", &json!({"track": kick.0, "slot": 0, "plugin": "gain"})).unwrap();
+    h.run_steps(2);
+    let points =
+        |h: &Harness<SoundApp>| h.state().engine.session().track(kick).and_then(|t| t.lane(&param)).map(|l| l.points.clone()).unwrap_or_default();
+    let before = points(&h);
+    assert_eq!(before.len(), 1);
+    let s = h.state().engine.session_arc();
+    let t = s.track(kick).unwrap();
+    let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.0).unwrap();
+    let lane = lane_rect(t, row(&h, i), tl);
+    let (lo, hi) = super::automation::lane_range(t, &param);
+    let k = (before[0].value.clamp(lo, hi) - lo) / (hi - lo);
+    let grab = pos2(x_of(&s, tl, before[0].at), lane.max.y - 4.0 - k * (lane.height() - 8.0));
+    drag(&mut h, grab, grab + vec2(60.0, 0.0));
+    assert_eq!(points(&h), before, "the point stays where it was");
+    assert!(h.state().ui.status.contains("input_gain"), "status: {}", h.state().ui.status);
+}
+
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
 /// the clip there: the screen position of each, and the clips as they were.
 fn breakpoints_over_a_clip(tool: &str) -> (Harness<'static, SoundApp>, TrackId, [Pos2; 2], Vec<Clip>) {

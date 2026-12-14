@@ -133,13 +133,18 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 let value = auto_value(lane, lane_range(t, param), p.y);
                 if to != *from || points.get(i).is_some_and(|pt| (pt.value - value).abs() > 1e-6) {
                     let (key, pid) = (format!("breakpoint:{}", track.0), automation_id(param));
-                    if to != *from {
-                        let clear = json!({"track": track.0, "param": pid, "start": *from, "end": from.saturating_add(1)});
-                        let _ = app.engine.execute_merged("automation.clear", &clear, &key);
+                    // The new point first: if the engine refuses it, the old one stays and the user is told.
+                    match app.engine.execute_merged("automation.set_point", &json!({"track": track.0, "param": pid, "at": to, "value": value}), &key)
+                    {
+                        Ok(_) => {
+                            if to != *from {
+                                let clear = json!({"track": track.0, "param": pid, "start": *from, "end": from.saturating_add(1)});
+                                let _ = app.engine.execute_merged("automation.clear", &clear, &key);
+                            }
+                            *from = to;
+                        }
+                        Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
                     }
-                    let _ =
-                        app.engine.execute_merged("automation.set_point", &json!({"track": track.0, "param": pid, "at": to, "value": value}), &key);
-                    *from = to;
                 }
             }
         }
