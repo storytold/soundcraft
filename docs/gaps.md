@@ -108,7 +108,11 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2026-12-08):** AAF export (`file.export_aaf`) of audio tracks, clips, clip gain, fades,
   crossfades and markers, with mono audio as WAV files beside the AAF or embedded in it. It names
   what did not carry over. Disk-backed audio is read in spans. Encoding needs one complete
-  mono channel at a time, limited to 134,217,728 samples. Embedded PCM is limited to 2 GiB.
+  mono channel at a time. Both modes preserve whole unstretched sources, including handles.
+  Even a short edit can reach the 134,217,728-frame limit (about 46.6 minutes at 48 kHz,
+  23.3 at 96 kHz or 11.7 at 192 kHz). Split longer recordings before export.
+  Embedded PCM is limited to 512 MiB on desktop and 64 MiB in the browser to allow for writer
+  copies. This is not a limit on total memory. Choose an existing destination folder in either mode.
   Checked by reading the files back with craft-aaf. Third-party DAW verification remains open.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.

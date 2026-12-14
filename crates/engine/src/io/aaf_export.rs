@@ -14,8 +14,22 @@ use soundcraft_mix::{source_frames, source_span, streamed};
 use soundcraft_model::{BitDepthSetting, Session, TrackId};
 use std::path::{Path, PathBuf};
 
-/// The most audio an AAF holds inside itself: it is assembled in memory.
-const MAX_EMBEDDED_BYTES: u64 = 2 << 30;
+// Budget for the PCM retained by the source, writer, compound streams and final
+// file. The browser also needs address space for the running editor and encoder.
+fn embedded_fits(bytes: u64, web: bool) -> bool {
+    let budget = if web { 256u64 << 20 } else { 2u64 << 30 };
+    bytes.saturating_mul(4) <= budget
+}
+
+#[cfg(test)]
+#[test]
+fn embedding_reserves_space_for_writer_copies() {
+    assert!(embedded_fits(16 << 20, true));
+    assert!(!embedded_fits(128 << 20, true));
+    assert!(embedded_fits(128 << 20, false));
+    assert!(!embedded_fits(1 << 30, false));
+    assert!(!embedded_fits(u64::MAX, false));
+}
 
 fn bad(message: impl Into<String>) -> EngineError {
     EngineError::Io(message.into())
@@ -151,7 +165,7 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
     }
     // Sized before anything is rendered: stretched clips are rendered one at a time below.
     let total = export.media.iter().fold(0u64, |sum, m| sum.saturating_add((frames(session, m) as u64).saturating_mul(u64::from(bits / 8))));
-    if embedded && total > MAX_EMBEDDED_BYTES {
+    if embedded && !embedded_fits(total, web) {
         return Err(bad(if web {
             "too much audio to embed in one AAF: export fewer tracks or use the desktop app with linked audio files"
         } else {
@@ -159,12 +173,14 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
         }));
     }
     if export.media.iter().any(|media| frames(session, media) > MAX_CHANNEL_FRAMES) {
-        return Err(bad("an audio channel is too long to encode in memory: split the recording before exporting"));
+        return Err(bad(
+            "an audio channel is too long to encode in memory. Both modes use the full recording, even for a short edit. Split the recording before exporting",
+        ));
     }
     let mut written = Written::default();
     let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(false);
     let target = destination(path, replace)?;
-    let result = write_all(session, &target, bits, embedded, &mut export, &mut written);
+    let result = write_all(session, target, bits, embedded, &mut export, &mut written);
     let (bytes, changed) = match result {
         Ok(ok) => ok,
         Err(error) => {
@@ -216,7 +232,7 @@ fn sidecar_stem(name: &str) -> String {
 
 fn write_all(
     session: &Session,
-    destination: &Destination,
+    destination: Destination,
     bits: u16,
     embedded: bool,
     export: &mut Export,
@@ -265,11 +281,13 @@ fn write_all(
         export.notes.push("Audio above full scale was clipped to fit integer samples".into());
     }
     let (bytes, changed) = write(&export.document, env!("CARGO_PKG_VERSION"), std::env::consts::OS).map_err(bad)?;
+    #[cfg(unix)]
+    let output = destination.path.clone();
     publish(destination, &bytes)?;
     // The AAF is visible now. Returning an error here would roll back its linked WAVs.
     #[cfg(unix)]
     {
-        let parent = destination.path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let parent = output.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         if let Err(error) = super::sync_export_dir(parent, false) {
             export.notes.push(format!("AAF written, but its directory could not be synced. A power failure could lose the export ({error})."));
         }

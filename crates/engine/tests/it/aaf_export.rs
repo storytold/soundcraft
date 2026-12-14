@@ -519,3 +519,59 @@ fn replace_aaf_beyond_the_legacy_windows_path_limit() {
     let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
     export(&mut e, &path, json!({"audio":"embedded","replace":true}));
 }
+
+#[test]
+fn both_modes_require_an_existing_parent() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let missing = dir.path().join("missing");
+    for mode in ["files", "embedded"] {
+        let result = e.execute("file.export_aaf", &json!({"path": missing.join("mix.aaf"), "audio": mode}));
+        assert!(result.is_err(), "{result:?}");
+        assert!(!missing.exists());
+    }
+}
+
+#[test]
+fn trimmed_gain_and_drop_frame_timecodes_survive_aaf_readback() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Mono, &[(-100, 1_000, 0)]);
+    let s = e.session_mut();
+    s.frame_rate = soundcraft_time::FrameRate::Fps29_97Drop;
+    // At 30000/1001, 1.001 seconds is exactly 30 frames.
+    s.timecode_start = 48_048;
+    s.sources[0].time_reference = 96_096;
+    let clip = &mut clips_of(&mut e)[0];
+    clip.gain_db = -6.0;
+    clip.gain_env = vec![(0, -20.0), (100, -4.0), (500, 0.0), (1_000, -10.0)];
+    let (_, doc) = export(&mut e, &dir.path().join("gain.aaf"), json!({"audio":"embedded"}));
+    let comp = &doc.compositions[0];
+    assert_eq!(comp.start_tc, 30);
+    assert!(comp.drop);
+    let c = &placed(&doc, 0)[0].3;
+    assert_eq!(doc.sources[c.source].start_tc, Some(60));
+    let Some(Gain::Varying { points, .. }) = &c.gain else { panic!("lost gain envelope") };
+    assert_eq!(points.len(), 3);
+    for ((at, gain), (offset, db)) in points.iter().zip([(0, -10.0), (400, -6.0), (900, -16.0)]) {
+        assert_eq!(samples(*at), offset);
+        assert!((gain - 10f64.powf(db / 20.0)).abs() < 1e-5, "{points:?}");
+    }
+}
+
+#[test]
+fn stereo_source_uses_first_channel_on_mono_and_wraps_on_surround() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Stereo, &[(0, 1_000, 0)]);
+    for format in [ChannelFormat::Mono, ChannelFormat::Surround51] {
+        e.session_mut().tracks[0].format = format;
+        let (_, doc) = export(&mut e, &dir.path().join(format!("{}.aaf", format.channels())), json!({"audio":"embedded"}));
+        assert_eq!(doc.compositions[0].tracks.len(), format.channels());
+        assert_eq!(doc.sources.len(), format.channels().min(2));
+        for ch in 0..format.channels() {
+            let source = &doc.sources[placed(&doc, ch)[0].3.source];
+            let pcm = source.embedded.as_ref().unwrap();
+            let first = (i32::from_le_bytes([0, pcm[0], pcm[1], pcm[2]]) >> 8) as f32 / 8_388_608.0;
+            assert!((first - ramp(ch % 2)[0]).abs() < 1e-5);
+        }
+    }
+}

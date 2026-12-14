@@ -86,6 +86,9 @@ impl AafExport {
             ui.label(crate::localization::text("No tracks are selected."));
         }
         let dim = |text: &str| egui::RichText::new(crate::localization::text(text)).small().color(Tokens::current().text_dim);
+        ui.label(dim(
+            "Both modes use full recordings, even for short edits. Per channel, allow about 46 min at 48 kHz, 23 min at 96 kHz or 11 min at 192 kHz.",
+        ));
         ui.label(dim("Mixer settings, plugins and automation are not exported. OMF export is not available yet."));
         // The button says what it will do: replacing is never the quiet default.
         let exists = !web && std::path::Path::new(&self.path).exists();

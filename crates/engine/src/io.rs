@@ -56,10 +56,10 @@ mod aaf_output {
         })
     }
 
-    pub(super) fn publish(destination: &Destination, bytes: &[u8]) -> Result<()> {
+    pub(super) fn publish(destination: Destination, bytes: &[u8]) -> Result<()> {
         let target = &destination.path;
         #[cfg(any(unix, windows))]
-        if let Some((original, stamp)) = &destination.original {
+        if let Some((original, stamp)) = destination.original {
             use std::io::Write;
             crate::file_access::check_write(target).map_err(EngineError::Io)?;
             return stage_replacement(target, original, stamp, |file| file.write_all(bytes)).map_err(|e| bad(format!("{}: {e}", target.display())));
@@ -72,8 +72,8 @@ mod aaf_output {
     #[cfg(any(unix, windows))]
     fn stage_replacement(
         target: &Path,
-        original: &same_file::Handle,
-        stamp: &super::AafStamp,
+        original: same_file::Handle,
+        stamp: super::AafStamp,
         write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind};
@@ -92,10 +92,10 @@ mod aaf_output {
             }
         }
         #[cfg(windows)]
-        let _checked = super::open_existing_export(target)?;
+        let checked = super::open_existing_export(target)?;
         let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let mut staged = tempfile::NamedTempFile::new_in(dir)?;
-        #[cfg(unix)]
+        #[cfg(all(unix, not(target_os = "freebsd")))]
         check_acl(target, staged.path())?;
         write(staged.as_file_mut())?;
         #[cfg(unix)]
@@ -111,7 +111,7 @@ mod aaf_output {
         let current = std::fs::symlink_metadata(target)?;
         if !current.is_file()
             || current.permissions() != meta.permissions()
-            || same_file::Handle::from_path(target)? != *original
+            || same_file::Handle::from_path(target)? != original
             || stamp.check_unchanged().is_err()
         {
             return Err(Error::other("AAF changed during export; choose a new path or try again"));
@@ -130,9 +130,11 @@ mod aaf_output {
             let backup_dir = tempfile::tempdir_in(dir)?;
             let backup = std::fs::canonicalize(backup_dir.path())?.join("original.aaf");
             let text = |p: &Path| p.to_str().map(str::to_owned).ok_or(ErrorKind::InvalidInput);
-            if let Err(error) =
-                winsafe::ReplaceFile(&text(&target)?, &text(&replacement)?, Some(&text(&backup)?), winsafe::co::REPLACEFILE::default())
-            {
+            let result = winsafe::ReplaceFile(&text(&target)?, &text(&replacement)?, Some(&text(&backup)?), winsafe::co::REPLACEFILE::default());
+            // The backup now names the original. Close all its handles before cleanup
+            // so volumes with deferred deletion can remove the temporary folder.
+            drop((checked, original, stamp));
+            if let Err(error) = result {
                 return Err(recover_original(&target, backup_dir, Error::other(error.to_string())));
             }
         }
@@ -157,14 +159,29 @@ mod aaf_output {
         error
     }
 
+    // FreeBSD can return a nonempty ACL even for ordinary mode bits. Compare the
+    // ordered entries after setting the mode, without copying or discarding access rules.
+    #[cfg(target_os = "freebsd")]
+    fn check_acl(target: &Path, stage: &Path) -> std::io::Result<()> {
+        let read = |path: &Path| match exacl::getfacl(path, exacl::AclOption::ACCESS_ACL) {
+            Ok(entries) => Ok(Some(entries)),
+            Err(e) if e.kind() == std::io::ErrorKind::Unsupported => Ok(None),
+            Err(e) => Err(e),
+        };
+        if read(target)? != read(stage)? {
+            return Err(std::io::Error::other("cannot preserve AAF access control list; choose a new export path"));
+        }
+        Ok(())
+    }
+
     // Mode bits cannot represent a named user, deny entry or inherited ACL.
     // Refuse both an existing ACL and one inherited by the temporary file.
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "freebsd")))]
     fn check_acl(target: &Path, stage: &Path) -> std::io::Result<()> {
         for path in [target, stage] {
             #[cfg(any(target_os = "linux", target_os = "android"))]
             let plain = match rustix::fs::getxattr_query(path, "system.posix_acl_access") {
-                Err(rustix::io::Errno::NODATA) => true,
+                Err(rustix::io::Errno::NODATA | rustix::io::Errno::OPNOTSUPP) => true,
                 Err(e) => return Err(e.into()),
                 Ok(_) => false,
             };
@@ -196,11 +213,23 @@ mod aaf_output {
             let name = path.to_str().unwrap();
             let first = destination(name, true).unwrap();
             assert!(destination(name, true).is_err());
-            publish(&first, b"first").unwrap();
-            drop(first);
+            publish(first, b"first").unwrap();
             assert_eq!(std::fs::read(&path).unwrap(), b"first");
-            publish(&destination(name, true).unwrap(), b"second").unwrap();
+            publish(destination(name, true).unwrap(), b"second").unwrap();
             assert_eq!(std::fs::read(path).unwrap(), b"second");
+        }
+
+        #[cfg(windows)]
+        #[test]
+        fn aaf_export_successful_replacements_remove_backup_directories() {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("mix.aaf");
+            std::fs::write(&path, b"old").unwrap();
+            for data in [b"one", b"two"] {
+                publish(destination(path.to_str().unwrap(), true).unwrap(), data).unwrap();
+                assert_eq!(std::fs::read(&path).unwrap(), *data);
+                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+            }
         }
 
         #[cfg(windows)]
@@ -233,7 +262,7 @@ mod aaf_output {
             let target = dir.path().join("old.aaf");
             std::fs::write(&target, b"good").unwrap();
             let dest = destination(target.to_str().unwrap(), true).unwrap();
-            let (original, stamp) = dest.original.as_ref().unwrap();
+            let (original, stamp) = dest.original.unwrap();
             let err = stage_replacement(&target, original, stamp, |file| {
                 file.write_all(b"partial")?;
                 Err(std::io::Error::other("simulated full disk"))
@@ -251,7 +280,7 @@ mod aaf_output {
             std::fs::write(&file, b"old").unwrap();
             let dest = destination(file.to_str().unwrap(), true).unwrap();
             std::fs::write(&file, b"later edit").unwrap();
-            assert!(publish(&dest, b"export").is_err());
+            assert!(publish(dest, b"export").is_err());
             assert_eq!(std::fs::read(&file).unwrap(), b"later edit");
         }
 
@@ -271,7 +300,7 @@ mod aaf_output {
             let resolved = destination(link.to_str().unwrap(), true).unwrap();
             std::fs::remove_file(&link).unwrap();
             symlink(&second, &link).unwrap();
-            publish(&resolved, b"updated").unwrap();
+            publish(resolved, b"updated").unwrap();
             assert_eq!(std::fs::metadata(&first).unwrap().permissions().mode() & 0o777, 0o640);
             assert_eq!(std::fs::read(first).unwrap(), b"updated");
             assert_eq!(std::fs::read(link).unwrap(), b"other");
@@ -297,7 +326,7 @@ mod aaf_output {
                 rustix::fs::setxattr(&file, "system.posix_acl_access", &acl, rustix::fs::XattrFlags::empty()).unwrap();
             }
             let dest = destination(file.to_str().unwrap(), true).unwrap();
-            let err = publish(&dest, b"replacement").unwrap_err();
+            let err = publish(dest, b"replacement").unwrap_err();
             assert!(err.to_string().contains("access control list"), "{err}");
             assert_eq!(std::fs::read(&file).unwrap(), b"old");
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
@@ -553,17 +582,13 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
 }
 
-/// [`make_dir`] for an export's own folder: whether it was created just now (so a failed export
-/// can take it away again) and whether it already held anything.
+/// Create only the export's own folder. Report creation for rollback and existing contents for the user.
 pub(crate) fn make_export_dir(dir: &str) -> Result<(bool, bool)> {
     if cfg!(target_arch = "wasm32") {
         return Ok((false, false));
     }
     crate::file_access::check_write(dir).map_err(EngineError::Io)?;
     let path = Path::new(dir);
-    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent).map_err(|e| EngineError::Io(format!("{dir}: {e}")))?;
-    }
     match std::fs::create_dir(path) {
         Ok(()) => Ok((true, false)),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && path.is_dir() => {
