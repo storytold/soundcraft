@@ -43,7 +43,7 @@ fn warn_messages(e: &Engine, before: u64, err: &mut dyn Write) {
 fn load_engine(args: &EngineArgs, settings: Option<&Path>, err: &mut dyn Write) -> Result<Engine, CliError> {
     let mut e = load_session(args, err)?;
     if let Some(dir) = settings {
-        e.set_settings_dir(dir);
+        use_settings_dir(&mut e, dir);
     }
     Ok(e)
 }
@@ -54,8 +54,14 @@ fn load_engine(args: &EngineArgs, settings: Option<&Path>, err: &mut dyn Write) 
 /// reads the marks under the roots in force for it.
 pub(crate) fn with_user_settings(e: &mut Engine) {
     if let Some(dir) = settings_dir() {
-        e.set_settings_dir(&dir);
+        use_settings_dir(e, &dir);
     }
+}
+
+/// Keep the user's plugin marks in `dir`, and the speech models in its `speech-models` folder, as the app does.
+fn use_settings_dir(e: &mut Engine, dir: &Path) {
+    e.set_settings_dir(dir);
+    e.speech_models = Some(dir.join("speech-models"));
 }
 
 pub(crate) fn settings_dir() -> Option<PathBuf> {

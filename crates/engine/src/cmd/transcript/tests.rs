@@ -1,0 +1,86 @@
+use super::*;
+use craft_asr::transcribe::{FixedTranscriber, Transcript, Word, seconds_tick};
+use craft_audio::AudioBuffer;
+use soundcraft_model::{ChannelFormat, Clip, Session, SourceAudio, SourceId, TrackKind};
+
+const RATE: u32 = 48_000;
+
+/// A session with one 2 s audio clip starting at `start` samples, and a stand-in recogniser that
+/// hears "hello" at 0.5 s and "world" at 1.5 s into whatever it is given.
+fn engine_with_clip(start: i64) -> (Engine, ClipId) {
+    let mut s = Session::default();
+    let n = 2 * RATE as usize;
+    let tone: Vec<f32> = (0..n).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+    s.pool.insert(SourceId(7), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: RATE, channels: vec![tone] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Dialogue"));
+    let id = s.new_clip_id();
+    crate::edit::place_clip(&mut s, t, Clip::audio(id, "line", SourceId(7), 0, start, n as i64));
+    let mut e = Engine::new(s);
+    let word = |text: &str, at: f64| Word { text: text.into(), start: seconds_tick(at), end: seconds_tick(at + 0.3), speaker: None, confidence: 0.9 };
+    let transcript =
+        Transcript { language: "en".into(), source: String::new(), speakers: Vec::new(), words: vec![word("hello", 0.5), word("world", 1.5)] };
+    e.transcriber = Some(Arc::new(FixedTranscriber { transcript, id: "stand-in".into() }));
+    (e, id)
+}
+
+fn words(v: &Value) -> Vec<(String, i64, i64)> {
+    v["clips"][0]["words"]
+        .as_array()
+        .map(|ws| {
+            ws.iter()
+                .map(|w| (w["text"].as_str().unwrap_or_default().to_string(), w["start"].as_i64().unwrap_or(-1), w["end"].as_i64().unwrap_or(-1)))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+#[test]
+fn words_sit_inside_their_clip_on_the_timeline_and_follow_it() {
+    let (mut early, id) = engine_with_clip(0);
+    let (mut late, late_id) = engine_with_clip(3 * RATE as i64);
+    let a = words(&early.execute("transcript.clips", &json!({"clip": id.0})).unwrap());
+    let b = words(&late.execute("transcript.clips", &json!({"clip": late_id.0})).unwrap());
+    assert_eq!(a.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["hello", "world"]);
+    let clip = late.session().find_clip(late_id).map(|(_, c)| c.range()).unwrap();
+    for (_, start, end) in &b {
+        assert!(clip.start <= *start && start < end && *end <= clip.end, "word {start}..{end} outside clip {}..{}", clip.start, clip.end);
+    }
+    // the same audio three seconds later: every word moves by the clip's move, in order
+    for (x, y) in a.iter().zip(&b) {
+        assert_eq!(y.1 - x.1, 3 * RATE as i64);
+    }
+    assert!(a[0].2 <= a[1].1, "words overlap or are out of order");
+}
+
+#[test]
+fn says_why_it_cannot_transcribe() {
+    let (mut e, id) = engine_with_clip(0);
+    // nothing selected and no clip named
+    assert!(e.execute("transcript.clips", &json!({})).is_err());
+    // no stand-in and no model downloaded: the error names the download command
+    e.transcriber = None;
+    let dir = std::env::temp_dir().join(format!("soundcraft-asr-test-{}", std::process::id()));
+    e.speech_models = Some(dir.clone());
+    let err = e.execute("transcript.clips", &json!({"clip": id.0})).unwrap_err().to_string();
+    assert!(err.contains("download") || err.contains("cannot transcribe"), "{err}");
+    let listed = e.execute("transcript.models", &json!({})).unwrap();
+    assert!(listed["models"].as_array().is_some_and(|m| !m.is_empty() && m.iter().all(|m| m["installed"] == false)));
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn removing_a_model_leaves_other_files_alone() {
+    let (mut e, _) = engine_with_clip(0);
+    let dir = std::env::temp_dir().join(format!("soundcraft-asr-remove-{}", std::process::id()));
+    let m = models::find(models::DEFAULT_MODEL).unwrap();
+    let folder = models::model_dir(&dir, m);
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join(m.files[0].name), b"weights").unwrap();
+    std::fs::write(folder.join("notes.txt"), b"mine").unwrap();
+    e.speech_models = Some(dir.clone());
+    let r = e.execute("transcript.remove_model", &json!({})).unwrap();
+    assert!(r["freed"].as_u64().is_some_and(|n| n > 0));
+    assert!(!folder.join(m.files[0].name).exists());
+    assert!(folder.join("notes.txt").exists(), "a file the catalogue does not list was deleted");
+    let _ = std::fs::remove_dir_all(dir);
+}
