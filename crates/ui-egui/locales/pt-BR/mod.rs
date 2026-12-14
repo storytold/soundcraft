@@ -315,6 +315,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "MIDI EDITOR" => "EDITOR MIDI",
         "MIDI Editor: {clip}" => "Editor MIDI: {clip}",
         "MIDI Editor: {clip}, also showing: {names}" => "Editor MIDI: {clip}, mostrando também: {names}",
+        "MIDI Editor: {clip}, no other tracks shown" => "Editor MIDI: {clip}, nenhuma outra faixa mostrada",
         "Velocity" => "Velocidade",
         "movie missing from session" => "vídeo ausente da sessão",
         "Video Track Offline" => "Faixa de vídeo indisponível",

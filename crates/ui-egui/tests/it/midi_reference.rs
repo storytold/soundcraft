@@ -45,7 +45,7 @@ fn the_track_list_toggle_shows_a_track_in_the_midi_editor() {
     assert!(lead_shown(&h), "the toggle did not reach the engine");
     assert_eq!(h.get_by_label("Show Notes in MIDI Editor: Lead").accesskit_node().toggled(), Some(Toggled::True));
     // The editor says which tracks it shows behind the edited clip.
-    h.get_by_label("MIDI Editor: Keys, also showing: Lead");
+    h.get_by_role_and_label(Role::Canvas, "MIDI Editor: Keys, also showing: Lead");
     // Clicking the toggle selects nothing: the edited clip stays Keys'.
     let s = h.state().engine.session();
     assert!(!s.edit.selected_tracks.contains(&s.track_by_name("Lead").unwrap().id));
@@ -55,4 +55,27 @@ fn the_track_list_toggle_shows_a_track_in_the_midi_editor() {
 fn audio_tracks_have_no_toggle() {
     let h = harness();
     assert!(h.query_by_label("Show Notes in MIDI Editor: Bass").is_none());
+}
+
+/// What the live region says this frame.
+fn announced(h: &Harness<'_, SoundApp>) -> String {
+    h.query_all_by_role(Role::Status).filter_map(|n| n.accesskit_node().label()).collect::<Vec<_>>().join(" ")
+}
+
+/// Showing or hiding another track's notes away from the editor, here by automation, is announced
+/// once, not on every frame after.
+#[test]
+fn a_change_to_the_tracks_shown_is_announced_once() {
+    let mut h = harness();
+    assert!(!announced(&h).contains("Lead"), "nothing has changed yet");
+    h.state_mut().run("midi.reference_tracks", json!({"tracks": ["Lead"], "shown": true})).unwrap();
+    h.step();
+    let shown = announced(&h);
+    assert!(shown.contains("Keys") && shown.contains("Lead"), "showing Lead was not announced: {shown:?}");
+    h.step();
+    assert!(!announced(&h).contains("Lead"), "the announcement repeats on an unchanged frame");
+    h.state_mut().run("midi.reference_tracks", json!({"tracks": ["Lead"], "shown": false})).unwrap();
+    h.step();
+    let hidden = announced(&h);
+    assert!(hidden.contains("Keys") && !hidden.contains("Lead"), "hiding Lead was not announced: {hidden:?}");
 }

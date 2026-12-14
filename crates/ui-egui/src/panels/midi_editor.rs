@@ -24,16 +24,21 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// The other tracks last shown behind `clip`, so a change to them is announced once; `None`
+    /// until the clip has been drawn.
+    pub reference: Option<Vec<TrackId>>,
 }
 
 impl MidiEditorState {
     /// Start editing `id`. Note indices only mean something inside one clip, so the selection and
-    /// any gesture in progress are dropped when the clip changes.
+    /// any gesture in progress are dropped when the clip changes. So are the other tracks seen: the
+    /// edited track is never among them, so they differ by clip without anyone changing them.
     fn switch_clip(&mut self, id: ClipId) {
         if self.clip != Some(id) {
             self.selected.clear();
             self.drag = None;
             self.band = None;
+            self.reference = None;
         }
         self.clip = Some(id);
     }
@@ -207,7 +212,12 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
-    let reference = reference_names(app.engine.session(), track);
+    let shown = shown_tracks(app.engine.session(), track);
+    let reference = reference_names(app.engine.session(), &shown);
+    let roll_label = match &reference {
+        Some(names) => crate::localized_format!("MIDI Editor: {clip}, also showing: {names}", clip = clip.name, names = names),
+        None => crate::localized_format!("MIDI Editor: {clip}", clip = clip.name),
+    };
     let mut summary = format!(
         "{} · {} notes · {} selected · Pencil: add · drag: move/select · arrows: move · Delete: remove",
         clip.name,
@@ -236,6 +246,17 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
         app.midi.switch_clip(cid);
     }
+    // Other tracks shown or hidden from the Tracks list, a command or automation change the roll
+    // away from focus: say so once, through the live region.
+    if app.midi.reference.as_ref().is_some_and(|seen| *seen != shown) {
+        let text = if reference.is_some() {
+            roll_label.clone()
+        } else {
+            crate::localized_format!("MIDI Editor: {clip}, no other tracks shown", clip = clip.name)
+        };
+        craft_ui::runtime::access::announce(ui.ctx(), text, craft_ui::runtime::access::Politeness::Polite);
+    }
+    app.midi.reference = Some(shown);
     if ui.rect_contains_pointer(roll) {
         app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
     }
@@ -250,22 +271,19 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Notes.
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
     draw_notes(app, &painter, &g, base);
-    let roll_label = match &reference {
-        Some(names) => crate::localized_format!("MIDI Editor: {clip}, also showing: {names}", clip = clip.name, names = names),
-        None => crate::localized_format!("MIDI Editor: {clip}", clip = clip.name),
-    };
     note_pointer(app, ui, &g, cid, s.edit.tool == Tool::Pencil, &roll_label);
     note_keys(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
 }
 
-/// The reference tracks shown behind `edited_track`'s clip, by name, or `None` when there are none.
-fn reference_names(s: &Session, edited_track: TrackId) -> Option<String> {
-    let names: Vec<&str> = soundcraft_engine::cmd::midi_reference_tracks(s)
-        .into_iter()
-        .filter(|id| *id != edited_track)
-        .filter_map(|id| s.track(id).map(|t| t.name.as_str()))
-        .collect();
+/// The reference tracks shown behind `edited_track`'s clip.
+fn shown_tracks(s: &Session, edited_track: TrackId) -> Vec<TrackId> {
+    soundcraft_engine::cmd::midi_reference_tracks(s).into_iter().filter(|id| *id != edited_track).collect()
+}
+
+/// The `shown` tracks by name, or `None` when there are none.
+fn reference_names(s: &Session, shown: &[TrackId]) -> Option<String> {
+    let names: Vec<&str> = shown.iter().filter_map(|id| s.track(*id).map(|t| t.name.as_str())).collect();
     (!names.is_empty()).then(|| names.join(", "))
 }
 
