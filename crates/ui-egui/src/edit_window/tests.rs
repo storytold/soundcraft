@@ -1804,6 +1804,9 @@ fn dragging_the_last_possible_breakpoint_keeps_the_lane() {
     let after = points(&h);
     assert!(after.contains(&earlier), "the other point stays: {after:?}");
     assert_eq!(after.len(), 2, "the dragged point is still there: {after:?}");
+    let (at, value) = volume_points(&h, kick)[1];
+    assert_eq!(at, MAX_POSITION, "it keeps its position");
+    assert!(value > -40.0, "dragged up, its value rises: {value}");
 }
 
 /// A volume lane over a clip, with two breakpoints low enough that the Smart tool would grab
