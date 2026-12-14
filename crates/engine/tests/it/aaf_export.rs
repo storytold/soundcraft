@@ -419,22 +419,34 @@ fn streamed_stereo_matches_resident_audio_in_linked_and_embedded_exports() {
 fn a_failed_stream_read_rolls_back_the_export() {
     let dir = scratch("stream-error");
     let mut e = engine(ChannelFormat::Mono, &[(0, 1000, 0)]);
-    let id = e.session().sources[0].id;
-    use std::sync::atomic::{AtomicBool, Ordering};
-    let offline = Arc::new(AtomicBool::new(false));
-    let flag = offline.clone();
+    // Fail the second source only after the first WAV has reached an existing folder.
+    let folder = dir.join("old Audio Files");
+    std::fs::create_dir(&folder).unwrap();
+    let sentinel = folder.join("keep.wav");
+    std::fs::write(&sentinel, b"existing audio").unwrap();
+    let s = e.session_mut();
+    let id = SourceId(s.alloc());
+    let mut second = s.sources[0].clone();
+    second.id = id;
+    second.name = "missing".into();
+    second.path = "missing.wav".into();
+    s.sources.push(second);
+    let clip = Clip::audio(ClipId(s.alloc()), "missing", id, 0, 2000, 1000);
+    clips_of(&mut e).push(clip);
+    let during = folder.clone();
     let stream = soundcraft_mix::open_streamed_mono(&dir.join("missing.wav"), RATE as u32, FRAMES as u64, move |_, len| {
-        if flag.load(Ordering::Relaxed) { Err("recording unavailable".into()) } else { Ok(vec![0.5; len]) }
+        if std::fs::read_dir(&during).unwrap().count() > 1 { Err("recording unavailable".into()) } else { Ok(vec![0.5; len]) }
     })
     .unwrap();
-    offline.store(true, Ordering::Relaxed);
     e.session_mut().pool.insert(id, stream);
     let target = dir.join("old.aaf");
     std::fs::write(&target, b"keep").unwrap();
     let err = e.execute("file.export_aaf", &json!({"path":target,"audio":"files","replace":true})).unwrap_err();
     assert!(err.to_string().contains("recording unavailable"), "{err}");
     assert_eq!(std::fs::read(target).unwrap(), b"keep");
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read(sentinel).unwrap(), b"existing audio");
+    assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     std::fs::remove_dir_all(dir).unwrap();
 }
 
