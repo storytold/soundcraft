@@ -231,7 +231,8 @@ fn fill_captures(language: Language, translation: &str, captures: &[(String, Str
                     // The English error embeds an inflection suffix, not user data. The Czech
                     // template uses an invariant count phrase, so it must not inherit English "s".
                     Some((_, value)) if language == Language::Czech && name == "plural" && value == "s" => {}
-                    Some((_, value)) if value.parse::<f64>().is_ok() => out.push_str(&language.localize_decimal(value)),
+                    // `{name}` is a user-given name (track, bus, clip), never a quantity: keep `1.2` as typed.
+                    Some((_, value)) if name != "name" && value.parse::<f64>().is_ok() => out.push_str(&language.localize_decimal(value)),
                     Some((_, value)) => out.push_str(value),
                     None => {
                         out.push('{');
@@ -722,6 +723,8 @@ mod tests {
         }
         // A user-provided name that happens to be "s" must remain unchanged.
         assert_eq!(error_text("no bus `s`"), "žádná sběrnice `s`");
+        // A decimal-looking name is not a number: it keeps its decimal point.
+        assert_eq!(error_text("no bus `1.2`"), "žádná sběrnice `1.2`");
     }
 
     #[test]
