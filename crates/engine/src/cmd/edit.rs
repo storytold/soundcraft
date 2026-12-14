@@ -364,11 +364,13 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             cut_track(s, *t, r, true, follow);
         }
         pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
-        // Outside Shuffle, the curve over the copied range when Cut or Copy took one.
-        let from = if sh || cb.automation_curves.is_empty() { &cb.automation } else { &cb.automation_curves };
+        // Outside Shuffle, the curve over the copied range when Cut or Copy took one; every other
+        // automation paste writes the copied breakpoints as before.
+        let curve = !sh && !cb.automation_curves.is_empty();
+        let from = if curve { &cb.automation_curves } else { &cb.automation };
         if follow && let (Some(lanes), Some(tr)) = (from.get(i % from.len().max(1)), s.track_mut(*t)) {
             for l in lanes.iter().filter(|l| !l.points.is_empty()) {
-                if sh {
+                if !curve {
                     let dst = tr.lane_mut(&l.param);
                     dst.clear_range(at, at + cb.length);
                     for pt in &l.points {

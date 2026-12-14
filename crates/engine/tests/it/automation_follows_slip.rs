@@ -156,3 +156,15 @@ fn shuffle_shift_nudge_and_paste_leave_the_curve_as_before() {
     run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 500_000}));
     assert_eq!(points(&e, t), before, "Paste in Shuffle of a Slip copy");
 }
+
+#[test]
+fn a_slip_paste_of_copied_automation_writes_its_breakpoints_as_before() {
+    let (mut e, t, _) = setup(true);
+    let before = points(&e, t);
+    // Copy All Automation keeps the values at the range edges as breakpoints, and no curve.
+    run(&mut e, "edit.copy_all_automation", json!({"tracks": [t.0], "start": 60_000, "end": 84_000}));
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 200_000}));
+    let mut expected = before;
+    expected.extend([(200_000, -20.0), (223_999, -20.0)]);
+    assert_eq!(points(&e, t), expected, "only the copied breakpoints are written, with no pins around them");
+}
