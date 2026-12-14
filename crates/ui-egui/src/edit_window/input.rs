@@ -208,21 +208,18 @@ fn trim_at_start(inp: &LaneInput<'_>, clip: &Clip) -> bool {
     near_edge(inp, clip).unwrap_or_else(|| inp.at_origin - clip.start < clip.end() - inp.at_origin)
 }
 
-fn trim_cursor(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> egui::CursorIcon {
+fn trim_feedback(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(egui::CursorIcon, &'static str)> {
     use egui::CursorIcon;
 
-    if let Some(clip) = hits.hit.as_ref().filter(|clip| !clip.edit_locked)
-        && let Some(at_start) = near_edge(inp, clip)
-        && let Some((start, end)) = ops::trim_extension_bounds(inp.s, clip.id, inp.s.edit.edit_mode == EditMode::Shuffle)
-    {
-        // At a source or timeline boundary only an inward trim is possible.
-        match at_start {
-            true if clip.start == start => return CursorIcon::ResizeEast,
-            false if clip.end() == end => return CursorIcon::ResizeWest,
-            _ => {}
-        }
-    }
-    CursorIcon::ResizeHorizontal
+    let clip = hits.hit.as_ref()?;
+    let at_start = near_edge(inp, clip)?;
+    let (start, end) = ops::trim_extension_bounds(inp.s, clip.id, inp.s.edit.edit_mode == EditMode::Shuffle)?;
+    Some(match at_start {
+        true if clip.start == start => (CursorIcon::ResizeEast, "Trim the start to the right only"),
+        false if clip.end() == end => (CursorIcon::ResizeWest, "Trim the end to the left only"),
+        true => (CursorIcon::ResizeHorizontal, "Trim the start in either direction"),
+        false => (CursorIcon::ResizeHorizontal, "Trim the end in either direction"),
+    })
 }
 
 fn paint_windows_trim_direction(ui: &Ui, pointer: Pos2) {
@@ -235,7 +232,7 @@ fn paint_windows_trim_direction(ui: &Ui, pointer: Pos2) {
     let center = pointer + egui::vec2(0.0, -10.0);
     let start = center - egui::vec2(direction * 6.0, 0.0);
     let arrow = egui::vec2(direction * 12.0, 0.0);
-    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("trim_direction")));
+    let painter = ui.ctx().layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("trim_direction")));
     painter.arrow(start, arrow, egui::Stroke::new(3.0, ui.visuals().window_fill()));
     painter.arrow(start, arrow, egui::Stroke::new(1.5, ui.visuals().text_color()));
 }
@@ -503,9 +500,10 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
+    let trim = if resp.hovered() && !resp.dragged() && eff == Tool::Trim { trim_feedback(&inp, &hits) } else { None };
     if resp.hovered() {
         let icon = match eff {
-            Tool::Trim => trim_cursor(&inp, &hits),
+            Tool::Trim => trim.map_or(egui::CursorIcon::ResizeHorizontal, |(icon, _)| icon),
             Tool::Grabber => egui::CursorIcon::Grab,
             Tool::Selector => egui::CursorIcon::Text,
             Tool::Zoom => egui::CursorIcon::ZoomIn,
@@ -552,14 +550,28 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         lane_click(app, ui, &cx, &resp);
     }
     let add_hint = if command_point { Some("Click to add an automation point") } else { gain_add.then_some("Click to add a clip gain breakpoint") };
-    if let Some(hint) = add_hint
+    if resp.dragged() && matches!(app.gesture, Some(Gesture::TrimStart { .. } | Gesture::TrimEnd { .. })) {
+        // The pointer can cross the opposite edge while the original edge is still being dragged.
+        ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+    } else if let Some(hint) = add_hint
         && resp.hovered()
         && !resp.dragged()
     {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Crosshair);
         resp.on_hover_text(crate::localization::text(hint));
-    } else if cfg!(target_os = "windows") && resp.hovered() {
-        paint_windows_trim_direction(ui, p);
+    } else if let Some((icon, hint)) = trim
+        && ui.ctx().output(|output| output.cursor_icon) == icon
+    {
+        let id = resp.id.with("trim_direction");
+        ui.ctx().register_accesskit_parent(id, ui.unique_id());
+        ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            node.set_live(egui::accesskit::Live::Polite);
+            node.set_label(crate::localization::text(hint).to_string());
+        });
+        if cfg!(target_os = "windows") {
+            paint_windows_trim_direction(ui, p);
+        }
     }
 }
 

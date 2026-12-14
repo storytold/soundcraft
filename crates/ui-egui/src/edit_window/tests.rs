@@ -842,6 +842,36 @@ fn trim_cursor_distinguishes_full_source_edges_from_trimmed_edges() {
 }
 
 #[test]
+fn trim_feedback_follows_neighbour_limits_and_the_active_drag() {
+    use egui::CursorIcon;
+    use egui_kittest::kittest::NodeT;
+
+    for (mode, cursor, label) in [
+        ("slip", CursorIcon::ResizeWest, "Trim the end to the left only"),
+        ("shuffle", CursorIcon::ResizeHorizontal, "Trim the end in either direction"),
+    ] {
+        let (mut h, a, _) = trim_harness(mode, 96_000);
+        let clip = h.state().engine.session().find_clip(a).unwrap().1.clone();
+        let y = row(&h, 0).center().y;
+        let from = pos2(clip_x(&h, clip.end()) - 2.0, y);
+        let to = pos2(clip_x(&h, clip.start) + 2.0, y);
+        h.hover_at(from);
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, cursor, "{mode}");
+        {
+            let hint = h.get_by_label(label);
+            assert_eq!(hint.accesskit_node().role(), Role::Status);
+            assert_eq!(hint.accesskit_node().live(), egui::accesskit::Live::Polite);
+        }
+        hold_drag(&mut h, from, to);
+        assert!(matches!(h.state().gesture, Some(Gesture::TrimEnd { clip, .. }) if clip == a));
+        assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::ResizeHorizontal);
+        assert!(h.query_by_label(label).is_none());
+        assert!(h.query_by_label_contains("Trim the start").is_none());
+    }
+}
+
+#[test]
 fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     let mut h = smart_demo();
     let tl = timeline(&h);
