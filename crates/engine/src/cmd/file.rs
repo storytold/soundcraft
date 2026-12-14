@@ -11,7 +11,7 @@ use soundcraft_time::SampleRate;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo}", always, new_session),
+        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused)}", always, new_session),
         cmd!(noundo "session.open", "Open Session...", ["File"], Some("Cmd+O"), "{path}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.open", "`path` required"))?.to_string();
             let missing = crate::io::open_session(e, &path)?;
@@ -47,10 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let file = crate::io::session_file(&path);
             refuse_replacing(e, "session.save_template", &file, p)?;
             let mut s = e.session().clone();
-            for t in &mut s.tracks { for pl in &mut t.playlists { pl.clips.clear() } }
-            s.sources.clear();
-            s.videos.clear();
-            s.room_tone = None;
+            strip_to_template(&mut s);
             let text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
             // A template too large to open is not saved (#892).
             crate::io::session_size(file.display(), text.len() as u64, true)?;
@@ -253,9 +250,20 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").unwrap_or("Untitled").to_string();
     let sr =
         SampleRate::new(i64_or(p, "sample_rate", 48_000).clamp(0, i64::from(u32::MAX)) as u32).map_err(|err| bad("session.new", err.to_string()))?;
-    let mut s = if str_param(p, "template") == Some("demo") { crate::demo::demo_session() } else { Session::new(name.clone(), sr) };
+    let mut s = match str_param(p, "template").map(str::trim) {
+        None | Some("" | "blank") => {
+            let mut s = Session::new(name.clone(), sr);
+            crate::new_session_view(&mut s);
+            s
+        }
+        Some("demo") => {
+            let mut s = crate::demo::demo_session();
+            crate::new_session_view(&mut s);
+            s
+        }
+        Some(path) => template_session(path, p.get("sample_rate").map(|_| sr))?,
+    };
     s.name = name;
-    crate::new_session_view(&mut s);
     if let Some(b) = p.get("bit_depth") {
         s.bit_depth = match b.to_string().trim_matches('"') {
             "16" => soundcraft_model::BitDepthSetting::Int16,
@@ -266,6 +274,40 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     e.replace_session(s);
     e.path = None;
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
+}
+
+/// What a template keeps of `s`: its tracks, routing and settings, without clips or media.
+fn strip_to_template(s: &mut Session) {
+    for t in &mut s.tracks {
+        for pl in &mut t.playlists {
+            pl.clips.clear()
+        }
+    }
+    s.sources.clear();
+    s.videos.clear();
+    s.room_tone = None;
+}
+
+/// The session the template file at `path` starts, read with the checks and size limit any
+/// session has. It has no clips, media or folder, whatever the file holds. Markers, automation
+/// and the tempo map are kept in samples, so the template's own rate is kept: a different
+/// `rate` is refused rather than moving them.
+fn template_session(path: &str, rate: Option<SampleRate>) -> Result<Session> {
+    let refused = |why: String| bad("session.new", format!("cannot use the template: {why}"));
+    let text = crate::io::read_session_text(path).map_err(|err| refused(err.to_string()))?;
+    let mut s = Session::from_json(&text).map_err(|err| refused(format!("{path}: {err}")))?;
+    if let Some(rate) = rate
+        && rate != s.sample_rate
+    {
+        return Err(refused(format!(
+            "{path} is at {} Hz, not {} Hz: leave out `sample_rate` to use the template's rate",
+            s.sample_rate.hz(),
+            rate.hz()
+        )));
+    }
+    strip_to_template(&mut s);
+    s.folder = None;
+    Ok(s)
 }
 
 #[cfg(any(unix, windows))]

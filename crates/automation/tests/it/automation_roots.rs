@@ -111,6 +111,7 @@ fn reads(dir: &Path, name: &dyn Fn(&str) -> String) -> Vec<(&'static str, Value)
     let p = |f: &str| s(dir.join(name(f)));
     vec![
         ("session.open", json!({"path": p("song.scraft")})),
+        ("session.new", json!({"template": p("song.scraft")})),
         ("file.import_audio", json!({"path": p("tone.wav")})),
         ("file.import_audio", json!({"paths": [p("tone.wav")]})),
         ("file.import_midi", json!({"path": p("keys.mid")})),
@@ -147,6 +148,7 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     // A missing movie inside the root is an ordinary error, not a refusal.
     let (failed, text) = run(&mut srv, "file.import_video", json!({"path": s(f.read.join("movie.mp4"))}));
     assert!(failed && !text.contains("read root"), "{text}");
+    ok(&mut srv, "session.new", json!({"template": s(f.read.join("song.scraft"))}));
     ok(&mut srv, "session.open", json!({"path": s(f.read.join("song.scraft"))}));
     // The typed tools take the same path through the same checks.
     let r = srv

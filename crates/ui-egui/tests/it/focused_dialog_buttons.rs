@@ -327,3 +327,29 @@ fn a_held_enter_still_presses_another_dialogs_focused_ok() {
     assert_eq!(h.state().dialogs.open_name(), None, "the repeated Enter pressed OK");
     assert_eq!(h.state().engine.session().groups.len(), groups + 1);
 }
+
+#[test]
+fn file_new_starts_from_a_template_picked_by_keyboard() {
+    let dir = std::env::temp_dir().join(format!("sc-ui-template-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Band.scraft");
+    let mut demo = soundcraft_engine::demo::demo_engine();
+    demo.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+    let tracks: Vec<String> = demo.session().tracks.iter().map(|t| t.name.clone()).collect();
+
+    let picked = file.clone();
+    let services = Services { pick_open: Some(Box::new(move |_, _| Some(picked.clone()))), ..Services::default() };
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let mut h = harness(app);
+    enter_on(&mut h, "Browse…");
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::NewSession { template, .. }) if *template == file.to_string_lossy()));
+    enter_on(&mut h, "Create");
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let s = h.state().engine.session();
+    assert_eq!(s.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>(), tracks);
+    assert!(s.tracks.iter().all(|t| t.clips().is_empty()), "no clips");
+    assert!(h.state().engine.path.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}

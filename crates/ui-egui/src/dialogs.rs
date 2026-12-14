@@ -35,7 +35,8 @@ use value_forms::HiddenWhen as _;
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
-    NewSession { name: String, sample_rate: u32, demo: bool },
+    // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
+    NewSession { name: String, sample_rate: u32, demo: bool, template: String },
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
@@ -251,7 +252,7 @@ impl Dialogs {
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
-            "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
+            "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() },
             "file.bounce_mix" => {
                 let dir = e
                     .path
@@ -431,6 +432,24 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
                         *format = picked;
                     }
                 }
+                Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
+            }
+        }
+    });
+}
+
+/// The New Session dialog's template file: typed, or picked with Browse….
+fn template_row(app: &mut SoundApp, ui: &mut egui::Ui, template: &mut String) {
+    ui.horizontal(|ui| {
+        ui.label(crate::localization::text("Template"));
+        let field = egui::TextEdit::singleline(template).desired_width(320.0).hint_text(crate::localization::text("None (blank session)"));
+        crate::widgets::named_text_field(ui.add(field), crate::localization::text("Template"));
+        if let Some(pick) = &app.services.pick_open
+            && ui.button(crate::localization::text("Browse…")).clicked()
+            && let Some(p) = pick("session.new", &[soundcraft_model::SESSION_EXTENSION])
+        {
+            match unicode(&p) {
+                Ok(text) => *template = text.to_owned(),
                 Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
             }
         }
@@ -658,22 +677,32 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(("track.new".into(), params));
                     }
                 }
-                Dialog::NewSession { name, sample_rate, demo } => {
+                Dialog::NewSession { name, sample_rate, demo, template } => {
                     ui.horizontal(|ui| {
                         ui.label(crate::localization::text("Name"));
                         crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
                     });
-                    egui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
-                        for r in soundcraft_time::SampleRate::COMMON {
-                            ui.selectable_value(sample_rate, r, format!("{r} Hz"));
-                        }
+                    template_row(app, ui, template);
+                    let from_template = !template.trim().is_empty();
+                    // A template keeps its own rate and content: these apply to a blank or demo session.
+                    ui.add_enabled_ui(!from_template, |ui| {
+                        egui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
+                            for r in soundcraft_time::SampleRate::COMMON {
+                                ui.selectable_value(sample_rate, r, format!("{r} Hz"));
+                            }
+                        });
+                        crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
                     });
-                    crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
+                    if from_template {
+                        ui.label(crate::localization::text("The template's tracks, routing and settings, with no clips, at the template's sample rate."));
+                    }
                     if buttons(ui, "Create", enter) {
-                        action = Some((
-                            "session.new".into(),
-                            json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }}),
-                        ));
+                        let params = if from_template {
+                            json!({"name": name, "template": template.trim()})
+                        } else {
+                            json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }})
+                        };
+                        action = Some(("session.new".into(), params));
                     }
                 }
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
@@ -1440,7 +1469,7 @@ mod tests {
         app.dialogs.set(Dialog::Group { id: None, name: "Group".into(), edit: true, mix: true, members: vec![(1, "Kick".into(), true)] });
         app.document_replaced();
         assert!(app.dialogs.open.is_none(), "Create Group must not group tracks of the new session");
-        app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false });
+        app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() });
         app.document_replaced();
         assert_eq!(app.dialogs.open_name(), Some("new_session"), "a dialog without session ids stays open");
     }
