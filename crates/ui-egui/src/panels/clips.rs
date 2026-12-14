@@ -37,6 +37,8 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
     ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::localization::text("🔍 Find clips")).desired_width(f32::INFINITY));
     ui.ctx().memory_mut(|m| m.data.insert_temp(fkey, filter.clone()));
     let needle = filter.to_lowercase();
+    #[cfg(any(unix, windows))]
+    crate::media_catalog::panel(app, ui, &needle);
     let rkey = egui::Id::unique("clip_rows");
     let revision = app.engine.revision;
     let cached = ui.ctx().memory(|m| m.data.get_temp::<ClipRows>(rkey)).filter(|c| c.revision == revision && c.filter == needle);
