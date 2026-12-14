@@ -389,6 +389,31 @@ fn enter_on_the_focused_strip_button_with_a_click_outside_in_the_same_pass_does_
     assert_eq!(h.state().engine.undo_history(), history, "and adds no undo step");
 }
 
+/// Enter on a focused button in another window drawn after Strip Silence (the session data import
+/// window's Cancel) still presses that button: Strip Silence drops only keys aimed at its own controls.
+#[test]
+fn enter_on_a_focused_button_in_a_later_window_still_presses_it() {
+    let (mut h, track, before) = strip_silence_dialog();
+    h.state_mut().aaf_import.open = true;
+    h.run_steps(3);
+    let in_import_window = |n: &egui_kittest::Node<'_>| {
+        let mut up = n.accesskit_node().parent();
+        while let Some(p) = up {
+            if p.label().is_some_and(|l| l.contains("Import Session Data")) {
+                return true;
+            }
+            up = p.parent();
+        }
+        false
+    };
+    h.get_all_by_role_and_label(Role::Button, "Cancel").find(|n| in_import_window(n)).expect("the import window's Cancel").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(2);
+    assert!(!h.state().aaf_import.open, "Enter pressed the import window's Cancel");
+    assert_eq!(clips(&h, track), before, "and Strip Silence stripped nothing");
+}
+
 /// The control: an Enter with one of Strip Silence's own value boxes focused presses Strip.
 #[test]
 fn enter_in_a_strip_silence_value_box_strips() {

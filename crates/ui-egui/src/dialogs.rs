@@ -76,13 +76,19 @@ impl Dialog {
 /// another panel's text field with an Enter in the same pass gives the field the focus and takes
 /// it back again (Enter ends the edit), so only the click shows whose Enter it was. When in doubt
 /// the window does nothing: its default action removes audio.
+/// Whether the keyboard focus is on one of the floating dialog's own controls.
+fn focus_in_floating_window(app: &SoundApp, ctx: &egui::Context) -> bool {
+    let Some(layer) = app.dialogs.floating_layer else { return false };
+    ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer)
+}
+
 fn floating_window_owns_enter(app: &SoundApp, ctx: &egui::Context) -> bool {
     let Some(layer) = app.dialogs.floating_layer else { return false };
     if app.dialogs.focus_elsewhere {
         return false;
     }
     let focused = ctx.memory(|m| m.focused());
-    let in_window = focused.and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer);
+    let in_window = focus_in_floating_window(app, ctx);
     if !in_window && focused != app.dialogs.focus_before {
         return false;
     }
@@ -622,10 +628,10 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ctx.input_mut(|i| {
             i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }))
         });
-        // A fresh Enter or Space it cannot claim (another panel had the focus, or a click this pass
-        // landed outside it) must not reach its own focused button either: egui takes the key as a
-        // click on that button before the outside press clears its focus.
-        if !floating_window_owns_enter(app, ctx) {
+        // A fresh Enter or Space it cannot claim (a click this pass landed outside it) must not reach
+        // its own focused button either: egui takes the key as a click on that button before the
+        // outside press clears its focus. Keys aimed at other windows' controls are left alone.
+        if focus_in_floating_window(app, ctx) && !floating_window_owns_enter(app, ctx) {
             ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, .. })));
         }
     }
