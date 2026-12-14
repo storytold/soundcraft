@@ -221,13 +221,7 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         }
     }
     // Instantiate once to learn the parameters.
-    match instantiate_raw(id) {
-        Ok((_, info, _)) => Some(info),
-        Err(e) => {
-            log::warn!("{id}: cannot read plugin info ({e})");
-            None
-        }
-    }
+    crate::metadata_or_warn(id, instantiate_raw(id)).map(|(_, info, _)| info)
 }
 
 #[cfg(test)]
