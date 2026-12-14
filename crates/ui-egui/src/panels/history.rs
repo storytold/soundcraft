@@ -38,26 +38,30 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
     // The latest step is the selection every frame: the list shows where the session is, not a choice.
     let mut selection = n.checked_sub(1).map_or_else(Selection::default, Selection::single);
     let source = Steps(&steps);
-    let mut picked = None;
-    egui::ScrollArea::vertical().show(ui, |ui| {
-        let out = List::<usize>::new(crate::localization::text("Undo History"))
-            .sizing(Sizing::FillWidth)
-            .select(SelectMode::Single)
-            .activate(ActivateOn::Click)
-            // The arrows move only the keyboard lead, so the selection never shows a step nothing has undone back to.
-            .arrows_select(false)
-            // Space undoes back to the lead like Enter, instead of only selecting it.
-            .space(SpaceAction::ActivateLead)
-            .selection(Bind::bound(&mut selection))
-            .show_items(ui, &source, &mut |key, _| ListRow::new(steps[*key].clone()));
-        picked = out.events.into_iter().find_map(|event| match event {
-            CollectionEvent::Activate(i) => Some(i),
-            _ => None,
-        });
-        if let Some(redo) = redo {
-            ui.label(egui::RichText::new(redo).italics().color(Tokens::current().text_dim));
-        }
+    // The list scrolls by itself in the panel's height less one line, which stays for the redo step under it.
+    let reserve = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+    let list = egui::vec2(ui.available_width(), (ui.available_height() - reserve).max(0.0));
+    let out = ui
+        .allocate_ui(list, |ui| {
+            List::<usize>::new(crate::localization::text("Undo History"))
+                .sizing(Sizing::Fill)
+                .select(SelectMode::Single)
+                .activate(ActivateOn::Click)
+                // The arrows move only the keyboard lead, so the selection never shows a step nothing has undone back to.
+                .arrows_select(false)
+                // Space undoes back to the lead like Enter, instead of only selecting it.
+                .space(SpaceAction::ActivateLead)
+                .selection(Bind::bound(&mut selection))
+                .show_items(ui, &source, &mut |key, _| ListRow::new(steps[*key].clone()))
+        })
+        .inner;
+    let picked = out.events.into_iter().find_map(|event| match event {
+        CollectionEvent::Activate(i) => Some(i),
+        _ => None,
     });
+    if let Some(redo) = redo {
+        ui.label(egui::RichText::new(redo).italics().color(Tokens::current().text_dim));
+    }
     if let Some(i) = picked {
         for _ in 0..n.saturating_sub(i + 1) {
             let _ = app.run("edit.undo", json!({}));

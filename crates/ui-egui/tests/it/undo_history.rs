@@ -116,4 +116,12 @@ fn moving_the_keyboard_lead_in_a_long_history_scrolls_the_window_to_it() {
     assert!(h.query_by_label(&first).is_none(), "the oldest steps scrolled out of view");
     press(&mut h, Key::Enter);
     assert_eq!(steps(&h), n - 1, "Enter undoes back to the step in view");
+    // The list scrolls by itself; the line for the step a redo brings back stays in the panel under it.
+    let panel = h
+        .get_all_by_role(egui::accesskit::Role::TabPanel)
+        .find(|node| node.accesskit_node().label().as_deref() == Some("Undo History"))
+        .expect("the Undo History panel")
+        .rect();
+    let redo = h.get_by_label_contains("(redo)").rect();
+    assert!(panel.contains_rect(redo), "the redo line {redo:?} shows inside the panel {panel:?} without scrolling it");
 }
