@@ -278,13 +278,12 @@ field-recorder conform. ≈ 30–50 h.
 
 ### G-18. Speech-to-text
 
-Pro Tools transcribes dialogue to a searchable transcript (upgraded in 2026.4). We have a
-settings command only. Needs an openly licensed local speech model. ≈ 30–50 h.
-
-Started: `transcript.models`, `transcript.download_model`, `transcript.remove_model` and
-`transcript.clips` transcribe audio clips locally with `craft-asr` (Whisper models, downloaded
-on request) and return timed words on the session timeline. Still to do: saving transcripts
-with the session, a transcript lane in the edit window, and searching transcripts.
+Pro Tools transcribes dialogue to a searchable transcript (upgraded in 2026.4).
+`transcript.models`, `transcript.download_model`, `transcript.remove_model` and
+`transcript.clips` transcribe audio clips of up to an hour locally with `craft-asr` (Whisper
+models, downloaded on request) and return timed words on the session timeline. Still to do:
+saving transcripts with the session, a transcript lane in the edit window, searching
+transcripts, and wiring `setup.transcription_settings` to the model and language used. ≈ 30–50 h.
 
 ### G-19. UI feel
 
