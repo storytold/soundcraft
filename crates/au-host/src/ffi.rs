@@ -920,30 +920,68 @@ impl Instance {
 /// further edits are dropped. The queue has its whole room from the start and `push` never
 /// waits, so a unit that reports a change from its render callback does not allocate or block
 /// on the audio thread.
-struct Edits(std::sync::Mutex<Vec<(u32, f32)>>);
+struct Edits {
+    queue: std::sync::Mutex<Vec<(u32, f32)>>,
+    /// The newest edit that arrived while the queue was held (`NO_EDIT` when none): parameter
+    /// id in the high half, the value's bits in the low half.
+    missed: std::sync::atomic::AtomicU64,
+}
+
+/// No finite value has these bits, so no edit packs to this.
+const NO_EDIT: u64 = u64::MAX;
 
 impl Default for Edits {
     fn default() -> Self {
-        Edits(std::sync::Mutex::new(Vec::with_capacity(EDIT_CAP)))
+        Edits { queue: std::sync::Mutex::new(Vec::with_capacity(EDIT_CAP)), missed: std::sync::atomic::AtomicU64::new(NO_EDIT) }
     }
 }
 
 impl Edits {
-    /// Drops the edit when the queue is full or `take` holds it at this moment.
+    fn queue(&self) -> std::sync::MutexGuard<'_, Vec<(u32, f32)>> {
+        self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Never waits. An edit that arrives while the queue is held is kept aside (the newest one
+    /// only) for the next `take`; one that arrives when the queue is full is dropped.
     fn push(&self, id: u32, value: f32) {
-        let mut q = match self.0.try_lock() {
+        use std::sync::atomic::Ordering::Release;
+        if !value.is_finite() {
+            return;
+        }
+        let mut q = match self.queue.try_lock() {
             Ok(q) => q,
             Err(std::sync::TryLockError::Poisoned(q)) => q.into_inner(),
-            Err(std::sync::TryLockError::WouldBlock) => return,
+            Err(std::sync::TryLockError::WouldBlock) => {
+                self.missed.store(u64::from(id) << 32 | u64::from(value.to_bits()), Release);
+                return;
+            }
         };
-        if q.len() < EDIT_CAP && value.is_finite() {
+        if q.len() < EDIT_CAP {
             q.push((id, value));
         }
     }
 
-    /// The edits so far; the queue keeps its room.
+    /// The edits so far, oldest first; the queue keeps its room.
     fn take(&self) -> Vec<(u32, f32)> {
-        self.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner).drain(..).collect()
+        let mut out: Vec<(u32, f32)> = self.queue().drain(..).collect();
+        // An edit kept aside arrived while the queue was held, so after everything drained.
+        let missed = self.missed.swap(NO_EDIT, std::sync::atomic::Ordering::AcqRel);
+        if missed != NO_EDIT {
+            out.push(((missed >> 32) as u32, f32::from_bits(missed as u32)));
+        }
+        out
+    }
+
+    /// Forgets what was heard for one parameter: the host is about to write it, and an older
+    /// edit must not come back over the newer value.
+    fn forget(&self, id: u32) {
+        use std::sync::atomic::Ordering::{AcqRel, Acquire};
+        self.queue().retain(|&(i, _)| i != id);
+        let missed = self.missed.load(Acquire);
+        if missed != NO_EDIT && (missed >> 32) as u32 == id {
+            // Lost only to a newer edit, which stays.
+            let _ = self.missed.compare_exchange(missed, NO_EDIT, AcqRel, Acquire);
+        }
     }
 }
 
@@ -1093,6 +1131,9 @@ impl StateLink {
         let g = self.lock();
         let Some(unit) = g.unit else { return };
         let sender = g.listener.as_ref().map_or(ptr::null_mut(), |l| l.raw);
+        if let Some(l) = g.listener.as_ref() {
+            l.edits().forget(id);
+        }
         let p = AudioUnitParameter { unit, id, scope: SCOPE_GLOBAL, element: 0 };
         // SAFETY: the unit is live while the link holds it; `sender` is null or our live
         // listener; `p` is a local.
@@ -1514,17 +1555,46 @@ mod tests {
     #[test]
     fn an_edit_never_waits_or_grows_the_queue() {
         let e = Edits::default();
-        let room = e.0.lock().unwrap().capacity();
+        let room = e.queue().capacity();
         assert!(room >= EDIT_CAP);
-        {
-            let _held = e.0.lock().unwrap();
-            e.push(1, 0.5); // returns at once, the edit dropped
-        }
-        assert!(e.take().is_empty());
         for i in 0..EDIT_CAP {
             e.push(i as u32, 1.0);
         }
         assert_eq!(e.take().len(), EDIT_CAP);
-        assert_eq!(e.0.lock().unwrap().capacity(), room, "taking keeps the room");
+        assert_eq!(e.queue().capacity(), room, "taking keeps the room");
+    }
+
+    #[test]
+    fn the_newest_edit_that_arrives_while_the_queue_is_held_comes_with_the_next_take() {
+        let e = Edits::default();
+        e.push(7, 0.1);
+        {
+            let _held = e.queue();
+            e.push(1, 0.25); // returns at once
+            e.push(2, 0.5);
+        }
+        assert_eq!(e.take(), vec![(7, 0.1), (2, 0.5)]);
+        assert!(e.take().is_empty());
+    }
+
+    #[test]
+    fn a_host_write_forgets_the_older_edits_of_that_parameter_only() {
+        let e = Edits::default();
+        e.push(0, 0.25);
+        e.push(3, 0.75);
+        e.forget(0);
+        assert_eq!(e.take(), vec![(3, 0.75)]);
+        {
+            let _held = e.queue();
+            e.push(0, 0.25);
+        }
+        e.forget(0);
+        assert!(e.take().is_empty());
+        {
+            let _held = e.queue();
+            e.push(3, 0.5);
+        }
+        e.forget(0);
+        assert_eq!(e.take(), vec![(3, 0.5)]);
     }
 }
