@@ -345,7 +345,7 @@ fn clear_with_unknown_param_keeps_lanes() {
 
 #[test]
 fn removing_an_automation_point_keeps_other_points_and_is_undoable() {
-    let (mut e, t) = tone_session(&[(0, -18.0), (10, -12.0), (20, -6.0), (soundcraft_time::MAX_POSITION, -3.0)]);
+    let (mut e, t) = tone_session(&[(-1, -24.0), (0, -18.0), (10, -12.0), (20, -6.0), (soundcraft_time::MAX_POSITION, -3.0)]);
     let points = |e: &Engine| {
         e.session()
             .track(t)
@@ -368,32 +368,52 @@ fn removing_an_automation_point_keeps_other_points_and_is_undoable() {
     assert_eq!(points(&e), without_zero, "position zero is removable");
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(points(&e), without_middle);
+    let without_negative = without_middle.iter().copied().filter(|(at, _)| *at != -1).collect::<Vec<_>>();
     e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": -1})).unwrap();
-    assert_eq!(points(&e), without_zero, "negative positions clamp to zero like automation.set_point");
+    assert_eq!(points(&e), without_negative, "a negative position removes only the point stored there");
     e.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(points(&e), without_middle);
     e.execute("edit.redo", &json!({})).unwrap();
-    assert_eq!(points(&e), without_zero);
+    assert_eq!(points(&e), without_negative);
 
-    let without_last = without_zero.iter().copied().filter(|(at, _)| *at != soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
+    let without_last = without_negative.iter().copied().filter(|(at, _)| *at != soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
     let after_max = soundcraft_time::MAX_POSITION + 1;
     e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": after_max})).unwrap();
     assert_eq!(points(&e), without_last, "the last possible point is removed by itself");
     e.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(points(&e), without_zero, "undo restores the last possible point and its value");
+    assert_eq!(points(&e), without_negative, "undo restores the last possible point and its value");
     e.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(points(&e), without_last, "redo removes only the last possible point again");
 
     let other = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
-    e.session_mut().track_mut(other).unwrap().lane_mut(&AutoParam::Volume).set_point(10, -9.0);
+    e.session_mut().track_mut(other).unwrap().lane_mut(&AutoParam::Volume).set_point(11, -9.0);
     e.session_mut().edit.selected_tracks = vec![t, other];
     e.execute("automation.remove_point", &json!({"param": "volume", "at": 10})).unwrap();
-    for track in [t, other] {
+    assert!(e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().points.iter().all(|point| point.at != 10));
+    let other_points = &e.session().track(other).unwrap().lane(&AutoParam::Volume).unwrap().points;
+    assert!(other_points.iter().any(|point| point.at == 11), "a selected track without the point keeps its own points");
+    assert!(other_points.iter().all(|point| point.at != 10));
+}
+
+#[test]
+fn removing_a_missing_point_preserves_redo() {
+    let check = |existing_points: &[(i64, f32)]| {
+        let (mut e, t) = tone_session(existing_points);
+        e.execute("automation.set_point", &json!({"track": t.0, "param": "volume", "at": 20, "value": -6.0})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+
+        let result = e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": 20})).unwrap();
+        assert_eq!(result["removed"], 0);
+
+        e.execute("edit.redo", &json!({})).unwrap();
         assert!(
-            e.session().track(track).unwrap().lane(&AutoParam::Volume).is_none_or(|lane| lane.points.iter().all(|point| point.at != 10)),
-            "the selected track {track:?} lost only the requested position"
+            e.session().track(t).unwrap().lane(&AutoParam::Volume).is_some_and(|lane| lane.points.iter().any(|point| point.at == 20)),
+            "redo restores the point for initial lane state {existing_points:?}"
         );
-    }
+    };
+
+    check(&[]);
+    check(&[(10, -12.0)]);
 }
 
 #[test]

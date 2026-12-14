@@ -1800,6 +1800,38 @@ fn alt_click_on_a_breakpoint_deletes_it() {
 }
 
 #[test]
+fn alt_click_removes_a_negative_breakpoint_at_its_stored_position() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let track = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    engine.execute("track.view", &json!({"track": track.0, "view": "volume"})).unwrap();
+    engine.session_mut().edit.zoom.samples_per_px = 100.0;
+    engine.session_mut().edit.zoom.scroll = 0;
+    engine.execute("automation.write_range", &json!({"track": track.0, "param": "volume", "start": -1, "end": 10_000, "value": -40.0})).unwrap();
+    engine.execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": 0, "value": 0.0})).unwrap();
+
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let tl = timeline(&h);
+    let session = h.state().engine.session_arc();
+    let track_ref = session.track(track).unwrap();
+    let row_index = h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap();
+    let lane = lane_rect(track_ref, row(&h, row_index), tl);
+    let param = AutoParam::Volume;
+    let (lo, hi) = super::automation::lane_range(track_ref, &param);
+    let value_fraction = (-40.0 - lo) / (hi - lo);
+    let at = pos2(x_of(&session, tl, 0), lane.max.y - 4.0 - value_fraction * (lane.height() - 8.0));
+
+    assert_eq!(super::automation::breakpoint_at(&session, tl, lane, track_ref, &param, at), Some(-1));
+    click_with(&mut h, at, egui::Modifiers::ALT);
+
+    let remaining = volume_points(&h, track);
+    assert!(remaining.iter().all(|(at, _)| *at != -1), "the hit breakpoint at -1 is removed");
+    assert!(remaining.iter().any(|(at, _)| *at == 0), "the distinct point at zero remains");
+}
+
+#[test]
 fn alt_click_on_the_last_possible_breakpoint_keeps_the_rest_of_the_lane() {
     let (mut h, track, [_, b], _) = breakpoints_over_a_clip("grabber");
     h.state_mut()

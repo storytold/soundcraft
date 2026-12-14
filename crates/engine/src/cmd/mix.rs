@@ -609,10 +609,22 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
 fn remove_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.remove_point", p)?;
     let param = lane_param(p, "automation.remove_point")?;
-    let at = position_param(e, "automation.remove_point", p, "at")?.ok_or_else(|| bad("automation.remove_point", "`at` required"))?.max(0);
+    let at = position_param(e, "automation.remove_point", p, "at")?.ok_or_else(|| bad("automation.remove_point", "`at` required"))?;
+    let matching_tracks = tracks
+        .into_iter()
+        .filter(|track| {
+            e.session().track(*track).is_some_and(|track| {
+                track.automation.iter().find(|lane| lane.param == param).is_some_and(|lane| lane.points.iter().any(|point| point.at == at))
+            })
+        })
+        .collect::<Vec<_>>();
+    if matching_tracks.is_empty() {
+        return Ok(json!({"removed": 0, "at": at}));
+    }
     let mut removed = 0;
-    for track in tracks {
-        if let Some(track) = e.session_mut().track_mut(track)
+    let s = e.session_mut();
+    for track in matching_tracks {
+        if let Some(track) = s.track_mut(track)
             && let Some(lane) = track.automation.iter_mut().find(|lane| lane.param == param)
         {
             let before = lane.points.len();
