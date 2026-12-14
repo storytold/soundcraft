@@ -365,8 +365,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
     {
         // Alt-click deletes a breakpoint, as in Pro Tools.
         if mods.alt {
-            let _ =
-                app.run("automation.clear", json!({"track": track.id.0, "param": automation_id(param), "start": at, "end": at.saturating_add(1)}));
+            let _ = app.run("automation.remove_point", json!({"track": track.id.0, "param": automation_id(param), "at": at}));
         }
     } else if resp.clicked() && curve_handle.is_none() {
         match eff {

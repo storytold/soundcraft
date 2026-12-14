@@ -1799,6 +1799,28 @@ fn alt_click_on_a_breakpoint_deletes_it() {
     }
 }
 
+#[test]
+fn alt_click_on_the_last_possible_breakpoint_keeps_the_rest_of_the_lane() {
+    let (mut h, track, [_, b], _) = breakpoints_over_a_clip("grabber");
+    h.state_mut()
+        .engine
+        .execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": soundcraft_time::MAX_POSITION, "value": -40.0}))
+        .unwrap();
+    let before = volume_points(&h, track);
+    let tl = timeline(&h);
+    let samples_per_px = h.state().engine.session().edit.zoom.samples_per_px;
+    let scroll = soundcraft_time::MAX_POSITION - ((tl.width() - 80.0) as f64 * samples_per_px) as i64;
+    h.state_mut().engine.execute("view.scroll", &json!({"to": scroll})).unwrap();
+    h.run_steps(2);
+    let session = h.state().engine.session_arc();
+    let at = pos2(x_of(&session, timeline(&h), soundcraft_time::MAX_POSITION), b.y);
+
+    click_with(&mut h, at, egui::Modifiers::ALT);
+
+    let remaining = before.iter().copied().filter(|(at, _)| *at != soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
+    assert_eq!(volume_points(&h, track), remaining);
+}
+
 /// Modifier clicks insert an undoable point with the existing tools; plain clicks leave the curve alone.
 #[test]
 fn command_click_adds_an_automation_point_without_changing_clips_and_undoes() {

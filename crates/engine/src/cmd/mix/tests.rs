@@ -344,6 +344,59 @@ fn clear_with_unknown_param_keeps_lanes() {
 }
 
 #[test]
+fn removing_an_automation_point_keeps_other_points_and_is_undoable() {
+    let (mut e, t) = tone_session(&[(0, -18.0), (10, -12.0), (20, -6.0), (soundcraft_time::MAX_POSITION, -3.0)]);
+    let points = |e: &Engine| {
+        e.session()
+            .track(t)
+            .and_then(|track| track.lane(&AutoParam::Volume))
+            .map(|lane| lane.points.iter().map(|point| (point.at, point.value)).collect::<Vec<_>>())
+            .unwrap_or_default()
+    };
+    let before = points(&e);
+    let without_middle = before.iter().copied().filter(|(at, _)| *at != 20).collect::<Vec<_>>();
+
+    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": 20})).unwrap();
+    assert_eq!(points(&e), without_middle);
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(points(&e), before, "undo restores the removed point and preserves its neighbors");
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(points(&e), without_middle);
+
+    let without_zero = without_middle.iter().copied().filter(|(at, _)| *at != 0).collect::<Vec<_>>();
+    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": 0})).unwrap();
+    assert_eq!(points(&e), without_zero, "position zero is removable");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(points(&e), without_middle);
+    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": -1})).unwrap();
+    assert_eq!(points(&e), without_zero, "negative positions clamp to zero like automation.set_point");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(points(&e), without_middle);
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(points(&e), without_zero);
+
+    let without_last = without_zero.iter().copied().filter(|(at, _)| *at != soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
+    let after_max = soundcraft_time::MAX_POSITION + 1;
+    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": after_max})).unwrap();
+    assert_eq!(points(&e), without_last, "the last possible point is removed by itself");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(points(&e), without_zero, "undo restores the last possible point and its value");
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(points(&e), without_last, "redo removes only the last possible point again");
+
+    let other = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Other"));
+    e.session_mut().track_mut(other).unwrap().lane_mut(&AutoParam::Volume).set_point(10, -9.0);
+    e.session_mut().edit.selected_tracks = vec![t, other];
+    e.execute("automation.remove_point", &json!({"param": "volume", "at": 10})).unwrap();
+    for track in [t, other] {
+        assert!(
+            e.session().track(track).unwrap().lane(&AutoParam::Volume).is_none_or(|lane| lane.points.iter().all(|point| point.at != 10)),
+            "the selected track {track:?} lost only the requested position"
+        );
+    }
+}
+
+#[test]
 fn send_rejects_unknown_bus() {
     let mut e = Engine::default();
     e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();

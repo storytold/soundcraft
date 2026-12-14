@@ -143,6 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             set_point
         ),
+        cmd!("automation.remove_point", "Remove Automation Breakpoint", [], None, "{track?, param, at}", has_selection, remove_point),
         cmd!("automation.write_range", "Write Automation", [], None, "{track?, param, start?, end?, value}", has_selection, write_range),
         cmd!("automation.clear", "Clear Automation", [], None, "{track?, param?, start?, end?}", has_selection, clear_lane),
         cmd!("automation.thin", "Thin", ["Edit", "Automation"], Some("Cmd+Alt+T"), "{tracks?, tolerance?: 0.1}", has_selection, |e, p| thin(
@@ -603,6 +604,23 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"removed": n}))
+}
+
+fn remove_point(e: &mut Engine, p: &Value) -> Result<Value> {
+    let tracks = tracks_required(e, "automation.remove_point", p)?;
+    let param = lane_param(p, "automation.remove_point")?;
+    let at = position_param(e, "automation.remove_point", p, "at")?.ok_or_else(|| bad("automation.remove_point", "`at` required"))?.max(0);
+    let mut removed = 0;
+    for track in tracks {
+        if let Some(track) = e.session_mut().track_mut(track)
+            && let Some(lane) = track.automation.iter_mut().find(|lane| lane.param == param)
+        {
+            let before = lane.points.len();
+            lane.points.retain(|point| point.at != at);
+            removed += before - lane.points.len();
+        }
+    }
+    Ok(json!({"removed": removed, "at": at}))
 }
 
 fn thin(e: &mut Engine, p: &Value, all: bool) -> Result<Value> {
