@@ -215,7 +215,8 @@ fn trim_feedback(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(egui::Curs
     let at_start = trim_at_start(inp, clip);
     let (start, end) = ops::trim_extension_bounds(inp.s, clip.id, inp.s.edit.edit_mode == EditMode::Shuffle)?;
     Some(match at_start {
-        true if clip.start == start => (CursorIcon::ResizeEast, "Trim the start to the right only"),
+        // Pointer drags stop at sample zero even when Shuffle can reveal earlier source audio.
+        true if clip.start <= start.max(0) => (CursorIcon::ResizeEast, "Trim the start to the right only"),
         false if clip.end() == end => (CursorIcon::ResizeWest, "Trim the end to the left only"),
         true => (CursorIcon::ResizeHorizontal, "Trim the start in either direction"),
         false => (CursorIcon::ResizeHorizontal, "Trim the end in either direction"),

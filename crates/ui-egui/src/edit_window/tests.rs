@@ -866,6 +866,29 @@ fn trim_cursor_distinguishes_full_source_edges_from_trimmed_edges() {
 }
 
 #[test]
+fn shuffle_trim_feedback_respects_the_pointer_limit_at_sample_zero() {
+    use egui::CursorIcon;
+
+    let (mut h, a, _) = trim_harness("shuffle", 96_000);
+    let y = row(&h, 0).center().y;
+    h.hover_at(pos2(clip_x(&h, 48_000) + 2.0, y));
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::ResizeHorizontal);
+    assert!(h.query_by_label("Trim the start in either direction").is_some());
+
+    // There is still a second of audio before the clip, but the pointer cannot reach it.
+    h.state_mut().engine.session_mut().find_clip_mut(a).unwrap().start = 0;
+    h.run_steps(2);
+    let from = pos2(clip_x(&h, 0) + 2.0, y);
+    h.hover_at(from);
+    h.step();
+    assert_eq!(h.output().platform_output.cursor_icon, CursorIcon::ResizeEast);
+    assert!(h.query_by_label("Trim the start to the right only").is_some());
+    hold_drag(&mut h, from, from - vec2(20.0, 0.0));
+    assert!(matches!(h.state().gesture, Some(Gesture::TrimStart { clip, to: 0, .. }) if clip == a));
+}
+
+#[test]
 fn trim_feedback_follows_neighbour_limits_and_the_active_drag() {
     use egui::CursorIcon;
     use egui_kittest::kittest::NodeT;
