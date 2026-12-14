@@ -343,8 +343,26 @@ fn note_filter(p: &Value, id: &str) -> Result<NoteFilter> {
     })
 }
 
+const SELECT_SPLIT: &str = "event.select_split_notes";
+
+/// The indices of the notes `filter` picks, in order.
+fn picked(notes: &[Note], filter: &NoteFilter) -> Vec<usize> {
+    notes.iter().enumerate().filter(|(_, n)| filter.matches(n)).map(|(i, _)| i).collect()
+}
+
+/// The notes of `clip` that `event.select_split_notes` with `p` picks, by index, without running
+/// it: what its select action returns for that clip. `p`'s `clips` and `action` are ignored. The
+/// MIDI Editor's preview uses this, so it shows what the command does.
+pub fn select_split_preview(s: &Session, clip: ClipId, p: &Value) -> Result<Vec<usize>> {
+    let filter = note_filter(p, SELECT_SPLIT)?;
+    match s.find_clip(clip).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => Ok(picked(&sequence.notes, &filter)),
+        _ => Err(bad(SELECT_SPLIT, "not a MIDI clip")),
+    }
+}
+
 fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
-    let id = "event.select_split_notes";
+    let id = SELECT_SPLIT;
     let filter = note_filter(p, id)?;
     let action = match str_param(p, "action") {
         None | Some("select") => SplitAction::Select,
@@ -365,7 +383,7 @@ fn select_split(e: &mut Engine, p: &Value) -> Result<Value> {
     for (_, cid) in &clips {
         let Some((_, c)) = s.find_clip(*cid) else { continue };
         let ClipContent::Midi { sequence } = &c.content else { continue };
-        let indices: Vec<usize> = sequence.notes.iter().enumerate().filter(|(_, n)| filter.matches(n)).map(|(i, _)| i).collect();
+        let indices = picked(&sequence.notes, &filter);
         matched += indices.len();
         if action == SplitAction::Select {
             found.push(json!({"clip": cid, "indices": indices}));
@@ -1139,6 +1157,19 @@ mod tests {
         let (mut e, _, clip) = legato_and_staccato();
         assert!(e.execute("event.select_split_notes", &json!({"length_to": "short", "action": "delete"})).is_err());
         assert_eq!(notes_of(&e, clip).len(), 5);
+    }
+
+    /// The preview picks what Select does, and refuses what it refuses.
+    #[test]
+    fn the_preview_picks_what_select_does() {
+        let (mut e, _, clip) = legato_and_staccato();
+        for p in [json!({"velocity_from": 100, "length_to": "1/16"}), json!({"pitch_from": 40, "pitch_to": 50}), json!({"velocity_to": 10})] {
+            let preview = super::select_split_preview(e.session(), clip, &p).unwrap();
+            let r = e.execute("event.select_split_notes", &p).unwrap();
+            let selected: Vec<usize> = serde_json::from_value(r["clips"][0]["indices"].clone()).unwrap();
+            assert_eq!(preview, selected, "{p}");
+        }
+        assert!(super::select_split_preview(e.session(), clip, &json!({"length_to": "short"})).is_err());
     }
 
     #[test]

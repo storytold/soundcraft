@@ -1,6 +1,8 @@
 //! Select/Split Notes picks notes by velocity (and pitch or length) into the MIDI Editor's
-//! selection, and the editor moves the selected notes to a new track.
-use egui::vec2;
+//! selection, from the MIDI Operations window or the editor's Select… popup, which previews them;
+//! and the editor moves the selected notes to a new track.
+use egui::accesskit::Role;
+use egui::{Key, vec2};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp};
@@ -64,4 +66,70 @@ fn the_toolbar_moves_the_selected_notes_to_a_new_track() {
     let s = h.state().engine.session();
     assert_eq!(s.tracks.iter().filter(|t| t.kind.is_midi()).count(), 2, "a new track holds them");
     assert!(h.state().midi.selected.is_empty(), "the moved notes are no longer in this clip");
+}
+
+/// What the app announced to assistive technology since the last call.
+fn announced(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    craft_ui::runtime::frame::take_output(&h.ctx).announcements
+}
+
+/// The editor's Select… popup, opened from the keyboard, takes the focus and says how many notes
+/// its criteria pick as they change, only previewing them; Select then selects those notes,
+/// announces it, closes the popup and gives the focus back to its button.
+#[test]
+fn the_editor_previews_the_notes_then_selects_them() {
+    let (mut h, clip) = harness();
+    let before = notes(&mut h, clip);
+    h.get_by_role_and_label(Role::Button, "Select…").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::CheckBox, "Pitch").is_focused(), "opening the popup moves the focus into it");
+    let count = h.get_by_label("2 of 4 notes match.");
+    assert_eq!(count.accesskit_node().live(), egui::accesskit::Live::Polite, "the count changes away from the focus");
+
+    // Widening the velocity range only previews.
+    h.state_mut().ops.split_velocity = (1, 112);
+    h.run_steps(3);
+    assert!(h.query_by_label("3 of 4 notes match.").is_some(), "the count follows the criteria");
+    assert!(h.state().midi.selected.is_empty(), "the preview selected notes");
+    assert_eq!(notes(&mut h, clip), before, "the preview changed notes");
+
+    announced(&h);
+    h.get_by_role_and_label(Role::Button, "Select").click();
+    h.run_steps(3);
+    let selected = h.state().midi.selected.clone();
+    assert_eq!(selected.len(), 3, "{selected:?}");
+    assert!(selected.iter().all(|i| before[*i]["velocity"].as_u64() <= Some(112)), "{selected:?} {before:?}");
+    assert_eq!(announced(&h), ["3 notes selected."]);
+    assert!(h.query_by_label("3 of 4 notes match.").is_none(), "Select closed the popup");
+    assert!(h.get_by_role_and_label(Role::Button, "Select…").is_focused(), "the focus is back on the button");
+}
+
+/// Escape closes the popup and keeps the selection. The focus goes back to the button if the
+/// keyboard opened the popup, and nowhere if the mouse did, so Space stays with the transport.
+#[test]
+fn escape_discards_the_preview() {
+    for keyboard in [true, false] {
+        let (mut h, _) = harness();
+        h.state_mut().midi.selected = vec![0];
+        let button = h.get_by_role_and_label(Role::Button, "Select…");
+        if keyboard {
+            button.focus();
+            h.run_steps(2);
+            h.key_press(Key::Enter);
+        } else {
+            button.click();
+        }
+        h.run_steps(3);
+        h.state_mut().ops.split_velocity = (1, 127);
+        h.run_steps(2);
+        assert!(h.query_by_label("4 of 4 notes match.").is_some(), "keyboard {keyboard}: the popup is open");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert!(h.query_by_label("4 of 4 notes match.").is_none(), "keyboard {keyboard}: Escape closed the popup");
+        assert_eq!(h.state().midi.selected, [0], "keyboard {keyboard}: the preview became the selection");
+        let focused = h.get_by_role_and_label(Role::Button, "Select…").is_focused();
+        assert_eq!(focused, keyboard, "keyboard {keyboard}: the focus went back to the button");
+    }
 }

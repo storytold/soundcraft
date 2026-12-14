@@ -329,17 +329,25 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// One Select/Split Notes criterion: a checkbox that turns it on, then the range it picks, each
-/// field drawn by `field`.
-fn criterion(ui: &mut egui::Ui, on: &mut bool, names: [&str; 3], range: &mut (i64, i64), field: impl Fn(egui::DragValue<'_>) -> egui::DragValue<'_>) {
+/// field drawn by `field`. Returns the checkbox.
+fn criterion(
+    ui: &mut egui::Ui,
+    on: &mut bool,
+    names: [&str; 3],
+    range: &mut (i64, i64),
+    field: impl Fn(egui::DragValue<'_>) -> egui::DragValue<'_>,
+) -> egui::Response {
     let [label, from, to] = names.map(crate::localization::text);
     ui.horizontal(|ui| {
-        crate::widgets::checkbox(ui, on, label);
+        let checkbox = crate::widgets::checkbox(ui, on, label);
         ui.add_enabled_ui(*on, |ui| {
             ui.add(field(egui::DragValue::new(&mut range.0))).accessible_name(from);
             ui.label(crate::localization::text("to"));
             ui.add(field(egui::DragValue::new(&mut range.1))).accessible_name(to);
         });
-    });
+        checkbox
+    })
+    .inner
 }
 
 /// A pitch field: the number and its note name ("60 C3"). Typing a number alone works too.
@@ -349,32 +357,56 @@ fn pitch_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
         .custom_parser(|t| t.split_whitespace().next()?.parse().ok())
 }
 
-/// Select/Split Notes: pick the notes inside every range that is on, then select them in the MIDI
-/// Editor, delete them, or move or copy them to a new instrument track.
-fn select_split(app: &mut SoundApp, ui: &mut egui::Ui) {
-    let o = &mut app.ops;
-    criterion(ui, &mut o.split_by_pitch, ["Pitch", "Pitch from", "Pitch to"], &mut o.split_pitch, pitch_field);
+/// The Select/Split Notes criteria, shared by the MIDI Operations window and the MIDI Editor's
+/// Select… popup: pitch, velocity and length ranges, each turned on by its checkbox. Returns the
+/// first checkbox, so a caller can move the focus into the form.
+pub(crate) fn select_split_controls(ui: &mut egui::Ui, o: &mut OpsState) -> egui::Response {
+    let first = criterion(ui, &mut o.split_by_pitch, ["Pitch", "Pitch from", "Pitch to"], &mut o.split_pitch, pitch_field);
     criterion(ui, &mut o.split_by_velocity, ["Velocity", "Velocity from", "Velocity to"], &mut o.split_velocity, |d| d.range(1..=127));
     let ticks = format!(" {}", crate::localization::text("ticks"));
     criterion(ui, &mut o.split_by_length, ["Length", "Length from", "Length to"], &mut o.split_length, |d| {
         d.range(0..=TICKS_PER_QUARTER * 64).suffix(ticks.as_str())
     });
     ui.label(egui::RichText::new(crate::localization::text("A quarter note is 960 ticks; a sixteenth is 240.")).small());
-    ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
+    first
+}
+
+/// The Select/Split Notes action buttons: Select, Delete, Move to New Track and Copy to New Track.
+/// Returns the clicked one's `action`. With `enabled` false they are greyed out, saying why.
+pub(crate) fn select_split_actions(ui: &mut egui::Ui, enabled: bool) -> Option<&'static str> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
         for (name, act) in [("Select", "select"), ("Delete", "delete"), ("Move to New Track", "split"), ("Copy to New Track", "copy")] {
-            if ui.button(crate::localization::text(name)).clicked() {
+            let button = ui.add_enabled(enabled, egui::Button::new(crate::localization::text(name)));
+            if button.on_disabled_hover_text(crate::localization::text("No notes match.")).clicked() {
                 action = Some(act);
             }
         }
     });
-    if let Some(act) = action {
-        let r = app.run("event.select_split_notes", select_split_params(&app.ops, act));
-        app.ops.split_result = match r {
-            Ok(v) => select_split_done(app, act, &v),
-            Err(e) => crate::localization::error_text(&e),
-        };
+    action
+}
+
+/// Runs Select/Split Notes `action` with the form's criteria, on `target`'s `clips` when given,
+/// else on the selected MIDI clips. Returns what it did, in words, or why it failed.
+pub(crate) fn run_select_split(app: &mut SoundApp, action: &str, target: Option<Value>) -> Result<String, String> {
+    let mut p = select_split_params(&app.ops, action);
+    if let (Some(Value::Object(t)), Some(p)) = (target, p.as_object_mut()) {
+        p.extend(t);
+    }
+    match app.run("event.select_split_notes", p) {
+        Ok(v) => Ok(select_split_done(app, action, &v)),
+        Err(e) => Err(crate::localization::error_text(&e)),
+    }
+}
+
+/// Select/Split Notes: pick the notes inside every range that is on, then select them in the MIDI
+/// Editor, delete them, or move or copy them to a new instrument track.
+fn select_split(app: &mut SoundApp, ui: &mut egui::Ui) {
+    select_split_controls(ui, &mut app.ops);
+    ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
+    if let Some(act) = select_split_actions(ui, true) {
+        let (Ok(said) | Err(said)) = run_select_split(app, act, None);
+        app.ops.split_result = said;
     }
     if !app.ops.split_result.is_empty() {
         let said = ui.label(egui::RichText::new(&app.ops.split_result).small().color(Tokens::current().text_dim));
@@ -383,7 +415,7 @@ fn select_split(app: &mut SoundApp, ui: &mut egui::Ui) {
 }
 
 /// The `event.select_split_notes` params for `action`, with only the criteria that are on.
-fn select_split_params(o: &OpsState, action: &str) -> Value {
+pub(crate) fn select_split_params(o: &OpsState, action: &str) -> Value {
     let mut p = json!({"action": action});
     let ranges = [
         (o.split_by_pitch, "pitch", o.split_pitch),

@@ -21,6 +21,10 @@ pub struct MidiEditorState {
     pub band: Option<egui::Pos2>,
     /// A selection made for a clip the editor hasn't shown yet: applied when it shows that clip.
     pub pending: Option<(ClipId, Vec<usize>)>,
+    /// Whether the Select… popup was opened from the keyboard or by an assistive technology, so
+    /// closing it gives its button the focus back. Opened with the mouse, the focus goes nowhere,
+    /// even if the button had it, and Space stays with the transport.
+    pub select_refocus: bool,
 }
 
 impl MidiEditorState {
@@ -150,6 +154,9 @@ fn reselected(notes: &[soundcraft_midi::Note], others: &[soundcraft_midi::Note],
 #[derive(Clone, Copy)]
 struct Roll<'a> {
     sequence: &'a soundcraft_midi::Sequence,
+    /// The Select… popup's live preview: the notes its Select would pick, as sorted indices into
+    /// `sequence`. Drawn as the selection in place of the real one.
+    picked: Option<&'a [usize]>,
     roll: Rect,
     keys: Rect,
     vel: Rect,
@@ -161,6 +168,15 @@ struct Roll<'a> {
 }
 
 impl Roll<'_> {
+    /// Whether note `i` is drawn as selected: picked by the Select… preview while it shows, else
+    /// in `selected`.
+    fn shows_selected(&self, selected: &[usize], i: usize) -> bool {
+        match self.picked {
+            Some(picked) => picked.binary_search(&i).is_ok(),
+            None => selected.contains(&i),
+        }
+    }
+
     fn x_of(&self, tick: i64) -> f32 {
         self.roll.min.x + tick as f32 * self.px_per_tick
     }
@@ -237,7 +253,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         t.text_dim,
     );
     let grid_ticks = grid_ticks_of(app);
-    midi_toolbar(app, ui, header, cid, grid_ticks);
+    let picked = midi_toolbar(app, ui, header, cid, grid_ticks);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
@@ -264,7 +280,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
     let px_per_tick = roll.width() / len_ticks as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
+    let g = Roll { sequence, picked: picked.as_deref(), roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // Notes.
@@ -316,8 +332,9 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
 }
 
 /// The header toolbar: whole-clip MIDI operations, picking notes by pitch, velocity or length,
-/// and moving the selected notes to a new track.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) {
+/// and moving the selected notes to a new track. Returns the Select… popup's live preview while
+/// it is open.
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) -> Option<Vec<usize>> {
     // Header toolbar: whole-clip MIDI operations.
     let bar = Rect::from_min_max(pos2(header.max.x - 480.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -349,17 +366,83 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
             app.ops.split_result.clear();
         }
     }
-    if tb
-        .small_button(crate::localization::text("Select…"))
-        .on_hover_text(crate::localization::text("Select notes by pitch, velocity or length"))
-        .clicked()
-    {
-        crate::ops_windows::open_select_split(app);
-    }
+    let select =
+        tb.small_button(crate::localization::text("Select…")).on_hover_text(crate::localization::text("Select notes by pitch, velocity or length"));
+    let picked = select_popup(app, &select, cid);
     if let Some((id, mut p)) = op {
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
     }
+    picked
+}
+
+/// The Select… popup under its toolbar button: the Select/Split Notes form for this clip, with
+/// Select, Delete, Move to New Track and Copy to New Track. While it is open it says how many
+/// notes match and returns them as a live preview, found by the command's own code without running
+/// it. Opening it puts the focus on its first checkbox. An action that succeeds, or Escape (which
+/// discards the preview), closes it and gives the focus back to the button if the keyboard or an
+/// assistive technology opened the popup; opened with the mouse, no widget keeps the focus, so
+/// Space plays rather than reopening it.
+fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Option<Vec<usize>> {
+    use crate::dialogs::ops_windows::{run_select_split, select_split_actions, select_split_controls, select_split_params};
+    use craft_ui::runtime::access::{Politeness, announce};
+    let ctx = button.ctx.clone();
+    let popup = egui::Popup::default_response_id(button);
+    let was_open = egui::Popup::is_id_open(&ctx, popup);
+    let opening = button.clicked() && !was_open;
+    if opening {
+        // `clicked_by` sees only the pointer. A keyboard or assistive technology's click still gets
+        // the focus back, though the latter never gave the button the focus.
+        app.midi.select_refocus = !button.clicked_by(egui::PointerButton::Primary);
+    }
+    let picked = egui::Popup::from_toggle_button_response(button)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .accessible_name(crate::localization::text("Select Notes"))
+        .show(|ui| {
+            ui.set_min_width(300.0);
+            let first = select_split_controls(ui, &mut app.ops);
+            if opening {
+                first.request_focus();
+            }
+            let session = app.engine.session();
+            let total = match session.find_clip(cid).map(|(_, c)| &c.content) {
+                Some(ClipContent::Midi { sequence }) => sequence.notes.len(),
+                _ => 0,
+            };
+            let picked = soundcraft_engine::cmd::select_split_preview(session, cid, &select_split_params(&app.ops, "select")).ok();
+            let matched = picked.as_ref().map_or(0, Vec::len);
+            let count = if matched == 0 {
+                crate::localization::text("No notes match.").to_string()
+            } else {
+                crate::localized_format!("{count} of {total} notes match.", count = matched, total = total)
+            };
+            // The preview changes in the roll, away from the focus: say how many it picks.
+            let said = ui.label(count);
+            ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+            if let Some(action) = select_split_actions(ui, matched > 0) {
+                match run_select_split(app, action, Some(json!({"clips": [cid.0]}))) {
+                    Ok(done) => {
+                        // The notes changed or were selected away from the focus, and the popup
+                        // that would show it closes.
+                        announce(&ctx, done, Politeness::Polite);
+                        // The window's last result no longer describes the notes.
+                        app.ops.split_result.clear();
+                        egui::Popup::close_id(&ctx, popup);
+                        if app.midi.select_refocus {
+                            button.request_focus();
+                        }
+                        return None;
+                    }
+                    Err(e) => announce(&ctx, e, Politeness::Polite),
+                }
+            }
+            picked
+        })
+        .and_then(|r| r.inner);
+    if app.midi.select_refocus && was_open && !egui::Popup::is_id_open(&ctx, popup) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+        button.request_focus();
+    }
+    picked.filter(|_| egui::Popup::is_id_open(&ctx, popup))
 }
 
 /// Background rows, piano keys and the grid.
@@ -441,7 +524,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
             }
         }
         let r = g.note_rect(st, ln, p).shrink2(vec2(0.0, 1.0));
-        let sel = app.midi.selected.contains(&i);
+        let sel = g.shows_selected(&app.midi.selected, i);
         let k = 0.45 + 0.55 * f32::from(n.velocity) / 127.0;
         let fill = if sel {
             Color32::WHITE
@@ -649,7 +732,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     for (i, n) in sequence.notes.iter().enumerate() {
         let x = g.x_of(n.start);
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
-        let col = if app.midi.selected.contains(&i) { Color32::WHITE } else { base };
+        let col = if g.shows_selected(&app.midi.selected, i) { Color32::WHITE } else { base };
         ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
