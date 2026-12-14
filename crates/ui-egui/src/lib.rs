@@ -431,9 +431,12 @@ pub struct SoundApp {
     midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
     /// Recorded MIDI events of the current pass that were dropped before they got here.
     midi_take_lost: u64,
-    /// The MIDI input each record-enabled track had when the current pass started: the pass
-    /// records from it even if the track is switched to another device meanwhile.
+    /// The MIDI input each record-enabled track had when the current pass started, for the
+    /// tracks that record it from the start to the end.
     midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
+    /// The MIDI takes of the current pass that start or end during it: a track put in or taken
+    /// out of record, or given another input.
+    midi_take_changes: app::MidiTakeChanges,
     /// The loop the transport is playing round, when it was started with one.
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).

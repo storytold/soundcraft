@@ -43,15 +43,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!(noundo "mix.record_arm", "Record Enable", [], Some("Shift+R"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
-            e,
-            p,
-            "mix.record_arm",
-            |s, t, v| set_grouped(s, t, "record", |tr| if tr.kind.has_playlist() {
-                tr.mixer.record_arm = v
-            }),
-            |tr| tr.mixer.record_arm
-        )),
+        cmd!(noundo "mix.record_arm", "Record Enable", [], Some("Shift+R"), "{tracks?, value?: bool}", has_selection, record_arm),
         cmd!(noundo "mix.input_monitor", "Input Monitoring", [], Some("Shift+I"), "{tracks?, value?: bool}", has_selection, |e, p| toggle_runtime(
             e,
             p,
@@ -217,6 +209,49 @@ fn toggle(e: &mut Engine, p: &Value, cmd: &str, set: fn(&mut Session, TrackId, b
         set(s, *t, v);
     }
     Ok(json!({"value": v}))
+}
+
+/// Record enable. During a record pass an audio track keeps its record enable: its take was
+/// settled when the pass started. A MIDI or instrument track follows the change, and so does its
+/// take: put in record, it records from that moment; taken out, its take ends there. A call that
+/// would change only audio tracks during a pass is refused; one that also names MIDI tracks
+/// changes those and lists the audio tracks it left (`unchanged`). Without a `value`, such a call
+/// toggles by the tracks it can change: the MIDI tracks it names, or else those their record
+/// groups reach; the audio tracks it leaves do not count.
+fn record_arm(e: &mut Engine, p: &Value) -> Result<Value> {
+    let recording = e.transport.recording;
+    let tracks = tracks_required(e, "mix.record_arm", p)?;
+    let s = e.runtime_session_mut();
+    let midi = |t: &TrackId| s.track(*t).is_some_and(|tr| tr.kind.is_midi());
+    let mut changeable: Vec<TrackId> = tracks.iter().copied().filter(|t| !recording || midi(t)).collect();
+    if changeable.is_empty() {
+        changeable = tracks.iter().flat_map(|t| grouped_ids(s, *t, "record")).filter(|t| midi(t)).collect();
+    }
+    let toggled = if changeable.is_empty() { &tracks } else { &changeable };
+    let v = p.get("value").and_then(Value::as_bool).unwrap_or_else(|| !toggled.iter().all(|t| s.track(*t).is_some_and(|tr| tr.mixer.record_arm)));
+    let unchanged = std::cell::RefCell::new(Vec::new());
+    let changed = std::cell::Cell::new(false);
+    for t in &tracks {
+        set_grouped(s, *t, "record", |tr| {
+            if !tr.kind.has_playlist() || tr.mixer.record_arm == v {
+                return;
+            }
+            if recording && !tr.kind.is_midi() {
+                unchanged.borrow_mut().push(tr.id.0);
+            } else {
+                tr.mixer.record_arm = v;
+                changed.set(true);
+            }
+        });
+    }
+    let unchanged = unchanged.into_inner();
+    if unchanged.is_empty() {
+        Ok(json!({"value": v}))
+    } else if changed.get() {
+        Ok(json!({"value": v, "unchanged": unchanged}))
+    } else {
+        Err(EngineError::Disabled("mix.record_arm".into(), "an audio track's record enable can't change while recording".into()))
+    }
 }
 
 /// Toggle live input flags without marking the saved document as changed.

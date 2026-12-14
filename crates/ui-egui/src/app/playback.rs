@@ -286,10 +286,7 @@ impl SoundApp {
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
         // MIDI goes where the audio of the pass goes: the loop, the punch range, or all of it. A
         // pass punched in while a loop was playing went on round that loop.
-        let midi_loop = match plan.pass {
-            Some(len) => Some(Range::new(plan.start, plan.start.saturating_add(len))),
-            None => self.play_loop,
-        };
+        let midi_loop = plan.pass.map_or(self.play_loop, |len| Some(Range::new(plan.start, plan.start.saturating_add(len))));
         // A loop pass stopped somewhere inside the loop: where, the audio engine said with its
         // confirmation, in step with the rounds it wrote into the take. Its position now may be
         // a round further on; without the confirmation there is no position to trust, and the
@@ -425,8 +422,10 @@ impl SoundApp {
     }
 
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
-    /// request also clears per-document capture, edit-gesture and meter state.
+    /// request also clears per-document capture, edit-gesture and meter state. First, the MIDI take
+    /// follows the tracks put in or out of record during the pass.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
+        self.follow_midi_record_changes(true);
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
             match r {
@@ -495,6 +494,7 @@ impl SoundApp {
                     }
                 }
                 TransportRequest::Locate(at) => {
+                    self.midi_take_located(at);
                     if self.is_playing() {
                         if let Some(p) = &self.player {
                             // One round for both places, so the loop start keeps the destination's cue.

@@ -1095,6 +1095,12 @@ pub(crate) fn parse_route(s: &soundcraft_model::Session, v: &str) -> Route {
 fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
     let key = if input { "input" } else { "output" };
     let tracks = tracks_required(e, "track.route", p)?;
+    // An audio track being recorded keeps its input to the end of the pass: its take file holds
+    // that input. (A MIDI or instrument track may change: its take ends there.)
+    let records_audio = |t: &TrackId| e.session().track(*t).is_some_and(|tr| tr.mixer.record_arm && tr.kind.has_playlist() && !tr.kind.is_midi());
+    if input && e.transport.recording && tracks.iter().any(records_audio) {
+        return Err(crate::EngineError::Disabled("track.input".into(), "can't change an input while recording".into()));
+    }
     let v = str_param(p, key).ok_or_else(|| bad("track.route", format!("`{key}` required")))?.to_string();
     let create_bus = bool_or(p, "create_bus", true);
     let s = e.session_mut();

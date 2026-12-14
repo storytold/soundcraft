@@ -51,6 +51,11 @@ impl SoundApp {
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
+                if self.engine.transport.recording && !id.starts_with("transport.") {
+                    // A track put in or out of record (or given another input) during a pass:
+                    // its MIDI take starts or ends now, not at the next frame.
+                    self.follow_midi_record_changes(false);
+                }
                 Ok(v)
             }
             Err(e) => {

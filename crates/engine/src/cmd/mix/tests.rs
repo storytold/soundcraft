@@ -550,3 +550,71 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(!mixer.record_arm && !mixer.input_monitor);
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
+
+/// During a record pass an audio track keeps its record enable and its input (its take file is
+/// open); a MIDI or instrument track changes both. A call that also names a MIDI track changes
+/// that one and lists the audio tracks it left.
+#[test]
+fn a_record_pass_keeps_the_audio_tracks_arm_and_input() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, spare, keys) = (new(&mut e, "audio"), new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": true})).unwrap();
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let refused = |r: Result<Value>| matches!(r, Err(EngineError::Disabled(..)));
+    assert!(refused(e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": false}))), "taking the recording track out");
+    assert!(refused(e.execute("mix.record_arm", &json!({"tracks": [spare.0], "value": true}))), "putting another audio track in");
+    assert!(arm(&e, mic) && !arm(&e, spare));
+    assert!(refused(e.execute("track.input", &json!({"tracks": [mic.0], "input": "In 2"}))), "the recording track's input");
+    assert_ne!(e.session().track(mic).unwrap().mixer.input, soundcraft_model::Route::Hardware("In 2".into()));
+    // A MIDI track changes; an audio track named with it stays as it was.
+    let r = e.execute("mix.record_arm", &json!({"tracks": [spare.0, keys.0], "value": true})).unwrap();
+    assert_eq!(r["unchanged"], json!([spare.0]));
+    assert!(arm(&e, keys) && !arm(&e, spare));
+    e.execute("track.input", &json!({"tracks": [keys.0], "input": "MIDI:2:*"})).unwrap();
+    e.execute("track.input", &json!({"tracks": [spare.0], "input": "In 3"})).unwrap();
+    // After the pass all of it changes again.
+    e.transport.recording = false;
+    e.execute("mix.record_arm", &json!({"tracks": [mic.0], "value": false})).unwrap();
+    e.execute("track.input", &json!({"tracks": [mic.0], "input": "In 2"})).unwrap();
+    assert!(!arm(&e, mic));
+}
+
+/// During a pass, R on a selection that holds an audio track decides by the tracks it can change:
+/// an unarmed audio track left as it was does not keep a second press from taking the MIDI track
+/// out again.
+#[test]
+fn a_toggle_during_a_pass_goes_by_the_tracks_it_can_change() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, keys) = (new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    assert_eq!((r["value"].clone(), r["unchanged"].clone()), (json!(true), json!([mic.0])));
+    assert!(arm(&e, keys) && !arm(&e, mic));
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    assert_eq!(r["value"], json!(false), "the second press takes the MIDI track out");
+    assert!(!arm(&e, keys) && !arm(&e, mic));
+    // Only audio tracks named: still refused, whichever way the toggle would go.
+    assert!(matches!(e.execute("mix.record_arm", &json!({"tracks": [mic.0]})), Err(EngineError::Disabled(..))));
+}
+
+/// During a pass, R on an audio track grouped with a MIDI track goes by the MIDI track its group
+/// reaches: a second press takes that track out again.
+#[test]
+fn a_toggle_during_a_pass_goes_by_the_midi_tracks_a_group_reaches() {
+    let mut e = Engine::default();
+    let new = |e: &mut Engine, kind: &str| TrackId(e.execute("track.new", &json!({"kind": kind})).unwrap()["tracks"][0].as_u64().unwrap());
+    let (mic, keys) = (new(&mut e, "audio"), new(&mut e, "instrument"));
+    e.execute("track.group", &json!({"tracks": [mic.0, keys.0]})).unwrap();
+    e.transport.recording = true;
+    let arm = |e: &Engine, t: TrackId| e.session().track(t).unwrap().mixer.record_arm;
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
+    assert_eq!((r["value"].clone(), r["unchanged"].clone()), (json!(true), json!([mic.0])));
+    assert!(arm(&e, keys) && !arm(&e, mic));
+    let r = e.execute("mix.record_arm", &json!({"tracks": [mic.0]})).unwrap();
+    assert_eq!(r["value"], json!(false), "the second press takes the grouped MIDI track out");
+    assert!(!arm(&e, keys) && !arm(&e, mic));
+}

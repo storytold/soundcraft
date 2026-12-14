@@ -16,6 +16,8 @@ mod midi;
 mod playback;
 mod plugins;
 
+pub(crate) use midi::MidiTakeChanges;
+
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
 #[cfg(test)]
@@ -53,6 +55,7 @@ impl SoundApp {
             midi_take: Vec::new(),
             midi_take_lost: 0,
             midi_take_inputs: Vec::new(),
+            midi_take_changes: Default::default(),
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
