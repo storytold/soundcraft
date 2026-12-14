@@ -116,6 +116,7 @@ impl SoundApp {
             fonts_installed: false,
             system_fonts: true,
             theme_applied: None,
+            frame_os_theme: None,
             docking_context: None,
             docks: crate::docking::LiveDocks::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
@@ -203,7 +204,13 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
-        let light = theme::wants_light(ctx, self.ui.theme);
+        // The OS theme `before_input` read for this frame, so craft-ui's root and this palette agree; a frame without
+        // that hook (an offscreen render) reads it here.
+        let os = match self.frame_os_theme {
+            Some((frame, os)) if frame == ctx.cumulative_frame_nr() => os,
+            _ => theme::os_theme(ctx, ctx.system_theme()),
+        };
+        let light = theme::wants_light(self.ui.theme, os);
         if self.theme_applied != Some(light) || theme::is_light() != light {
             theme::apply(ctx, light);
             self.theme_applied = Some(light);
