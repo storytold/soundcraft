@@ -17,6 +17,13 @@ impl SoundApp {
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         match self.engine.execute(id, &params) {
             Ok(v) => {
+                #[cfg(any(unix, windows))]
+                if id == "media.configure" {
+                    self.ui.media_catalog = self.engine.media_catalog.clone();
+                    self.media.forget();
+                } else if id == "file.import_session_data" && v["missing"].as_array().is_some_and(|files| !files.is_empty()) {
+                    self.media.search_after_load();
+                }
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
@@ -33,6 +40,9 @@ impl SoundApp {
                 }
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
+                }
+                if matches!(id, "edit.undo" | "edit.redo") {
+                    self.dialogs.history_moved();
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);

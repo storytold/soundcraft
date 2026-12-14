@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
 mod import;
+#[cfg(any(unix, windows))]
+pub mod managed;
 mod midi;
 mod midi_take;
 mod record;
@@ -22,6 +24,8 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
+#[cfg(any(unix, windows))]
+pub use import::decode_link;
 pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
 pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
@@ -31,7 +35,7 @@ pub use midi_take::{
 pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
-pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
+pub(crate) use session::{SourceReader, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -99,6 +103,20 @@ const O_NONBLOCK: i32 = if cfg!(all(
     0
 };
 
+fn open_regular(path: &Path) -> Result<std::fs::File> {
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    // opened without waiting for a FIFO's writer (the type is checked on the opened handle, below)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    Ok(file)
+}
+
 /// [`read_file`] for a file that must lie inside `root` (a canonical folder): the file is opened
 /// once, and the bytes come from that handle only after the handle is shown to be the file the
 /// path resolves to inside `root`. A file swapped in for the path after a check by name is
@@ -108,15 +126,7 @@ pub(crate) fn read_file_inside(path: &Path, root: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
-    // opened without waiting for a FIFO's writer (the type is checked on the opened handle, below)
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
-    let mut file = options.open(path).map_err(err)?;
-    if !file.metadata().map_err(err)?.is_file() {
-        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
-    }
+    let mut file = open_regular(path)?;
     let key = canonical_path(path)?;
     #[cfg(unix)]
     {
@@ -208,6 +218,17 @@ pub(crate) fn session_bytes_text(name: &str, bytes: &[u8]) -> Result<String> {
 pub fn file_found(path: impl AsRef<Path>) -> bool {
     let path = path.as_ref();
     crate::file_access::check_read(path).is_ok() && path.is_file()
+}
+
+/// A Media Folder may be on a disconnected drive. Reject a known non-directory,
+/// checking the caller's read scope before inspecting the path.
+#[cfg(any(unix, windows))]
+fn check_media_folder(path: &Path) -> Result<()> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_dir()) {
+        return Err(EngineError::Io(format!("{} is not a directory", path.display())));
+    }
+    Ok(())
 }
 
 /// The file a path stored in the session file `session` refers to, or why it is not opened.
@@ -754,6 +775,17 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let mut queued: HashMap<*const SourceAudio, usize> = HashMap::new();
     let mut pending: Vec<(String, Arc<SourceAudio>, Vec<usize>)> = Vec::new();
     for (i, src) in s.sources.iter_mut().enumerate() {
+        if linked(src) {
+            // Its file stays where it is. A path from the session's old folder still names it.
+            if !same_dir
+                && Path::new(&src.path).is_relative()
+                && let Some(f) = &from
+            {
+                let original = stored_path(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?;
+                src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
+            }
+            continue;
+        }
         if !same_dir
             && s.pool.get(src.id).is_none()
             && Path::new(&src.path).is_relative()
@@ -772,6 +804,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             continue;
         }
         let Some(audio) = s.pool.get(src.id) else { continue };
+        // The file written below isn't the one this was the digest of.
+        src.reference.digest = None;
         if let Some(path) = files.get(&Arc::as_ptr(audio)) {
             src.path.clone_from(path);
             src.unsaved = false;
@@ -1341,6 +1375,8 @@ pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>) -> Result<Value> 
 mod exclusive_tests {
     use super::*;
 
+    /// A fresh empty folder for one test; only the Unix link tests below use it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("soundcraft-io-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
