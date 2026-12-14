@@ -301,6 +301,89 @@ fn heal_of_a_stretched_clip_split_left_of_an_earlier_split_gives_back_the_clip()
     assert_eq!(render(&e, track), unsplit);
 }
 
+/// A 15-sample clip stretched 1.5 times, split at `splits` in that order: short enough that
+/// a split's rounding to whole source samples decides which piece each offset came from.
+fn stretched_pieces(splits: &[i64]) -> (Session, TrackId, ClipId) {
+    let (mut s, track, source, _) = fixture(ChannelFormat::Mono);
+    let id = s.new_clip_id();
+    let mut clip = Clip::audio(id, "Stretched", source, 0, 0, 15);
+    clip.stretch = 1.5;
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips = vec![clip];
+    for &at in splits {
+        assert_eq!(edit::separate_at(&mut s, track, at), 1);
+    }
+    (s, track, id)
+}
+
+/// Heal everything; the last piece's seam must be refused and that piece left exactly as it
+/// was (same audio under it), while the seams before it still heal, all in one undo step.
+fn assert_heals_all_but_the_last_piece(s: Session, track: TrackId, root: ClipId) {
+    let mut e = Engine::new(s);
+    let stored = e.session().to_json().unwrap();
+    let clips = e.session().track(track).unwrap().clips().to_vec();
+    let last = clips.last().unwrap().clone();
+    let under_last = soundcraft_mix::render_clips(e.session(), track, last.range());
+    let history = e.undo_history().len();
+    let result = e.execute("edit.heal", &json!({"start": 0, "end": 15})).unwrap();
+    assert_eq!(result["healed"], clips.len() - 2, "{result}");
+    assert_eq!(result["skipped"], json!([{"track": track, "left": root, "right": last.id, "reason": "not_contiguous"}]), "{result}");
+    let after = e.session().track(track).unwrap().clips();
+    assert_eq!(after.len(), 2);
+    assert_eq!(after[0].id, root);
+    assert_eq!(after[1], last);
+    assert_eq!(soundcraft_mix::render_clips(e.session(), track, last.range()), under_last);
+    assert_eq!(e.undo_history().len(), history + 1);
+    assert!(e.undo());
+    assert_eq!(e.session().to_json().unwrap(), stored);
+}
+
+#[test]
+fn heal_of_stretched_splits_in_any_order_gives_back_the_clip() {
+    // Every order of the same splits must heal back, whichever piece each split cut.
+    for order in [[2, 6, 10], [2, 10, 6], [6, 2, 10], [6, 10, 2], [10, 2, 6], [10, 6, 2], [4, 2, 5], [2, 1, 5], [4, 2, 1]] {
+        let (s, track, id) = stretched_pieces(&order);
+        let unsplit = {
+            let (s, ..) = stretched_pieces(&[]);
+            soundcraft_mix::render_clips(&s, track, Range::new(0, 384))
+        };
+        let mut e = Engine::new(s);
+        assert_eq!(e.execute("edit.heal", &json!({"start": 0, "end": 15})).unwrap(), json!({"healed": 3, "skipped": []}), "{order:?}");
+        let clips = e.session().track(track).unwrap().clips();
+        assert_eq!((clips.len(), clips[0].id, clips[0].start, clips[0].length, clips[0].source_offset()), (1, id, 0, 15, 0), "{order:?}");
+        assert_eq!(render(&e, track), unsplit, "{order:?}");
+    }
+}
+
+#[test]
+fn heal_refuses_a_stretched_piece_no_single_split_history_gives() {
+    // Split at 2, 1 and 5, trim the last piece's start to 7 and move it back to 5: the third
+    // piece was cut from the whole clip and the last one only fits a cut from the second piece,
+    // which no one order of splits gives together.
+    let (mut s, track, root) = stretched_pieces(&[2, 1, 5]);
+    let last = s.track(track).unwrap().clips()[3].id;
+    edit::trim_clip(&mut s, last, Some(7), None, false).unwrap();
+    assert_eq!(edit::move_clips(&mut s, &[last], -2, &[]), 1);
+    let third = s.track(track).unwrap().clips()[2].clone();
+    assert_eq!(s.find_clip(last).unwrap().1.start, third.end());
+    assert_heals_all_but_the_last_piece(s, track, root);
+}
+
+#[test]
+fn heal_refuses_a_stretched_piece_moved_after_its_split() {
+    let (mut s, track, root) = stretched_pieces(&[4, 2, 5]);
+    let last = s.track(track).unwrap().clips()[3].id;
+    assert_eq!(edit::move_clips(&mut s, &[last], 2, &[]), 1);
+    assert_heals_all_but_the_last_piece(s, track, root);
+}
+
+#[test]
+fn heal_refuses_a_stretched_piece_trimmed_after_its_split() {
+    let (mut s, track, root) = stretched_pieces(&[4, 2, 1]);
+    let last = s.track(track).unwrap().clips()[3].clone();
+    edit::trim_clip(&mut s, last.id, Some(last.start + 1), None, false).unwrap();
+    assert_heals_all_but_the_last_piece(s, track, root);
+}
+
 #[test]
 fn heal_refuses_an_outer_fade_a_split_may_have_shortened() {
     // A split that lands inside a fade clamps that fade to the piece; joining the pieces

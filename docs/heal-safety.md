@@ -1,6 +1,6 @@
 # Safe Heal Separation
 
-Last reviewed: 2026-12-11. Last updated: 2026-12-11.
+Last reviewed: 2026-12-14. Last updated: 2026-12-14.
 
 `edit.heal` joins compatible audio clips across selected separations or cut gaps. It plans the
 operation without changing the document, then applies accepted joins as one undoable command.
@@ -19,10 +19,15 @@ Cut gaps, matching stretch and gain envelopes are healed as before.
 A cut-gap join restores the intervening source material. A stretched join gives back the clip as it
 was before the split: it reads the source from the left clip's offset, so a split whose right
 offset was rounded to a whole source sample is undone exactly. Each split rounds the right piece's
-offset from the piece it cut, and that piece's start and offset stay on the leftmost piece cut from
-it. So a stretched piece must match, exactly, the offset a split would give it from one of the pieces
-already joined on its left; unstretched pieces must meet their left neighbour exactly. A chain of
-splits, made in any order, heals back to the original clip, and any other offset is refused. Envelopes retain their existing join algorithm, including pins at both audible seam
+offset from the piece it cut, and that piece keeps its start and offset. Walking left to right, the
+piece a split cut is always the previous piece or one that piece was itself cut from, so Heal keeps
+that line of pieces and checks each new piece, exactly, against the offset a split would give it
+from one of them; the pieces above the match drop out of the line. A chain is joined only when one
+order of splits explains every offset in it, so a chain of splits, made in any order, heals back to
+the original clip. A piece that was moved or trimmed after its split, so that its offset
+only fits a piece another split order would need, is refused (`not_contiguous`) and left as it is,
+with any other seams still healed in the same undo step. Unstretched pieces must meet their left
+neighbour exactly. Envelopes retain their existing join algorithm, including pins at both audible seam
 edges. Their points must be ordered and finite, and shifted offsets must not overflow.
 
 The left clip keeps its identity and presentation metadata. Selection of a removed right clip
@@ -68,7 +73,7 @@ report `invalid_clip`, `duplicate_id` or `arithmetic_overflow`.
 Synthetic regression cases cover mono/stereo sample equality, source offsets, gain/mute,
 selection remapping, one Undo/Redo step, refusals that preserve pending Redo, malformed IDs,
 checked arithmetic, fades at the seam, outer fades kept, playlists stored out of time order,
-stretched splits given back exactly, and unchanged no-op playlists. Existing cut-gap, stretched-clip and envelope cases are retained; a command-level combined case also
+stretched splits given back exactly in every split order, pieces moved or trimmed after a split refused while the other seams heal, and unchanged no-op playlists. Existing cut-gap, stretched-clip and envelope cases are retained; a command-level combined case also
 checks selection remapping, shared source identity and one Undo/Redo step. Independent in-memory
 headroom checks compare rendered samples, original PCM bits and shared source identity.
 Current loop-identity checks cover either or both sides of a seam.
@@ -82,6 +87,7 @@ renderer, MIDI editing, file delivery or session formats.
 
 ## Revision history
 
+- 2026-12-14: Join a stretched chain only when one order of splits explains every piece in it; refuse a piece whose offset fits only a different split order.
 - 2026-12-11 (third round): Check stretched pieces exactly against the split rounding from any piece joined on the left, so splits that subdivide the left side of an earlier split heal too.
 - 2026-12-11 (second round): Join chains of stretched splits; refuse a fade that fills its piece.
 - 2026-12-11: Keep the outer fades of joined clips and refuse only a fade at the seam; walk clips in time order; a stretched join gives back the clip before the split.
