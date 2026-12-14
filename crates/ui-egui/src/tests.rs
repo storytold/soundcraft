@@ -1828,7 +1828,19 @@ fn drop_tone(name: &str) -> std::path::PathBuf {
 
 /// One laid-out frame of the Edit window with `events` and the files `hovering` and `dropped`.
 fn drop_frame(app: &mut super::SoundApp, ctx: &egui::Context, at: Option<egui::Pos2>, hovering: &[&std::path::Path], dropped: &[&std::path::Path]) {
-    let mut r = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+    drop_frame_in(app, ctx, egui::vec2(1400.0, 900.0), at, hovering, dropped);
+}
+
+/// [`drop_frame`] in a window of `size`.
+fn drop_frame_in(
+    app: &mut super::SoundApp,
+    ctx: &egui::Context,
+    size: egui::Vec2,
+    at: Option<egui::Pos2>,
+    hovering: &[&std::path::Path],
+    dropped: &[&std::path::Path],
+) {
+    let mut r = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)), ..Default::default() };
     r.events.extend(at.map(egui::Event::PointerMoved));
     r.hovered_files.extend(hovering.iter().map(|p| egui::HoveredFile { path: Some(p.to_path_buf()), ..Default::default() }));
     r.dropped_files.extend(dropped.iter().map(|p| std::sync::Arc::new(TestDrop(p.to_path_buf())) as egui::DroppedFileHandle));
@@ -1911,6 +1923,27 @@ fn an_audio_file_dropped_below_the_tracks_makes_a_track_at_the_pointer() {
     assert_eq!(s.tracks.len(), 3, "the file made a track");
     let made = s.tracks.iter().find(|t| !t.clips().is_empty()).unwrap();
     assert!(made.name != "FX" && made.clips()[0].start == land.at, "{} at {}", made.name, made.clips()[0].start);
+}
+
+/// Squeezed below its smallest layout, the Edit window scrolls inside its panel, and part of the timeline is laid
+/// out where it is not shown. A file released over that part is not taken: what is on screen there is something
+/// else.
+#[test]
+fn a_part_of_the_timeline_that_is_scrolled_out_of_its_panel_takes_no_file() {
+    use crate::edit_window::file_drop::landing;
+    let (ctx, mut app, _) = drop_app();
+    let wav = drop_tone("unseen.wav");
+    let size = egui::vec2(1400.0, 260.0);
+    for _ in 0..4 {
+        drop_frame_in(&mut app, &ctx, size, None, &[], &[]);
+    }
+    let points = || (0..1400).step_by(20).flat_map(|x| (0..900).step_by(4).map(move |y| egui::pos2(x as f32, y as f32)));
+    assert!(points().any(|p| landing(&app, p, false).is_some()), "the part on screen still takes files");
+    let unseen: Vec<_> = points().filter(|p| p.y > size.y && landing(&app, *p, false).is_some()).collect();
+    assert!(unseen.is_empty(), "{:?}", unseen.first());
+    let below = egui::pos2(700.0, size.y + 40.0);
+    drop_frame_in(&mut app, &ctx, size, Some(below), &[], &[&wav]);
+    assert_eq!(app.take_dropped_files().len(), 1, "left to the shell");
 }
 
 /// While a file hovers its length is worked out in the background for the ghost clip, and the

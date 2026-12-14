@@ -27,6 +27,9 @@ const UNKNOWN_LENGTH_W: f32 = 64.0;
 pub struct FileDrops {
     /// This frame's timeline rect, when the Edit window is drawn.
     tl: Option<Rect>,
+    /// The part of `tl` that is on screen: all of it, unless the Edit window is squeezed below its smallest
+    /// layout and scrolls inside its panel. Files land only there.
+    seen: Option<Rect>,
     /// This frame's audio lanes: where the pointer counts as over the track, the track, and the lane its active
     /// playlist is drawn in, which is where a file lands and so where its ghost is shown.
     lanes: Vec<(Rect, TrackId, Rect)>,
@@ -105,14 +108,16 @@ impl FileDrops {
     /// Forget last frame's lanes.
     pub(crate) fn begin_frame(&mut self) {
         self.tl = None;
+        self.seen = None;
         self.lanes.clear();
         self.bottom = f32::NEG_INFINITY;
         self.lane_used = false;
     }
 
-    /// The Edit window's timeline is drawn in `tl` this frame.
-    pub(super) fn timeline(&mut self, tl: Rect) {
+    /// The Edit window's timeline is drawn in `tl` this frame, and what lies outside `clip` is not on screen.
+    pub(super) fn timeline(&mut self, tl: Rect, clip: Rect) {
         self.tl = Some(tl);
+        self.seen = Some(tl.intersect(clip));
         self.bottom = self.bottom.max(tl.min.y);
     }
 
@@ -164,7 +169,8 @@ pub(crate) fn landing(app: &SoundApp, p: Pos2, flip: bool) -> Option<Landing> {
 /// frame, instead of read from the timeline as it is scrolled now.
 fn landing_at(app: &SoundApp, p: Pos2, time: Option<Samples>, flip: bool) -> Option<Landing> {
     let d = &app.file_drops;
-    let tl = d.tl.filter(|tl| tl.contains(p))?;
+    // A point in a part of the timeline that is scrolled out of its panel is over something else on screen.
+    let tl = d.tl.filter(|_| d.seen.is_some_and(|seen| seen.contains(p)))?;
     let s = app.engine.session();
     let at = drag_snap(s, time.unwrap_or_else(|| sample_at(s, tl, p.x)).max(0), flip);
     if let Some((_, track, active)) = d.lanes.iter().rev().find(|(over, ..)| over.contains(p)) {
