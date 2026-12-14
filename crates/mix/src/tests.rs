@@ -3028,6 +3028,39 @@ fn a_hosted_instrument_muted_by_its_vca_wakes_nothing_downstream() {
 }
 
 #[test]
+fn a_hosted_instrument_muted_by_its_mute_lane_wakes_nothing_downstream() {
+    // The instrument goes to a bus an aux reads; its Mute lane decides whether anything gets there.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    s.track_mut(t).unwrap().mixer.output = Route::Bus(fx);
+    let aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let set_lane = |s: &mut Session, points: &[(i64, f32)]| {
+        let tr = s.track_mut(t).unwrap();
+        tr.automation.clear();
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Mute);
+        for &(at, value) in points {
+            lane.set_point(at, value);
+        }
+        tr.automation.push(lane);
+    };
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    // Muted by the lane for the whole block (stopped: every block renders the same position).
+    set_lane(&mut s, &[(0, 1.0)]);
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(metered(&eng, aux) <= 1e-6, "an aux behind an automation-muted instrument sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries what an automation-muted instrument feeds");
+    // The lane opens partway through the block: the aux wakes.
+    set_lane(&mut s, &[(0, 1.0), (256, 1.0), (257, 0.0)]);
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux is silent in the block where the instrument's mute opens");
+    // Open throughout: the aux carries the instrument.
+    set_lane(&mut s, &[(0, 0.0)]);
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux behind an automation-open instrument is silent");
+}
+
+#[test]
 fn muting_a_delayed_hosted_instrument_lets_nothing_past_the_master_inserts() {
     // A latent insert on a silent audio track delays the instrument for compensation; the main
     // mix goes through a master gain insert that turns it well down.

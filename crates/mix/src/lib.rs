@@ -860,7 +860,8 @@ fn send_carries(
 /// Route marking of a stopped engine kept running for hosted instruments, after `st` (of track
 /// `t`) was processed: a strip on an instrument's route adds the busses and the main mix it
 /// reaches, through its output and the sends [`MixEngine::route_strip`] will not skip. A muted
-/// strip (its own mute, solo or a VCA's: the value the fader used) reaches nothing. When it
+/// strip (its own mute, solo or a VCA's: the value the fader used; or its Mute lane closed for
+/// the whole block, which silenced its audio and its pre-fader tap) reaches nothing. When it
 /// turns muted, what its delay compensation holds is let go, so none of it reaches an output
 /// that the marking no longer keeps awake (the master inserts would be passed by). `align` is
 /// the alignment delay the strip's post- and pre-fader sends will be given in this block, so a
@@ -875,7 +876,7 @@ fn route_onward(
     align: [usize; 2],
 ) {
     let Block { pos, frames, .. } = blk;
-    let muted = st.on_instrument_route && st.muted;
+    let muted = st.on_instrument_route && (st.muted || st.mute_gated);
     if muted && !st.route_muted {
         st.align.clear();
         st.align_pre.clear();

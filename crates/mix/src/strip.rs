@@ -66,6 +66,9 @@ pub(crate) struct Strip {
     /// The last block played the clips: stopped monitoring has their sustain pedal to let go of.
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
+    /// The track's Mute lane silenced every frame of the last block (its audio and its
+    /// pre-fader tap), though `muted` stays false: nothing of the strip reached a bus.
+    pub(crate) mute_gated: bool,
     /// While the engine runs only for hosted instruments: this strip is on such an instrument's
     /// route (its own track, or an aux or folder reading a bus it feeds). Set every block then.
     pub(crate) on_instrument_route: bool,
@@ -181,6 +184,7 @@ impl Strip {
             restore_controllers: false,
             clips_played: false,
             muted: false,
+            mute_gated: false,
             on_instrument_route: false,
             silenced: false,
             route_muted: false,
@@ -519,11 +523,14 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
 /// Track mute gates the audio and its pre-fader tap without splitting processor blocks.
 /// Keep the existing curve interpolation, first-lane and mode policy, and render-position
 /// clock. Processor/bus age and Master/VCA automation policy are separate concerns.
+/// Records in `strip.mute_gated` whether it silenced the whole block.
 fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
+    let mut every_frame = false;
     if t.mixer.automation_mode.reads()
         && let Some(lane) = t.lane(&AutoParam::Mute).filter(|lane| !lane.points.is_empty())
     {
+        every_frame = frames > 0;
         for i in 0..frames {
             let at = pos.saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
             if lane.value_at(at, 0.0) >= 0.5 {
@@ -532,9 +539,12 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
                         *sample = 0.0;
                     }
                 }
+            } else {
+                every_frame = false;
             }
         }
     }
+    strip.mute_gated = every_frame;
 }
 
 /// Whether `strip` holds a working instance of `t`'s hosted instrument, one that keeps
