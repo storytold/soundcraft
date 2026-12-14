@@ -955,7 +955,8 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
         let r = ui.add_enabled(ready, b);
         // egui presses a focused button on every Enter or Space it reads, a held key's repeats among them, so a key
         // still held from before the dialog opened could press OK once Tab reaches it. Only a fresh press, a pointer
-        // click or an assistive-technology click counts.
+        // click or an assistive-technology click counts: the filter drops keyboard repeats only, so an assistive click
+        // in a frame that also carries a repeat still presses OK.
         let repeats_only = ui.input(|i| {
             let mut keys = i.events.iter().filter_map(|e| match e {
                 egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
@@ -963,7 +964,8 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
             });
             keys.clone().next().is_some() && keys.all(|repeat| repeat)
         });
-        if r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || !repeats_only) {
+        let assistive = ui.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click));
+        if r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !repeats_only) {
             pressed = true;
         }
     });
@@ -1673,5 +1675,34 @@ mod tests {
         h.key_press(egui::Key::Enter);
         h.run_steps(2);
         assert_eq!(h.state().submitted.as_deref(), Some("Drums"), "a fresh Enter on OK presses it");
+    }
+
+    /// An assistive-technology click on OK presses it even in a frame whose only key press is a held Enter's repeat:
+    /// the repeat filter ignores keyboard repeats, not assistive activation.
+    #[test]
+    fn an_assistive_click_on_ok_counts_in_a_frame_with_a_held_enters_repeat() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        let mut h = name_dialog();
+        h.event(egui::Event::Text("Drums".into()));
+        h.run_steps(2);
+        let enter =
+            |pressed, repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+        // Enter goes down on another button and stays held while Tab moves on to OK.
+        h.key_press(egui::Key::Tab);
+        h.run_steps(2);
+        h.event(enter(true, false));
+        h.run_steps(2);
+        for _ in 0..2 {
+            h.key_press(egui::Key::Tab);
+            h.run_steps(2);
+        }
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").is_focused(), "Tab reached OK");
+        assert_eq!(h.state().submitted, None);
+        // Both in one frame: the harness runs a frame per queued event, so they go straight into the next frame's input.
+        let (target_node, target_tree) = h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().locate();
+        let click = egui::accesskit::ActionRequest { action: egui::accesskit::Action::Click, target_node, target_tree, data: None };
+        h.input_mut().events.extend([enter(true, true), egui::Event::AccessKitActionRequest(click)]);
+        h.run_steps(2);
+        assert_eq!(h.state().submitted.as_deref(), Some("Drums"), "the assistive click on OK pressed it");
     }
 }
