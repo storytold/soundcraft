@@ -247,13 +247,14 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
 }
 
 /// A group's right-click actions beyond select, enable, modify and delete: each runs an engine
-/// command, and is disabled when it would change nothing.
+/// command, and is disabled when it would change nothing (Show Only also when it would show none
+/// of the group's tracks).
 fn group_menu_actions(app: &mut SoundApp, ui: &mut Ui, id: u64, members: &[u64], row: egui::Id) {
     let s = app.engine.session();
     let free_letter = (b'a'..=b'z').any(|c| !s.groups.iter().any(|g| g.letter == char::from(c)));
     let member_tracks: Vec<(u64, String)> = s.tracks.iter().filter(|t| members.contains(&t.id.0)).map(|t| (t.id.0, t.name.clone())).collect();
     let all_hidden = s.tracks.iter().filter(|t| members.contains(&t.id.0)).all(|t| t.hidden);
-    let only_shown = !soundcraft_engine::cmd::group_show_only_changes(s, soundcraft_model::GroupId(id));
+    let show_only = soundcraft_engine::cmd::group_show_only_available(s, soundcraft_model::GroupId(id));
     let any_hidden = s.tracks.iter().any(|t| t.hidden);
     if ui.add_enabled(free_letter, egui::Button::new(crate::localization::text("Duplicate…"))).clicked() {
         // The dialog comes up filled in from this group; the copy is made only on its OK.
@@ -267,7 +268,7 @@ fn group_menu_actions(app: &mut SoundApp, ui: &mut Ui, id: u64, members: &[u64],
         let _ = app.run("track.group_hide", json!({"group": id}));
         ui.close();
     }
-    if ui.add_enabled(!only_shown, egui::Button::new(crate::localization::text("Show Only Tracks in Group"))).clicked() {
+    if ui.add_enabled(show_only, egui::Button::new(crate::localization::text("Show Only Tracks in Group"))).clicked() {
         let _ = app.run("track.group_show_only", json!({"group": id}));
         ui.close();
     }

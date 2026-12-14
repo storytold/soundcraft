@@ -651,14 +651,48 @@ fn show_only_targets(s: &Session, group: GroupId) -> Vec<(TrackId, bool, bool)> 
     s.tracks.iter().map(|t| (t.id, !members.contains(&t.id), t.folder_open || folders.contains(&t.id))).collect()
 }
 
-/// Whether Show Only Tracks in Group would change anything, so a menu can disable it when it would not.
+/// Whether Show Only Tracks in Group would change anything.
 pub fn group_show_only_changes(s: &Session, group: GroupId) -> bool {
     show_only_targets(s, group).iter().zip(&s.tracks).any(|(&(_, hidden, open), t)| (hidden, open) != (t.hidden, t.folder_open))
+}
+
+/// Whether the view Show Only Tracks in Group would leave shows at least one of the group's tracks,
+/// by the rule `Session::track_shown` applies: the track not hidden and every folder above it open,
+/// reaching the top within 64 folders. A view without one would only hide every row.
+fn group_show_only_shows_a_member(s: &Session, group: GroupId) -> bool {
+    let targets: std::collections::HashMap<TrackId, (bool, bool)> =
+        show_only_targets(s, group).into_iter().map(|(id, hidden, open)| (id, (hidden, open))).collect();
+    let members = s.groups.iter().find(|g| g.id == group).map(|g| g.members.clone()).unwrap_or_default();
+    members.iter().any(|m| {
+        let Some(track) = s.track(*m) else { return false };
+        if targets.get(m).is_none_or(|&(hidden, _)| hidden) {
+            return false;
+        }
+        let mut folder = track.folder;
+        for _ in 0..64 {
+            let Some(parent) = folder.and_then(|id| s.track(id)) else { return true };
+            if !targets.get(&parent.id).is_some_and(|&(_, open)| open) {
+                return false;
+            }
+            folder = parent.folder;
+        }
+        false
+    })
+}
+
+/// Whether a menu should offer Show Only Tracks in Group: it would change something, and the view
+/// it leaves shows at least one of the group's tracks.
+pub fn group_show_only_available(s: &Session, group: GroupId) -> bool {
+    group_show_only_changes(s, group) && group_show_only_shows_a_member(s, group)
 }
 
 fn show_only_group(e: &mut Engine, p: &Value) -> Result<Value> {
     let group = find_group(e, p, "track.group_show_only")?;
     let tracks = group_tracks(e, "track.group_show_only", p)?;
+    // Checked before anything changes: a view with none of the group's tracks in it would hide every row.
+    if !group_show_only_shows_a_member(e.session(), group) {
+        return Err(bad("track.group_show_only", "none of the group's tracks can be shown: they are in folders nested too deeply"));
+    }
     if !group_show_only_changes(e.session(), group) {
         return Ok(json!({"tracks": tracks, "changed": false}));
     }
@@ -1671,6 +1705,34 @@ mod tests {
             let s = e.session();
             assert!(s.track_shown(s.track_by_name("F63").unwrap()), "kick first {kick_first}: F63 is shown, F64 and F65 open");
         }
+    }
+
+    /// Show Only of a group none of whose tracks the model can show (here its one track sits under
+    /// 64 open folders) is refused before it hides anything: every row that was shown stays shown,
+    /// and Undo and Redo still step through the history as before.
+    #[test]
+    fn group_show_only_is_refused_when_no_member_can_be_shown() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Snare"], "name": "D0"})).unwrap();
+        for i in 1..64 {
+            e.execute("track.move_to_new_folder", &json!({"tracks": [format!("D{}", i - 1)], "name": format!("D{i}")})).unwrap();
+        }
+        let g = e.execute("track.group", &json!({"tracks": ["Snare"], "name": "Deep"})).unwrap()["group"].as_u64().unwrap();
+        let shown = |e: &Engine| e.session().tracks.iter().filter(|t| e.session().track_shown(t)).map(|t| t.id).collect::<Vec<_>>();
+        let before = shown(&e);
+        assert!(before.contains(&e.session().track_by_name("Kick").unwrap().id), "Kick is in view");
+        let label = e.undo_label().map(str::to_string);
+        assert!(!group_show_only_available(e.session(), GroupId(g)), "the menu doesn't offer it");
+
+        let err = e.execute("track.group_show_only", &json!({"group": g}));
+        assert!(err.is_err(), "a view with no track of the group in it is refused: {err:?}");
+        assert_eq!(shown(&e), before, "nothing was hidden; Kick is still in view");
+        assert_eq!(e.undo_label().map(str::to_string), label, "the refusal added no undo step");
+        e.undo();
+        assert!(e.session().groups.iter().all(|x| x.id.0 != g), "Undo takes back the group's creation");
+        e.redo();
+        assert!(e.session().groups.iter().any(|x| x.id.0 == g), "and Redo makes it again");
+        assert_eq!(shown(&e), before);
     }
 
     #[test]
