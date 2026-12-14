@@ -215,16 +215,16 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     if range == c.range() {
         return Ok(());
     }
-    // Fades, gain lines, stretch and MIDI are trimmed as Copy trims them; per-clip effect,
-    // elastic and saved-performance settings describe the whole clip, so a piece can't carry them.
+    // Per-clip effect, elastic and saved-performance settings describe the whole clip,
+    // so a piece can't carry them.
     if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some()) {
         return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be repeated safely"));
     }
     Ok(())
 }
 
-/// The part of `c` inside `range`, placed at `start`: trimmed as Copy trims a clip (source
-/// offset, stretch, gain line and MIDI follow the trim; a fade at a cut edge is dropped).
+/// The part of `c` inside `range`, placed at `start`. Source offset, stretch and gain follow
+/// the trim; a fade at a cut edge is dropped. MIDI is assigned in the source before rebasing.
 fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Result<Clip> {
     if range.is_empty() || range.start < c.start || range.end > c.end() {
         return Err(unsupported("fragment lies outside its clip"));
@@ -232,9 +232,7 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
     let mut out = c.clone();
     out.id = id;
     if range.start > out.start {
-        let old = out.start;
         out.trim_start_to(range.start);
-        crate::edit::rebase_midi_start(&mut out, old, crate::edit::TimeCtx::of(s));
         out.fade_in = soundcraft_model::Fade::default();
     }
     if range.end < out.end() {
@@ -253,21 +251,37 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
             out.gain_env.push((last, last_db));
         }
     }
-    // Events that start at or after the piece's end belong to the part left behind; so do events a
-    // trim hid past the clip end, unless the piece is the whole clip. At the end, each event is placed
-    // where it plays in the source, so rounding the end to ticks can't drop one inside the piece and
-    // where the copy lands can't change which events it holds. The start edge was cut above by Copy's
-    // trim (`rebase_midi_start`), which rounds that edge to ticks.
-    out.start = start;
     if range != c.range()
         && let ClipContent::Midi { sequence } = &mut out.content
     {
-        let base = s.tempo.samples_to_ticks(range.start, s.sample_rate);
-        let inside = |tick: i64| s.tempo.tick_to_samples(base.saturating_add(tick), s.sample_rate) < range.end;
-        sequence.notes.retain(|n| inside(n.start));
-        sequence.ctrls.retain(|c| inside(c.tick));
-        sequence.sysex.retain(|e| inside(e.tick));
+        let source_base = s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        let piece_base = s.tempo.samples_to_ticks(range.start, s.sample_rate);
+        // Use the same source-sample boundary for both sides of a split. A rounded tick
+        // boundary can otherwise keep a note in the left piece and reintroduce it in the right.
+        let in_piece = |tick: i64| {
+            let source_tick = source_base.saturating_add(tick);
+            // The clip's tick-zero event belongs to its leading edge even if the
+            // clip start rounds down to a tick that falls slightly before it.
+            let sample = s.tempo.tick_to_samples(source_tick, s.sample_rate).max(c.start);
+            (range.start..range.end).contains(&sample).then_some(source_tick.saturating_sub(piece_base).max(0))
+        };
+        sequence.notes.retain_mut(|n| {
+            let Some(tick) = in_piece(n.start) else { return false };
+            n.start = tick;
+            true
+        });
+        sequence.ctrls.retain_mut(|c| {
+            let Some(tick) = in_piece(c.tick) else { return false };
+            c.tick = tick;
+            true
+        });
+        sequence.sysex.retain_mut(|e| {
+            let Some(tick) = in_piece(e.tick) else { return false };
+            e.tick = tick;
+            true
+        });
     }
+    out.start = start;
     Ok(out)
 }
 

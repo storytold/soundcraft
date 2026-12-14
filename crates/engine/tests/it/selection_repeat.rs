@@ -932,6 +932,66 @@ fn a_midi_event_inside_the_selection_stays_in_the_kept_piece_and_its_copy() {
 }
 
 #[test]
+fn shuffle_assigns_midi_events_to_only_one_side_of_the_split() {
+    // Synthetic 44.1 kHz fixture: tick 44 plays before sample 1017 even though that cut
+    // rounds to tick 44. Tick 45 is also used to put an event exactly on a second cut.
+    let (before, after) = (44, 45);
+    let s = Session::new("MIDI", SampleRate::new(44_100).unwrap());
+    let after_sample = s.tempo.tick_to_samples(after, s.sample_rate);
+    assert!(s.tempo.tick_to_samples(before, s.sample_rate) < 1017 && 1017 < after_sample);
+    assert_eq!(s.tempo.samples_to_ticks(1017, s.sample_rate), before);
+
+    for (command, copies) in [("edit.duplicate", 1), ("edit.repeat", 2)] {
+        for end in [1017, after_sample] {
+            let (mut e, midi, id) = midi_fixture(44_100, 0, 1100, &[before, after]);
+            e.session_mut().edit.edit_mode = EditMode::Shuffle;
+            let clip = e.session_mut().track_mut(midi).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
+            let ClipContent::Midi { sequence } = &mut clip.content else { panic!("not MIDI") };
+            for (tick, value) in [(before, 20), (after, 30)] {
+                sequence.ctrls.push(CtrlEvent { tick, channel: 0, kind: CtrlKind::Cc(1), value });
+                sequence.sysex.push(soundcraft_midi::SysExEvent { tick, status: 0xF0, data: vec![0x7D, value as u8, 0xF7] });
+            }
+            e.execute(command, &json!({"start": 0, "end": end, "count": copies})).unwrap();
+            let clips = e.session().track(midi).unwrap().clips();
+            assert_eq!(clips.len(), copies + 2);
+            for i in 0..=copies + 1 {
+                let at = end * i as i64;
+                let clip = clips.iter().find(|c| c.start == at).unwrap();
+                let ClipContent::Midi { sequence } = &clip.content else { panic!("not MIDI") };
+                let (tick, value) = if i <= copies { (before, 20) } else { (after - s.tempo.samples_to_ticks(end, s.sample_rate), 30) };
+                assert_eq!(sequence.notes.iter().map(|n| n.start).collect::<Vec<_>>(), [tick], "{command} cut {end}, clip at {at}");
+                assert_eq!(
+                    sequence.ctrls.iter().map(|c| (c.tick, c.value)).collect::<Vec<_>>(),
+                    [(tick, value)],
+                    "{command} cut {end}, clip at {at}"
+                );
+                assert_eq!(
+                    sequence.sysex.iter().map(|e| (e.tick, e.data.as_slice())).collect::<Vec<_>>(),
+                    [(tick, [0x7D, value as u8, 0xF7].as_slice())],
+                    "{command} cut {end}, clip at {at}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_midi_event_at_clip_start_survives_an_off_grid_clip_split() {
+    // Synthetic fixture: the uncut clip starts between ticks. Its tick-zero event
+    // belongs to that clip, even when the tempo map rounds the clip origin earlier.
+    let (start, end) = (100, 600);
+    let (mut e, midi, _) = midi_fixture(44_100, start, 1000, &[0]);
+    let s = e.session();
+    let base = s.tempo.samples_to_ticks(start, s.sample_rate);
+    assert!(s.tempo.tick_to_samples(base, s.sample_rate) < start);
+    e.session_mut().edit.edit_mode = EditMode::Shuffle;
+    e.execute("edit.duplicate", &json!({"start": start, "end": end})).unwrap();
+    assert_eq!(copy_notes(&e, midi, start), [0], "kept piece");
+    assert_eq!(copy_notes(&e, midi, end), [0], "copy");
+    assert!(copy_notes(&e, midi, end + (end - start)).is_empty(), "moved suffix");
+}
+
+#[test]
 fn a_piece_that_ends_at_the_clip_end_leaves_hidden_events_behind() {
     // A trimmed clip keeps a note hidden past its end; a piece cut from its tail is not the whole
     // clip, so the copy holds only the notes inside the piece.

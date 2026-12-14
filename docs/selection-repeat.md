@@ -54,18 +54,15 @@ settings rather than a running effect's internal state. New IDs are reserved abo
 identities within the plan, without changing the live session during preflight. A cursor overlapping
 existing clip, per-clip processing or live loop identities is refused.
 
-A selection or destination edge that cuts through a clip copies or keeps the piece the way Copy
-does: the source offset, stretch, gain line and MIDI follow the trim, a fade on a kept clip edge
-stays, and a fade at the cut is dropped. MIDI notes, controllers and SysEx that start at or after the
-piece's end stay with the part left behind, as those before it do. At the piece's end, an event
-stays in the piece when the sample it plays at in the source is before that end, so neither
-rounding to ticks nor where the copy lands changes which events it holds there. At the piece's
-start, events are cut as Copy cuts them, by the edge rounded to ticks, so an event within a tick of
-a cut start edge can land on either side of it. A whole MIDI clip is copied with all its events,
-including any a trim left hidden past its end; any other piece, one that ends at the clip end
-included, leaves those hidden events behind. A piece of a clip that carries per-clip effect, elastic,
-pitch/tempo settings or a saved MIDI performance is refused, because those settings describe the
-whole clip. Locked or grouped material that would be copied, split or moved, and touched loop identities are
+When a selection or destination edge cuts through a clip, the source offset, stretch and gain line
+follow the trim. A fade on a kept clip edge stays, and a fade at the cut is dropped. Each MIDI
+note, controller and SysEx event belongs to the piece containing the sample where the event
+starts in the source. The start of a piece is included and its end is excluded, so Shuffle can't
+leave the same event on both sides of a split. The events are re-anchored after this decision;
+rounding to ticks or moving the copy does not change which events it holds. A whole MIDI clip
+keeps all its events, including any a trim left hidden past its end. A piece leaves hidden events
+behind. A piece of a clip that carries per-clip effect, elastic, pitch/tempo settings or a saved
+MIDI performance is refused, because those settings describe the whole clip. Locked or grouped material that would be copied, split or moved, and touched loop identities are
 refused atomically. Loop identities are not copied or split because that would change the meaning
 of a later Unloop operation. Invalid timing, processing values, identities and unsupported
 destination fragments are also rejected.
