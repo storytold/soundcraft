@@ -372,13 +372,13 @@ pub(crate) fn select_split_controls(ui: &mut egui::Ui, o: &mut OpsState) -> egui
 }
 
 /// The Select/Split Notes action buttons: Select, Delete, Move to New Track and Copy to New Track.
-/// Returns the clicked one's `action`. With `enabled` false they are greyed out, saying why.
-pub(crate) fn select_split_actions(ui: &mut egui::Ui, enabled: bool) -> Option<&'static str> {
+/// Returns the clicked one's `action`. Given a reason in `disabled`, they are greyed out and say it.
+pub(crate) fn select_split_actions(ui: &mut egui::Ui, disabled: Option<&str>) -> Option<&'static str> {
     let mut action = None;
     ui.horizontal_wrapped(|ui| {
         for (name, act) in [("Select", "select"), ("Delete", "delete"), ("Move to New Track", "split"), ("Copy to New Track", "copy")] {
-            let button = ui.add_enabled(enabled, egui::Button::new(crate::localization::text(name)));
-            if button.on_disabled_hover_text(crate::localization::text("No notes match.")).clicked() {
+            let button = ui.add_enabled(disabled.is_none(), egui::Button::new(crate::localization::text(name)));
+            if button.on_disabled_hover_text(disabled.unwrap_or_default()).clicked() {
                 action = Some(act);
             }
         }
@@ -404,7 +404,7 @@ pub(crate) fn run_select_split(app: &mut SoundApp, action: &str, target: Option<
 fn select_split(app: &mut SoundApp, ui: &mut egui::Ui) {
     select_split_controls(ui, &mut app.ops);
     ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
-    if let Some(act) = select_split_actions(ui, true) {
+    if let Some(act) = select_split_actions(ui, None) {
         let (Ok(said) | Err(said)) = run_select_split(app, act, None);
         app.ops.split_result = said;
     }

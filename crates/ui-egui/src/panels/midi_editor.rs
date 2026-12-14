@@ -409,13 +409,22 @@ fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Opt
                 Some(ClipContent::Midi { sequence }) => sequence.notes.len(),
                 _ => 0,
             };
-            let picked = soundcraft_engine::cmd::select_split_preview(session, cid, &select_split_params(&app.ops, "select")).ok();
-            let matched = picked.as_ref().map_or(0, Vec::len);
-            let count = crate::localized_format!("Matching notes: {count} of {total}.", count = matched, total = total);
+            let preview = soundcraft_engine::cmd::select_split_preview(session, cid, &select_split_params(&app.ops, "select"));
+            // A refusal is said, not shown as no match, and keeps the actions from running.
+            let (said, disabled) = match &preview {
+                Ok(picked) => {
+                    let count = crate::localized_format!("Matching notes: {count} of {total}.", count = picked.len(), total = total);
+                    (count, picked.is_empty().then(|| crate::localization::text("No notes match.").to_owned()))
+                }
+                Err(e) => {
+                    let why = crate::localization::error_text(&e.to_string());
+                    (why.clone(), Some(why))
+                }
+            };
             // The preview changes in the roll, away from the focus: say how many it picks.
-            let said = ui.label(count);
+            let said = ui.label(said);
             ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
-            if let Some(action) = select_split_actions(ui, matched > 0) {
+            if let Some(action) = select_split_actions(ui, disabled.as_deref()) {
                 match run_select_split(app, action, Some(json!({"clips": [cid.0]}))) {
                     Ok(done) => {
                         // The notes changed or were selected away from the focus, and the popup
@@ -432,7 +441,7 @@ fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Opt
                     Err(e) => announce(&ctx, e, Politeness::Polite),
                 }
             }
-            picked
+            preview.ok()
         })
         .and_then(|r| r.inner);
     if app.midi.select_refocus && was_open && !egui::Popup::is_id_open(&ctx, popup) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
