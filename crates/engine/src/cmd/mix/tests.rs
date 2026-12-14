@@ -345,7 +345,14 @@ fn clear_with_unknown_param_keeps_lanes() {
 
 #[test]
 fn removing_an_automation_point_keeps_other_points_and_is_undoable() {
-    let (mut e, t) = tone_session(&[(-1, -24.0), (0, -18.0), (10, -12.0), (20, -6.0), (soundcraft_time::MAX_POSITION, -3.0)]);
+    let (mut e, t) = tone_session(&[
+        (-soundcraft_time::MAX_POSITION, -30.0),
+        (-1, -24.0),
+        (0, -18.0),
+        (10, -12.0),
+        (20, -6.0),
+        (soundcraft_time::MAX_POSITION, -3.0),
+    ]);
     let points = |e: &Engine| {
         e.session()
             .track(t)
@@ -376,12 +383,26 @@ fn removing_an_automation_point_keeps_other_points_and_is_undoable() {
     e.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(points(&e), without_negative);
 
-    let without_last = without_negative.iter().copied().filter(|(at, _)| *at != soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
-    let after_max = soundcraft_time::MAX_POSITION + 1;
-    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": after_max})).unwrap();
-    assert_eq!(points(&e), without_last, "the last possible point is removed by itself");
+    let without_min = without_negative.iter().copied().filter(|(at, _)| *at != -soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
+    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": -soundcraft_time::MAX_POSITION})).unwrap();
+    assert_eq!(points(&e), without_min, "the negative position limit is removed exactly");
     e.execute("edit.undo", &json!({})).unwrap();
-    assert_eq!(points(&e), without_negative, "undo restores the last possible point and its value");
+    assert_eq!(points(&e), without_negative);
+    e.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(points(&e), without_min);
+
+    let after_max = soundcraft_time::MAX_POSITION + 1;
+    let before_missing = e.session_arc();
+    let missing = e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": after_max})).unwrap();
+    assert_eq!(missing["removed"], 0, "an absent out-of-range position does not redirect to MAX_POSITION");
+    assert!(std::sync::Arc::ptr_eq(&before_missing, &e.session_arc()), "a missing point leaves the document unchanged");
+    assert_eq!(points(&e), without_min);
+
+    let without_last = without_min.iter().copied().filter(|(at, _)| *at != soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
+    e.execute("automation.remove_point", &json!({"track": t.0, "param": "volume", "at": soundcraft_time::MAX_POSITION})).unwrap();
+    assert_eq!(points(&e), without_last, "the point at MAX_POSITION is removed without affecting its neighbors");
+    e.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(points(&e), without_min, "undo restores the last possible point and its value");
     e.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(points(&e), without_last, "redo removes only the last possible point again");
 

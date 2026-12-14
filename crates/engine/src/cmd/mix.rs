@@ -1,6 +1,7 @@
 //! Mixer, insert, send and automation commands.
 use super::{
-    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param, str_param, tracks_required,
+    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, position_param, position_param_raw, range_param,
+    str_param, tracks_required,
 };
 
 use crate::{Engine, EngineError, Result, cmd};
@@ -609,7 +610,7 @@ fn clear_lane(e: &mut Engine, p: &Value) -> Result<Value> {
 fn remove_point(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "automation.remove_point", p)?;
     let param = lane_param(p, "automation.remove_point")?;
-    let at = position_param(e, "automation.remove_point", p, "at")?.ok_or_else(|| bad("automation.remove_point", "`at` required"))?;
+    let at = position_param_raw(e, "automation.remove_point", p, "at")?.ok_or_else(|| bad("automation.remove_point", "`at` required"))?;
     let matching_tracks = tracks
         .into_iter()
         .filter(|track| {
