@@ -255,10 +255,12 @@ impl ViewSizer {
 
     /// The window's content was resized to `w`×`h` by the user (or the window manager): settles
     /// on the view's constrained size, makes the window follow it through `set_window` when it
-    /// differs, and tells the view with `onSize`. Ignored while the host applies a resize itself.
+    /// differs, and tells the view with `onSize`. A size the view refuses there puts the window
+    /// back to the size the view last took (`set_window` again). Ignored while the host applies a
+    /// resize itself.
     // Called by the macOS and Windows host windows only (and the tests).
     #[cfg(any(target_os = "macos", windows, test))]
-    pub fn user_resized(&self, w: f64, h: f64, set_window: impl FnOnce(f64, f64)) {
+    pub fn user_resized(&self, w: f64, h: f64, mut set_window: impl FnMut(f64, f64)) {
         if !self.resizable() || self.is_applying() {
             return;
         }
@@ -282,12 +284,23 @@ impl ViewSizer {
                     return;
                 }
             }
+            if self.last() == (cw, ch) {
+                return;
+            }
             // The size is remembered only once the view took it: a refused size is offered again.
             // SAFETY: valid, attached view (the editor link takes it away before `removed`,
             // deferred to here when that happens inside this call); main thread; `r` is a
             // writable local rect.
-            if self.last() != (cw, ch) && unsafe { view.onSize(&mut r) } == sb::kResultOk {
+            if unsafe { view.onSize(&mut r) } == sb::kResultOk {
                 self.set_last(cw, ch);
+                return;
+            }
+            // Refused: the window goes back to the size the view last took, as for a plugin
+            // resize, since the end of a drag may bring no further notification. An editor closed
+            // from inside `onSize` leaves its window to the close.
+            if !self.view_replaced() {
+                let (pw, ph) = self.last();
+                set_window(pw, ph);
             }
         });
     }
@@ -820,21 +833,35 @@ mod tests {
         assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
     }
 
-    /// A size the view refuses in `onSize` is not remembered as given: the next notification of
-    /// it is offered again.
+    /// A size the view refuses in `onSize` is not remembered as given, and the window goes back at
+    /// once to the size the view last took (the end of a drag may bring no further notification);
+    /// the next notification of the refused size is offered again.
     #[test]
     fn a_size_refused_in_on_size_is_offered_again() {
         let fake = ComWrapper::new(SizedView::new());
         let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
-        let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+        let sizer = Arc::new(ViewSizer::new(640.0, 480.0));
         sizer.set_view(Some(view), true);
         fake.size_answer.store(sb::kResultFalse, Ordering::Relaxed);
-        sizer.user_resized(640.0, 480.0, |_, _| panic!("accepted as is"));
-        assert_eq!(sizer.last(), (320.0, 240.0), "a refused size was remembered");
+        let mut set = Vec::new();
+        sizer.user_resized(320.0, 240.0, |w, h| set.push((w, h)));
+        assert_eq!(sizer.last(), (640.0, 480.0), "a refused size was remembered");
+        assert_eq!(set, vec![(640.0, 480.0)], "the window kept a size the view refused");
+        // A drag `checkSizeConstraint` adjusts and `onSize` then refuses: the window follows the
+        // adjusted size, then goes back.
+        set.clear();
+        sizer.user_resized(1000.0, 50.0, |w, h| set.push((w, h)));
+        assert_eq!(set, vec![(800.0, 100.0), (640.0, 480.0)]);
         fake.size_answer.store(sb::kResultOk, Ordering::Relaxed);
-        sizer.user_resized(640.0, 480.0, |_, _| panic!("accepted as is"));
-        assert_eq!(*fake.sizes.lock().unwrap(), vec![(640, 480), (640, 480)], "the refused size was not offered again");
-        assert_eq!(sizer.last(), (640.0, 480.0));
+        sizer.user_resized(320.0, 240.0, |_, _| panic!("accepted as is"));
+        assert_eq!(*fake.sizes.lock().unwrap(), vec![(320, 240), (800, 100), (320, 240)], "the refused size was not offered again");
+        assert_eq!(sizer.last(), (320.0, 240.0));
+
+        // An editor closed from inside the refusing `onSize` leaves its window to the close.
+        fake.size_answer.store(sb::kResultFalse, Ordering::Relaxed);
+        *fake.close_inside.lock().unwrap() = Some(sizer.clone());
+        sizer.user_resized(500.0, 400.0, |_, _| panic!("the window of a closed editor is not resized"));
+        assert!(sizer.view.lock().unwrap().is_none(), "the close took effect");
     }
 
     /// A view whose editor was closed while it attached (the window taken away from resizes) is
