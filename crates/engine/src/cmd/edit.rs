@@ -262,22 +262,30 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         let s = e.session();
         let clips = if cut { ops::take_range(s, *t, range) } else { ops::copy_range(s, *t, range) };
         cb.push_clips(s, range.start, clips);
-        let lanes = e
-            .session()
-            .track(*t)
-            .map(|tr| {
-                tr.automation
-                    .iter()
-                    .map(|l| {
-                        let mut l2 = l.clone();
-                        // The curve as it plays over the range, edges included, so a paste reproduces it.
-                        l2.points = if l.points.is_empty() { Vec::new() } else { ops::curve_over(l, range.start, range.end) };
-                        l2
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        cb.automation.push(lanes);
+        let lanes = |f: &dyn Fn(&soundcraft_model::AutomationLane) -> Vec<soundcraft_model::AutomationPoint>| {
+            e.session()
+                .track(*t)
+                .map(|tr| {
+                    tr.automation
+                        .iter()
+                        .map(|l| {
+                            let mut l2 = l.clone();
+                            l2.points = f(l);
+                            l2
+                        })
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        cb.automation.push(lanes(&|l| {
+            l.points
+                .iter()
+                .filter(|p| range.contains(p.at))
+                .map(|p| soundcraft_model::AutomationPoint { at: p.at - range.start, value: p.value })
+                .collect()
+        }));
+        // The curve as it plays over the range, edges included, so a paste outside Shuffle reproduces it.
+        cb.automation_curves.push(lanes(&|l| if l.points.is_empty() { Vec::new() } else { ops::curve_over(l, range.start, range.end) }));
     }
     cb.keep_auto_names(e.session());
     cb.markers = e
@@ -356,7 +364,9 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             cut_track(s, *t, r, true, follow);
         }
         pasted += ops::paste(s, *t, at, clips, cb.length, sh).map_err(|why| bad("edit.paste", why))?.len();
-        if follow && let (Some(lanes), Some(tr)) = (cb.automation.get(i % cb.automation.len().max(1)), s.track_mut(*t)) {
+        // Outside Shuffle, the curve over the copied range when Cut or Copy took one.
+        let from = if sh || cb.automation_curves.is_empty() { &cb.automation } else { &cb.automation_curves };
+        if follow && let (Some(lanes), Some(tr)) = (from.get(i % from.len().max(1)), s.track_mut(*t)) {
             for l in lanes.iter().filter(|l| !l.points.is_empty()) {
                 if sh {
                     let dst = tr.lane_mut(&l.param);

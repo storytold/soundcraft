@@ -135,3 +135,24 @@ fn without_automation_follows_edit_slip_edits_leave_the_curve() {
     run(&mut e, "edit.clear", json!({"clips": [id.0], "tracks": [t.0], "start": 0}));
     assert_eq!(points(&e, t), before);
 }
+
+#[test]
+fn shuffle_shift_nudge_and_paste_leave_the_curve_as_before() {
+    let (mut e, t, id) = setup(true);
+    run(&mut e, "edit.mode", json!({"mode": "shuffle"}));
+    let before = points(&e, t);
+    run(&mut e, "edit.shift", json!({"clips": [id.0], "by": 144_000}));
+    assert_eq!(points(&e, t), before, "Shift in Shuffle");
+    run(&mut e, "edit.nudge", json!({"clips": [id.0], "direction": 1}));
+    assert_eq!(points(&e, t), before, "Nudge in Shuffle");
+    // No breakpoint inside the copied range, so a Shuffle paste past the curve writes none.
+    run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": 100_000, "end": 110_000}));
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 400_000}));
+    assert_eq!(points(&e, t), before, "Paste in Shuffle");
+    // Copied in Slip, pasted in Shuffle: still only the breakpoints inside the range.
+    run(&mut e, "edit.mode", json!({"mode": "slip"}));
+    run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": 100_000, "end": 110_000}));
+    run(&mut e, "edit.mode", json!({"mode": "shuffle"}));
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 500_000}));
+    assert_eq!(points(&e, t), before, "Paste in Shuffle of a Slip copy");
+}

@@ -713,7 +713,8 @@ pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return 0;
     }
-    let follow = s.edit.automation_follows_edit;
+    // Shuffle leaves automation where it is when Nudge or Shift moves clips without rippling.
+    let follow = s.edit.automation_follows_edit && s.edit.edit_mode != soundcraft_model::EditMode::Shuffle;
     let mut curves: MovedCurves = Vec::new();
     let mut moving: Vec<(TrackId, Clip)> = Vec::new();
     for t in &mut s.tracks {
