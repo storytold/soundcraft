@@ -978,27 +978,15 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         if cmd == "file.import_audio" {
             // Decoded in the background so a long file doesn't freeze the app (#597).
             crate::import::start(app, params);
+        } else if cmd == "file.export_aaf" {
+            let result = run_then(app, &cmd, params);
+            keep = aaf_export::finish(app, &mut d, result);
         } else {
             match run_then(app, &cmd, params) {
                 Ok(v) if cmd == "file.export_clips" => {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
-                Ok(v) if cmd == "file.export_aaf" => {
-                    let done = aaf_export::AafExported::new(&v);
-                    app.ui.status = done.summary.clone();
-                    d = Dialog::AafExported(done);
-                    keep = true;
-                }
                 Ok(_) => {}
-                Err(e) if cmd == "file.export_aaf" => {
-                    let e = crate::localization::error_text(&e);
-                    // Keep the form and its choices, and say there why it failed.
-                    if let Dialog::AafExport(form) = &mut d {
-                        form.error = Some(e.clone());
-                        keep = true;
-                    }
-                    app.ui.status = e;
-                }
                 Err(e) => app.ui.status = e,
             }
         }

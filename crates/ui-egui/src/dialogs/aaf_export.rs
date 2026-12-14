@@ -1,7 +1,7 @@
 //! File › Export › Selected Tracks as New AAF/OMF: the options of `file.export_aaf`, and then what
 //! the export could not carry over.
 
-use super::{SoundApp, Value, json, unicode};
+use super::{Dialog, SoundApp, Value, json, unicode};
 use crate::theme::Tokens;
 
 #[derive(Debug, Clone)]
@@ -141,5 +141,23 @@ impl AafExported {
         // Nothing to cancel: the files are written.
         let ok = egui::Button::new(egui::RichText::new(crate::localization::text("OK")).strong()).fill(Tokens::current().accent);
         ui.add(ok).clicked() || enter
+    }
+}
+
+/// Show the summary on success or leave the user's choices intact for a retry.
+pub(super) fn finish(app: &mut SoundApp, dialog: &mut Dialog, result: Result<Value, String>) -> bool {
+    match result {
+        Ok(value) => {
+            let done = AafExported::new(&value);
+            app.ui.status = done.summary.clone();
+            *dialog = Dialog::AafExported(done);
+            true
+        }
+        Err(error) => {
+            app.ui.status = crate::localization::error_text(&error);
+            let Dialog::AafExport(form) = dialog else { return false };
+            form.error = Some(app.ui.status.clone());
+            true
+        }
     }
 }
