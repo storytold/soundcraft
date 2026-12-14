@@ -114,6 +114,18 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let tracks = if s.tracks.len() == 1 { crate::localized_format!("1 track") } else { crate::localized_format!("{n} tracks", n = s.tracks.len()) };
     let mut left = crate::localized_format!("{} · {} Hz · {} · {} · {}", s.name, s.sample_rate.hz(), depth, tracks, app.ui.status);
     soundcraft_model::truncate_chars(&mut left, 4 * soundcraft_model::MAX_NAME_CHARS);
+    // Other controls announce their own messages. Avoid speaking them again in this live region.
+    #[cfg(any(unix, windows))]
+    if app.engine.media_catalog.enabled {
+        let status = ui.interact(r, ui.scope_id().with("media_scan_status"), egui::Sense::hover());
+        ui.ctx().accesskit_node_builder(status.id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            if app.media.announcement == app.ui.status {
+                node.set_label(app.media.announcement.clone());
+            }
+            node.set_live(egui::accesskit::Live::Polite);
+        });
+    }
     ui.painter().text(pos2(r.min.x + 10.0, r.center().y), Align2::LEFT_CENTER, left, regular(11.0), t.text_dim);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
     ui.painter().text(
