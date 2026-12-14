@@ -22,7 +22,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "transport.pause", "Pause", [], None, "{}", always, |e, _| { e.transport_requests.push(TransportRequest::Pause); Ok(json!({})) }),
         cmd!(noundo "transport.half_speed", "Half-Speed Playback", [], Some("Shift+Space"), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::HalfSpeed); Ok(json!({})) }),
         cmd!(noundo "transport.play_selection", "Play Edit", ["Edit", "Selection"], Some("Alt+["), "{}", always, |e, _| { e.transport_requests.push(TransportRequest::PlaySelection); Ok(json!({})) }),
-        cmd!(noundo "transport.audition", "Audition Selection", [], None, "{part: pre_roll|post_roll|start|start_with_pre_roll|end|end_with_post_roll}", always, audition),
+        cmd!(noundo "transport.audition", "Audition Selection", [], None, "{part: pre_roll|post_roll|start|start_with_pre_roll|end|end_with_post_roll} — shortcuts: Alt+Left (pre-roll), Cmd+Right (post-roll), Cmd+Left (start), Cmd+Alt+Left (start with pre-roll), Alt+Right (end), Cmd+Alt+Right (end with post-roll); Cmd is Ctrl off macOS", always, audition),
         cmd!(noundo "transport.rtz", "Return to Zero", [], Some("Home"), "{}", always, |e, _| locate(e, 0)),
         cmd!(noundo "transport.go_to_end", "Go to End", [], Some("End"), "{}", always, |e, _| { let end = e.session().content_end(); locate(e, end) }),
         cmd!(noundo "transport.rewind", "Rewind", [], None, "{seconds?: 1}", always, |e, p| {

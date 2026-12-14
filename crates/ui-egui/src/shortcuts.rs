@@ -275,10 +275,7 @@ fn audition_part(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
 
 /// The rest of [`fixed`]'s keys.
 fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
-    let edit_visible = app.ui.mix_separate || app.ui.window == MainWindow::Edit;
-    if let Some(part) = audition_part(key, m, mac)
-        && !(edit_visible && midi_editor_drawn(app) && piano_roll_has_pointer(app))
-    {
+    if let Some(part) = audition_part(key, m, mac) {
         let _ = app.run("transport.audition", json!({"part": part}));
         return true;
     }
