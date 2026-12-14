@@ -1405,10 +1405,10 @@ pub(crate) fn recover_interrupted_save(path: impl AsRef<Path>) -> Result<()> {
         return Err(failed(&"not a single regular file, so the copy an interrupted save kept is not put back"));
     }
     match target.try_lock() {
-        Ok(()) => restore_saving_backup(&mut target, &file),
         // The save that made the copy is still running and removes it itself.
         Err(std::fs::TryLockError::WouldBlock) => Ok(()),
-        Err(std::fs::TryLockError::Error(err)) => Err(failed(&err)),
+        // Where the file system has no locks, the copy is settled anyway, as a save goes ahead.
+        Ok(()) | Err(std::fs::TryLockError::Error(_)) => restore_saving_backup(&mut target, &file),
     }
 }
 
