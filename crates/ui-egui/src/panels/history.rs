@@ -60,7 +60,9 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
         _ => None,
     });
     if let Some(redo) = redo {
-        ui.label(egui::RichText::new(redo).italics().color(Tokens::current().text_dim));
+        // One line, cut with an ellipsis when the panel is narrow; the whole name shows on hover and stays the
+        // label's accessible name.
+        ui.add(egui::Label::new(egui::RichText::new(redo).italics().color(Tokens::current().text_dim)).truncate());
     }
     if let Some(i) = picked {
         for _ in 0..n.saturating_sub(i + 1) {

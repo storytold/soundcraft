@@ -124,4 +124,15 @@ fn moving_the_keyboard_lead_in_a_long_history_scrolls_the_window_to_it() {
         .rect();
     let redo = h.get_by_label_contains("(redo)").rect();
     assert!(panel.contains_rect(redo), "the redo line {redo:?} shows inside the panel {panel:?} without scrolling it");
+
+    // A redo step whose name is far wider than the docked panel still keeps to its one line inside it.
+    let long = "Move every clip on the selected tracks to the start of the next marker in the session";
+    let engine = &mut h.state_mut().engine;
+    let before = engine.session_arc();
+    engine.execute("track.new", &json!({})).unwrap();
+    engine.push_undo(long, before);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    let redo = h.get_by_label_contains(long).rect();
+    assert!(panel.contains_rect(redo), "the long redo line {redo:?} stays inside the panel {panel:?}");
 }
