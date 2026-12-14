@@ -348,6 +348,12 @@ fn saved_name(file: &Path) -> Option<String> {
 /// with the takes of a recording that never finished placed as Stop would have. Returns the
 /// media that couldn't be loaded.
 pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
+    recover_with_status(e, left).map(|(missing, _)| missing)
+}
+
+/// Like [`recover`], also reporting whether a skipped managed take still needs
+/// the original plan. Its mount point can exist even while its drive is away.
+pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<String>, bool)> {
     let mut r = Engine::default();
     #[cfg(any(unix, windows))]
     {
@@ -359,7 +365,8 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
     let mut missing = open_session_linked(&mut r, &session, links)?;
     let mut s = r.session().clone();
-    let unfinished = unfinished_takes(e, left, &s, &mut missing);
+    let mut keep_plan = false;
+    let unfinished = unfinished_takes(e, left, &s, &mut missing, &mut keep_plan);
     if let Some(home) = left.origin.as_deref().and_then(|o| Path::new(o).parent()) {
         for src in s.sources.iter_mut().filter(|src| !src.unsaved && !crate::io::linked(src)) {
             if let Ok(rel) = Path::new(&src.path).strip_prefix(home) {
@@ -373,7 +380,7 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     if let Some((plan, takes)) = unfinished {
         crate::io::place_recording(e, &plan, takes);
     }
-    Ok(missing)
+    Ok((missing, keep_plan))
 }
 
 /// The takes of the recording `left` holds the plan of, repaired, minus those already in `s`.
@@ -386,6 +393,7 @@ fn unfinished_takes(
     left: &Leftover,
     s: &Session,
     skipped: &mut Vec<String>,
+    keep_plan: &mut bool,
 ) -> Option<(Recording, Vec<(soundcraft_model::TrackId, PathBuf)>)> {
     let plan = unfinished_plan(left)?;
     let known: Vec<PathBuf> =
@@ -404,6 +412,7 @@ fn unfinished_takes(
                 Ok(frames) if frames > 0 => takes.push((t.track, path)),
                 Ok(_) => break,
                 Err(err) => {
+                    *keep_plan |= in_media;
                     log::warn!("recovery skipped the take {}: {err}", path.display());
                     skipped.push(format!("{}: {err}", path.display()));
                     break;
@@ -417,14 +426,6 @@ fn unfinished_takes(
 /// The plan of the recording that never finished in `left`.
 fn unfinished_plan(left: &Leftover) -> Option<Recording> {
     serde_json::from_str(&std::fs::read_to_string(left.dir.join(RECORDING)).ok()?).ok()
-}
-
-/// Whether a take of the recording that never finished in `left` is in a Media Folder that isn't
-/// connected or isn't in use, so [`recover`] can't place it until it is.
-pub fn waits_for_media_folder(e: &Engine, left: &Leftover) -> bool {
-    let media = media_folders(e);
-    let away = |p: &Path| !p.parent().and_then(|d| std::fs::canonicalize(d).ok()).is_some_and(|d| media.contains(&d));
-    unfinished_plan(left).is_some_and(|plan| plan.takes.iter().any(|t| take_file(&t.path).1 && away(&t.path)))
 }
 
 /// The Media Folders `e` has in use that are connected.

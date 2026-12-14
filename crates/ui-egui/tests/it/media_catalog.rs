@@ -221,6 +221,10 @@ fn import_audio_copies_its_file_to_the_media_folder_chosen_for_it() {
             h.run_steps(3);
             h.get_by_label(&dir.media().display().to_string()).click();
             h.run_steps(3);
+            let app = h.state_mut();
+            app.run("session.save", json!({"path":dir.0.join("saved.scraft")})).unwrap();
+            assert!(!app.dialogs.open_for_command(&app.engine, "session.save"));
+            h.run_steps(3);
         }
         h.get_by_label("OK").click();
         let before = h.state().engine.session().sources.len();
@@ -258,6 +262,30 @@ fn import_audio_links_its_file_only_when_asked() {
         settle(&mut h, "import", |app| app.engine.session().sources.len() > before);
         assert_eq!(h.state().engine.session().sources[before].reference.external, link, "each import is asked anew");
     }
+}
+
+#[test]
+fn clearing_record_explicitly_wins_over_an_automation_change() {
+    let dir = Scratch::new("clear-record");
+    let mut h = harness(Services::default());
+    let other = dir.0.join("Other");
+    std::fs::create_dir(&other).unwrap();
+    let config = |folder: &Path| json!({"enabled":true,"folders":[dir.media(),other],"record_to":folder});
+    h.state_mut().run("media.configure", config(&dir.media())).unwrap();
+    h.state_mut().ui.preferences_page = PreferencesPage::Operation;
+    h.state_mut().ui.show_preferences = true;
+    h.run_steps(3);
+    let label = format!("Record into {}", dir.media().display());
+    h.get_by_label(&label).scroll_to_me();
+    h.run_steps(3);
+    h.get_by_label(&label).focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Space);
+    h.run_steps(3);
+    h.state_mut().run("media.configure", config(&other)).unwrap();
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    assert_eq!(h.state().engine.media_catalog.record_to, None);
 }
 
 #[test]

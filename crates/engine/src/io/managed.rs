@@ -38,6 +38,14 @@ fn error(e: impl std::fmt::Display) -> EngineError {
 
 impl Settings {
     pub fn validate(&self) -> Result<()> {
+        self.validate_search()?;
+        if let Some(folder) = &self.record_to {
+            file_access::check_write(folder).map_err(error)?;
+        }
+        Ok(())
+    }
+
+    fn validate_search(&self) -> Result<()> {
         for folder in &self.folders {
             if !folder.is_absolute() || folder.components().any(|p| p == Component::ParentDir) {
                 return Err(error(format!("{}: a Media Folder needs a full path", folder.display())));
@@ -47,11 +55,8 @@ impl Settings {
         if self.preferred.as_ref().is_some_and(|p| !self.folders.contains(p)) {
             return Err(error("the preferred folder must be one of the Media Folders"));
         }
-        if let Some(folder) = &self.record_to {
-            if !self.folders.contains(folder) {
-                return Err(error("the recording folder must be one of the Media Folders"));
-            }
-            file_access::check_write(folder).map_err(error)?;
+        if self.record_to.as_ref().is_some_and(|folder| !self.folders.contains(folder)) {
+            return Err(error("the recording folder must be one of the Media Folders"));
         }
         Ok(())
     }
@@ -261,7 +266,7 @@ impl Finder {
             let open = || -> Result<Catalog> {
                 let (mut catalog, kept) = open_catalog(self.index.as_deref())?;
                 if !kept || unverified {
-                    self.settings.validate()?;
+                    self.settings.validate_search()?;
                     catalog.scan(&self.settings.folders, ScanMode::Incremental, || false).map_err(error)?;
                 }
                 Ok(catalog)
@@ -471,7 +476,7 @@ impl Refresh {
         if !e.media_catalog.enabled {
             return Err(error("turn on the Media Catalog in Preferences first"));
         }
-        e.media_catalog.validate()?;
+        e.media_catalog.validate_search()?;
         let s = e.session();
         let missing = s.sources.iter().filter(|src| src.media_identity.is_some() && !s.pool.contains(src.id)).cloned().collect();
         // apply() also restores audio in saved and historical sessions. Undo can bring a

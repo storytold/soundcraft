@@ -241,7 +241,6 @@ impl Dialogs {
             return false;
         }
         self.after_save = None;
-        (self.link_audio, self.import_folder) = (false, None);
         let home = default_dir();
         let name = e.session().name.clone();
         let d = match id {
@@ -269,7 +268,10 @@ impl Dialogs {
                     dither: false,
                 }
             }
-            "file.import_audio" => Dialog::PathPrompt { cmd: id.into(), title: "Import Audio".into(), path: home, key: "path".into() },
+            "file.import_audio" => {
+                (self.link_audio, self.import_folder) = (false, None);
+                Dialog::PathPrompt { cmd: id.into(), title: "Import Audio".into(), path: home, key: "path".into() }
+            }
             "file.import_midi" => Dialog::PathPrompt { cmd: id.into(), title: "Import MIDI".into(), path: home, key: "path".into() },
             "session.open" => Dialog::PathPrompt { cmd: id.into(), title: "Open Session".into(), path: home, key: "path".into() },
             "session.save" if e.path.is_some() => return false,

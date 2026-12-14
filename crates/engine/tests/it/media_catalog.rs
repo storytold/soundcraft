@@ -458,9 +458,21 @@ fn recover_media_take(publish_first: bool) {
 
     // Only a Media Folder of this computer is written to, whatever the plan says.
     let mut elsewhere = Engine::default();
-    assert_eq!(autosave::recover(&mut elsewhere, &left).unwrap().len(), 1);
+    let (missing, keep) = autosave::recover_with_status(&mut elsewhere, &left).unwrap();
+    assert_eq!(missing.len(), 1);
     assert_eq!(fs::read(&files[1].1).unwrap(), bytes);
-    assert!(autosave::waits_for_media_folder(&elsewhere, &left), "it can be recovered once the folder is there");
+    assert!(keep, "it can be recovered once the folder is there");
+
+    // The mount point still exists but the drive and its captures are missing.
+    let away = dir.join("unmounted");
+    fs::rename(&media, &away).unwrap();
+    fs::create_dir(&media).unwrap();
+    let mut offline = engine(&dir, &[&media]);
+    let (missing, keep) = autosave::recover_with_status(&mut offline, &left).unwrap();
+    assert_eq!(missing.len(), 1);
+    assert!(keep);
+    fs::remove_dir(&media).unwrap();
+    fs::rename(&away, &media).unwrap();
 
     if publish_first {
         let first = craft_media_catalog::ManagedWave::from_capture(&files[0].1).unwrap();
@@ -470,8 +482,7 @@ fn recover_media_take(publish_first: bool) {
     let mut previous = None;
     for attempt in 0..2 {
         let mut e = engine(&dir, &[&media]);
-        assert_eq!(autosave::recover(&mut e, &left).unwrap(), Vec::<String>::new());
-        assert!(!autosave::waits_for_media_folder(&e, &left));
+        assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), false));
         let heard: Vec<f32> = e.session().sources.iter().flat_map(|s| e.session().pool.get(s.id).unwrap().buffer.channels[0].clone()).collect();
         assert_eq!(heard, ramp(0, 1510));
         let ids = |e: &Engine| e.session().sources.iter().map(|s| s.media_identity.clone().unwrap()).collect::<Vec<_>>();
@@ -576,8 +587,13 @@ fn a_worker_keeps_the_callers_folder_scope() {
     let (_tmp, dir) = scratch();
     let media = folder(&dir, "Media");
     fs::write(media.join("take.wav"), wave(Some([1; 16]), 0.25)).unwrap();
-    let e = engine(&dir, &[&media]);
+    let mut e = engine(&dir, &[&media]);
+    run(&mut e, "media.configure", json!({"enabled":true,"folders":[media],"record_to":media}));
     let roots = AutomationRoots::new(&[&media], &[]).unwrap().unwrap();
+    confine(Some(&roots), || {
+        assert!(soundcraft_engine::io::record_folder(&e).is_err());
+        run(&mut e, "media.refresh", json!({}));
+    });
     let refresh = confine(Some(&roots), || Refresh::new(&e)).unwrap();
     let result = std::thread::spawn(move || refresh.run(|| false)).join().unwrap().unwrap();
     assert_eq!(result.files.len(), 1);
