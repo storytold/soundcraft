@@ -26,11 +26,12 @@ fn memory_location_row(app: &mut SoundApp, ui: &mut Ui, n: u32, name: &str, loc:
 
 pub(crate) fn memory_locations(app: &mut SoundApp, ui: &mut Ui) {
     ui.horizontal(|ui| {
+        // Both open the memory-location dialog; the location is added on its OK.
         if ui.button(crate::localization::text("+ Marker")).clicked() {
-            let _ = app.run("markers.add", json!({}));
+            app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Marker, None, 1);
         }
         if ui.button(crate::localization::text("+ Selection")).clicked() {
-            let _ = app.run("markers.add", json!({"kind": "selection"}));
+            app.dialogs.open_new_marker(&app.engine, soundcraft_model::MarkerKind::Selection, None, 1);
         }
     });
     let rows: Vec<(u32, String, String, String, String)> = {

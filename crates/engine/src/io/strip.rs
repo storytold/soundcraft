@@ -11,12 +11,14 @@ pub fn bounded_to_track(s: &Session, t: TrackId, r: Range) -> Range {
     Range::new(start, r.end.min(end).max(start))
 }
 
-/// Transient positions (absolute) in a track's clips within `r`.
-pub fn transients_in(s: &Session, t: TrackId, r: Range, sens: f32) -> Vec<Samples> {
+/// Transient positions (absolute) in a track's clips within `r`. Refused when a streamed source
+/// could not be read, so unreadable audio is not taken for silence.
+pub fn transients_in(s: &Session, t: TrackId, r: Range, sens: f32) -> Result<Vec<Samples>> {
     let r = if r.is_empty() { Range::new(0, s.content_end()) } else { r };
     let r = bounded_to_track(s, t, r);
-    let audio = soundcraft_mix::render_clips(s, t, r);
-    soundcraft_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens).into_iter().map(|i| r.start + i as i64).collect()
+    let label = s.track(t).map_or("", |x| x.name.as_str());
+    let audio = super::render_track_checked(s, t, r, label, soundcraft_mix::render_clips)?;
+    Ok(soundcraft_dsp::offline::detect_transients(&audio, s.sample_rate.as_f64() as f32, sens).into_iter().map(|i| r.start + i as i64).collect())
 }
 
 /// What Strip Silence does with the clips inside the selection once it has found the silence.
@@ -246,7 +248,8 @@ fn non_silent(
                 return Err(EngineError::Disabled("edit.strip_silence_preview".into(), "the scan was stopped".into()));
             }
             let end = at.saturating_add(window).min(x.end);
-            scan.push(&soundcraft_mix::render_clips(s, t, Range::new(at, end)));
+            // An unreadable streamed source would scan as silence and have its audio stripped.
+            scan.push(&super::render_track_checked(s, t, Range::new(at, end), &tr.name, soundcraft_mix::render_clips)?);
             at = end;
         }
     }

@@ -698,10 +698,11 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.separate_at_transients", p)?;
     let r = range_param(e, "edit.separate_at_transients", p)?;
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
+    // Every track is analysed before any is cut, so a refused read leaves the session as it was.
+    let hits = tracks.iter().map(|t| crate::io::transients_in(e.session(), *t, r, sens)).collect::<Result<Vec<_>>>()?;
     let s = e.session_mut();
     let mut n = 0;
-    for t in &tracks {
-        let hits = crate::io::transients_in(s, *t, r, sens);
+    for (t, hits) in tracks.iter().zip(hits) {
         for at in hits {
             n += ops::separate_at(s, *t, at);
         }

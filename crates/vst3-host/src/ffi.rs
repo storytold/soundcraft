@@ -64,8 +64,10 @@ const MAX_BUSES: i32 = 64;
 const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
 pub(crate) const EVENT_CAP: usize = 1024;
-/// Most parameter queues per block (preallocated).
-pub(crate) const PARAM_QUEUE_CAP: usize = 1024;
+/// Most parameter queues per block (preallocated). Matches [`MAX_PARAMS`] so `requeue_all_values`
+/// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
+pub(crate) const PARAM_QUEUE_CAP: usize = MAX_PARAMS as usize;
+const _: () = assert!(PARAM_QUEUE_CAP >= MAX_PARAMS as usize);
 /// Largest plugin state we buffer (component or controller state).
 const MAX_STATE_BYTES: usize = 64 << 20;
 /// Most editor parameter edits buffered between two UI frames.
@@ -306,5 +308,19 @@ mod tests {
         assert_eq!(read_c16(&name), "SoundCraft");
         assert!(h.latency_changed.load(Ordering::Relaxed));
         assert_eq!(hex(&[0xAB; 16]), "AB".repeat(16));
+    }
+
+    #[test]
+    fn param_queue_cap_holds_max_params() {
+        let pc = ParamChanges::new(PARAM_QUEUE_CAP);
+        for id in 0..MAX_PARAMS as u32 {
+            pc.set(id, 0, f64::from(id) / f64::from(MAX_PARAMS));
+        }
+        // SAFETY: test calls through our own implementation.
+        unsafe {
+            assert_eq!(pc.getParameterCount(), MAX_PARAMS);
+            let last = pc.queues[(MAX_PARAMS - 1) as usize].as_com_ref::<sv::IParamValueQueue>().unwrap();
+            assert_eq!(last.getParameterId(), (MAX_PARAMS - 1) as u32);
+        }
     }
 }
