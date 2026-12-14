@@ -224,21 +224,22 @@ mod tests {
                 let packed = planar_to_rgba(&p, &m);
                 let pixels = packed.as_chunks::<4>().0;
                 // The old scaler's box for an 11×9 source and a 1×1 target steps by 3 in each direction.
+                let (rows, cols) = ([0, 3, 6], [0, 3, 6, 9]);
+                let samples = rows.len() * cols.len();
                 let mut channels = [0u32; 4];
-                for row in [0, 3, 6] {
-                    for col in [0, 3, 6, 9] {
+                for row in rows {
+                    for col in cols {
                         for (sum, byte) in channels.iter_mut().zip(pixels[row * p.width + col]) {
                             *sum += u32::from(byte);
                         }
                     }
                 }
-                let expected = channels.map(|sum| (sum / 12) as u8);
+                let expected = channels.map(|sum| (sum / samples as u32) as u8);
                 let before = rgb_conversions();
                 assert_eq!(scale_planar_to_rgba(&p, &m, 1, 1), expected);
+                // Sampling converts exactly the source pixels of the box above, no more.
                 let conversions = rgb_conversions() - before;
-                // Sampling converts some source pixels, fewer than the whole picture, and at most a 4×4 grid per output pixel.
-                assert!(conversions > 0 && conversions <= 16, "converted {conversions} samples for one output pixel");
-                assert!(conversions < p.width * p.height, "converted {conversions} of {} source pixels", p.width * p.height);
+                assert_eq!(conversions, samples, "converted {conversions} source pixels for a {samples}-pixel box");
                 assert_eq!(scale_rgba(&packed, p.width, p.height, 1, 1), expected);
             }
         }
