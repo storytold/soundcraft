@@ -662,6 +662,11 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
         bold(10.0),
         if countoff { t.mode_on_text } else { t.mode_off_text },
     );
+    // A double-click opens Click/Countoff Options; its second click still counts as a click, so
+    // the toggle runs twice and the count-off ends where it started.
+    if resp.double_clicked() {
+        let _ = app.dialogs.open_for_command(&app.engine, "setup.click_countoff");
+    }
     if resp.clicked() {
         let _ = app.run("options.countoff", json!({}));
     }
@@ -679,7 +684,12 @@ fn tempo_meter(app: &mut SoundApp, ui: &mut Ui) {
     tempo_value(app, ui, r.max.x - 8.0, r.min.y + 48.0, bpm);
     let clk = Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 40.0), vec2(18.0, 18.0));
     icons::draw(ui.painter(), clk, "click", if click { t.counter_text } else { t.text_dim });
-    if ui.interact(clk, ui.scope_id().with("click"), Sense::click()).on_hover_text(crate::localization::text("Click")).clicked() {
+    let clk_resp = ui.interact(clk, ui.scope_id().with("click"), Sense::click()).on_hover_text(crate::localization::text("Click"));
+    // Same double-click rule as Count Off above.
+    if clk_resp.double_clicked() {
+        let _ = app.dialogs.open_for_command(&app.engine, "setup.click_countoff");
+    }
+    if clk_resp.clicked() {
         let _ = app.run("options.click", json!({}));
     }
 }

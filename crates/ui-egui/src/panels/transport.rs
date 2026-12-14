@@ -89,7 +89,14 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                         ("Loop Rec", loop_rec, "options.loop_record"),
                         ("Pre/Post", prepost, "options.pre_post_roll"),
                     ] {
-                        if ui.selectable_label(on, crate::localization::text(label)).clicked() {
+                        let resp = ui.selectable_label(on, crate::localization::text(label));
+                        // Double-clicking Click or Count Off opens Click/Countoff Options; the
+                        // second click still counts, so the toggle runs twice and the flag ends
+                        // where it started.
+                        if resp.double_clicked() && matches!(cmd, "options.click" | "options.countoff") {
+                            let _ = app.dialogs.open_for_command(&app.engine, "setup.click_countoff");
+                        }
+                        if resp.clicked() {
                             let _ = app.run(cmd, json!({}));
                         }
                     }
