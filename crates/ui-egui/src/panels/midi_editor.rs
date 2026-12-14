@@ -428,6 +428,13 @@ fn shared_delta(notes: &[soundcraft_midi::Note], selected: &[usize], dx: i64) ->
     selected.iter().filter_map(|&i| notes.get(i)).map(|n| n.start).min().map_or(dx, |earliest| dx.max(earliest.saturating_neg().min(0)))
 }
 
+/// Whether a drag of the selection by `dx` ticks and `dy` semitones moves any note once it is held
+/// back at tick 0 and at the pitch range's edges, as the engine holds it.
+fn moves_any(notes: &[soundcraft_midi::Note], selected: &[usize], dx: i64, dy: i64) -> bool {
+    shared_delta(notes, selected, dx) != 0
+        || selected.iter().filter_map(|&i| notes.get(i)).any(|n| (i64::from(n.pitch) + dy).clamp(0, 127) != i64::from(n.pitch))
+}
+
 /// Pointer interaction on the roll: note and band selection, drags and clicks.
 fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, pencil: bool) {
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
@@ -503,14 +510,17 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
                     };
                 }
             }
-        } else if ui.input(|i| i.modifiers.alt) && (d.dx_ticks != 0 || d.dy_semi != 0) {
+        } else if ui.input(|i| i.modifiers.alt) {
             // Alt as it is on release decides: the frame that ends a drag is not a dragged frame.
-            let copied = app.run(
-                "midi.notes_move",
-                json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "copy": true}),
-            );
-            // The copies become the selection, at their indices after the engine's re-sort.
-            app.midi.selected = copied.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
+            // A copy drag that moves nothing sends no command, so no empty undo step.
+            if moves_any(&sequence.notes, &app.midi.selected, d.dx_ticks, d.dy_semi) {
+                let copied = app.run(
+                    "midi.notes_move",
+                    json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi, "copy": true}),
+                );
+                // The copies become the selection, at their indices after the engine's re-sort.
+                app.midi.selected = copied.ok().and_then(|v| serde_json::from_value(v["indices"].clone()).ok()).unwrap_or_default();
+            }
         } else if d.dx_ticks != 0 || d.dy_semi != 0 {
             let _ = app.run("midi.notes_move", json!({"clip": cid.0, "indices": app.midi.selected, "ticks": d.dx_ticks, "semitones": d.dy_semi}));
             app.midi.selected.clear();
@@ -730,6 +740,16 @@ mod tests {
         let dx = shared_delta(&notes, &[1, 2], -960);
         assert!(dx < 0 && 480 + dx == 0, "held back so the earliest selected note stops at 0: {dx}");
         assert_eq!(shared_delta(&notes, &[1], 240), 240, "a move right is never held back");
+    }
+
+    #[test]
+    fn a_drag_held_back_at_the_edges_moves_nothing() {
+        let note = |pitch, start| soundcraft_midi::Note { pitch, velocity: 100, release_velocity: 64, channel: 0, start, length: 240 };
+        let notes = [note(60, 0), note(127, 480)];
+        assert!(!moves_any(&notes, &[0], -480, 0), "held at tick 0");
+        assert!(!moves_any(&notes, &[1], 0, 3), "held at the top pitch");
+        assert!(moves_any(&notes, &[0, 1], 0, 3), "one note still moves up");
+        assert!(moves_any(&notes, &[1], 0, -1));
     }
 
     #[test]
