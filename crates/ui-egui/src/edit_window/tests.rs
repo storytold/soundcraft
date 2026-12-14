@@ -815,6 +815,17 @@ fn trim_cursor_distinguishes_full_source_edges_from_trimmed_edges() {
     engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
     let mut h = harness_with(engine);
 
+    // Check the overlay before egui drains the layer at the end of the frame.
+    h.ctx.on_end_pass(
+        "trim direction",
+        std::sync::Arc::new(|ui| {
+            let layer = egui::LayerId::new(egui::Order::Tooltip, egui::Id::unique("trim_direction"));
+            let drawn = ui.ctx().graphics(|g| g.get(layer).is_some_and(|shapes| !shapes.is_empty()));
+            let one_way = ui.ctx().output(|o| matches!(o.cursor_icon, CursorIcon::ResizeEast | CursorIcon::ResizeWest));
+            assert_eq!(drawn, cfg!(target_os = "windows") && one_way);
+        }),
+    );
+
     let cursors = |h: &mut Harness<SoundApp>| {
         let s = h.state().engine.session();
         let tl = timeline(h);
@@ -829,6 +840,19 @@ fn trim_cursor_distinguishes_full_source_edges_from_trimmed_edges() {
         })
     };
     assert_eq!(cursors(&mut h), [CursorIcon::ResizeEast, CursorIcon::ResizeWest]);
+
+    // The explicit Trim tool uses the nearer edge even outside the six-point hit areas.
+    let lane = row(&h, 0);
+    let y = lane.min.y + lane.height() * 0.75;
+    for (x, cursor, label) in [
+        (clip_x(&h, 48000) + 20.0, CursorIcon::ResizeEast, "Trim the start to the right only"),
+        (clip_x(&h, 144000) - 20.0, CursorIcon::ResizeWest, "Trim the end to the left only"),
+    ] {
+        h.hover_at(pos2(x, y));
+        h.step();
+        assert_eq!(h.output().platform_output.cursor_icon, cursor);
+        assert!(h.query_by_label(label).is_some());
+    }
 
     // On a six-point-wide clip the two edge hit areas overlap.
     h.state_mut().engine.session_mut().edit.zoom.samples_per_px = 16_000.0;

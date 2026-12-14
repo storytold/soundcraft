@@ -212,7 +212,7 @@ fn trim_feedback(inp: &LaneInput<'_>, hits: &LaneHits<'_>) -> Option<(egui::Curs
     use egui::CursorIcon;
 
     let clip = hits.hit.as_ref()?;
-    let at_start = near_edge(inp, clip)?;
+    let at_start = trim_at_start(inp, clip);
     let (start, end) = ops::trim_extension_bounds(inp.s, clip.id, inp.s.edit.edit_mode == EditMode::Shuffle)?;
     Some(match at_start {
         true if clip.start == start => (CursorIcon::ResizeEast, "Trim the start to the right only"),
