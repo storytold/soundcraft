@@ -971,6 +971,16 @@ impl CleanQDsp {
         self.bands.get(slot).map_or(0.0, |b| band_mag_db(b, w))
     }
 
+    /// One channel (`mono`) or two: a band placed on one side decodes anew when it changes.
+    pub fn set_mono(&mut self, mono: bool) {
+        if mono != self.mono {
+            self.mono = mono;
+            for b in &mut self.bands {
+                b.dirty = true;
+            }
+        }
+    }
+
     /// The live transport reset: clears all audio state (every band's filter and detector lines,
     /// envelopes, the solo filter) and seeds every glide at its current target, so nothing
     /// re-glides from defaults and two resets of the same settings render alike. The knob values
@@ -1054,14 +1064,7 @@ impl CleanQDsp {
         let Some((first, rest)) = pair.split_first_mut() else { return };
         let ch_l: &mut [f32] = first.as_mut_slice();
         let mut ch_r: Option<&mut [f32]> = rest.first_mut().map(Vec::as_mut_slice);
-        let mono = ch_r.is_none();
-        if mono != self.mono {
-            // A band placed on one side decodes anew for the new channel count.
-            self.mono = mono;
-            for b in &mut self.bands {
-                b.dirty = true;
-            }
-        }
+        self.set_mono(ch_r.is_none());
 
         for i in 0..n {
             self.ctl_counter += 1;

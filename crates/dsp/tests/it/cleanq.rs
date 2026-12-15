@@ -239,6 +239,21 @@ fn soloing_a_band_before_it_is_switched_on_still_plays_its_region() {
     assert!(low < -10.0, "100 Hz, outside the soloed band, plays at {low} dB");
 }
 
+/// A new insert plays its settings from its first sample, as one that has already played does
+/// after a reset: its first block doesn't pass through at the defaults until the first control tick.
+#[test]
+fn a_new_insert_plays_its_settings_from_the_first_sample() {
+    for channels in [1, 2] {
+        let mut p = create("cleanq").unwrap();
+        p.prepare(SR, 512, channels);
+        assert!(p.set_param("output_gain", 12.0));
+        let mut io: Vec<Vec<f32>> = (0..channels).map(|_| vec![0.25; 64]).collect();
+        p.process(&mut io, 64);
+        let first = db(io[0][0] / 0.25);
+        assert!(first > 11.0, "{channels} channel(s): the first sample is at {first} dB");
+    }
+}
+
 /// On a mono track the one channel is both sides: a band placed Left or Right acts on it, and
 /// soloing it plays its region instead of silence.
 #[test]

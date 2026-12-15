@@ -351,8 +351,15 @@ impl Plugin for CleanQ {
         if nc == 0 {
             return;
         }
-        self.processed = true;
-        self.push_params();
+        if self.processed {
+            self.push_params();
+        } else {
+            // The first block starts from the settings, not from the defaults gliding to them
+            // after the first control tick: as a reset does on an insert that has played.
+            self.processed = true;
+            self.dsp.set_mono(nc == 1);
+            self.live();
+        }
         flush_non_finite(io, nc, frames);
         self.dsp.process(io, nc, frames);
         if flush_non_finite(io, nc, frames) {
