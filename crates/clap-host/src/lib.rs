@@ -21,9 +21,11 @@
 //! [`Plugin::load_state`] as an opaque blob. Plugin editors (`clap.gui`) open as the plugin's own
 //! floating window ([`Plugin::open_editor`], or [`Plugin::editor`] for a handle usable on the main
 //! thread while the instance processes on the audio thread). Plugins that offer only an embedded
-//! editor get a host window of SoundCraft's on Windows (resized on `request_resize`, closed by
-//! its title bar); elsewhere they are not hosted yet, and SoundCraft's generic parameter editor
-//! still works for them.
+//! editor get a host window of SoundCraft's on Windows and on X11 (Linux, BSDs; resized on
+//! `request_resize`, closed by its title bar); on macOS they are not hosted yet, and SoundCraft's
+//! generic parameter editor still works for them. On X11 the host also offers
+//! `clap.timer-support` and `clap.posix-fd-support`, serviced by the editor's `idle`, since X11
+//! editors have no event loop of their own.
 //! Parameter changes made in the plugin's GUI arrive as output events while the plugin processes
 //! and are reported by the editor's `idle`.
 
@@ -34,6 +36,8 @@ pub mod scan;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod isolated;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
@@ -54,7 +58,7 @@ pub fn parse_id(id: &str) -> Option<&str> {
 }
 
 /// One plugin found by a scan.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClapDescriptor {
     /// SoundCraft id: `clap:<plugin_id>`.
     pub id: String,
@@ -88,7 +92,7 @@ pub enum ClapError {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, registry};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanState, registry};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         registry::cached()
@@ -98,6 +102,9 @@ mod api {
     }
     pub fn rescan() -> Vec<ClapDescriptor> {
         registry::rescan()
+    }
+    pub fn scan_in_background() -> ScanState {
+        registry::scan_in_background()
     }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
@@ -118,7 +125,7 @@ mod api {
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanState};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
@@ -128,6 +135,9 @@ mod api {
     }
     pub fn rescan() -> Vec<ClapDescriptor> {
         Vec::new()
+    }
+    pub fn scan_in_background() -> ScanState {
+        ScanState::Ready(Vec::new())
     }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
@@ -156,6 +166,22 @@ pub fn scan() -> Vec<ClapDescriptor> {
 /// Forgets the cached scan (and remembered failures) and scans again.
 pub fn rescan() -> Vec<ClapDescriptor> {
     api::rescan()
+}
+
+/// Where [`scan_in_background`] got to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanState {
+    /// The scan is done: every plugin found.
+    Ready(Vec<ClapDescriptor>),
+    /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
+    Scanning { done: usize, total: usize },
+}
+
+/// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting
+/// on a plugin. With helper processes ([`isolated::enable`]) the first call starts the scan on a
+/// background thread; without them it scans here, like [`scan`].
+pub fn scan_in_background() -> ScanState {
+    api::scan_in_background()
 }
 
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many

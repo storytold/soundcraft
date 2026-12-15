@@ -5,6 +5,7 @@
 //! The engine owns the [`Session`] behind an `Arc` (copy-on-write), so undo snapshots are cheap.
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
+pub mod aaf;
 pub mod autosave;
 pub mod catalog;
 pub mod catalog_more;
@@ -17,6 +18,9 @@ pub mod feature_names;
 pub mod file_access;
 pub mod inspect;
 pub mod io;
+#[cfg(any(unix, windows))]
+pub use io::managed;
+pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
@@ -41,6 +45,15 @@ const MAX_JOURNAL_ENTRY_BYTES: usize = 64 * 1024; // 64 KiB
 /// plugin that has been used can crash when its module exit only runs from an exit handler.
 pub fn shutdown_plugin_hosts() {
     soundcraft_vst3_host::shutdown();
+}
+
+/// The number a new memory location gets: one past the highest, or the lowest free one when that
+/// is taken (the highest is `u32::MAX`), so no two locations share a number.
+pub fn free_marker_number(s: &Session) -> u32 {
+    let used = |n: u32| s.markers.iter().any(|m| m.number == n);
+    let next = s.markers.iter().map(|m| m.number).max().unwrap_or(0).checked_add(1).filter(|n| !used(*n));
+    // A session cannot hold u32::MAX locations, so a free number exists.
+    next.or_else(|| (1..=u32::MAX).find(|n| !used(*n))).unwrap_or(1)
 }
 
 /// A new [`soundcraft_model::AutoName::id`] for a scheme in `s`: a hash of a counter, never 0 and
@@ -111,6 +124,9 @@ pub struct TransportStatus {
 pub struct Clipboard {
     pub length: Samples,
     pub tracks: Vec<Vec<Clip>>,
+    /// Visible duration at copy time. An ordinary paste keeps the underlying clip's trim handles,
+    /// whereas merging materializes only its selected MIDI events, even after a tempo change.
+    pub midi_tick_lengths: std::collections::BTreeMap<soundcraft_model::ClipId, i64>,
     pub automation: Vec<Vec<soundcraft_model::AutomationLane>>,
     /// Copy Special › Clip Gain: per track, (offset from the copied range start, dB) breakpoints.
     pub clip_gain: Vec<Vec<(Samples, f32)>>,
@@ -129,6 +145,19 @@ pub struct Clipboard {
 }
 
 impl Clipboard {
+    /// Store one track of range-relative clips and capture the source tempo before a paste.
+    pub(crate) fn push_clips(&mut self, session: &Session, range_start: Samples, clips: Vec<Clip>) {
+        for clip in &clips {
+            if matches!(clip.content, soundcraft_model::ClipContent::Midi { .. }) {
+                let start = range_start.saturating_add(clip.start);
+                let end = start.saturating_add(clip.length);
+                let ticks = |at| session.tempo.samples_to_ticks(at, session.sample_rate);
+                self.midi_tick_lengths.insert(clip.id, ticks(end).saturating_sub(ticks(start)));
+            }
+        }
+        self.tracks.push(clips);
+    }
+
     /// An empty clipboard for material copied from `range`.
     pub fn of_range(s: &Session, range: soundcraft_time::Range) -> Clipboard {
         let line = s.grid_line_at_or_before(range.start);
@@ -180,6 +209,16 @@ const MAX_OFFERED_IMPORTS: usize = 4;
 
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
+    /// This computer's Media Folders, from its preferences.
+    #[cfg(any(unix, windows))]
+    pub media_catalog: managed::Settings,
+    /// The file that keeps what the last search of the Media Folders found. Without one (the CLI),
+    /// they are searched whenever they are needed.
+    #[cfg(any(unix, windows))]
+    pub catalog_index: Option<std::path::PathBuf>,
+    /// The host searches for missing recordings in the background after opening a session.
+    #[cfg(any(unix, windows))]
+    pub defer_catalog: bool,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -210,19 +249,38 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
+    #[cfg(any(unix, windows))]
+    refreshed: Option<managed::Refreshed>,
 }
 
 impl Default for Engine {
     fn default() -> Self {
-        Engine::new(Session::default())
+        let mut s = Session::default();
+        new_session_view(&mut s);
+        Engine::new(s)
     }
 }
 
+/// View settings a new session starts with on top of the session format's defaults: Clip Gain
+/// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
+/// keeps the flags it was saved with, so this is only for sessions made here, never ones opened.
+pub fn new_session_view(s: &mut Session) {
+    s.edit.set_flag("view.clip.gain_info", true);
+}
+
 impl Engine {
-    pub fn new(session: Session) -> Self {
+    pub fn new(mut session: Session) -> Self {
         install_panic_hook();
+        no_input::upgrade_legacy_inputs(&mut session);
         let doc = Arc::new(session);
         Engine {
+            #[cfg(any(unix, windows))]
+            media_catalog: Default::default(),
+            #[cfg(any(unix, windows))]
+            catalog_index: None,
+            #[cfg(any(unix, windows))]
+            defer_catalog: false,
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
@@ -241,6 +299,8 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
+            #[cfg(any(unix, windows))]
+            refreshed: None,
         }
     }
 
@@ -248,10 +308,22 @@ impl Engine {
     /// of the same file at the session's rate places it instead of reading the file again. The
     /// command still checks the path may be read. Only the few newest are kept.
     pub fn offer_import(&mut self, d: io::DecodedImport) {
-        self.imports.retain(|x| x.key != d.key);
+        self.imports.retain(|x| x.key != d.key || x.link.is_some() != d.link.is_some());
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
+    }
+
+    /// Hands over a search of the Media Folders run off the UI thread: the next `media.refresh`
+    /// applies it instead of searching again.
+    #[cfg(any(unix, windows))]
+    pub fn offer_refresh(&mut self, found: managed::Refreshed) {
+        self.refreshed = Some(found);
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn take_refresh(&mut self) -> Option<managed::Refreshed> {
+        self.refreshed.take()
     }
 
     /// Drops audio offered for imports that never ran (the command failed or was not sent).
@@ -259,11 +331,12 @@ impl Engine {
         self.imports.clear();
     }
 
-    /// The offered audio of the file at `path`, if it was decoded for the session's current rate.
-    pub(crate) fn take_import(&mut self, path: &std::path::Path) -> Option<io::DecodedImport> {
+    /// The offered audio of the file at `path`, if it was decoded for the session's current rate
+    /// and the same use (a copy in the session, or a `link`).
+    pub(crate) fn take_import(&mut self, path: &std::path::Path, link: bool) -> Option<io::DecodedImport> {
         let key = io::file_key(path);
         let rate = self.session().sample_rate.hz();
-        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate)?;
+        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate && d.link.is_some() == link)?;
         Some(self.imports.remove(i))
     }
 
@@ -289,14 +362,43 @@ impl Engine {
         Arc::make_mut(&mut self.doc)
     }
 
+    /// Changes what media is online, in the session and in every version of it Undo, Redo and the
+    /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
+    /// lose it again.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn update_media(&mut self, waiting: impl Fn(&Session) -> bool, mut change: impl FnMut(&mut Session)) {
+        let mut update = |doc: &mut Arc<Session>| {
+            if !waiting(doc) {
+                return false;
+            }
+            change(Arc::make_mut(doc));
+            true
+        };
+        let clean = Arc::ptr_eq(&self.saved, &self.doc);
+        for entry in self.undo.iter_mut().chain(&mut self.redo) {
+            update(&mut entry.doc);
+        }
+        let changed = update(&mut self.doc);
+        if clean {
+            self.saved = Arc::clone(&self.doc);
+        } else {
+            update(&mut self.saved);
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Like `session_mut`, for `edit.zoom` only and without bumping `revision`.
     pub fn zoom_mut(&mut self) -> &mut ZoomState {
         self.dirty = true;
         &mut Arc::make_mut(&mut self.doc).edit.zoom
     }
 
-    /// Replace the whole document (open / new); clears history.
-    pub fn replace_session(&mut self, s: Session) {
+    /// Replace the whole document (open / new); clears history. A session saved before "no
+    /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]).
+    pub fn replace_session(&mut self, mut s: Session) {
+        no_input::upgrade_legacy_inputs(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
