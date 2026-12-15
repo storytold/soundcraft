@@ -137,6 +137,11 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     refused(&mut srv, "mix.sampler_load", json!({"track": "Pads", "path": s(f.outside.join("secret.wav"))}), "outside the read root");
     // The open session is exactly as it was: nothing was imported or opened.
     assert_eq!(inspect(&mut srv), before);
+    // The Convolution Reverb's response is a file read like the others.
+    ok(&mut srv, "mix.insert", json!({"track": "Pads", "slot": 0, "plugin": "convolution_reverb"}));
+    let with_reverb = inspect(&mut srv);
+    refused(&mut srv, "mix.impulse_load", json!({"track": "Pads", "slot": 0, "path": s(f.outside.join("secret.wav"))}), "outside the read root");
+    assert_eq!(inspect(&mut srv), with_reverb);
     // The same commands work on files inside the root.
     ok(&mut srv, "file.import_audio", json!({"path": s(f.read.join("tone.wav"))}));
     ok(&mut srv, "file.import_midi", json!({"path": s(f.read.join("keys.mid"))}));
@@ -144,6 +149,7 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     ok(&mut srv, "file.import_session_data", json!({"path": s(f.read.join("song.scraft")), "tracks": ["Kick"]}));
     ok(&mut srv, "track.load_preset", json!({"path": s(f.read.join("bass.json")), "tracks": ["Bass"]}));
     ok(&mut srv, "mix.sampler_load", json!({"track": "Pads", "path": s(f.read.join("tone.wav"))}));
+    ok(&mut srv, "mix.impulse_load", json!({"track": "Pads", "slot": 0, "path": s(f.read.join("tone.wav"))}));
     // A missing movie inside the root is an ordinary error, not a refusal.
     let (failed, text) = run(&mut srv, "file.import_video", json!({"path": s(f.read.join("movie.mp4"))}));
     assert!(failed && !text.contains("read root"), "{text}");

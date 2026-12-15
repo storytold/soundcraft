@@ -198,4 +198,35 @@ mod tests {
         assert_eq!(e.session().sources.len(), sources, "no source was added by a refused load");
         std::fs::remove_dir_all(&d).unwrap();
     }
+
+    #[test]
+    fn a_session_saves_and_reopens_with_its_room_and_a_bounce_carries_it() {
+        let d = dir("save");
+        let (mut e, t) = clicked(&d);
+        let room = d.join("room.wav");
+        wav(&room, 48_000, vec![click(24_000, 12_000, 0.8)]);
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": room.to_string_lossy()})).unwrap();
+        e.execute("mix.insert_param", &json!({"track": t, "slot": 0, "param": "pre_delay", "value": 10.0})).unwrap();
+        let before = soundcraft_mix::render_range(e.session(), Range::new(0, 48_000), 512);
+        let path = d.join("film.scraft");
+        e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        // The session keeps its own copy: the file the response came from can go.
+        std::fs::remove_file(&room).unwrap();
+        let mut again = Engine::default();
+        again.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        let ins = again.session().tracks.last().unwrap().mixer.inserts[0].clone().unwrap();
+        assert_eq!(ins.plugin, "convolution_reverb");
+        assert_eq!(ins.sample.and_then(|id| again.session().source(id)).map(|s| s.name.as_str()), Some("room"));
+        let after = soundcraft_mix::render_range(again.session(), Range::new(0, 48_000), 512);
+        assert_eq!(loudest(&again, 1).0, 13_480, "the room, and the pre-delay of 10 ms");
+        let diff = before[0].iter().zip(&after[0]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+        assert!(diff < 1e-5, "same audio after reopening: {diff}");
+        // A bounce is the same sound, written to a file.
+        let mix = d.join("mix.wav");
+        again.execute("file.bounce_mix", &json!({"path": mix.to_string_lossy(), "bit_depth": "32f", "dither": false})).unwrap();
+        let (_, bounced) = craft_audio::decode(&std::fs::read(&mix).unwrap(), Some("wav")).unwrap();
+        let at = bounced.channels[0].iter().copied().enumerate().max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).unwrap().0;
+        assert_eq!(at, 13_480);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
 }

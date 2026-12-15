@@ -140,6 +140,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::sampler_window::sample_strip(app, ui, tid, &ins);
                 ui.add_space(4.0);
             }
+            if !instrument && ins.plugin == super::impulse_window::REVERB {
+                super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
+                ui.add_space(4.0);
+            }
             if info.id == "eq_7band" || info.id == "eq_1band" {
                 eq_curve(ui, info.id, &ins);
             }
