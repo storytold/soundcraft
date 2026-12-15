@@ -49,7 +49,7 @@ pub struct OpsState {
     pub split_result: String,
     /// A Select/Split Notes bound being typed whose text doesn't read as one: the field, its name
     /// and the text. Its number stays as it was, so the actions wait until the text reads, or
-    /// until the field gives it up and shows its number again.
+    /// until the field gives it up and shows its number again or stops being drawn.
     #[serde(skip)]
     pub split_unreadable: Option<(egui::Id, String, String)>,
 }
@@ -441,6 +441,12 @@ fn duration_text(t: &str) -> Option<f64> {
 /// selection, which picks the notes outside them. Both show it, as they share its state. Returns
 /// the first checkbox, so a caller can move the focus into the form.
 pub(crate) fn select_split_controls(ui: &mut egui::Ui, o: &mut OpsState) -> egui::Response {
+    // A field holds unreadable text only while it has the focus. One that stopped drawing, as the
+    // popup closed or the editor hid, lost the focus with it and no longer shows the text, so it
+    // can't keep the actions here off.
+    if o.split_unreadable.as_ref().is_some_and(|(id, ..)| !ui.memory(|m| m.has_focus(*id))) {
+        o.split_unreadable = None;
+    }
     let u = &mut o.split_unreadable;
     let pitch = BoundFormat { field: pitch_field, parse: pitch_text };
     let first = criterion(ui, &mut o.split_by_pitch, ["Pitch", "Pitch from", "Pitch to"], &mut o.split_pitch, &pitch, u);

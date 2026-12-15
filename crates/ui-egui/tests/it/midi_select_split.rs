@@ -257,6 +257,30 @@ fn an_unreadable_bound_keeps_the_actions_off() {
     assert!(!h.get_by_role_and_label(Role::Button, "Delete").accesskit_node().is_disabled(), "Delete is back");
 }
 
+/// Unreadable text in the Select… popup goes with its field: when the editor hides while the
+/// field holds it, the MIDI Operations form doesn't refuse over text no field shows.
+#[test]
+fn an_unreadable_bound_in_a_hidden_popup_keeps_nothing_off() {
+    let (mut h, _) = harness();
+    h.state_mut().ops.split_by_length = true;
+    h.get_by_role_and_label(Role::Button, "Select…").focus();
+    h.run_steps(2);
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    h.get_by_label("Duration to").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.get_by_label("Duration to").type_text("short");
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("can't read “short”").is_some(), "the popup refuses while its field holds the text");
+    h.state_mut().run("window.midi_back", json!({})).unwrap();
+    h.run_steps(3);
+    soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "event.select_split_notes", "Event > MIDI Operations > Select/Split Notes...");
+    h.run_steps(3);
+    assert!(h.query_by_label_contains("can't read").is_none(), "the form refuses over the hidden field's text");
+    assert!(!h.get_by_role_and_label(Role::Button, "Delete").accesskit_node().is_disabled(), "Delete is off");
+}
+
 /// While the Select… popup is open the roll shows its preview as the selection: Delete deletes
 /// neither the notes selected before it opened nor, with none selected, the clip.
 #[test]
