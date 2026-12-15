@@ -603,7 +603,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
                     let right = s.tempo.tick_to_samples(tick.saturating_add(1), sr);
                     let at = left.saturating_add(((right - left) as f64 * position.fract()).round() as i64);
                     let snap = s.edit.edit_mode.is_grid() || s.edit.flag(soundcraft_engine::edit::SNAP_TO_GRID);
-                    let at = if snap { s.snap_to_grid(at) } else { at }.clamp(clip.start, clip.end().saturating_sub(1).max(clip.start));
+                    let at = if snap { s.snap_to_grid(at) } else { at }.clamp(clip.start, clip.end().max(clip.start));
                     // Pin a track-selected target without changing the selected tracks or
                     // recording an intermediate selection for Restore Last Selection.
                     let mut clips: Vec<_> = s.edit.selected_clips.iter().map(|id| id.0).collect();

@@ -283,6 +283,45 @@ fn a_fractional_clip_click_and_its_cursor_share_the_same_position() {
 }
 
 #[test]
+fn a_snapped_roll_click_can_reach_the_clip_end() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("track.new", json!({"name":"Keys", "kind":"midi"})).unwrap();
+    let clip = ClipId(app.run("midi.new_clip", json!({"track":"Keys", "start":0, "end":48000})).unwrap()["clip"].as_u64().unwrap());
+    app.run("view.grid", json!({"value":"1/16"})).unwrap();
+    app.run("edit.select", json!({"tracks":["Keys"], "start":0})).unwrap();
+    let tracks = app.engine.session().edit.selected_tracks.clone();
+    let history = app.engine.undo_history().len();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..6 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let body = panel(&ctx);
+    let left = body.left() + 48.0;
+    let width = body.width() - 52.0;
+    for (mode, snap) in [("grid", false), ("slip", true)] {
+        app.run("edit.mode", json!({"mode":mode, "snap_to_grid":snap})).unwrap();
+        for (tick, expected_sample, expected_fraction) in [(970.0, 24000, 0.5), (1900.0, 48000, 1.0)] {
+            let point = pos2(left + width * tick / 1920.0, body.top() + 60.0);
+            frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
+            frame(&ctx, &mut app, vec![button(point, true)]);
+            frame(&ctx, &mut app, vec![button(point, false)]);
+            let sample = app.engine.session().edit.selection.start;
+            let cursor = drawn_midi_cursor(&ctx, &mut app, body).unwrap();
+            assert_eq!(sample, expected_sample, "{mode} click at tick {tick}");
+            assert!((cursor - (left + width * expected_fraction)).abs() < 0.02, "cursor shows the snapped position");
+            assert_eq!(midi_editor::target_clip(&app), Some(clip));
+            assert_eq!(app.engine.session().edit.selected_tracks, tracks);
+            assert_eq!(app.engine.undo_history().len(), history);
+        }
+        app.run("edit.restore_last_selection", json!({})).unwrap();
+        assert_eq!(app.engine.session().edit.selection.start, 24000);
+        assert_eq!(app.engine.session().edit.selected_tracks, tracks);
+    }
+}
+
+#[test]
 fn an_empty_roll_click_in_slip_mode_keeps_the_chosen_position() {
     use soundcraft_time::TICKS_PER_QUARTER;
 
