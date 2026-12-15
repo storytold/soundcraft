@@ -2,8 +2,20 @@ use super::args::{CmdSpec, EngineArgs, RunArgs, ScriptArgs};
 use super::error::{CliError, unicode};
 use super::output::print_json;
 use serde_json::{Value, json};
-use soundcraft_engine::Engine;
+use soundcraft_engine::{Engine, EngineError};
 use std::io::Write;
+
+/// Runs one command. A command of the desktop window (`window.plugin`, say) says it needs the
+/// open window, which runs it, rather than that it is unknown.
+fn execute(e: &mut Engine, id: &str, params: &Value) -> Result<Value, EngineError> {
+    if soundcraft_engine::cmd::needs_window(id) {
+        return Err(EngineError::Disabled(
+            id.to_owned(),
+            "it needs the open SoundCraft window: run it through `soundcraft-cli mcp` while SoundCraft is open".into(),
+        ));
+    }
+    e.execute(id, params)
+}
 
 /// One stderr line per media file a session refers to but could not load (the exit code is unchanged).
 pub(crate) fn warn_missing(err: &mut dyn Write, missing: &[String]) {
@@ -62,7 +74,7 @@ fn finish(e: &mut Engine, args: &EngineArgs, out: &mut dyn Write) -> Result<(), 
 pub(crate) fn run_cmds(args: &RunArgs, out: &mut dyn Write, err: &mut dyn Write) -> Result<(), CliError> {
     let mut e = load_engine(&args.engine, err)?;
     for CmdSpec { id, params } in &args.cmd {
-        match e.execute(id, params) {
+        match execute(&mut e, id, params) {
             Ok(v) => outln!(out, "{id}: {v}"),
             Err(source) => return Err(CliError::Command { id: id.clone(), source }),
         }
@@ -84,7 +96,7 @@ pub(crate) fn script(args: &ScriptArgs, out: &mut dyn Write, err: &mut dyn Write
         }
         let (id, p) = line.split_once(char::is_whitespace).unwrap_or((line, "{}"));
         let params = serde_json::from_str::<Value>(p.trim()).map_err(|source| CliError::ScriptJson { path: path.clone(), line: n + 1, source })?;
-        match e.execute(id, &params) {
+        match execute(&mut e, id, &params) {
             Ok(v) => outln!(out, "{id}: {v}"),
             Err(source) => {
                 let failure = CliError::ScriptLine { path: path.clone(), line: n + 1, id: id.to_owned(), source };
