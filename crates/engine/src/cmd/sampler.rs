@@ -257,6 +257,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A sample whose audio the session couldn't read (as when its file was gone at open) can't be
+    /// fingerprinted: the preset keeps its name and the save says it is incomplete, so a later
+    /// load names the sample to load again. A sampler with no sample saves as complete.
+    #[test]
+    fn a_preset_of_a_sample_without_audio_says_it_is_incomplete() {
+        let d = dir("preset-no-audio");
+        let wav = d.join("tone.wav");
+        tone_wav(&wav, 440.0, 48_000, 0.5, 1);
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let mut a = Engine::default();
+        for name in ["Seq", "Empty"] {
+            a.execute("track.new", &json!({"name": name, "kind": "midi"})).unwrap();
+        }
+        let id = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().id;
+        let (seq, empty) = (id(&a, "Seq"), id(&a, "Empty"));
+        a.execute("mix.sampler_load", &json!({"track": seq.0, "path": wav.to_string_lossy()})).unwrap();
+        a.execute("mix.instrument", &json!({"track": empty.0, "plugin": "sampler"})).unwrap();
+        let r = a.execute("track.save_preset", &json!({"path": preset, "track": empty.0})).unwrap();
+        assert!(r.get("incomplete_samples").is_none() && r.get("warning").is_none(), "a sampler with no sample is complete: {r}");
+        let src = a.session().track(seq).unwrap().instrument.as_ref().and_then(|i| i.sample).unwrap();
+        a.session_mut().pool.remove(src);
+        let r = a.execute("track.save_preset", &json!({"path": preset, "track": seq.0})).unwrap();
+        assert_eq!(r["incomplete_samples"], json!(["tone"]), "the save names the sample it couldn't keep: {r}");
+        assert!(r["warning"].is_string(), "{r}");
+        let mut b = Engine::default();
+        b.execute("track.new", &json!({"kind": "midi"})).unwrap();
+        let v = b.session().tracks.last().unwrap().id;
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [v.0]})).unwrap();
+        assert_eq!(r["missing_samples"], json!(["tone"]), "the load names the sample to load again: {r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     /// A saved session moves its sources to its own `Audio Files/` folder, under names it picks.
     /// A preset still finds its sample after that, and two sessions with different audio under the
     /// same file name don't stand in for each other.

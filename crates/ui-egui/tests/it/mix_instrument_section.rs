@@ -239,3 +239,40 @@ fn a_status_of_many_lines_keeps_the_mix_window_in_view() {
     assert!(keys.is_some_and(|r| r.max.y < text.min.y), "Keys' strip stays in view above it: {keys:?}");
     assert!(h.query_by(|n| n.value().is_some_and(|v| v == warning)).is_some(), "the live region has all of it");
 }
+
+/// A preset saved while its sampler's sample has no audio in this session says it is incomplete,
+/// in the status and its live region, rather than look like a whole save.
+#[test]
+fn saving_a_preset_without_its_samples_audio_says_so() {
+    use soundcraft_ui_egui::dialogs::Dialog;
+
+    let path = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("incomplete-sample-{}.json", std::process::id()));
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap();
+    let seq = engine.session().tracks.iter().find(|t| t.name == "Seq").unwrap().id;
+    engine.execute("mix.instrument", &json!({"track": seq.0, "plugin": "sampler"})).unwrap();
+    // A sample with no audio here, as when its file couldn't be read.
+    engine.session_mut().track_mut(seq).unwrap().instrument.as_mut().unwrap().sample = Some(soundcraft_model::SourceId(9_999));
+    engine.execute("edit.select", &json!({"tracks": [seq.0]})).unwrap();
+    let mut app = SoundApp::new(engine, None, Services::default());
+    app.run("window.mix", json!({})).unwrap();
+    assert!(app.dialogs.open_for_command(&app.engine, "track.save_preset"));
+    let Some(Dialog::PathPrompt { path: field, .. }) = app.dialogs.open.as_mut() else { panic!("Save Track Preset asks for a path") };
+    *field = path.to_string_lossy().into_owned();
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    h.get_by_label("OK").click();
+    h.run_steps(3);
+    let _ = std::fs::remove_file(&path);
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("no audio in this session"), "the save says it is incomplete: {status:?}");
+}
