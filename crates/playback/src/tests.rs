@@ -829,6 +829,35 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.05), "and metered");
 }
 
+/// With Options > Monitor Input on Record-Enabled Tracks on, a stopped engine keeps rendering for
+/// an armed track alone, so its input is heard and metered without the input-monitor switch.
+#[test]
+fn the_armed_input_option_keeps_a_stopped_armed_track_heard() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    let ring = record::InputRing::new(1, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    let mut out = vec![0.0f32; 4096];
+    ring.push(&[0.5; 4096]);
+    st.fill(&mut out, 2);
+    assert!(!shared.playing.load(Ordering::Relaxed));
+    assert!(out.iter().any(|x| x.abs() > 0.1), "armed, option on: the input is heard");
+    assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
+}
+
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.
 fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>, soundcraft_model::Session, TrackId) {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

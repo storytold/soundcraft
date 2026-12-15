@@ -822,8 +822,11 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
-        // Record-enable alone does not make the input heard (#42): only the input-monitor switch.
-        let audio_monitoring = self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor);
+        // Record-enable alone does not make the input heard (#42): only the input-monitor switch,
+        // or Options > Monitor Input on Record-Enabled Tracks.
+        let armed_heard = soundcraft_mix::monitors_armed_input(&self.session);
+        let audio_monitoring =
+            self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard));
         if !self.playing && !audio_monitoring {
             // Nothing reads the monitor input now; keep it from piling up into latency.
             if let Some(ring) = &self.input {

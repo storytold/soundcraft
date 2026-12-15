@@ -81,7 +81,7 @@ mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
-pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
+pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input};
 pub use meter::StripMeter;
 use midi::sync_sample;
 pub use offline::{
@@ -167,8 +167,8 @@ pub struct MixEngine {
     pub midi_lost: u64,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
-    /// Recording: plug-ins see a recording transport. Only input-monitored tracks hear their input;
-    /// record-armed tracks are not monitored automatically.
+    /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
+    /// record-armed tracks do too only with Options > Monitor Input on Record-Enabled Tracks.
     pub recording: bool,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.

@@ -1237,6 +1237,31 @@ fn record_arm_alone_does_not_monitor_input() {
     assert!((out[0][100] - 0.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "recording, monitored: {}", out[0][100]);
 }
 
+/// With Options > Monitor Input on Record-Enabled Tracks on, record-enable alone makes the input
+/// heard while stopped and while recording, as it did before #42; playing back still plays the clips.
+#[test]
+fn the_armed_input_option_monitors_record_enabled_tracks() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512]];
+    let mut out = vec![vec![0.0; 512]; 2];
+    let input = 0.25 * std::f32::consts::FRAC_1_SQRT_2;
+    let clip = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    eng.monitor_only = true;
+    eng.render(&s, 0, 512, &mut out);
+    assert!((out[0][100] - input).abs() < 1e-3, "stopped, armed: {}", out[0][100]);
+    eng.monitor_only = false;
+    eng.recording = true;
+    eng.render(&s, 0, 512, &mut out);
+    assert!((out[0][100] - input).abs() < 1e-3, "recording, armed: {}", out[0][100]);
+    eng.recording = false;
+    eng.render(&s, 512, 512, &mut out);
+    assert!((out[0][100] - clip).abs() < 1e-3, "playback, armed: {}", out[0][100]);
+}
+
 /// A track whose input is "no input" (`Route::None`) hears nothing, not hardware input 1.
 #[test]
 fn a_track_with_no_input_monitors_nothing() {

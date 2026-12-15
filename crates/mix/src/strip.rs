@@ -531,7 +531,11 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
-        TrackKind::Audio if !live.input.is_empty() && t.mixer.input_monitor => {
+        // Record-enable alone is heard only with Options > Monitor Input on Record-Enabled Tracks (#42).
+        TrackKind::Audio
+            if !live.input.is_empty()
+                && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s))) =>
+        {
             monitor_input(t, strip, live, frames);
         }
         TrackKind::Audio if live.monitor_only => {}
