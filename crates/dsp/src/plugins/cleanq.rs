@@ -1,6 +1,7 @@
 //! CleanQ: a 24-band dynamic parametric EQ.
 //!
-//! Author @s0lidr0ck; ported from s0lidr0ck/FreeDAWm at fbe3471 (`crates/dsp/src/plugins/fs/cleanq/`),
+//! Author @s0lidr0ck. CleanQ is their own work: they wrote it in their own repository and bring it
+//! here from there (s0lidr0ck/FreeDAWm at fbe3471, `crates/dsp/src/plugins/fs/cleanq/`), under
 //! Apache-2.0 OR MIT.
 //!
 //! Each band is a bell, low or high shelf, low or high cut (6 to 96 dB/oct), notch or band pass,
@@ -64,7 +65,7 @@ const SOLO_CHOICES: [&str; 25] = [
 
 /// The table: the globals, then bands 1..24 × ten fields. Frequency, Q and the times use log
 /// tapers over exactly the ranges the engine's knob maps cover, so a control moves the sound as
-/// the original's knobs do.
+/// the knobs of CleanQ's FreeDAWm version do.
 macro_rules! cleanq_params {
     ($( ($tag:literal, $num:literal) ),* $(,)?) => {
         [

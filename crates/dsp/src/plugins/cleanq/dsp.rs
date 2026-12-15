@@ -1,7 +1,8 @@
 //! The CleanQ engine: a 24-band dynamic parametric EQ.
 //!
-//! Author @s0lidr0ck; ported from s0lidr0ck/FreeDAWm at fbe3471 (`crates/dsp/src/plugins/fs/cleanq/
-//! clean_q_dsp.rs`), Apache-2.0 OR MIT.
+//! Author @s0lidr0ck. CleanQ is their own work: they wrote it in their own repository and bring it
+//! here from there (s0lidr0ck/FreeDAWm at fbe3471, `crates/dsp/src/plugins/fs/cleanq/
+//! clean_q_dsp.rs`), under Apache-2.0 OR MIT.
 //!
 //! - 24 band slots, zero latency (IIR only, no lookahead, no FIR)
 //! - 7 types: Bell, Low Shelf, High Shelf, Low Cut, High Cut, Notch, Band Pass
@@ -10,11 +11,11 @@
 //! - per-band dynamic EQ on Bell and the two shelves: own detector band-pass, threshold and range
 //! - solo (hear one band's region), phase invert, output trim, auto-gain compensation
 //!
-//! The packing: the engine keeps the original's compact layout of 127 values, five fields packed
+//! The packing: the engine keeps the FreeDAWm version's compact layout of 127 values, five fields packed
 //! into each band's `mode` value as a base-N integer and threshold + range into `dyn`. The plugin
 //! wrapper packs its unpacked parameters before they get here (`pack_for_dsp` in `cleanq.rs`).
 //!
-//! Notes on the arithmetic (kept as the original has it):
+//! Notes on the arithmetic (kept as the FreeDAWm version has it):
 //! - Everything runs in `f64`; the knob values are `f32`.
 //! - `(v * 1679.0f32 + 0.5f32) as i32`: float maths, then a truncating cast that saturates for
 //!   out-of-range values; the wrapper clamps every value into its range first anyway.
