@@ -1,7 +1,9 @@
 //! Dragging a used send by its letter onto another send slot, on its own track or another, moves
 //! it there with its bus, level, pan, pre/post, mute and automation (`mix.send_transfer`),
 //! replacing what that slot held, as one undo step; Alt (Option on macOS) held at the drop copies
-//! it instead. Escape cancels a drag. A drop the engine refuses (one that would feed a track back
+//! it instead. Escape cancels a drag, and so does a change under it (an Undo, another session
+//! opened): the drop then moves nothing. A drag takes the primary button only, and only its
+//! release drops. A drop the engine refuses (one that would feed a track back
 //! into itself) changes nothing and says why in a notice under the slot, which a screen reader
 //! announces, and on the status line. Without a pointer, the send's menu has the same moves
 //! (`Move to` and `Copy to`).
@@ -15,8 +17,11 @@ use egui::{Rect, Response, StrokeKind};
 pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, handle: &Response, r: Rect, here: SendDrag, used: bool) {
     let mods = ui.input(|i| i.modifiers);
     if used && !mods.command && !mods.shift {
-        handle.dnd_set_drag_payload(here);
-        if handle.dragged() {
+        if handle.drag_started_by(egui::PointerButton::Primary) {
+            handle.dnd_set_drag_payload(here);
+            app.drag_origin = Some((app.doc_epoch, picked_up(app, here)));
+        }
+        if handle.dragged_by(egui::PointerButton::Primary) {
             ui.ctx().set_cursor_icon(if mods.alt { egui::CursorIcon::Copy } else { egui::CursorIcon::Grabbing });
         }
     }
@@ -28,13 +33,21 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, handle: &Response, r: R
         return;
     }
     ui.painter().rect_stroke(r, 1.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
-    if ui.input(|i| i.pointer.any_released()) {
+    if ui.input(|i| i.pointer.primary_released()) {
         egui::DragAndDrop::clear_payload(ui.ctx());
-        if let Err(e) = drop_send(app, from, here, mods.alt) {
+        let unchanged = app.drag_origin.take() == Some((app.doc_epoch, picked_up(app, from)));
+        let done = if unchanged { drop_send(app, from, here, mods.alt) } else { Err(super::insert_drag::changed_under_drag(app)) };
+        if let Err(e) = done {
             super::drop_notice::refuse(ui, notice_at(here), super::drop_notice::reason(&e));
         }
         ui.ctx().request_repaint();
     }
+}
+
+/// What `slot` holds, as it was when a drag picked it up.
+fn picked_up(app: &SoundApp, slot: SendDrag) -> String {
+    let send = app.engine.session().track(slot.track).and_then(|t| t.mixer.sends.get(slot.slot).cloned().flatten());
+    serde_json::to_string(&send).unwrap_or_default()
 }
 
 /// Moves (or copies) the send `from` onto `to`, replacing what `to` holds, as one undo step. The
@@ -82,23 +95,27 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, s
                     (t.id, t.name.clone(), t.mixer.sends.iter().map(|x| x.as_ref().map(|x| super::routing::route_name(app, &x.target))).collect())
                 })
                 .collect();
-            for (t, name, slots) in &tracks {
-                ui.menu_button(name.as_str(), |ui| {
-                    for (k, used) in slots.iter().enumerate().filter(|(k, _)| (*t, *k) != (id, slot)) {
-                        let text = match used {
-                            Some(bus) => crate::localized_format!("Send {letter}: {bus}", letter = letter(k), bus = bus),
-                            None => crate::localized_format!("Send {letter}", letter = letter(k)),
-                        };
-                        if ui.button(text).clicked() {
-                            let to = SendDrag { track: *t, slot: k };
-                            if let Err(e) = drop_send(app, from, to, copy) {
-                                super::drop_notice::refuse(ui, notice_at(to), super::drop_notice::reason(&e));
+            super::scrolled_menu(ui, |ui| {
+                for (t, name, slots) in &tracks {
+                    ui.menu_button(name.as_str(), |ui| {
+                        for (k, used) in slots.iter().enumerate().filter(|(k, _)| (*t, *k) != (id, slot)) {
+                            let text = match used {
+                                Some(bus) => crate::localized_format!("Send {letter}: {bus}", letter = letter(k), bus = bus),
+                                None => crate::localized_format!("Send {letter}", letter = letter(k)),
+                            };
+                            if ui.button(text).clicked() {
+                                let to = SendDrag { track: *t, slot: k };
+                                // The refusal shows under the send whose menu this is: the slot moved
+                                // to may be in a section the Mix window hides.
+                                if let Err(e) = drop_send(app, from, to, copy) {
+                                    super::drop_notice::refuse(ui, notice_at(from), super::drop_notice::reason(&e));
+                                }
+                                ui.close();
                             }
-                            ui.close();
                         }
-                    }
-                });
-            }
+                    });
+                }
+            });
         });
     }
 }
