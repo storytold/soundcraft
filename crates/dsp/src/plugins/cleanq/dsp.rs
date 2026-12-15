@@ -643,7 +643,13 @@ fn section_mag(s: &Coeffs, c1: f64, s1: f64, c2: f64, s2: f64) -> f64 {
     let ni = s.b1 * s1 + s.b2 * s2;
     let dr = 1.0 + s.a1 * c1 + s.a2 * c2;
     let di = s.a1 * s1 + s.a2 * s2;
-    ((nr * nr + ni * ni) / (dr * dr + di * di).max(1.0e-20)).sqrt()
+    ratio_mag(nr * nr + ni * ni, dr * dr + di * di)
+}
+
+/// `sqrt(num / den)`, with only a zero (or underflowed) denominator held off: a valid small one,
+/// such as a low, narrow bell's near its centre at a high rate, is kept as it is.
+fn ratio_mag(num: f64, den: f64) -> f64 {
+    (num / den.max(f64::MIN_POSITIVE)).sqrt()
 }
 
 fn first_order_mag(b0: f64, b1: f64, a1: f64, c1: f64, s1: f64) -> f64 {
@@ -651,7 +657,7 @@ fn first_order_mag(b0: f64, b1: f64, a1: f64, c1: f64, s1: f64) -> f64 {
     let ni = b1 * s1;
     let dr = 1.0 + a1 * c1;
     let di = a1 * s1;
-    ((nr * nr + ni * ni) / (dr * dr + di * di).max(1.0e-20)).sqrt()
+    ratio_mag(nr * nr + ni * ni, dr * dr + di * di)
 }
 
 /// |H| in dB of a cascade (`n_sec` second-order sections, an optional first-order one) at
@@ -831,6 +837,8 @@ pub struct CleanQDsp {
     solo_bq: Biquad,
     out_gain_s: f64,
     bypass_s: f64,
+    /// The last block had one channel: a band placed Left or Right then acts on it as on both.
+    mono: bool,
 
     ctl_counter: i32,
     dyn_counter: i32,
@@ -872,6 +880,7 @@ impl CleanQDsp {
             solo_bq: Biquad::default(),
             out_gain_s: 1.0,
             bypass_s: 0.0,
+            mono: false,
             ctl_counter: 0,
             dyn_counter: 0,
             sr_counter: 0,
@@ -969,10 +978,10 @@ impl CleanQDsp {
     /// (a live re-prepare). No allocation.
     pub fn reset_live(&mut self, sample_rate: f64) {
         self.fs = if sample_rate > 0.0 { sample_rate } else { 48000.0 };
-        let (fs, p_att, p_rel) = (self.fs, self.p_att, self.p_rel);
+        let (fs, p_att, p_rel, mono) = (self.fs, self.p_att, self.p_rel, self.mono);
         for b in &mut self.bands {
             // Every value derived again from the knobs, as `map_params` does when dirty.
-            Self::map_params(fs, p_att, p_rel, b);
+            Self::map_params(fs, p_att, p_rel, mono, b);
             clear_band(b);
             b.env = 0.0;
             b.dyn_off = 0.0;
@@ -1033,7 +1042,7 @@ impl CleanQDsp {
 
     // ------------------------------------------------------------------ main
     /// In place on the first `num_channels` buffers. The bands and the solo act on the first two
-    /// (with one channel the right input is the left); the output stage (trim, invert, auto gain,
+    /// (with one channel the right input is the left, and a band placed Left or Right acts on it); the output stage (trim, invert, auto gain,
     /// bypass) also applies to any further channels, so a surround strip keeps its balance.
     /// Frames run up to `num_samples` or the longest channel; a channel shorter than that reads
     /// as the other one of the pair past its end (as silence beyond the pair) and is not written there.
@@ -1045,6 +1054,14 @@ impl CleanQDsp {
         let Some((first, rest)) = pair.split_first_mut() else { return };
         let ch_l: &mut [f32] = first.as_mut_slice();
         let mut ch_r: Option<&mut [f32]> = rest.first_mut().map(Vec::as_mut_slice);
+        let mono = ch_r.is_none();
+        if mono != self.mono {
+            // A band placed on one side decodes anew for the new channel count.
+            self.mono = mono;
+            for b in &mut self.bands {
+                b.dirty = true;
+            }
+        }
 
         for i in 0..n {
             self.ctl_counter += 1;
@@ -1138,13 +1155,14 @@ impl CleanQDsp {
 
     // ------------------------------------------------------------------ mapping
     /// Decodes a band's knob values. Takes the globals it reads instead of `self`, so a band can
-    /// be borrowed alone.
-    fn map_params(fs: f64, p_att: f32, p_rel: f32, b: &mut Band) {
+    /// be borrowed alone. On one channel (`mono`) that channel is both sides: a band placed Left or
+    /// Right works in Stereo, so it is heard and so is its solo.
+    fn map_params(fs: f64, p_att: f32, p_rel: f32, mono: bool, b: &mut Band) {
         let m = unpack_mode(b.p_mode);
         b.used = m.on >= ON_BYPASSED;
         b.active = m.on == ON_ACTIVE;
         b.type_ = m.type_;
-        b.place = m.place;
+        b.place = if mono && (m.place == PLACE_LEFT || m.place == PLACE_RIGHT) { PLACE_STEREO } else { m.place };
         b.order = slope_to_order(m.slope);
 
         let d = unpack_dyn(b.p_dyn_pack);
@@ -1196,9 +1214,9 @@ impl CleanQDsp {
     }
 
     // ------------------------------------------------------------------ control rate (every 16 samples)
-    fn control_band(fs: f64, p_att: f32, p_rel: f32, b: &mut Band) {
+    fn control_band(fs: f64, p_att: f32, p_rel: f32, mono: bool, b: &mut Band) {
         if b.dirty {
-            Self::map_params(fs, p_att, p_rel, b);
+            Self::map_params(fs, p_att, p_rel, mono, b);
         }
 
         if !b.used {
@@ -1298,9 +1316,9 @@ impl CleanQDsp {
     }
 
     fn control(&mut self) {
-        let (fs, p_att, p_rel) = (self.fs, self.p_att, self.p_rel);
+        let (fs, p_att, p_rel, mono) = (self.fs, self.p_att, self.p_rel, self.mono);
         for b in &mut self.bands {
-            Self::control_band(fs, p_att, p_rel, b);
+            Self::control_band(fs, p_att, p_rel, mono, b);
         }
 
         let byp_target = if self.p_bypass_p > 0.5f32 { 1.0 } else { 0.0 };
@@ -1449,6 +1467,16 @@ mod tests {
     }
 
     /// One band's mode, packed.
+    /// A low, narrow bell at a high rate has a valid but tiny denominator near its centre: the
+    /// drawn response (and the matched design's own centre check) must still read its full gain.
+    #[test]
+    fn a_low_narrow_bell_at_a_high_rate_shows_its_full_gain() {
+        let fs = 768_000.0;
+        let d = design_filter(TYPE_BELL, 2, 10.0, 30.0, 40.0, fs);
+        let g = magnitude_db(&d, 2.0 * PI * 10.0 / fs);
+        assert!((g - 30.0).abs() < 0.5, "the centre reads {g} dB");
+    }
+
     fn mode(on: i32, type_: i32, place: i32) -> f32 {
         pack_mode(&ModeFields { on, type_, place, slope: 0, dyn_: false })
     }

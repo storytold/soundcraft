@@ -60,7 +60,7 @@ const BELL_6DB_1K: [(&str, f32); 4] = [("b01_on", 2.0), ("b01_type", 0.0), ("b01
 #[test]
 fn all_off_is_flat() {
     let r = cleanq_response(&[], &[20.0, 1000.0, 20_000.0], SR);
-    assert!(r.iter().all(|v| *v == 0.0), "{r:?}");
+    assert_eq!(r, vec![0.0; 3], "one flat value for each frequency asked");
 }
 
 #[test]
@@ -234,6 +234,31 @@ fn soloing_a_band_before_it_is_switched_on_still_plays_its_region() {
     assert!(p.set_param("b01_on", 2.0));
     let g = gain_db(p.as_mut(), 1000.0, 0.5);
     assert!(g > -1.0, "the soloed band's own centre plays at {g} dB");
+    // And it is the solo filter, not the dry 0 dB bell: a tone far from the band is cut.
+    let low = gain_db(p.as_mut(), 100.0, 0.5);
+    assert!(low < -10.0, "100 Hz, outside the soloed band, plays at {low} dB");
+}
+
+/// On a mono track the one channel is both sides: a band placed Left or Right acts on it, and
+/// soloing it plays its region instead of silence.
+#[test]
+fn a_one_sided_band_acts_on_a_mono_track() {
+    for place in [1.0, 2.0] {
+        let bell = [("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 1000.0), ("b01_gain", 12.0), ("b01_place", place)];
+        let mono_gain = |p: &mut dyn Plugin, hz: f32| {
+            p.prepare(SR, 512, 1);
+            let src = tone(hz, 0.25, 48_000);
+            let mut io = vec![src.clone()];
+            run(p, &mut io, 256);
+            db(rms(&io[0][24_000..]) / rms(&src[24_000..]))
+        };
+        let mut p = cleanq(&bell);
+        let g = mono_gain(p.as_mut(), 1000.0);
+        assert!((g - 12.0).abs() < 0.5, "place {place}: the bell gives {g} dB on mono");
+        let mut p = cleanq(&[&bell[..], &[("solo", 1.0)]].concat());
+        let heard = mono_gain(p.as_mut(), 1000.0);
+        assert!(heard > -1.0, "place {place}: the soloed band's centre plays at {heard} dB, not silence");
+    }
 }
 
 #[test]
