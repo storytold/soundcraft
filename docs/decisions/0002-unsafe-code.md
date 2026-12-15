@@ -167,15 +167,15 @@ Required by this record (tooling may follow in later PRs, each citing this recor
 
 ## Compliance
 
-Known gaps against this record. Each gets an issue, linked here before the record is accepted:
+Known gaps against this record. Each has an issue, linked here:
 
-- No crate has an interface contract yet (issue: to be filed).
-- No location check exists (issue: to be filed).
-- `clippy::undocumented_unsafe_blocks` is not enabled (issue: to be filed).
+- No crate has an interface contract yet ([#2564](https://github.com/storytold/soundcraft/issues/2564)).
+- No location check exists ([#2565](https://github.com/storytold/soundcraft/issues/2565)).
+- `clippy::undocumented_unsafe_blocks` is not enabled ([#2566](https://github.com/storytold/soundcraft/issues/2566)).
 - Audio Unit layout checks are test-time, macOS-only, and cover sizes and some offsets, not
-  alignment or every field (issue: to be filed).
+  alignment or every field ([#2567](https://github.com/storytold/soundcraft/issues/2567)).
 - The `Cargo.toml` comments in `clap-host` and `vst3-host` describe the allowed locations
-  wrongly (issue: to be filed).
+  wrongly ([#2568](https://github.com/storytold/soundcraft/issues/2568)).
 
 ## Amendments
 
