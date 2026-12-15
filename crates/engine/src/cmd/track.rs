@@ -717,11 +717,15 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     let bus = parent.and_then(|folder| folder_bus(s, folder));
     let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
     s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
-    let mut at = s.track_index(anchor).map_or(s.tracks.len(), |i| i + 1);
-    while s.tracks.get(at).is_some_and(|t| in_folder(s, t.id, anchor)) {
-        at += 1;
+    let anchor_at = s.track_index(anchor).unwrap_or(s.tracks.len());
+    // Below the anchor's last member, wherever its members sit: unrelated rows between them stay where they are.
+    let mut at = s.tracks.iter().rposition(|t| t.id == anchor || in_folder(s, t.id, anchor)).map_or(s.tracks.len(), |i| i + 1);
+    // Above a master fader at or after the anchor; one moved above the selection does not pull new tracks up.
+    if let Some(master) = s.tracks.iter().position(|t| t.kind == TrackKind::Master)
+        && master >= anchor_at
+    {
+        at = at.min(master);
     }
-    at = at.min(s.tracks.iter().position(|t| t.kind == TrackKind::Master).unwrap_or(s.tracks.len()));
     for (offset, mut track) in moved.into_iter().enumerate() {
         track.folder = parent;
         if let Some(bus) = &bus

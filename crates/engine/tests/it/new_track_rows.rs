@@ -170,3 +170,40 @@ fn track_selected_inside_a_folder_gets_new_tracks_in_that_folder() {
         assert_eq!(t.mixer.output, bus, "{}", t.name);
     }
 }
+
+/// A master fader moved above the selection does not pull new tracks up: they still go below the selected track.
+#[test]
+fn a_master_fader_above_the_selection_does_not_move_new_tracks_up() {
+    let mut e = Engine::default();
+    add(&mut e, "A");
+    let b = add(&mut e, "B");
+    add(&mut e, "C");
+    let master = e.execute("track.new", &json!({"kind": "master", "name": "Main"})).unwrap()["tracks"][0].as_u64().unwrap();
+    e.execute("track.move", &json!({"track": master, "to": 0})).unwrap();
+    assert_eq!(names(&e), ["Main", "A", "B", "C"]);
+    e.session_mut().edit.selected_tracks = vec![b];
+    e.execute("track.new", &json!({"name": "New"})).unwrap();
+    assert_eq!(names(&e), ["Main", "A", "B", "New", "C"]);
+}
+
+/// A selected folder whose members are not contiguous gets new tracks below its last member, not between them.
+#[test]
+fn new_tracks_go_below_the_last_member_of_a_folder_with_rows_between_its_members() {
+    let mut e = Engine::default();
+    let a = add(&mut e, "A");
+    let b = add(&mut e, "B");
+    let c = add(&mut e, "C");
+    let made = e.execute("track.move_to_new_folder", &json!({"tracks": [a.0, b.0], "name": "F"})).unwrap();
+    let folder = e.session().tracks.iter().find(|t| t.id.0 == made["folder"].as_u64().unwrap()).unwrap().id;
+    // An unrelated track sits between the two members.
+    let tracks = &mut e.session_mut().tracks;
+    let at = tracks.iter().position(|t| t.id == c).unwrap();
+    let moved = tracks.remove(at);
+    let b_at = tracks.iter().position(|t| t.id == b).unwrap();
+    tracks.insert(b_at, moved);
+    assert_eq!(names(&e), ["F", "A", "C", "B"]);
+    e.session_mut().edit.selected_tracks = vec![folder];
+    e.execute("track.new", &json!({"name": "New"})).unwrap();
+    assert_eq!(names(&e), ["F", "A", "C", "B", "New"]);
+    assert_eq!(e.session().tracks[4].folder, None);
+}
