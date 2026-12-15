@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Color",
             [],
             None,
-            "{tracks?, color: [r,g,b] | Color Palette index 0..68, row by row | \"default\"}",
+            "{tracks?, color: [r,g,b] | automatic track colour 0..15 (wraps) | \"default\"} or {tracks?, swatch: Color Palette swatch 0..68, row by row}",
             has_selection,
             color
         ),
@@ -878,13 +878,20 @@ fn comments(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn color(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.color", p)?;
-    let c = match p.get("color") {
-        Some(Value::Array(a)) if a.len() == 3 => {
+    let c = match (p.get("color"), p.get("swatch")) {
+        (Some(_), Some(_)) => return Err(bad("track.color", "give `color` or `swatch`, not both")),
+        // A Color Palette swatch, counted row by row; one past the last is refused rather than wrapped.
+        (None, Some(v)) => v
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(soundcraft_model::palette_index_color)
+            .ok_or_else(|| bad("track.color", "`swatch` must be a Color Palette index 0..68"))?,
+        (Some(Value::Array(a)), None) if a.len() == 3 => {
             let v: Vec<u8> = a.iter().map(|x| x.as_u64().unwrap_or(0).min(255) as u8).collect();
             [v.first().copied().unwrap_or(0), v.get(1).copied().unwrap_or(0), v.get(2).copied().unwrap_or(0)]
         }
         // Each track's own automatic colour, the one a new track gets in its place.
-        Some(Value::String(d)) if d == "default" => {
+        (Some(Value::String(d)), None) if d == "default" => {
             let s = e.session_mut();
             let mut colors = Vec::new();
             for t in &tracks {
@@ -896,11 +903,11 @@ fn color(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             return Ok(json!({"colors": colors}));
         }
-        Some(v) if v.is_u64() => usize::try_from(v.as_u64().unwrap_or(u64::MAX))
-            .ok()
-            .and_then(soundcraft_model::palette_index_color)
-            .ok_or_else(|| bad("track.color", "`color` must be [r,g,b], a palette index or \"default\""))?,
-        _ => return Err(bad("track.color", "`color` must be [r,g,b], a palette index or \"default\"")),
+        // A number keeps its meaning from before the Color Palette: one of the 16 automatic track colours.
+        (Some(v), None) if v.is_u64() => {
+            soundcraft_model::TRACK_COLORS.get(v.as_u64().unwrap_or(0) as usize % 16).copied().unwrap_or([128, 128, 128])
+        }
+        _ => return Err(bad("track.color", "`color` must be [r,g,b], a track colour index or \"default\", or give `swatch`")),
     };
     let s = e.session_mut();
     for t in &tracks {

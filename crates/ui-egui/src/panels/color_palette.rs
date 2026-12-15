@@ -196,7 +196,7 @@ fn swatches(app: &mut SoundApp, ui: &mut Ui) {
                         let done = if ui.input(|i| i.modifiers.shift) {
                             colour_clips(app, json!(color))
                         } else {
-                            app.run("track.color", json!({"color": row * PALETTE_COLUMNS + column})).is_ok()
+                            app.run("track.color", json!({"swatch": row * PALETTE_COLUMNS + column})).is_ok()
                         };
                         if done {
                             held(app, color);
