@@ -150,13 +150,22 @@ fn commit_drafts(app: &mut SoundApp, ctx: &egui::Context) -> bool {
 fn commit_drafts_where(app: &mut SoundApp, ctx: &egui::Context, which: impl Fn(DraftMode) -> bool) -> bool {
     let (picked, kept): (BTreeMap<_, _>, BTreeMap<_, _>) = std::mem::take(&mut app.extra.look.drafts).into_iter().partition(|((m, _), _)| which(*m));
     app.extra.look.drafts = kept;
-    let mut ok = true;
+    // The first refusal is the one kept on show: a later draft that applies clears the error, and must not hide why
+    // the batch, and the footer action waiting on it, stopped.
+    let mut refusal = None;
     for ((draft_mode, path), draft) in picked {
         let Some(token) = ColorToken::from_path(path) else { continue };
         let mode = draft_mode.mode();
-        if hex(crate::look::effective(&app.ui.custom_look, mode, token)) != draft.trim() {
-            ok &= set(app, ctx, mode, token, Some(draft));
+        if hex(crate::look::effective(&app.ui.custom_look, mode, token)) != draft.trim()
+            && !set(app, ctx, mode, token, Some(draft))
+            && refusal.is_none()
+        {
+            refusal = app.extra.look.error.clone();
         }
+    }
+    let ok = refusal.is_none();
+    if refusal.is_some() {
+        app.extra.look.error = refusal;
     }
     ok
 }
@@ -387,4 +396,34 @@ fn preview_edit(p: &egui::Painter, r: Rect, t: &Tokens) {
     }
     let caret = lanes.min.x + lanes.width() * 0.42;
     p.line_segment([pos2(caret, lanes.min.y), pos2(caret, lanes.max.y)], Stroke::new(1.5, t.insertion));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use crate::theme::lock_test_palette;
+
+    /// SoundCraft's own colours back in force when the test ends, even a failing one. Declare it after the lock.
+    struct BuiltinAfter;
+
+    impl Drop for BuiltinAfter {
+        fn drop(&mut self) {
+            crate::theme::set_custom_look(&crate::look::CustomLook::default());
+        }
+    }
+
+    #[test]
+    fn a_refused_draft_stays_shown_when_a_later_draft_in_the_batch_applies() {
+        let _palette = lock_test_palette();
+        let _builtin = BuiltinAfter;
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        // Drafts apply in key order: the refused one comes first, the accepted one after it.
+        app.extra.look.drafts.insert((DraftMode::Dark, ColorToken::SurfacePanel.path()), "#gg3456".into());
+        app.extra.look.drafts.insert((DraftMode::Dark, ColorToken::TextNormal.path()), "#e0e0e0".into());
+        assert!(!commit_drafts(&mut app, &ctx), "a refused draft stops the footer action");
+        assert!(app.extra.look.error.is_some(), "so its refusal must still be on show");
+        assert!(app.ui.custom_look.color(Mode::Dark, ColorToken::TextNormal).is_some(), "the accepted draft still applies");
+    }
 }
