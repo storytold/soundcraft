@@ -871,6 +871,29 @@ fn a_new_instance_replaces_a_matching_one_in_its_slot() {
     assert_eq!(retired[0].save_state(), Some(b"old".to_vec()), "the new instance stays");
 }
 
+/// The host was to give a slot a new instance of the plugin it runs (a state given on purpose)
+/// and could not make one: the slot must not go on playing the old instance's settings.
+#[test]
+fn a_slot_whose_new_instance_could_not_be_made_stops_playing_the_old_one() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut gain = soundcraft_dsp::create("gain").unwrap();
+    gain.prepare(48_000.0, 512, 1);
+    let old = Box::new(Stateful { inner: gain, blob: b"old".to_vec(), sets });
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: old }]);
+    render_block(&mut eng, &s, 0);
+    assert!(eng.take_retired().is_empty());
+    eng.unload(vec![(t, 0)]);
+    render_block(&mut eng, &s, 512);
+    let retired = eng.take_retired();
+    assert_eq!(retired.len(), 1, "the old instance is taken out of service");
+    render_block(&mut eng, &s, 1024);
+    assert!(eng.take_retired().is_empty(), "and nothing else after it");
+}
+
 #[test]
 fn stored_state_comes_first_then_session_params() {
     let (mut s, t) = session_with_dc(0.5, 48_000);

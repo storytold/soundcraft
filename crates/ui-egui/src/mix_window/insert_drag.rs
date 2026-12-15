@@ -1,8 +1,9 @@
 //! Dragging a used insert onto another insert slot, on its own track or another, moves it there
 //! with its settings, plugin state and automation (`mix.insert_transfer`), replacing what that
 //! slot held, as one undo step; Alt (Option on macOS) held at the drop copies it instead. Escape
-//! cancels a drag. A drag doesn't start with Cmd/Ctrl or Shift held: those keys belong to the
-//! slot's click gestures. A move the engine refuses (an instrument plugin onto a track that isn't
+//! cancels a drag, and so does a change under it (an Undo, another session opened): the drop then
+//! moves nothing. A drag takes the primary button only, and only its release drops. A drag
+//! doesn't start with Cmd/Ctrl or Shift held: those keys belong to the slot's click gestures. A move the engine refuses (an instrument plugin onto a track that isn't
 //! a MIDI track) changes nothing and says why in a notice under the slot. Without a pointer, the
 //! insert's menu has the same moves (`Move to` and `Copy to`, see `plugin_menu`).
 
@@ -20,8 +21,11 @@ pub(super) fn sense(used: bool) -> Sense {
 pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rect, here: InsertDrag, used: bool) {
     let mods = ui.input(|i| i.modifiers);
     if used && !mods.command && !mods.shift {
-        resp.dnd_set_drag_payload(here);
-        if resp.dragged() {
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            resp.dnd_set_drag_payload(here);
+            app.drag_origin = Some((app.doc_epoch, picked_up(app, here)));
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) {
             ui.ctx().set_cursor_icon(if mods.alt { egui::CursorIcon::Copy } else { egui::CursorIcon::Grabbing });
         }
     }
@@ -29,14 +33,37 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rec
         ui.painter().rect_stroke(r, 1.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
     }
     super::drop_notice::show(ui, r, notice_at(here));
-    if let Some(from) = resp.dnd_release_payload::<InsertDrag>()
+    if let Some(from) = released::<InsertDrag>(resp)
         && *from != here
     {
-        if let Err(e) = drop_insert(app, *from, here, mods.alt) {
+        let unchanged = app.drag_origin.take() == Some((app.doc_epoch, picked_up(app, *from)));
+        let done = if unchanged { drop_insert(app, *from, here, mods.alt) } else { Err(changed_under_drag(app)) };
+        if let Err(e) = done {
             super::drop_notice::refuse(ui, notice_at(here), super::drop_notice::reason(&e));
         }
         ui.ctx().request_repaint();
     }
+}
+
+/// What `slot` holds, as it was when a drag picked it up.
+fn picked_up(app: &SoundApp, slot: InsertDrag) -> String {
+    let ins = app.engine.session().track(slot.track).and_then(|t| t.mixer.inserts.get(slot.slot).cloned().flatten());
+    serde_json::to_string(&ins).unwrap_or_default()
+}
+
+/// The refusal of a drop whose source changed while it was dragged, put on the status line too.
+pub(super) fn changed_under_drag(app: &mut SoundApp) -> String {
+    let why = "the mix changed during the drag, so nothing was moved";
+    app.ui.status = crate::localization::text(why).to_string();
+    why.to_string()
+}
+
+/// The payload of type `T` dropped on `resp` with the primary button, if any. egui takes a
+/// dropped payload on any button's release and whatever its type, so a slot that takes one kind
+/// must not take (and lose) a payload of another kind, nor drop on another button's release.
+pub(super) fn released<T: std::any::Any + Send + Sync>(resp: &Response) -> Option<std::sync::Arc<T>> {
+    let primary = resp.ctx.input(|i| i.pointer.primary_released());
+    if primary && egui::DragAndDrop::has_payload_of_type::<T>(&resp.ctx) { resp.dnd_release_payload::<T>() } else { None }
 }
 
 /// Where a refusal of a move onto the insert slot `slot` shows.
@@ -64,8 +91,11 @@ pub(crate) fn drop_insert(app: &mut SoundApp, from: InsertDrag, to: InsertDrag, 
     };
     // Its window (and a hosted plugin's own editor) shows it on its new slot once the player has
     // made its instance there.
+    // A kept window stays kept, and leaves the reusable one alone.
+    let kept = app.plugin_window_role(src) == Some(crate::plugin_windows::Role::Kept);
     if !copy && app.close_plugin_window(src) {
         app.pending_open = Some(dst);
+        app.pending_open_kept = kept;
     }
     Ok(())
 }

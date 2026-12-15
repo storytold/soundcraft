@@ -41,9 +41,16 @@ impl SoundApp {
     /// Reads every live third-party plugin's state and stores it on its insert
     /// (`mix.insert_state`), so saves and bounces include it.
     pub fn capture_plugin_states(&mut self) {
-        let Some(p) = &self.player else { return };
-        let states = p.capture_states();
+        let _ = self.capture_plugin_states_checked();
+    }
+
+    /// As [`Self::capture_plugin_states`], returning the slots whose live instance failed to give
+    /// its state.
+    pub(crate) fn capture_plugin_states_checked(&mut self) -> Vec<(soundcraft_model::TrackId, usize)> {
+        let Some(p) = &self.player else { return Vec::new() };
+        let (states, failed) = p.capture_states_checked();
         self.store_plugin_states(states);
+        failed
     }
 
     pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) {
@@ -69,12 +76,13 @@ impl SoundApp {
     /// plugin's own editor with it. The editor belongs to that window (#2242): it closes when the
     /// window moves on to another insert or closes.
     pub(super) fn open_inserted(&mut self) {
+        let keep = std::mem::take(&mut self.pending_open_kept);
         let Some((track, slot)) = self.pending_open.take() else { return };
         let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).as_ref()?.as_ref().map(|i| i.plugin.clone()))
         else {
             return;
         };
-        self.show_plugin_window((track, slot), false);
+        self.show_plugin_window((track, slot), keep);
         if soundcraft_mix::is_third_party(&plugin)
             && let Some(p) = &self.player
             && p.has_editor(track, slot)

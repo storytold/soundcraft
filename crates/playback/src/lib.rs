@@ -150,6 +150,8 @@ enum Cmd {
     Locate(Samples),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
+    /// Slots given a new state whose new instance could not be made: their old one goes.
+    Unload(Vec<(TrackId, usize)>),
 }
 
 struct Shared {
@@ -482,11 +484,15 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
-        let (instances, gone) = {
+        let (instances, failed, gone) = {
             let mut side = self.side();
-            (side.prepare(&s, gens), side.gone_tracks(&s))
+            let instances = side.prepare(&s, gens);
+            (instances, side.take_failed(), side.gone_tracks(&s))
         };
         let _ = self.tx.send(Cmd::Session(s, instances));
+        if !failed.is_empty() {
+            let _ = self.tx.send(Cmd::Unload(failed));
+        }
         if !gone.is_empty() {
             let _ = self.tx.send(Cmd::Forget(gone));
         }
@@ -502,6 +508,12 @@ impl Player {
     /// Reads the state of every live third-party plugin, for saving the session.
     pub fn capture_states(&self) -> PluginStates {
         self.side().capture_states()
+    }
+
+    /// As [`Player::capture_states`], also naming the slots whose live instance failed to give
+    /// its state (their stored state may be out of date).
+    pub fn capture_states_checked(&self) -> (PluginStates, Vec<(TrackId, usize)>) {
+        self.side().capture_states_checked()
     }
 
     /// The plugins that said their state changed since the last call, so the session can keep
