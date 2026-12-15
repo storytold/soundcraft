@@ -316,7 +316,8 @@ impl CleanQColours {
         border_hover: Self::hex(0x4E5966),
         accent: Self::hex(0x006D99),
         on_accent: Self::hex(0xFFFFFF),
-        warn: Self::hex(0x9A5B00),
+        // Dark enough for 4.5:1 as text on the graph's lightest-to-darkest ground.
+        warn: Self::hex(0x8A5100),
         text_bright: Self::hex(0x14181D),
         text_dim: Self::hex(0x3F4A56),
         text_faint: Self::hex(0x505B67),
@@ -829,6 +830,20 @@ mod tests {
                     assert!(ratio >= 3.0, "{name}: a control's {edge} on the {what} is {ratio:.2}:1, below 3:1");
                 }
             }
+        }
+    }
+
+    #[test]
+    fn cleanq_text_on_its_graph_reads_in_both_palettes() {
+        for (name, c) in [("dark", CleanQColours::DARK), ("light", CleanQColours::LIGHT)] {
+            for (i, ground) in c.graph.into_iter().enumerate() {
+                for (what, ink) in [("scale label", c.text_faint), ("warning", c.warn)] {
+                    let ratio = contrast(ink, ground);
+                    assert!(ratio >= 4.5, "{name}: a {what} on graph stop {i} is {ratio:.2}:1, below 4.5:1");
+                }
+            }
+            let lit = contrast(c.on_accent, c.warn);
+            assert!(lit >= 4.5, "{name}: a lit warning button's label is {lit:.2}:1");
         }
     }
 

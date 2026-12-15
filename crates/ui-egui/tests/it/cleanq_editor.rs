@@ -702,6 +702,62 @@ fn replacing_the_insert_ends_a_sweep_without_touching_the_new_one() {
     assert_eq!(steps(&h), n, "and gets no step it didn't ask for");
 }
 
+/// A replacement set exactly like the swept insert is still a new insert: the sweep ends, and Cut it
+/// is not offered against it.
+#[test]
+fn a_replacement_set_alike_still_ends_the_sweep() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    let same = params(&h, track);
+    let set: serde_json::Map<String, serde_json::Value> = same.iter().map(|(k, v)| ((*k).to_string(), json!(v))).collect();
+    h.state_mut().engine.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": "cleanq", "params": set})).unwrap();
+    h.run_steps(3);
+    assert_eq!(params(&h, track), same, "the replacement is set alike");
+    assert!(h.query_by_label("Cut it").is_none(), "the sweep ended with its insert");
+}
+
+/// A track added elsewhere is not a change to this insert: a hand edit that ends the sweep in the
+/// same frame still puts its solo back.
+#[test]
+fn a_new_track_does_not_keep_a_sweep_s_solo() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["solo"], 1.0);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.new", &json!({})).unwrap();
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_q": 3.0}})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Cut it").is_none(), "the edit ended the sweep");
+    assert_eq!(params(&h, track)["solo"], 0.0, "and put the solo back");
+}
+
+/// A key that ends a sweep and the solo it puts back are one Undo.
+#[test]
+fn a_key_that_ends_a_sweep_undoes_with_its_solo() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    let swept = params(&h, track);
+    h.get_by_role_and_label(Role::Slider, "Band 1").focus();
+    h.run_steps(2);
+    key(&mut h, Key::ArrowDown);
+    h.run_steps(3);
+    let after = params(&h, track);
+    assert!(after["b01_gain"] < swept["b01_gain"], "the key moved the gain");
+    assert_eq!(after["solo"], 0.0, "the sweep ended and put the solo back");
+    assert!(h.state_mut().engine.undo());
+    h.run_steps(3);
+    assert_eq!(params(&h, track), swept, "one Undo takes back both");
+}
+
 /// A button whose label changes when pressed keeps the focus, so the key presses it back.
 #[test]
 fn a_button_that_changes_its_label_keeps_the_focus() {

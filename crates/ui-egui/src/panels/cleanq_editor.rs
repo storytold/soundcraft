@@ -333,8 +333,12 @@ fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>) 
     let r = match merge {
         Some(key) => app.engine.execute_merged("mix.insert_params", &p, &merge_key(cx, key)),
         None => {
+            // A step of its own, left open for the next frame: a sweep this edit ends puts its
+            // solo back there, and that belongs to the same Undo.
             app.engine.end_merge();
-            app.engine.execute("mix.insert_params", &p)
+            app.keep_merge = true;
+            let key = merge_key(cx, &format!("edit-{}", app.engine.revision));
+            app.engine.execute_merged("mix.insert_params", &p, &key)
         }
     };
     if let Err(e) = r {
@@ -456,7 +460,7 @@ fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
         return;
     }
     // The sweep's own step retakes nothing.
-    st.moves = app.engine.inserts_retaken();
+    st.moves = app.engine.inserts_retaken(cx.tid, cx.slot);
     let Some(sw) = st.sweeps.get_mut(slot) else { return };
     if sw.active {
         sw.active = false;
@@ -494,7 +498,7 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     // ends it and puts the solo back, folded into that edit's gesture when one is open; Undo or
     // Redo that ends it has put the solo where history had it, and an insert replaced, moved or
     // reopened is not the one the sweep was on, so its solo stays as it is.
-    let moves = app.engine.inserts_retaken();
+    let moves = app.engine.inserts_retaken(cx.tid, cx.slot);
     let moved = moves != st.moves;
     st.moves = moves;
     let solo = pv(cx.ins, "solo");
@@ -512,7 +516,8 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
         }
         let swept = (slot + 1) as f32;
         let parked = cx.band(slot).is_some_and(|b| b.gain as f32 == SWEEP_DB && b.q as f32 == SWEEP_Q);
-        if !parked || solo != swept {
+        // A retaken insert ends the sweep even when it is set alike: it is not the one swept.
+        if moved || !parked || solo != swept {
             sw.active = false;
             if !moved && solo == swept {
                 restore = Some(sw.solo);

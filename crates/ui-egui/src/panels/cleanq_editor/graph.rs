@@ -104,7 +104,8 @@ pub(super) fn paint(ui: &Ui, cx: &Cx, st: &mut Editor) {
                     Align2::CENTER_CENTER,
                     label,
                     regular(9.0),
-                    if major { c.text_faint } else { al(c.text_faint, 0.8) },
+                    // Every label at full strength, for 4.5:1; only the grid lines fade.
+                    c.text_faint,
                 );
             }
         }

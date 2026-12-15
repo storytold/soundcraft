@@ -512,8 +512,10 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
                 *sl = Some(ins);
             }
-            // A new insert, even one set like the last: an audition on the slot was the old one's.
+            // A new insert, even one set like the last: an audition on the slot was the old one's,
+            // and a view working on the old one must not take this one for it.
             e.set_audition(t, slot, None);
+            e.retake_insert(t, slot);
             return Ok(json!({"track": t, "slot": slot, "plugin": info.id}));
         }
         InsertTargets::Many(ids) => ids,
