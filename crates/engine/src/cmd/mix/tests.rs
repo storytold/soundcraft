@@ -956,3 +956,20 @@ fn inserting_on_many_tracks_gives_each_slot_a_new_state_generation() {
         assert_eq!(e.state_generation(t, 3) != g, took.contains(&t.0), "only the tracks that took it change");
     }
 }
+
+/// A copy flag that isn't true or false (a string, a number, null) is refused before anything
+/// changes: neither slot, nor their automation, nor the undo history.
+#[test]
+fn a_malformed_copy_flag_moves_and_copies_nothing() {
+    let (mut e, a, b) = two_compressors();
+    let lanes_before = (lanes(&e, "Vox", 0), lanes(&e, "Gtr", 1));
+    let undo_before = e.undo_history();
+    for flag in [json!("true"), json!("false"), json!(1), Value::Null] {
+        let p = json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": flag});
+        assert!(e.plugin_slots_moved("mix.insert_transfer", &p).is_empty(), "no plugin is named as moving for {flag}");
+        assert!(e.execute("mix.insert_transfer", &p).is_err(), "{flag} is refused");
+        assert_eq!((insert_at(&e, "Vox", 0), insert_at(&e, "Gtr", 1)), (Some(a.clone()), Some(b.clone())));
+        assert_eq!((lanes(&e, "Vox", 0), lanes(&e, "Gtr", 1)), lanes_before);
+        assert_eq!(e.undo_history(), undo_before);
+    }
+}
