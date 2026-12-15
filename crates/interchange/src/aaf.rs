@@ -34,6 +34,7 @@
 use crate::{ImportClip, ImportError, ImportTrack, Media, Plan, Rational, TimecodeRate};
 use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
 use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
+use craft_aaf::aaf::turnover;
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, SeekFrom},
@@ -781,6 +782,7 @@ impl<F: Read + Seek> Builder<'_, F> {
         }
         let stem = Path::new(&info.path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         self.sources.push(Media {
+            file_reference: None,
             key: key.clone(),
             name: name.unwrap_or(stem),
             path: info.path,
@@ -968,6 +970,124 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         sources: b.sources,
         tracks: plan_tracks,
         warnings: b.warnings,
+    })
+}
+
+/// Reads a turnover whose sound is in MXF files: one mono OP-Atom file per recording, named by its
+/// file package. `None` when the AAF has no such sound (or the shared reader can't read it), and
+/// [`read_aaf`] reads it instead. A recording is not looked for here, so its edits are kept even
+/// when no drive that holds it is connected; the turnover's WAVs are found and checked as
+/// [`read_aaf`] does.
+pub fn read_turnover(bytes: &[u8], options: &AafOptions, media: &mut dyn MediaResolver) -> Option<Result<Plan>> {
+    let cut = turnover::read(bytes, options.composition).ok()?;
+    cut.sources.iter().any(op_atom).then(|| turnover_plan(cut, options, media))
+}
+
+/// Whether the descriptor names an MXF file. The locator can only say so for a file the descriptor
+/// gives as bare PCM.
+fn op_atom(src: &turnover::FileSource) -> bool {
+    let named = || src.locator.as_deref().is_none_or(|url| Path::new(url).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mxf")));
+    src.kind == DescriptorKind::Pcm && (src.mxf_container || named())
+}
+
+fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
+    let mut warnings = cut.warnings;
+    warnings.push("AAF imports audio edits. Plugins, routing and automation are not transferred.".into());
+    let mut sources: Vec<Media> = Vec::new();
+    // Each turnover file's place in `sources`; `None` for a WAV that is missing.
+    let mut placed = Vec::new();
+    let mut missing = Vec::new();
+    for (i, src) in cut.sources.iter().enumerate() {
+        let locator = src.locator.as_deref().map(|url| locator_path(url, options.base_dir));
+        let (path, channels, file_reference) = if op_atom(src) {
+            if src.channels != Some(1) {
+                return Err(fail(format!("{}: only mono MXF recordings can be imported", src.name)));
+            }
+            let identity = soundcraft_model::MediaIdentity::Mxf {
+                file_package_umid: src.reference.file_package_umid,
+                aaf_source_slot: Some(src.reference.source_slot),
+                mxf_track_id: None,
+                material_package_umid: None,
+            };
+            // A locator that can't be followed here is no loss: the file package names the recording.
+            let path = locator.and_then(Result::ok).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_default();
+            (path, 1, Some(identity))
+        } else {
+            let locator = locator.ok_or_else(|| fail(format!("{}: no file locator", src.name)))??;
+            let info = match media.resolve(&locator) {
+                Ok(info) => info,
+                Err(MediaError::Missing(path)) => {
+                    missing.push((i, path));
+                    placed.push(None);
+                    continue;
+                }
+                Err(MediaError::Invalid(msg)) => return Err(fail(msg)),
+            };
+            if let Some(from) = info.relinked_from {
+                warnings.push(format!("Relinked {from} -> {}", info.path));
+            }
+            if info.sample_rate != src.sample_rate || info.frames != src.frames {
+                return Err(fail("Descriptor/file sample rates or lengths differ"));
+            }
+            if src.channels.is_some_and(|n| n != u32::from(info.channels)) {
+                return Err(fail("Descriptor/file channel counts differ"));
+            }
+            if src.physical_track.unwrap_or(0) > 0 && info.channels != 1 {
+                return Err(fail("Physical channel selection unsupported"));
+            }
+            (info.path, info.channels, None)
+        };
+        let stem = || Path::new(&path).file_stem().and_then(|v| v.to_str()).unwrap_or("Audio").to_owned();
+        let name = if src.name.is_empty() { stem() } else { src.name.clone() };
+        placed.push(Some(sources.len()));
+        sources.push(Media { file_reference, key: i.to_string(), name, path, channels, frames: src.frames, sample_rate: src.sample_rate });
+    }
+    let Some(sample_rate) = sources.first().map(|s| s.sample_rate) else {
+        return Err(fail("Missing media: none of the referenced files were found"));
+    };
+    if sources.iter().any(|s| s.sample_rate != sample_rate) {
+        return Err(fail("Require at least one source and a single source sample rate; no resampling yet"));
+    }
+    let rational = |r: turnover::Ratio| Rational(r.0, r.1);
+    let mut skipped = vec![0usize; cut.sources.len()];
+    let mut tracks = Vec::new();
+    for t in cut.tracks {
+        let mut clips = Vec::new();
+        let mut channels = None;
+        for c in t.cuts {
+            let Some(src) = placed.get(c.source).copied().flatten().and_then(|i| sources.get(i)) else {
+                if let Some(n) = skipped.get_mut(c.source) {
+                    *n += 1;
+                }
+                continue;
+            };
+            if channels.replace(src.channels).is_some_and(|prev| prev != src.channels) {
+                return Err(fail(format!("Mixed channel layouts in track: {}", t.name)));
+            }
+            let name = if c.name.is_empty() { src.name.clone() } else { c.name };
+            clips.push(ImportClip { name, source: src.key.clone(), start: rational(c.start), end: rational(c.end), offset: rational(c.offset) });
+        }
+        tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips });
+    }
+    for (i, path) in missing {
+        warnings.push(format!("Missing media: {path}; {} edit(s) skipped", skipped.get(i).copied().unwrap_or(0)));
+    }
+    let (timecode_start, frame_rate) = match cut.timecode {
+        Some((start, rate, drop)) => (rational(start), Some(TimecodeRate { rate: rational(rate), drop })),
+        None => {
+            warnings.push("No composition timecode: start=0, frame rate defaults to 30".into());
+            (Rational(0, 1), None)
+        }
+    };
+    Ok(Plan {
+        schema_version: 1,
+        name: cut.name.unwrap_or_else(|| options.default_name.into()),
+        sample_rate,
+        timecode_start,
+        frame_rate,
+        sources,
+        tracks,
+        warnings,
     })
 }
 
