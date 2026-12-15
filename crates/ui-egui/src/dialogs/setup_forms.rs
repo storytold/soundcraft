@@ -250,7 +250,10 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
 /// that pressed it (a control client that sent Enter reads the applied values in its next query), and again before the
 /// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
 /// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
-pub(crate) fn finish(app: &mut SoundApp) {
+pub(crate) fn finish(app: &mut SoundApp, ctx: &egui::Context) {
+    if let Some(held) = only_held_keys(ctx) {
+        app.dialogs.held_key = held;
+    }
     let Some(Hosted(id, key)) = app.dialogs.hosted else { return };
     if held_create(app, id) {
         return;
@@ -286,6 +289,12 @@ pub(crate) fn finish(app: &mut SoundApp) {
 fn held_create(app: &mut SoundApp, id: DialogId) -> bool {
     let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) else { return false };
     let Some(result) = form.take_ok() else { return false };
+    // A focused Create is pressed by a repeated key too: an Enter still held from the Create that just failed would
+    // submit again. Only a fresh Enter or Space, or the pointer, creates; the form keeps its values and its focus.
+    if app.dialogs.held_key {
+        form.withdraw_ok();
+        return true;
+    }
     let Some(mut d) = app.dialogs.open.take_if(|d| matches!(d, Dialog::NewSession { .. })) else {
         // The form outlived its dialog: let its Create be pressed again rather than wait for an answer.
         if let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) {
@@ -320,6 +329,23 @@ fn held_create(app: &mut SoundApp, id: DialogId) -> bool {
         }
     }
     true
+}
+
+/// This pass's presses, when it has any: true when its Enter or Space presses are all repeats of a key held down and
+/// the pointer pressed nothing (what a held key, not a new press, would answer); false for a fresh key or a click.
+fn only_held_keys(ctx: &egui::Context) -> Option<bool> {
+    ctx.input(|i| {
+        if i.pointer.any_released() {
+            return Some(false);
+        }
+        // The raw events: a key the app or the form consumed this pass is still a press.
+        let mut presses = i.raw.events.iter().filter_map(|e| match e {
+            egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat, .. } => Some(*repeat),
+            _ => None,
+        });
+        let first = presses.next()?;
+        Some(first && presses.all(|repeat| repeat))
+    })
 }
 
 /// Closes the hosted setup form once the open dialog is no longer a setup form: it closed, or another took its place.

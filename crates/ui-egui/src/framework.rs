@@ -134,7 +134,7 @@ impl SoundApp {
     pub(crate) fn run_framework_dialogs(&mut self, ui: &mut egui::Ui) {
         self.framework_dialogs.run(ui);
         // A setup form's OK runs its command in the pass that pressed it.
-        crate::dialogs::setup_forms::finish(self);
+        crate::dialogs::setup_forms::finish(self, ui.ctx());
     }
 }
 
