@@ -1,4 +1,4 @@
-//! Test-only VST3 plugin for soundcraft-vst3-host (six audio module classes):
+//! Test-only VST3 plugin for soundcraft-vst3-host (seven audio module classes):
 //!
 //! - "Fixture Gain" (`Fx`): stereo or mono in → out × gain, with a separate edit controller
 //!   (connected through IConnectionPoint, synced through the component state). Params: 7 "Gain"
@@ -18,6 +18,9 @@
 //!   of output bus 0 when the host's buffers match the advertised layout (2.0 when the host set it
 //!   up and runs it with `kOffline`), -1.0 when they do not or when `process` gets another
 //!   `processMode` than `setupProcessing` did. Report 3 samples of latency.
+//! - "Fixture Echo" (`Fx`): stereo in → out one sample late, like the shortest delay line. It
+//!   keeps the last input sample until `setProcessing(false)`, which drops it (as plugins drop
+//!   delay lines and reverb tails there); `setActive` does not.
 //!
 //! The module checks the host's module lifecycle the way real plugins depend on it (see "module
 //! lifecycle" below) and aborts the process when it is broken.
@@ -39,6 +42,7 @@ const WIDE16_CID: TUID = uid(0x5C0A1D03, 0x11112222, 0x33334444, 0x55556666);
 const WIDE65B_CID: TUID = uid(0x5C0A1D04, 0x11112222, 0x33334444, 0x55556666);
 const WIDE65_CID: TUID = uid(0x5C0A1D05, 0x11112222, 0x33334444, 0x55556666);
 const WIDE32_CID: TUID = uid(0x5C0A1D06, 0x11112222, 0x33334444, 0x55556666);
+const ECHO_CID: TUID = uid(0x5C0A1D07, 0x11112222, 0x33334444, 0x55556666);
 
 fn copy_c8(src: &str, dst: &mut [c_char]) {
     for (d, s) in dst.iter_mut().zip(src.bytes().chain(std::iter::once(0))) {
@@ -73,6 +77,52 @@ unsafe fn channels<'a>(bus: &AudioBusBuffers, frames: usize) -> Vec<&'a mut [f32
     table.iter().map(|&p| unsafe { std::slice::from_raw_parts_mut(p, frames) }).collect()
 }
 
+// ---- call log ------------------------------------------------------------------------------
+
+thread_local! {
+    /// The Fixture Gain component's `setActive`/`setProcessing` calls made on this thread, oldest
+    /// first. Thread-local so tests running in parallel do not see each other's calls.
+    static CALLS: std::cell::RefCell<Vec<&'static str>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+thread_local! {
+    /// Test switches for the Fixture Gain component on this thread: refuse the next
+    /// `setActive(true)`, and forget the gain on every `setActive(true)` (as a plugin that resets
+    /// its parameters while activating).
+    static FAIL_NEXT_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static FORGET_GAIN_ON_ACTIVATE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static ECHO_MEMORY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Test hook: `fail_next_activate` makes the next `setActive(true)` on this thread fail;
+/// `forget_gain` makes every `setActive(true)` on this thread reset the gain to its start value.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_activation_mode(fail_next_activate: bool, forget_gain: bool) {
+    FAIL_NEXT_ACTIVATE.with(|c| c.set(fail_next_activate));
+    FORGET_GAIN_ON_ACTIVATE.with(|c| c.set(forget_gain));
+}
+
+/// Test hook: when enabled on this thread, `GainProcessor` adds the previous block's last input
+/// sample to the output and clears that memory on `setActive(true)`.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_set_echo_memory(enabled: bool) {
+    ECHO_MEMORY.with(|c| c.set(enabled));
+}
+
+fn log_call(call: &'static str) {
+    let _ = CALLS.try_with(|c| c.borrow_mut().push(call));
+}
+
+/// Test hook: writes this thread's logged calls, comma separated, into `buf` (at most `cap`
+/// bytes), clears the log and returns the number of bytes written.
+#[unsafe(no_mangle)]
+extern "C" fn fixture_take_call_log(buf: *mut u8, cap: usize) -> usize {
+    let text = CALLS.with(|c| c.take()).join(",");
+    let n = text.len().min(cap);
+    unsafe { std::ptr::copy_nonoverlapping(text.as_ptr(), buf, n) };
+    n
+}
+
 // ---- gain ----------------------------------------------------------------------------------
 
 struct GainProcessor {
@@ -81,6 +131,8 @@ struct GainProcessor {
     /// Normalized mode (C = 1.0).
     mode: AtomicU64,
     arrangement: AtomicU64,
+    /// Optional 1-sample-from-previous-block memory (`f32` bits), cleared on `setActive(true)`.
+    prev_sample: AtomicU32,
     _live: Live,
 }
 
@@ -134,7 +186,17 @@ impl IComponentTrait for GainProcessor {
     unsafe fn activateBus(&self, _m: MediaType, _d: BusDirection, _i: i32, _s: TBool) -> tresult {
         kResultOk
     }
-    unsafe fn setActive(&self, _state: TBool) -> tresult {
+    unsafe fn setActive(&self, state: TBool) -> tresult {
+        log_call(if state != 0 { "setActive(true)" } else { "setActive(false)" });
+        if state != 0 {
+            if FAIL_NEXT_ACTIVATE.with(|c| c.replace(false)) {
+                return kInternalError;
+            }
+            self.prev_sample.store(0.0f32.to_bits(), Ordering::Relaxed);
+            if FORGET_GAIN_ON_ACTIVATE.with(|c| c.get()) {
+                self.gain.store(0.25f64.to_bits(), Ordering::Relaxed);
+            }
+        }
         kResultOk
     }
     unsafe fn setState(&self, state: *mut IBStream) -> tresult {
@@ -190,7 +252,8 @@ impl IAudioProcessorTrait for GainProcessor {
         assert!(s.maxSamplesPerBlock > 0 && s.sampleRate > 0.0);
         kResultOk
     }
-    unsafe fn setProcessing(&self, _state: TBool) -> tresult {
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
+        log_call(if state != 0 { "setProcessing(true)" } else { "setProcessing(false)" });
         kNotImplemented
     }
     unsafe fn process(&self, data: *mut ProcessData) -> tresult {
@@ -216,11 +279,16 @@ impl IAudioProcessorTrait for GainProcessor {
         }
         let frames = d.numSamples.max(0) as usize;
         let g = 2.0 * f64::from_bits(self.gain.load(Ordering::Relaxed)) as f32;
+        let echo = ECHO_MEMORY.with(|c| c.get());
+        let prev = if echo { f32::from_bits(self.prev_sample.load(Ordering::Relaxed)) } else { 0.0 };
         let (ins, outs) = unsafe { (channels(&*d.inputs, frames), channels(&*d.outputs, frames)) };
         for (i, o) in ins.iter().zip(outs) {
             for (x, y) in i.iter().zip(o.iter_mut()) {
-                *y = g * x;
+                *y = g * x + prev;
             }
+        }
+        if echo && let Some(last) = ins.first().and_then(|c| c.last()) {
+            self.prev_sample.store(last.to_bits(), Ordering::Relaxed);
         }
         kResultOk
     }
@@ -740,6 +808,116 @@ impl IAudioProcessorTrait for Wide {
     }
 }
 
+// ---- echo ----------------------------------------------------------------------------------
+
+struct Echo {
+    /// The last input sample of each channel (f32 bits), played at the start of the next block.
+    held: [AtomicU32; 2],
+    _live: Live,
+}
+
+impl Class for Echo {
+    type Interfaces = (IComponent, IAudioProcessor);
+}
+
+impl IPluginBaseTrait for Echo {
+    unsafe fn initialize(&self, _context: *mut FUnknown) -> tresult {
+        kResultOk
+    }
+    unsafe fn terminate(&self) -> tresult {
+        kResultOk
+    }
+}
+
+impl IComponentTrait for Echo {
+    unsafe fn getControllerClassId(&self, _class_id: *mut TUID) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn setIoMode(&self, _mode: IoMode) -> tresult {
+        kResultOk
+    }
+    unsafe fn getBusCount(&self, media: MediaType, _dir: BusDirection) -> i32 {
+        if media == MediaTypes_::kAudio as MediaType { 1 } else { 0 }
+    }
+    unsafe fn getBusInfo(&self, media: MediaType, dir: BusDirection, index: i32, bus: *mut BusInfo) -> tresult {
+        if media != MediaTypes_::kAudio as MediaType || index != 0 {
+            return kInvalidArgument;
+        }
+        audio_bus(bus, dir, "Main");
+        kResultOk
+    }
+    unsafe fn getRoutingInfo(&self, _i: *mut RoutingInfo, _o: *mut RoutingInfo) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn activateBus(&self, _m: MediaType, _d: BusDirection, _i: i32, _s: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setActive(&self, _state: TBool) -> tresult {
+        kResultOk
+    }
+    unsafe fn setState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+    unsafe fn getState(&self, _state: *mut IBStream) -> tresult {
+        kResultOk
+    }
+}
+
+impl IAudioProcessorTrait for Echo {
+    unsafe fn setBusArrangements(&self, inputs: *mut SpeakerArrangement, n_in: i32, outputs: *mut SpeakerArrangement, n_out: i32) -> tresult {
+        if n_in != 1 || n_out != 1 {
+            return kResultFalse;
+        }
+        // SAFETY: the host passes arrays of `n_in` input and `n_out` output arrangements, valid
+        // for this call; both counts are 1 here, so the first entry of each exists.
+        let (i, o) = unsafe { (*inputs, *outputs) };
+        if i == o && (i == SpeakerArr::kStereo || i == SpeakerArr::kMono) { kResultTrue } else { kResultFalse }
+    }
+    unsafe fn getBusArrangement(&self, _dir: BusDirection, _index: i32, _arr: *mut SpeakerArrangement) -> tresult {
+        kNotImplemented
+    }
+    unsafe fn canProcessSampleSize(&self, size: i32) -> tresult {
+        if size == SymbolicSampleSizes_::kSample32 as i32 { kResultOk } else { kNotImplemented }
+    }
+    unsafe fn getLatencySamples(&self) -> u32 {
+        0
+    }
+    unsafe fn setupProcessing(&self, _setup: *mut ProcessSetup) -> tresult {
+        kResultOk
+    }
+    unsafe fn setProcessing(&self, state: TBool) -> tresult {
+        if state == 0 {
+            self.held.iter().for_each(|h| h.store(0, Ordering::Relaxed));
+        }
+        kResultOk
+    }
+    unsafe fn process(&self, data: *mut ProcessData) -> tresult {
+        // SAFETY: the host passes a valid `ProcessData` that outlives this call.
+        let d = unsafe { &*data };
+        if d.numInputs != 1 || d.numOutputs != 1 {
+            return kResultOk;
+        }
+        let frames = d.numSamples.max(0) as usize;
+        // SAFETY: with one input and one output bus, `inputs` and `outputs` each point at one
+        // `AudioBusBuffers` whose channel tables hold `numChannels` buffers of at least
+        // `numSamples` floats, valid for this call; the host keeps inputs and outputs apart.
+        let (ins, outs) = unsafe { (channels(&*d.inputs, frames), channels(&*d.outputs, frames)) };
+        for ((i, o), held) in ins.iter().zip(outs).zip(&self.held) {
+            let mut last = f32::from_bits(held.load(Ordering::Relaxed));
+            for (x, y) in i.iter().zip(o.iter_mut()) {
+                let now = *x;
+                *y = last;
+                last = now;
+            }
+            held.store(last.to_bits(), Ordering::Relaxed);
+        }
+        kResultOk
+    }
+    unsafe fn getTailSamples(&self) -> u32 {
+        1
+    }
+}
+
 // ---- factory -------------------------------------------------------------------------------
 
 struct Factory {
@@ -750,7 +928,7 @@ impl Class for Factory {
     type Interfaces = (IPluginFactory2,);
 }
 
-const CLASSES: [(TUID, &str, &str, &str); 7] = [
+const CLASSES: [(TUID, &str, &str, &str); 8] = [
     (GAIN_CID, "Audio Module Class", "Fixture Gain", "Fx"),
     (GAIN_CTRL_CID, "Component Controller Class", "Fixture Gain", ""),
     (SYNTH_CID, "Audio Module Class", "Fixture Synth", "Instrument|Synth"),
@@ -758,6 +936,7 @@ const CLASSES: [(TUID, &str, &str, &str); 7] = [
     (WIDE32_CID, "Audio Module Class", "Fixture Wide 32 buses", "Fx"),
     (WIDE65B_CID, "Audio Module Class", "Fixture Wide 65 buses", "Fx"),
     (WIDE65_CID, "Audio Module Class", "Fixture Wide 65 channels", "Fx"),
+    (ECHO_CID, "Audio Module Class", "Fixture Echo", "Fx"),
 ];
 
 impl IPluginFactoryTrait for Factory {
@@ -789,6 +968,7 @@ impl IPluginFactoryTrait for Factory {
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 mode: AtomicU64::new(0f64.to_bits()),
                 arrangement: AtomicU64::new(SpeakerArr::kStereo),
+                prev_sample: AtomicU32::new(0.0f32.to_bits()),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
@@ -801,6 +981,8 @@ impl IPluginFactoryTrait for Factory {
             .to_com_ptr::<FUnknown>()
         } else if cid == SYNTH_CID {
             ComWrapper::new(Synth { level: AtomicU32::new(0), _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
+        } else if cid == ECHO_CID {
+            ComWrapper::new(Echo { held: [AtomicU32::new(0), AtomicU32::new(0)], _live: Live::new(&OBJECTS) }).to_com_ptr::<FUnknown>()
         } else if let Some((buses, channels)) = [(WIDE16_CID, (16, 64)), (WIDE32_CID, (32, 2)), (WIDE65B_CID, (65, 2)), (WIDE65_CID, (1, 65))]
             .into_iter()
             .find_map(|(c, layout)| (c == cid).then_some(layout))

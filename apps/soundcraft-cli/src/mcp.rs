@@ -13,8 +13,8 @@ struct Setup {
     demo: bool,
     roots: Option<std::sync::Arc<AutomationRoots>>,
     /// The app's settings folder plain `mcp` finds the open window through; `None` with
-    /// --headless (or --demo or automation roots, which imply it), without the suite's `AI-MCP`
-    /// flag, or when there is no settings folder.
+    /// --headless (or --demo or automation roots, which imply it) or when there is no settings
+    /// folder.
     live: Option<PathBuf>,
 }
 
@@ -24,17 +24,19 @@ fn setup(args: &McpArgs) -> Result<Setup, CliError> {
     let read: Vec<&std::path::Path> = args.automation.automation_read_root.iter().map(PathBuf::as_path).collect();
     let write: Vec<&std::path::Path> = args.automation.automation_write_root.iter().map(PathBuf::as_path).collect();
     let roots = AutomationRoots::new(&read, &write)?;
-    // Without the suite's `AI-MCP` flag there is no launcher switch to follow: headless, as `mcp`
-    // always was. Explicit automation roots keep every call inside them, so they imply headless
-    // too: the open window keeps agents to its own agent folders, not to the command's roots.
-    let headless = args.headless || args.demo || args.connect.is_some() || roots.is_some() || !agents::mcp_flag();
+    // Explicit automation roots keep every call inside them, so they imply headless: the open
+    // window keeps agents to its own agent folders, not to the command's roots. Who lets agents
+    // into the window (the launcher's switch with the suite's `AI-MCP` flag, SoundCraft's own
+    // Let AI agents use this window without it) is read before every call (`agents::allowed_now`).
+    let headless = args.headless || args.demo || args.connect.is_some() || roots.is_some();
     let live = if headless { None } else { soundcraft_automation::profile::config_dir() };
     Ok(Setup { connect: args.connect.clone(), demo: args.demo, roots, live })
 }
 
 /// The note `--connect` prints: it still works for one release.
 pub(crate) const CONNECT_DEPRECATED: &str = "soundcraft-cli: --connect is deprecated and will be removed in a later release: \
-plain `soundcraft-cli mcp` works in the open SoundCraft window while the ArtCraft Launcher's Settings › AI agents switch lets agents in";
+plain `soundcraft-cli mcp` works in the open SoundCraft window once it lets agents in (without the suite's AI-MCP flag, \
+Preferences › AI Agents › Let AI agents use this window; with it, the ArtCraft Launcher's Settings › AI agents switch)";
 
 /// Serves on the process's real stdin and stdout; only the notes go to `err`.
 pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {

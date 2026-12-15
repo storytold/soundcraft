@@ -140,7 +140,6 @@ pub struct Recorder {
     shared: Arc<Shared>,
     /// Live input for monitoring (always fed while the input stream runs).
     pub monitor: Arc<InputRing>,
-    #[cfg(not(target_os = "freebsd"))]
     _stream: Option<cpal::Stream>,
     pub device_name: String,
     pub sample_rate: u32,
@@ -153,7 +152,6 @@ pub struct Recorder {
 
 /// The input stream: device samples are converted to f32 in a scratch buffer allocated here (so
 /// the callback never allocates), then feed the monitor ring and, while armed, the capture.
-#[cfg(not(target_os = "freebsd"))]
 fn build_input<T>(
     device: &cpal::Device,
     config: cpal::StreamConfig,
@@ -231,7 +229,6 @@ impl Recorder {
     /// Open the input device `audio` chooses (else the default) at its chosen rate and buffer
     /// size when the device offers them, else at the device's defaults. Integer devices (ASIO
     /// drivers usually are) are converted to f32.
-    #[cfg(not(target_os = "freebsd"))]
     pub fn open_with(audio: &crate::AudioConfig) -> Result<Recorder, String> {
         use cpal::traits::{DeviceTrait, StreamTrait};
         let host = crate::devices::host(audio);
@@ -283,11 +280,6 @@ impl Recorder {
         stream.play().map_err(|e| e.to_string())?;
         let seen = (0, Instant::now());
         Ok(Recorder { monitor, shared, _stream: Some(stream), device_name: name, sample_rate: config.sample_rate, channels, writer: None, seen })
-    }
-
-    #[cfg(target_os = "freebsd")]
-    pub fn open_with(_audio: &crate::AudioConfig) -> Result<Recorder, String> {
-        Err("recording is not supported on this platform yet".into())
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
@@ -549,6 +541,25 @@ mod tests {
     }
 
     #[test]
+    fn take_files_keep_float_headroom_signed_zero_subnormals_and_silence() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-float-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Headroom.wav");
+        // Inputs 2 and 0 of a three-channel device, so the take reorders what it keeps.
+        let mut take = TakeWriter::create(TrackId(1), vec![2, 0], path.clone(), 48_000, ONE_FILE).unwrap();
+        take.write(&[1.25, -2.5, -0.0, f32::from_bits(1), -0.25, 4.0, 0.0, 9.0, 0.0], 3);
+        take.write_header();
+        assert!(take.error.is_none());
+        let expected = [vec![-0.0, 4.0, 0.0], vec![1.25, f32::from_bits(1), 0.0]];
+        let payload: Vec<u8> = (0..3).flat_map(|frame| expected.iter().flat_map(move |channel| channel[frame].to_le_bytes())).collect();
+        assert!(std::fs::read(&path).unwrap().ends_with(&payload), "the stored samples changed");
+        let bits = |channels: &[Vec<f32>]| channels.iter().map(|c| c.iter().map(|s| s.to_bits()).collect::<Vec<_>>()).collect::<Vec<_>>();
+        assert_eq!(bits(&decode(&path)), bits(&expected));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn nan_and_infinite_input_records_as_silence() {
         let shared = Shared::new(CaptureRing::new(8));
         let (mut owed, mut out) = (0, Vec::new());
@@ -583,7 +594,6 @@ mod tests {
         Recorder {
             shared: Arc::clone(shared),
             monitor: InputRing::new(1, 48_000),
-            #[cfg(not(target_os = "freebsd"))]
             _stream: None,
             device_name: "Mic In".into(),
             sample_rate: 48_000,
