@@ -6,17 +6,21 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
-use soundcraft_model::TrackId;
 
 use crate::SoundApp;
 
 /// `ui.plugin_thumbnail {track?, slot}`: captures the open editor of the plugin in that insert slot
-/// (`slot: "instrument"` for the track's instrument; `track` defaults to the selected one) and keeps
+/// (`slot: "instrument"` for the track's instrument; `track`, an id or name, defaults to the selected one) and keeps
 /// it as the plugin's thumbnail. → `{plugin, thumbnail: path}`.
 pub(crate) fn command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     const ID: &str = "ui.plugin_thumbnail";
-    let track = match p.get("track").and_then(Value::as_u64) {
-        Some(t) => TrackId(t),
+    // A track named or numbered is that track or an error, never the selection instead.
+    let named = match p.get("track") {
+        None | Some(Value::Null) => None,
+        Some(_) => soundcraft_engine::cmd::track_param(&app.engine, ID, p, "track").map_err(|e| e.to_string())?,
+    };
+    let track = match named {
+        Some(t) => t,
         None => *app.engine.target_tracks().first().ok_or(format!("{ID}: `track` required (no track is selected)"))?,
     };
     let slot = match p.get("slot") {

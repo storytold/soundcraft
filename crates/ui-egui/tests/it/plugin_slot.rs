@@ -341,6 +341,19 @@ fn capturing_without_an_open_plugin_window_is_refused_and_keeps_nothing() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A `track` that names no track (a fraction, a negative number, an unknown name) is refused, never taken as the
+/// selected track's plugin.
+#[test]
+fn a_thumbnail_for_a_mistyped_track_is_refused_not_taken_from_the_selected_one() {
+    let mut a = app(true);
+    let (plugin, _) = unique_effect();
+    a.run("mix.insert", json!({"plugin": plugin, "slot": 0})).unwrap();
+    for track in [json!(1.5), json!(-1), json!("No such track"), json!(true)] {
+        let err = a.run("ui.plugin_thumbnail", json!({"track": track, "slot": 0})).unwrap_err();
+        assert!(err.contains("track") && !err.contains("window"), "{track}: {err}");
+    }
+}
+
 #[test]
 fn a_browser_handed_an_empty_slot_never_replaces_what_filled_it_meanwhile() {
     let mut h = harness(app(true));
