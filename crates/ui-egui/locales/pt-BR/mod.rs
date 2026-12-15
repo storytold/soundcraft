@@ -18,6 +18,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "From {start} to {end}." => "De {start} a {end}.",
         "Collapsed folder. Clips play at these times. {times}" => "Pasta recolhida. Os clipes são reproduzidos nestes intervalos. {times}",
         "{name} clip preview" => "{name}, prévia dos clipes",
+        "{} track name" => "{}, nome da faixa",
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",
         "+" => "+",
