@@ -1007,11 +1007,15 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"moved": false, "index": at, "folder": folder.map(|f| f.0)}));
     }
     let new_bus = folder.and_then(|f| folder_bus(s, f));
-    let changes: Vec<(TrackId, Option<Route>)> = changes.into_iter().map(|(h, old)| (h, old.and_then(|f| folder_bus(s, f)))).collect();
+    // Each changed head's old bus, looking each old folder up once: a large selection leaving a few folders, or
+    // entering one, costs one pass over the tracks below rather than a search of the list per head.
+    let mut buses: std::collections::HashMap<TrackId, Option<Route>> = std::collections::HashMap::new();
+    let changes: std::collections::HashMap<TrackId, Option<Route>> =
+        changes.into_iter().map(|(h, old)| (h, old.and_then(|f| buses.entry(f).or_insert_with(|| folder_bus(s, f)).clone()))).collect();
     let s = e.session_mut();
     crate::folders::apply_order(s, &new_order);
-    for (h, old_bus) in changes {
-        let Some(moved) = s.track_mut(h) else { continue };
+    for moved in &mut s.tracks {
+        let Some(old_bus) = changes.get(&moved.id) else { continue };
         moved.folder = folder;
         if old_bus.is_some() && Some(&moved.mixer.output) == old_bus.as_ref() {
             moved.mixer.output = new_bus.clone().unwrap_or(Route::Main);

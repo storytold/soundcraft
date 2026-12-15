@@ -384,3 +384,28 @@ fn a_track_a_command_adds_among_a_folders_members_keeps_the_folder_whole() {
     assert_eq!([parent(&e, "A"), parent(&e, "Y")], [Some("F".into()), Some("F".into())]);
     assert_blocks_whole(&e);
 }
+
+#[test]
+fn many_tracks_from_different_places_join_a_routing_folder_in_one_move() {
+    let mut e = session();
+    let loose: Vec<String> = (0..300).map(|i| format!("L{i}")).collect();
+    for name in &loose {
+        e.execute("track.new", &json!({"name": name})).unwrap();
+    }
+    e.execute("track.output", &json!({"tracks": ["L7"], "output": "Out 3-4", "create_bus": false})).unwrap();
+    let elsewhere = output(&e, "L7");
+    // From the top level and from Folder 2 at once: each leaves its own bus for Folder 1's, wherever it starts.
+    let mut picked: Vec<&str> = loose.iter().map(String::as_str).collect();
+    picked.extend(["T3", "T6"]);
+    e.execute("track.move", &json!({"tracks": picked, "folder": "Folder 1", "to": 0})).unwrap();
+    let bus = folder_bus(&e, "Folder 1");
+    for name in loose.iter().map(String::as_str).chain(["T3", "T6"]) {
+        assert_eq!(parent(&e, name).as_deref(), Some("Folder 1"), "{name} joined the folder");
+        if name != "L7" {
+            assert_eq!(output(&e, name), bus, "{name} routes to the folder's bus");
+        }
+    }
+    assert_eq!(output(&e, "L7"), elsewhere, "a track routed elsewhere keeps its output");
+    assert_eq!(output(&e, "T5"), folder_bus(&e, "Folder 2"), "a track left behind keeps its folder's bus");
+    assert_blocks_whole(&e);
+}
