@@ -87,7 +87,7 @@ fn pan(h: &Harness<SoundApp>) -> f32 {
 #[test]
 fn ctrl_dragging_a_sends_level_is_as_fine_as_shift_dragging_it() {
     let mut h = harness();
-    let at = h.get_by_label("Send A level for Vox").rect().center();
+    let at = h.get_by_label("Verb, Send A level for Vox").rect().center();
     let by = vec2(0.0, -40.0);
     let plain = drag(&mut h, at, by, Modifiers::NONE, level);
     let shift = drag(&mut h, at, by, Modifiers::SHIFT, level);
@@ -101,7 +101,7 @@ fn ctrl_dragging_a_sends_level_is_as_fine_as_shift_dragging_it() {
 
 /// Opens the send's options menu with a right-click on its level.
 fn options_menu(h: &mut Harness<SoundApp>) {
-    let at = h.get_by_label("Send A level for Vox").rect().center();
+    let at = h.get_by_label("Verb, Send A level for Vox").rect().center();
     h.hover_at(at);
     for pressed in [true, false] {
         h.event(Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE });
@@ -197,7 +197,7 @@ fn track_pan(h: &Harness<SoundApp>) -> f32 {
 #[test]
 fn pan_knobs_turn_a_tenth_as_far_with_ctrl_held() {
     let mut h = harness();
-    h.get_by_label("Send A level for Vox").click();
+    h.get_by_label("Verb, Send A level for Vox").click();
     h.run_steps(3);
     let knobs: [(&str, fn(&Harness<SoundApp>) -> f32); 2] =
         [("Send pan (drag; double-click centres)", pan), ("Pan (drag; double-click centres)", track_pan)];
