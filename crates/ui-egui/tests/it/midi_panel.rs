@@ -251,14 +251,14 @@ fn a_clip_switch_in_the_velocity_click_frame_edits_neither_clip() {
     h.run_steps(6);
     h.state_mut().midi.selected = vec![0];
     h.step();
-    let before = [notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity];
-    let point = h.get_by_label("Vel +10").rect().center();
-    h.event(Event::PointerMoved(point));
-    h.event(button(point, true));
+    // A plain click raises A's selected note, so the click below does reach the button.
+    h.get_by_label("Vel +10").click();
     h.step();
-    // The control channel retargets the editor between the press and the release.
+    assert_eq!(notes(h.state(), a)[0].velocity, 110);
+    let before = [notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity];
+    // The control channel retargets the editor after the click arrives and before the frame that handles it.
+    h.get_by_label("Vel +10").click();
     h.state_mut().run("edit.select", json!({"clips": [b.0]})).unwrap();
-    h.event(button(point, false));
     h.step();
     assert_eq!([notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity], before, "a click that lands after the switch edits neither clip");
     assert!(h.state().midi.selected.is_empty(), "the old clip's selection does not carry over");
