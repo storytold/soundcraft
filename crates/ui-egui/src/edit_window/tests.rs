@@ -770,6 +770,67 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     assert_eq!(after.start - clip.start, by, "the clip trails the pointer");
 }
 
+/// Where a clip drag or trim gesture would put the edge it moves, and whether that lands on the grid.
+fn gesture_edge(h: &Harness<SoundApp>, clip: &Clip) -> (Samples, bool) {
+    let s = h.state().engine.session();
+    let at = match &h.state().gesture {
+        Some(Gesture::MoveClips(drag)) => clip.start + drag.delta,
+        Some(Gesture::TrimStart { to, .. } | Gesture::TrimEnd { to, .. }) => *to,
+        g => panic!("unexpected gesture {g:?}"),
+    };
+    (at, s.snap_to_grid_excluding(at, &[clip.id]) == at)
+}
+
+/// #2036, #2037: holding Command during a clip move or trim swaps free placement and grid snapping until it is released.
+#[test]
+fn holding_command_mid_drag_swaps_grid_and_slip_until_released() {
+    for (mode, trim) in [("slip", false), ("grid", false), ("slip", true), ("grid", true)] {
+        let mut h = smart_demo();
+        h.state_mut().engine.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": if trim { "trim" } else { "grabber" }})).unwrap();
+        h.step();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 160.0 && xs > tl.min.x + 60.0 && xe < tl.max.x - 200.0);
+        let s = h.state().engine.session();
+        let grab =
+            pos2(if trim { x_of(s, tl, clip.end()) - 4.0 } else { (x_of(s, tl, clip.start) + x_of(s, tl, clip.end())) / 2.0 }, lane.center().y);
+        let grid = mode == "grid";
+        // A trim shortens the clip, so its file never stops the edge.
+        let dir = if trim { -1.0 } else { 1.0 };
+        start_drag(&mut h, grab);
+        // Try a few offsets so a free position that happens to sit on a grid line can't pass for snapping.
+        let mut off_grid = false;
+        for dx in [37.0, 53.0, 71.0, 89.0] {
+            h.hover_at(grab + vec2(dir * dx, 0.0));
+            h.step();
+            let (_, on) = gesture_edge(&h, &clip);
+            assert!(!grid || on, "{mode} trim={trim}: no snap without Command");
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+            h.step();
+            let (_, held) = gesture_edge(&h, &clip);
+            assert!(grid || held, "{mode} trim={trim}: holding Command did not snap to the grid");
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.step();
+            let (_, released) = gesture_edge(&h, &clip);
+            assert_eq!(released, on, "{mode} trim={trim}: releasing Command did not return to the edit mode");
+            if grid && !held || !grid && !on {
+                off_grid = true;
+            }
+        }
+        assert!(off_grid, "{mode} trim={trim}: free placement never left the grid");
+        // The edit lands where the gesture showed it while Command is held at release.
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+        h.step();
+        let (want, _) = gesture_edge(&h, &clip);
+        h.drop_at(grab + vec2(dir * 89.0, 0.0));
+        h.step();
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.step();
+        let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
+        assert_eq!(if trim { after.end() } else { after.start }, want, "{mode} trim={trim}: the edit did not land where it was shown");
+    }
+}
+
 fn grouped_grabber() -> (Harness<'static, SoundApp>, [ClipId; 6], u64) {
     use soundcraft_model::ChannelFormat;
     let mut session = Session::default();
@@ -2796,13 +2857,14 @@ fn alt_click_on_a_marker_deletes_it() {
 }
 
 #[test]
-fn short_track_name_is_centered_and_long_name_is_left_aligned() {
+fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     let mut h = harness(2);
     let s = h.state().engine.session_arc();
     let first = s.tracks[0].id.0;
     let second = s.tracks[1].id.0;
+    let long = "A Very Long Track Name That Exceeds Header Width";
     h.state_mut().run("track.rename", json!({"track": first, "name": "Vocal"})).unwrap();
-    h.state_mut().run("track.rename", json!({"track": second, "name": "A Very Long Track Name That Exceeds Header Width"})).unwrap();
+    h.state_mut().run("track.rename", json!({"track": second, "name": long})).unwrap();
     h.step();
 
     let r0 = row(&h, 0);
@@ -2812,15 +2874,19 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
         Shape::Text(t) if t.galley.text() == "Vocal" && s.clip_rect.intersects(r0) => Some((t.pos, t.galley.size())),
         _ => None,
     });
+    // The long name's plate is its clip rect: the one text in the second header clipped to less than it.
     let long_text = h.output().shapes.iter().find_map(|s| match &s.shape {
-        Shape::Text(t) if t.galley.text() == "A Very Long Track Name That Exceeds Header Width" && s.clip_rect.intersects(r1) => Some(t.pos),
+        Shape::Text(t) if t.galley.text().starts_with("AV") && s.clip_rect.intersects(r1) => Some((t, s.clip_rect)),
         _ => None,
     });
 
     let (first_pos, first_size) = first_text.expect("short track name should be rendered in edit header");
-    let long_pos = long_text.expect("long track name should be rendered in edit header");
+    let (long_text, plate) = long_text.expect("long track name should be rendered shortened in edit header");
 
-    assert_eq!(long_pos.x, r1.min.x + 17.5);
+    assert!(long_text.galley.text().len() < long.len(), "{:?} is shortened", long_text.galley.text());
+    assert!(plate.contains_rect(long_text.visual_bounding_rect()), "{:?} fits its plate", long_text.galley.text());
+    let long_center_x = long_text.visual_bounding_rect().center().x;
+    assert!((long_center_x - plate.center().x).abs() <= 1.0, "shortened name should be centered (center was at {long_center_x})");
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
@@ -3076,6 +3142,912 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {
+    let id = s.add_marker(name, soundcraft_model::MarkerKind::Marker, at, at);
+    let m = s.markers.iter_mut().find(|m| m.id == id).unwrap();
+    m.ruler = ruler;
+    m.color = Some(color);
+}
+
+/// The band of the stop that holds `name`, if that stop has one.
+fn band_of(stops: &[rulers::MarkerStop], name: &str) -> Option<Range> {
+    stops.iter().find(|stop| stop.markers.iter().any(|m| m.name == name)).and_then(|stop| stop.band)
+}
+
+fn lane_one_session() -> Session {
+    let mut s = Session::default();
+    point_marker(&mut s, "Verse", 1_000, 1, [200, 40, 40]);
+    point_marker(&mut s, "Other lane", 3_000, 2, [40, 200, 40]);
+    s.add_marker("Stored", soundcraft_model::MarkerKind::Selection, 2_000, 2_500);
+    point_marker(&mut s, "On a track", 3_500, 1, [40, 200, 200]);
+    s.markers.last_mut().unwrap().track = Some(soundcraft_model::TrackId(7));
+    point_marker(&mut s, "Chorus", 5_000, 1, [40, 40, 200]);
+    point_marker(&mut s, "Coda", 12_000, 1, [90, 90, 90]);
+    s
+}
+
+#[test]
+fn marker_bands_reach_the_next_marker_on_their_own_lane_only() {
+    let s = lane_one_session();
+    let stops = rulers::marker_stops(&s.markers, 1, 10_000);
+    let (verse, chorus, coda) = (band_of(&stops, "Verse").unwrap(), band_of(&stops, "Chorus").unwrap(), band_of(&stops, "Coda").unwrap());
+    assert_eq!(verse.end, chorus.start, "a band reaches the next marker on its lane, past other lanes, stored selections and track markers");
+    assert_eq!(chorus.end, coda.start);
+    assert_eq!(coda.end, coda.start, "a marker past the session's end does not reach into the view");
+    assert!(band_of(&stops, "Stored").is_none(), "a stored selection draws no band");
+    assert!(
+        !stops.iter().flat_map(|stop| &stop.markers).any(|m| m.name == "Other lane" || m.name == "On a track"),
+        "only the lane's own session markers"
+    );
+    let lane2 = rulers::marker_stops(&s.markers, 2, 10_000);
+    assert_eq!(lane2.len(), 1);
+    assert!(lane2[0].band.unwrap().end > chorus.start, "a band on another lane is not cut by lane 1's markers");
+}
+
+#[test]
+fn marker_stops_do_not_depend_on_the_order_markers_are_stored_in() {
+    let s = lane_one_session();
+    let mut reversed = s.clone();
+    reversed.markers.reverse();
+    let names = |s: &Session| -> Vec<(Vec<String>, Option<Range>)> {
+        rulers::marker_stops(&s.markers, 1, 10_000).iter().map(|stop| (stop.markers.iter().map(|m| m.name.clone()).collect(), stop.band)).collect()
+    };
+    assert_eq!(names(&s), names(&reversed));
+}
+
+#[test]
+fn the_last_band_ends_at_the_session_end() {
+    let mut s = Session::default();
+    point_marker(&mut s, "Verse", 1_000, 1, [200, 40, 40]);
+    point_marker(&mut s, "Chorus", 4_000, 1, [40, 40, 200]);
+    let stops = rulers::marker_stops(&s.markers, 1, 9_000);
+    assert_eq!(stops.last().unwrap().band.unwrap().end, 9_000);
+}
+
+#[test]
+fn markers_at_one_sample_share_a_stop_in_number_order() {
+    let mut s = Session::default();
+    point_marker(&mut s, "Intro", 2_000, 1, [220, 120, 20]);
+    s.add_marker("Take", soundcraft_model::MarkerKind::Selection, 2_000, 2_400);
+    point_marker(&mut s, "Hook", 2_000, 1, [120, 20, 220]);
+    point_marker(&mut s, "Verse", 6_000, 1, [200, 40, 40]);
+    let stops = rulers::marker_stops(&s.markers, 1, 9_000);
+    assert_eq!(stops.len(), 2, "everything at one sample shares one stop");
+    let names: Vec<&str> = stops[0].markers.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Intro", "Take", "Hook"]);
+    assert_eq!(stops[0].band.unwrap().end, 6_000);
+    s.markers.reverse();
+    let reversed = rulers::marker_stops(&s.markers, 1, 9_000);
+    let names: Vec<&str> = reversed[0].markers.iter().map(|m| m.name.as_str()).collect();
+    assert_eq!(names, ["Intro", "Take", "Hook"], "number order, whatever order they are stored in");
+}
+
+#[test]
+fn marker_names_keep_their_contrast_on_any_band_colour() {
+    for r in (0..=255).step_by(15) {
+        for g in (0..=255).step_by(15) {
+            for b in (0..=255).step_by(15) {
+                let fill = Color32::from_rgb(r as u8, g as u8, b as u8);
+                assert!(contrast(rulers::ink_on(fill), fill) >= 4.5, "{fill:?}");
+            }
+        }
+    }
+    let fill = rulers::DEFAULT_MARKER_COLOUR;
+    assert!(contrast(rulers::ink_on(fill), fill) >= 4.5);
+}
+
+/// Three tracks with Verse and Chorus on marker ruler 1, a marker on lane 2 between them and one
+/// on lane 1 out of view to the right.
+fn marker_harness() -> (Harness<'static, SoundApp>, [Samples; 3]) {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |h: &Harness<SoundApp>, x: f32| sample_at(h.state().engine.session(), tl, x);
+    let (verse, lane2, chorus, beyond) = (at(&h, tl.min.x + 150.0), at(&h, tl.min.x + 250.0), at(&h, tl.min.x + 450.0), at(&h, tl.max.x + 400.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    point_marker(s, "Bridge", lane2, 2, [40, 200, 40]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    point_marker(s, "Beyond", beyond, 1, [90, 90, 90]);
+    h.run_steps(2);
+    (h, [verse, chorus, beyond])
+}
+
+fn marker_ruler(h: &Harness<SoundApp>) -> Rect {
+    use egui_kittest::kittest::NodeT;
+    let b = h.get_by_role_and_label(Role::Image, "Markers").accesskit_node().data().bounds().expect("the marker ruler has bounds");
+    Rect::from_min_max(pos2(b.x0 as f32, b.y0 as f32), pos2(b.x1 as f32, b.y1 as f32))
+}
+
+#[test]
+fn marker_ruler_draws_each_marker_as_a_band_to_the_next() {
+    let (h, [verse, chorus, _]) = marker_harness();
+    let (s, tl, row) = (h.state().engine.session(), timeline(&h), marker_ruler(&h));
+    let verse_band: Vec<Rect> = rects_in(&h, rgb([200, 40, 40]), row).into_iter().map(|(_, r)| r).collect();
+    assert_eq!(verse_band.len(), 1, "one band for Verse");
+    let (x0, x1) = (x_of(s, tl, verse), x_of(s, tl, chorus));
+    assert!((verse_band[0].min.x - x0).abs() <= 1.0, "the band starts at its marker");
+    assert!((verse_band[0].max.x - x1).abs() <= 1.0, "the band ends at the next marker on its lane, not at the other lane's");
+}
+
+#[test]
+fn marker_ruler_describes_the_markers_in_view() {
+    use egui_kittest::kittest::NodeT;
+    let (h, _) = marker_harness();
+    let node = h.get_by_role_and_label(Role::Image, "Markers");
+    let description = node.accesskit_node().description().unwrap_or_default().to_owned();
+    let (verse, chorus) = (description.find("Verse starts at"), description.find("Chorus starts at"));
+    assert!(verse.is_some() && chorus.is_some() && verse < chorus, "{description}");
+    assert!(!description.contains("Beyond"), "a marker out of view is not listed: {description}");
+    assert!(!description.contains("Bridge"), "a marker on another lane is not listed: {description}");
+    let s = h.state().engine.session();
+    let verse_at = s.markers.iter().find(|m| m.name == "Verse").map(|m| s.format_position(m.start, s.edit.main_counter)).unwrap();
+    assert!(description.contains(&format!("Verse starts at {verse_at}.")), "the start reads in the main counter: {description}");
+}
+
+#[test]
+fn clicking_a_marker_on_its_band_still_recalls_it() {
+    let (mut h, [_, chorus, _]) = marker_harness();
+    let (tl, row) = (timeline(&h), marker_ruler(&h));
+    let x = x_of(h.state().engine.session(), tl, chorus);
+    click(&mut h, pos2(x, row.center().y));
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(chorus));
+}
+
+#[test]
+fn each_ruler_marker_leaves_a_notch_between_track_rows() {
+    let (h, [verse, ..]) = marker_harness();
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let x = x_of(s, tl, verse);
+    let rows = &h.state().edit_layout.rows;
+    let notched: Vec<usize> = (1..rows.len())
+        .filter(|&i| {
+            let gap = (rows[i - 1].1[3] + rows[i].1[1]) / 2.0;
+            h.output().shapes.iter().any(|c| match &c.shape {
+                Shape::Path(p) if p.fill == rgb([200, 40, 40]) => {
+                    let r = Rect::from_points(&p.points);
+                    r.contains(pos2(x, gap)) && r.height() < rows[i].1[3] - rows[i].1[1]
+                }
+                _ => false,
+            })
+        })
+        .collect();
+    assert_eq!(notched, (1..rows.len()).collect::<Vec<_>>(), "a notch in every gap between rows");
+}
+
+/// The rectangles painted in `fill` inside `row`, leaving out name chips (clipped to their name).
+fn rects_in(h: &Harness<SoundApp>, fill: Color32, row: Rect) -> Vec<(usize, Rect)> {
+    h.output()
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::Rect(r) if r.fill == fill && row.contains(r.rect.center()) && c.clip_rect.min.x <= row.min.x + 0.5 => Some((i, r.rect)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Each painted text that reads `text`: where it starts, its colour, the rectangle it is clipped
+/// to, and its index among the painted shapes.
+fn texts(h: &Harness<SoundApp>, text: &str) -> Vec<(Pos2, Color32, Rect, usize)> {
+    h.output()
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::Text(t) if t.galley.text() == text => Some((t.pos, t.fallback_color, c.clip_rect, i)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn renaming(h: &Harness<SoundApp>) -> Option<soundcraft_model::MarkerId> {
+    match &h.state().dialogs.open {
+        Some(crate::dialogs::Dialog::MemoryLocation(d)) => d.id,
+        _ => None,
+    }
+}
+
+fn double_click(h: &mut Harness<SoundApp>, at: Pos2) {
+    click(h, at);
+    click(h, at);
+}
+
+#[test]
+fn markers_at_one_sample_both_show_and_each_answers_a_double_click() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Intro", at, 1, [220, 120, 20]);
+    point_marker(s, "Hook", at, 1, [120, 20, 220]);
+    let ids: Vec<_> = s.markers.iter().map(|m| m.id).collect();
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    assert!(!rects_in(&h, rgb([220, 120, 20]), row).is_empty() && !rects_in(&h, rgb([120, 20, 220]), row).is_empty(), "both colours show");
+    assert_eq!(texts(&h, "Intro / Hook").len(), 1, "both names show");
+    let x = x_of(h.state().engine.session(), tl, at);
+    let colours = [rgb([220, 120, 20]), rgb([120, 20, 220])];
+    let (bands, pins) = stripes(&h, &colours, row, x);
+    for (what, stripes) in [("band", bands), ("pin", pins)] {
+        assert_eq!(stripes.len(), 2, "{what}: one stripe per marker: {stripes:?}");
+        assert_eq!(stripes.iter().map(|(_, c)| *c).collect::<Vec<_>>(), colours, "{what}: number order, top to bottom");
+        let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
+        assert!((stripes[0].0.min.y - top).abs() < 0.01 && (stripes[1].0.max.y - bottom).abs() < 0.01, "{what}: the stripes fill the band's height");
+        assert!((stripes[0].0.max.y - stripes[1].0.min.y).abs() < 0.01, "{what}: they meet without overlapping");
+        assert!((stripes[0].0.height() - stripes[1].0.height()).abs() < 0.01, "{what}: equal shares");
+    }
+    double_click(&mut h, pos2(x, row.min.y + 4.0));
+    assert_eq!(renaming(&h), Some(ids[0]), "the upper stripe is the first marker");
+    h.state_mut().dialogs.open = None;
+    h.run_steps(30);
+    double_click(&mut h, pos2(x, row.max.y - 4.0));
+    assert_eq!(renaming(&h), Some(ids[1]), "the lower stripe is the second marker");
+}
+
+#[test]
+fn a_stored_selection_shows_over_a_band_in_either_order() {
+    for selection_first in [false, true] {
+        let mut h = harness(3);
+        let tl = timeline(&h);
+        let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+        let (band_at, from, to) = (at(100.0), at(200.0), at(300.0));
+        let s = h.state_mut().engine.session_mut();
+        let add_selection = |s: &mut Session| {
+            let id = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+            s.markers.iter_mut().find(|m| m.id == id).unwrap().color = Some([20, 180, 180]);
+        };
+        if selection_first {
+            add_selection(s);
+        }
+        point_marker(s, "Verse", band_at, 1, [200, 40, 40]);
+        if !selection_first {
+            add_selection(s);
+        }
+        h.run_steps(2);
+        let row = marker_ruler(&h);
+        let band = rects_in(&h, rgb([200, 40, 40]), row);
+        let selection = rects_in(&h, rgb([20, 180, 180]).gamma_multiply(0.5), row);
+        assert!(!band.is_empty() && !selection.is_empty());
+        assert!(selection[0].0 > band[0].0, "the selection paints after the band (selection first: {selection_first})");
+    }
+}
+
+#[test]
+fn a_marker_at_the_session_end_keeps_its_band_at_any_zoom() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let end = h.state().engine.session().content_end();
+    point_marker(h.state_mut().engine.session_mut(), "End", end, 1, [200, 40, 40]);
+    let mut widths = Vec::new();
+    for spp in [200.0, 800.0] {
+        let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+        zoom.samples_per_px = spp;
+        zoom.scroll = (end - (200.0 * spp) as Samples).max(0);
+        h.run_steps(2);
+        let band = rects_in(&h, rgb([200, 40, 40]), marker_ruler(&h));
+        assert_eq!(band.len(), 1);
+        assert!(band[0].1.max.x < tl.max.x - 100.0, "the band does not run on to the end of the view");
+        assert!((band[0].1.width() - rulers::MIN_BAND_W).abs() < 0.01, "a band past the session's end draws at the minimum width");
+        widths.push(band[0].1.width());
+    }
+    assert_eq!(widths[0], widths[1], "zooming does not change it");
+}
+
+#[test]
+fn the_last_band_name_is_cut_off_at_the_session_end() {
+    let mut h = harness_with(soundcraft_engine::demo::demo_engine());
+    h.state_mut().engine.session_mut().markers.clear();
+    let tl = timeline(&h);
+    let end = h.state().engine.session().content_end();
+    let spp = h.state().engine.session().edit.zoom.samples_per_px;
+    h.state_mut().engine.session_mut().edit.zoom.scroll = (end - (300.0 * spp) as Samples).max(0);
+    let last = end - (40.0 * spp) as Samples;
+    point_marker(h.state_mut().engine.session_mut(), "A long last marker name that runs on", last, 1, [200, 40, 40]);
+    h.run_steps(2);
+    let end_x = x_of(h.state().engine.session(), tl, end);
+    assert!(end_x < tl.max.x - 100.0, "the session end is in view, with empty ruler after it");
+    let shown = texts(&h, "A long last marker name that runs on");
+    assert!(
+        !shown.is_empty() && shown.iter().all(|(_, _, clip, _)| clip.max.x <= end_x + 0.5),
+        "the name stops at the session end at {end_x}: {shown:?}"
+    );
+    let row = marker_ruler(&h);
+    let red: Vec<Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Rect(r) if r.fill == rgb([200, 40, 40]) && row.contains(r.rect.center()) => Some(r.rect.intersect(c.clip_rect)),
+            _ => None,
+        })
+        .filter(|shown| shown.is_positive())
+        .collect();
+    assert!(red.iter().all(|r| r.max.x <= end_x + 0.5), "so do its band and chip, as shown: {red:?}");
+}
+
+#[test]
+fn a_band_scrolled_past_its_start_still_shows_its_name() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let tl = timeline(&h);
+    h.state_mut().engine.session_mut().edit.zoom.scroll = verse + (chorus - verse) / 3;
+    h.run_steps(2);
+    let shown = texts(&h, "Verse");
+    let chorus_x = x_of(h.state().engine.session(), tl, chorus);
+    assert!(shown.iter().any(|(at, _, clip, _)| at.x >= tl.min.x && at.x < chorus_x && clip.max.x <= chorus_x + 0.5), "{shown:?}");
+}
+
+#[test]
+fn a_press_between_two_close_markers_reaches_the_nearer() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let (a, b) = {
+        let s = h.state().engine.session();
+        (sample_at(s, tl, tl.min.x + 300.0), sample_at(s, tl, tl.min.x + 305.0))
+    };
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "A", a, 1, [200, 40, 40]);
+    point_marker(s, "B", b, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let (xa, xb) = (x_of(h.state().engine.session(), tl, a), x_of(h.state().engine.session(), tl, b));
+    click(&mut h, pos2(xb - 1.0, row.center().y));
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(b), "the nearer marker, not the first within reach");
+    h.run_steps(30);
+    click(&mut h, pos2(xa + 1.0, row.center().y));
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(a));
+}
+
+#[test]
+fn a_marker_name_reads_in_the_contrast_ink_and_an_uncoloured_band_in_the_default() {
+    let (mut h, [verse, chorus, _]) = marker_harness();
+    let plain = (verse + chorus) / 2;
+    let s = h.state_mut().engine.session_mut();
+    s.add_marker("Plain", soundcraft_model::MarkerKind::Marker, plain, plain);
+    h.run_steps(2);
+    let verse_ink = texts(&h, "Verse");
+    assert!(!verse_ink.is_empty() && verse_ink.iter().all(|(_, ink, _, _)| *ink == rulers::ink_on(rgb([200, 40, 40]))), "{verse_ink:?}");
+    assert!(!rects_in(&h, rulers::DEFAULT_MARKER_COLOUR, marker_ruler(&h)).is_empty(), "an uncoloured marker uses the default colour");
+}
+
+/// The colour of the topmost opaque rectangle painted under `p`, and its index.
+fn opaque_under(h: &Harness<SoundApp>, p: Pos2, before: usize) -> Option<(usize, Color32)> {
+    h.output().shapes[..before].iter().enumerate().rev().find_map(|(i, c)| match &c.shape {
+        Shape::Rect(r) if r.fill.a() == 255 && r.rect.contains(p) && c.clip_rect.contains(p) => Some((i, r.fill)),
+        Shape::Path(path) if path.fill.a() == 255 && Rect::from_points(&path.points).contains(p) && c.clip_rect.contains(p) => Some((i, path.fill)),
+        _ => None,
+    })
+}
+
+#[test]
+fn every_location_at_one_sample_is_reached_by_the_colour_under_the_press() {
+    for (kind, colour) in [(soundcraft_model::MarkerKind::Selection, [20, 180, 180]), (soundcraft_model::MarkerKind::None, [180, 180, 20])] {
+        let mut h = harness(3);
+        let tl = timeline(&h);
+        let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
+        let s = h.state_mut().engine.session_mut();
+        point_marker(s, "Verse", at, 1, [200, 40, 40]);
+        let other = s.add_marker("Other", kind, at, at + 2_000);
+        s.markers.iter_mut().find(|m| m.id == other).unwrap().color = Some(colour);
+        h.run_steps(2);
+        let row = marker_ruler(&h);
+        let x = x_of(h.state().engine.session(), tl, at);
+        let (band, pin) = stripes(&h, &[rgb([200, 40, 40]), rgb(colour)], row, x);
+        assert_eq!(band.iter().map(|(_, c)| *c).collect::<Vec<_>>(), [rgb([200, 40, 40])], "{kind:?}: only the point marker stripes the band");
+        assert_eq!(pin.len(), 2, "{kind:?}: both stripe the pin");
+        for (i, y) in [row.min.y + 4.0, row.max.y - 4.0].into_iter().enumerate() {
+            let p = pos2(x, y);
+            let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
+            h.state_mut().dialogs.open = None;
+            h.run_steps(30);
+            double_click(&mut h, p);
+            let s = h.state().engine.session();
+            let reached = renaming(&h).and_then(|id| s.markers.iter().find(|m| m.id == id)).expect("a press on the stop reaches a location");
+            assert_eq!(painted, Some(rulers::marker_colour(reached)), "{kind:?}, stripe {i}: the colour under the press is the one reached");
+            assert_eq!(reached.name, ["Verse", "Other"][i], "{kind:?}: each location at the sample is reachable");
+        }
+    }
+}
+
+#[test]
+fn a_press_on_the_band_beside_a_shared_pin_reaches_the_colour_painted_there() {
+    for (kind, colour) in [(soundcraft_model::MarkerKind::Selection, [20, 180, 180]), (soundcraft_model::MarkerKind::None, [180, 180, 20])] {
+        let mut h = harness(3);
+        let tl = timeline(&h);
+        let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
+        let next = sample_at(h.state().engine.session(), tl, tl.min.x + 600.0);
+        let s = h.state_mut().engine.session_mut();
+        point_marker(s, "Verse", at, 1, [200, 40, 40]);
+        let other = s.add_marker("Other", kind, at, at + 2_000);
+        s.markers.iter_mut().find(|m| m.id == other).unwrap().color = Some(colour);
+        point_marker(s, "Chorus", next, 1, [40, 40, 200]);
+        h.run_steps(2);
+        let row = marker_ruler(&h);
+        let x = x_of(h.state().engine.session(), tl, at);
+        // Past the pin's edge but within a press's reach of its start, only the band shows.
+        for y in [row.min.y + 4.0, row.max.y - 4.0] {
+            let p = pos2(x + 6.5, y);
+            let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
+            assert_eq!(painted, Some(rgb([200, 40, 40])), "{kind:?}: the band shows beside the pin");
+            h.state_mut().dialogs.open = None;
+            h.run_steps(30);
+            double_click(&mut h, p);
+            let s = h.state().engine.session();
+            let reached = renaming(&h).and_then(|id| s.markers.iter().find(|m| m.id == id)).expect("a press beside the pin reaches its stop");
+            assert_eq!(reached.name, "Verse", "{kind:?} at y {y}: the press reaches the location whose colour is painted there");
+        }
+    }
+}
+
+#[test]
+fn a_name_under_a_stored_selection_keeps_its_contrast() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, from, to, chorus) = (at(100.0), at(90.0), at(400.0), at(500.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [60, 60, 60]);
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([255, 255, 255]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let shown = texts(&h, "Verse");
+    assert!(!shown.is_empty());
+    let row = marker_ruler(&h);
+    let (selection, _) = rects_in(&h, rgb([255, 255, 255]).gamma_multiply(0.5), row)[0];
+    for (pos, ink, clip, index) in shown {
+        let p = pos2(pos.x + 2.0, row.center().y);
+        assert!(clip.contains(p));
+        let (chip, behind) = opaque_under(&h, p, index).expect("an opaque chip sits behind the name");
+        assert!(chip > selection, "what is behind the name is painted over the translucent selection, so it is all that shows");
+        assert!(contrast(ink, behind) >= 4.5, "{ink:?} on {behind:?}");
+    }
+}
+
+#[test]
+fn a_notch_fits_the_shorter_of_unequal_rows_and_skips_hidden_tracks() {
+    let (mut h, [verse, ..]) = marker_harness();
+    let s = h.state_mut().engine.session_mut();
+    s.tracks[0].height = TrackHeight::Micro;
+    s.tracks[1].hidden = true;
+    h.run_steps(2);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let x = x_of(s, tl, verse);
+    let rows = h.state().edit_layout.rows.clone();
+    assert_eq!(rows.len(), 2, "the hidden track has no row");
+    let shorter = (rows[0].1[3] - rows[0].1[1]).min(rows[1].1[3] - rows[1].1[1]);
+    let gap = (rows[0].1[3] + rows[1].1[1]) / 2.0;
+    let notches: Vec<Rect> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Path(p) if p.fill == rgb([200, 40, 40]) => Some(Rect::from_points(&p.points)),
+            _ => None,
+        })
+        .filter(|r| r.contains(pos2(x, gap)))
+        .collect();
+    assert_eq!(notches.len(), 1, "one gap between the two shown rows");
+    assert!(notches[0].height() <= shorter / 2.0 + 0.01, "the notch reaches at most a quarter of the shorter row each way");
+}
+
+/// The rectangles painted in `colours` inside `row`, top to bottom: the band's (starting at `x`)
+/// and the pin's (centred on `x`), each with its colour.
+fn stripes(h: &Harness<SoundApp>, colours: &[Color32], row: Rect, x: f32) -> (Vec<(Rect, Color32)>, Vec<(Rect, Color32)>) {
+    let mut found: Vec<(Rect, Color32)> = h
+        .output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::Rect(r) if colours.contains(&r.fill) && row.contains(r.rect.center()) => Some((r.rect, r.fill)),
+            _ => None,
+        })
+        .collect();
+    found.sort_by(|a, b| a.0.min.y.total_cmp(&b.0.min.y));
+    let band = found.iter().copied().filter(|(r, _)| (r.min.x - x).abs() < 0.01).collect();
+    let pin = found.into_iter().filter(|(r, _)| (r.center().x - x).abs() < 0.01 && (r.width() - 10.0).abs() < 0.01).collect();
+    (band, pin)
+}
+
+#[test]
+fn a_last_band_scrolled_past_leaves_no_name_and_no_description() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 100.0);
+    let end = h.state().engine.session().content_end().max(at);
+    point_marker(h.state_mut().engine.session_mut(), "Last", at, 1, [200, 40, 40]);
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    zoom.scroll = end + (300.0 * zoom.samples_per_px) as Samples;
+    h.run_steps(2);
+    assert!(texts(&h, "Last").is_empty(), "the name does not follow the view past the band");
+    use egui_kittest::kittest::NodeT;
+    let node = h.get_by_role_and_label(Role::Image, "Markers");
+    let description = node.accesskit_node().description().unwrap_or_default().to_owned();
+    assert!(!description.contains("Last"), "a marker wholly left of the view is not described: {description}");
+}
+
+#[test]
+fn a_last_marker_name_runs_past_its_stub_only_while_the_stub_shows() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 100.0);
+    let name = "A last marker with a long name";
+    point_marker(h.state_mut().engine.session_mut(), name, at, 1, [200, 40, 40]);
+    h.run_steps(2);
+    assert!(at >= h.state().engine.session().content_end(), "the marker sits past the session end, so it has only a stub");
+    scroll_by(&mut h, 103.0);
+    let x = x_of(h.state().engine.session(), tl, at);
+    assert!(x < tl.min.x && x + rulers::MIN_BAND_W > tl.min.x, "the stub still shows at the view's edge");
+    assert!(texts(&h, name).iter().any(|(_, _, clip, _)| clip.is_positive()), "the name runs on past the stub while it shows");
+    assert!(description(&h).contains(name));
+    scroll_by(&mut h, 30.0);
+    let x = x_of(h.state().engine.session(), tl, at);
+    assert!(x + rulers::MIN_BAND_W < tl.min.x, "the stub and its pin are out of view");
+    assert!(texts(&h, name).iter().all(|(_, _, clip, _)| !clip.is_positive()), "no tail of the name is left behind");
+    assert!(!description(&h).contains(name), "nor is it described: {}", description(&h));
+}
+
+#[test]
+fn a_band_that_ends_at_the_view_edge_is_not_described() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (intro, verse) = (at(50.0), at(200.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Intro", intro, 1, [200, 40, 40]);
+    point_marker(s, "Verse", verse, 1, [40, 80, 220]);
+    h.state_mut().engine.session_mut().edit.zoom.scroll = verse;
+    h.run_steps(2);
+    let x = x_of(h.state().engine.session(), tl, verse);
+    assert!((x - tl.min.x).abs() < 0.01, "Verse starts at the view's left edge, where Intro's band ends");
+    let d = description(&h);
+    assert!(d.contains("Verse") && !d.contains("Intro"), "only the band that shows is described: {d}");
+}
+
+#[test]
+fn a_long_name_leaves_the_next_pin_showing_where_a_press_reaches_it() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let (a, b) = {
+        let s = h.state().engine.session();
+        (sample_at(s, tl, tl.min.x + 200.0), sample_at(s, tl, tl.min.x + 230.0))
+    };
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "A very long marker name that runs on", a, 1, [200, 40, 40]);
+    point_marker(s, "B", b, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let p = pos2(x_of(h.state().engine.session(), tl, b) - 3.0, row.center().y);
+    let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
+    assert_eq!(painted, Some(rgb([40, 40, 200])), "B's pin shows at the press point");
+    click(&mut h, p);
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(b));
+}
+
+#[test]
+fn close_pins_split_where_a_press_switches_between_them() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let (a, b) = {
+        let s = h.state().engine.session();
+        (sample_at(s, tl, tl.min.x + 300.0), sample_at(s, tl, tl.min.x + 306.0))
+    };
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "A", a, 1, [200, 40, 40]);
+    point_marker(s, "B", b, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let row = marker_ruler(&h);
+    let (xa, xb) = (x_of(h.state().engine.session(), tl, a), x_of(h.state().engine.session(), tl, b));
+    for (p, want, colour) in [(pos2(xa + 2.0, row.center().y), a, [200, 40, 40]), (pos2(xb - 2.0, row.center().y), b, [40, 40, 200])] {
+        let painted = opaque_under(&h, p, h.output().shapes.len()).map(|(_, c)| c);
+        assert_eq!(painted, Some(rgb(colour)), "the pin shown at {p:?} is the nearer one");
+        h.run_steps(30);
+        click(&mut h, p);
+        assert_eq!(h.state().engine.session().edit.selection, Range::point(want), "and a press there reaches it");
+    }
+}
+
+fn description(h: &Harness<SoundApp>) -> String {
+    use egui_kittest::kittest::NodeT;
+    h.get_by_role_and_label(Role::Image, "Markers").accesskit_node().description().unwrap_or_default().to_owned()
+}
+
+/// Scroll the Edit window right by `px` at the current zoom.
+fn scroll_by(h: &mut Harness<SoundApp>, px: f32) {
+    let zoom = &mut h.state_mut().engine.session_mut().edit.zoom;
+    zoom.scroll += (px * zoom.samples_per_px as f32) as Samples;
+    h.run_steps(2);
+}
+
+#[test]
+fn a_band_keeps_its_name_after_a_selection_inside_it_scrolls_away() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, from, to, chorus) = (at(50.0), at(100.0), at(160.0), at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([20, 180, 180]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    scroll_by(&mut h, 130.0);
+    let shown = texts(&h, "Verse");
+    assert!(shown.iter().any(|(at, _, clip, _)| clip.is_positive() && at.x >= tl.min.x), "the band's name is still painted: {shown:?}");
+    assert!(texts(&h, "Take").is_empty(), "a name from a stop scrolled away is not drawn over it");
+}
+
+#[test]
+fn a_band_name_held_at_the_edge_moves_past_a_selection_pin_just_inside_it() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, from, to, chorus) = (at(50.0), at(100.0), at(160.0), at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([20, 180, 180]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    // Verse's start is off to the left; Take's pin sits just inside the view's left edge, where
+    // Verse's name is held.
+    scroll_by(&mut h, 97.0);
+    let x = x_of(h.state().engine.session(), tl, from);
+    assert!(x > tl.min.x && x < tl.min.x + 8.0, "Take's pin is just inside the edge: {x}");
+    let pin = h.output().shapes.iter().any(|c| match &c.shape {
+        Shape::Path(p) if p.fill == rgb([20, 180, 180]) => {
+            let r = Rect::from_points(&p.points).intersect(c.clip_rect);
+            r.is_positive() && r.x_range().contains(x)
+        }
+        _ => false,
+    });
+    assert!(pin, "Take's pin still shows");
+    let shown = texts(&h, "Verse");
+    assert!(
+        shown.iter().any(|(at, _, clip, _)| clip.is_positive() && at.x > x + 5.0 && clip.min.x >= x + 5.0 - 0.01),
+        "the band's name shows, after the pin and clear of it: {shown:?}"
+    );
+    assert!(description(&h).contains("Verse"));
+}
+
+/// Whether a stored selection's end at `x` shows: it is a two-tone tick, a wider stroke painted
+/// first with a narrower one on top along the same line, crossing the ruler; nothing painted after
+/// it covers its middle; and one of its two strokes reads (4.5:1) on each of `under`.
+fn tick_shows(h: &Harness<SoundApp>, x: f32, row: Rect, under: &[Color32]) -> Result<(), String> {
+    let shapes = &h.output().shapes;
+    let ticks: Vec<(usize, [Pos2; 2], Stroke, Rect)> = shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::LineSegment { points, stroke } if (points[0].x - x).abs() < 0.01 && (points[1].x - x).abs() < 0.01 && row.contains(points[0]) => {
+                Some((i, *points, *stroke, c.clip_rect))
+            }
+            _ => None,
+        })
+        .collect();
+    let [(outer_at, outer_line, outer, outer_clip), (inner_at, inner_line, inner, inner_clip)] = ticks[..] else {
+        return Err(format!("the end at {x} is not one two-tone tick: {ticks:?}"));
+    };
+    if outer_at >= inner_at || outer.width <= inner.width {
+        return Err(format!("the wider stroke goes first, under the narrower one: {ticks:?}"));
+    }
+    if outer_line != inner_line {
+        return Err(format!("both strokes run between the same ends: {ticks:?}"));
+    }
+    let (top, bottom) = (outer_line[0].y.min(outer_line[1].y), outer_line[0].y.max(outer_line[1].y));
+    if !(top < row.max.y && bottom > row.min.y && bottom - top > row.height() / 2.0) {
+        return Err(format!("the tick crosses the ruler: {outer_line:?} in {row:?}"));
+    }
+    let middle = pos2(x, row.center().y);
+    // Each stroke's own clip lets most of it through, across the ruler.
+    for clip in [outer_clip, inner_clip] {
+        let shown = clip.intersect(Rect::from_two_pos(outer_line[0], outer_line[1]).expand2(vec2(0.5, 0.0)));
+        if !(clip.contains(middle) && shown.height() > row.height() / 2.0) {
+            return Err(format!("the tick at {x} is clipped away by {clip:?}"));
+        }
+    }
+    if let Some((i, c)) = shapes.iter().enumerate().skip(inner_at + 1).find(|(_, c)| {
+        !matches!(c.shape, Shape::LineSegment { .. }) && c.clip_rect.contains(middle) && c.shape.visual_bounding_rect().contains(middle)
+    }) {
+        return Err(format!("the tick at {x} is covered by shape {i}: {:?}", c.shape));
+    }
+    for &colour in under {
+        if contrast(outer.color, colour) < 4.5 && contrast(inner.color, colour) < 4.5 {
+            return Err(format!("the tick at {x} does not read on {colour:?}: {ticks:?}"));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn a_selection_on_a_band_of_its_own_colour_shows_both_ends() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, from, to, chorus) = (at(50.0), at(100.0), at(200.0), at(400.0));
+    let s = h.state_mut().engine.session_mut();
+    s.add_marker("Verse", soundcraft_model::MarkerKind::Marker, verse, verse);
+    s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.add_marker("Chorus", soundcraft_model::MarkerKind::Marker, chorus, chorus);
+    h.run_steps(2);
+    let (row, s) = (marker_ruler(&h), h.state().engine.session());
+    for end in [from, to] {
+        tick_shows(&h, x_of(s, tl, end), row, &[rulers::DEFAULT_MARKER_COLOUR]).unwrap();
+    }
+}
+
+#[test]
+fn overlapping_selections_each_show_both_ends() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, ends, chorus) = (at(50.0), [at(100.0), at(300.0), at(200.0), at(400.0)], at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    for (name, colour, range) in [("S1", [20, 180, 180], &ends[..2]), ("S2", [180, 20, 180], &ends[2..])] {
+        let id = s.add_marker(name, soundcraft_model::MarkerKind::Selection, range[0], range[1]);
+        s.markers.iter_mut().find(|m| m.id == id).unwrap().color = Some(colour);
+    }
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let (row, s) = (marker_ruler(&h), h.state().engine.session());
+    for end in ends {
+        tick_shows(&h, x_of(s, tl, end), row, &[rgb([200, 40, 40])]).unwrap();
+    }
+}
+
+#[test]
+fn a_selection_end_shows_on_every_stripe_of_coincident_markers() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (stop, from, to, chorus) = (at(50.0), at(100.0), at(200.0), at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Light", stop, 1, [255, 255, 255]);
+    point_marker(s, "Dark", stop, 1, [0, 0, 0]);
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([128, 128, 128]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let (row, s) = (marker_ruler(&h), h.state().engine.session());
+    for end in [from, to] {
+        tick_shows(&h, x_of(s, tl, end), row, &[Color32::WHITE, Color32::BLACK]).unwrap();
+    }
+}
+
+#[test]
+fn a_selection_end_shows_over_a_name_that_runs_across_it() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (from, verse, to, chorus) = (at(200.0), at(300.0), at(380.0), at(700.0));
+    let s = h.state_mut().engine.session_mut();
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([20, 180, 180]);
+    point_marker(s, "Verse, with a name long enough to run past the take's end", verse, 1, [200, 40, 40]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let (row, s) = (marker_ruler(&h), h.state().engine.session());
+    let end = x_of(s, tl, to);
+    let name = texts(&h, "Verse, with a name long enough to run past the take's end");
+    assert!(name.iter().any(|(at, _, clip, _)| at.x < end && clip.max.x > end), "the name runs across the take's end: {name:?}");
+    tick_shows(&h, end, row, &[rgb([200, 40, 40])]).unwrap();
+}
+
+#[test]
+fn the_name_of_the_band_at_the_view_edge_wins_over_an_earlier_long_name() {
+    // (view-only location, Verse), in pixels from the view's left edge: with Verse's name moved
+    // to the edge, and with Verse close enough that its name needs no moving.
+    for (a, verse) in [(-50.0, -48.0), (-5.0, -3.0), (-10.0, -6.0), (-3.0, -1.0), (-1.0, 0.0)] {
+        let mut h = harness(3);
+        scroll_by(&mut h, 2_000.0);
+        let tl = timeline(&h);
+        let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+        let (a_at, verse_at, c) = (at(a), at(verse), at(200.0));
+        let s = h.state_mut().engine.session_mut();
+        let view = s.add_marker("A view-only location with a long name that runs on", soundcraft_model::MarkerKind::None, a_at, a_at);
+        s.markers.iter_mut().find(|m| m.id == view).unwrap().color = Some([20, 180, 180]);
+        point_marker(s, "Verse", verse_at, 1, [200, 40, 40]);
+        point_marker(s, "C", c, 1, [40, 40, 200]);
+        h.run_steps(2);
+        let shown = texts(&h, "Verse");
+        assert!(
+            shown.iter().any(|(at, _, clip, _)| clip.is_positive() && at.x >= tl.min.x),
+            "A at {a}, Verse at {verse}: Verse's name is painted: {shown:?}"
+        );
+    }
+}
+
+#[test]
+fn a_pin_clipped_away_by_a_close_neighbour_is_not_described() {
+    let mut h = harness(3);
+    scroll_by(&mut h, 2_000.0);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, x);
+    let (a, b) = (at(tl.min.x - 4.0), at(tl.min.x + 2.0));
+    let s = h.state_mut().engine.session_mut();
+    let hidden = s.add_marker("Hidden", soundcraft_model::MarkerKind::None, a, a);
+    s.markers.iter_mut().find(|m| m.id == hidden).unwrap().color = Some([20, 180, 180]);
+    point_marker(s, "B", b, 1, [40, 40, 200]);
+    h.run_steps(2);
+    let description = description(&h);
+    assert!(description.contains("B starts at"), "{description}");
+    assert!(!description.contains("Hidden"), "its pin is clipped away at the midpoint, so nothing of it shows: {description}");
+}
+
+#[test]
+fn only_the_part_of_a_stop_in_view_is_described() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (stop, next, end) = (at(50.0), at(90.0), at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Point", stop, 1, [200, 40, 40]);
+    s.add_marker("Look", soundcraft_model::MarkerKind::None, stop, stop);
+    s.add_marker("Take", soundcraft_model::MarkerKind::Selection, stop, end);
+    point_marker(s, "Next", next, 1, [40, 40, 200]);
+    scroll_by(&mut h, 200.0);
+    let description = description(&h);
+    assert!(description.contains("Take starts at"), "the selection reaches into view: {description}");
+    assert!(!description.contains("Point") && !description.contains("Look"), "the stop's other locations are out of view: {description}");
+}
+
+#[test]
+fn markers_at_one_sample_each_show_their_colour_in_the_notch() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
+    let (red, blue) = ([200, 40, 40], [40, 80, 220]);
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Intro", at, 1, red);
+    point_marker(s, "Count-in", at, 1, blue);
+    h.run_steps(2);
+    let x = x_of(h.state().engine.session(), tl, at);
+    let rows = h.state().edit_layout.rows.clone();
+    let gap = (rows[0].1[3] + rows[1].1[1]) / 2.0;
+    // The part of the notch each colour leaves showing: its diamond, cut to where it is clipped.
+    let shown = |colour: [u8; 3]| -> Vec<Rect> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Path(p) if p.fill == rgb(colour) => Some(Rect::from_points(&p.points).intersect(c.clip_rect)),
+                _ => None,
+            })
+            .filter(|r| r.is_positive() && r.x_range().contains(x) && (r.min.y - 4.0..=r.max.y + 4.0).contains(&gap))
+            .collect()
+    };
+    let (reds, blues) = (shown(red), shown(blue));
+    assert_eq!((reds.len(), blues.len()), (1, 1), "each colour has its part of the notch in the first gap");
+    let (r, b) = (reds[0], blues[0]);
+    assert!(!r.intersect(b).is_positive(), "neither colour covers the other: {r:?} {b:?}");
+    let whole = r.union(b);
+    assert!(whole.height() <= rows[0].1[3] - rows[0].1[1], "the parts stay within one notch: {whole:?}");
+}
+
+#[test]
+fn only_point_markers_on_shown_rulers_leave_notches() {
+    let (mut h, _) = marker_harness();
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (a, b, c) = (at(320.0), at(340.0), at(360.0));
+    let s = h.state_mut().engine.session_mut();
+    let coloured = |s: &mut Session, id, colour| s.markers.iter_mut().find(|m| m.id == id).unwrap().color = Some(colour);
+    let view = s.add_marker("View", soundcraft_model::MarkerKind::None, a, a);
+    coloured(s, view, [10, 200, 90]);
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, b, b + 100);
+    coloured(s, take, [200, 10, 90]);
+    point_marker(s, "Hidden ruler", c, 5, [90, 10, 200]);
+    h.run_steps(2);
+    for colour in [[10, 200, 90], [200, 10, 90], [90, 10, 200]] {
+        let notches = h
+            .output()
+            .shapes
+            .iter()
+            .filter(|c| matches!(&c.shape, Shape::Path(p) if p.fill == rgb(colour) && Rect::from_points(&p.points).center().y > tl.min.y))
+            .count();
+        assert_eq!(notches, 0, "{colour:?} leaves no notch between the tracks");
+    }
 }
 
 /// Two audio tracks; on the first, clips A (48_000..144_000) and B (192_000..240_000) from a 10 s
