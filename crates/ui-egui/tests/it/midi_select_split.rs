@@ -206,3 +206,23 @@ fn a_duration_can_be_typed_as_a_note_value() {
     let shown = h.get_by_label("Duration to").accesskit_node().value().unwrap_or_default();
     assert!(shown.contains(&to.to_string()) && shown.contains("(1/8t)"), "the field shows both: {shown}");
 }
+
+/// Invert selection in the popup picks the notes its ranges leave out: the preview counts them,
+/// and Select selects them.
+#[test]
+fn invert_selection_picks_the_notes_outside_the_ranges() {
+    let (mut h, clip) = harness();
+    let before = notes(&mut h, clip);
+    h.state_mut().ops.split_velocity = (1, 112);
+    h.get_by_role_and_label(Role::Button, "Select…").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Matching notes: 3 of 4.").is_some(), "the popup is open on the range");
+    h.get_by_role_and_label(Role::CheckBox, "Invert selection").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Matching notes: 1 of 4.").is_some(), "the preview counts the notes outside the range");
+    h.get_by_role_and_label(Role::Button, "Select").click();
+    h.run_steps(3);
+    let selected = h.state().midi.selected.clone();
+    assert!(!selected.is_empty(), "Select picked notes");
+    assert!(selected.iter().all(|i| before[*i]["velocity"].as_u64() > Some(112)), "{selected:?} {before:?}");
+}

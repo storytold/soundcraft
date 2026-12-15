@@ -251,19 +251,22 @@ pub fn change_duration(notes: &mut [Note], op: DurationOp) {
     }
 }
 
-/// Which notes Select/Split Notes picks: those inside every range at once. Each range is
-/// inclusive, and its bounds are swapped if reversed. The default picks every note.
+/// Which notes Select/Split Notes picks: those inside every range at once, or, inverted, every
+/// other note. Each range is inclusive, and its bounds are swapped if reversed. The default picks
+/// every note.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoteFilter {
     pub pitch: (u8, u8),
     pub velocity: (u8, u8),
     /// Note length in ticks.
     pub length: (i64, i64),
+    /// Pick the notes outside the ranges instead.
+    pub invert: bool,
 }
 
 impl Default for NoteFilter {
     fn default() -> Self {
-        NoteFilter { pitch: (0, 127), velocity: (0, 127), length: (0, i64::MAX) }
+        NoteFilter { pitch: (0, 127), velocity: (0, 127), length: (0, i64::MAX), invert: false }
     }
 }
 
@@ -273,7 +276,8 @@ fn inside<T: PartialOrd>(x: T, (a, b): (T, T)) -> bool {
 
 impl NoteFilter {
     pub fn matches(&self, n: &Note) -> bool {
-        inside(n.pitch, self.pitch) && inside(n.velocity, self.velocity) && inside(n.length, self.length)
+        let inside_all = inside(n.pitch, self.pitch) && inside(n.velocity, self.velocity) && inside(n.length, self.length);
+        inside_all != self.invert
     }
 }
 

@@ -36,14 +36,15 @@ pub struct OpsState {
     pub rtp_targets: Vec<soundcraft_model::TrackId>,
     pub rtp_loaded: Option<RtpValues>,
     pub identify_bars: u32,
-    /// Select/Split Notes: which criteria are on, and each one's inclusive range (pitch,
-    /// velocity, duration in ticks).
+    /// Select/Split Notes: which criteria are on, each one's inclusive range (pitch, velocity,
+    /// duration in ticks), and whether to pick the notes outside them instead.
     pub split_by_pitch: bool,
     pub split_pitch: (i64, i64),
     pub split_by_velocity: bool,
     pub split_velocity: (i64, i64),
     pub split_by_length: bool,
     pub split_length: (i64, i64),
+    pub split_invert: bool,
     /// What the last Select/Split Notes action did, in words.
     pub split_result: String,
 }
@@ -81,6 +82,7 @@ impl Default for OpsState {
             split_velocity: (100, 127),
             split_by_length: false,
             split_length: (0, TICKS_PER_QUARTER),
+            split_invert: false,
             split_result: String::new(),
         }
     }
@@ -376,14 +378,17 @@ fn duration_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
 }
 
 /// The Select/Split Notes criteria, shared by the MIDI Operations window and the MIDI Editor's
-/// Select… popup: pitch, velocity and duration ranges, each turned on by its checkbox. Returns the
-/// first checkbox, so a caller can move the focus into the form.
+/// Select… popup: pitch, velocity and duration ranges, each turned on by its checkbox, and Invert
+/// selection, which picks the notes outside them. Both show it, as they share its state. Returns
+/// the first checkbox, so a caller can move the focus into the form.
 pub(crate) fn select_split_controls(ui: &mut egui::Ui, o: &mut OpsState) -> egui::Response {
     let first = criterion(ui, &mut o.split_by_pitch, ["Pitch", "Pitch from", "Pitch to"], &mut o.split_pitch, pitch_field);
     criterion(ui, &mut o.split_by_velocity, ["Velocity", "Velocity from", "Velocity to"], &mut o.split_velocity, |d| d.range(1..=127));
     criterion(ui, &mut o.split_by_length, ["Duration", "Duration from", "Duration to"], &mut o.split_length, duration_field);
     let hint = crate::localization::text("Type a duration in ticks or as a note value, such as 1/16 or 1/8t.");
     ui.label(egui::RichText::new(hint).small());
+    crate::widgets::checkbox(ui, &mut o.split_invert, crate::localization::text("Invert selection"))
+        .on_hover_text(crate::localization::text("Pick the notes outside the ranges instead"));
     first
 }
 
@@ -454,6 +459,9 @@ pub(crate) fn select_split_params(o: &OpsState, action: &str) -> Value {
     for (_, key, (from, to)) in ranges.into_iter().filter(|r| r.0) {
         p[format!("{key}_from")] = json!(from);
         p[format!("{key}_to")] = json!(to);
+    }
+    if o.split_invert {
+        p["invert"] = json!(true);
     }
     p
 }

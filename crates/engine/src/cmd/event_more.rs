@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select/Split Notes...",
             ["Event", "MIDI Operations"],
             None,
-            "{clips?, pitch_from?: 0, pitch_to?: 127, velocity_from?: 0, velocity_to?: 127, length_from?: 0, length_to?: ticks | '1/16', '1/8t'…, action?: select|delete|split|copy} — the notes inside every range. Every action returns, per clip, the indices those notes had before it ran; split moves them, and copy copies them, to a new instrument track under each source track. A bound that isn't a number (or, for length, a note value) is refused",
+            "{clips?, pitch_from?: 0, pitch_to?: 127, velocity_from?: 0, velocity_to?: 127, length_from?: 0, length_to?: ticks | '1/16', '1/8t'…, invert?: false, action?: select|delete|split|copy} — the notes inside every range, or with invert, every other note. Every action returns, per clip, the indices those notes had before it ran; split moves them, and copy copies them, to a new instrument track under each source track. A bound that isn't a number (or, for length, a note value), or an invert that isn't true or false, is refused",
             has_selection,
             select_split
         ),
@@ -358,6 +358,11 @@ fn note_filter(p: &Value, id: &str) -> Result<NoteFilter> {
         pitch: (byte("pitch_from", 0)?, byte("pitch_to", 127)?),
         velocity: (byte("velocity_from", 0)?, byte("velocity_to", 127)?),
         length: (length("length_from", 0)?, length("length_to", i64::MAX)?),
+        // Read wrongly, it would pick the very notes the caller meant to keep.
+        invert: match p.get("invert") {
+            None | Some(Value::Null) => false,
+            Some(v) => v.as_bool().ok_or_else(|| bad(id, "`invert` must be true or false"))?,
+        },
     })
 }
 
@@ -1159,6 +1164,18 @@ mod tests {
         assert!(notes_of(&e, clip).iter().all(|n| n.velocity > 50), "the source keeps the rest");
     }
 
+    /// Inverted, the ranges pick every other note: Delete keeps the loud staccato line.
+    #[test]
+    fn inverted_delete_keeps_only_the_notes_inside_the_ranges() {
+        let (mut e, _, clip) = legato_and_staccato();
+        let p = json!({"velocity_from": 100, "length_to": 240, "invert": true, "action": "delete"});
+        let r = e.execute("event.select_split_notes", &p).unwrap();
+        assert_eq!(r["matched"], 2, "{r}");
+        let notes = notes_of(&e, clip);
+        assert_eq!(notes.len(), 3);
+        assert!(notes.iter().all(|n| n.velocity >= 100 && n.length <= 240), "{notes:?}");
+    }
+
     #[test]
     fn copy_leaves_the_source_notes_in_place() {
         let (mut e, _, clip) = legato_and_staccato();
@@ -1168,12 +1185,12 @@ mod tests {
         assert_eq!(notes_of(&e, clip).len(), 5);
     }
 
-    /// A bound it can't read is refused, not read as the full range: a pitch range given as note
-    /// names would otherwise delete every note.
+    /// A bound or an invert it can't read is refused, not read as its default: a pitch range given
+    /// as note names would otherwise delete every note, and a misread invert the wrong ones.
     #[test]
     fn an_unreadable_bound_is_refused() {
         let (mut e, _, clip) = legato_and_staccato();
-        for (key, value) in [("length_to", "short"), ("pitch_from", "C3"), ("velocity_to", "loud")] {
+        for (key, value) in [("length_to", "short"), ("pitch_from", "C3"), ("velocity_to", "loud"), ("invert", "yes")] {
             assert!(e.execute("event.select_split_notes", &json!({key: value, "action": "delete"})).is_err(), "{key}: {value}");
         }
         assert_eq!(notes_of(&e, clip).len(), 5);
@@ -1183,7 +1200,13 @@ mod tests {
     #[test]
     fn the_preview_picks_what_select_does() {
         let (mut e, _, clip) = legato_and_staccato();
-        for p in [json!({"velocity_from": 100, "length_to": "1/16"}), json!({"pitch_from": 40, "pitch_to": 50}), json!({"velocity_to": 10})] {
+        let cases = [
+            json!({"velocity_from": 100, "length_to": "1/16"}),
+            json!({"pitch_from": 40, "pitch_to": 50}),
+            json!({"velocity_to": 10}),
+            json!({"velocity_from": 100, "invert": true}),
+        ];
+        for p in cases {
             let preview = super::select_split_preview(e.session(), clip, &p).unwrap();
             let r = e.execute("event.select_split_notes", &p).unwrap();
             let selected: Vec<usize> = serde_json::from_value(r["clips"][0]["indices"].clone()).unwrap();
