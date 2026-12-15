@@ -28,6 +28,10 @@ pub struct MidiEditorState {
     /// with the mouse, the focus goes nowhere, even if the button had it, and Space stays with the
     /// transport.
     pub select_refocus: bool,
+    /// Whether the Select… popup was open when the editor last drew. The roll then shows its
+    /// preview in place of the selection, so the keys that edit the selected notes, and Delete's
+    /// Clear, wait until it closes rather than act on notes the roll doesn't show as selected.
+    pub select_open: bool,
 }
 
 impl MidiEditorState {
@@ -236,6 +240,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         bold(11.5),
         t.header_text,
     );
+    // Set again by the Select… popup, which is drawn only with a clip to edit.
+    app.midi.select_open = false;
     let Some(cid) = target_clip(app) else {
         empty_state(app, ui, full, header);
         return;
@@ -450,10 +456,12 @@ fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Opt
             preview.ok()
         })
         .and_then(|r| r.inner);
-    if app.midi.select_refocus && was_open && !egui::Popup::is_id_open(&ctx, popup) && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    let open = egui::Popup::is_id_open(&ctx, popup);
+    if app.midi.select_refocus && was_open && !open && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
         button.request_focus();
     }
-    picked.filter(|_| egui::Popup::is_id_open(&ctx, popup))
+    app.midi.select_open = open;
+    picked.filter(|_| open)
 }
 
 /// Background rows, piano keys and the grid.
@@ -685,6 +693,10 @@ fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response) {
 
 /// Keyboard: select all, move and delete notes.
 fn note_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId) {
+    if app.midi.select_open {
+        // The roll shows the popup's preview, not the notes these keys would edit.
+        return;
+    }
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Keyboard: Cmd+A select all; arrows transpose (Shift = octave) and move by the grid.
     if ui.rect_contains_pointer(roll) && !crate::framework::widget_has_keyboard(ui.ctx()) {

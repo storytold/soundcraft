@@ -201,13 +201,14 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         }
         // Pro Tools' Delete (Backspace on a Mac laptop) is Clear, as Edit › Clear (Cmd+B) is. In the
         // Edit window only (the one actually drawn), and not while the MIDI editor has a valid target
-        // with notes selected: it deletes those.
+        // with notes selected: it deletes those. Nor while its Select… popup is open: the roll shows
+        // the popup's preview as the selection, so Delete does nothing.
         Key::Delete | Key::Backspace if plain && (app.ui.mix_separate || app.ui.window == MainWindow::Edit) => {
             if crate::panels::midi_editor::target_clip(app).is_none() {
                 // No MIDI target can consume the notes any more: drop the stale selection.
                 app.midi.selected.clear();
             }
-            if midi_editor_drawn(app) && !app.midi.selected.is_empty() {
+            if midi_editor_drawn(app) && (app.midi.select_open || !app.midi.selected.is_empty()) {
                 return false;
             }
             let _ = app.run("edit.clear", json!({}));

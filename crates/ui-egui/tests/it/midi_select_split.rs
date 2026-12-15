@@ -257,6 +257,25 @@ fn an_unreadable_bound_keeps_the_actions_off() {
     assert!(!h.get_by_role_and_label(Role::Button, "Delete").accesskit_node().is_disabled(), "Delete is back");
 }
 
+/// While the Select… popup is open the roll shows its preview as the selection: Delete deletes
+/// neither the notes selected before it opened nor, with none selected, the clip.
+#[test]
+fn delete_waits_while_the_popup_previews() {
+    for selected in [vec![0], vec![]] {
+        let (mut h, clip) = harness();
+        let before = notes(&mut h, clip);
+        h.state_mut().midi.selected = selected.clone();
+        h.get_by_role_and_label(Role::Button, "Select…").click();
+        h.run_steps(3);
+        assert!(h.query_by_label("Matching notes: 2 of 4.").is_some(), "{selected:?}: the popup is open");
+        h.key_press(Key::Delete);
+        h.run_steps(3);
+        assert!(h.state().engine.session().find_clip(soundcraft_model::ClipId(clip)).is_some(), "{selected:?}: Delete cleared the clip");
+        assert_eq!(notes(&mut h, clip), before, "{selected:?}: Delete deleted notes");
+        assert_eq!(h.state().midi.selected, selected, "{selected:?}: the selection changed");
+    }
+}
+
 /// When the editor's clip changes while To New Track is being clicked, it moves nothing: the
 /// selection belonged to the clip it showed before, and its indices would pick other notes in the
 /// new one.
