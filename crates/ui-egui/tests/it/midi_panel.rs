@@ -221,3 +221,45 @@ fn history_keeps_an_unchanged_note_and_drops_a_changed_note_without_reordering()
     assert_eq!(note_order(h.state(), clip), [(58, 0), (62, 300), (66, 500)]);
     assert!(selected_notes(h.state(), clip).is_empty());
 }
+
+#[test]
+fn a_clip_switch_in_the_velocity_click_frame_edits_neither_clip() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    let mut clips = Vec::new();
+    for name in ["A", "B"] {
+        app.run("track.new", json!({"name": name, "kind": "midi"})).unwrap();
+        let clip = app.run("midi.new_clip", json!({"track": name, "start": 0, "end": 48_000})).unwrap()["clip"].as_u64().unwrap();
+        app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 240, "velocity": 100})).unwrap();
+        clips.push(ClipId(clip));
+    }
+    let (a, b) = (clips[0], clips[1]);
+    app.run("edit.select", json!({"clips": [a.0]})).unwrap();
+    let mut h = Harness::builder()
+        .with_context_setup(|ctx| {
+            ctx.set_os(OperatingSystem::Windows);
+            soundcraft_ui_egui::framework::install_headless(ctx);
+        })
+        .with_size(vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(6);
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let before = [notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity];
+    let point = h.get_by_label("Vel +10").rect().center();
+    h.event(Event::PointerMoved(point));
+    h.event(button(point, true));
+    h.step();
+    // The control channel retargets the editor between the press and the release.
+    h.state_mut().run("edit.select", json!({"clips": [b.0]})).unwrap();
+    h.event(button(point, false));
+    h.step();
+    assert_eq!([notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity], before, "a click that lands after the switch edits neither clip");
+    assert!(h.state().midi.selected.is_empty(), "the old clip's selection does not carry over");
+}

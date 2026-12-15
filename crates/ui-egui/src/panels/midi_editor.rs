@@ -311,6 +311,19 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
+    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
+    let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
+    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
+    // Take over the new clip before anything reads the selection: the header count and the
+    // toolbar's velocity steps would otherwise pair this clip with the old clip's note indices.
+    // The vertical range centres on the notes the first time.
+    let rows = (roll.height() / ROW_H).floor() as i32;
+    if app.midi.clip != Some(cid) {
+        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
+        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
+        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
+        app.midi.switch_clip(cid);
+    }
     ui.painter().text(
         pos2(header.min.x + 110.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -329,17 +342,6 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
-    let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
-    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
-    // Vertical range: centre on the notes the first time.
-    let rows = (roll.height() / ROW_H).floor() as i32;
-    if app.midi.clip != Some(cid) {
-        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
-        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
-        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
-        app.midi.switch_clip(cid);
-    }
     if ui.rect_contains_pointer(roll) {
         app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
     }
