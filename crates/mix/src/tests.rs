@@ -3188,13 +3188,26 @@ fn a_hosted_instrument_muted_by_its_vca_wakes_nothing_downstream() {
 }
 
 #[test]
-fn a_hosted_instrument_muted_by_its_mute_lane_wakes_nothing_downstream() {
-    // The instrument goes to a bus an aux reads; its Mute lane decides whether anything gets there.
+fn a_hosted_instrument_muted_by_its_mute_lane_wakes_only_what_its_pre_fader_send_feeds() {
+    // The instrument's output goes to a bus one aux reads, and a 0 dB pre-fader send to a bus a
+    // second aux reads; that aux plays to a bus nobody reads. The Mute lane silences what comes
+    // after the fader: the output's aux sleeps, while the pre-fader send keeps its aux awake.
     let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
     let fx = s.add_bus("Fx", ChannelFormat::Stereo);
-    s.track_mut(t).unwrap().mixer.output = Route::Bus(fx);
+    let pre_fx = s.add_bus("Pre Fx", ChannelFormat::Stereo);
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(pre_fx));
+    send.level_db = 0.0;
+    send.pre_fader = true;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(fx);
+    tr.mixer.sends[0] = Some(send);
     let aux = with_generator(&mut s, TrackKind::Aux);
     s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let pre_aux = with_generator(&mut s, TrackKind::Aux);
+    let tr = s.track_mut(pre_aux).unwrap();
+    tr.mixer.input = Route::Bus(pre_fx);
+    tr.mixer.output = Route::Bus(unused);
     let set_lane = |s: &mut Session, points: &[(i64, f32)]| {
         let tr = s.track_mut(t).unwrap();
         tr.automation.clear();
@@ -3208,16 +3221,18 @@ fn a_hosted_instrument_muted_by_its_mute_lane_wakes_nothing_downstream() {
     // Muted by the lane for the whole block (stopped: every block renders the same position).
     set_lane(&mut s, &[(0, 1.0)]);
     (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
-    assert!(metered(&eng, aux) <= 1e-6, "an aux behind an automation-muted instrument sounds");
+    assert!(metered(&eng, aux) <= 1e-6, "an aux behind an automation-muted instrument's output sounds");
     assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries what an automation-muted instrument feeds");
-    // The lane opens partway through the block: the aux wakes.
+    assert!(metered(&eng, pre_aux) > 0.01, "the aux behind an automation-muted instrument's pre-fader send is silent");
+    // The lane opens partway through the block: the output's aux wakes.
     set_lane(&mut s, &[(0, 1.0), (256, 1.0), (257, 0.0)]);
     (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
     assert!(metered(&eng, aux) > 0.01, "the aux is silent in the block where the instrument's mute opens");
-    // Open throughout: the aux carries the instrument.
+    // Open throughout: both auxes carry the instrument.
     set_lane(&mut s, &[(0, 0.0)]);
     (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
     assert!(metered(&eng, aux) > 0.01, "the aux behind an automation-open instrument is silent");
+    assert!(metered(&eng, pre_aux) > 0.01, "the aux behind an automation-open instrument's pre-fader send is silent");
 }
 
 #[test]
@@ -3267,10 +3282,12 @@ fn a_stop_where_the_mute_lane_closes_lets_no_delayed_audio_past_the_master_inser
 }
 
 #[test]
-fn audio_a_pre_fader_send_held_under_one_mute_does_not_leak_when_another_takes_over() {
+fn audio_a_muted_hosted_instrument_keeps_its_pre_fader_send_and_silences_its_post_fader_one() {
     // A hosted generator goes to a bus nobody reads, with a 0 dB pre-fader send to an aux; a
     // quiet hosted instrument feeds the same aux, so the aux stays on the route. A latent insert
-    // on a silent audio track gives the generator 256 samples of alignment.
+    // on a silent audio track gives the generator 256 samples of alignment. A pre-fader send taps
+    // the signal before the mute, so it keeps sending under the track's mute and its Mute lane,
+    // and through a change from one to the other; made post-fader, it goes silent.
     let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
     s.edit.delay_compensation = true;
     let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
@@ -3301,9 +3318,10 @@ fn audio_a_pre_fader_send_held_under_one_mute_does_not_leak_when_another_takes_o
     let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
     s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
     let mut out = vec![vec![0.0f32; 512]; 2];
+    let loudest = |out: &[Vec<f32>]| out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
     // Muted by its own mute (stopped: every block renders the same position).
     (0..4).for_each(|_| eng.render(&s, 0, 512, &mut out));
-    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the muted generator's send is heard");
+    assert!(loudest(&out) > 0.01, "the muted generator's pre-fader send is not heard");
     // Its mute comes off and its Mute lane closes it for the whole block instead.
     let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Mute);
     lane.set_point(0, 1.0);
@@ -3312,8 +3330,15 @@ fn audio_a_pre_fader_send_held_under_one_mute_does_not_leak_when_another_takes_o
     tr.automation.push(lane);
     for b in 0..2 {
         eng.render(&s, 0, 512, &mut out);
-        let loudest = out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
-        assert!(loudest <= 1e-6, "block {b} after the switch: audio held under the old mute reached the aux ({loudest})");
+        assert!(loudest(&out) > 0.01, "block {b} after the switch: the pre-fader send stopped under the Mute lane");
+    }
+    // The send turns post-fader and the track's own mute comes back on: nothing reaches the aux.
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.sends[0].as_mut().unwrap().pre_fader = false;
+    tr.mixer.mute = true;
+    for b in 0..2 {
+        eng.render(&s, 0, 512, &mut out);
+        assert!(loudest(&out) <= 1e-6, "block {b}: the muted generator's post-fader send is heard ({})", loudest(&out));
     }
 }
 

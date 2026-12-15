@@ -297,11 +297,11 @@ impl ArmedInput {
 pub(crate) enum RouteMute {
     /// Not muted (or not on an instrument's route).
     Open,
-    /// Its own mute, solo or a VCA's: the fader is down and its sends are skipped, but the
-    /// pre-fader copy goes on carrying audio into the pre-fader delay line.
+    /// Its own mute, solo or a VCA's: the fader is down and its post-fader sends are skipped;
+    /// its pre-fader sends keep sending.
     Fader,
-    /// Its Mute lane closed the whole block: the audio and the pre-fader copy are silenced and
-    /// the sends are not skipped.
+    /// Its Mute lane closed the whole block: the audio after the fader is silenced and no send
+    /// is skipped; its pre-fader sends keep sending.
     Lane,
 }
 

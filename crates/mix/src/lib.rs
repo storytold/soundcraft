@@ -98,8 +98,8 @@ pub use stream::{
     read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures, whole,
 };
 use strip::{
-    ArmedInput, Block, BusBuf, LiveInput, RouteMute, SlotCtx, Strip, apply_params, contain_failure, hosted_instrument_working,
-    note_insert_latency, process_strip, strip_channels, strip_format,
+    ArmedInput, Block, BusBuf, LiveInput, RouteMute, SlotCtx, Strip, apply_params, contain_failure, hosted_instrument_working, note_insert_latency,
+    process_strip, strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -890,10 +890,12 @@ fn send_carries(
 /// `t`) was processed: a strip on an instrument's route adds the busses and the main mix it
 /// reaches, through its output and the sends [`MixEngine::route_strip`] will not skip. A muted
 /// strip (its own mute, solo or a VCA's: the value the fader used; or its Mute lane closed for
-/// the whole block, which silenced its audio and its pre-fader tap) reaches nothing. When it
-/// turns muted, or what mutes it changes, what its delay compensation holds is let go, so none of it reaches an output
-/// that the marking no longer keeps awake (the master inserts would be passed by). `align` is
-/// the alignment delay the strip's post- and pre-fader sends will be given in this block, so a
+/// the whole block, which silenced its audio after the fader) reaches nothing through its output
+/// or its post-fader sends, but its pre-fader sends tap the signal before the mute and keep
+/// sending, as they do while playing. When it turns muted, or what mutes it changes, what its
+/// post-fader delay compensation holds is let go, so none of it reaches an output that the
+/// marking no longer keeps awake (the master inserts would be passed by). `align` is the
+/// alignment delay the strip's post- and pre-fader sends will be given in this block, so a
 /// send's mute lane is read at the same source positions [`MixEngine::route_strip`] gates.
 fn route_onward(
     t: &Track,
@@ -911,27 +913,30 @@ fn route_onward(
         _ => RouteMute::Open,
     };
     let muted = mute != RouteMute::Open;
-    // A change of what mutes it clears too: under the fader's mute the pre-fader delay line
-    // still fills, and a lane's mute does not skip the sends that would play it out.
+    // Only what comes after the fader is muted: the pre-fader delay line goes on feeding the
+    // pre-fader sends, which stay open.
     if muted && mute != st.route_muted {
         st.align.clear();
-        st.align_pre.clear();
         st.out_extra.clear();
     }
     st.route_muted = mute;
-    if !st.on_instrument_route || muted {
+    if !st.on_instrument_route {
         return;
     }
     let src_fmt = strip_format(t, st.buf.len());
     let open_sends = t.mixer.sends.iter().enumerate().filter_map(|(k, x)| x.as_ref().map(|x| (k, x))).filter(|(k, x)| {
         let Route::Bus(b) = &x.target else { return false };
+        if muted && !x.pre_fader {
+            return false;
+        }
         let age = if x.pre_fader { st.send_pre_age.delayed(align[1]) } else { st.send_post_age.delayed(align[0]) };
         busses.get(b).is_some_and(|dst| {
             let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
             send_carries(t, *k, x, ordinary, pos, age.clock(pos), frames)
         })
     });
-    for route in std::iter::once(&t.mixer.output).chain(open_sends.map(|(_, x)| &x.target)) {
+    let output = (!muted).then_some(&t.mixer.output);
+    for route in output.into_iter().chain(open_sends.map(|(_, x)| &x.target)) {
         match route {
             Route::Main => *main = true,
             Route::Bus(b) if !reached.contains(b) => reached.push(*b),
