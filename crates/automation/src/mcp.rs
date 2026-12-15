@@ -38,6 +38,16 @@ fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], ef
     craft_mcp_server::tool(name, title, desc, json!({"type": "object", "properties": props, "required": required}), effect)
 }
 
+/// `file.bounce_mix` takes its bit depth as a number (16, 24, 32) or a string ("16", "24", "32",
+/// "32f"). Several types are an `anyOf`, as `craft_mcp_server::check_arguments` reads them; it
+/// checks only the types, so the command itself refuses other depths.
+fn bit_depth_schema() -> Value {
+    json!({
+        "anyOf": [{"type": "integer", "enum": [16, 24, 32]}, {"type": "string", "enum": ["16", "24", "32", "32f"]}],
+        "description": "16, 24 (default) or 32 (32-bit float, also \"32f\")",
+    })
+}
+
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
@@ -101,7 +111,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "bounce_mix",
             "Bounce Mix",
             "Render the mix to an audio file. Returns peak dBFS and integrated LUFS.",
-            json!({"path": {"type": "string"}, "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS}, "bit_depth": {"type": "string"}, "start": {}, "end": {}, "normalize": {"type": "boolean"}}),
+            json!({"path": {"type": "string"}, "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS}, "bit_depth": bit_depth_schema(), "start": {}, "end": {}, "normalize": {"type": "boolean"}}),
             &["path"],
             Effect::Files,
         ),
