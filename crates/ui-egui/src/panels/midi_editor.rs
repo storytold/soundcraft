@@ -4,7 +4,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::cmd::MidiEditorView;
+use soundcraft_engine::cmd::{MidiEditorTool, MidiEditorView};
 use soundcraft_model::{ClipContent, ClipId, Tool};
 use soundcraft_time::TICKS_PER_QUARTER;
 
@@ -22,6 +22,8 @@ pub struct MidiEditorState {
     pub band: Option<egui::Pos2>,
     /// What the editor last said through its live region (see [`live_region`]).
     pub announcement: Option<String>,
+    /// An Erase drag in progress: the notes it has crossed, deleted together when it ends.
+    pub erasing: Option<EraseDrag>,
 }
 
 impl MidiEditorState {
@@ -32,9 +34,18 @@ impl MidiEditorState {
             self.selected.clear();
             self.drag = None;
             self.band = None;
+            self.erasing = None;
         }
         self.clip = Some(id);
     }
+}
+
+/// An Erase drag: the notes crossed so far and where the pointer was last frame, so a fast drag
+/// takes the notes between two frames too.
+#[derive(Debug, Clone)]
+pub struct EraseDrag {
+    pub notes: Vec<usize>,
+    pub last: egui::Pos2,
 }
 
 /// The end of a note a drag trims.
@@ -205,7 +216,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         bold(11.5),
         t.header_text,
     );
-    let info_x = view_switch(app, ui, header, title.max.x + SWITCH_GAP);
+    let palette_x = view_switch(app, ui, header, title.max.x + SWITCH_GAP);
+    let info_x = tool_palette(app, ui, header, palette_x);
     live_region(app, ui, header);
     let Some(cid) = target_clip(app) else {
         empty_state(app, ui, full, header);
@@ -214,20 +226,32 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
-    ui.painter().text(
-        pos2(info_x, header.center().y),
-        Align2::LEFT_CENTER,
-        crate::localized_format!(
-            "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
-            name = clip.name,
-            notes = sequence.notes.len(),
-            selected = app.midi.selected.len()
-        ),
-        regular(11.0),
-        t.text_dim,
-    );
     let grid_ticks = grid_ticks_of(app);
-    midi_toolbar(app, ui, header, cid, grid_ticks);
+    let toolbar_left = midi_toolbar(app, ui, header, cid, grid_ticks);
+    let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
+    let hint = match MidiEditorTool::current(app.engine.session()) {
+        MidiEditorTool::Erase => crate::localized_format!(
+            "{name} · {notes} notes · {selected} selected · click or drag across notes: erase · Esc: cancel",
+            name = name,
+            notes = notes,
+            selected = selected
+        ),
+        MidiEditorTool::Select if app.engine.session().edit.tool != Tool::Pencil => crate::localized_format!(
+            "{name} · {notes} notes · {selected} selected · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
+            name = name,
+            notes = notes,
+            selected = selected
+        ),
+        _ => crate::localized_format!(
+            "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
+            name = name,
+            notes = notes,
+            selected = selected
+        ),
+    };
+    // The hint stops short of the toolbar rather than running under it in a narrow editor.
+    let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(toolbar_left - 8.0, header.max.y));
+    ui.painter().with_clip_rect(hint_room).text(pos2(info_x, header.center().y), Align2::LEFT_CENTER, hint, regular(11.0), t.text_dim);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
@@ -255,7 +279,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Notes.
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
     draw_notes(app, &painter, &g, base);
-    note_pointer(app, ui, &g, cid, s.edit.tool == Tool::Pencil);
+    let tool = MidiEditorTool::current(&s);
+    note_pointer(app, ui, &g, cid, tool, s.edit.tool == Tool::Pencil);
     note_keys(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
 }
@@ -293,15 +318,75 @@ fn live_region(app: &SoundApp, ui: &mut Ui, header: Rect) {
     });
 }
 
+/// One icon radio button of the header, in `r`: the view switch's and the tool palette's. It is
+/// reported disabled when not `available`, yet keeps the focus and the click, so the command it
+/// runs can say why it was refused; that is why it is drawn here rather than with the shared icon
+/// button.
+fn header_radio(ui: &mut Ui, r: Rect, key: (&str, &str), icon: &str, name: &str, on: bool, available: bool) -> egui::Response {
+    let t = Tokens::current();
+    let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, available, on, name));
+    let fill = if on {
+        t.mode_on
+    } else if available && resp.hovered() {
+        t.button_hi
+    } else {
+        t.button
+    };
+    let tint = if on {
+        t.mode_on_text
+    } else if available {
+        t.text
+    } else {
+        t.text_dim
+    };
+    ui.painter().rect(r, 3.0, fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+    let icon_rect = Rect::from_center_size(r.center(), vec2(r.height() - 4.0, r.height() - 4.0));
+    crate::icons::draw(ui.painter(), icon_rect, icon, tint);
+    if !available {
+        // A slash over the icon, so "not available" is not told by colour alone.
+        ui.painter().line_segment([icon_rect.left_top(), icon_rect.right_bottom()], Stroke::new(1.2, t.text_dim));
+    }
+    if resp.has_focus() {
+        crate::widgets::focus_ring(ui.painter(), r);
+    }
+    resp.on_hover_text(name)
+}
+
+/// Each tool's icon and its translated name.
+fn tool_icon_and_name(tool: MidiEditorTool) -> (&'static str, &'static str) {
+    match tool {
+        MidiEditorTool::Select => ("arrow", crate::localization::text("Select")),
+        MidiEditorTool::Draw => ("pencil", crate::localization::text("Draw")),
+        MidiEditorTool::Erase => ("eraser", crate::localization::text("Erase")),
+    }
+}
+
+/// The tool palette after the view switch: one radio button per tool, each running
+/// `midi.editor_tool`. Returns where the header's text goes next.
+fn tool_palette(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 {
+    let current = MidiEditorTool::current(app.engine.session());
+    let mut x = left;
+    let mut chosen = None;
+    for tool in MidiEditorTool::ALL {
+        let (icon, name) = tool_icon_and_name(tool);
+        let r = Rect::from_min_size(pos2(x, header.center().y - SWITCH_BUTTON.y / 2.0), SWITCH_BUTTON);
+        x = r.max.x + 2.0;
+        if header_radio(ui, r, ("midi_tool", tool.id()), icon, name, tool == current, true).clicked() {
+            chosen = Some(tool);
+        }
+    }
+    if let Some(tool) = chosen {
+        let _ = app.run("midi.editor_tool", json!({"tool": tool.id()}));
+    }
+    x + SWITCH_GAP
+}
+
 /// The view switch in the header: one radio button per view, drawn as an icon. Views that are not
 /// built yet show as unavailable but stay in the Tab order, so a keyboard or screen-reader user
 /// finds them and hears why; choosing one runs `midi.editor_view`, whose refusal is announced. egui's
 /// arrow-key focus moves along the switch. Returns where the header's text goes next.
-///
-/// The buttons are drawn here rather than with the shared icon button because an unavailable view
-/// has to report disabled while it keeps the focus and the click.
 fn view_switch(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 {
-    let t = Tokens::current();
     let current = MidiEditorView::current(app.engine.session());
     let mut x = left;
     let mut chosen = None;
@@ -310,36 +395,8 @@ fn view_switch(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 
         let available = view.available();
         let r = Rect::from_min_size(pos2(x, header.center().y - SWITCH_BUTTON.y / 2.0), SWITCH_BUTTON);
         x = r.max.x + 2.0;
-        let id = ui.scope_id().with(("midi_view", view.id()));
-        let resp = ui.interact(r, id, Sense::click());
-        let on = view == current;
-        // Reported as disabled while it is not available, though it keeps the focus and the click.
-        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, available, on, name));
-        let fill = if on {
-            t.mode_on
-        } else if available && resp.hovered() {
-            t.button_hi
-        } else {
-            t.button
-        };
-        let tint = if on {
-            t.mode_on_text
-        } else if available {
-            t.text
-        } else {
-            t.text_dim
-        };
-        ui.painter().rect(r, 3.0, fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
-        let icon_rect = Rect::from_center_size(r.center(), vec2(r.height() - 4.0, r.height() - 4.0));
-        crate::icons::draw(ui.painter(), icon_rect, icon, tint);
-        if !available {
-            // A slash over the icon, so "not available" is not told by colour alone.
-            ui.painter().line_segment([icon_rect.left_top(), icon_rect.right_bottom()], Stroke::new(1.2, t.text_dim));
-        }
-        if resp.has_focus() {
-            crate::widgets::focus_ring(ui.painter(), r);
-        }
-        if resp.on_hover_text(name).clicked() {
+        let resp = header_radio(ui, r, ("midi_view", view.id()), icon, name, view == current, available);
+        if resp.clicked() {
             chosen = Some(view);
         }
     }
@@ -391,8 +448,8 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) {
+/// The header toolbar: whole-clip MIDI operations. Returns its left edge.
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) -> f32 {
     // Header toolbar: whole-clip MIDI operations.
     let bar = Rect::from_min_max(pos2(header.max.x - 330.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
@@ -414,6 +471,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
     }
+    tb.min_rect().min.x
 }
 
 /// Background rows, piano keys and the grid.
@@ -507,10 +565,17 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
 }
 
 /// Pointer interaction on the roll: note and band selection, drags and clicks.
-fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, pencil: bool) {
+fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool: MidiEditorTool, edit_pencil: bool) {
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
+    if tool == MidiEditorTool::Erase {
+        erase_pointer(app, ui, g, cid, &resp);
+        return;
+    }
+    // The tool changed (by a command, say) during an Erase drag: drop it.
+    app.midi.erasing = None;
+    let pencil = edit_pencil || tool == MidiEditorTool::Draw;
     // A drag starts only once the pointer has moved past egui's drag threshold, by when it may have
     // left a narrow note or its trim zone: hit-test where the button went down, not where it is now.
     if resp.drag_started()
@@ -611,6 +676,48 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
             }
             None => app.midi.selected.clear(),
         }
+    }
+}
+
+/// The Erase tool: a click deletes the note under the pointer; a drag marks every note it crosses
+/// and deletes them all when it ends, as one undo step. Escape drops the drag without deleting.
+fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &egui::Response) {
+    if resp.drag_started() {
+        // A drag is reported only past egui's threshold: start from where the button went down.
+        let origin = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
+        app.midi.erasing = origin.map(|last| EraseDrag { notes: Vec::new(), last });
+    }
+    if resp.dragged()
+        && let (Some(drag), Some(to)) = (app.midi.erasing.as_mut(), resp.interact_pointer_pos())
+    {
+        // Every few points along the way from the last frame, so no narrow note is skipped.
+        let from = drag.last;
+        let steps = (from.distance(to) / 2.0).ceil().max(1.0) as usize;
+        for k in 0..=steps {
+            if let Some((i, _)) = g.hit(from.lerp(to, k as f32 / steps as f32))
+                && !drag.notes.contains(&i)
+            {
+                drag.notes.push(i);
+            }
+        }
+        drag.last = to;
+    }
+    if app.midi.erasing.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        app.midi.erasing = None;
+    }
+    let t = Tokens::current();
+    for n in app.midi.erasing.iter().flat_map(|d| &d.notes).filter_map(|&i| g.sequence.notes.get(i)) {
+        ui.painter().rect_stroke(g.note_rect(n.start, n.length, i32::from(n.pitch)), 0.0, Stroke::new(2.0, t.rec), StrokeKind::Outside);
+    }
+    let gone = if resp.drag_stopped() {
+        app.midi.erasing.take().map(|d| d.notes).unwrap_or_default()
+    } else if resp.clicked() {
+        resp.interact_pointer_pos().and_then(|p| g.hit(p)).map(|(i, _)| vec![i]).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    if !gone.is_empty() && app.run("midi.note_delete", json!({"clip": cid.0, "indices": gone})).is_ok() {
+        app.midi.selected.clear();
     }
 }
 

@@ -1,0 +1,135 @@
+//! The MIDI Editor's tool palette: Select, Draw and Erase as radio buttons after the view switch.
+//! Draw adds notes whatever the Edit window's tool is; Erase deletes a clicked note, and a drag
+//! deletes every note it crosses as one undo step.
+use egui::accesskit::{Role, Toggled};
+use egui::{Event, Id, Key, Modifiers, PointerButton, Pos2, RawInput, Rect, pos2, vec2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
+use serde_json::json;
+use soundcraft_model::{ClipContent, ClipId};
+use soundcraft_ui_egui::{Services, SoundApp};
+
+fn harness() -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
+    h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+}
+
+fn tool(app: &mut SoundApp) -> String {
+    app.run("midi.editor_tool", json!({})).unwrap()["tool"].as_str().unwrap().to_string()
+}
+
+#[test]
+fn the_palette_names_each_tool_and_the_keyboard_picks_one() {
+    let mut h = harness();
+    assert_eq!(h.get_by_role_and_label(Role::RadioButton, "Select").accesskit_node().toggled(), Some(Toggled::True));
+    for name in ["Draw", "Erase"] {
+        let node = h.get_by_role_and_label(Role::RadioButton, name);
+        assert_eq!(node.accesskit_node().toggled(), Some(Toggled::False), "{name}");
+        assert!(!node.accesskit_node().is_disabled(), "{name} works");
+    }
+    h.get_by_role_and_label(Role::RadioButton, "Select").focus();
+    h.run_steps(2);
+    press(&mut h, Key::ArrowRight);
+    assert!(h.get_by_role_and_label(Role::RadioButton, "Draw").accesskit_node().is_focused(), "Right moves to the next tool");
+    press(&mut h, Key::Space);
+    assert_eq!(tool(h.state_mut()), "draw");
+    assert_eq!(h.get_by_role_and_label(Role::RadioButton, "Draw").accesskit_node().toggled(), Some(Toggled::True));
+    assert_eq!(h.get_by_role_and_label(Role::RadioButton, "Select").accesskit_node().toggled(), Some(Toggled::False));
+}
+
+fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
+    ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    })
+    .textures_delta
+    .clear();
+}
+
+fn button(pos: Pos2, pressed: bool) -> Event {
+    Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
+}
+
+fn click(ctx: &egui::Context, app: &mut SoundApp, at: Pos2) {
+    frame(ctx, app, vec![Event::PointerMoved(at)]);
+    frame(ctx, app, vec![button(at, true)]);
+    frame(ctx, app, vec![button(at, false)]);
+}
+
+fn notes(app: &SoundApp, clip: u64) -> usize {
+    match app.engine.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => sequence.notes.len(),
+        _ => panic!("MIDI clip required"),
+    }
+}
+
+#[test]
+fn draw_adds_notes_and_erase_removes_them_by_click_and_by_drag() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    // Not the Edit window's Pencil: the editor's own Draw tool adds the notes.
+    app.run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..6 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+    let (a, m, b) =
+        (pos2(body.left() + 200.0, body.top() + 60.0), pos2(body.left() + 300.0, body.top() + 60.0), pos2(body.left() + 400.0, body.top() + 60.0));
+    for at in [a, m, b] {
+        click(&ctx, &mut app, at);
+    }
+    assert_eq!(notes(&app, clip), 3, "Draw adds a note per click");
+
+    app.run("midi.editor_tool", json!({"tool": "erase"})).unwrap();
+    click(&ctx, &mut app, a);
+    assert_eq!(notes(&app, clip), 2, "a click with Erase deletes the note under it");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(notes(&app, clip), 3);
+
+    let escape = |pressed| Event::Key { key: Key::Escape, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    frame(&ctx, &mut app, vec![Event::PointerMoved(a)]);
+    frame(&ctx, &mut app, vec![button(a, true)]);
+    for step in 1..=10 {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(a + (b - a) * (step as f32 / 10.0))]);
+    }
+    frame(&ctx, &mut app, vec![escape(true)]);
+    frame(&ctx, &mut app, vec![escape(false)]);
+    frame(&ctx, &mut app, vec![button(b, false)]);
+    assert_eq!(notes(&app, clip), 3, "Escape drops an Erase drag without deleting");
+
+    // A fast drag: one frame jumps from near the first note to the last, over the middle one.
+    frame(&ctx, &mut app, vec![Event::PointerMoved(a)]);
+    frame(&ctx, &mut app, vec![button(a, true)]);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(a + vec2(12.0, 0.0))]);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(b)]);
+    frame(&ctx, &mut app, vec![button(b, false)]);
+    assert_eq!(notes(&app, clip), 0, "a drag with Erase deletes every note it crosses, also between frames");
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(notes(&app, clip), 3, "and one undo brings them all back");
+}

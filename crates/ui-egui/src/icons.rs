@@ -165,6 +165,18 @@ pub fn draw(painter: &Painter, r: Rect, name: &str, c: Color32) {
             painter.line_segment([p(r, 0.47, 0.53), p(r, 0.78, 0.22)], Stroke::new(s.width * 1.3, c));
             painter.add(Shape::convex_polygon(vec![p(r, 0.74, 0.18), p(r, 0.84, 0.1), p(r, 0.9, 0.16), p(r, 0.8, 0.26)], c, Stroke::NONE));
         }
+        "arrow" => {
+            // A pointer arrow: its head and a short tail.
+            painter.add(Shape::convex_polygon(vec![p(r, 0.3, 0.14), p(r, 0.3, 0.72), p(r, 0.44, 0.6), p(r, 0.72, 0.56)], c, Stroke::NONE));
+            painter.line_segment([p(r, 0.44, 0.58), p(r, 0.58, 0.86)], Stroke::new(s.width * 1.4, c));
+        }
+        "eraser" => {
+            // A block on a slant: the rubber end filled, the rest outlined, over a line it wipes.
+            let tip = vec![p(r, 0.2, 0.62), p(r, 0.4, 0.42), p(r, 0.56, 0.58), p(r, 0.36, 0.78)];
+            painter.add(Shape::convex_polygon(tip, c, Stroke::NONE));
+            painter.add(Shape::closed_line(vec![p(r, 0.4, 0.42), p(r, 0.64, 0.18), p(r, 0.8, 0.34), p(r, 0.56, 0.58)], s));
+            painter.line_segment([p(r, 0.36, 0.84), p(r, 0.86, 0.84)], s);
+        }
         "gear" => {
             painter.circle_stroke(r.center(), r.width() * 0.2, s);
             for i in 0..8 {

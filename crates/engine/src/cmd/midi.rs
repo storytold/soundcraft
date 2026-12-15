@@ -23,6 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("midi.note_edit", "Edit Note", [], None, "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?}", always, note_edit),
         cmd!("midi.note_delete", "Delete Notes", [], None, "{clip, indices: [n]}", always, note_delete),
         cmd!("midi.notes_move", "Move Notes", [], None, "{clip, indices: [n], ticks?: 0, semitones?: 0}", always, notes_move),
+        cmd!(noundo "midi.editor_tool", "MIDI Editor Tool", [], None, "{tool?: select|draw|erase} (without tool: the current one)", always, editor_tool),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
     ]
 }
@@ -67,6 +68,64 @@ impl MidiEditorView {
 
 /// The key in the session's view settings that keeps the MIDI Editor's view.
 const VIEW_KEY: &str = "midi.editor_view";
+
+/// The MIDI Editor's own tool, separate from the Edit window's. While the Edit window's Pencil is
+/// on, a click in empty space adds a note with Select as with Draw, as it did before the editor had
+/// tools; Erase still only erases.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiEditorTool {
+    /// Select, move and trim notes.
+    Select,
+    /// Add a note with a click in empty space.
+    Draw,
+    /// Delete the notes clicked or dragged across.
+    Erase,
+}
+
+impl MidiEditorTool {
+    pub const ALL: [MidiEditorTool; 3] = [MidiEditorTool::Select, MidiEditorTool::Draw, MidiEditorTool::Erase];
+
+    /// The id `midi.editor_tool` takes and returns.
+    pub fn id(self) -> &'static str {
+        match self {
+            MidiEditorTool::Select => "select",
+            MidiEditorTool::Draw => "draw",
+            MidiEditorTool::Erase => "erase",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|t| t.id() == id)
+    }
+
+    /// The tool the MIDI Editor uses in `s`; Select when none was chosen or the saved one is unknown.
+    pub fn current(s: &Session) -> Self {
+        let code = s.edit.value(TOOL_KEY, 0.0);
+        Self::ALL.into_iter().find(|t| f64::from(*t as u8) == code).unwrap_or(MidiEditorTool::Select)
+    }
+}
+
+/// The key in the session's view settings that keeps the MIDI Editor's tool.
+const TOOL_KEY: &str = "midi.editor_tool";
+
+/// The MIDI Editor's settings that Undo and Redo leave as they are, like the Edit mode: they are
+/// how the editor is used, not part of the edit being undone.
+pub(crate) const KEPT_BY_UNDO: [&str; 2] = [VIEW_KEY, TOOL_KEY];
+
+/// Set (or, without `tool`, report) the MIDI Editor's tool.
+fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
+    if p.get("tool").is_none_or(Value::is_null) {
+        return Ok(json!({"tool": MidiEditorTool::current(e.session()).id()}));
+    }
+    let Some(id) = str_param(p, "tool") else {
+        return Err(bad("midi.editor_tool", "tool must be a string: select, draw or erase"));
+    };
+    let tool = MidiEditorTool::from_id(id).ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw or erase"))?;
+    if MidiEditorTool::current(e.session()) != tool {
+        e.session_mut().edit.values.insert(TOOL_KEY.to_string(), f64::from(tool as u8));
+    }
+    Ok(json!({"tool": tool.id()}))
+}
 
 /// Set (or, without `view`, report) the MIDI Editor's view. A view that is not available yet is
 /// refused and the current one kept, so no caller lands on an empty editor.
@@ -216,6 +275,37 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, TrackKind};
+
+    #[test]
+    fn editor_tool_switches_and_refuses_unknown_tools() {
+        let mut e = Engine::default();
+        assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "select");
+        for tool in ["draw", "erase", "select"] {
+            e.execute("midi.editor_tool", &json!({"tool": tool})).unwrap();
+            assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], tool);
+        }
+        e.execute("midi.editor_tool", &json!({"tool": "erase"})).unwrap();
+        assert!(e.execute("midi.editor_tool", &json!({"tool": "split"})).is_err());
+        assert!(e.execute("midi.editor_tool", &json!({"tool": 2})).is_err(), "a tool that is not a string is refused, not read as a query");
+        assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "erase", "a refused tool keeps the current one");
+    }
+
+    #[test]
+    fn undo_and_redo_keep_the_editor_tool() {
+        let mut e = Engine::default();
+        e.execute("track.new", &json!({"kind": "midi", "name": "Keys"})).unwrap();
+        let t = e.session().tracks[0].id;
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0, "start": 0, "end": 96_000})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 0, "length_ticks": 480})).unwrap();
+        e.execute("midi.editor_tool", &json!({"tool": "erase"})).unwrap();
+        e.execute("midi.note_delete", &json!({"clip": clip, "indices": [0]})).unwrap();
+        e.execute("midi.editor_tool", &json!({"tool": "select"})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "select", "Undo must not bring Erase back");
+        e.execute("midi.editor_tool", &json!({"tool": "draw"})).unwrap();
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(e.execute("midi.editor_tool", &json!({})).unwrap()["tool"], "draw", "nor Redo change the tool");
+    }
 
     #[test]
     fn editor_view_keeps_the_piano_roll_and_refuses_views_not_built_yet() {
