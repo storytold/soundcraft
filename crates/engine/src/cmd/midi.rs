@@ -71,7 +71,7 @@ const VIEW_KEY: &str = "midi.editor_view";
 /// Set (or, without `view`, report) the MIDI Editor's view. A view that is not available yet is
 /// refused and the current one kept, so no caller lands on an empty editor.
 fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
-    if p.get("view").is_none_or(Value::is_null) {
+    if p.get("view").is_none() {
         return Ok(json!({"view": MidiEditorView::current(e.session()).id()}));
     }
     let Some(id) = str_param(p, "view") else {
@@ -221,7 +221,7 @@ mod tests {
     fn editor_view_keeps_the_piano_roll_and_refuses_views_not_built_yet() {
         let mut e = Engine::default();
         assert_eq!(e.execute("midi.editor_view", &json!({"view": "piano_roll"})).unwrap()["view"], "piano_roll");
-        for view in [json!("step_grid"), json!("fretboard"), json!("score"), json!(1)] {
+        for view in [json!("step_grid"), json!("fretboard"), json!("score"), json!(1), Value::Null] {
             let before = e.session().edit.values.clone();
             assert!(e.execute("midi.editor_view", &json!({"view": view})).is_err(), "{view} should be refused");
             assert_eq!(e.session().edit.values, before, "a refused {view} changed the settings");
