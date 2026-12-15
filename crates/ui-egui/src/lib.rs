@@ -404,6 +404,19 @@ pub enum Gesture {
     },
 }
 
+/// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
+/// instance a command just gave `key`. The request holds for that instance only: once the document
+/// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
+pub(crate) struct DeferredOpen {
+    pub(crate) key: (TrackId, usize),
+    /// Whether the SoundCraft window opens (a kept one when `kept`), or only the plugin's own
+    /// editor, which was open without a window.
+    pub(crate) window: bool,
+    pub(crate) kept: bool,
+    epoch: u64,
+    generation: u64,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The session path as of the last frame, and whether the recent list changed since the host
@@ -558,14 +571,9 @@ pub struct SoundApp {
     /// When the last settled UI pass (a rendered frame) ran. Frame statistics describe rendered
     /// frames, not layout passes or hidden logic ticks.
     last_rendered_tick: Option<web_time::Instant>,
-    /// An insert just picked from its menu, opened once the audio engine has its instance.
-    pub(crate) pending_open: Option<(TrackId, usize)>,
-    /// `pending_open` opens in a window of its own, not the reusable one: a moved plugin whose
-    /// window was kept.
-    pub(crate) pending_open_kept: bool,
-    /// A moved plugin whose own editor was open without a window: its editor opens on its new
-    /// slot once the audio engine has its instance there.
-    pub(crate) pending_editor: Option<(TrackId, usize)>,
+    /// A plugin just picked or moved, opened once the audio engine has its instance (see
+    /// [`DeferredOpen`]).
+    pub(crate) pending_open: Option<DeferredOpen>,
     /// The document epoch, and what the source held, when the current insert, send or
     /// instrument drag started: a drop after either changed (another session opened, an Undo
     /// mid-drag) moves nothing.
