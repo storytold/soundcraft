@@ -21,7 +21,11 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     resize_edge(app, ui, track, head);
     strip_buttons(app, ui, track, strip);
     name_plate(app, ui, track, head, selected);
-    playlist_menu(app, ui, track, head, head_bg);
+    // A folder holds no clips, so it has no playlists to pick; leaving the menu off also keeps the
+    // cut corner right of its tab in view.
+    if !track.is_folder() {
+        playlist_menu(app, ui, track, head, head_bg);
+    }
     toggle_keys(app, ui, track, head);
     // The controls that start just right of the strip move with it, keeping their right edges, so
     // none of them covers the shifted strip or its automation-lane toggle.
@@ -34,7 +38,11 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     // Every track's meter starts where a stereo meter would; wider ones run on into the space the
     // header widened by (`track_header_width`).
     let x = head.min.x + HEADER_W - METER_W;
-    header_meter(ui, Rect::from_min_max(pos2(x, head.min.y + 1.0), pos2(x + meter_width(channels), head.max.y - 1.5)), &md, channels);
+    let meter = Rect::from_min_max(pos2(x, head.min.y + 1.0), pos2(x + meter_width(channels), head.max.y - 1.5));
+    header_meter(ui, meter, &md, channels);
+    if crate::widgets::clip_light(ui, meter, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
+        let _ = app.run("track.clear_clip_indicators", json!({}));
+    }
 }
 
 /// The colour strip: a click selects the track as the header does, a double click opens the Color
@@ -67,13 +75,13 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
     }
     if eresp.drag_started() {
-        ui.data_mut(|d| d.insert_temp(eresp.id, track.height));
+        ui.data_mut(|d| d.insert_temp(eresp.id, app.engine.shown_height(track)));
     }
     if eresp.dragged()
         && let Some(p) = ui.ctx().pointer_latest_pos()
         && let Some(origin) = ui.input(|i| i.pointer.press_origin()).filter(|o| o.y != p.y)
     {
-        let start = ui.data(|d| d.get_temp::<TrackHeight>(eresp.id)).unwrap_or(track.height);
+        let start = ui.data(|d| d.get_temp::<TrackHeight>(eresp.id)).unwrap_or_else(|| app.engine.shown_height(track));
         let want = start.points() + p.y - origin.y;
         let m = ui.input(|i| i.modifiers);
         let best = if m.command {
@@ -83,7 +91,7 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
         };
         let s = app.engine.session();
         let tracks = height_targets(s, m, &[id]);
-        if tracks.iter().any(|t| s.track(TrackId(*t)).is_some_and(|tr| tr.height != best)) {
+        if tracks.iter().any(|t| s.track(TrackId(*t)).is_some_and(|tr| app.engine.shown_height(tr) != best)) {
             let _ = app.engine.execute_merged("track.height", &json!({"tracks": tracks, "height": best.points()}), &format!("track_height:{}", id.0));
             ui.ctx().request_repaint();
         }
@@ -140,24 +148,34 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     if selected {
         ui.painter().rect_filled(name_r, 2.0, t.name_field_sel);
     }
-    let shown_name = if app.engine.session().edit.flag("edit_view.track_number") {
+    let number = if app.engine.session().edit.flag("edit_view.track_number") {
         let n = app.engine.session().track_index(id).map_or(0, |i| i + 1);
-        format!("{n}  {}", track.name)
+        format!("{n}  ")
     } else {
-        track.name.clone()
+        String::new()
     };
-    let name_color = if selected { t.text_dark } else { t.text.lerp_to_gamma(t.text_dim, 0.4) };
+    // A folder's name sits on its lighter tab, so it takes the full text ink to keep its contrast.
+    let name_color = if selected {
+        t.text_dark
+    } else if track.is_folder() {
+        t.text
+    } else {
+        t.text.lerp_to_gamma(t.text_dim, 0.4)
+    };
     let font = bold(12.5);
-    let galley = ui.painter().layout_no_wrap(shown_name.clone(), font.clone(), name_color);
-    let overflows = galley.size().x > name_r.width() - 3.0;
-    let (text_pos, align) =
-        if overflows { (pos2(name_r.min.x + 1.5, name_r.center().y), Align2::LEFT_CENTER) } else { (name_r.center(), Align2::CENTER_CENTER) };
-    ui.painter().with_clip_rect(name_r).text(text_pos, align, &shown_name, font, name_color);
+    let number_w = if number.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(number.clone(), font.clone(), name_color).size().x };
+    let fitted = crate::name_fit::fit_to(ui.painter(), &track.name, &font, name_r.width() - 3.0 - number_w);
+    let shown_name = format!("{number}{fitted}");
+    ui.painter().with_clip_rect(name_r).text(name_r.center(), Align2::CENTER_CENTER, &shown_name, font, name_color);
     let mut nresp = ui.interact(name_r, ui.scope_id().with(("name", id.0)), Sense::click_and_drag());
-    if overflows {
-        nresp = nresp.on_hover_ui(|ui| {
-            ui.label(&shown_name);
-        });
+    nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::localized_format!("{} track name", track.name)));
+    if fitted != track.name {
+        nresp = nresp.on_hover_text(&track.name);
+    }
+    // A folder's name plate says what its tab shape shows, so a screen reader hears it is a folder.
+    if track.is_folder() {
+        let label = crate::localized_format!("{name}, folder track", name = format!("{number}{}", track.name));
+        nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
     }
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
