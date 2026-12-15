@@ -165,6 +165,23 @@ fn a_long_session_name_leaves_the_edit_summary_on_screen() {
     assert!(clip.contains_rect(*rect), "the summary is clipped: {rect:?} in {clip:?}");
 }
 
+#[test]
+fn a_multiline_session_name_stays_a_single_status_caption() {
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    let name = "Mix\nNotes\r\nSession\u{2028}Draft".to_string();
+    engine.session_mut().name.clone_from(&name);
+    let mut h = build(engine, 960.0);
+    h.state_mut().ui.window = MainWindow::Edit;
+    h.state_mut().ui.status = "Insert summary".into();
+    h.run_steps(3);
+
+    let shapes = text_shapes(&h, "Insert summary");
+    assert_eq!(shapes.len(), 1);
+    assert!(shapes[0].2.text().contains("Mix Notes  Session Draft"), "only the displayed caption is flattened");
+    assert_eq!(h.state().engine.session().name, name);
+}
+
 /// With Mix in its own window, the summary is published by one window, not once per window.
 #[test]
 fn a_detached_mix_window_announces_the_summary_once() {

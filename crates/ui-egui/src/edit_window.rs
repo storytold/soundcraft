@@ -115,7 +115,9 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     };
     let tracks = if s.tracks.len() == 1 { crate::localized_format!("1 track") } else { crate::localized_format!("{n} tracks", n = s.tracks.len()) };
     // Each part capped on its own, so a long session name can't push the message out.
-    let (mut name, mut status) = (s.name.clone(), app.ui.status.clone());
+    // The session name is a caption, not an instruction to add rows to the status bar.
+    let mut name = s.name.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
+    let mut status = app.ui.status.clone();
     soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
     soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
