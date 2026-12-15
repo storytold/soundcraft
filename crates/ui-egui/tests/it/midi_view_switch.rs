@@ -64,5 +64,15 @@ fn arrows_walk_the_switch_and_an_unavailable_view_is_refused() {
     let said: Vec<String> =
         h.query_all_by_role(Role::Label).filter(|n| n.accesskit_node().live() == Live::Polite).filter_map(|n| n.accesskit_node().label()).collect();
     assert!(said.iter().any(|w| w.contains("not available")), "the refusal is announced through a live region: {said:?}");
+    // The same refusal again is a new live node, so a screen reader speaks it again.
+    let first = live_node(&h);
+    press(&mut h, Key::Space);
+    assert_ne!(live_node(&h), first, "a repeated refusal gets a node of its own");
     assert_eq!(h.get_by_role_and_label(Role::RadioButton, PIANO).accesskit_node().toggled(), Some(Toggled::True));
+}
+
+/// The id of the editor's live-region node.
+fn live_node(h: &Harness<'_, SoundApp>) -> String {
+    let node = h.query_all_by_role(Role::Label).find(|n| n.accesskit_node().live() == Live::Polite).expect("the editor's live region");
+    format!("{:?}", node.accesskit_node().id())
 }

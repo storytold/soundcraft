@@ -20,8 +20,9 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
-    /// What the editor last said through its live region (see [`live_region`]).
-    pub announcement: Option<String>,
+    /// What the editor last said through its live region (see [`live_region`]), and how many
+    /// times it has spoken, which gives each announcement a node of its own.
+    pub announcement: Option<(u64, String)>,
     /// An Erase drag in progress: the notes it has crossed, deleted together when it ends.
     pub erasing: Option<EraseDrag>,
 }
@@ -302,18 +303,21 @@ fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
 /// Say `words` through the editor's live region: the result or refusal of something the editor
 /// ran, which the focused control does not show itself.
 fn announce(app: &mut SoundApp, words: String) {
-    app.midi.announcement = Some(words);
+    let count = app.midi.announcement.as_ref().map_or(0, |(n, _)| n + 1);
+    app.midi.announcement = Some((count, words));
 }
 
 /// The editor's live region: a node carrying the last announcement, so a screen reader speaks it.
-/// The words also reach the status line, which is what sighted users read.
+/// The words also reach the status line, which is what sighted users read. Each announcement gets a
+/// node id the tree has not had, so a screen reader speaks the same words again when they repeat
+/// (a live node whose text doesn't change raises no event).
 fn live_region(app: &SoundApp, ui: &mut Ui, header: Rect) {
-    let Some(words) = app.midi.announcement.as_deref() else { return };
-    let id = ui.scope_id().with("midi_editor_announcement");
+    let Some((count, words)) = app.midi.announcement.as_ref() else { return };
+    let id = ui.scope_id().with(("midi_editor_announcement", count));
     ui.interact(Rect::from_min_size(header.min, vec2(1.0, 1.0)), id, Sense::hover());
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(egui::accesskit::Role::Label);
-        node.set_label(words);
+        node.set_label(words.as_str());
         node.set_live(egui::accesskit::Live::Polite);
     });
 }
