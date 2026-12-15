@@ -126,7 +126,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 && let Some(points) = t.lane(param).map(|l| l.points.as_slice())
                 && let Some(i) = points.iter().position(|pt| pt.at == *from)
             {
-                let lane = lane_rect(t, rect(*row), tl);
+                let lane = lane_rect(&s, t, rect(*row), tl);
                 let after = i.checked_sub(1).and_then(|j| points.get(j)).map_or(0, |pt| pt.at.saturating_add(1));
                 let before = points.get(i + 1).map_or(Samples::MAX, |pt| pt.at.saturating_sub(1));
                 let to = snap(&s, at).clamp(after, before.max(after));
@@ -148,7 +148,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 && let Some(param) = AutoParam::parse(&t.view)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
             {
-                let lane = lane_rect(t, rect(*row), tl);
+                let lane = lane_rect(&s, t, rect(*row), tl);
                 let (lo, hi, _) = param.range();
                 let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
                     (-60.0, 12.0)

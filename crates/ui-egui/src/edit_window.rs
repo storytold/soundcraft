@@ -23,6 +23,7 @@ mod layout;
 mod overlay;
 mod rulers;
 mod scroll;
+mod track_markers;
 mod tracks;
 mod universe;
 
