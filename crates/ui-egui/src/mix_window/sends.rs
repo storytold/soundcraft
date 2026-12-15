@@ -6,39 +6,54 @@ use super::{
     regular, text_toggle, vec2,
 };
 
-/// Draw one send slot: the route area picks a destination, while the level area opens or edits the send level.
+/// The width of a used send's letter, left of its slot's groove (see `used_slot`).
+const LETTER_WIDTH: f32 = 10.5;
+
+/// Draw one send slot: the letter picks a destination or removes the send, while the name and the
+/// level icon open or edit the send level.
 pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: usize, r: Rect) {
     let t = Tokens::current();
     let id = track.id;
     let snd = track.mixer.sends.get(slot).cloned().flatten();
     let compact = r.width() < COMPACT_SLOT;
-    // As in Pro Tools, only the fader icon opens a send's level; the rest of the slot picks its
-    // destination. A short track's square has no icon, so all of it is the level.
-    let level_r = if compact { r } else { level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y) };
+    // On a used send the letter opens the destination menu, and the name and the fader icon at
+    // the right open the send's fader. A short track's square has no name or icon, so all of it
+    // is the level.
+    let icon_r = level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y);
+    let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + LETTER_WIDTH) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
     let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click());
+    let (letter, which) = ((b'a' + slot as u8) as char, (b'A' + slot as u8) as char);
+    // Each control's name starts with the text it shows: the letter, and the destination's name.
+    // A short track's square shows neither.
     route_resp.widget_info(|| {
-        egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Send {} for {}", (b'A' + slot as u8) as char, track.name))
+        let name = if compact {
+            crate::localized_format!("Send {} for {}", which, track.name)
+        } else {
+            crate::localized_format!("{letter}, Send {which} for {track}", letter = letter, which = which, track = track.name)
+        };
+        egui::WidgetInfo::labeled(egui::Role::Button, true, name)
     });
-    let mark = if compact { Mark::Arrow } else { Mark::Letter((b'a' + slot as u8) as char) };
+    let mark = if compact { Mark::Arrow } else { Mark::Letter(letter) };
     match &snd {
         Some(s) => {
             let name = route_name(app, &s.target);
             let level = soundcraft_model::fader_db_to_pos(s.level_db);
             let color = if s.mute { t.mute } else { t.text };
             used_slot(ui.painter(), r, t.slot_face, mark, &name, color, Some(level));
-            let which = (b'A' + slot as u8) as char;
             let shown = app.ui.send_window == Some((id, slot));
             let level_resp = ui.interact(level_r, ui.scope_id().with(("send-value", id.0, slot)), Sense::click_and_drag());
             level_resp.widget_info(|| {
-                egui::WidgetInfo::labeled(
-                    egui::Role::Button,
-                    true,
-                    crate::localized_format!("Send {which} level for {track}", which = which, track = track.name),
-                )
+                let label = if compact {
+                    crate::localized_format!("Send {which} level for {track}", which = which, track = track.name)
+                } else {
+                    crate::localized_format!("{dest}, Send {which} level for {track}", dest = name, which = which, track = track.name)
+                };
+                egui::WidgetInfo::labeled(egui::Role::Button, true, label)
             });
             if shown {
-                ui.painter().rect_stroke(level_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
+                let mark_r = if compact { r } else { icon_r };
+                ui.painter().rect_stroke(mark_r.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
             }
             if level_resp.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
@@ -69,6 +84,11 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
+    let route_resp = if snd.is_some() && !compact {
+        route_resp.on_hover_text(crate::localization::text("Click to change or remove the send"))
+    } else {
+        route_resp
+    };
     let current = snd.as_ref().map(|send| (send.target.clone(), route_name(app, &send.target)));
     send_route_menu(app, ui, &route_resp, id, slot, current);
 }
@@ -545,7 +565,7 @@ mod tests {
             (app, kick),
         );
         h.run();
-        h.get_by_label("Send A for Kick").click();
+        h.get_by_label("a, Send A for Kick").click();
         h.run();
         let field = |h: &Harness<'_, (SoundApp, TrackId)>| h.get_by_role(egui::accesskit::Role::TextInput).rect();
         let footer = |h: &Harness<'_, (SoundApp, TrackId)>| h.get_by_label("Remove send").rect();
@@ -601,7 +621,7 @@ mod tests {
         let _palette = crate::theme::lock_test_palette();
         let (mut h, kick) = kick_send_harness(false);
         h.run();
-        h.get_by_label("Send A for Kick").click();
+        h.get_by_label("a, Send A for Kick").click();
         h.run();
         h.get_by_label("Aux").click();
         h.run();
@@ -617,7 +637,7 @@ mod tests {
         let _palette = crate::theme::lock_test_palette();
         let (mut h, kick) = kick_send_harness(false);
         h.run();
-        h.get_by_label("Send A for Kick").click();
+        h.get_by_label("a, Send A for Kick").click();
         h.run();
         h.get_by_label("new stereo bus").click();
         h.run();
@@ -633,7 +653,7 @@ mod tests {
         for (label, format) in [("new mono bus", ChannelFormat::Mono), ("new stereo bus", ChannelFormat::Stereo)] {
             let (mut h, kick) = kick_send_harness(false);
             h.run();
-            h.get_by_label("Send A for Kick").click();
+            h.get_by_label("a, Send A for Kick").click();
             h.run();
             h.get_by_label(label).click();
             h.run();
@@ -651,7 +671,7 @@ mod tests {
         let _palette = crate::theme::lock_test_palette();
         let (mut h, kick) = kick_send_harness(true);
         h.run();
-        h.get_by_label("Send A for Kick").click();
+        h.get_by_label("a, Send A for Kick").click();
         h.run();
         h.get_by_label("Aux").click();
         h.run();
@@ -670,7 +690,7 @@ mod tests {
             h.state_mut().0.run("mix.send_level", json!({"track": kick.0, "slot": 0, "db": -9.0})).unwrap();
         }
         h.run();
-        h.get_by_label("Send A for Kick").click();
+        h.get_by_label("a, Send A for Kick").click();
         h.run();
         h.get_by_label(item).click();
         h.run();

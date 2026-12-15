@@ -7,11 +7,15 @@ use crate::{AUDIO_MODULE_CLASS, Vst3Descriptor, Vst3Error, parse_id};
 use soundcraft_dsp::{ParamInfo, Plugin, PluginInfo, Taper, Unit};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock, PoisonError};
-use std::time::SystemTime;
+use std::sync::{Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::time::{Duration, Instant, SystemTime};
 
 /// Most labels read for a stepped parameter (more steps are shown as a plain range).
 const MAX_CHOICES: i32 = 128;
+
+/// A file that takes longer than this to load is named in the log (some plugins wait on a licence
+/// check or a network drive at load, and a scan of hundreds of files is slow without saying why).
+pub(crate) const SLOW_LOAD: Duration = Duration::from_secs(5);
 
 #[derive(Default)]
 struct Registry {
@@ -34,6 +38,12 @@ struct Registry {
     /// Each file whose code this process loaded, as it was when loaded, and its plugins. Kept when a folder is
     /// removed: the module stays loaded, so a copy changed meanwhile still needs a restart when the folder returns.
     loaded: HashMap<PathBuf, (Stamp, Vec<Vst3Descriptor>)>,
+    /// A scan is reading files (with the lock released); see [`read_files`].
+    scanning: bool,
+    /// A background scan was started and has not stored its result yet.
+    background: bool,
+    /// The next scan ignores the helper processes' cache (a rescan).
+    force_next: bool,
 }
 
 /// What tells a file changed: its own modified time and, for a bundle folder, the binary inside it and that binary's
@@ -121,6 +131,24 @@ fn registry() -> &'static Mutex<Registry> {
     R.get_or_init(|| Mutex::new(Registry::default()))
 }
 
+fn lock() -> MutexGuard<'static, Registry> {
+    registry().lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Signalled when a scan stores its result, for callers waiting on one that is running.
+fn scan_finished() -> &'static Condvar {
+    static C: Condvar = Condvar::new();
+    &C
+}
+
+/// Waits until no scan is reading files, so a caller never works on the registry under one.
+fn wait_idle(mut r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Registry> {
+    while r.scanning {
+        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
+    }
+    r
+}
+
 /// Descriptors of every audio module class in one `.vst3`.
 pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
     let b = Bundle::load(path)?;
@@ -150,16 +178,9 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
 /// given id wins.
 pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
     let mut out: Vec<Vst3Descriptor> = Vec::new();
-    for path in paths::find_bundles(dirs) {
-        match load_bundle(&path) {
-            Ok(ds) => {
-                for d in ds {
-                    if !out.iter().any(|o| o.id == d.id) {
-                        out.push(d);
-                    }
-                }
-            }
-            Err(e) => log::warn!("{e}"),
+    for d in read_files_now(&paths::find_bundles(dirs), crate::isolated::CacheUse::None).into_iter().flatten().flatten() {
+        if !out.iter().any(|o| o.id == d.id) {
+            out.push(d);
         }
     }
     out.sort_by_key(|d| d.name.to_lowercase());
@@ -177,11 +198,109 @@ pub fn generation() -> u64 {
     GENERATION.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-fn ensure_scanned(r: &mut Registry) -> &Vec<Vst3Descriptor> {
-    if r.scanned.is_none() {
-        scan_into(r, false);
+/// Reads `bundles`, in helper processes when the app enabled them ([`crate::isolated`]), else here: what each
+/// holds, or why it wasn't read.
+fn read_files_now(bundles: &[PathBuf], cache_use: crate::isolated::CacheUse) -> Vec<Result<Vec<Vst3Descriptor>, Vst3Error>> {
+    if !crate::isolated::enabled() {
+        return read_in_process(bundles);
     }
-    r.scanned.get_or_insert_with(Vec::new)
+    crate::isolated::scan_each(bundles, cache_use).into_iter().zip(bundles).map(|(r, path)| r.map_err(|why| helper_error(path, why))).collect()
+}
+
+/// A helper's answer for `path` as a load error, without naming the file twice.
+fn helper_error(path: &Path, why: String) -> Vst3Error {
+    let shown = path.display().to_string();
+    let reason = why
+        .strip_prefix(&format!("cannot load VST3 plugin {shown}: "))
+        .or_else(|| why.strip_prefix(&format!("VST3 plugin {shown} ")))
+        .map_or_else(|| why.clone(), str::to_string);
+    Vst3Error::Load(shown, reason)
+}
+
+/// Loads every file into this process.
+///
+/// Each file is logged *before* it is loaded. Loading runs the plugin's own code in this process,
+/// and a plugin that crashes there (an access violation, or a C++ exception unwinding into Rust,
+/// which aborts) takes the app down before any error can be logged. The log file is written
+/// unbuffered, so the last `scanning` line then names the plugin that did it.
+fn read_in_process(bundles: &[PathBuf]) -> Vec<Result<Vec<Vst3Descriptor>, Vst3Error>> {
+    let started = Instant::now();
+    crate::isolated::start_progress(bundles.len());
+    let mut failed = 0usize;
+    let out: Vec<Result<Vec<Vst3Descriptor>, Vst3Error>> = bundles
+        .iter()
+        .map(|path| {
+            log::info!("scanning VST3 plugin {}", path.display());
+            let one = Instant::now();
+            let read = load_bundle(path);
+            if let Err(e) = &read {
+                failed = failed.saturating_add(1);
+                log::warn!("{e}");
+            }
+            let took = one.elapsed();
+            if took >= SLOW_LOAD {
+                log::warn!("VST3 plugin {} took {:.1} s to scan", path.display(), took.as_secs_f64());
+            }
+            crate::isolated::step_progress();
+            read
+        })
+        .collect();
+    let found: usize = out.iter().flatten().map(Vec::len).sum();
+    log::info!("VST3 scan: {found} plugins from {} files ({failed} failed) in {:.1} s", bundles.len(), started.elapsed().as_secs_f64());
+    out
+}
+
+/// Reads `bundles` with the registry unlocked (the UI can keep asking how far a scan got, and a helper may take
+/// minutes on a plugin's licence dialog). While it reads, every other scan, rescan or folder change waits
+/// ([`wait_idle`]), so what the caller decided under the lock still holds when it takes the results.
+fn read_files(
+    mut r: MutexGuard<'static, Registry>,
+    bundles: &[PathBuf],
+    cache_use: crate::isolated::CacheUse,
+    forced: bool,
+) -> (MutexGuard<'static, Registry>, Vec<Result<Vec<Vst3Descriptor>, Vst3Error>>) {
+    r.scanning = true;
+    // Clears the scan state and wakes waiters if the read unwinds, so the next call scans again instead of waiting
+    // for a scan that is gone.
+    let mut owner = ScanOwner { finished: false, forced };
+    drop(r);
+    let results = read_files_now(bundles, cache_use);
+    let mut r = lock();
+    r.scanning = false;
+    owner.finished = true;
+    scan_finished().notify_all();
+    (r, results)
+}
+
+/// Releases a scan's ownership if it unwinds (a panicking logger, say) before it stored its result.
+struct ScanOwner {
+    finished: bool,
+    /// The scan was a forced one, whose retry must stay forced.
+    forced: bool,
+}
+
+impl Drop for ScanOwner {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut r = lock();
+        r.scanning = false;
+        r.background = false;
+        r.force_next |= self.forced;
+        scan_finished().notify_all();
+    }
+}
+
+/// The scanned list, scanning first if needed. A caller that finds a scan already running waits for it rather than
+/// starting a second one.
+fn ensure_scanned(r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Registry> {
+    let mut r = wait_idle(r);
+    if r.scanned.is_some() {
+        return r;
+    }
+    let force = std::mem::take(&mut r.force_next);
+    scan_into(r, false, force)
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -189,8 +308,10 @@ fn modified(path: &Path) -> Option<SystemTime> {
 }
 
 /// Scans the standard folders and the added ones into the registry. With `keep_known` a file read before whose
-/// modified time hasn't changed is not read again (nor is one that failed before and hasn't changed).
-fn scan_into(r: &mut Registry, keep_known: bool) {
+/// modified time hasn't changed is not read again (nor is one that failed before and hasn't changed). With `force`
+/// the helpers' cache on disk isn't used for the files read (a rescan).
+fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) -> MutexGuard<'static, Registry> {
+    let r = wait_idle(r);
     let mut fixed = paths::default_search_paths();
     fixed.extend(r.extra_dirs.iter().cloned());
     let mut found = paths::find_bundles(&fixed);
@@ -203,20 +324,34 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
             found.push(path);
         }
     }
-    scan_found(r, found, &closed, keep_known, load_bundle, Bundle::is_loaded);
+    let all = found.len();
+    let plan = plan_scan(&r, found, &closed, keep_known, Bundle::is_loaded);
+    // The helpers' cache on disk is replaced only by a scan that reads every file; one that reads some of them keeps
+    // the other files' entries.
+    let whole = closed.is_empty() && plan.todo.len() == all;
+    let cache_use = match (whole, force) {
+        (true, false) => crate::isolated::CacheUse::ReadWrite,
+        (true, true) => crate::isolated::CacheUse::WriteOnly,
+        (false, false) => crate::isolated::CacheUse::Update,
+        (false, true) => crate::isolated::CacheUse::Refresh,
+    };
+    let todo: Vec<PathBuf> = plan.todo.iter().map(|(p, _)| p.clone()).collect();
+    let (mut r, results) = read_files(r, &todo, cache_use, force);
+    apply_scan(&mut r, plan, results, !crate::isolated::enabled(), Bundle::is_loaded);
+    r
 }
 
-/// Reads the files a scan found into the registry. What an earlier scan found in a place now out of reach (`closed`)
-/// is kept as it was, unless the same file was found again here.
-fn scan_found(
-    r: &mut Registry,
-    found: Vec<PathBuf>,
-    closed: &[PathBuf],
-    keep_known: bool,
-    load: impl Fn(&Path) -> Result<Vec<Vst3Descriptor>, Vst3Error>,
-    is_loaded: impl Fn(&Path) -> bool,
-) {
-    let (mut files, mut failures, mut reread) = (HashMap::new(), HashMap::new(), HashSet::new());
+/// What a scan does with each file, decided before any is read: what it keeps as it was, and what it reads.
+struct ScanPlan {
+    files: HashMap<PathBuf, (Stamp, Vec<Vst3Descriptor>)>,
+    failures: HashMap<PathBuf, (Stamp, String)>,
+    todo: Vec<(PathBuf, Stamp)>,
+}
+
+/// Plans a scan of the files `found`. What an earlier scan found in a place now out of reach (`closed`) is kept as
+/// it was, unless the same file was found again here.
+fn plan_scan(r: &Registry, found: Vec<PathBuf>, closed: &[PathBuf], keep_known: bool, is_loaded: impl Fn(&Path) -> bool) -> ScanPlan {
+    let (mut files, mut failures, mut todo) = (HashMap::new(), HashMap::new(), Vec::new());
     let out_of_reach = |p: &Path| closed.iter().any(|d| p.starts_with(d));
     for (path, kept) in r.files.iter().filter(|(p, _)| out_of_reach(p)) {
         files.insert(path.clone(), kept.clone());
@@ -252,19 +387,54 @@ fn scan_found(
             failures.insert(path, f.clone());
             continue;
         }
+        todo.push((path, stamp));
+    }
+    ScanPlan { files, failures, todo }
+}
+
+/// Takes what a scan read (`results`, in the order of the plan's files to read). `in_process`: the files were loaded
+/// into this process, whose code then stays loaded (helper processes load nothing here).
+fn apply_scan(
+    r: &mut Registry,
+    plan: ScanPlan,
+    results: Vec<Result<Vec<Vst3Descriptor>, Vst3Error>>,
+    in_process: bool,
+    is_loaded: impl Fn(&Path) -> bool,
+) {
+    let ScanPlan { mut files, mut failures, todo } = plan;
+    let mut reread = HashSet::new();
+    let mut results = results.into_iter();
+    for (path, stamp) in todo {
+        let read = results.next().unwrap_or_else(|| Err(Vst3Error::Load(path.display().to_string(), "it was not read".into())));
         reread.insert(path.clone());
-        match load(&path) {
+        match read {
             Ok(ds) => {
-                r.loaded.insert(path.clone(), (stamp.clone(), ds.clone()));
+                if in_process || is_loaded(&path) {
+                    r.loaded.insert(path.clone(), (stamp.clone(), ds.clone()));
+                }
                 files.insert(path, (stamp, ds));
             }
             Err(e) => {
-                log::warn!("{e}");
                 failures.insert(path, (stamp, e.to_string()));
             }
         }
     }
     adopt(r, files, failures, &reread);
+}
+
+/// Plans, reads with `load` and takes the results: a scan of `found`, for tests.
+#[cfg(test)]
+fn scan_found(
+    r: &mut Registry,
+    found: Vec<PathBuf>,
+    closed: &[PathBuf],
+    keep_known: bool,
+    load: impl Fn(&Path) -> Result<Vec<Vst3Descriptor>, Vst3Error>,
+    is_loaded: impl Fn(&Path) -> bool,
+) {
+    let plan = plan_scan(r, found, closed, keep_known, &is_loaded);
+    let results = plan.todo.iter().map(|(p, _)| load(p)).collect();
+    apply_scan(r, plan, results, true, &is_loaded);
 }
 
 /// Takes a scan's files. A plugin whose file was read again, or that now comes from another file than before, may
@@ -303,21 +473,33 @@ fn merged(files: &HashMap<PathBuf, (Stamp, Vec<Vst3Descriptor>)>) -> Vec<Vst3Des
 
 /// Scans for new and changed files only, reading nothing already known and unchanged (everything on the first scan).
 pub fn scan_new() -> Vec<Vst3Descriptor> {
-    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut r = wait_idle(lock());
     let known = r.scanned.is_some();
-    scan_into(&mut r, known);
-    r.scanned.clone().unwrap_or_default()
+    let force = !known && std::mem::take(&mut r.force_next);
+    scan_into(r, known, force).scanned.clone().unwrap_or_default()
 }
 
 /// Reads one file again, whatever its modified time. Returns how many plugins it holds, or why it failed.
 pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
-    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    ensure_scanned(&mut r);
+    let r = ensure_scanned(lock());
     let fixed = in_fixed_folder(path, paths::default_search_paths().into_iter().chain(r.extra_dirs.iter().cloned()));
     if !fixed && !may_load(path) {
         return Err(Vst3Error::Load(path.display().to_string(), "it is outside the folders this caller may read".into()));
     }
-    read_one(&mut r, path, stamp(path), Bundle::is_loaded(path), load_bundle).map(|ds| ds.len())
+    let mut r = r;
+    let stamp = stamp(path);
+    if let Some(e) = held_for_restart(&mut r, path, &stamp, Bundle::is_loaded(path)) {
+        r.scanned = Some(merged(&r.files));
+        changed();
+        return Err(e);
+    }
+    let (mut r, results) = read_files(r, &[path.to_path_buf()], crate::isolated::CacheUse::Refresh, false);
+    let result = results.into_iter().next().unwrap_or_else(|| Err(Vst3Error::Load(path.display().to_string(), "it was not read".into())));
+    let in_process = !crate::isolated::enabled() || Bundle::is_loaded(path);
+    record_rescan(&mut r, path, stamp, &result, in_process);
+    r.scanned = Some(merged(&r.files));
+    changed();
+    result.map(|ds| ds.len())
 }
 
 /// `path` is in one of the `fixed` folders by name, without a `..` that could lead out of it (such a path is checked
@@ -326,9 +508,22 @@ fn in_fixed_folder(path: &Path, fixed: impl IntoIterator<Item = PathBuf>) -> boo
     !path.components().any(|c| c == std::path::Component::ParentDir) && fixed.into_iter().any(|d| path.starts_with(d))
 }
 
-/// Reads one file into the registry, keeping every other file's plugins. A file that changed while its old code is
-/// loaded isn't read (that would return the old plugins as if new): its plugins stay as they were and the result
-/// says a restart is needed.
+/// A file that changed while its old code is loaded isn't read (that would return the old plugins as if new): its
+/// plugins stay as they were and the error says a restart is needed.
+fn held_for_restart(r: &mut Registry, path: &Path, stamp: &Stamp, loaded: bool) -> Option<Vst3Error> {
+    let e = restart_needed(r, path, stamp, loaded)?;
+    // Listed as loaded, as a scan lists it, when its folder came back after a scan left it out.
+    if !r.files.contains_key(path)
+        && let Some(kept) = r.loaded.get(path).cloned()
+    {
+        r.files.insert(path.to_path_buf(), kept);
+    }
+    r.failures.insert(path.to_path_buf(), (stamp.clone(), e.to_string()));
+    Some(e)
+}
+
+/// Reads one file into the registry with `load`, keeping every other file's plugins, for tests.
+#[cfg(test)]
 fn read_one(
     r: &mut Registry,
     path: &Path,
@@ -336,37 +531,22 @@ fn read_one(
     loaded: bool,
     load: impl FnOnce(&Path) -> Result<Vec<Vst3Descriptor>, Vst3Error>,
 ) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
-    let result = read_into(r, path, stamp, loaded, load);
+    let result = match held_for_restart(r, path, &stamp, loaded) {
+        Some(e) => Err(e),
+        None => {
+            let result = load(path);
+            record_rescan(r, path, stamp, &result, true);
+            result
+        }
+    };
     r.scanned = Some(merged(&r.files));
     changed();
     result
 }
 
-/// [`read_one`], leaving the catalog to be rebuilt once the caller has read all its files.
-fn read_into(
-    r: &mut Registry,
-    path: &Path,
-    stamp: Stamp,
-    loaded: bool,
-    load: impl FnOnce(&Path) -> Result<Vec<Vst3Descriptor>, Vst3Error>,
-) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
-    if let Some(e) = restart_needed(r, path, &stamp, loaded) {
-        // Listed as loaded, as a scan lists it, when its folder came back after a scan left it out.
-        if !r.files.contains_key(path)
-            && let Some(kept) = r.loaded.get(path).cloned()
-        {
-            r.files.insert(path.to_path_buf(), kept);
-        }
-        r.failures.insert(path.to_path_buf(), (stamp, e.to_string()));
-        return Err(e);
-    }
-    let result = load(path);
-    record_rescan(r, path, stamp, &result);
-    result
-}
-
 /// Keeps what reading one file again found. Its plugins may start again: an earlier failure to start is forgotten.
-fn record_rescan(r: &mut Registry, path: &Path, stamp: Stamp, result: &Result<Vec<Vst3Descriptor>, Vst3Error>) {
+/// `in_process`: the file was loaded into this process (not only into a helper).
+fn record_rescan(r: &mut Registry, path: &Path, stamp: Stamp, result: &Result<Vec<Vst3Descriptor>, Vst3Error>, in_process: bool) {
     let before: Vec<String> = r.files.get(path).map(|(_, ds)| ds.iter().map(|d| d.id.clone()).collect()).unwrap_or_default();
     for id in before.iter().chain(result.iter().flatten().map(|d| &d.id)) {
         r.failed.remove(id);
@@ -374,7 +554,9 @@ fn record_rescan(r: &mut Registry, path: &Path, stamp: Stamp, result: &Result<Ve
     match result {
         Ok(ds) => {
             r.failures.remove(path);
-            r.loaded.insert(path.to_path_buf(), (stamp.clone(), ds.clone()));
+            if in_process {
+                r.loaded.insert(path.to_path_buf(), (stamp.clone(), ds.clone()));
+            }
             r.files.insert(path.to_path_buf(), (stamp, ds.clone()));
         }
         Err(e) => {
@@ -386,12 +568,12 @@ fn record_rescan(r: &mut Registry, path: &Path, stamp: Stamp, result: &Result<Ve
 
 /// Sets the folders searched on top of the standard ones. Nothing is scanned or loaded here: the next scan reads them.
 pub fn set_search_dirs(dirs: Vec<PathBuf>) {
-    registry().lock().unwrap_or_else(PoisonError::into_inner).user_dirs = dirs;
+    lock().user_dirs = dirs;
 }
 
 /// The standard folders, then the added ones.
 pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
-    let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    let r = lock();
     (paths::default_search_paths(), added(&r))
 }
 
@@ -408,39 +590,92 @@ fn added(r: &Registry) -> Vec<PathBuf> {
 
 /// The files the scans couldn't load, with the reason, by path.
 pub fn scan_failures() -> Vec<(PathBuf, String)> {
-    let r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    let r = lock();
     let mut out: Vec<(PathBuf, String)> = r.failures.iter().map(|(p, (_, why))| (p.clone(), why.clone())).collect();
     out.sort();
     out
 }
 
 pub fn scan() -> Vec<Vst3Descriptor> {
-    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-    ensure_scanned(&mut r).clone()
+    ensure_scanned(lock()).scanned.clone().unwrap_or_default()
 }
 
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
-    registry().lock().unwrap_or_else(PoisonError::into_inner).scanned.clone()
+    lock().scanned.clone()
 }
 
 pub fn rescan() -> Vec<Vst3Descriptor> {
-    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut r = wait_idle(lock());
     r.scanned = None;
     r.failed.clear();
-    ensure_scanned(&mut r).clone()
+    r.force_next = true;
+    ensure_scanned(r).scanned.clone().unwrap_or_default()
+}
+
+/// The list if the scan is done; otherwise starts it on a background thread (once) and says how
+/// far it got. Only with helper processes: an in-process scan stays where it was asked from,
+/// because a module must be entered on the thread that will run its exit.
+pub fn scan_in_background() -> crate::ScanState {
+    let mut r = lock();
+    if let Some(list) = &r.scanned {
+        return crate::ScanState::Ready(list.clone());
+    }
+    if !crate::isolated::enabled() {
+        return crate::ScanState::Ready(ensure_scanned(r).scanned.clone().unwrap_or_default());
+    }
+    if !r.scanning && !r.background {
+        r.background = true;
+        crate::isolated::start_progress(0);
+        let spawned = std::thread::Builder::new().name("vst3-scan".into()).spawn(|| {
+            let _done = BackgroundDone;
+            drop(ensure_scanned(lock()));
+        });
+        if spawned.is_err() {
+            r.background = false;
+            return crate::ScanState::Ready(ensure_scanned(r).scanned.clone().unwrap_or_default());
+        }
+    }
+    let (done, total) = crate::isolated::progress();
+    crate::ScanState::Scanning { done, total }
+}
+
+/// Clears the background-scan flag when the background scan ends, also if it unwinds.
+struct BackgroundDone;
+
+impl Drop for BackgroundDone {
+    fn drop(&mut self) {
+        lock().background = false;
+    }
 }
 
 pub fn add_search_dir(dir: &Path) -> usize {
-    let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
+    let mut r = lock();
+    // Not while a scan reads: it would publish its own list afterwards and drop what this added.
+    // Also while a background scan is queued but has not started: publishing this directory's
+    // plugins as the scanned list would make that scan skip the default folders.
+    while r.scanning || (r.background && r.scanned.is_none()) {
+        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
+    }
     if !r.extra_dirs.iter().any(|d| d == dir) {
         r.extra_dirs.push(dir.to_path_buf());
     }
     // Each file goes in the per-file cache like a scan's, so reading one of them again keeps the others.
     let mut ids = HashSet::new();
+    let mut todo = Vec::new();
     for path in paths::find_bundles(&[dir.to_path_buf()]) {
-        match read_into(&mut r, &path, stamp(&path), Bundle::is_loaded(&path), load_bundle) {
-            Ok(ds) => ids.extend(ds.into_iter().map(|d| d.id)),
-            Err(e) => log::warn!("{e}"),
+        let stamp = stamp(&path);
+        match held_for_restart(&mut r, &path, &stamp, Bundle::is_loaded(&path)) {
+            Some(e) => log::warn!("{e}"),
+            None => todo.push((path, stamp)),
+        }
+    }
+    let paths_to_read: Vec<PathBuf> = todo.iter().map(|(p, _)| p.clone()).collect();
+    let (mut r, results) = read_files(r, &paths_to_read, crate::isolated::CacheUse::None, false);
+    for ((path, stamp), result) in todo.into_iter().zip(results) {
+        let in_process = !crate::isolated::enabled() || Bundle::is_loaded(&path);
+        record_rescan(&mut r, &path, stamp, &result, in_process);
+        if let Ok(ds) = result {
+            ids.extend(ds.into_iter().map(|d| d.id));
         }
     }
     // One rebuild for the folder, not one per file.
@@ -536,8 +771,7 @@ fn build_info(d: &Vst3Descriptor, inst: &Instance) -> &'static PluginInfo {
 fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Error> {
     let cid = parse_id(id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
     let desc = {
-        let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
-        ensure_scanned(&mut r);
+        let r = ensure_scanned(lock());
         let desc = copy_for(&r, id).ok_or_else(|| Vst3Error::NotFound(id.to_string()))?;
         if r.failed.get(id) == Some(&desc.path) {
             return Err(Vst3Error::Instantiate(id.to_string(), "failed before".into()));
@@ -548,6 +782,13 @@ fn instantiate_raw(id: &str) -> Result<(Instance, &'static PluginInfo), Vst3Erro
     let mut r = registry().lock().unwrap_or_else(PoisonError::into_inner);
     match made {
         Ok(inst) => {
+            // Its code is in this process now (a helper's scan loaded none of it here): a later change to the file
+            // asks for a restart instead of reading it again.
+            if !r.loaded.contains_key(&desc.path)
+                && let Some(read) = r.files.get(&desc.path).cloned()
+            {
+                r.loaded.insert(desc.path.clone(), read);
+            }
             let info = match r.infos.get(id).filter(|(d, _)| d.path == desc.path) {
                 Some((_, i)) => *i,
                 None => {
@@ -625,7 +866,7 @@ mod tests {
         let mut r = Registry::default();
         r.files.insert(path.clone(), ((None, None), vec![d.clone()]));
         r.failed.insert(d.id.clone(), path.clone());
-        record_rescan(&mut r, &path, (None, None), &Ok(vec![d.clone()]));
+        record_rescan(&mut r, &path, (None, None), &Ok(vec![d.clone()]), true);
         assert!(!r.failed.contains_key(&d.id), "a working copy read again is tried again, not refused as failed before");
     }
 

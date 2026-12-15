@@ -8,11 +8,11 @@ use soundcraft_time::{FeetFramesValue, GridScale, GridValue, MAX_POSITION, NoteV
 /// Returns commands that control saved view, counter, Grid, and Nudge state.
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{}", always, |e, _| zoom(e, 0.5, None)),
-        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{}", always, |e, _| zoom(e, 2.0, None)),
-        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else the insertion point if on screen)}", always, |e, p| {
+        cmd!(view "view.zoom_in", "Zoom In", [], Some("Cmd+]"), "{width_px?: timeline width; the insertion point goes to its middle}", always, |e, p| zoom(e, 0.5, None, p)),
+        cmd!(view "view.zoom_out", "Zoom Out", [], Some("Cmd+["), "{width_px?: timeline width; the insertion point goes to its middle}", always, |e, p| zoom(e, 2.0, None, p)),
+        cmd!(view "view.zoom_by", "Zoom By", [], None, "{factor: >1 zooms in, x?: px into the timeline to hold (else the insertion point goes to the middle of width_px?)}", always, |e, p| {
             let f = p.get("factor").and_then(Value::as_f64).filter(|f| *f > 0.0).ok_or_else(|| bad("view.zoom_by", "factor must be a positive number"))?;
-            zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64))
+            zoom(e, 1.0 / f, p.get("x").and_then(Value::as_f64), p)
         }),
         cmd!(view "view.zoom_set", "Set Zoom", [], None, "{samples_per_px}", always, |e, p| {
             let v = f64_or(p, "samples_per_px", 1024.0).clamp(MIN_SPP, MAX_SPP);
@@ -142,22 +142,20 @@ pub fn specs() -> Vec<CommandSpec> {
 
 const MIN_SPP: f64 = 0.25;
 const MAX_SPP: f64 = 1_000_000.0;
-/// Pixel column an off-screen edit cursor is brought to when zooming (the engine does not know the viewport width).
-const OFFSCREEN_CURSOR_PX: f64 = 500.0;
+/// Pixel column the edit cursor is brought to when zooming and the caller gives no `width_px` (half a 1000 px timeline).
+const CURSOR_PX: f64 = 500.0;
 
-fn zoom(e: &mut Engine, f: f64, x: Option<f64>) -> Result<Value> {
+fn zoom(e: &mut Engine, f: f64, x: Option<f64>, p: &Value) -> Result<Value> {
     let insertion = e.session().edit.selection.start as f64;
+    let middle = p.get("width_px").and_then(Value::as_f64).filter(|w| w.is_finite() && *w > 0.0).map_or(CURSOR_PX, |w| w / 2.0);
     let z = e.zoom_mut();
     let (old, scroll) = (z.samples_per_px, z.scroll as f64);
     let new = (old * f).clamp(MIN_SPP, MAX_SPP);
-    // Without a pointer, the edit cursor is the reference: held in place when visible, centred when off-screen.
-    let cursor_x = (insertion - scroll) / old;
     if let Some(x) = x {
         z.scroll = soundcraft_time::to_samples(scroll + x * (old - new)).clamp(0, MAX_POSITION);
-    } else if (0.0..4000.0).contains(&cursor_x) {
-        z.scroll = soundcraft_time::to_samples(scroll + cursor_x * (old - new)).clamp(0, MAX_POSITION);
     } else {
-        z.scroll = soundcraft_time::to_samples(insertion - OFFSCREEN_CURSOR_PX * new).clamp(0, MAX_POSITION);
+        // Without a pointer the edit cursor is the zoom centre, on screen or off: it goes to the middle of the timeline.
+        z.scroll = soundcraft_time::to_samples(insertion - middle * new).clamp(0, MAX_POSITION);
     }
     z.samples_per_px = new;
     Ok(json!({"samples_per_px": new, "scroll": z.scroll}))
@@ -326,7 +324,24 @@ mod tests {
         e.execute("view.zoom_in", &json!({})).unwrap();
         let (spp, scroll) = view(&e);
         let x = (1_000_000.0 - scroll as f64) / spp;
-        assert!((x - OFFSCREEN_CURSOR_PX).abs() < 1.0, "cursor at {x}px");
+        assert!((x - CURSOR_PX).abs() < 1.0, "cursor at {x}px");
+    }
+
+    #[test]
+    fn zoom_keys_bring_an_on_screen_edit_cursor_to_the_middle_like_an_off_screen_one() {
+        let width = 1400.0;
+        for start in [300_000, 10_000_000] {
+            for id in ["view.zoom_in", "view.zoom_out"] {
+                let mut e = Engine::default();
+                e.execute("view.zoom_set", &json!({"samples_per_px": 100.0})).unwrap();
+                e.execute("view.scroll", &json!({"to": 200_000})).unwrap();
+                e.execute("edit.select", &json!({"start": start, "end": start})).unwrap();
+                e.execute(id, &json!({"width_px": width})).unwrap();
+                let (spp, scroll) = view(&e);
+                let x = (start as f64 - scroll as f64) / spp;
+                assert!((x - width / 2.0).abs() < 1.0, "{id} from {start}: cursor at {x}px");
+            }
+        }
     }
 
     #[test]

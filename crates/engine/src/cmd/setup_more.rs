@@ -67,7 +67,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "I/O...",
             ["Setup"],
             None,
-            "{action?: list|create_bus|rename_bus|delete_bus|create_output|rename_output|delete_output, name?, new_name?, format?: stereo, first_channel?: 0}",
+            "{action?: list|create_bus|rename_bus|delete_bus|create_output|rename_output|delete_output, name?, new_name?, format?: stereo, first_channel?: 0} — a bus or output may not take a name track routing reads as a built-in route (none, no input, no output, main, out 1-2, master, any case); only the first output path, the main output, may take main, out 1-2 or master",
             always,
             io_setup
         ),
@@ -323,6 +323,26 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(f) => ChannelFormat::from_id(f).ok_or_else(|| bad(id, format!("unknown format `{f}`")))?,
         None => ChannelFormat::Stereo,
     };
+    // The name a bus or output takes. Routing reads a built-in route word as that route, never
+    // as this bus or output, so such a name is refused; only the first output path, which is
+    // the main output, may take a name routing reads as the main output: by renaming it, or by
+    // creating it when the output list is empty.
+    let taken = match action {
+        "create_bus" | "create_output" => Some(name.as_str()),
+        "rename_bus" | "rename_output" => new_name.as_deref(),
+        _ => None,
+    };
+    if let Some((word, route)) = taken.and_then(|n| super::track::built_in_route(n).map(|r| (n, r))) {
+        let outputs = &e.session().outputs;
+        let main_path = match action {
+            "rename_output" => outputs.first().is_some_and(|o| o.name.eq_ignore_ascii_case(&name)),
+            "create_output" => outputs.is_empty(),
+            _ => false,
+        };
+        if !(main_path && route == Route::Main) {
+            return Err(super::track::built_in_route_name_error(id, word));
+        }
+    }
     let s = e.session_mut();
     match action {
         "create_bus" => {
@@ -477,7 +497,8 @@ fn midi_inputs(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     let enabled: Vec<&str> = s.edit.flags.iter().filter_map(|f| f.strip_prefix("midi.input.")).collect();
-    Ok(json!({"enabled": enabled}))
+    // Only the session's list: the devices are switched by the app, which says so (#1753).
+    Ok(json!({"enabled": enabled, "applied": false}))
 }
 
 fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -509,32 +530,28 @@ fn import_session_data(e: &mut Engine, p: &Value) -> Result<Value> {
     needed.sort_by_key(|x| (!samples.contains(x), x.0));
     needed.dedup();
     let sr = e.session().sample_rate.hz();
+    let mut reader = crate::io::SourceReader::new(e, sr);
     let s = e.session_mut();
-    let mut files = crate::io::DecodedFiles::new();
     let mut map: std::collections::BTreeMap<u64, SourceId> = Default::default();
     let mut missing = Vec::new();
     for src in needed.iter().filter_map(|sid| other.source(*sid)) {
         let mut ns = src.clone();
         ns.id = SourceId(s.alloc());
-        match crate::io::stored_path(&src.path, Path::new(&path)) {
-            Ok(abs) => {
-                ns.path = abs.to_string_lossy().into_owned();
-                match crate::io::decode_file(&mut files, &abs, sr, samples.contains(&src.id)) {
-                    Ok(audio) => {
-                        ns.frames = soundcraft_mix::source_frames(&audio) as u64;
-                        ns.sample_rate = sr;
-                        ns.unsaved = true;
-                        s.pool.insert(ns.id, audio);
-                    }
-                    Err(_) => {
-                        ns.unsaved = false;
-                        missing.push(ns.path.clone());
-                    }
-                }
+        let read = reader.read(&mut ns, Path::new(&path), samples.contains(&src.id));
+        if let Ok(abs) = crate::io::stored_path(&src.path, Path::new(&path)) {
+            ns.path = abs.to_string_lossy().into_owned();
+        }
+        match read {
+            Ok(audio) => {
+                ns.frames = soundcraft_mix::source_frames(&audio) as u64;
+                ns.sample_rate = sr;
+                // A linked file stays linked; other audio is copied into this session on Save.
+                ns.unsaved = !crate::io::linked(&ns);
+                s.pool.insert(ns.id, audio);
             }
             Err(why) => {
                 ns.unsaved = false;
-                missing.push(format!("{}: {why}", ns.path));
+                missing.push(why);
             }
         }
         map.insert(src.id.0, ns.id);
@@ -633,6 +650,57 @@ mod tests {
     }
 
     #[test]
+    fn io_refuses_names_routing_reads_as_built_in_routes() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Out 3-4", "first_channel": 2})).unwrap();
+        let before = serde_json::to_value(e.session()).unwrap();
+        for word in ["None", "NO INPUT", "no output", "Main", "MAIN", "out 1-2", "Master"] {
+            for p in [
+                json!({"action": "create_bus", "name": word}),
+                json!({"action": "rename_bus", "name": "Verb", "new_name": word}),
+                json!({"action": "create_output", "name": word}),
+                json!({"action": "rename_output", "name": "Out 3-4", "new_name": word}),
+            ] {
+                let err = e.execute("setup.io", &p).unwrap_err().to_string();
+                assert!(err.contains(word) && err.contains("reserved"), "{p}: {err}");
+            }
+        }
+        assert_eq!(serde_json::to_value(e.session()).unwrap(), before, "a refused name changes nothing");
+        // The main output path may take back a name routing reads as the main output.
+        let main = e.session().outputs[0].name.clone();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": main, "new_name": "Monitors"})).unwrap();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Monitors", "new_name": "Main"})).unwrap();
+        assert!(e.execute("setup.io", &json!({"action": "rename_output", "name": "Main", "new_name": "None"})).is_err());
+        // A name that only starts with a route word still routes to the bus or output.
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Main 2"})).unwrap();
+        e.execute("setup.io", &json!({"action": "rename_output", "name": "Out 3-4", "new_name": "Master Out"})).unwrap();
+        let s = e.session();
+        let bus = s.bus_by_name("Main 2").unwrap().id;
+        assert_eq!(super::super::track::parse_route(s, "Main 2"), Route::Bus(bus));
+        assert_eq!(super::super::track::parse_route(s, "Master Out"), Route::Hardware("Master Out".into()));
+    }
+
+    #[test]
+    fn io_recreates_the_main_output_under_a_main_name_after_the_last_is_deleted() {
+        let mut e = crate::demo::demo_engine();
+        for o in e.session().outputs.iter().map(|o| o.name.clone()).collect::<Vec<_>>() {
+            e.execute("setup.io", &json!({"action": "delete_output", "name": o})).unwrap();
+        }
+        assert!(e.session().outputs.is_empty());
+        e.execute("setup.io", &json!({"action": "create_output", "name": "Main"})).unwrap();
+        assert_eq!(e.session().outputs[0].name, "Main");
+        // Only that first path may: a later output still may not take a main-route name.
+        for word in ["Out 1-2", "master", "None"] {
+            let err = e.execute("setup.io", &json!({"action": "create_output", "name": word})).unwrap_err().to_string();
+            assert!(err.contains("reserved"), "{word}: {err}");
+        }
+        // An empty list does not open the no-route words to the first path.
+        e.execute("setup.io", &json!({"action": "delete_output", "name": "Main"})).unwrap();
+        assert!(e.execute("setup.io", &json!({"action": "create_output", "name": "No Output"})).is_err());
+        assert!(e.session().outputs.is_empty());
+    }
+
+    #[test]
     fn current_timecode_sets_start() {
         let mut e = Engine::default();
         e.execute("edit.select", &json!({"start": 48_000})).unwrap();
@@ -683,6 +751,7 @@ mod tests {
         assert_eq!(r["filtered"], json!(["sysex"]));
         let r = e.execute("setup.midi_input_devices", &json!({"enable": ["Keys"]})).unwrap();
         assert_eq!(r["enabled"], json!(["Keys"]));
+        assert_eq!(r["applied"], false, "headless switches no device");
         let r = e.execute("setup.video_sync_offset", &json!({"frames": 2})).unwrap();
         assert_eq!(r["samples"], 3200.0);
     }
