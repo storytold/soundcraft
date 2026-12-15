@@ -98,11 +98,18 @@ fn command_overrides() -> Arc<Overrides> {
 impl SoundApp {
     /// The framework's part of `App::raw_input_hook`, once per frame before the first pass: takes what the runtime
     /// gathered since the last frame and gives the coming passes the root values (theme and its mode, interface scale).
-    pub fn before_input(&mut self, ctx: &egui::Context) {
+    /// `raw` is the frame's input, as the hook is given it.
+    pub fn before_input(&mut self, ctx: &egui::Context, raw: &egui::RawInput) {
         let mac = ctx.os().is_mac();
         // The palette `logic` applies after this hook, decided as it decides it: `is_light()` still names the last
-        // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting.
-        let light = crate::theme::wants_light(ctx, self.ui.theme);
+        // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting. Follow System
+        // reads the OS theme from this frame's input, which `logic` sees once egui begins the pass; the context still
+        // holds the last frame's.
+        // Read once for the whole frame: the desktop's setting (when the input reports no theme) may change between two
+        // reads, and the root and `logic` must not decide on different values.
+        let os = crate::theme::os_theme(ctx, raw.system_theme);
+        self.frame_os_theme = Some((ctx.cumulative_frame_nr(), os));
+        let light = crate::theme::wants_light(self.ui.theme, os);
         embed::before_input(ctx, |output| self.frame_input(output, mac, light));
     }
 

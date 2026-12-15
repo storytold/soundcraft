@@ -522,13 +522,20 @@ pub fn is_light() -> bool {
     LIGHT_THEME.load(Ordering::Relaxed)
 }
 
-/// Resolve each frame from the integration's current OS appearance, or on Linux the desktop's own
-/// setting when egui reports none. Unknown uses Dark.
-pub fn wants_light(ctx: &egui::Context, mode: ThemeMode) -> bool {
+/// The OS theme Follow System uses: the one `reported` for the coming pass, or with none reported (Linux) the
+/// desktop's setting. A frame's raw input carries the report and egui stores it only when the pass begins, so code
+/// that runs before the pass reads it from the input. The desktop's setting can change at any moment, so read this
+/// once per frame and give every user of that frame the same value ([`crate::SoundApp::before_input`]).
+pub fn os_theme(ctx: &egui::Context, reported: Option<egui::Theme>) -> Option<egui::Theme> {
+    crate::appearance::resolve(reported, || crate::appearance::desktop_theme(ctx))
+}
+
+/// Whether `mode` shows the Light palette when the OS theme is `os`. Unknown uses Dark.
+pub fn wants_light(mode: ThemeMode, os: Option<egui::Theme>) -> bool {
     match mode {
         ThemeMode::Light => true,
         ThemeMode::Dark => false,
-        ThemeMode::System => crate::appearance::resolve(ctx.system_theme(), || crate::appearance::desktop_theme(ctx)) == Some(egui::Theme::Light),
+        ThemeMode::System => os == Some(egui::Theme::Light),
     }
 }
 
@@ -719,7 +726,7 @@ mod tests {
             let mut painted = Vec::new();
             // The first passes measure; the last one's shapes are what the window shows.
             for _ in 0..3 {
-                app.before_input(&ctx);
+                app.before_input(&ctx, &egui::RawInput::default());
                 let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                     app.logic(ui.ctx());
                     ui.push_id(on, |ui| {
@@ -758,7 +765,7 @@ mod tests {
         crate::framework::install_headless(&ctx);
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let frame = |app: &mut SoundApp| {
-            app.before_input(&ctx);
+            app.before_input(&ctx, &egui::RawInput::default());
             let mut panel = None;
             let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
                 app.logic(ui.ctx());
@@ -777,6 +784,77 @@ mod tests {
             assert_eq!(panel, Some(to_rgba(Tokens::current().panel_bg)), "craft-ui's panel must switch with SoundCraft's ({from:?} to {to:?})");
             assert_eq!(is_light(), to == ThemeMode::Light);
         }
+    }
+
+    #[test]
+    fn follow_system_switches_craft_ui_in_the_frame_the_os_theme_changes() {
+        // With Follow System the new OS theme arrives in the frame's raw input, which egui stores only when the pass
+        // begins: the root, built in the raw-input hook before that, must read it from the input as `logic` will see
+        // it, or the shared controls keep the old mode for a frame while SoundCraft's own painting switches.
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.theme = ThemeMode::System;
+        let frame = |app: &mut SoundApp, os: egui::Theme| {
+            let raw = egui::RawInput { system_theme: Some(os), ..Default::default() };
+            app.before_input(&ctx, &raw);
+            let mut seen = None;
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                let shared = craft_ui::runtime::env::Env::of(ui).tokens.color.get(ColorToken::SurfacePanel);
+                // `SoundApp::ui` gives its root egui's style as `logic` left it.
+                seen = Some((shared, ui.ctx().global_style().visuals.dark_mode));
+            });
+            output.textures_delta.clear();
+            seen
+        };
+        for (from, to) in [(egui::Theme::Dark, egui::Theme::Light), (egui::Theme::Light, egui::Theme::Dark)] {
+            frame(&mut app, from);
+            frame(&mut app, from);
+            // The first frame whose input reports the new OS theme.
+            let seen = frame(&mut app, to);
+            let light = to == egui::Theme::Light;
+            assert_eq!(is_light(), light, "SoundCraft's palette must follow the OS ({from:?} to {to:?})");
+            let (shared, dark_mode) = seen.expect("the pass ran");
+            assert_eq!(dark_mode, !light, "egui's own controls must follow the OS in that frame ({from:?} to {to:?})");
+            assert_eq!(shared, to_rgba(Tokens::current().panel_bg), "craft-ui's panel must follow the OS in that frame ({from:?} to {to:?})");
+        }
+    }
+
+    #[test]
+    fn follow_system_reads_the_desktop_setting_once_per_frame() {
+        // No OS theme in the input (Linux): Follow System falls back to the desktop's setting, which can change between
+        // two reads. The root (built before the pass) and `logic` must use one reading, or craft-ui's controls and
+        // SoundCraft's own painting show different modes in that frame.
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.theme = ThemeMode::System;
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let counted = std::rc::Rc::clone(&reads);
+        // Flips on every read.
+        crate::appearance::tests::set_desktop(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            Some(if counted.get().is_multiple_of(2) { egui::Theme::Light } else { egui::Theme::Dark })
+        })));
+        for n in 0..4 {
+            let raw = egui::RawInput::default();
+            app.before_input(&ctx, &raw);
+            let mut seen = None;
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                let shared = craft_ui::runtime::env::Env::of(ui).tokens.color.get(ColorToken::SurfacePanel);
+                seen = Some((shared, ui.ctx().global_style().visuals.dark_mode));
+            });
+            output.textures_delta.clear();
+            let (shared, dark_mode) = seen.expect("the pass ran");
+            assert_eq!(dark_mode, !is_light(), "frame {n}: egui's controls and SoundCraft's palette disagree");
+            assert_eq!(shared, to_rgba(Tokens::current().panel_bg), "frame {n}: craft-ui's panel and SoundCraft's palette disagree");
+        }
+        assert!(reads.get() >= 2, "the desktop's setting was not read");
+        crate::appearance::tests::set_desktop(None);
     }
 
     #[test]
