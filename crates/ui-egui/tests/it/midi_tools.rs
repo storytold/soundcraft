@@ -188,4 +188,22 @@ fn an_erase_drag_is_dropped_when_the_clip_changes_under_it() {
     frame(&ctx, &mut app, vec![button(at(330.0), false)]);
     let left = app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().len();
     assert_eq!(left, 2, "nothing the drag did not cross is erased");
+    assert!(app.ui.status.contains("nothing was erased"), "and the status line says why: {}", app.ui.status);
+
+    // A drag across a note, the editor hidden before the release, then shown again: nothing is
+    // left marked, and nothing is erased.
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(370.0))]);
+    frame(&ctx, &mut app, vec![button(at(370.0), true)]);
+    for x in [390.0, 410.0, 430.0] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(x))]);
+    }
+    assert!(app.midi.erasing.as_ref().is_some_and(|d| !d.notes.is_empty()), "the drag has marked a note");
+    app.run("window.midi_back", json!({})).unwrap();
+    frame(&ctx, &mut app, vec![button(at(430.0), false)]);
+    frame(&ctx, &mut app, vec![]);
+    app.ui.show_midi_editor = true;
+    frame(&ctx, &mut app, vec![]);
+    assert!(app.midi.erasing.is_none(), "a drag that ended while the editor was hidden is dropped");
+    let left = app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().len();
+    assert_eq!(left, 2);
 }
