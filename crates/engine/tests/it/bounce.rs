@@ -100,6 +100,49 @@ fn an_integer_bounce_reports_the_levels_of_the_clipped_file() {
 }
 
 #[test]
+fn mp3_bounce_uses_the_same_full_scale_policy_after_pcm_depth_switches() {
+    let mut e = soundcraft_engine::Engine::default();
+    let sr = e.session().sample_rate.hz();
+    let frames = sr as usize;
+    let samples: Vec<f32> = (0..frames).map(|i| 1.5 * (std::f32::consts::TAU * 440.0 * i as f32 / sr as f32).sin()).collect();
+    let audio = craft_audio::AudioBuffer { sample_rate: sr, channels: vec![samples.clone(), samples] };
+    let s = e.session_mut();
+    let track = s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Stereo, Some("Hot MP3"));
+    let source = soundcraft_engine::io::add_source(s, "hot-mp3", audio, None, FileFormat::Wav);
+    let clip = soundcraft_model::Clip::audio(s.new_clip_id(), "hot-mp3", source, 0, 0, frames as i64);
+    soundcraft_engine::edit::place_clip(s, track, clip);
+    let original = soundcraft_mix::render_range(e.session(), Range::new(0, frames as i64), 1024);
+    assert!(soundcraft_dsp::offline::peak(&original) > 1.0);
+
+    let dir = scratch("bounce-mp3-depth-policy");
+    let mut decoded = Vec::new();
+    let mut reported_peak = Vec::new();
+    for (name, bit_depth) in [("pcm24", "24"), ("pcm32f", "32f")] {
+        let path = dir.join(format!("{name}.mp3"));
+        let result = e
+            .execute(
+                "file.bounce_mix",
+                &serde_json::json!({
+                    "path": path,
+                    "format": "mp3",
+                    "bit_depth": bit_depth,
+                    "dither": false,
+                    "normalize": false,
+                    "start": 0,
+                    "end": frames,
+                }),
+            )
+            .unwrap();
+        let (_, file) = craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap();
+        decoded.push(file.channels);
+        reported_peak.push(result["peak_db"].as_f64().unwrap());
+    }
+    assert_eq!(decoded[0], decoded[1], "the hidden PCM depth must not change lossy bounce samples");
+    assert_eq!(reported_peak[0], reported_peak[1], "the reported level follows the encoded samples");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn bounces_write_exactly_the_mix_and_report_its_levels() {
     let e = soundcraft_engine::demo::demo_engine();
     let s = e.session();
