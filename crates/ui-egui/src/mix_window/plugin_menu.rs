@@ -63,7 +63,7 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
                 .collect();
             super::scrolled_menu(ui, |ui| {
                 for (t, name, slots) in &tracks {
-                    ui.menu_button(name.as_str(), |ui| {
+                    let entry = ui.menu_button(name.as_str(), |ui| {
                         for (k, used) in slots.iter().enumerate().filter(|(k, _)| (*t, *k) != (id, slot)) {
                             let letter = char::from(b'A'.saturating_add(k as u8));
                             let text = match used {
@@ -81,6 +81,7 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
                             }
                         }
                     });
+                    super::keep_in_view(&entry.response);
                 }
             });
         });

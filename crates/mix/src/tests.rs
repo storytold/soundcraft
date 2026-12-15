@@ -894,6 +894,35 @@ fn a_slot_whose_new_instance_could_not_be_made_stops_playing_the_old_one() {
     assert!(eng.take_retired().is_empty(), "and nothing else after it");
 }
 
+/// A replacement queued before a later one failed doesn't take the slot: the failure unloads it too.
+#[test]
+fn a_failed_replacement_also_drops_an_earlier_one_still_waiting() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let instance = |blob: &[u8]| {
+        let mut gain = soundcraft_dsp::create("gain").unwrap();
+        gain.prepare(48_000.0, 512, 1);
+        let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        PreparedInstance {
+            track: t,
+            slot: 0,
+            id: "clap:test.fake".into(),
+            ch: 1,
+            plugin: Box::new(Stateful { inner: gain, blob: blob.to_vec(), sets }),
+        }
+    };
+    eng.adopt(vec![instance(b"live")]);
+    render_block(&mut eng, &s, 0);
+    eng.adopt(vec![instance(b"queued")]);
+    eng.unload(vec![(t, 0)]);
+    render_block(&mut eng, &s, 512);
+    assert_eq!(eng.take_retired().len(), 2, "neither the live instance nor the queued one plays on");
+    render_block(&mut eng, &s, 1024);
+    assert!(eng.take_retired().is_empty());
+}
+
 #[test]
 fn stored_state_comes_first_then_session_params() {
     let (mut s, t) = session_with_dc(0.5, 48_000);

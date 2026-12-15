@@ -327,3 +327,43 @@ fn a_menu_move_refused_onto_a_hidden_slot_says_why() {
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= source.bottom(), "the reason shows under the slot whose menu it is");
 }
+
+/// An Undo made during a drag, even one that leaves the dragged insert as it was (its automation,
+/// say), drops nothing.
+#[test]
+fn an_undo_during_a_drag_moves_nothing() {
+    let mut h = mix();
+    h.state_mut().run("mix.insert", json!({"track": "Gtr", "slot": "c", "plugin": "chorus"})).unwrap();
+    h.run_steps(2);
+    let b = insert(&h, "Gtr", 1);
+    let (from, to) = (slot(&h, 'A', "Vox"), slot(&h, 'B', "Gtr"));
+    drag(&mut h, from, to);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    drop(&mut h, to);
+    assert_eq!(insert(&h, "Gtr", 1), b, "nothing replaces Gtr's insert");
+    assert!(insert(&h, "Vox", 0).is_some(), "Vox keeps its insert");
+}
+
+/// In a Move to list longer than the window, the entry the keyboard moves to scrolls into view.
+#[test]
+fn a_destination_reached_by_keyboard_scrolls_into_view() {
+    let mut h = mix();
+    h.state_mut().run("track.new", json!({"count": 60, "name": "Pad", "format": "mono"})).unwrap();
+    h.run_steps(3);
+    h.get_by_label("Insert A for Vox").click_secondary();
+    h.run_steps(3);
+    let menu = h.get_by_label("Move to").rect();
+    h.get_by_label("Move to").hover();
+    h.run_steps(3);
+    let screen = h.ctx.content_rect();
+    h.query_all_by_label("Gtr").find(|n| n.rect().left() >= menu.right() - 1.0).expect("Gtr first in the list").focus();
+    h.run_steps(2);
+    for _ in 0..45 {
+        h.key_press(egui::Key::ArrowDown);
+        h.step();
+    }
+    h.run_steps(3);
+    let focused = h.ctx.memory(|m| m.focused()).expect("an entry has the focus");
+    let rect = h.ctx.read_response(focused).expect("the focused entry").rect;
+    assert!(screen.contains_rect(rect), "the focused entry {rect:?} is on screen {screen:?}");
+}

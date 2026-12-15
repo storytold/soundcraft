@@ -838,3 +838,15 @@ fn a_send_transfer_needs_a_send_and_another_slot() {
         assert!(e.execute("mix.send_transfer", &bad).is_err(), "{bad}");
     }
 }
+
+/// A transfer the command would refuse for its destination names no plugin it would move, so a
+/// caller checking those first reports the real refusal.
+#[test]
+fn a_transfer_to_a_bad_destination_moves_no_plugin() {
+    let (e, _, _) = two_compressors();
+    let moved = |to: Value| e.plugin_slots_moved("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": to}));
+    assert!(!moved(json!("b")).is_empty(), "a good destination names the source");
+    assert!(moved(json!("z")).is_empty(), "no such slot");
+    let same = e.plugin_slots_moved("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_slot": "a"}));
+    assert!(same.is_empty(), "the slot it is already in");
+}

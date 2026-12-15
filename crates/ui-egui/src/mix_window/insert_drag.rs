@@ -7,7 +7,7 @@
 //! a MIDI track) changes nothing and says why in a notice under the slot. Without a pointer, the
 //! insert's menu has the same moves (`Move to` and `Copy to`, see `plugin_menu`).
 
-use super::{SoundApp, Stroke, Tokens, Ui, json};
+use super::{SoundApp, Stroke, Tokens, TrackId, Ui, json};
 use crate::InsertDrag;
 use egui::{Rect, Response, Sense, StrokeKind};
 
@@ -89,13 +89,22 @@ pub(crate) fn drop_insert(app: &mut SoundApp, from: InsertDrag, to: InsertDrag, 
     } else {
         crate::localized_format!("Moved {name} to {place}", name = name(app), place = place)
     };
-    // Its window (and a hosted plugin's own editor) shows it on its new slot once the player has
-    // made its instance there.
-    // A kept window stays kept, and leaves the reusable one alone.
-    let kept = app.plugin_window_role(src) == Some(crate::plugin_windows::Role::Kept);
-    if !copy && app.close_plugin_window(src) {
-        app.pending_open = Some(dst);
-        app.pending_open_kept = kept;
+    if !copy {
+        follow(app, src, dst);
     }
     Ok(())
+}
+
+/// A plugin moved from `src` to `dst` takes its windows with it, once the player has made its
+/// instance there: its window (a kept one stays kept, and leaves the reusable one alone), or, open
+/// without one, the hosted plugin's own editor.
+pub(super) fn follow(app: &mut SoundApp, src: (TrackId, usize), dst: (TrackId, usize)) {
+    let kept = app.plugin_window_role(src) == Some(crate::plugin_windows::Role::Kept);
+    let editor = app.player.as_ref().is_some_and(|p| p.editor_open(src.0, src.1));
+    if app.close_plugin_window(src) {
+        app.pending_open = Some(dst);
+        app.pending_open_kept = kept;
+    } else if editor {
+        app.pending_editor = Some(dst);
+    }
 }
