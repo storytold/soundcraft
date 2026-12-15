@@ -523,9 +523,10 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
-    /// The documents Undo and Redo can bring back.
-    pub(crate) fn history_docs(&self) -> impl Iterator<Item = &Session> {
-        self.undo.iter().chain(&self.redo).map(|h| h.doc.as_ref())
+    /// The documents other than the live one that can still come back: those Undo and Redo hold,
+    /// and the session as last saved, which reopening it brings back.
+    pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
+        self.undo.iter().chain(&self.redo).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
     }
 
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.

@@ -64,7 +64,8 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 /// take with a placed clip keeps all its files, even those that hold only pre-roll: until the
 /// finished session is saved, recovering an interrupted session finds the take from its first
 /// file on. A take with a file that couldn't be read (that is reported) is kept, and so is a file
-/// a source names, in the session or in a document Undo or Redo can bring back.
+/// a source names, in the session, in a document Undo or Redo can bring back, or in the session
+/// as last saved.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
     let (clips, unused) = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
     if unused.is_empty() {
@@ -75,7 +76,7 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
     // folder, an import's since the last save to the working folder.
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
     let named: std::collections::HashSet<&str> =
-        std::iter::once(e.session()).chain(e.history_docs()).flat_map(|s| s.sources.iter().map(|src| src.path.as_str())).collect();
+        std::iter::once(e.session()).chain(e.kept_docs()).flat_map(|s| s.sources.iter().map(|src| src.path.as_str())).collect();
     let mut used = std::collections::HashSet::new();
     for path in named {
         let path = Path::new(path);
@@ -624,6 +625,50 @@ mod record_tests {
         e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).is_empty());
         assert!(take.exists(), "the file a source in the undo history names stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take file the saved session names stays after the step that dropped its source has left
+    /// the Undo history; a pre-roll take that nothing names is still removed.
+    #[test]
+    fn a_take_file_the_saved_session_names_stays() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let bass = armed(&mut e, "Bass", "mono", "In 2");
+        let named = dir.join("Audio Files/Linked.wav");
+        write_take(&named, 1_000);
+        let linked = add_source(
+            e.session_mut(),
+            "Linked",
+            AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 100]] },
+            Some(&named.to_string_lossy()),
+            FileFormat::Wav,
+        );
+        e.execute("session.save_as", &json!({"path": dir.join("Song.scraft").to_string_lossy()})).unwrap();
+        // The file the saved session names for the source, wherever the save put it.
+        let saved = e.session().sources.iter().find(|src| src.id == linked).map(|src| dir.join(&src.path)).unwrap();
+        assert!(saved.exists());
+        e.set_history_limit(1);
+        let before = Arc::new(e.session().clone());
+        e.session_mut().sources.retain(|src| src.id != linked);
+        e.push_undo("Clear", before);
+        let early = dir.join("Audio Files/Bass_01.wav");
+        write_take(&early, 1_000);
+        let plan = Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![Take { track: vox, path: saved.clone(), channels: 1 }, Take { track: bass, path: early.clone(), channels: 1 }],
+        };
+        // With one Undo level, deleting the tracks pushes the step that dropped the source out.
+        e.execute("track.delete", &json!({"tracks": [vox.0, bass.0]})).unwrap();
+        assert_eq!(e.undo_history().len(), 1);
+        assert!(finish_recording(&mut e, &plan, vec![(vox, saved.clone()), (bass, early.clone())]).is_empty());
+        assert!(saved.exists(), "the file the saved session names stays");
+        assert!(!early.exists(), "the take nothing names is removed");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
