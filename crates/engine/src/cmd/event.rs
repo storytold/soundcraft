@@ -1,5 +1,7 @@
 //! Event menu: time/tempo operations, MIDI operations, markers.
-use super::{CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param};
+use super::{
+    CommandSpec, always, bad, clip_ids_param, f32_or, f64_or, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -89,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "New Memory Location",
             [],
             Some("Enter"),
-            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, number?: unused n >= 1, comments?, color?: [r,g,b]}",
+            "{name?, at?, start?, end?, kind?: marker|selection|none, ruler?: 1..5, number?: unused n >= 1, comments?, color?: [r,g,b], track?: id | name — puts the marker in that track's marker lane instead of a ruler}",
             always,
             add_marker
         ),
@@ -99,7 +101,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Edit Memory Location",
             [],
             None,
-            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null}",
+            "{number | id, name?, renumber?: unused n >= 1, kind?: marker|selection|none, comments?, at?, start?, end?, ruler?: 1..5, color?: [r,g,b] | null, track?: id | name | null — moves it to that track's marker lane, or back to its ruler with null}",
             always,
             edit_marker
         ),
@@ -334,6 +336,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
             (point, point)
         }
     };
+    let track = marker_track(e, "markers.add", p)?.flatten();
     let s = e.session_mut();
     let n = s.markers.len() + 1;
     let name = str_param(p, "name").map_or_else(|| format!("Marker {n}"), str::to_string);
@@ -343,6 +346,7 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = s.add_marker(&name, kind, a.max(0), b.max(a).max(0));
     if let Some(m) = s.markers.iter_mut().find(|m| m.id == id) {
         m.ruler = i64_or(p, "ruler", 1).clamp(1, 5) as u8;
+        m.track = track;
         m.number = number;
         if let Some(c) = str_param(p, "comments") {
             m.comments = c.to_string();
@@ -353,6 +357,16 @@ fn add_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let number = s.marker(id).map_or(0, |m| m.number);
     Ok(json!({"id": id, "number": number}))
+}
+
+/// The `track` a marker belongs to: absent → `None`; `null` → `Some(None)` (a ruler marker);
+/// a track id or name → `Some(Some(id))`. An unknown track is refused.
+fn marker_track(e: &Engine, cmd: &str, p: &Value) -> Result<Option<Option<soundcraft_model::TrackId>>> {
+    match p.get("track") {
+        None => Ok(None),
+        Some(Value::Null) => Ok(Some(None)),
+        Some(_) => Ok(Some(track_param(e, cmd, p, "track")?)),
+    }
 }
 
 fn marker_index(e: &Engine, p: &Value, cmd: &str) -> Result<usize> {
@@ -386,8 +400,12 @@ fn edit_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let Some(mut m) = e.session().markers.get(i).cloned() else { return Err(bad(cmd, "gone")) };
     let was_point = m.end == m.start;
     let number = number_param(e, p, "renumber", cmd, Some(m.id))?;
+    let track = marker_track(e, cmd, p)?;
     if let Some(c) = color {
         m.color = c;
+    }
+    if let Some(t) = track {
+        m.track = t;
     }
     // `name` is the documented new name; when it was the selector it already matches, so this is a no-op.
     if let Some(n) = str_param(p, "rename").or_else(|| str_param(p, "name")) {
@@ -706,6 +724,77 @@ mod tests {
         assert_eq!(tempo.tempo_at_tick(mid), 90.0, "the interior change is replaced");
         assert_eq!(tempo.tempo_at_tick(t1), after, "the old tempo resumes at the end");
         assert_eq!(after, 140.0);
+    }
+
+    /// `markers.add`/`markers.edit` take a `track`: the marker belongs to that track, `null` moves it
+    /// back to a ruler, and an unknown track is refused without changing anything.
+    #[test]
+    fn markers_belong_to_a_track_and_go_with_it() {
+        let mut e = demo_engine();
+        let ids: Vec<_> = e.session().tracks.iter().map(|t| t.id).take(2).collect();
+        let (a, b) = (ids[0], ids[1]);
+        let track_of = |e: &crate::Engine, id: u64| e.session().markers.iter().find(|m| m.id.0 == id).map(|m| m.track);
+        let on_a = e.execute("markers.add", &json!({"name": "Hit", "at": 1000, "track": a.0})).unwrap()["id"].as_u64().unwrap();
+        let ruler = e.execute("markers.add", &json!({"name": "Song", "at": 2000})).unwrap()["id"].as_u64().unwrap();
+        assert_eq!(track_of(&e, on_a), Some(Some(a)));
+        assert_eq!(track_of(&e, ruler), Some(None), "no `track` is a ruler marker");
+
+        e.execute("markers.edit", &json!({"id": on_a, "track": b.0})).unwrap();
+        assert_eq!(track_of(&e, on_a), Some(Some(b)));
+        e.execute("markers.edit", &json!({"id": on_a, "name": "Renamed"})).unwrap();
+        assert_eq!(track_of(&e, on_a), Some(Some(b)), "an edit without `track` keeps it");
+        e.execute("markers.edit", &json!({"id": on_a, "track": null})).unwrap();
+        assert_eq!(track_of(&e, on_a), Some(None), "null moves it back to a ruler");
+
+        let before = e.session().markers.len();
+        assert!(e.execute("markers.add", &json!({"at": 5, "track": 999_999})).is_err());
+        assert!(e.execute("markers.edit", &json!({"id": on_a, "track": 999_999})).is_err());
+        assert_eq!(e.session().markers.len(), before);
+        assert_eq!(track_of(&e, on_a), Some(None));
+
+        e.execute("markers.edit", &json!({"id": on_a, "track": a.0})).unwrap();
+        e.execute("track.delete", &json!({"tracks": [a.0]})).unwrap();
+        assert_eq!(track_of(&e, on_a), None, "the track's marker is deleted with it");
+        assert!(track_of(&e, ruler).is_some(), "ruler markers stay");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(track_of(&e, on_a), Some(Some(a)), "undo brings it back on its track");
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(track_of(&e, on_a), None, "redo deletes it with its track again");
+    }
+
+    #[test]
+    fn track_markers_follow_their_track_through_edits_and_saves() {
+        let mut e = demo_engine();
+        let names: Vec<_> = e.session().tracks.iter().map(|t| (t.id, t.name.clone())).take(2).collect();
+        let ((a, a_name), (b, _)) = (names[0].clone(), names[1].clone());
+        let id = e.execute("markers.add", &json!({"name": "Hit", "at": 4800, "track": a_name})).unwrap()["id"].as_u64().unwrap();
+        let track_of = |e: &crate::Engine| e.session().markers.iter().find(|m| m.id.0 == id).and_then(|m| m.track);
+        assert_eq!(track_of(&e), Some(a), "`track` takes a name as well as an id");
+
+        e.execute("track.move", &json!({"track": a.0, "to": 1})).unwrap();
+        assert!(e.session().track_index(a) > e.session().track_index(b));
+        assert_eq!(track_of(&e), Some(a), "moving the track keeps its marker on it");
+
+        let dup = e.execute("track.duplicate", &json!({"tracks": [a.0]})).unwrap();
+        let dup = soundcraft_model::TrackId(dup["tracks"][0].as_u64().unwrap());
+        assert_eq!(track_of(&e), Some(a), "the original keeps its markers after a duplicate");
+        assert!(e.session().markers.iter().all(|m| m.track != Some(dup)), "a duplicate starts without markers");
+
+        // Next and Previous Marker stop at track markers too: they are memory locations like the rest.
+        e.session_mut().edit.selection = soundcraft_time::Range::point(4799);
+        assert_eq!(e.execute("markers.next", &json!({})).unwrap()["at"].as_i64(), Some(4800));
+        e.session_mut().edit.selection = soundcraft_time::Range::point(4801);
+        assert_eq!(e.execute("markers.previous", &json!({})).unwrap()["at"].as_i64(), Some(4800));
+
+        let dir = std::env::temp_dir().join(format!("sc-track-markers-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Markers.scraft");
+        e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+        let mut reopened = crate::Engine::default();
+        reopened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+        assert_eq!(track_of(&reopened), Some(a), "save and reopen keep the marker on its track");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn marker(e: &crate::Engine, r: &serde_json::Value) -> soundcraft_model::MemoryLocation {

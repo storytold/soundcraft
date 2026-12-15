@@ -246,7 +246,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     _ => 1,
                 };
                 painter.rect_filled(row, 0.0, if id == "chords" { Color32::from_rgb(40, 56, 60) } else { t.marker_ruler });
-                for m in s.markers.iter().filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0)) {
+                for m in s.markers.iter().filter(|m| m.track.is_none() && (m.ruler == lane || (lane == 1 && m.ruler == 0))) {
                     let x = x_of(&s, tl, m.start);
                     let col = m.color.map_or(Color32::from_rgb(232, 200, 64), rgb);
                     if m.kind == soundcraft_model::MarkerKind::Selection {
@@ -272,7 +272,7 @@ pub(super) fn draw_rulers(app: &mut SoundApp, ui: &mut Ui, area: Rect, tl: Rect,
                     let hit = s
                         .markers
                         .iter()
-                        .filter(|m| m.ruler == lane || (lane == 1 && m.ruler == 0))
+                        .filter(|m| m.track.is_none() && (m.ruler == lane || (lane == 1 && m.ruler == 0)))
                         .find(|m| (x_of(&s, tl, m.start) - p.x).abs() < 8.0);
                     if resp.double_clicked() {
                         match hit {

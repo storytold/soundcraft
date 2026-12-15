@@ -126,7 +126,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 && let Some(points) = t.lane(param).map(|l| l.points.as_slice())
                 && let Some(i) = points.iter().position(|pt| pt.at == *from)
             {
-                let lane = lane_rect(t, rect(*row), tl);
+                let lane = lane_rect(&s, t, rect(*row), tl);
                 let after = i.checked_sub(1).and_then(|j| points.get(j)).map_or(0, |pt| pt.at.saturating_add(1));
                 let before = points.get(i + 1).map_or(Samples::MAX, |pt| pt.at.saturating_sub(1));
                 let to = snap(&s, at).clamp(after, before.max(after));
@@ -148,7 +148,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 && let Some(param) = AutoParam::parse(&t.view)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
             {
-                let lane = lane_rect(t, rect(*row), tl);
+                let lane = lane_rect(&s, t, rect(*row), tl);
                 let (lo, hi, _) = param.range();
                 let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
                     (-60.0, 12.0)
@@ -259,6 +259,7 @@ pub(super) struct DragPlan {
     pub(super) moving: Vec<MovingClip>,
     clips: Vec<ClipId>,
     mode: EditMode,
+    floor: Option<Samples>,
     moving_ids: Vec<ClipId>,
     grabbed: Option<Clip>,
 }
@@ -344,9 +345,57 @@ fn drag_plan(
     let moving_ids = moving.iter().map(|c| c.id).collect();
     let mine: Vec<&Clip> = s.track(from).map(|t| t.clips().iter().filter(movable).collect()).unwrap_or_default();
     let grabbed = mine.iter().rev().find(|c| c.range().contains(grab_at)).or_else(|| mine.iter().min_by_key(|c| c.start)).map(|c| (*c).clone());
-    let plan = Arc::new(DragPlan { dest, groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, moving_ids, grabbed });
+    let floor = (s.edit.edit_mode != EditMode::Shuffle).then(|| moving.iter().map(|clip| clip.start).min()).flatten();
+    let plan = Arc::new(DragPlan { dest, groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, floor, moving_ids, grabbed });
     ctx.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&plan))));
     plan
+}
+
+/// Where each moving clip of `plan` lands when dragged by `delta`: its id, the track it goes to
+/// and its new start, as `edit.move_clips` places it (in Shuffle, on the target track's nearest
+/// slot; elsewhere no further left than takes the earliest clip to zero). Empty when the clips
+/// cannot land on the target.
+pub(super) fn move_landings(plan: &DragPlan, delta: Samples) -> Vec<(ClipId, TrackId, Samples)> {
+    let Some(dest) = &plan.dest else { return Vec::new() };
+    // No move on the same track is no edit at all: the drop runs nothing, even in Shuffle where
+    // a clip off a slot would otherwise be drawn on the nearest one.
+    if delta == 0 && dest.is_empty() {
+        return plan.moving.iter().map(|clip| (clip.id, clip.track, clip.start)).collect();
+    }
+    let delta = plan.floor.map_or(delta, |first| delta.max(first.saturating_neg()));
+    plan.moving
+        .iter()
+        .map(|clip| {
+            let (id, start) = (clip.id, clip.start);
+            let d = ops::lands(dest, clip.track);
+            let start = plan.groups.iter().find(|g| g.0 == d).map_or(start.saturating_add(delta), |(_, first, slots)| {
+                ops::nearest_slot(slots, first.saturating_add(delta)).saturating_add(start - first)
+            });
+            (id, d, start)
+        })
+        .collect()
+}
+
+/// The moving clips of a clip drag that land on `track`, each a copy placed where the drop will
+/// leave it, so the lane can draw them (waveform included) before release. The plan is cached per
+/// target, and only the clips that land on this track inside `view` are looked up and copied.
+pub(super) fn move_lane_preview(app: &SoundApp, s: &Session, track: TrackId, view: Range) -> Vec<Clip> {
+    let Some(Gesture::MoveClips(drag)) = &app.gesture else { return Vec::new() };
+    let plan = &drag.plan;
+    let mut out = Vec::new();
+    for (clip, (_, d, start)) in plan.moving.iter().zip(move_landings(plan, drag.delta)) {
+        let (id, from, len) = (clip.id, clip.track, clip.length);
+        if d != track || !Range::new(start, start.saturating_add(len)).overlaps(&view) {
+            continue;
+        }
+        let Some(c) = s.track(from).and_then(|t| t.clips().iter().find(|c| c.id == id)) else { continue };
+        let mut c = c.clone();
+        c.start = start;
+        out.push(c);
+    }
+    // In the order the playlist sorts them on release.
+    out.sort_by_key(|c| (c.start, c.id.0));
+    out
 }
 
 /// How far a Grabber drag by `raw` from track `from` takes the clips in the current Edit mode.
