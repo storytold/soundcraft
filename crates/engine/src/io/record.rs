@@ -128,7 +128,27 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
 
 /// Place recorded take files as `plan` says, as one undo step ("Record").
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, plan.start, takes, plan.pass, plan.punch).0
+    add_recording_in(e, plan.start, takes, plan.pass, plan.punch).clips
+}
+
+/// A take file that couldn't be read as its take was placed, which ended that take there.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Unread {
+    /// The take was recorded into a Media Folder.
+    pub managed: bool,
+    /// What went wrong, naming the file.
+    pub error: String,
+}
+
+/// [`place_recording`], also returning the take files that couldn't be read. A file left out
+/// because the pre-roll, a punch or a loop keeps none of it isn't one of them.
+pub(crate) fn place_recording_reporting(
+    e: &mut Engine,
+    plan: &Recording,
+    takes: Vec<(TrackId, PathBuf)>,
+) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
+    let placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
+    (placed.clips, placed.unread)
 }
 
 /// [`place_recording`] at the end of a pass, which then deletes the files of each take nothing was
@@ -139,7 +159,7 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 /// a source names, in the session, in a document Undo or Redo can bring back, or in the session
 /// as last saved.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
-    let (clips, unused) = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
+    let Placed { clips, unused, .. } = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
     if unused.is_empty() {
         return clips;
     }
@@ -175,19 +195,22 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// `pass` (loop recording), a take becomes one clip per pass (at most 1000), each pass after the
 /// first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, takes, pass, None).0
+    add_recording_in(e, start, takes, pass, None).clips
+}
+
+/// What [`add_recording_in`] placed and left.
+struct Placed {
+    clips: Vec<soundcraft_model::ClipId>,
+    /// The files of the takes nothing was placed from, whose files could all be read.
+    unused: Vec<PathBuf>,
+    /// The files that couldn't be read, each of which ended its take.
+    unread: Vec<Unread>,
 }
 
 /// [`add_recording`] limited to the `punch` range: each clip is cut to it before it's placed, so
 /// the material around the punch isn't overwritten. Also returns the files of the takes nothing
-/// was placed from, whose files could all be read.
-fn add_recording_in(
-    e: &mut Engine,
-    start: Samples,
-    takes: Vec<(TrackId, PathBuf)>,
-    pass: Option<Samples>,
-    punch: Option<Range>,
-) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>) {
+/// was placed from, whose files could all be read, and the files that couldn't be.
+fn add_recording_in(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>, punch: Option<Range>) -> Placed {
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
     // A take placed while the transport runs on (a punch-out) is decoded into memory: opening a
@@ -209,9 +232,12 @@ fn add_recording_in(
     let every_file_placed = pass.is_none() && punch.is_none();
     let mut out = Vec::new();
     let mut unused = Vec::new();
+    let mut unread = Vec::new();
     for (tid, paths) in tracks {
         let mut files = Vec::new();
         let count = paths.len();
+        let managed = paths.iter().any(|p| take_file(p).1);
+        let mut problems = Vec::new();
         for path in paths {
             // A take that can't be named in its Media Folder is kept like any unsaved audio.
             let link = publish_take(&path).unwrap_or_else(|err| {
@@ -223,13 +249,19 @@ fn add_recording_in(
             let path = link.as_ref().map_or(path, |l| PathBuf::from(&l.path));
             let read = if every_file_placed { read_take_file(&path, hz, stream && in_place) } else { measure_take_file(&path, hz) };
             // Where the files after an unreadable one go depends on its length: the take ends there.
-            let Ok(file) = read.inspect_err(|err| e.message(err.to_string())) else { break };
-            files.push(TakeFile { name, link, unsaved: file.unsaved || !in_place, ..file });
+            match read {
+                Ok(file) => files.push(TakeFile { name, link, unsaved: file.unsaved || !in_place, ..file }),
+                Err(err) => {
+                    problems.push(err.to_string());
+                    break;
+                }
+            }
         }
         let all_read = files.len() == count;
-        let (clips, skipped, problems) = place_take(e.session_mut(), tid, files, start, pass, punch, stream);
-        for problem in problems {
-            e.message(problem);
+        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass, punch, stream);
+        for problem in problems.into_iter().chain(placing) {
+            e.message(problem.clone());
+            unread.push(Unread { managed, error: problem });
         }
         out.extend(clips);
         if all_read {
@@ -239,7 +271,7 @@ fn add_recording_in(
     if !out.is_empty() {
         e.push_undo("Record", before);
     }
-    (out, unused)
+    Placed { clips: out, unused, unread }
 }
 
 /// One file of a take: its length at the session's rate (`hz`), whether it is recorded at
@@ -283,6 +315,7 @@ fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError>
 /// it is placed; any other is decoded whole, converted to `hz` when it was recorded at another
 /// rate. Without `stream` every file is decoded.
 fn load_take(path: &Path, hz: u32, stream: bool) -> Result<(Arc<SourceAudio>, bool), EngineError> {
+    injected_read_failure(path)?;
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
     if stream
         && crate::file_access::check_read(path).is_ok()
@@ -294,6 +327,28 @@ fn load_take(path: &Path, hz: u32, stream: bool) -> Result<(Arc<SourceAudio>, bo
     Ok((Arc::new(SourceAudio::new(buf)), resampled))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// While set, reading any take file to place it fails on this thread, as a drive that goes
+    /// away after recovery repaired a take would make it.
+    pub(crate) static FAIL_TAKE_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The read failure a test injects into placing the take file at `path` ([`FAIL_TAKE_READS`]).
+#[cfg(test)]
+fn injected_read_failure(path: &Path) -> Result<(), EngineError> {
+    if FAIL_TAKE_READS.get() {
+        let err = std::io::Error::other("injected read failure");
+        return Err(EngineError::Io(format!("{}: {err}", path.display())));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn injected_read_failure(_: &Path) -> Result<(), EngineError> {
+    Ok(())
+}
+
 /// A take file loaded ([`load_take`]), at the session's rate `hz`.
 fn read_take_file(path: &Path, hz: u32, stream: bool) -> Result<TakeFile, EngineError> {
     let (audio, resampled) = load_take(path, hz, stream)?;
@@ -303,6 +358,7 @@ fn read_take_file(path: &Path, hz: u32, stream: bool) -> Result<TakeFile, Engine
 
 /// A take file's length at the session's rate `hz`, from its header alone ([`probe_file`]).
 fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
+    injected_read_failure(path)?;
     let info = probe_file(path)?;
     let resampled = info.sample_rate != hz && info.sample_rate > 0;
     let frames = usize::try_from(info.frames).unwrap_or(usize::MAX);

@@ -32,10 +32,12 @@ pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };
-pub(crate) use record::take_file;
+#[cfg(test)]
+pub(crate) use record::FAIL_TAKE_READS;
 pub use record::{
     Recording, Take, add_recording, finish_recording, live_span, place_recording, record_folder, take_file_samples, take_header, take_into, take_part,
 };
+pub(crate) use record::{place_recording_reporting, take_file};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
 pub(crate) use session::{SourceReader, linked, open_session_linked};

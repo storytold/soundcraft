@@ -352,7 +352,8 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
 }
 
 /// Like [`recover`], also reporting whether a skipped managed take still needs
-/// the original plan. Its mount point can exist even while its drive is away.
+/// the original plan. Its mount point can exist even while its drive is away, and the drive can
+/// go between repairing a take and reading it to place it.
 pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<String>, bool)> {
     let mut r = Engine::default();
     #[cfg(any(unix, windows))]
@@ -378,7 +379,13 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     *e.session_mut() = s;
     e.path = left.origin.clone();
     if let Some((plan, takes)) = unfinished {
-        crate::io::place_recording(e, &plan, takes);
+        // A take repaired in a Media Folder whose drive went away before it could be read is
+        // placed by recovering again from the plan, once the drive is back.
+        for unread in crate::io::place_recording_reporting(e, &plan, takes).1 {
+            keep_plan |= unread.managed;
+            log::warn!("recovery skipped the take {}", unread.error);
+            missing.push(unread.error);
+        }
     }
     Ok((missing, keep_plan))
 }
@@ -909,6 +916,52 @@ mod tests {
         let clips: Vec<_> = r.session().track(track).unwrap().clips().iter().map(|c| (c.name.clone(), c.start, c.length)).collect();
         assert_eq!(clips, [("Vox_01-2".into(), 48_400, 150)], "the punch is recovered from the second file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take recorded into a Media Folder, repaired by recovery, that then can't be read to be
+    /// placed keeps the plan and is reported; recovering again once it can be read places it once.
+    #[test]
+    fn a_media_folder_take_that_cant_be_read_after_repair_keeps_its_plan() {
+        use crate::io::{FAIL_TAKE_READS, Take};
+        let dir = folder("autosave-managed-unread");
+        let _gone = Gone(dir.clone());
+        let (media, root) = (dir.join("Stage"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let take = crate::io::take_into(&media, Path::new("Vox_01.wav"));
+        let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
+        // The last second of the take isn't in its header yet.
+        let header = crate::io::take_header(&take, 48_000, 1, 400).unwrap();
+        std::fs::write(&take, [header, audio.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
+        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan));
+        drop(w);
+        let left = leftovers(&root).remove(0);
+        let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+
+        let mut failed = engine();
+        FAIL_TAKE_READS.set(true);
+        let recovered = recover_with_status(&mut failed, &left);
+        FAIL_TAKE_READS.set(false);
+        let (missing, keep_plan) = recovered.unwrap();
+        assert!(keep_plan, "the plan is kept to place the take later");
+        assert!(missing.len() == 1 && missing[0].contains("injected read failure"), "{missing:?}");
+        assert!(failed.session().sources.is_empty() && clips(&failed).is_empty());
+
+        let mut retried = engine();
+        assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), false));
+        assert_eq!(clips(&retried), [(120, 1_000)], "placed once, where it was recorded");
+        let s = retried.session();
+        assert_eq!(s.sources.len(), 1);
+        assert_eq!(s.pool.get(s.sources[0].id).unwrap().buffer.channels[0], audio);
     }
 
     /// A take's parts after an empty one, or one that isn't a take, are not recovered: the take
