@@ -20,7 +20,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Show Tracks Using Path",
             [],
             None,
-            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it (by its output or a send) or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input. Returns {tracks, hidden, opened, unreachable}: `unreachable` lists the tracks using the path that cannot be shown, being nested in more than 64 folders; the others are still shown",
+            "{path: {kind: main} | {kind: bus, id} | {kind: bus, name} | {kind: input, name} | {kind: output, name} | name} — the tracks using an input or output path. A bus is used by a track that feeds it (by its output or a send) or reads it; a hardware input by tracks with that input; an output by tracks with that output (the first output is the main output). A plain name is read as track.output reads it: main, a bus, else an output path when one has that name, else a hardware input. Returns {tracks, hidden, opened, unreachable}: `unreachable` lists the tracks using the path that cannot be shown, being nested in 64 or more enclosing folders; the others are still shown",
             has_tracks,
             |e, p| show(e, p, false)
         ),
