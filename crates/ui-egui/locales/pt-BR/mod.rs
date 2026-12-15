@@ -633,6 +633,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Machine Track Arming" => "Armar faixa da máquina",
         "Machine Track Arming Profiles..." => "Perfis de armação de faixa da máquina...",
         "Main Counter" => "Contador principal",
+        "Make Active" => "Ativar",
         "Make Inactive" => "Desativar",
         "Marker Controls" => "Controles de marcadores",
         "Marker Displays" => "Exibições de marcadores",
@@ -2143,10 +2144,6 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip." => {
             "Remover exclui as iterações do loop e mantém o clipe de origem. Consolidar mantém cada iteração do loop como um clipe próprio."
         }
-        "Duplicate Tracks" => "Duplicar pistas",
-        "Group Membership" => "Participação em grupos",
-        "Inserts" => "Inserções",
-        "Sends" => "Envios",
         _ => return error_translation(source),
     })
 }

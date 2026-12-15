@@ -481,8 +481,65 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"tracks": out}))
 }
 
+#[cfg(test)]
+thread_local! {
+    static TEST_SPLIT_BUDGET: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+fn split_budget() -> usize {
+    #[cfg(test)]
+    if let Some(n) = TEST_SPLIT_BUDGET.with(std::cell::Cell::get) {
+        return n;
+    }
+    crate::io::MAX_IMPORT_SAMPLES
+}
+#[cfg(test)]
+pub(crate) struct SplitBudget;
+#[cfg(test)]
+impl SplitBudget {
+    pub(crate) fn set(samples: usize) -> SplitBudget {
+        TEST_SPLIT_BUDGET.with(|l| l.set(Some(samples)));
+        SplitBudget
+    }
+}
+#[cfg(test)]
+impl Drop for SplitBudget {
+    fn drop(&mut self) {
+        TEST_SPLIT_BUDGET.with(|l| l.set(None));
+    }
+}
+fn split_preflight(s: &Session, tracks: &[TrackId]) -> Result<()> {
+    let id = "track.split_into_mono";
+    let budget = split_budget();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut total = 0usize;
+    for t in tracks {
+        let Some(src) = s.track(*t) else { continue };
+        if src.channels() < 2 || src.kind != TrackKind::Audio {
+            continue;
+        }
+        for ch in 0..src.channels() {
+            for c in src.clips() {
+                let ClipContent::Audio { source, .. } = &c.content else { continue };
+                let Some(audio) = s.pool.get(*source) else { continue };
+                let channels = audio.buffer.channels.len();
+                if channels < 2 || !seen.insert((*source, ch % channels)) {
+                    continue;
+                }
+                let frames = soundcraft_mix::source_frames(audio);
+                let decode = if soundcraft_mix::streamed(audio).is_some() { frames.saturating_mul(channels) } else { 0 };
+                let peak = total.saturating_add(decode).saturating_add(frames);
+                total = total.saturating_add(frames);
+                if peak > budget {
+                    return Err(bad(id, "split would copy too much audio"));
+                }
+            }
+        }
+    }
+    Ok(())
+}
 fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.split_into_mono", p)?;
+    split_preflight(e.session(), &tracks)?;
     let s = e.session_mut();
     let mut out = Vec::new();
     let mut mono_sources = std::collections::BTreeMap::new();
@@ -517,11 +574,12 @@ fn split_mono(e: &mut Engine, p: &Value) -> Result<Value> {
                         let mono = if let Some(&id) = mono_sources.get(&key) {
                             id
                         } else {
+                            let full = soundcraft_mix::whole(audio).map_err(|err| bad("track.split_into_mono", err))?;
                             let samples =
-                                audio.buffer.channels.get(key.1).ok_or_else(|| bad("track.split_into_mono", "source channel unavailable"))?;
+                                full.buffer.channels.get(key.1).ok_or_else(|| bad("track.split_into_mono", "source channel unavailable"))?;
                             copied_samples = copied_samples
                                 .checked_add(samples.len())
-                                .filter(|&n| n <= crate::io::MAX_IMPORT_SAMPLES)
+                                .filter(|&n| n <= split_budget())
                                 .ok_or_else(|| bad("track.split_into_mono", "split would copy too much audio"))?;
                             // Keep the full channel: the cloned clips retain their offsets, stretch,
                             // gain and fades, and every reader sees genuine mono media (including saves).
@@ -901,10 +959,17 @@ fn height(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(points) => TrackHeight::from_points(points as f32),
         None => str_param(p, "height").and_then(TrackHeight::from_id).ok_or_else(|| bad("track.height", "unknown height"))?,
     };
-    let s = e.session_mut();
-    for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
-            tr.height = h;
+    e.zoom_fit.release(&tracks);
+    // Ending a fit alone is a view change: no undo step when no stored height changes.
+    let changed: Vec<_> = tracks.iter().copied().filter(|t| e.session().track(*t).is_some_and(|tr| tr.height != h)).collect();
+    if changed.is_empty() {
+        e.revision = e.revision.wrapping_add(1);
+    } else {
+        let s = e.session_mut();
+        for t in &changed {
+            if let Some(tr) = s.track_mut(*t) {
+                tr.height = h;
+            }
         }
     }
     Ok(json!({"height": h}))
@@ -913,12 +978,19 @@ fn height(e: &mut Engine, p: &Value) -> Result<Value> {
 fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
     let tracks = tracks_required(e, if taller { "track.height_up" } else { "track.height_down" }, p)?;
     let mut steps = Vec::new();
+    // Step from the height the track is shown at, so a fitted track steps from its fit.
     for tr in tracks.iter().filter_map(|t| e.session().track(*t)) {
-        let h = tr.height.step(taller);
-        if h != tr.height {
+        let shown = e.shown_height(tr);
+        let h = shown.step(taller);
+        if h != shown {
             steps.push((tr.id, h));
         }
     }
+    e.zoom_fit.release(&steps.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+    e.revision = e.revision.wrapping_add(1);
+    let shown_changed = steps.len();
+    // Ending a fit alone is a view change: only stored heights that change make an undo step.
+    steps.retain(|(t, h)| e.session().track(*t).is_some_and(|tr| tr.height != *h));
     if !steps.is_empty() {
         let s = e.session_mut();
         for (t, h) in &steps {
@@ -927,7 +999,7 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"changed": steps.len()}))
+    Ok(json!({"changed": shown_changed}))
 }
 
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {
