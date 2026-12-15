@@ -338,3 +338,145 @@ fn reselecting_a_solo_does_not_ring_the_old_signal_into_silence() {
     let peak = io.iter().flatten().fold(0.0f32, |m, v| m.max(v.abs()));
     assert!(peak < 1e-6, "silence came out at peak {peak}");
 }
+
+// A clean-room reference: the expected gains below come from the textbook transfer functions,
+// written out here and evaluated directly, not from CleanQ's own design or response code. Each
+// setting is heard as settled tones through the plugin.
+
+/// The analog bell (s² + s·a/q + 1)/(s² + s/(a·q) + 1), a = 10^(dB/40), in dB at `f`.
+fn ref_bell(f0: f64, db: f64, q: f64, f: f64) -> f64 {
+    let a = 10f64.powf(db / 40.0);
+    let o = f / f0;
+    let d = (1.0 - o * o).powi(2);
+    10.0 * ((d + (a * o / q).powi(2)) / (d + (o / (a * q)).powi(2))).log10()
+}
+
+/// The analog shelf, in dB at `f`: low A·(s² + s·√A/q + A)/(A·s² + s·√A/q + 1), high
+/// A·(A·s² + s·√A/q + 1)/(s² + s·√A/q + A), A = 10^(dB/40).
+fn ref_shelf(low: bool, f0: f64, db: f64, q: f64, f: f64) -> f64 {
+    let a = 10f64.powf(db / 40.0);
+    let o = f / f0;
+    let mid = (a.sqrt() * o / q).powi(2);
+    let (num, den) = ((a - o * o).powi(2) + mid, (1.0 - a * o * o).powi(2) + mid);
+    let ratio = if low { num / den } else { den / num };
+    20.0 * a.log10() + 10.0 * ratio.log10()
+}
+
+/// The Butterworth cut of order `n` through the bilinear transform warped at its corner, in dB
+/// at `f`: 1/(1 + (Ω/Ωc)^2n) for a high cut, Ω = tan(π·f/fs), and the inverse ratio for a low
+/// cut.
+fn ref_cut(low: bool, n: i32, fc: f64, f: f64) -> f64 {
+    let w = |x: f64| (std::f64::consts::PI * x / f64::from(SR)).tan();
+    let r = if low { w(fc) / w(f) } else { w(f) / w(fc) };
+    -10.0 * (1.0 + r.powi(2 * n)).log10()
+}
+
+#[test]
+fn settled_tones_match_the_textbook_filters() {
+    let q = std::f32::consts::FRAC_1_SQRT_2;
+    // (setting, reference gain in dB at a frequency)
+    type Setup = (Vec<(&'static str, f32)>, Box<dyn Fn(f64) -> f64>);
+    let setups: Vec<Setup> = vec![
+        (
+            vec![("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 1000.0), ("b01_gain", 9.0), ("b01_q", 2.0)],
+            Box::new(|f| ref_bell(1000.0, 9.0, 2.0, f)),
+        ),
+        (
+            vec![("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 250.0), ("b01_gain", -12.0), ("b01_q", 0.7)],
+            Box::new(|f| ref_bell(250.0, -12.0, 0.7, f)),
+        ),
+        (
+            vec![("b01_on", 2.0), ("b01_type", 1.0), ("b01_freq", 200.0), ("b01_gain", 8.0), ("b01_q", q)],
+            Box::new(move |f| ref_shelf(true, 200.0, 8.0, f64::from(q), f)),
+        ),
+        (
+            vec![("b01_on", 2.0), ("b01_type", 2.0), ("b01_freq", 3000.0), ("b01_gain", -6.0), ("b01_q", q)],
+            Box::new(move |f| ref_shelf(false, 3000.0, -6.0, f64::from(q), f)),
+        ),
+        (vec![("b01_on", 2.0), ("b01_type", 3.0), ("b01_freq", 300.0), ("b01_q", q), ("b01_slope", 1.0)], Box::new(|f| ref_cut(true, 2, 300.0, f))),
+        (
+            vec![("b01_on", 2.0), ("b01_type", 4.0), ("b01_freq", 2000.0), ("b01_q", q), ("b01_slope", 3.0)],
+            Box::new(|f| ref_cut(false, 4, 2000.0, f)),
+        ),
+    ];
+    for (params, reference) in &setups {
+        for hz in [100.0f32, 250.0, 600.0, 1000.0, 2000.0, 4000.0] {
+            let want = reference(f64::from(hz)) as f32;
+            if want < -40.0 {
+                continue; // too far down to measure against the tone's own precision
+            }
+            let heard = gain_db(cleanq(params).as_mut(), hz, 0.25);
+            assert!((heard - want).abs() < 0.25, "{params:?} at {hz} Hz: heard {heard:.2} dB, the textbook filter {want:.2} dB");
+        }
+    }
+}
+
+#[test]
+fn the_output_level_is_the_input_level_moved_by_the_output_gain() {
+    // A neutral EQ (every band off, and a 0 dB bell switched on) passes a tone at its level; the
+    // output gain then moves it by the set amount.
+    for neutral in [vec![], vec![("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 1000.0), ("b01_gain", 0.0)]] {
+        for out in [-12.0f32, 0.0, 9.0] {
+            let mut params = neutral.clone();
+            params.push(("output_gain", out));
+            for hz in [100.0f32, 1000.0, 8000.0] {
+                let heard = gain_db(cleanq(&params).as_mut(), hz, 0.25);
+                assert!((heard - out).abs() < 0.02, "{neutral:?}, output {out} dB at {hz} Hz: heard {heard:.3} dB");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_first_block_keeps_the_input_s_polarity() {
+    // A fresh instance, Invert off: an impulse and a step come out with their own sign from the
+    // first sample, through an active bell as well as through a neutral EQ.
+    for params in [vec![], BELL_6DB_1K.to_vec()] {
+        let mut imp = vec![0.0f32; 256];
+        imp[0] = 0.5;
+        let mut io = vec![imp.clone(), imp];
+        run(cleanq(&params).as_mut(), &mut io, 256);
+        assert!(io[0][0] > 0.25 && io[1][0] > 0.25, "{params:?}: impulse came out as {} / {}", io[0][0], io[1][0]);
+
+        let step = vec![0.5f32; 256];
+        let mut io = vec![step.clone(), step];
+        run(cleanq(&params).as_mut(), &mut io, 256);
+        for ch in &io {
+            assert!(ch[..64].iter().all(|v| *v > 0.0), "{params:?}: a step turned negative in the first block: {:?}", &ch[..64]);
+        }
+    }
+    // Invert on: a fresh instance glides into the inversion over its first control steps (the
+    // first sample keeps its sign) and is fully inverted within the first block.
+    let step = vec![0.5f32; 512];
+    let mut io = vec![step.clone(), step];
+    run(cleanq(&[("invert", 1.0)]).as_mut(), &mut io, 512);
+    assert!(io[0][0] > 0.0, "the first sample glides from the input's sign, got {}", io[0][0]);
+    assert!(io[0][256..].iter().all(|v| *v < -0.45), "inverted by the end of the first block");
+}
+
+#[test]
+fn dynamics_switched_off_and_on_again_start_afresh() {
+    // A 0 dB bell made dynamic, pulling down by up to 12 dB above -30 dB in its band.
+    let mut p = cleanq(&[("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 1000.0), ("b01_dyn", 1.0), ("b01_thr", -30.0), ("b01_range", -12.0)]);
+    let loud = tone(1000.0, 0.5, 24_000);
+    let mut io = vec![loud.clone(), loud];
+    run(p.as_mut(), &mut io, 256);
+    assert!(db(rms(&io[0][12_000..]) / rms(&tone(1000.0, 0.5, 12_000))) < -9.0, "the loud tone is pulled down");
+
+    // Dynamics off while a quiet tone (well under the threshold) plays, then on again.
+    let quiet = tone(1000.0, 0.003, 48_000);
+    assert!(p.set_param("b01_dyn", 0.0));
+    let mut io = vec![quiet[..24_000].to_vec(), quiet[..24_000].to_vec()];
+    run(p.as_mut(), &mut io, 256);
+    assert!(p.set_param("b01_dyn", 1.0));
+    let mut io = vec![quiet[24_000..].to_vec(), quiet[24_000..].to_vec()];
+    run(p.as_mut(), &mut io, 256);
+
+    // Back on, the band hears only the quiet tone: no gain left over from the loud one, and no
+    // jump in level.
+    let first = &io[0][..960];
+    let g = db(rms(first) / rms(&quiet[24_000..24_960]));
+    assert!(g.abs() < 0.2, "the first 20 ms after dynamics come back on: {g:.2} dB, not 0 dB");
+    let peak = first.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+    assert!(peak < 0.0031, "no click when dynamics come back on: peak {peak}");
+}

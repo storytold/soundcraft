@@ -75,6 +75,10 @@ pub(crate) struct Strip {
     pub(crate) clips_played: bool,
     pub(crate) muted: bool,
     pub(crate) gr: f32,
+    /// The static fader level (dB) the previous block ended on, so a fader move between blocks
+    /// ramps across the next block instead of stepping. `None` before the first block and while
+    /// volume automation drives the fader.
+    pub(crate) fader_db: Option<f32>,
     /// Per-clip effect chains (Clip Effects) and a scratch buffer to render clips into.
     pub(crate) clip_fx: HashMap<u64, ClipFx>,
     clipbuf: Vec<Vec<f32>>,
@@ -179,6 +183,7 @@ impl Strip {
             clips_played: false,
             muted: false,
             gr: 0.0,
+            fader_db: None,
             clip_fx: HashMap::new(),
             clipbuf: Vec::new(),
             latency: 0,
@@ -259,6 +264,34 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) midi_lost: u64,
     pub(crate) monitor_only: bool,
     pub(crate) recording: bool,
+    /// Where in the block record-armed tracks hear their input while recording.
+    pub(crate) armed_input: ArmedInput,
+}
+
+/// Where in a block record-armed audio tracks hear their input instead of their clips.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ArmedInput {
+    /// Not recording, or a block outside the punch range: they play their clips.
+    Clips,
+    /// Recording with no punch range: their input for the whole block.
+    Input,
+    /// A punch range covers frames `from..to` of the block: their input there, their clips
+    /// around it. The clips (and their clip effects) are rendered across the whole block, so a
+    /// clip that spans the punch comes back at the punch-out with its effects up to date.
+    Punch { from: usize, to: usize },
+}
+
+impl ArmedInput {
+    /// Where the block of `frames` at `pos` hears the input: `recording`, into `punch` if any.
+    pub(crate) fn of_block(recording: bool, punch: Option<Range>, pos: Samples, frames: usize) -> Self {
+        if !recording {
+            return Self::Clips;
+        }
+        let Some(p) = punch else { return Self::Input };
+        let at = |x: Samples| usize::try_from(x.saturating_sub(pos).max(0)).unwrap_or(usize::MAX).min(frames);
+        let (from, to) = (at(p.start), at(p.end));
+        if from < to { Self::Punch { from, to } } else { Self::Clips }
+    }
 }
 
 /// The block being rendered: where it starts, its length, and whether any track is soloed.
@@ -278,19 +311,24 @@ fn zero_buf(buf: &mut [Vec<f32>], frames: usize) {
 /// Input monitoring: the track hears its hardware input instead of its clips. With no input
 /// (`Route::None`) it hears nothing.
 fn monitor_input(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, frames: usize) {
+    monitor_input_span(t, strip, live, 0, frames);
+}
+
+/// [`monitor_input`] for frames `from..to` of the block only: they hear the input (or, with no
+/// input, nothing) in place of what the strip held there. Each frame of the span is written once.
+fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: usize, to: usize) {
     let first = match &t.mixer.input {
-        Route::None => return,
+        Route::None => None,
         Route::Hardware(h) => {
-            h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1))
+            Some(h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1)))
         }
-        _ => 0,
+        _ => Some(0),
     };
     let n_in = live.input.len().max(1);
     for (k, dst) in strip.buf.iter_mut().enumerate() {
-        if let Some(src) = live.input.get((first + k) % n_in) {
-            for (d, x) in dst.iter_mut().zip(src.iter()).take(frames) {
-                *d = *x;
-            }
+        let src = first.and_then(|f| f.checked_add(k)).and_then(|c| live.input.get(c % n_in)).map_or(&[][..], Vec::as_slice);
+        for (i, d) in dst.iter_mut().enumerate().take(to).skip(from) {
+            *d = src.get(i).copied().unwrap_or(0.0);
         }
     }
 }
@@ -300,7 +338,13 @@ fn render_audio_clips(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
     let block = Range { start: pos, end: pos.saturating_add(frames as i64) };
     for clip in t.clips() {
-        if clip.muted || !clip.is_audio() || !clip.range().overlaps(&block) {
+        if clip.muted || !clip.is_audio() {
+            continue;
+        }
+        if !clip.range().overlaps(&block) {
+            if clip.start >= block.end && clip.start - block.end < crate::stream::STREAM_BLOCK as i64 {
+                crate::stream::hint_upcoming(s, clip);
+            }
             continue;
         }
         match clip_fx_params(s, clip.id.0) {
@@ -467,7 +511,10 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
     strip.send_post_age = send_age;
 }
 
-/// Fader gain (volume, trim and VCA automation), read at every sample of the block.
+/// Fader gain (volume, trim and VCA automation), read at every sample of the block. A static
+/// fader that moved since the previous block (a fader drag during playback) ramps linearly in dB
+/// across this block from its previous level, so the change does not step at the block boundary.
+/// A fresh strip (every offline bounce) has no previous level and renders as before.
 fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
     let Block { pos, frames, .. } = blk;
     // Trim automation (an offset on top of the volume curve).
@@ -487,11 +534,29 @@ fn apply_fader(s: &Session, t: &Track, strip: &mut Strip, blk: Block) {
             strip.muted = true;
         }
     }
-    let levels = if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume_level(t), trim, vca_level] };
+    let mut volume = volume_level(t);
+    // An empty block renders nothing, so it must not consume a pending ramp.
+    if frames > 0 {
+        if let Level::Fixed(db) = volume {
+            if let Some(previous) = strip.fader_db.filter(|p| *p != db && p.is_finite() && db.is_finite()) {
+                // A one-frame block has no room for a ramp, so the new level applies at once;
+                // a ramp with from == to would keep the old level for that frame.
+                if frames > 1 {
+                    let to = pos.saturating_add(i64::try_from(frames - 1).unwrap_or(i64::MAX));
+                    volume = Level::Ramp { from: pos, to, start: previous, end: db };
+                }
+            }
+            strip.fader_db = Some(db);
+        } else {
+            strip.fader_db = None;
+        }
+    }
+    let levels = if strip.muted { [Level::Fixed(-144.0), Level::Fixed(0.0), Level::Fixed(0.0)] } else { [volume, trim, vca_level] };
     apply_gain(&levels, pos, frames, 12.0, &mut strip.buf);
 }
 
-/// Track mute gates the audio and its pre-fader tap without splitting processor blocks.
+/// Track mute automation gates the audio after the fader without splitting processor blocks. The
+/// pre-fader tap is taken before the mute, so pre-fader sends keep sending, as with the static mute.
 /// Keep the existing curve interpolation, first-lane and mode policy, and render-position
 /// clock. Processor/bus age and Master/VCA automation policy are separate concerns.
 fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
@@ -502,7 +567,7 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
         for i in 0..frames {
             let at = pos.saturating_add(i64::try_from(i).unwrap_or(i64::MAX));
             if lane.value_at(at, 0.0) >= 0.5 {
-                for channel in strip.buf.iter_mut().chain(strip.pre.iter_mut()) {
+                for channel in strip.buf.iter_mut() {
                     if let Some(sample) = channel.get_mut(i) {
                         *sample = 0.0;
                     }
@@ -518,10 +583,21 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
-        TrackKind::Audio if !live.input.is_empty() && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording))) => {
+        TrackKind::Audio
+            if !live.input.is_empty()
+                && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input))) =>
+        {
             monitor_input(t, strip, live, frames);
         }
         TrackKind::Audio if live.monitor_only => {}
+        // Inside the punch an armed track plays its input, or nothing (no input, or no device to
+        // give it): never the take it replaces.
+        TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
+            render_audio_clips(s, t, strip, blk);
+            if let ArmedInput::Punch { from, to } = live.armed_input {
+                monitor_input_span(t, strip, live, from, to);
+            }
+        }
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes).
         TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}
