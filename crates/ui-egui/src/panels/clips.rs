@@ -34,9 +34,13 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
     panel_header(ui, "CLIPS");
     let fkey = egui::Id::unique("clip_filter");
     let mut filter: String = ui.ctx().memory(|m| m.data.get_temp(fkey)).unwrap_or_default();
-    ui.add(egui::TextEdit::singleline(&mut filter).hint_text(crate::localization::text("🔍 Find clips")).desired_width(f32::INFINITY));
+    let hint = crate::localization::text("🔍 Find clips");
+    let field = ui.add(egui::TextEdit::singleline(&mut filter).hint_text(hint).desired_width(f32::INFINITY));
+    crate::widgets::named_text_field(field, hint.strip_prefix('🔍').unwrap_or(hint).trim_start());
     ui.ctx().memory_mut(|m| m.data.insert_temp(fkey, filter.clone()));
     let needle = filter.to_lowercase();
+    #[cfg(any(unix, windows))]
+    crate::media_catalog::panel(app, ui, &needle);
     let rkey = egui::Id::unique("clip_rows");
     let revision = app.engine.revision;
     let cached = ui.ctx().memory(|m| m.data.get_temp::<ClipRows>(rkey)).filter(|c| c.revision == revision && c.filter == needle);
