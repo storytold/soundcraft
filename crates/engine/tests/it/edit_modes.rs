@@ -620,6 +620,45 @@ fn undo_into_a_cancelled_zoom_toggle_round_keeps_the_round_that_is_on() {
 }
 
 #[test]
+fn cancelled_zoom_toggle_height_survives_undo_of_an_earlier_edit_and_save() {
+    let (mut e, t, _) = engine("slip");
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    let fitted = shown(&e, t).unwrap();
+    let original_name = e.session().track(t).unwrap().name.clone();
+    run(&mut e, "track.rename", json!({"track": t.0, "name": "Renamed"}));
+    run(&mut e, "view.zoom_toggle_cancel", json!({}));
+
+    assert!(e.undo());
+    assert_eq!(e.session().track(t).unwrap().name, original_name);
+    assert_eq!(e.session().track(t).unwrap().height, fitted);
+    assert_eq!(shown(&e, t), Some(fitted));
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("cancelled-after-undo.scraft");
+    soundcraft_engine::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+    let mut reopened = Engine::default();
+    soundcraft_engine::io::open_session(&mut reopened, &path).unwrap();
+    assert_eq!(reopened.session().track(t).unwrap().height, fitted);
+    assert_eq!(shown(&reopened, t), Some(fitted));
+}
+
+#[test]
+fn undo_after_cancel_still_restores_a_manual_height_change() {
+    let (mut e, t, _) = engine("slip");
+    let original = e.session().track(t).unwrap().height;
+    run(&mut e, "track.height", json!({"tracks": [t.0], "height": "large"}));
+    run(&mut e, "edit.select", json!({"tracks": [t.0], "start": 0, "end": 4000}));
+    run(&mut e, "view.zoom_toggle", json!({"height_px": 400.0}));
+    let fitted = shown(&e, t).unwrap();
+    run(&mut e, "view.zoom_toggle_cancel", json!({}));
+
+    assert!(e.undo());
+    assert_eq!(e.session().track(t).unwrap().height, original);
+    assert_eq!(shown(&e, t), Some(fitted), "Undo changes document height but keeps the current view");
+}
+
+#[test]
 fn zoom_toggle_off_after_undo_and_redo_of_a_new_track_shows_its_own_height() {
     let (mut e, ..) = engine("slip");
     let made = new_track(&mut e);

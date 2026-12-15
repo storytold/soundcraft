@@ -14,20 +14,24 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Keep the fitted view, saving its heights and forgetting the view Zoom Toggle would go back to.
+/// Keep the fitted view and persist its heights across existing Undo history.
 fn cancel(e: &mut Engine, _: &Value) -> Result<Value> {
     if e.session().edit.zoom_toggle.is_none() {
         return Ok(json!({"on": false, "canceled": false}));
     }
 
-    let shown = e.zoom_fit.shown.clone();
-    let s = e.session_mut();
-    s.edit.zoom_toggle = None;
-    for track in &mut s.tracks {
-        if let Some(height) = shown.get(&track.id) {
-            track.height = *height;
+    let heights: Vec<_> =
+        e.session().tracks.iter().filter_map(|track| e.zoom_fit.shown.get(&track.id).map(|height| (track.id, track.height, *height))).collect();
+    {
+        let s = e.session_mut();
+        s.edit.zoom_toggle = None;
+        for (id, _, height) in &heights {
+            if let Some(track) = s.track_mut(*id) {
+                track.height = *height;
+            }
         }
     }
+    e.preserve_track_heights_in_history(&heights);
     e.zoom_fit.before.clear();
     e.zoom_fit.round.clear();
     Ok(json!({"on": false, "canceled": true}))
