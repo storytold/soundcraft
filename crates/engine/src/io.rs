@@ -1404,6 +1404,8 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
             Some(dir) => {
                 let name = locator.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
                 let chosen = dir.join(name);
+                // Checked before its links are followed below.
+                crate::file_access::check_read(&chosen).map_err(MediaError::Invalid)?;
                 let resolved = lenient_canonical(&chosen);
                 if resolved.parent() != Some(dir.as_path()) {
                     return Err(MediaError::Invalid(format!("Relink escapes media directory: {}", chosen.display())));
