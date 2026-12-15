@@ -305,4 +305,18 @@ mod tests {
         }
         assert_eq!(instrument_of(&e, a).as_deref(), Some("drum_synth"), "refusals change nothing");
     }
+
+    /// An instrument transfer names the instrument it would move, so a host stores its live state
+    /// (and refuses when it can't) first; a transfer the command would refuse names none.
+    #[test]
+    fn an_instrument_transfer_names_the_instrument_it_moves() {
+        let mut e = Engine::default();
+        let (keys, bass, audio) = (track(&mut e, "instrument"), track(&mut e, "instrument"), track(&mut e, "audio"));
+        let moved = |e: &Engine, to: TrackId| e.plugin_slots_moved("mix.instrument_transfer", &json!({"track": keys.0, "to_track": to.0}));
+        assert_eq!(moved(&e, bass), vec![(keys, soundcraft_mix::INSTRUMENT_SLOT)]);
+        assert!(moved(&e, keys).is_empty(), "the track it is already on");
+        assert!(moved(&e, audio).is_empty(), "not an instrument track");
+        e.session_mut().track_mut(keys).unwrap().instrument = None;
+        assert!(moved(&e, bass).is_empty(), "nothing to move");
+    }
 }

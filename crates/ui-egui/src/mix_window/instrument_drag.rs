@@ -92,11 +92,8 @@ pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: Trac
     } else {
         crate::localized_format!("Moved {name} to {place}", name = name, place = place)
     };
-    // A kept window stays kept, and leaves the reusable one alone.
-    let kept = app.plugin_window_role((from.track, slot)) == Some(crate::plugin_windows::Role::Kept);
-    if !copy && app.close_plugin_window((from.track, slot)) {
-        app.pending_open = Some((to, slot));
-        app.pending_open_kept = kept;
+    if !copy {
+        super::insert_drag::follow(app, (from.track, slot), (to, slot));
     }
     Ok(())
 }
@@ -118,7 +115,9 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             ui.menu_button(label, |ui| {
                 super::scrolled_menu(ui, |ui| {
                     for (t, name) in targets(app.engine.session()) {
-                        if ui.button(name.as_str()).clicked() {
+                        let entry = ui.button(name.as_str());
+                        super::keep_in_view(&entry);
+                        if entry.clicked() {
                             // The refusal shows under the instrument whose menu this is: the
                             // instrument row of the track moved to may be scrolled out of view.
                             if let Err(e) = drop_instrument(app, from, t, copy) {

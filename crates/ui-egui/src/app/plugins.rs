@@ -92,8 +92,10 @@ impl SoundApp {
         }
         let keep = std::mem::take(&mut self.pending_open_kept);
         let Some((track, slot)) = self.pending_open.take() else { return };
-        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).as_ref()?.as_ref().map(|i| i.plugin.clone()))
-        else {
+        let Some(plugin) = self.engine.session().track(track).and_then(|t| {
+            let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() };
+            ins.map(|i| i.plugin.clone())
+        }) else {
             return;
         };
         self.show_plugin_window((track, slot), keep);

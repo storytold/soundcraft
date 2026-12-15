@@ -205,3 +205,21 @@ fn another_buttons_release_drops_nothing() {
     h.step();
     assert_eq!((instrument(&h, "Keys"), instrument(&h, "Bass")), (synth, bass), "nothing moves");
 }
+
+/// A moved instrument's open window goes with it to its new track.
+#[test]
+fn a_moved_instruments_window_follows_it() {
+    let mut h = mix();
+    let (keys, bass) = {
+        let s = h.state().engine.session();
+        (s.track_by_name("Keys").unwrap().id, s.track_by_name("Bass").unwrap().id)
+    };
+    let slot = soundcraft_mix::INSTRUMENT_SLOT;
+    h.state_mut().show_plugin_window((keys, slot), false);
+    h.run_steps(2);
+    let (from, to) = (instrument_slot(&h, "Keys"), instrument_slot(&h, "Bass"));
+    drag_and_drop::<InstrumentDrag>(&mut h, from, to, false);
+    let app = h.state();
+    assert!(app.plugin_window_role((bass, slot)).is_some(), "the window shows it on Bass");
+    assert!(app.plugin_window_role((keys, slot)).is_none(), "and no longer on Keys");
+}
