@@ -1401,6 +1401,28 @@ fn a_copy_of_only_locked_or_missing_clips_leaves_the_undo_and_redo_history_alone
 }
 
 #[test]
+fn a_copy_flag_that_is_not_true_or_false_is_refused_and_changes_nothing() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, t, ids) = long(mode, &[(0, 1000, 0), (6000, 1000, 0)]);
+        run(&mut e, "options.automation_follows_edit", json!({"value": true}));
+        set_points(&mut e, t, &[500, 6200]);
+        let (before, at, steps) = (clips(&e, t), points(&e, t), e.undo_history().len());
+        for flag in [json!("true"), json!("false"), json!(1), json!(0), Value::Null, json!([true])] {
+            let p = json!({"clips": [ids[0].0], "by": 3000, "copy": flag});
+            assert!(e.execute("edit.move_clips", &p).is_err(), "{mode}: {p} is refused");
+            assert_eq!((clips(&e, t), points(&e, t), e.undo_history().len()), (before.clone(), at.clone(), steps), "{mode}: {p} changes nothing");
+        }
+        // The two the command takes still work: false (or left out) moves, true copies.
+        run(&mut e, "edit.move_clips", json!({"clips": [ids[0].0], "by": 3000, "copy": false}));
+        let moved = start(&e, ids[0]);
+        assert_ne!(moved, 0, "{mode}: false moves");
+        let n = clips(&e, t).len();
+        copied(&mut e, json!({"clips": [ids[0].0], "by": 9000, "copy": true}));
+        assert_eq!((start(&e, ids[0]), clips(&e, t).len()), (moved, n + 1), "{mode}: true copies");
+    }
+}
+
+#[test]
 fn a_slip_copy_with_automation_following_brings_its_points_like_a_paste() {
     for mode in ["slip", "grid", "spot"] {
         let (mut e, t, ids) = long(mode, &[(0, 1000, 0), (6000, 1000, 0)]);
