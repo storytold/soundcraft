@@ -13,8 +13,8 @@ fn session_with_clip() -> (Session, TrackId) {
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
         media_identity: None,
-        reference: Default::default(),
         original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: false,
     });
