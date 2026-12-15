@@ -3382,6 +3382,38 @@ fn alt_changed_in_the_same_input_as_the_release_decides_the_drop() {
 }
 
 #[test]
+fn a_move_alt_and_release_in_one_input_land_the_copy_on_the_track_released_over() {
+    let (mut h, a, _) = move_harness("slip");
+    h.state_mut().run("track.new", json!({"count": 1})).unwrap();
+    h.run_steps(2);
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let held = pos2(from.x + 230.0, row(&h, 1).center().y);
+    let released = pos2(held.x + 60.0, row(&h, 2).center().y);
+    let (held_track, released_track) = {
+        let rows = &h.state().edit_layout.rows;
+        (TrackId(rows[1].0), TrackId(rows[2].0))
+    };
+    hold_drag(&mut h, from, held);
+    let (ghost_track, held_start) = move_landing(&h, a);
+    assert_eq!(ghost_track, held_track, "the ghost is over the held track");
+    let before_held = h.state().engine.session().track(held_track).unwrap().clips().len();
+    // The harness feeds queued events one frame at a time, so play the release frame by hand.
+    let release = egui::Event::PointerButton { pos: released, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::ALT };
+    let events = vec![egui::Event::PointerMoved(released), egui::Event::ModifiersChanged(egui::Modifiers::ALT), release];
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let _ = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| drive_drag(app, ui.ctx()));
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).map(|(_, c)| c), Some(&old_a), "a copy: the original stays");
+    assert_eq!(s.track(held_track).unwrap().clips().len(), before_held, "nothing lands on the track the drag was held over");
+    let copies: Vec<&Clip> =
+        s.track(released_track).unwrap().clips().iter().filter(|c| c.source_offset() == old_a.source_offset() && c.length == old_a.length).collect();
+    assert_eq!(copies.len(), 1, "the copy lands on the track it was released over");
+    assert!(copies[0].start > held_start, "at the release time, past where the drag was held");
+}
+
+#[test]
 fn an_alt_drop_on_a_track_that_cannot_hold_the_clip_says_why() {
     let (mut h, a, _) = move_harness("slip");
     h.state_mut().run("track.new", json!({"kind": "instrument", "name": "Synth"})).unwrap();

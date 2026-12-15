@@ -16,6 +16,8 @@ pub struct ClipDrag {
     from: TrackId,
     to: TrackId,
     pub(super) plan: Arc<DragPlan>,
+    /// The document revision `plan` was built against.
+    plan_rev: u64,
     /// Alt (Option) is held: the drop leaves the clips and lands copies. Read every frame, so
     /// pressing or releasing it mid-drag switches, and what it is at the release decides.
     pub(super) copy: bool,
@@ -27,7 +29,7 @@ impl ClipDrag {
         let clips = if selected { s.edit.selected_clips.clone() } else { vec![clip] };
         let group_companions = !selected;
         let plan = drag_plan(ctx, s, revision, &clips, group_companions, (from, from), grab_at);
-        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan, copy: false }
+        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan, plan_rev: revision, copy: false }
     }
 }
 
@@ -58,6 +60,25 @@ pub(super) fn fade_curve_drag_value(fade: soundcraft_model::Fade, anchor: (f32, 
     fade.curvature_for_midpoint_gain(anchor.1 + (anchor.0 - y) / height.max(1.0))
 }
 
+/// The track row nearest `p`, held inside the timeline `tl`.
+fn track_under(rows: &[(u64, [f32; 4])], tl: Rect, p: Pos2) -> Option<TrackId> {
+    let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
+    let gap = |r: &[f32; 4]| (r[1] - inside.y).max(inside.y - r[3]).max(0.0);
+    rows.iter().min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1))).map(|(i, _)| TrackId(*i))
+}
+
+/// Points a clip drag at `to_track` and the time `at`, as a copy while Alt is held.
+fn steer_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: u64, to_track: Option<TrackId>, at: Samples) {
+    if let Some(t) = to_track {
+        drag.to = t;
+    }
+    drag.plan = drag_plan(ctx, s, revision, &drag.clips, drag.group_companions, (drag.from, drag.to), drag.grab_at);
+    drag.plan_rev = revision;
+    let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
+    drag.copy = alt;
+    drag.delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
+}
+
 /// Runs before anything is painted, against the last frame's layout.
 pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if app.gesture.is_none() || matches!(app.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
@@ -70,14 +91,20 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(p) = p {
             super::gain_line::drive(app, &s, tl, p, sample_at(&s, tl, p.x).max(0));
         }
-        // Alt pressed or let go in the same input as the release still decides the drop.
-        let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
-        if let Some(Gesture::MoveClips(drag)) = &mut app.gesture
-            && drag.copy != alt
-        {
-            drag.copy = alt;
-            if let Some(p) = p {
-                drag.delta = move_delta(&drag.plan, &s, drag.from, sample_at(&s, tl, p.x).max(0) - drag.grab_at, flip, alt);
+        // A move, or an Alt press or let-go, in the same input as the release still decides the
+        // drop: where it lands, on which track, and whether it copies. If the document changed
+        // since the last frame, the painted plan stands, so the drop commits what was shown or
+        // is cancelled, never rebuilt against clips the ghost didn't show.
+        if let (Some(Gesture::MoveClips(drag)), Some(p)) = (&mut app.gesture, p) {
+            let at = sample_at(&s, tl, p.x).max(0);
+            if drag.plan_rev == app.engine.revision {
+                steer_clips(drag, ctx, &s, app.engine.revision, track_under(&app.edit_layout.rows, tl, p), at);
+            } else {
+                let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
+                if drag.copy != alt {
+                    drag.copy = alt;
+                    drag.delta = move_delta(&drag.plan, &s, drag.from, at - drag.grab_at, flip, alt);
+                }
             }
         }
         finish_drag(app, &s, tl, p);
@@ -90,8 +117,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
     let rows = &app.edit_layout.rows;
-    let gap = |r: &[f32; 4]| (r[1] - inside.y).max(inside.y - r[3]).max(0.0);
-    let to_track = rows.iter().min_by(|a, b| gap(&a.1).total_cmp(&gap(&b.1))).map(|(i, _)| TrackId(*i));
+    let to_track = track_under(rows, tl, p);
     let mut invalid_fade = false;
     match &mut app.gesture {
         Some(Gesture::Select { track, tracks, .. }) => {
@@ -100,14 +126,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 *tracks = rows.get(a.min(b)..=a.max(b)).unwrap_or_default().iter().map(|(i, _)| TrackId(*i)).collect();
             }
         }
-        Some(Gesture::MoveClips(drag)) => {
-            if let Some(t2) = to_track {
-                drag.to = t2;
-            }
-            drag.plan = drag_plan(ctx, &s, app.engine.revision, &drag.clips, drag.group_companions, (drag.from, drag.to), drag.grab_at);
-            drag.copy = ctx.input(|i| i.modifiers.alt);
-            drag.delta = move_delta(&drag.plan, &s, drag.from, at - drag.grab_at, ctx.input(|i| i.modifiers.command), drag.copy);
-        }
+        Some(Gesture::MoveClips(drag)) => steer_clips(drag, ctx, &s, app.engine.revision, to_track, at),
         Some(Gesture::TrimStart { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, true, ctx.input(|i| i.modifiers.command)),
         Some(Gesture::TrimEnd { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, false, ctx.input(|i| i.modifiers.command)),
         Some(Gesture::MidiClip { to, .. }) => *to = at,
