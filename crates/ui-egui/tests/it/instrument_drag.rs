@@ -170,3 +170,38 @@ fn a_copied_instrument_wins_over_the_live_one_it_replaces() {
     app.capture_plugin_states();
     assert_eq!(stored(&app, bass), Some(a));
 }
+
+/// An instrument whose plugin isn't known on this system (a hosted one whose host isn't built
+/// here) can still be moved from its menu.
+#[test]
+fn an_unknown_instrument_still_has_move_to() {
+    let mut h = mix();
+    let keys = h.state().engine.session().track_by_name("Keys").unwrap().id;
+    h.state_mut().engine.session_mut().track_mut(keys).unwrap().instrument = Some(Insert::new("clap:org.soundcraft.test.not-installed"));
+    h.run_steps(2);
+    h.get_by_label("Instrument for Keys").click_secondary();
+    h.run_steps(2);
+    assert!(h.query_by_label("Move to").is_some() && h.query_by_label("Copy to").is_some());
+}
+
+/// Another button's release during a drag drops nothing: only the drag's own (primary) does.
+#[test]
+fn another_buttons_release_drops_nothing() {
+    let mut h = mix();
+    let (synth, bass) = (instrument(&h, "Keys"), instrument(&h, "Bass"));
+    let (from, to) = (instrument_slot(&h, "Keys"), instrument_slot(&h, "Bass"));
+    h.hover_at(from.center());
+    h.step();
+    h.drag_at(from.center());
+    h.step();
+    for k in 1..=4 {
+        h.hover_at(from.center().lerp(to.center(), k as f32 / 4.0));
+        h.step();
+    }
+    let button = |pressed| Event::PointerButton { pos: to.center(), button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    h.event(button(true));
+    h.step();
+    h.event(button(false));
+    h.step();
+    assert_eq!((instrument(&h, "Keys"), instrument(&h, "Bass")), (synth, bass), "nothing moves");
+}

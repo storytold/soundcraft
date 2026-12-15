@@ -1,7 +1,9 @@
 //! Dragging an instrument track's instrument onto another instrument track's instrument slot moves
 //! it there with its settings and plugin state (`mix.instrument_transfer`), replacing the
 //! instrument there, as one undo step; Alt (Option on macOS) held at the drop copies it instead.
-//! Escape cancels a drag. An instrument goes nowhere else, and the instrument slot takes nothing
+//! Escape cancels a drag, and so does a change under it (an Undo, another session opened): the
+//! drop then moves nothing. A drag takes the primary button only, and only its release drops.
+//! An instrument goes nowhere else, and the instrument slot takes nothing
 //! else: an instrument dropped on an insert slot, or an insert dropped on an instrument slot, is
 //! refused, changes nothing and says why in a notice under the slot. Without a pointer, the
 //! instrument's menu has the same moves (`Move to` and `Copy to`).
@@ -15,8 +17,11 @@ use egui::{Rect, Response, StrokeKind};
 pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rect, here: InstrumentDrag, used: bool) {
     let mods = ui.input(|i| i.modifiers);
     if used && !mods.command && !mods.shift {
-        resp.dnd_set_drag_payload(here);
-        if resp.dragged() {
+        if resp.drag_started_by(egui::PointerButton::Primary) {
+            resp.dnd_set_drag_payload(here);
+            app.drag_origin = Some((app.doc_epoch, picked_up(app, here)));
+        }
+        if resp.dragged_by(egui::PointerButton::Primary) {
             ui.ctx().set_cursor_icon(if mods.alt { egui::CursorIcon::Copy } else { egui::CursorIcon::Grabbing });
         }
     }
@@ -29,7 +34,9 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rec
     if let Some(from) = super::insert_drag::released::<InstrumentDrag>(resp)
         && *from != here
     {
-        if let Err(e) = drop_instrument(app, *from, here.track, mods.alt) {
+        let unchanged = app.drag_origin.take() == Some((app.doc_epoch, picked_up(app, *from)));
+        let done = if unchanged { drop_instrument(app, *from, here.track, mods.alt) } else { Err(super::insert_drag::changed_under_drag(app)) };
+        if let Err(e) = done {
             super::drop_notice::refuse(ui, at, super::drop_notice::reason(&e));
         }
         ui.ctx().request_repaint();
@@ -59,6 +66,12 @@ pub(super) fn refuse_on_insert_slot(app: &mut SoundApp, ui: &Ui, resp: &Response
     }
 }
 
+/// What the instrument slot of `from` holds, as it was when a drag picked it up.
+fn picked_up(app: &SoundApp, from: InstrumentDrag) -> String {
+    let ins = app.engine.session().track(from.track).and_then(|t| t.instrument.clone());
+    serde_json::to_string(&ins).unwrap_or_default()
+}
+
 fn notice_at(track: TrackId) -> egui::Id {
     egui::Id::unique(("instrument_slot", track.0))
 }
@@ -79,8 +92,11 @@ pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: Trac
     } else {
         crate::localized_format!("Moved {name} to {place}", name = name, place = place)
     };
+    // A kept window stays kept, and leaves the reusable one alone.
+    let kept = app.plugin_window_role((from.track, slot)) == Some(crate::plugin_windows::Role::Kept);
     if !copy && app.close_plugin_window((from.track, slot)) {
         app.pending_open = Some((to, slot));
+        app.pending_open_kept = kept;
     }
     Ok(())
 }
@@ -100,14 +116,18 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     for (label, copy) in [(crate::localization::text("Move to"), false), (crate::localization::text("Copy to"), true)] {
         ui.add_enabled_ui(any, |ui| {
             ui.menu_button(label, |ui| {
-                for (t, name) in targets(app.engine.session()) {
-                    if ui.button(name.as_str()).clicked() {
-                        if let Err(e) = drop_instrument(app, from, t, copy) {
-                            super::drop_notice::refuse(ui, notice_at(t), super::drop_notice::reason(&e));
+                super::scrolled_menu(ui, |ui| {
+                    for (t, name) in targets(app.engine.session()) {
+                        if ui.button(name.as_str()).clicked() {
+                            // The refusal shows under the instrument whose menu this is: the
+                            // instrument row of the track moved to may be scrolled out of view.
+                            if let Err(e) = drop_instrument(app, from, t, copy) {
+                                super::drop_notice::refuse(ui, notice_at(id), super::drop_notice::reason(&e));
+                            }
+                            ui.close();
                         }
-                        ui.close();
                     }
-                }
+                });
             });
         });
     }
