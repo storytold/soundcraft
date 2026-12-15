@@ -83,7 +83,7 @@ use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, 
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
-use midi::sync_sample;
+use midi::{sync_impulse, sync_sample};
 pub use offline::{
     MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_range, render_track_pre_fader, source_channels,
 };
@@ -386,6 +386,9 @@ impl MixEngine {
                         cx.retire(old);
                     }
                     _ => {}
+                }
+                if let (Some(slot), Some(i)) = (slot.as_mut(), ins) {
+                    sync_impulse(slot, i, s);
                 }
             }
             let want = t.instrument.as_ref();
