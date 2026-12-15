@@ -31,10 +31,18 @@ craft-docpath.workspace = true
 # Plugin thumbnails: read, scale and write the PNGs kept in the settings folder.
 image.workspace = true
 
+# Media Folders (`io::managed`) need a file system.
+[target.'cfg(any(unix, windows))'.dependencies]
+craft-media-catalog.workspace = true
+craft-media = { workspace = true, features = ["mxf"] }
+blake3 = "1"
+same-file.workspace = true
+
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
 [dev-dependencies]
+tempfile = "3"
 cfb.workspace = true
 proptest.workspace = true
 zip.workspace = true
