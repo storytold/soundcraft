@@ -190,15 +190,21 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui) {
         for (id, letter, name, active, color) in groups {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 17.0), Sense::click());
             resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::CheckBox, true, active, &name));
+            // The letter and the colour square are two marks side by side. The square is filled
+            // while the group is active and only outlined while it is not, so the state shows by
+            // shape as well as by the letter's brightness.
+            let swatch = Rect::from_center_size(pos2(r.min.x + 20.0, r.center().y), vec2(8.0, 8.0));
             if active {
-                ui.painter().rect_filled(Rect::from_min_size(pos2(r.min.x + 4.0, r.min.y + 2.0), vec2(14.0, 13.0)), 1.0, rgb(color));
+                ui.painter().rect_filled(swatch, 1.0, rgb(color));
+            } else {
+                ui.painter().rect_stroke(swatch, 1.0, Stroke::new(1.0, rgb(color)), egui::StrokeKind::Inside);
             }
             ui.painter().text(
-                pos2(r.min.x + 11.0, r.center().y),
+                pos2(r.min.x + 9.0, r.center().y),
                 Align2::CENTER_CENTER,
                 letter.to_string(),
                 bold(10.0),
-                if active { t.text_dark } else { t.text_dim },
+                if active { t.text } else { t.text_dim },
             );
             ui.painter().with_clip_rect(r).text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, &name, regular(11.5), t.text);
             if resp.clicked() {
