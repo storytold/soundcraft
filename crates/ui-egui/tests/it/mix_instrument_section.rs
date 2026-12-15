@@ -73,20 +73,19 @@ fn instrument_slot_is_named_by_the_plugin_it_shows() {
     assert!(name.starts_with(shown), "{name:?} starts with the shown {shown:?}");
 }
 
-/// A hosted instrument's slot opens its plugin on a click and its menu on a right-click; from the
+/// A used instrument slot opens its plugin window on a click and its menu on a right-click; from the
 /// keyboard, Shift+F10 or the Menu key opens that menu too, and Escape closes it with the slot
 /// focused again, so the keys work a second time.
 #[test]
-fn a_hosted_instrument_slot_opens_its_menu_from_the_keyboard() {
+fn an_instrument_slot_opens_its_menu_from_the_keyboard() {
     // The menu lists the built-in instruments under this entry.
     let search = "Built-in";
     for key in [(egui::Modifiers::SHIFT, egui::Key::F10), (egui::Modifiers::NONE, egui::Key::Menu)] {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"name": "Seq", "kind": "midi"})).unwrap();
         let seq = engine.session().tracks.iter().find(|t| t.name == "Seq").unwrap().id;
-        // A hosted plugin no scan has found: the app's floating windows would drop its plugin window
-        // as unresolved, so only the Mix window is drawn, and an opened window stays in the list.
-        engine.session_mut().track_mut(seq).unwrap().instrument = Some(soundcraft_model::Insert::new("clap:test.hosted"));
+        // A built-in instrument: a click opens its plugin window, so its menu is a right-click or a key away.
+        engine.execute("mix.instrument", &json!({"track": seq.0, "plugin": "sampler"})).unwrap();
         let mut app = SoundApp::new(engine, None, Services::default());
         app.run("window.mix", json!({})).unwrap();
         app.run("view.mix_section", json!({"section": "instruments"})).unwrap();
@@ -117,7 +116,7 @@ fn a_hosted_instrument_slot_opens_its_menu_from_the_keyboard() {
         h.get_by_label_contains("Instrument for Seq").click();
         h.run_steps(3);
         assert!(h.query_by_label(search).is_none(), "{key:?}: a click after the keyboard's menu doesn't open the menu");
-        assert_eq!(h.state().ui.plugin_windows.len(), 1, "{key:?}: a click after the keyboard's menu opens the plugin window");
+        assert_eq!(h.state().ui.plugin_windows.len(), 1, "{key:?}: a click after the keyboard's menu opens the plugin window: {}", h.state().ui.status);
         // And a right-click opens the menu at the pointer again.
         h.get_by_label_contains("Instrument for Seq").click_secondary();
         h.run_steps(3);
