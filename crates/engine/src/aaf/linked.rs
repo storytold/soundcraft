@@ -39,7 +39,10 @@ pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<S
         return Err(bad(format!("{}: not a mono MXF recording", media.name)));
     }
     let named = Path::new(&media.path);
-    let plain = named.is_absolute() && !named.components().any(|c| c == Component::ParentDir);
+    // A name on another computer or a device isn't looked up in the catalog (that would contact
+    // the host the AAF names): its file name is looked for in `media_dir` instead.
+    let plain =
+        named.is_absolute() && !named.components().any(|c| c == Component::ParentDir) && crate::file_access::refuse_network_and_device(named).is_ok();
     let path = if plain && engine.media_catalog.holds(named) {
         named.to_owned()
     } else {

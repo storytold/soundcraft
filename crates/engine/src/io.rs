@@ -1377,7 +1377,7 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
-    let mut media = LocalMedia { media_dir: Some(media_dir) };
+    let mut media = LocalMedia { media_dir: Some(media_dir), aaf_dir: Some(base.clone()) };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(file, 512 * 1024 * 1024), &mut bytes).map_err(|e| EngineError::Io(e.to_string()))?;
     let plan = match read_turnover(&bytes, &options, &mut media) {
@@ -1400,6 +1400,9 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
 pub struct LocalMedia {
     /// Canonical relink folder. `None` keeps the locator's own path.
     pub media_dir: Option<PathBuf>,
+    /// The folder of the AAF being read, as it was opened. A relative locator is joined onto it, so
+    /// one on that folder's share or volume names no other host and isn't refused for its prefix.
+    pub aaf_dir: Option<PathBuf>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1407,9 +1410,16 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
     fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
         use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
         // Text from the AAF file: one naming another computer or a device is refused from the
-        // text alone, before anything below looks it up.
-        crate::file_access::refuse_network_and_device(locator)
-            .map_err(|_| MediaError::Invalid(format!("Locator names a file on another computer or a device: {}", locator.display())))?;
+        // text alone, before anything below looks it up. On the AAF's own share (a relative
+        // locator joined onto an AAF on a mapped drive) it names no other host.
+        fn first(p: &Path) -> Option<std::path::Component<'_>> {
+            p.components().next().filter(|c| matches!(c, std::path::Component::Prefix(_)))
+        }
+        let on_the_aafs_own = self.aaf_dir.as_deref().and_then(first).is_some_and(|prefix| first(locator) == Some(prefix));
+        if !on_the_aafs_own {
+            crate::file_access::refuse_network_and_device(locator)
+                .map_err(|_| MediaError::Invalid(format!("Locator names a file on another computer or a device: {}", locator.display())))?;
+        }
         let (path, relinked_from) = match &self.media_dir {
             None => {
                 crate::file_access::check_read(locator).map_err(MediaError::Invalid)?;

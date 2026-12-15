@@ -682,26 +682,45 @@ fn through_a_share(dir: &std::path::Path) -> Option<PathBuf> {
     }
 }
 
-/// With the roots on a mapped drive, or on the person's own control channel, what preview hands
-/// back (plan source paths, the embedded preview token) opens again at import, for external WAVs
-/// and embedded audio alike.
+/// With the roots on a mapped drive, what preview hands back (plan source paths, the embedded
+/// preview token) opens again at import, for external WAVs and embedded audio alike. The control
+/// channel's local scope isn't played here: the stand-in for a mapped drive is a link to a share,
+/// which that scope refuses (a real drive letter isn't a link).
 #[cfg(windows)]
 #[test]
 fn a_plan_previewed_on_a_mapped_drive_imports() {
-    for (embedded, local) in [(false, false), (true, false), (false, true), (true, true)] {
+    for embedded in [false, true] {
         let f = MonoWavAaf::generate(1, embedded);
         let Some(mapped) = through_a_share(&f.dir) else { return };
-        let roots = if local { file_access::AutomationRoots::local() } else { file_access::AutomationRoots::new(&[&mapped], &[]).unwrap().unwrap() };
+        let roots = file_access::AutomationRoots::new(&[&mapped], &[]).unwrap();
         let params = json!({"path": mapped.join("Separate mono.aaf"), "media_dir": mapped});
-        let result = file_access::confine(Some(&roots), || {
+        let result = file_access::confine(roots.as_ref(), || {
             let mut e = Engine::default();
             let preview = e.execute("file.preview_aaf", &params)?;
             e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": mapped, "selected": [0, 1]}))?;
             Ok::<_, soundcraft_engine::EngineError>(e.session().tracks.len())
         });
         let _ = std::fs::remove_dir(&mapped);
-        assert_eq!(result.unwrap(), 2, "embedded: {embedded}, local: {local}");
+        assert_eq!(result.unwrap(), 2, "embedded: {embedded}");
     }
+}
+
+/// An AAF on a mapped drive opens at its real path, `\\?\UNC\…`, so its relative WAV locators
+/// are joined onto that share. They name no other host and are found in the media folder.
+#[cfg(windows)]
+#[test]
+fn relative_locators_of_an_aaf_on_a_mapped_drive_are_found() {
+    let f = AafFolder::new();
+    let Some(mapped) = through_a_share(&f.dir) else { return };
+    let roots = file_access::AutomationRoots::new(&[&mapped], &[]).unwrap();
+    let params = json!({"path": mapped.join("Montaje sintético.aaf"), "media_dir": mapped});
+    let preview = file_access::confine(roots.as_ref(), || Engine::default().execute("file.preview_aaf", &params));
+    let _ = std::fs::remove_dir(&mapped);
+    let preview = preview.unwrap();
+    let plan = &preview["plan"];
+    let warnings: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+    assert!(!warnings.iter().any(|w| w.starts_with("Missing media")), "{warnings:?}");
+    assert_eq!(plan["sources"].as_array().unwrap().len(), 2, "{warnings:?}");
 }
 
 #[test]
