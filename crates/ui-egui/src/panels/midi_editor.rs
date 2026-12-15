@@ -305,6 +305,12 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
+    // The insertion point is shared with the Edit window.
+    let cursor = s.tempo.samples_to_ticks_f(s.edit.selection.start, sr) - base_tick as f64;
+    if (0.0..=len_ticks as f64).contains(&cursor) {
+        let x = roll.min.x + cursor as f32 * px_per_tick;
+        ui.painter().with_clip_rect(roll).line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, t.insertion));
+    }
     // Notes.
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
     draw_notes(app, &painter, &g, base);
@@ -571,7 +577,29 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
                 );
                 app.midi.selected.clear();
             }
-            None => app.midi.selected.clear(),
+            None => {
+                app.midi.selected.clear();
+                let s = app.engine.session();
+                if let Some((_, clip)) = s.find_clip(cid) {
+                    let sr = s.sample_rate;
+                    let base = s.tempo.samples_to_ticks(clip.start, sr);
+                    let offset = ((p.x - roll.min.x) / px_per_tick).max(0.0) as f64;
+                    let tick = base.saturating_add(offset.floor() as i64);
+                    // Interpolate between ticks so Slip can place the cursor at sample precision.
+                    let left = s.tempo.tick_to_samples(tick, sr);
+                    let right = s.tempo.tick_to_samples(tick.saturating_add(1), sr);
+                    let at = left.saturating_add(((right - left) as f64 * offset.fract()).round() as i64);
+                    let snap = s.edit.edit_mode.is_grid() || s.edit.flag(soundcraft_engine::edit::SNAP_TO_GRID);
+                    let at = if snap { s.snap_to_grid(at) } else { at }.clamp(clip.start, clip.end().saturating_sub(1).max(clip.start));
+                    // Pin a track-selected target without changing the selected tracks or
+                    // recording an intermediate selection for Restore Last Selection.
+                    let mut clips: Vec<_> = s.edit.selected_clips.iter().map(|id| id.0).collect();
+                    if !s.edit.selected_clips.contains(&cid) {
+                        clips.push(cid.0);
+                    }
+                    let _ = app.run("edit.select", json!({"start": at, "clips": clips, "keep_clips": true}));
+                }
+            }
         }
     }
 }
