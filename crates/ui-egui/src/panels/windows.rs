@@ -622,11 +622,11 @@ fn playback_engine_window_id() -> egui::Id {
 }
 
 fn playback_engine_draft_id() -> egui::Id {
-    egui::Id::unique("playback_engine_audio_draft")
+    egui::Id::unique("audio_draft")
 }
 
 fn playback_engine_replaced_id() -> egui::Id {
-    egui::Id::unique("playback_engine_audio_draft_replaced")
+    egui::Id::unique("audio_draft_replaced")
 }
 
 fn playback_engine_title(section: crate::PlaybackEngineSection) -> &'static str {
@@ -685,10 +685,9 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
     let mut refresh = false;
     let mut apply = false;
     let systems = systems.unwrap_or_else(|| audio_systems(ctx, false));
-    let section_request = app.playback_engine_section_request.take();
-    let scroll_target = section_request.map(playback_engine_scroll_target);
     let title = playback_engine_title(app.playback_engine_section);
     scroll_win(ctx, &mut open, title, playback_engine_window_id(), vec2(460.0, 360.0), |ui| {
+        let scroll_target = app.playback_engine_section_request.take().map(playback_engine_scroll_target);
         let hardware_heading = ui.heading(crate::localization::text("Hardware"));
         if scroll_target == Some(crate::PlaybackEngineSection::Hardware) {
             ui.scroll_to_rect(hardware_heading.rect, Some(egui::Align::Min));
@@ -825,6 +824,7 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
     } else {
         // Closing discards unapplied edits and the device list (re-read on the next open).
         clear_replaced_edits_status(app);
+        app.playback_engine_section_request = None;
         ctx.data_mut(|d| {
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
@@ -1150,10 +1150,19 @@ mod playback_engine_menu_tests {
     fn harness() -> Harness<'static, SoundApp> {
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         let systems = Arc::new(Vec::<AudioSystem>::new());
-        Harness::builder()
+        let mut harness = Harness::builder()
             .with_context_setup(crate::framework::install_headless)
             .with_size(vec2(900.0, 320.0))
-            .build_ui_state(move |ui, app: &mut SoundApp| playback_engine_with_systems(app, &ui.ctx().clone(), Some(Arc::clone(&systems))), app)
+            .build_ui_state(move |ui, app: &mut SoundApp| playback_engine_with_systems(app, &ui.ctx().clone(), Some(Arc::clone(&systems))), app);
+        harness.ctx.global_style_mut(|style| style.animation_time = 0.0);
+        harness
+    }
+
+    fn set_playback_window_open(harness: &Harness<'_, SoundApp>, open: bool) {
+        let id = playback_engine_window_id().with("collapsing");
+        let mut state = egui::collapsing_header::CollapsingState::load_with_default_open(&harness.ctx, id, true);
+        state.set_open(open);
+        state.store(&harness.ctx);
     }
 
     fn section_rect(harness: &Harness<'_, SoundApp>, label: &str) -> egui::Rect {
@@ -1231,6 +1240,48 @@ mod playback_engine_menu_tests {
         assert_eq!(harness.state().playback_engine_section_request, None);
         assert!(visible_in_window(section_rect(&harness, "Hardware"), hardware_window));
         assert_eq!(harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())), Some((original, draft)));
+        assert!(harness.state().player.is_none());
+        assert!(!harness.state().engine.is_dirty());
+    }
+
+    #[test]
+    fn collapsed_window_keeps_section_request_until_expanded() {
+        let mut harness = harness();
+        let original = harness.state().ui.audio.clone();
+        let mut draft = original.clone();
+        draft.buffer_size = Some(1024);
+        harness.ctx.data_mut(|data| {
+            data.insert_temp(playback_engine_draft_id(), (original.clone(), draft.clone()));
+        });
+
+        let (window, _) = render_section(&mut harness, "Setup > Hardware...");
+        set_playback_window_open(&harness, false);
+        harness.run_steps(2);
+        let collapsed_window = harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())).unwrap();
+        assert!(
+            harness.get_by_role_and_label(Role::Window, "Hardware").rect().width() > 0.0,
+            "the same titled window remains available when collapsed"
+        );
+        assert_eq!(harness.get_all_by_role_and_label(Role::Label, "Hardware").count(), 0, "collapsed windows omit their body");
+
+        let path = "Setup > Playback Engine...";
+        let aliases = crate::menus::ui_aliases();
+        let command = crate::menus::command_for_path(path, &aliases).unwrap();
+        crate::menus::invoke_menu(harness.state_mut(), &command, path);
+        assert_eq!(harness.state().playback_engine_section_request, Some(crate::PlaybackEngineSection::PlaybackEngine));
+        harness.run_steps(2);
+        assert_eq!(harness.state().playback_engine_section_request, Some(crate::PlaybackEngineSection::PlaybackEngine));
+        assert!(harness.get_by_role_and_label(Role::Window, "Playback Engine").rect().width() > 0.0);
+        assert_eq!(harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())), Some(collapsed_window));
+        assert_eq!(harness.get_all_by_role_and_label(Role::Label, "Playback Engine").count(), 0, "the closed body did not consume the request");
+
+        set_playback_window_open(&harness, true);
+        harness.run_steps(3);
+        assert_eq!(harness.state().playback_engine_section_request, None);
+        assert!(visible_in_window(section_rect(&harness, "Playback Engine"), window));
+        assert_eq!(harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())), Some(window));
+        assert_eq!(harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())), Some((original.clone(), draft)));
+        assert_eq!(harness.state().ui.audio, original);
         assert!(harness.state().player.is_none());
         assert!(!harness.state().engine.is_dirty());
     }
