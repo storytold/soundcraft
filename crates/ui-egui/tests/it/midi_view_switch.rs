@@ -64,6 +64,9 @@ fn arrows_walk_the_switch_and_an_unavailable_view_is_refused() {
     let said: Vec<String> =
         h.query_all_by_role(Role::Label).filter(|n| n.accesskit_node().live() == Live::Polite).filter_map(|n| n.accesskit_node().label()).collect();
     assert!(said.iter().any(|w| w.contains("not available")), "the refusal is announced through a live region: {said:?}");
+    let values: Vec<String> =
+        h.query_all_by_role(Role::Label).filter(|n| n.accesskit_node().live() == Live::Polite).filter_map(|n| n.accesskit_node().value()).collect();
+    assert!(values.iter().any(|w| w.contains("not available")), "and as its value, which some screen readers speak: {values:?}");
     // The same refusal again is a new live node, so a screen reader speaks it again.
     let first = live_node(&h);
     press(&mut h, Key::Space);

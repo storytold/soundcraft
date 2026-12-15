@@ -319,6 +319,8 @@ fn live_region(app: &SoundApp, ui: &mut Ui, header: Rect) {
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(egui::accesskit::Role::Label);
         node.set_label(words.as_str());
+        // Some platforms speak a label node's value, not its name.
+        node.set_value(words.as_str());
         node.set_live(egui::accesskit::Live::Polite);
     });
 }
