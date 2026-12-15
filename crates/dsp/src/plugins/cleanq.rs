@@ -331,6 +331,8 @@ impl Plugin for CleanQ {
         self.channels = sane_channels(channels);
         self.sample_rate = f64::from(sane_sr(sample_rate));
         if self.processed {
+            // Reseed in the channel mode it will play in, so the first block decodes as it should.
+            self.dsp.set_mono(self.channels == 1);
             self.live();
             return;
         }
@@ -349,16 +351,22 @@ impl Plugin for CleanQ {
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let nc = self.channels.min(io.len());
-        if nc == 0 {
+        // An empty block plays nothing, so it must not count as the first one.
+        if nc == 0 || frames == 0 || io[..nc].iter().all(Vec::is_empty) {
             return;
         }
-        if self.processed {
+        let mono = nc == 1;
+        if self.processed && self.dsp.mono() != mono {
+            // Fewer channels than prepared for: decode the bands for them before this block.
+            self.dsp.set_mono(mono);
+            self.live();
+        } else if self.processed {
             self.push_params();
         } else {
             // The first block starts from the settings, not from the defaults gliding to them
             // after the first control tick: as a reset does on an insert that has played.
             self.processed = true;
-            self.dsp.set_mono(nc == 1);
+            self.dsp.set_mono(mono);
             self.live();
         }
         flush_non_finite(io, nc, frames);

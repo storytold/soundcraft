@@ -973,6 +973,11 @@ impl CleanQDsp {
     }
 
     /// One channel (`mono`) or two: a band placed on one side decodes anew when it changes.
+    /// Whether the bands are decoded for one channel (see [`CleanQDsp::set_mono`]).
+    pub fn mono(&self) -> bool {
+        self.mono
+    }
+
     pub fn set_mono(&mut self, mono: bool) {
         if mono != self.mono {
             self.mono = mono;
@@ -1299,7 +1304,8 @@ impl CleanQDsp {
                 let mut g = 0.0;
 
                 for b in &self.bands {
-                    if b.used && b.active {
+                    // On one channel the side signal is silent, so a Side band changes nothing.
+                    if b.used && b.active && !(self.mono && b.place == PLACE_SIDE) {
                         g += band_mag_db(b, w);
                     }
                 }

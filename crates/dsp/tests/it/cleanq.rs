@@ -254,6 +254,52 @@ fn a_new_insert_plays_its_settings_from_the_first_sample() {
     }
 }
 
+#[test]
+fn an_empty_block_is_not_the_first_one() {
+    let mut p = create("cleanq").unwrap();
+    p.prepare(SR, 512, 2);
+    p.process(&mut [vec![], vec![]], 0);
+    assert!(p.set_param("output_gain", 12.0));
+    let mut io = vec![vec![0.25; 64], vec![0.25; 64]];
+    p.process(&mut io, 64);
+    let first = db(io[0][0] / 0.25);
+    assert!(first > 11.0, "the first sample after an empty block is at {first} dB");
+}
+
+/// An insert that played in stereo and is prepared again for mono plays its first mono block as a
+/// fresh mono one does: a band placed Right acts on it from the first sample.
+#[test]
+fn a_played_insert_prepared_for_mono_decodes_its_bands_at_once() {
+    let bell = [("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 1000.0), ("b01_gain", 12.0), ("b01_q", 0.3), ("b01_place", 2.0)];
+    let mut impulse = vec![0.0f32; 64];
+    impulse[0] = 0.5;
+    let mut fresh = cleanq(&bell);
+    fresh.prepare(SR, 512, 1);
+    let mut want = vec![impulse.clone()];
+    fresh.process(&mut want, 64);
+    let mut played = cleanq(&bell);
+    let mut io = vec![tone(1000.0, 0.25, 512), tone(1000.0, 0.25, 512)];
+    run(played.as_mut(), &mut io, 256);
+    played.prepare(SR, 512, 1);
+    let mut got = vec![impulse];
+    played.process(&mut got, 64);
+    assert!((want[0][0] - 0.5).abs() > 0.01, "the band acts on the first sample: {}", want[0][0]);
+    assert!(want[0][..16].iter().zip(&got[0][..16]).all(|(a, b)| (a - b).abs() < 1e-4), "{:?} vs {:?}", &want[0][..16], &got[0][..16]);
+}
+
+/// On one channel the side signal is silent: Auto Gain does not compensate for a Side band.
+#[test]
+fn auto_gain_on_mono_ignores_side_bands() {
+    let shelf = [("b01_on", 2.0), ("b01_type", 2.0), ("b01_freq", 200.0), ("b01_gain", 24.0), ("b01_place", 4.0), ("auto_gain", 1.0)];
+    let mut p = cleanq(&shelf);
+    p.prepare(SR, 512, 1);
+    let src = tone(1000.0, 0.25, 48_000);
+    let mut io = vec![src.clone()];
+    run(p.as_mut(), &mut io, 256);
+    let g = db(rms(&io[0][24_000..]) / rms(&src[24_000..]));
+    assert!(g.abs() < 0.5, "a Side shelf moved a mono track by {g} dB");
+}
+
 /// On a mono track the one channel is both sides: a band placed Left or Right acts on it, and
 /// soloing it plays its region instead of silence.
 #[test]
