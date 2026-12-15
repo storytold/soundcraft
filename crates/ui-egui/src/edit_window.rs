@@ -126,6 +126,18 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     let height = (left.size().y + 8.0).max(22.0);
     egui::Panel::bottom("edit_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
         let r = ui.max_rect();
+        // Other controls announce their own messages. Avoid speaking them again in this live region.
+        #[cfg(any(unix, windows))]
+        if app.engine.media_catalog.enabled {
+            let status = ui.interact(r, ui.scope_id().with("media_scan_status"), egui::Sense::hover());
+            ui.ctx().accesskit_node_builder(status.id, |node| {
+                node.set_role(egui::accesskit::Role::Status);
+                if app.media.announcement == app.ui.status {
+                    node.set_label(app.media.announcement.clone());
+                }
+                node.set_live(egui::accesskit::Live::Polite);
+            });
+        }
         ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - left.size().y / 2.0), left, t.text_dim);
         ui.painter().galley(pos2(r.max.x - 10.0 - right.size().x, r.center().y - right.size().y / 2.0), right, t.text_dim);
     });
