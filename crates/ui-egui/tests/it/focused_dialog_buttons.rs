@@ -255,10 +255,11 @@ fn a_tempo_change_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_f
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
-    menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
+    // A dialog in SoundCraft's own window, which leaves the rulers behind it live.
+    assert!(app.dialogs.open_for_command(&app.engine, "markers.add"));
     run_frame(&ctx, &mut app, vec![]);
     let shapes = run_frame(&ctx, &mut app, vec![]);
-    assert_eq!(app.dialogs.open_name(), Some("session"));
+    assert_eq!(app.dialogs.open_name(), Some("new_memory_location"));
     let [left, ..] = app.edit_layout.timeline;
     let y = shapes
         .iter()
@@ -293,6 +294,23 @@ fn a_held_enter_does_not_press_the_default_button_until_it_is_pressed_again() {
 }
 
 #[test]
+fn an_enter_held_through_opening_session_setup_presses_nothing() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    run_frame(&ctx, &mut app, vec![]);
+    let before = app.engine.session().frame_rate;
+    menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
+    run_frame(&ctx, &mut app, vec![enter_key(false)]);
+    for _ in 0..3 {
+        run_frame(&ctx, &mut app, vec![enter_key(true)]);
+    }
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.dialogs.open_name(), Some("session"), "the held Enter's repeats press no OK and open nothing in its place");
+    assert_eq!(app.engine.session().frame_rate, before, "nothing was applied");
+}
+
+#[test]
 fn enter_on_a_focused_combo_box_opens_it_and_keeps_the_dialog_open() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
@@ -302,4 +320,28 @@ fn enter_on_a_focused_combo_box_opens_it_and_keeps_the_dialog_open() {
     enter_on_widget(&mut h, Role::ComboBox, "Timecode Rate");
     assert_eq!(h.state().dialogs.open_name(), Some("session"));
     assert!(h.query_by_label("47.952").is_some(), "the Timecode Rate list is open");
+}
+
+/// Only the Delete Track question ignores a held Enter on its focused OK (#1978). Every other dialog's OK, such as
+/// Group's, still answers a repeated Enter when it has the focus, as before.
+#[test]
+fn a_held_enter_still_presses_another_dialogs_focused_ok() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let groups = app.engine.session().groups.len();
+    app.run("edit.select", json!({"tracks": ["Kick"]})).unwrap();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = harness(app);
+    assert_eq!(h.state().dialogs.open_name(), Some("group"));
+    // Enter goes down on a checkbox, which leaves the dialog open, and stays held while the focus moves to OK.
+    h.get_by_role_and_label(Role::CheckBox, "Mix group").focus();
+    h.run_steps(2);
+    h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    assert_eq!(h.state().dialogs.open_name(), Some("group"), "Enter on a checkbox leaves the dialog open");
+    h.get_by_role_and_label(Role::Button, "OK").focus();
+    h.run_steps(2);
+    h.event(Event::Key { key: Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(h.state().dialogs.open_name(), None, "the repeated Enter pressed OK");
+    assert_eq!(h.state().engine.session().groups.len(), groups + 1);
 }

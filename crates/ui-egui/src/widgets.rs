@@ -230,26 +230,14 @@ pub fn icon_button(ui: &mut Ui, size: egui::Vec2, icon: &str, on: bool, tip: &st
     resp.on_hover_text(tip)
 }
 
-/// A compact close/delete button whose cross is painted, not typeset.
+/// A compact close/delete button: craft-ui's icon button with the shared close icon.
 ///
-/// U+2715 is missing from egui 0.37's bundled proportional face (and from the shared fallback set
-/// until the symbol font lands), so this control must not depend on a text glyph. `label` is both
-/// the accessible name and the tooltip.
-pub fn close_button(ui: &mut Ui, label: &str) -> Response {
-    let t = Tokens::current();
-    let label = crate::localization::text(label);
-    let size = Vec2::splat(ui.spacing().interact_size.y.max(14.0));
-    let style = IconButtonStyle {
-        normal: ButtonVisuals { fill: Color32::TRANSPARENT, stroke: Stroke::NONE, icon: t.text_dim },
-        hovered: ButtonVisuals { fill: t.button_hi, stroke: Stroke::new(1.0, t.button_border), icon: t.text },
-        pressed: Some(ButtonVisuals { fill: shade(t.button_hi, -0.1), stroke: Stroke::new(1.0, t.button_border), icon: t.text }),
-        selected: ButtonVisuals { fill: t.button, stroke: Stroke::new(1.0, t.button_border), icon: t.text },
-        corner_radius: CornerRadius::same(3),
-        focus_stroke: Stroke::new(1.0, t.accent),
-    };
-    IconButton::new(label, size, &style)
-        .show(ui, |ui, r, tint| icons::draw(ui.painter(), r.shrink(size.x * 0.28), "close", tint))
-        .on_hover_text(label)
+/// The cross is a drawn icon, not a typeset U+2715, which egui's bundled face lacks. `label` is the accessible name;
+/// craft-ui shows it as the tooltip of a button that paints no text. The translated label stays borrowed, so a long
+/// list of these allocates nothing per frame.
+pub fn close_button(ui: &mut Ui, label: &'static str) -> Response {
+    use craft_ui::contract::{Props as _, Show as _};
+    craft_ui::buttons::IconButton::new(craft_behavior::IconId::new("close")).label(crate::localization::text(label)).show(ui).response
 }
 
 /// Square text toggle used for S / M / I / record etc.
@@ -432,6 +420,40 @@ pub fn meter(ui: &Ui, r: Rect, level: f32, hold: f32, clip: bool) {
         let color = zones.iter().find(|z| held <= z.1).map_or(t.meter_red, |z| z.2);
         p.rect_filled(Rect::from_x_y_ranges(bar.x_range(), y(held) - 1.0..=y(held) + 1.0), 0.0, color);
     }
+}
+
+/// The clip light along the top of the meter (or row of meters) drawn in `r`, as a control: while it is lit, a click or
+/// the keyboard clears it. Returns true when a lit light was pressed. `name` names the meter for screen readers, which
+/// also hear whether the light is lit. An unlit light takes no clicks and no keyboard focus, except that a light which
+/// holds the focus keeps it: pressing it by keyboard turns it dark on the focused control rather than dropping the focus.
+pub fn clip_light(ui: &mut Ui, r: Rect, id: egui::Id, clip: bool, name: &str) -> bool {
+    // Taller than the 3-point light itself, so it is easy to hit.
+    let band = Rect::from_min_max(r.min, pos2(r.max.x, r.min.y + 6.0));
+    let live = clip || ui.memory(|m| m.has_focus(id));
+    let resp = ui.interact(band, id, if live { Sense::click() } else { Sense::hover() });
+    resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, live, clip, crate::localized_format!("{name} clip light", name = name)));
+    if resp.has_focus() {
+        focus_ring(ui.painter(), band);
+    }
+    let pressed = clip && resp.clicked();
+    if clip {
+        resp.on_hover_text(crate::localization::text("Clipped: click to clear the clip lights"));
+    }
+    pressed
+}
+
+/// The two tones of [`focus_ring`], outer then inner: one of them stands out from whatever the ring sits on (a panel,
+/// a dark meter body, a lit or dark clip light), and they stand out from each other, in both themes.
+pub(crate) fn focus_ring_colors(t: &Tokens) -> [Color32; 2] {
+    [t.text, t.window_bg]
+}
+
+/// A two-tone keyboard-focus outline drawn just outside `r`, for small controls whose surroundings change between
+/// light and dark (a clip light sits between a panel and a meter body).
+fn focus_ring(p: &Painter, r: Rect) {
+    let [outer, inner] = focus_ring_colors(&Tokens::current());
+    p.rect_stroke(r.expand(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Outside);
+    p.rect_stroke(r.expand(2.0), 0.0, Stroke::new(1.0, outer), StrokeKind::Outside);
 }
 
 /// The dB scale of a [`meter`] drawn in `r`, its numbers ending at `x`.
@@ -922,22 +944,59 @@ mod tests {
         (h, at)
     }
 
-    /// Close/delete controls are painted crosses with an accessible name, not a glyph that depends
-    /// on a font family covering U+2715.
+    /// A harness with the craft-ui runtime installed, as the app has it.
+    fn runtime<'a, S>(app: impl FnMut(&mut egui::Ui, &mut S) + 'a, state: S) -> Harness<'a, S> {
+        Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(app, state)
+    }
+
+    /// Close/delete controls are drawn crosses named by their action, not a glyph that depends on a font family
+    /// covering U+2715; a click runs the action once.
     #[test]
     fn a_close_button_is_a_named_clickable_icon() {
-        let mut h = Harness::new_ui_state(
-            |ui, clicked: &mut bool| {
+        let mut h = runtime(
+            |ui, clicks: &mut u32| {
                 if super::close_button(ui, "Delete marker").clicked() {
-                    *clicked = true;
+                    *clicks += 1;
                 }
             },
-            false,
+            0,
         );
         h.run();
+        assert!(h.query_by_label("close").is_none(), "the icon's own name is not what a screen reader hears");
         h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete marker").click();
         h.run();
-        assert!(*h.state(), "the painted close control dispatches its command");
+        assert_eq!(*h.state(), 1, "one click runs the action once");
+    }
+
+    /// Tab reaches each close button in turn, moving egui's focus, and Space or Enter runs the focused one only.
+    #[test]
+    fn close_buttons_work_from_the_keyboard() {
+        use egui_kittest::kittest::NodeT;
+        let mut h = runtime(
+            |ui, hit: &mut Vec<&'static str>| {
+                for name in ["Delete marker", "Delete note"] {
+                    if super::close_button(ui, name).clicked() {
+                        hit.push(name);
+                    }
+                }
+            },
+            Vec::new(),
+        );
+        h.run();
+        h.key_press(egui::Key::Tab);
+        h.run();
+        let marker = h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete marker");
+        assert!(marker.accesskit_node().is_focused());
+        assert!(!marker.accesskit_node().is_disabled(), "a screen reader hears the button as enabled");
+        h.key_press(egui::Key::Space);
+        h.run();
+        assert_eq!(*h.state(), ["Delete marker"], "Space runs the focused button only");
+        h.key_press(egui::Key::Tab);
+        h.run();
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "Delete note").accesskit_node().is_focused(), "Tab moves on");
+        h.key_press(egui::Key::Enter);
+        h.run();
+        assert_eq!(*h.state(), ["Delete marker", "Delete note"]);
     }
 
     /// The compact visible label of a selector is an abbreviation; the full meaning it shows on
@@ -1229,6 +1288,60 @@ mod selector_visual_regressions {
                         "text must leave room for the dropdown arrow"
                     );
                 }
+            }
+        }
+    }
+
+    /// A focused clip light shows a focus outline, lit or dark, so Tab and Enter leave a visible mark; an unfocused
+    /// one shows none. Each tone of the outline is 3:1 or better against the other, and at least one is 3:1 or better
+    /// against every surface around a clip light, in both themes.
+    #[test]
+    fn a_focused_clip_light_draws_a_focus_outline_that_stands_out() {
+        // The rendering below reads the process-wide palette, which the appearance tests switch.
+        let _palette = crate::theme::lock_test_palette();
+        fn lum(c: Color32) -> f64 {
+            let lin = |v: u8| {
+                let v = f64::from(v) / 255.0;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+        }
+        let contrast = |a: Color32, b: Color32| (lum(a).max(lum(b)) + 0.05) / (lum(a).min(lum(b)) + 0.05);
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            let [outer, inner] = focus_ring_colors(&t);
+            assert!(contrast(outer, inner) >= 3.0, "{name}: the outline's tones are too close");
+            for (what, surface) in [
+                ("panel", t.panel_bg),
+                ("window", t.window_bg),
+                ("strip", t.strip_bg),
+                ("toolbar", t.toolbar_bg),
+                ("meter", t.meter_bg),
+                ("lit light", t.meter_red),
+                ("dark light", t.meter_clip_off),
+            ] {
+                let best = contrast(outer, surface).max(contrast(inner, surface));
+                assert!(best >= 3.0, "{name}: the outline is {best:.2}:1 against the {what}");
+            }
+        }
+        let id = egui::Id::unique("clip-light-under-test");
+        for clip in [true, false] {
+            for focused in [true, false] {
+                let mut h = egui_kittest::Harness::builder().build_ui_state(
+                    |ui, ring: &mut Option<Color32>| {
+                        *ring = Some(focus_ring_colors(&Tokens::current())[0]);
+                        let r = Rect::from_min_size(pos2(20.0, 20.0), vec2(12.0, 60.0));
+                        clip_light(ui, r, id, clip, "Kick");
+                    },
+                    None,
+                );
+                if focused {
+                    h.ctx.memory_mut(|m| m.request_focus(id));
+                }
+                h.run_steps(2);
+                let outer = h.state().unwrap();
+                let drawn =
+                    h.output().shapes.iter().any(|c| matches!(&c.shape, egui::Shape::Rect(r) if r.stroke.color == outer && r.stroke.width > 0.0));
+                assert_eq!(drawn, focused, "lit: {clip}, focused: {focused}");
             }
         }
     }
