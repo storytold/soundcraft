@@ -74,7 +74,13 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    if crate::framework::widget_has_keyboard(ctx) || dialog_open(app) {
+    if dialog_open(app) {
+        return;
+    }
+    // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
+    // play, stop and record from there as from the session (#2007). Enter still presses a focused button.
+    let transport_only = crate::framework::widget_has_keyboard(ctx);
+    if transport_only && !crate::panels::plugin_window_has_keyboard(app, ctx) {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -97,7 +103,18 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     });
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
+    if transport_only {
+        // A Space chord that runs a command here is taken out of the input (with its auto-repeats), so the focused
+        // button doesn't also take it as a press. Any other Space chord, such as Alt+Space, stays the control's.
+        ctx.input_mut(|i| {
+            i.events
+                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if space_runs_a_command(*modifiers, mac)))
+        });
+    }
     for (key, physical, mods, repeat) in events {
+        if transport_only && key != Key::Space {
+            continue;
+        }
         if repeat {
             if let Some((id, params)) = repeating_command(key, mods, mac) {
                 let _ = app.run(id, params);
@@ -122,13 +139,36 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
             let _ = app.run(id, json!({}));
         }
         true
-    } else if let Some(c) = crate::menus::UI_COMMANDS.iter().find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
-    {
-        let _ = app.run(c.0, json!({}));
+    } else if let Some(id) = ui_command_for(key, mods, mac) {
+        let _ = app.run(id, json!({}));
         true
     } else {
         false
     }
+}
+
+fn ui_command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    crate::menus::UI_COMMANDS.iter().find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac))).map(|c| c.0)
+}
+
+/// The transport command [`fixed`] runs for a Space chord: Space plays or stops, Shift+Space plays at half speed and
+/// Cmd+Space records. Alt+Space without Cmd runs none of them.
+fn space_command(m: Modifiers) -> Option<&'static str> {
+    if m.command {
+        Some("transport.record")
+    } else if m.alt {
+        None
+    } else if m.shift {
+        Some("transport.half_speed")
+    } else {
+        Some("transport.toggle")
+    }
+}
+
+/// Whether a press of Space with these modifiers runs a command: the same match [`handle`] dispatches it by
+/// ([`fixed`], then the registry and UI shortcuts).
+fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
+    space_command(mods).is_some() || command_for(Key::Space, mods, mac).is_some() || ui_command_for(Key::Space, mods, mac).is_some()
 }
 
 /// The key a shortcut names for a Shift chord the layout reports by its shifted character. With
@@ -175,17 +215,14 @@ fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
 
 /// Keys with context-dependent meaning. Returns true when handled.
 fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
+    if key == Key::Space
+        && let Some(id) = space_command(m)
+    {
+        let _ = app.run(id, json!({}));
+        return true;
+    }
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::Space if !m.command && !m.alt => {
-            let id = if m.shift { "transport.half_speed" } else { "transport.toggle" };
-            let _ = app.run(id, json!({}));
-            true
-        }
-        Key::Space if m.command => {
-            let _ = app.run("transport.record", json!({}));
-            true
-        }
         Key::S if search_chord(m, mac) => {
             let _ = app.run("window.search", json!({}));
             true
@@ -194,8 +231,9 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             let _ = app.run("window.toggle_mix_edit", json!({}));
             true
         }
+        // The add-marker key opens the memory-location dialog; the location is added on its OK.
         Key::Enter if plain => {
-            let _ = app.run("markers.add", json!({}));
+            let _ = crate::menus::invoke_shortcut_dialog(app, "markers.add");
             true
         }
         // Pro Tools' Delete (Backspace on a Mac laptop) is Clear, as Edit › Clear (Cmd+B) is. In the
@@ -240,7 +278,8 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
             cycle_edit_mode(app);
             true
         }
-        Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 | Key::F10 if plain => {
+        // F10 is not a tool key: it is the menu bar's key on Windows and Linux (#2164). Pencil is Cmd+6.
+        Key::F5 | Key::F6 | Key::F7 | Key::F8 | Key::F9 if plain => {
             let _ = app.run("edit.tool", json!({"tool": tool_key(app, key)}));
             true
         }
@@ -375,7 +414,7 @@ fn edit_mode_key(app: &mut SoundApp, pressed: Key) {
     let _ = app.run("edit.mode", json!({"mode": mode, "snap_to_grid": snap}));
 }
 
-/// F5–F10 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
+/// F5–F9 choose the Edit tools; F7 with F6 or F8 held, in either order, chooses the Smart Tool.
 fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
     let ctx = app.docking_context.as_ref();
     let held = |k: Key| ctx.is_some_and(|c| c.input(|i| i.key_down(k)));
@@ -386,8 +425,17 @@ fn tool_key(app: &SoundApp, pressed: Key) -> &'static str {
         Key::F6 => "trim",
         Key::F7 => "selector",
         Key::F8 => "grabber",
-        Key::F9 => "scrubber",
-        _ => "pencil",
+        // F9.
+        _ => "scrubber",
+    }
+}
+
+/// The key shown after an Edit tool's name: its function key, or Cmd+6 for Pencil, which has none (F10 is the
+/// menu bar's, #2164).
+pub fn tool_shortcut(tool: soundcraft_model::Tool) -> Option<&'static str> {
+    match tool {
+        soundcraft_model::Tool::Pencil => Some("Cmd+6"),
+        _ => tool.fkey(),
     }
 }
 
