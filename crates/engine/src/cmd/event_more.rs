@@ -166,21 +166,32 @@ fn time_state(s: &Session) -> Value {
     })
 }
 
+/// The note values a length can be given as, longest first, with their ticks.
+const NOTE_VALUES: [(&str, i64); 10] = [
+    ("1/1", TICKS_PER_QUARTER * 4),
+    ("1/2", TICKS_PER_QUARTER * 2),
+    ("1/4", TICKS_PER_QUARTER),
+    ("1/4t", TICKS_PER_QUARTER * 2 / 3),
+    ("1/8", TICKS_PER_QUARTER / 2),
+    ("1/8t", TICKS_PER_QUARTER / 3),
+    ("1/16", TICKS_PER_QUARTER / 4),
+    ("1/16t", TICKS_PER_QUARTER / 6),
+    ("1/32", TICKS_PER_QUARTER / 8),
+    ("1/64", TICKS_PER_QUARTER / 16),
+];
+
 /// Ticks in a note value: '1/16', '1/8t', 'bar' and so on.
-fn note_value_ticks(s: &str) -> Option<i64> {
-    Some(match s.trim() {
-        "1/1" | "1" | "bar" => TICKS_PER_QUARTER * 4,
-        "1/2" => TICKS_PER_QUARTER * 2,
-        "1/4" => TICKS_PER_QUARTER,
-        "1/4t" => TICKS_PER_QUARTER * 2 / 3,
-        "1/8" => TICKS_PER_QUARTER / 2,
-        "1/8t" => TICKS_PER_QUARTER / 3,
-        "1/16" => TICKS_PER_QUARTER / 4,
-        "1/16t" => TICKS_PER_QUARTER / 6,
-        "1/32" => TICKS_PER_QUARTER / 8,
-        "1/64" => TICKS_PER_QUARTER / 16,
-        _ => return None,
-    })
+pub fn note_value_ticks(s: &str) -> Option<i64> {
+    let s = match s.trim() {
+        "1" | "bar" => "1/1",
+        s => s,
+    };
+    NOTE_VALUES.iter().find(|(name, _)| *name == s).map(|(_, ticks)| *ticks)
+}
+
+/// The note value that is exactly `ticks` long, as `note_value_ticks` reads it: "1/4" for 960.
+pub fn note_value_name(ticks: i64) -> Option<&'static str> {
+    NOTE_VALUES.iter().find(|(_, t)| *t == ticks).map(|(name, _)| *name)
 }
 
 /// Duration in ticks from a note-value string or a number of ticks.

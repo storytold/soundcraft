@@ -64,7 +64,7 @@ mod panic_probe {
 }
 
 pub use clip_more::is_looped;
-pub use event_more::select_split_preview;
+pub use event_more::{note_value_name, note_value_ticks, select_split_preview};
 pub use file::bounce_job;
 
 pub(crate) use edit::remember_selection;

@@ -1,4 +1,4 @@
-//! Select/Split Notes picks notes by velocity (and pitch or length) into the MIDI Editor's
+//! Select/Split Notes picks notes by velocity (and pitch or duration) into the MIDI Editor's
 //! selection, from the MIDI Operations window or the editor's Select… popup, which previews them;
 //! and the editor moves the selected notes to a new track.
 use egui::accesskit::Role;
@@ -106,8 +106,9 @@ fn the_editor_previews_the_notes_then_selects_them() {
     assert!(h.get_by_role_and_label(Role::Button, "Select…").is_focused(), "the focus is back on the button");
 }
 
-/// Escape closes the popup and keeps the selection. The focus goes back to the button if the
-/// keyboard opened the popup, and nowhere if the mouse did, so Space stays with the transport.
+/// Escape closes the popup and keeps the selection. Opened from the keyboard, the popup takes the
+/// focus and Escape gives it back to the button; opened with the mouse, the focus goes nowhere, so
+/// Space stays with the transport.
 #[test]
 fn escape_discards_the_preview() {
     for keyboard in [true, false] {
@@ -122,6 +123,8 @@ fn escape_discards_the_preview() {
             button.click();
         }
         h.run_steps(3);
+        let focused = h.get_by_role_and_label(Role::CheckBox, "Pitch").is_focused();
+        assert_eq!(focused, keyboard, "keyboard {keyboard}: opening moved the focus into the popup");
         h.state_mut().ops.split_velocity = (1, 127);
         h.run_steps(2);
         assert!(h.query_by_label("Matching notes: 4 of 4.").is_some(), "keyboard {keyboard}: the popup is open");
@@ -161,4 +164,45 @@ fn the_window_drops_the_editors_selection_only_when_it_changes_that_clip() {
     h.run_steps(3);
     assert_eq!(notes(&mut h, clip).len(), 2, "the soft notes were deleted");
     assert!(h.state().midi.selected.is_empty(), "the selection still points into the changed clip");
+}
+
+/// With no criterion on, every note would match: the popup previews none, says why, and its
+/// actions are off, so Delete can't empty the clip.
+#[test]
+fn with_no_criterion_on_the_popup_picks_nothing() {
+    let (mut h, clip) = harness();
+    let before = notes(&mut h, clip);
+    h.get_by_role_and_label(Role::Button, "Select…").click();
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::CheckBox, "Velocity").click();
+    h.run_steps(3);
+    assert!(!h.state().ops.split_by_velocity, "the last criterion is off");
+    let why = h.get_by_label_contains("Turn on Pitch, Velocity or Duration");
+    assert_eq!(why.accesskit_node().live(), egui::accesskit::Live::Polite, "the reason is announced");
+    assert!(h.query_by_label_contains("Matching notes").is_none(), "no count of every note");
+    let delete = h.get_by_role_and_label(Role::Button, "Delete");
+    assert!(delete.accesskit_node().is_disabled(), "Delete is off");
+    delete.click();
+    h.run_steps(3);
+    assert_eq!(notes(&mut h, clip), before, "no note was deleted");
+}
+
+/// A Duration field shows the note value its ticks make, and takes one typed in, as the command
+/// does.
+#[test]
+fn a_duration_can_be_typed_as_a_note_value() {
+    let (mut h, _) = harness();
+    h.state_mut().ops.split_by_length = true;
+    soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "event.select_split_notes", "Event > MIDI Operations > Select/Split Notes...");
+    h.run_steps(3);
+    h.get_by_label("Duration to").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.get_by_label("Duration to").type_text("1/8t");
+    h.key_press(Key::Enter);
+    h.run_steps(3);
+    let to = h.state().ops.split_length.1;
+    assert_eq!(Some(to), soundcraft_engine::cmd::note_value_ticks("1/8t"), "the typed note value set the bound");
+    let shown = h.get_by_label("Duration to").accesskit_node().value().unwrap_or_default();
+    assert!(shown.contains(&to.to_string()) && shown.contains("(1/8t)"), "the field shows both: {shown}");
 }

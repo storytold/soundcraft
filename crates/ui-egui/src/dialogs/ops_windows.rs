@@ -37,7 +37,7 @@ pub struct OpsState {
     pub rtp_loaded: Option<RtpValues>,
     pub identify_bars: u32,
     /// Select/Split Notes: which criteria are on, and each one's inclusive range (pitch,
-    /// velocity, length in ticks).
+    /// velocity, duration in ticks).
     pub split_by_pitch: bool,
     pub split_pitch: (i64, i64),
     pub split_by_velocity: bool,
@@ -80,7 +80,7 @@ impl Default for OpsState {
             split_by_velocity: true,
             split_velocity: (100, 127),
             split_by_length: false,
-            split_length: (0, TICKS_PER_QUARTER / 4),
+            split_length: (0, TICKS_PER_QUARTER),
             split_result: String::new(),
         }
     }
@@ -357,18 +357,41 @@ fn pitch_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
         .custom_parser(|t| t.split_whitespace().next()?.parse().ok())
 }
 
+/// A duration field: the ticks, and the note value they make exactly ("960 ticks (1/4)"). Typing
+/// ticks or a note value ("1/16", "1/8t") works too: what `event.select_split_notes` reads.
+fn duration_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    let ticks = crate::localization::text("ticks");
+    d.range(0..=TICKS_PER_QUARTER * 64)
+        .custom_formatter(move |v, _| {
+            let t = v.round() as i64;
+            match soundcraft_engine::cmd::note_value_name(t) {
+                Some(value) => format!("{t} {ticks} ({value})"),
+                None => format!("{t} {ticks}"),
+            }
+        })
+        .custom_parser(|t| {
+            let first = t.split_whitespace().next()?;
+            first.parse().ok().or_else(|| soundcraft_engine::cmd::note_value_ticks(first).map(|t| t as f64))
+        })
+}
+
 /// The Select/Split Notes criteria, shared by the MIDI Operations window and the MIDI Editor's
-/// Select… popup: pitch, velocity and length ranges, each turned on by its checkbox. Returns the
+/// Select… popup: pitch, velocity and duration ranges, each turned on by its checkbox. Returns the
 /// first checkbox, so a caller can move the focus into the form.
 pub(crate) fn select_split_controls(ui: &mut egui::Ui, o: &mut OpsState) -> egui::Response {
     let first = criterion(ui, &mut o.split_by_pitch, ["Pitch", "Pitch from", "Pitch to"], &mut o.split_pitch, pitch_field);
     criterion(ui, &mut o.split_by_velocity, ["Velocity", "Velocity from", "Velocity to"], &mut o.split_velocity, |d| d.range(1..=127));
-    let ticks = format!(" {}", crate::localization::text("ticks"));
-    criterion(ui, &mut o.split_by_length, ["Length", "Length from", "Length to"], &mut o.split_length, |d| {
-        d.range(0..=TICKS_PER_QUARTER * 64).suffix(ticks.as_str())
-    });
-    ui.label(egui::RichText::new(crate::localization::text("A quarter note is 960 ticks; a sixteenth is 240.")).small());
+    criterion(ui, &mut o.split_by_length, ["Duration", "Duration from", "Duration to"], &mut o.split_length, duration_field);
+    let hint = crate::localization::text("Type a duration in ticks or as a note value, such as 1/16 or 1/8t.");
+    ui.label(egui::RichText::new(hint).small());
     first
+}
+
+/// Why the Select/Split Notes actions can't run as the form stands: with no criterion on, every
+/// note would match, and Delete or Move would take the whole clip.
+pub(crate) fn select_split_refusal(o: &OpsState) -> Option<String> {
+    let any = o.split_by_pitch || o.split_by_velocity || o.split_by_length;
+    (!any).then(|| crate::localization::text("Turn on Pitch, Velocity or Duration to pick notes.").to_owned())
 }
 
 /// The Select/Split Notes action buttons: Select, Delete, Move to New Track and Copy to New Track.
@@ -404,7 +427,13 @@ pub(crate) fn run_select_split(app: &mut SoundApp, action: &str, target: Option<
 fn select_split(app: &mut SoundApp, ui: &mut egui::Ui) {
     select_split_controls(ui, &mut app.ops);
     ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
-    if let Some(act) = select_split_actions(ui, None) {
+    let refused = select_split_refusal(&app.ops);
+    if let Some(why) = &refused {
+        // The actions grey out away from the checkbox that did it: say why.
+        let said = ui.label(egui::RichText::new(why).small());
+        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+    }
+    if let Some(act) = select_split_actions(ui, refused.as_deref()) {
         let (Ok(said) | Err(said)) = run_select_split(app, act, None);
         app.ops.split_result = said;
     }

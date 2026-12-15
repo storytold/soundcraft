@@ -22,8 +22,9 @@ pub struct MidiEditorState {
     /// A selection made for a clip the editor hasn't shown yet: applied when it shows that clip.
     pub pending: Option<(ClipId, Vec<usize>)>,
     /// Whether the Select… popup was opened from the keyboard or by an assistive technology, so
-    /// closing it gives its button the focus back. Opened with the mouse, the focus goes nowhere,
-    /// even if the button had it, and Space stays with the transport.
+    /// opening it moves the focus into it and closing it gives its button the focus back. Opened
+    /// with the mouse, the focus goes nowhere, even if the button had it, and Space stays with the
+    /// transport.
     pub select_refocus: bool,
 }
 
@@ -379,12 +380,13 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
 /// The Select… popup under its toolbar button: the Select/Split Notes form for this clip, with
 /// Select, Delete, Move to New Track and Copy to New Track. While it is open it says how many
 /// notes match and returns them as a live preview, found by the command's own code without running
-/// it. Opening it puts the focus on its first checkbox. An action that succeeds, or Escape (which
-/// discards the preview), closes it and gives the focus back to the button if the keyboard or an
-/// assistive technology opened the popup; opened with the mouse, no widget keeps the focus, so
-/// Space plays rather than reopening it.
+/// it; with no criterion on it previews nothing and its actions are off. Opened from the keyboard
+/// or by an assistive technology, it puts the focus on its first checkbox, and an action that
+/// succeeds, or Escape (which discards the preview), closes it and gives the focus back to the
+/// button. Opened with the mouse, no widget takes the focus, so Space plays rather than ticking a
+/// box or reopening the popup.
 fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Option<Vec<usize>> {
-    use crate::dialogs::ops_windows::{run_select_split, select_split_actions, select_split_controls, select_split_params};
+    use crate::dialogs::ops_windows::{run_select_split, select_split_actions, select_split_controls, select_split_params, select_split_refusal};
     use craft_ui::runtime::access::{Politeness, announce};
     let ctx = button.ctx.clone();
     let popup = egui::Popup::default_response_id(button);
@@ -401,7 +403,7 @@ fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Opt
         .show(|ui| {
             ui.set_min_width(300.0);
             let first = select_split_controls(ui, &mut app.ops);
-            if opening {
+            if opening && app.midi.select_refocus {
                 first.request_focus();
             }
             let session = app.engine.session();
@@ -409,17 +411,18 @@ fn select_popup(app: &mut SoundApp, button: &egui::Response, cid: ClipId) -> Opt
                 Some(ClipContent::Midi { sequence }) => sequence.notes.len(),
                 _ => 0,
             };
-            let preview = soundcraft_engine::cmd::select_split_preview(session, cid, &select_split_params(&app.ops, "select"));
+            let preview = match select_split_refusal(&app.ops) {
+                Some(why) => Err(why),
+                None => soundcraft_engine::cmd::select_split_preview(session, cid, &select_split_params(&app.ops, "select"))
+                    .map_err(|e| crate::localization::error_text(&e.to_string())),
+            };
             // A refusal is said, not shown as no match, and keeps the actions from running.
             let (said, disabled) = match &preview {
                 Ok(picked) => {
                     let count = crate::localized_format!("Matching notes: {count} of {total}.", count = picked.len(), total = total);
                     (count, picked.is_empty().then(|| crate::localization::text("No notes match.").to_owned()))
                 }
-                Err(e) => {
-                    let why = crate::localization::error_text(&e.to_string());
-                    (why.clone(), Some(why))
-                }
+                Err(why) => (why.clone(), Some(why.clone())),
             };
             // The preview changes in the roll, away from the focus: say how many it picks.
             let said = ui.label(said);
