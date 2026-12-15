@@ -33,6 +33,7 @@ mod menu_search;
 mod midi_double_click;
 mod midi_editor_keys;
 mod midi_front_visibility;
+mod midi_header_menus;
 mod midi_inputs;
 mod midi_panel;
 mod midi_quantize;

@@ -24,6 +24,9 @@ pub struct MidiEditorState {
     pub announcement: Option<String>,
     /// An Erase drag in progress: the notes it has crossed, deleted together when it ends.
     pub erasing: Option<EraseDrag>,
+    /// The header toolbar's width last frame, so it can be laid out left to right yet end at the
+    /// header's right edge.
+    pub toolbar_width: f32,
 }
 
 impl MidiEditorState {
@@ -227,7 +230,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
     let grid_ticks = grid_ticks_of(app);
-    let toolbar_left = midi_toolbar(app, ui, header, cid, grid_ticks);
+    let toolbar_left = midi_toolbar(app, ui, header, info_x, cid, grid_ticks);
     let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
     let hint = match MidiEditorTool::current(app.engine.session()) {
         MidiEditorTool::Erase => crate::localized_format!(
@@ -448,30 +451,142 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations. Returns its left edge.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) -> f32 {
-    // Header toolbar: whole-clip MIDI operations.
-    let bar = Rect::from_min_max(pos2(header.max.x - 330.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
-    let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
+/// The header's right side, left to right: the Actions menu, the Grid menu, the velocity buttons,
+/// and Quantize with its options. Every item runs a registered command on the edited clip; settings
+/// the engine doesn't keep yet (note colour, snap, note length, the time ruler, audition, follow)
+/// have no item. It is laid out left to right, so Tab follows what the eye reads, and right-aligned
+/// with last frame's width, but never left of `min_left`: in an editor too narrow for it, its right
+/// end is cut off rather than drawn over the tools. Returns its left edge.
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, cid: ClipId, grid_ticks: i64) -> f32 {
+    let right = header.max.x - 6.0;
+    // Before the first frame has measured it, a width that fits the English labels.
+    let width = if app.midi.toolbar_width > 0.0 { app.midi.toolbar_width } else { 420.0 };
+    let bar = Rect::from_min_max(pos2((right - width).max(min_left), header.min.y + 1.0), pos2(right, header.max.y - 1.0));
+    let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    tb.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     tb.spacing_mut().item_spacing.x = 4.0;
-    let mut op: Option<(&str, serde_json::Value)> = None;
-    if tb.small_button(crate::localization::text("Legato")).clicked() {
-        op = Some(("event.change_duration", json!({"legato": 0})));
+    // The label is announced with the result, so it is kept translated.
+    let mut op: Option<(&str, &str, serde_json::Value)> = None;
+    let quantize = |strength: u8, swing: u8| json!({"grid": grid_ticks, "strength": strength, "swing": swing});
+    tb.menu_button(crate::localization::text("Actions"), |ui| {
+        let items = [
+            (crate::localization::text("Legato"), "event.change_duration", json!({"legato": 0})),
+            (crate::localization::text("Transpose up a semitone"), "event.transpose", json!({"semitones": 1})),
+            (crate::localization::text("Transpose down a semitone"), "event.transpose", json!({"semitones": -1})),
+            (crate::localization::text("Transpose up an octave"), "event.transpose", json!({"semitones": 12})),
+            (crate::localization::text("Transpose down an octave"), "event.transpose", json!({"semitones": -12})),
+            (crate::localization::text("Remove Duplicate Notes"), "event.remove_duplicate_notes", json!({})),
+        ];
+        for (label, id, params) in items {
+            if ui.button(label).clicked() {
+                op = Some((label, id, params));
+            }
+        }
+    });
+    grid_menu(app, &mut tb);
+    let vel_down = crate::localization::text("Vel −10");
+    if tb.small_button(vel_down).clicked() {
+        op = Some((vel_down, "event.change_velocity", json!({"add": -10})));
     }
-    if tb.small_button(crate::localization::text("Vel −10")).clicked() {
-        op = Some(("event.change_velocity", json!({"add": -10})));
+    let vel_up = crate::localization::text("Vel +10");
+    if tb.small_button(vel_up).clicked() {
+        op = Some((vel_up, "event.change_velocity", json!({"add": 10})));
     }
-    if tb.small_button(crate::localization::text("Vel +10")).clicked() {
-        op = Some(("event.change_velocity", json!({"add": 10})));
+    let plain = crate::localization::text("Quantize");
+    if tb.small_button(plain).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
+        op = Some((plain, "event.quantize", quantize(100, 0)));
     }
-    if tb.small_button(crate::localization::text("Quantize")).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
-        op = Some(("event.quantize", json!({"grid": grid_ticks, "strength": 100})));
+    let mut picked: Option<(String, serde_json::Value)> = None;
+    tb.menu_button(crate::localization::text("Quantize options"), |ui| {
+        for strength in [100u8, 75, 50, 25] {
+            let label = crate::localized_format!("Quantize at {strength}% strength", strength = strength);
+            if ui.button(&label).clicked() {
+                picked = Some((label, quantize(strength, 0)));
+            }
+        }
+        ui.separator();
+        for swing in [25u8, 50, 75] {
+            let label = crate::localized_format!("Quantize with {swing}% swing", swing = swing);
+            if ui.button(&label).clicked() {
+                picked = Some((label, quantize(100, swing)));
+            }
+        }
+    });
+    let used = tb.min_rect().width();
+    if (used - width).abs() > 0.5 {
+        app.midi.toolbar_width = used;
+        ui.ctx().request_repaint();
     }
-    if let Some((id, mut p)) = op {
+    let run = op.map(|(label, id, p)| (label.to_string(), id, p)).or(picked.map(|(label, p)| (label, "event.quantize", p)));
+    if let Some((label, id, mut p)) = run {
         p["clips"] = json!([cid.0]);
-        let _ = app.run(id, p);
+        match app.run(id, p) {
+            Ok(_) => {
+                // These reorder or remove notes, so the selected indices would name other notes.
+                app.midi.selected.clear();
+                announce(app, crate::localized_format!("Done: {action}", action = label));
+            }
+            Err(e) => announce(app, e),
+        }
     }
-    tb.min_rect().min.x
+    bar.min.x
+}
+
+/// The Grid menu: the session's grid, which the editor snaps to, as note values with triplet and
+/// dotted. It runs `view.grid`, so the Edit window's grid changes with it. Its name carries the
+/// grid in use, so a screen reader hears the value without opening it. When the session's grid is
+/// not a note value (timecode, say) the editor snaps to sixteenths, and the menu says so.
+fn grid_menu(app: &mut SoundApp, ui: &mut Ui) {
+    use crate::toolbar::{note_value_id, note_value_name};
+    use soundcraft_time::{GridValue, NoteValue};
+    let current = match app.engine.session().edit.grid {
+        GridValue::Note { value, dotted, triplet } => Some((value, dotted, triplet)),
+        _ => None,
+    };
+    let (value, dotted, triplet) = current.unwrap_or((NoteValue::Sixteenth, false, false));
+    let name = note_value_name(value);
+    let shown = if triplet {
+        crate::localized_format!("{value}, triplet", value = name)
+    } else if dotted {
+        crate::localized_format!("{value}, dotted", value = name)
+    } else {
+        name.to_string()
+    };
+    let id = |v: NoteValue, dotted: bool, triplet: bool| {
+        format!(
+            "{}{}",
+            note_value_id(v),
+            if triplet {
+                "t"
+            } else if dotted {
+                "."
+            } else {
+                ""
+            }
+        )
+    };
+    let mut pick: Option<String> = None;
+    let resp = ui.menu_button(crate::localized_format!("Grid: {value}", value = shown), |ui| {
+        for v in NoteValue::ALL {
+            let on = current.is_some_and(|(c, _, _)| c == v);
+            if ui.radio(on, note_value_name(v)).clicked() {
+                pick = Some(id(v, dotted, triplet));
+            }
+        }
+        ui.separator();
+        if ui.checkbox(&mut triplet.clone(), crate::localization::text("Triplet")).clicked() {
+            pick = Some(id(value, false, !triplet));
+        }
+        if ui.checkbox(&mut dotted.clone(), crate::localization::text("Dotted")).clicked() {
+            pick = Some(id(value, !dotted, false));
+        }
+    });
+    if current.is_none() {
+        resp.response.on_hover_text(crate::localization::text("The session's grid is not a note value; the editor snaps to 1/16 notes"));
+    }
+    if let Some(value) = pick {
+        let _ = app.run("view.grid", json!({"value": value}));
+    }
 }
 
 /// Background rows, piano keys and the grid.
