@@ -365,6 +365,13 @@ fn drag_plan(
     {
         return plan;
     }
+    let plan = Arc::new(build_plan(s, clips, group_companions, (from, to), grab_at));
+    ctx.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&plan))));
+    plan
+}
+
+/// The plan of a clip drag on `s` as it is now (see [`drag_plan`], which keeps it per frame).
+fn build_plan(s: &Session, clips: &[ClipId], group_companions: bool, (from, to): (TrackId, TrackId), grab_at: Samples) -> DragPlan {
     let clips = horizontal_move_clips(s, clips, group_companions, from, to);
     let clips = clips.as_ref();
     let dest = if to == from { Some(Vec::new()) } else { ops::destinations(s, clips, from, to) };
@@ -382,9 +389,7 @@ fn drag_plan(
     let mine: Vec<&Clip> = s.track(from).map(|t| t.clips().iter().filter(movable).collect()).unwrap_or_default();
     let grabbed = mine.iter().rev().find(|c| c.range().contains(grab_at)).or_else(|| mine.iter().min_by_key(|c| c.start)).map(|c| (*c).clone());
     let floor = (s.edit.edit_mode != EditMode::Shuffle).then(|| moving.iter().map(|clip| clip.start).min()).flatten();
-    let plan = Arc::new(DragPlan { dest, groups, copy_groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, floor, moving_ids, grabbed });
-    ctx.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&plan))));
-    plan
+    DragPlan { dest, groups, copy_groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, floor, moving_ids, grabbed }
 }
 
 impl DragPlan {
@@ -482,19 +487,28 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
     // Group membership does not matter here: the ghost already showed the resolved IDs.
     let Some(dest) = &plan.dest else {
         // A track the clips can't land on: say so, as the command would.
-        app.ui.status = crate::localization::text("The clips can't land there: past the last track, or on a track that can't hold them.").into();
-        app.ui.announcement.clone_from(&app.ui.status);
+        refuse_drop(app, "The clips can't land there: past the last track, or on a track that can't hold them.");
         return;
     };
     let ids = plan.clips.iter().copied().collect();
     if plan.mode != s.edit.edit_mode
         || !movable_clips(s, &ids).eq(plan.moving.iter().copied())
         || (from != to && ops::destinations(s, &plan.clips, from, to).as_ref() != Some(dest))
+        // The clips around the landing may have changed too (a Shuffle slot moves with them):
+        // the drop has to land where the ghost was drawn, or not at all.
+        || move_landings(plan, delta, drag.copy) != move_landings(&build_plan(s, &plan.clips, false, (from, to), drag.grab_at), delta, drag.copy)
     {
+        refuse_drop(app, "The drop was cancelled: the clips changed while you dragged them.");
         return;
     }
     let spot = Spot::clips(s, grabbed_first(s, &plan.clips, from), (to != from).then_some(to), delta).map(|spot| spot.copying(drag.copy));
     spot_or_run(app, spot);
+}
+
+/// Ends a clip drop that makes no edit, saying why on the status line and to screen readers.
+fn refuse_drop(app: &mut SoundApp, why: &str) {
+    app.ui.status = crate::localization::text(why).into();
+    app.ui.announcement.clone_from(&app.ui.status);
 }
 
 fn trim_clip(app: &mut SoundApp, clip: ClipId, to: Samples, start: bool) {

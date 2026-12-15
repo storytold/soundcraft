@@ -812,6 +812,9 @@ fn grouped_grabber_cancels_the_whole_preview_if_a_companion_locks_before_release
     assert!(h.state().gesture.is_none());
     assert_eq!(clip_starts(&h, clips), baseline);
     assert_eq!(h.state().engine.undo_history().len(), history, "no partial Move Clips step");
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("cancelled"), "the status says the drop was cancelled ({status})");
+    assert!(announced(&h, &status), "and the live region speaks it");
 }
 
 #[test]
@@ -3411,6 +3414,31 @@ fn a_move_alt_and_release_in_one_input_land_the_copy_on_the_track_released_over(
         s.track(released_track).unwrap().clips().iter().filter(|c| c.source_offset() == old_a.source_offset() && c.length == old_a.length).collect();
     assert_eq!(copies.len(), 1, "the copy lands on the track it was released over");
     assert!(copies[0].start > held_start, "at the release time, past where the drag was held");
+}
+
+#[test]
+fn a_shuffle_copy_whose_slot_moved_before_the_release_is_cancelled_not_misplaced() {
+    let (mut h, a, b) = move_harness("shuffle");
+    let s = h.state().engine.session();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, old_b.end()) + 40.0, from.y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, to);
+    assert_eq!(move_landing(&h, a).1, old_b.end(), "the ghost sits after B");
+    // B gets shorter between the last held frame and the release, so its end slot moves.
+    let shorter = old_b.end() - old_b.length / 2;
+    h.state_mut().run("edit.trim_clip", json!({"clip": b.0, "end": shorter})).unwrap();
+    let (clips, steps) = (h.state().engine.session().tracks[0].clips().len(), h.state().engine.undo_history().len());
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!((s.tracks[0].clips().len(), h.state().engine.undo_history().len()), (clips, steps), "no copy lands away from where it was drawn");
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("cancelled"), "the status says why ({status})");
+    assert!(announced(&h, &status), "and the live region speaks it");
 }
 
 #[test]
