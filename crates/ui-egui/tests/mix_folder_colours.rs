@@ -133,11 +133,27 @@ fn contrast(a: Color32, b: Color32) -> f32 {
 
 /// A painted text inside `within`, and the smallest opaque rectangle under its centre: what it is read against.
 fn text_on(h: &Harness<'_, SoundApp>, text: &str, within: Rect) -> (Color32, Color32, Rect) {
+    text_where(h, text, within, |t| t == text)
+}
+
+/// A strip's painted name, read on its name plate, whatever the fonts of the machine let fit: the name itself, or its shortened form, which
+/// starts with the name's first letter. Read against the plate under it like [`text_on`].
+fn name_on(h: &Harness<'_, SoundApp>, name: &str, within: Rect) -> (Color32, Color32, Rect) {
+    let plate = h
+        .get_all_by_role_and_label(Role::Button, &format!("{name} track name"))
+        .map(|n| n.rect())
+        .find(|r| within.x_range().contains(r.center().x))
+        .unwrap_or_else(|| panic!("no name plate for {name:?}"));
+    let first = name.chars().next().unwrap().to_string();
+    text_where(h, name, plate, |t| t.starts_with(&first))
+}
+
+fn text_where(h: &Harness<'_, SoundApp>, text: &str, within: Rect, matches: impl Fn(&str) -> bool) -> (Color32, Color32, Rect) {
     let all = shapes(h);
     let t = all
         .iter()
         .find_map(|s| match s {
-            Shape::Text(t) if t.galley.job.text == text && within.contains(t.visual_bounding_rect().center()) => Some(t.clone()),
+            Shape::Text(t) if matches(&t.galley.job.text) && within.contains(t.visual_bounding_rect().center()) => Some(t.clone()),
             _ => None,
         })
         .unwrap_or_else(|| panic!("no painted {text:?}"));
@@ -179,7 +195,7 @@ fn a_folder_strips_painted_colours_read_in_both_themes_and_widths() {
                     let (ink, under, _) = text_on(&h, comment, col);
                     assert_eq!(under, fill, "{what}: the comments box is filled with the folder's colour");
                     assert!(contrast(ink, under) >= 4.5, "{what}: comments {:.2}:1", contrast(ink, under));
-                    let (ink, plate, plate_rect) = text_on(&h, folder, col);
+                    let (ink, plate, plate_rect) = name_on(&h, folder, col);
                     assert_eq!(plate, fill, "{what} selected={selected}: the name plate keeps the folder's colour");
                     assert!(contrast(ink, plate) >= 4.5, "{what}: name {:.2}:1", contrast(ink, plate));
                     let ring = shapes(&h).into_iter().find_map(|s| match s {
@@ -249,7 +265,7 @@ fn a_focused_name_plate_shows_a_focus_ring() {
                 };
                 h.get_by_role_and_label(Role::Slider, &format!("{track} level")).focus();
                 h.run_steps(2);
-                let (_, fill, plate) = text_on(&h, track, col);
+                let (_, fill, plate) = name_on(&h, track, col);
                 assert!(ring(&h, plate).is_none(), "{what}: an unfocused plate has a focus ring");
                 h.get_all_by_role_and_label(Role::Button, &format!("{track} track name"))
                     .find(|n| col.x_range().contains(n.rect().center().x))
