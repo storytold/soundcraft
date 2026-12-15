@@ -76,7 +76,16 @@ pub fn tool_definitions() -> Vec<Value> {
             "new_session",
             "New Session",
             "Start a new session (optionally the built-in demo).",
-            json!({"name": {"type": "string"}, "sample_rate": {"type": "integer"}, "template": {"type": "string", "enum": ["blank", "demo"]}}),
+            json!({
+                "name": {"type": "string"},
+                "sample_rate": {"type": "integer"},
+                "template": {"type": "string", "enum": ["blank", "demo"]},
+                "bit_depth": {
+                    "anyOf": [{"type": "integer"}, {"type": "string"}],
+                    "enum": [16, 24, 32, "16", "24", "32", "32f"],
+                    "description": "Session bit depth: 16, 24 (default), or 32 (float, also \"32f\").",
+                },
+            }),
             &[],
             Effect::Replaces,
         ),
