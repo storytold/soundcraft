@@ -203,6 +203,19 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
             found.push(path);
         }
     }
+    scan_found(r, found, &closed, keep_known, load_bundle, Bundle::is_loaded);
+}
+
+/// Reads the files a scan found into the registry. What an earlier scan found in a place now out of reach (`closed`)
+/// is kept as it was, unless the same file was found again here.
+fn scan_found(
+    r: &mut Registry,
+    found: Vec<PathBuf>,
+    closed: &[PathBuf],
+    keep_known: bool,
+    load: impl Fn(&Path) -> Result<Vec<Vst3Descriptor>, Vst3Error>,
+    is_loaded: impl Fn(&Path) -> bool,
+) {
     let (mut files, mut failures, mut reread) = (HashMap::new(), HashMap::new(), HashSet::new());
     let out_of_reach = |p: &Path| closed.iter().any(|d| p.starts_with(d));
     for (path, kept) in r.files.iter().filter(|(p, _)| out_of_reach(p)) {
@@ -212,6 +225,10 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
         failures.insert(path.clone(), kept.clone());
     }
     for path in found {
+        // Found here by another way in (an allowed folder inside a refused one, a fixed folder): what was kept for it
+        // as out of reach gives way to this read.
+        files.remove(&path);
+        failures.remove(&path);
         let stamp = stamp(&path);
         if keep_known
             && stamp.0.is_some()
@@ -221,7 +238,7 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
             continue;
         }
         // Changed while its old code is loaded: its plugins stay listed as they were, and it says a restart is needed.
-        if let Some(e) = restart_needed(r, &path, &stamp, Bundle::is_loaded(&path)) {
+        if let Some(e) = restart_needed(r, &path, &stamp, is_loaded(&path)) {
             log::warn!("{e}");
             let kept = r.files.get(&path).or_else(|| r.loaded.get(&path)).cloned().unwrap_or_default();
             files.insert(path.clone(), kept);
@@ -236,7 +253,7 @@ fn scan_into(r: &mut Registry, keep_known: bool) {
             continue;
         }
         reread.insert(path.clone());
-        match load_bundle(&path) {
+        match load(&path) {
             Ok(ds) => {
                 r.loaded.insert(path.clone(), (stamp.clone(), ds.clone()));
                 files.insert(path, (stamp, ds));
@@ -800,5 +817,22 @@ mod tests {
         let fixed = || [PathBuf::from("std")];
         assert!(in_fixed_folder(Path::new("std/P.vst3"), fixed()));
         assert!(!in_fixed_folder(Path::new("std/../outside/P.vst3"), fixed()), "`..` leads out of the fixed folder");
+    }
+
+    /// A file under a refused folder that is also found by another way in (a fixed or allowed folder inside it) is
+    /// settled by this read: a load clears the failure kept for it, and a failed load drops the plugins kept for it.
+    #[test]
+    fn a_file_kept_out_of_reach_is_settled_when_found_another_way() {
+        let path = PathBuf::from("user/fixed/P.vst3");
+        let closed = [PathBuf::from("user")];
+        let mut r = Registry::default();
+        r.failures.insert(path.clone(), (at(1), "broken before".into()));
+        scan_found(&mut r, vec![path.clone()], &closed, true, |p| Ok(vec![desc("vst3:p", p)]), |_| false);
+        assert!(!r.failures.contains_key(&path), "loaded now, the old failure goes: {:?}", r.failures);
+        assert!(r.scanned.iter().flatten().any(|d| d.id == "vst3:p"));
+        scan_found(&mut r, vec![path.clone()], &closed, true, |p| Err(Vst3Error::Load(p.display().to_string(), "broken".into())), |_| false);
+        assert!(r.failures.contains_key(&path), "the new failure is reported");
+        assert!(!r.files.contains_key(&path), "failed now, the plugins kept from before go");
+        assert!(!r.scanned.iter().flatten().any(|d| d.id == "vst3:p"));
     }
 }
