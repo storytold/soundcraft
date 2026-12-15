@@ -29,8 +29,8 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rec
     if let Some(from) = super::insert_drag::released::<InstrumentDrag>(resp)
         && *from != here
     {
-        if let Err(why) = drop_instrument(app, *from, here.track, mods.alt) {
-            super::drop_notice::refuse(ui, at, why);
+        if let Err(e) = drop_instrument(app, *from, here.track, mods.alt) {
+            super::drop_notice::refuse(ui, at, super::drop_notice::reason(&e));
         }
         ui.ctx().request_repaint();
     }
@@ -50,8 +50,8 @@ pub(super) fn refuse_on_insert_slot(app: &mut SoundApp, ui: &Ui, resp: &Response
     if resp.dnd_hover_payload::<InstrumentDrag>().is_some() {
         ui.painter().rect_stroke(r, 1.0, Stroke::new(2.0, Tokens::current().mute), StrokeKind::Inside);
     }
-    let at = egui::Id::unique(("insert_slot", track.0, slot));
-    super::drop_notice::show(ui, r, at);
+    // The insert slot shows its own notices (`insert_drag`).
+    let at = super::insert_drag::notice_at(InsertDrag { track, slot });
     if super::insert_drag::released::<InstrumentDrag>(resp).is_some() {
         let why = crate::localization::text("An instrument goes only in another instrument track's instrument slot");
         app.ui.status = why.to_string();
@@ -64,16 +64,12 @@ fn notice_at(track: TrackId) -> egui::Id {
 }
 
 /// Moves (or copies) the instrument of `from` onto the track `to`, replacing its instrument, as one
-/// undo step. A moved instrument's open window goes with it. A refusal is returned (and put on the
-/// status line) for the caller to show where it happened.
+/// undo step. A moved instrument's open window goes with it. A refusal is returned, the engine's
+/// message as it came, for the caller to show where it happened; `run` has put it on the status
+/// line, translated.
 pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: TrackId, copy: bool) -> Result<(), String> {
-    // A hosted instrument's settings live in its instance: store them so they travel.
-    app.capture_plugin_states();
     let params = json!({"track": from.track.0, "to_track": to.0, "copy": copy});
-    if let Err(e) = app.run("mix.instrument_transfer", params) {
-        app.ui.status = e.clone();
-        return Err(e);
-    }
+    app.run("mix.instrument_transfer", params)?;
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     let ins = app.engine.session().track(to).and_then(|t| t.instrument.clone());
     let name = ins.map(|i| super::plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())).unwrap_or_default();
@@ -89,24 +85,26 @@ pub(crate) fn drop_instrument(app: &mut SoundApp, from: InstrumentDrag, to: Trac
     Ok(())
 }
 
-/// `Move to` and `Copy to` for the instrument of `id`: the other instrument tracks.
+/// `Move to` and `Copy to` for the instrument of `id`: the other instrument tracks the Mix window
+/// shows.
 pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     let from = InstrumentDrag { track: id };
-    let tracks: Vec<(TrackId, String)> = app
-        .engine
-        .session()
-        .tracks
-        .iter()
-        .filter(|t| t.kind == soundcraft_model::TrackKind::Instrument && t.id != id)
-        .map(|t| (t.id, t.name.clone()))
-        .collect();
+    let targets = |s: &soundcraft_model::Session| -> Vec<(TrackId, String)> {
+        s.tracks
+            .iter()
+            .filter(|t| t.kind == soundcraft_model::TrackKind::Instrument && t.id != id && super::in_mix(s, t))
+            .map(|t| (t.id, t.name.clone()))
+            .collect()
+    };
+    let any = !targets(app.engine.session()).is_empty();
     for (label, copy) in [(crate::localization::text("Move to"), false), (crate::localization::text("Copy to"), true)] {
-        ui.add_enabled_ui(!tracks.is_empty(), |ui| {
+        ui.add_enabled_ui(any, |ui| {
             ui.menu_button(label, |ui| {
-                for (t, name) in &tracks {
+                for (t, name) in targets(app.engine.session()) {
                     if ui.button(name.as_str()).clicked() {
-                        // The menu closes over the slot, so a refusal stays on the status line.
-                        let _ = drop_instrument(app, from, *t, copy);
+                        if let Err(e) = drop_instrument(app, from, t, copy) {
+                            super::drop_notice::refuse(ui, notice_at(t), super::drop_notice::reason(&e));
+                        }
                         ui.close();
                     }
                 }
