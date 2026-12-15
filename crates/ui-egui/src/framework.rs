@@ -105,7 +105,11 @@ impl SoundApp {
         // frame's, so a switch would reach craft-ui's chrome one frame after SoundCraft's own painting. Follow System
         // reads the OS theme from this frame's input, which `logic` sees once egui begins the pass; the context still
         // holds the last frame's.
-        let light = crate::theme::wants_light_reported(ctx, self.ui.theme, raw.system_theme);
+        // Read once for the whole frame: the desktop's setting (when the input reports no theme) may change between two
+        // reads, and the root and `logic` must not decide on different values.
+        let os = crate::theme::os_theme(ctx, raw.system_theme);
+        self.frame_os_theme = Some((ctx.cumulative_frame_nr(), os));
+        let light = crate::theme::wants_light(self.ui.theme, os);
         // The same goes for the custom look: put it in force before the root takes the theme.
         self.sync_look();
         embed::before_input(ctx, |output| self.frame_input(output, mac, light));

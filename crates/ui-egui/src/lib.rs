@@ -588,6 +588,8 @@ pub struct SoundApp {
     theme_applied: Option<(bool, u64)>,
     /// The custom look this app last put in force; see [`SoundApp::sync_look`].
     look_applied: look::CustomLook,
+    /// The OS theme Follow System uses, as `before_input` read it, and the frame (`cumulative_frame_nr`) it is for.
+    frame_os_theme: Option<(u64, Option<egui::Theme>)>,
     /// Last panel host context, used to cancel renderer-owned gestures on explicit replacement.
     pub(crate) docking_context: Option<egui::Context>,
     /// The workspaces and panel specs the Edit and Mix docks show.

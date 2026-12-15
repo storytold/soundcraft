@@ -580,20 +580,20 @@ pub fn is_light() -> bool {
     LIGHT_THEME.load(Ordering::Relaxed)
 }
 
-/// Resolve each frame from the integration's current OS appearance, or on Linux the desktop's own
-/// setting when egui reports none. Unknown uses Dark.
-pub fn wants_light(ctx: &egui::Context, mode: ThemeMode) -> bool {
-    wants_light_reported(ctx, mode, ctx.system_theme())
+/// The OS theme Follow System uses: the one `reported` for the coming pass, or with none reported (Linux) the
+/// desktop's setting. A frame's raw input carries the report and egui stores it only when the pass begins, so code
+/// that runs before the pass reads it from the input. The desktop's setting can change at any moment, so read this
+/// once per frame and give every user of that frame the same value ([`crate::SoundApp::before_input`]).
+pub fn os_theme(ctx: &egui::Context, reported: Option<egui::Theme>) -> Option<egui::Theme> {
+    crate::appearance::resolve(reported, || crate::appearance::desktop_theme(ctx))
 }
 
-/// [`wants_light`] with the OS theme `reported` for the coming pass: a frame's raw input carries it, and egui stores
-/// it only when that pass begins, so code that runs before the pass reads it from the input. With none reported,
-/// System falls back to the desktop's setting.
-pub fn wants_light_reported(ctx: &egui::Context, mode: ThemeMode, reported: Option<egui::Theme>) -> bool {
+/// Whether `mode` shows the Light palette when the OS theme is `os`. Unknown uses Dark.
+pub fn wants_light(mode: ThemeMode, os: Option<egui::Theme>) -> bool {
     match mode {
         ThemeMode::Light => true,
         ThemeMode::Dark => false,
-        ThemeMode::System => crate::appearance::resolve(reported, || crate::appearance::desktop_theme(ctx)) == Some(egui::Theme::Light),
+        ThemeMode::System => os == Some(egui::Theme::Light),
     }
 }
 
@@ -878,6 +878,41 @@ mod tests {
             assert_eq!(dark_mode, !light, "egui's own controls must follow the OS in that frame ({from:?} to {to:?})");
             assert_eq!(shared, to_rgba(Tokens::current().panel_bg), "craft-ui's panel must follow the OS in that frame ({from:?} to {to:?})");
         }
+    }
+
+    #[test]
+    fn follow_system_reads_the_desktop_setting_once_per_frame() {
+        // No OS theme in the input (Linux): Follow System falls back to the desktop's setting, which can change between
+        // two reads. The root (built before the pass) and `logic` must use one reading, or craft-ui's controls and
+        // SoundCraft's own painting show different modes in that frame.
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.theme = ThemeMode::System;
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let counted = std::rc::Rc::clone(&reads);
+        // Flips on every read.
+        crate::appearance::tests::set_desktop(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            Some(if counted.get().is_multiple_of(2) { egui::Theme::Light } else { egui::Theme::Dark })
+        })));
+        for n in 0..4 {
+            let raw = egui::RawInput::default();
+            app.before_input(&ctx, &raw);
+            let mut seen = None;
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                let shared = craft_ui::runtime::env::Env::of(ui).tokens.color.get(ColorToken::SurfacePanel);
+                seen = Some((shared, ui.ctx().global_style().visuals.dark_mode));
+            });
+            output.textures_delta.clear();
+            let (shared, dark_mode) = seen.expect("the pass ran");
+            assert_eq!(dark_mode, !is_light(), "frame {n}: egui's controls and SoundCraft's palette disagree");
+            assert_eq!(shared, to_rgba(Tokens::current().panel_bg), "frame {n}: craft-ui's panel and SoundCraft's palette disagree");
+        }
+        assert!(reads.get() >= 2, "the desktop's setting was not read");
+        crate::appearance::tests::set_desktop(None);
     }
 
     #[test]
