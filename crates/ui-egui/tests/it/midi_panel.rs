@@ -187,8 +187,6 @@ fn clicking_empty_roll_places_the_edit_cursor() {
 
 #[test]
 fn the_edit_cursor_is_visible_only_within_the_actual_clip_bounds() {
-    use soundcraft_ui_egui::theme::Tokens;
-
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.ui.show_midi_editor = true;
     app.run("track.new", json!({"name":"Keys", "kind":"midi"})).unwrap();
@@ -207,34 +205,81 @@ fn the_edit_cursor_is_visible_only_within_the_actual_clip_bounds() {
             let body = panel(&ctx);
             let roll_left = body.left() + 48.0;
             let roll_right = body.right() - 4.0;
-            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
-            let mut output = ctx.run_ui(raw, |ui| {
-                app.logic(ui.ctx());
-                app.ui(ui);
-            });
-            output.textures_delta.clear();
-            let cursors: Vec<_> = output
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::LineSegment { points, stroke }
-                        if stroke.color == Tokens::current().insertion && points[0].y == body.top() + 22.0 && points[0].x == points[1].x =>
-                    {
-                        Some(points[0].x)
-                    }
-                    _ => None,
-                })
-                .collect();
+            let cursor = drawn_midi_cursor(&ctx, &mut app, body);
             match expected_fraction {
                 Some(fraction) => {
-                    assert_eq!(cursors.len(), 1, "cursor at sample {sample} in clip {start}..{end}");
+                    let cursor = cursor.unwrap_or_else(|| panic!("cursor at sample {sample} in clip {start}..{end}"));
                     let expected_x = egui::lerp(roll_left..=roll_right, fraction);
-                    assert!((cursors[0] - expected_x).abs() < 0.02, "cursor at sample {sample}: {} vs {expected_x}", cursors[0]);
+                    assert!((cursor - expected_x).abs() < 0.02, "cursor at sample {sample}: {cursor} vs {expected_x}");
                 }
-                None => assert!(cursors.is_empty(), "cursor outside clip at sample {sample}"),
+                None => assert!(cursor.is_none(), "cursor outside clip at sample {sample}"),
             }
         }
     }
+}
+
+fn drawn_midi_cursor(ctx: &egui::Context, app: &mut SoundApp, body: Rect) -> Option<f32> {
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
+    let mut output = ctx.run_ui(raw, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+    });
+    output.textures_delta.clear();
+    let cursors: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::LineSegment { points, stroke }
+                if stroke.color == soundcraft_ui_egui::theme::Tokens::current().insertion
+                    && points[0].y == body.top() + 22.0
+                    && points[0].x == points[1].x =>
+            {
+                Some(points[0].x)
+            }
+            _ => None,
+        })
+        .collect();
+    assert!(cursors.len() <= 1, "the roll has at most one edit cursor");
+    cursors.first().copied()
+}
+
+#[test]
+fn a_fractional_clip_click_and_its_cursor_share_the_same_position() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("track.new", json!({"name":"Keys", "kind":"midi"})).unwrap();
+    let clip = app.run("midi.new_clip", json!({"track":"Keys", "start":1013, "end":1063})).unwrap()["clip"].as_u64().unwrap();
+    app.run("edit.select", json!({"clips":[clip]})).unwrap();
+    app.run("edit.mode", json!({"mode":"slip", "snap_to_grid":false})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..6 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let body = panel(&ctx);
+    let left = body.left() + 48.0;
+    let width = body.width() - 52.0;
+    let point = pos2(left + width * 0.25, body.top() + 60.0);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
+    frame(&ctx, &mut app, vec![button(point, true)]);
+    frame(&ctx, &mut app, vec![button(point, false)]);
+    let sample = app.engine.session().edit.selection.start;
+    let cursor = drawn_midi_cursor(&ctx, &mut app, body).unwrap();
+    assert!((sample - 1026).abs() <= 1, "quarter-width click selected sample {sample}");
+    assert!((cursor - point.x).abs() <= width / 100.0 + 0.02, "cursor {cursor} should be near click {}", point.x);
+
+    app.run("event.tempo", json!({"at":1050, "bpm":60.0})).unwrap();
+    for _ in 0..3 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let point = pos2(left + width * 0.9, body.top() + 60.0);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(point)]);
+    frame(&ctx, &mut app, vec![button(point, true)]);
+    frame(&ctx, &mut app, vec![button(point, false)]);
+    let sample = app.engine.session().edit.selection.start;
+    let cursor = drawn_midi_cursor(&ctx, &mut app, body).unwrap();
+    assert!((sample - 1054).abs() <= 1, "click after the tempo change selected sample {sample}");
+    assert!((cursor - point.x).abs() <= width / 80.0 + 0.02, "cursor after the tempo change should be near the click");
 }
 
 #[test]

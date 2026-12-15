@@ -197,6 +197,8 @@ struct Roll<'a> {
     keys: Rect,
     vel: Rect,
     px_per_tick: f32,
+    start_tick: f64,
+    span_ticks: f64,
     len_ticks: i64,
     scroll: f32,
     grid_ticks: i64,
@@ -205,7 +207,16 @@ struct Roll<'a> {
 
 impl Roll<'_> {
     fn x_of(&self, tick: i64) -> f32 {
-        self.roll.min.x + tick as f32 * self.px_per_tick
+        self.x_at_tick(tick as f64)
+    }
+
+    /// Map clip-relative ticks and horizontal positions using the actual clip bounds.
+    fn x_at_tick(&self, tick: f64) -> f32 {
+        self.roll.min.x + (tick / self.span_ticks) as f32 * self.roll.width()
+    }
+
+    fn tick_at_x(&self, x: f32) -> f64 {
+        ((f64::from(x) - f64::from(self.roll.min.x)) / f64::from(self.roll.width())).clamp(0.0, 1.0) * self.span_ticks
     }
 
     fn y_of(&self, pitch: i32) -> f32 {
@@ -283,8 +294,10 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     midi_toolbar(app, ui, header, cid, grid_ticks);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
-    let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
-    let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
+    let start_tick = s.tempo.samples_to_ticks_f(clip.start, sr);
+    let end_tick = s.tempo.samples_to_ticks_f(clip.end(), sr);
+    let span_ticks = if end_tick > start_tick { end_tick - start_tick } else { 1.0 };
+    let len_ticks = span_ticks.floor() as i64;
     let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
@@ -301,19 +314,15 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
-    let px_per_tick = roll.width() / len_ticks as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
+    let px_per_tick = roll.width() / span_ticks as f32;
+    let g = Roll { sequence, roll, keys, vel, px_per_tick, start_tick, span_ticks, len_ticks, scroll, grid_ticks, rows };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // The insertion point is shared with the Edit window.
     let cursor = s.edit.selection.start;
     if (clip.start..=clip.end()).contains(&cursor) {
-        // The roll's edges represent the actual clip bounds, which may fall between ticks.
-        let start_tick = s.tempo.samples_to_ticks_f(clip.start, sr);
-        let end_tick = s.tempo.samples_to_ticks_f(clip.end(), sr);
         let cursor_tick = s.tempo.samples_to_ticks_f(cursor, sr);
-        let fraction = if end_tick > start_tick { ((cursor_tick - start_tick) / (end_tick - start_tick)).clamp(0.0, 1.0) } else { 0.0 };
-        let x = roll.min.x + fraction as f32 * roll.width();
+        let x = g.x_at_tick((cursor_tick - g.start_tick).clamp(0.0, g.span_ticks));
         ui.painter().with_clip_rect(roll).line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, t.insertion));
     }
     // Notes.
@@ -587,13 +596,12 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
                 let s = app.engine.session();
                 if let Some((_, clip)) = s.find_clip(cid) {
                     let sr = s.sample_rate;
-                    let base = s.tempo.samples_to_ticks(clip.start, sr);
-                    let offset = ((p.x - roll.min.x) / px_per_tick).max(0.0) as f64;
-                    let tick = base.saturating_add(offset.floor() as i64);
+                    let position = g.start_tick + g.tick_at_x(p.x);
+                    let tick = position.floor() as i64;
                     // Interpolate between ticks so Slip can place the cursor at sample precision.
                     let left = s.tempo.tick_to_samples(tick, sr);
                     let right = s.tempo.tick_to_samples(tick.saturating_add(1), sr);
-                    let at = left.saturating_add(((right - left) as f64 * offset.fract()).round() as i64);
+                    let at = left.saturating_add(((right - left) as f64 * position.fract()).round() as i64);
                     let snap = s.edit.edit_mode.is_grid() || s.edit.flag(soundcraft_engine::edit::SNAP_TO_GRID);
                     let at = if snap { s.snap_to_grid(at) } else { at }.clamp(clip.start, clip.end().saturating_sub(1).max(clip.start));
                     // Pin a track-selected target without changing the selected tracks or
