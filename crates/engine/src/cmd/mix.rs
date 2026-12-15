@@ -403,6 +403,8 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
         *sl = Some(ins);
     }
+    // A new insert is a new instance, even of the plugin the slot held.
+    e.replace_plugin_state(t, slot);
     Ok(json!({"track": t, "slot": slot, "plugin": info.id}))
 }
 
@@ -495,11 +497,16 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.mixer.inserts.swap(from, to);
     }
+    // Two instances of one plugin swapped must swap their live settings too.
+    e.replace_plugin_state(t, from);
+    e.replace_plugin_state(t, to);
     Ok(json!({}))
 }
 
 /// Drag (or Option-drag) of an insert onto another slot. Plugin automation lanes are keyed by
-/// slot, so they go with the insert, and the replaced plugin's lanes go with it.
+/// slot, so they go with the insert, and the replaced plugin's lanes go with it. The destination's
+/// state is replaced on purpose, so its live instance takes the stored one even when the plugin
+/// there once held the same bytes.
 fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.insert_transfer";
     let (t, from) = track_slot(e, p, CMD, INSERT_SLOTS)?;
@@ -549,6 +556,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(param) = shown {
         tr.view = format!("plugin:{}:{param}", char::from(b'a' + to8));
     }
+    e.replace_plugin_state(to_t, to);
     Ok(json!({"track": to_t, "slot": to}))
 }
 

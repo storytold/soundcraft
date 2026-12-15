@@ -123,6 +123,11 @@ impl MeterSnapshot {
 /// Plugin states read from the live instances: `(track, slot or INSTRUMENT_SLOT, state)`.
 pub type PluginStates = Vec<(TrackId, usize, Vec<u8>)>;
 
+/// Per plugin slot `(track, slot or INSTRUMENT_SLOT)`, the generation of the state the session
+/// holds for it (absent = 0), as the engine keeps them: a slot whose generation is not the one its
+/// live instance was made for gets a new instance from the stored state.
+pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
+
 /// A parameter edit made in a plugin's own editor: `(track, slot, param id, value)`.
 pub type EditorEdit = (TrackId, usize, String, f32);
 
@@ -249,10 +254,16 @@ impl Player {
     /// Open the output device `cfg` chooses (system, device, rate, buffer size), falling back to the
     /// defaults for whatever is unavailable. Never fails: without a device it runs a silent clock.
     pub fn with_config(session: Arc<Session>, cfg: &AudioConfig) -> Player {
+        Player::with_generations(session, &StateGenerations::new(), cfg)
+    }
+
+    /// [`Player::with_config`] for a session whose plugin slots have state generations already
+    /// (see [`Player::update_session`]), so its instances aren't made again on the next update.
+    pub fn with_generations(session: Arc<Session>, gens: &StateGenerations, cfg: &AudioConfig) -> Player {
         let p = Player::open(Arc::clone(&session), cfg);
         p.side().return_old_sessions(&p.tx);
         // Hand the initial session's third-party plugins over.
-        p.update_session(session);
+        p.update_session(session, gens);
         p
     }
 
@@ -467,16 +478,25 @@ impl Player {
     }
 
     /// Sends a new session snapshot to the audio thread, with freshly created (state-restored,
-    /// prepared) instances of any third-party plugin it newly needs. Call on the UI thread.
-    pub fn update_session(&self, s: Arc<Session>) {
+    /// prepared) instances of any third-party plugin it newly needs: a new plugin, or a state
+    /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
+    /// state read back. Call on the UI thread.
+    pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
         let (instances, gone) = {
             let mut side = self.side();
-            (side.prepare(&s), side.gone_tracks(&s))
+            (side.prepare(&s, gens), side.gone_tracks(&s))
         };
         let _ = self.tx.send(Cmd::Session(s, instances));
         if !gone.is_empty() {
             let _ = self.tx.send(Cmd::Forget(gone));
         }
+    }
+
+    /// The state generation the live instance in this slot was made for (`None` when it has
+    /// none). A state read from it is that generation's: store it with this number
+    /// (`mix.insert_state`'s `generation`), so it can't replace a state given to the slot since.
+    pub fn state_generation(&self, track: TrackId, slot: usize) -> Option<u64> {
+        self.side().generation((track, slot))
     }
 
     /// Reads the state of every live third-party plugin, for saving the session.

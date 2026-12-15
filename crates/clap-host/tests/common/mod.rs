@@ -10,7 +10,9 @@ pub fn fixture_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
-        let target = Path::new(env!("CARGO_TARGET_TMPDIR")).join("clap-fixture-target");
+        // Integration tests get a temp folder from Cargo; unit tests (another crate's) don't.
+        let tmp = option_env!("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        let target = tmp.join("clap-fixture-target");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let st = Command::new(cargo)
             .args(["build", "--quiet", "--manifest-path"])
@@ -29,7 +31,7 @@ pub fn fixture_dir() -> &'static Path {
             "libclap_fixture.so"
         };
         let built = target.join("debug").join(lib);
-        let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("clap-fixture-install-{}", std::process::id()));
+        let dir = tmp.join(format!("clap-fixture-install-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         if cfg!(target_os = "macos") {
             // Install as a real macOS bundle to exercise bundle resolution.

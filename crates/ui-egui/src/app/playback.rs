@@ -31,7 +31,7 @@ impl SoundApp {
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
         if let Some(p) = &self.player {
-            p.update_session(self.engine.session_arc());
+            p.update_session(self.engine.session_arc(), self.engine.state_generations());
             // One round for both places: a second call would replace the first one's cues.
             match looped {
                 Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),

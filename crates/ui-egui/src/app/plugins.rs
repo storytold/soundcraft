@@ -48,8 +48,11 @@ impl SoundApp {
 
     pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) {
         for (t, slot, data) in states {
+            // The states were read from live instances: each is stored as its instance's, so one
+            // read from an instance the slot has since been given another state for is dropped.
+            let generation = self.player.as_ref().and_then(|p| p.state_generation(t, slot)).unwrap_or_else(|| self.engine.state_generation(t, slot));
             let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
-            let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data)});
+            let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation});
             // A state read while a knob is dragged (or a pass recorded) joins that gesture, so it
             // stays one undo step.
             let stored = match self.engine.merge_key().map(str::to_string) {

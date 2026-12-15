@@ -261,7 +261,7 @@ impl SoundApp {
         if self.engine.revision != self.last_rev {
             self.last_rev = self.engine.revision;
             if let Some(p) = &self.player {
-                p.update_session(self.engine.session_arc());
+                p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
         self.open_inserted();

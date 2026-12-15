@@ -680,3 +680,44 @@ fn a_transfer_needs_a_plugin_and_another_slot() {
     }
     assert_eq!(e.undo_history().len(), steps);
 }
+
+/// A copy dropped on a slot is a state given on purpose: the slot's state generation changes, so
+/// the player replaces its live instance, and Undo and Redo bring back the generation that went
+/// with each document.
+#[test]
+fn a_transfer_gives_the_destination_a_new_state_generation_that_undo_restores() {
+    let (mut e, _, _) = two_compressors();
+    let gtr = e.session().track_by_name("Gtr").unwrap().id;
+    let before = e.state_generation(gtr, 1);
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    let copied = e.state_generation(gtr, 1);
+    assert_ne!(copied, before);
+    assert!(e.undo());
+    assert_eq!(e.state_generation(gtr, 1), before);
+    assert!(e.redo());
+    assert_eq!(e.state_generation(gtr, 1), copied);
+}
+
+/// A state read back from the live instance keeps the slot's generation; one read from an
+/// instance the slot has since been given another state for is not stored; a state stored without
+/// a generation replaces the slot's, even with the bytes it already holds.
+#[test]
+fn a_state_read_back_is_told_from_a_state_given_on_purpose() {
+    let (mut e, _, _) = two_compressors();
+    let gtr = e.session().track_by_name("Gtr").unwrap().id;
+    let state = |e: &Engine| e.session().track(gtr).unwrap().mixer.inserts[1].as_ref().unwrap().state_bytes();
+    let g = e.state_generation(gtr, 1);
+
+    let r = e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SB2"), "generation": g}));
+    assert_eq!(r.unwrap()["stored"], true);
+    assert_eq!((state(&e).as_deref(), e.state_generation(gtr, 1)), (Some(&b"SB2"[..]), g), "its own state read back");
+
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    let r = e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SB2"), "generation": g}));
+    assert_eq!(r.unwrap()["stored"], false);
+    assert_eq!(state(&e).as_deref(), Some(&b"SA"[..]), "a read from the replaced instance does not undo the copy");
+
+    let copied = e.state_generation(gtr, 1);
+    e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SA")})).unwrap();
+    assert_ne!(e.state_generation(gtr, 1), copied, "a caller's state is loaded even when the slot already stores those bytes");
+}

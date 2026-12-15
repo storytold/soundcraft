@@ -202,7 +202,13 @@ impl Clipboard {
 struct HistoryEntry {
     label: String,
     doc: Arc<Session>,
+    /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
+    gens: Arc<StateGenerations>,
 }
+
+/// Per plugin slot (track, insert index or `soundcraft_mix::INSTRUMENT_SLOT`), the generation of
+/// the plugin state the document holds for it. Absent means 0.
+pub type StateGenerations = std::collections::BTreeMap<(TrackId, usize), u64>;
 
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
@@ -222,6 +228,10 @@ pub struct Engine {
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
+    /// See [`Engine::state_generations`].
+    state_gens: Arc<StateGenerations>,
+    /// The generation the next intentional state change gets; never reused, even after Undo.
+    next_state_gen: u64,
     pub history_limit: usize,
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
@@ -285,6 +295,8 @@ impl Engine {
             doc,
             undo: Vec::new(),
             redo: Vec::new(),
+            state_gens: Arc::default(),
+            next_state_gen: 1,
             history_limit: 200,
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
@@ -406,6 +418,7 @@ impl Engine {
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
         self.redo.clear();
+        self.state_gens = Arc::default();
         self.last_selection = None;
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
@@ -446,6 +459,28 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
+    /// Which plugin state each slot's live instance should hold. A captured state stored back on
+    /// its insert keeps the slot's generation; a state given to a slot on purpose (a copied or
+    /// moved insert, a new plugin, a state stored by a caller) gets a new one, and Undo and Redo
+    /// bring back the generation that went with the document they restore. The player makes a
+    /// new instance from the stored state when its generation is not the one its instance was
+    /// made for, even if those bytes were seen before.
+    pub fn state_generations(&self) -> &StateGenerations {
+        &self.state_gens
+    }
+
+    /// The state generation of one plugin slot (0 when it was never replaced on purpose).
+    pub fn state_generation(&self, track: TrackId, slot: usize) -> u64 {
+        self.state_gens.get(&(track, slot)).copied().unwrap_or(0)
+    }
+
+    /// Marks the state now stored for a slot as given on purpose: its live instance must take it.
+    pub(crate) fn replace_plugin_state(&mut self, track: TrackId, slot: usize) {
+        let g = self.next_state_gen;
+        self.next_state_gen = g.wrapping_add(1);
+        Arc::make_mut(&mut self.state_gens).insert((track, slot), g);
+    }
+
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.
     pub fn set_history_limit(&mut self, limit: usize) {
         let limit = limit.max(1);
@@ -460,9 +495,10 @@ impl Engine {
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
+        let gens = std::mem::replace(&mut self.state_gens, h.gens);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur });
+        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -472,9 +508,10 @@ impl Engine {
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
+        let gens = std::mem::replace(&mut self.state_gens, h.gens);
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur });
+        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -515,10 +552,15 @@ impl Engine {
 
     /// Record an undo point manually (for interactive gestures committed by the UI).
     pub fn push_undo(&mut self, label: &str, before: Arc<Session>) {
+        let gens = Arc::clone(&self.state_gens);
+        self.push_history(label, before, gens);
+    }
+
+    fn push_history(&mut self, label: &str, before: Arc<Session>, gens: Arc<StateGenerations>) {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before });
+        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens });
         self.redo.clear();
         if self.undo.len() > self.history_limit {
             let excess = self.undo.len() - self.history_limit;
@@ -551,6 +593,7 @@ impl Engine {
             return self.execute_view(spec, params);
         }
         let before = Arc::clone(&self.doc);
+        let gens = Arc::clone(&self.state_gens);
         let rev = self.revision;
         let dirty = self.dirty;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
@@ -559,6 +602,7 @@ impl Engine {
             Ok(r) => r,
             Err(p) => {
                 self.doc = before;
+                self.state_gens = gens;
                 self.revision = rev.wrapping_add(1);
                 self.dirty = dirty;
                 (self.clipboard, self.messages, self.transport_requests, self.last_selection) = side_effects;
@@ -573,7 +617,7 @@ impl Engine {
             Ok(v) => {
                 cmd::remember_selection(self, &before);
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
-                    self.push_undo(spec.label, before);
+                    self.push_history(spec.label, before, gens);
                 }
                 if spec.journal {
                     self.journal_append(id, params);
@@ -582,6 +626,7 @@ impl Engine {
             }
             Err(e) => {
                 // Commands must not leave half-applied edits behind.
+                self.state_gens = gens;
                 if !Arc::ptr_eq(&before, &self.doc) {
                     self.doc = before;
                     self.revision = self.revision.wrapping_add(1);

@@ -7,7 +7,7 @@ use egui_kittest::{
     kittest::Queryable,
 };
 use serde_json::json;
-use soundcraft_model::Insert;
+use soundcraft_model::{Insert, TrackId, b64};
 use soundcraft_ui_egui::{InsertDrag, MainWindow, Services, SoundApp};
 
 /// Vox has a compressor on A, Gtr another one on B with different settings.
@@ -121,4 +121,54 @@ fn a_click_still_opens_the_insert() {
     let vox = h.state().engine.session().track_by_name("Vox").unwrap().id;
     assert!(h.state().ui.plugin_windows.contains(&(vox, 0)));
     assert_eq!(insert(&h, "Vox", 0), a);
+}
+
+/// The test CLAP gain's state: its gain, then its mode, as little-endian f64s.
+fn gain_state(gain: f64) -> Vec<u8> {
+    [gain, 0.0].into_iter().flat_map(f64::to_le_bytes).collect()
+}
+
+fn stored(app: &SoundApp, t: TrackId) -> Option<Vec<u8>> {
+    app.engine.session().track(t)?.mixer.inserts[0].as_ref()?.state_bytes()
+}
+
+/// FredApps' case on #659, end to end through the app, the command and a real player: Vox's gain
+/// plugin is at B, Gtr's at A, and Vox's is copied onto Gtr's slot. A read of Gtr's instance taken
+/// before the player has made the copy's (it still plays A) must not be stored over the copy, and
+/// once the player has it, the slot plays B and saving stores B. (The player's own test covers a
+/// live instance edited from A to B before A is copied back onto it.)
+#[test]
+fn a_copied_state_wins_over_the_live_one_it_replaces() {
+    crate::track_preset_state::common::fixture_dir();
+    let (a, b) = (gain_state(0.5), gain_state(1.5));
+    let mut e = soundcraft_engine::Engine::default();
+    let mut ids = Vec::new();
+    for (name, state) in [("Vox", &b), ("Gtr", &a)] {
+        e.execute("track.new", &json!({"count": 1, "name": name, "format": "stereo"})).unwrap();
+        e.execute("mix.insert", &json!({"track": name, "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+        e.execute("mix.insert_state", &json!({"track": name, "slot": "a", "state": b64::encode(state)})).unwrap();
+        ids.push(e.session().track_by_name(name).unwrap().id);
+    }
+    let (vox, gtr) = (ids[0], ids[1]);
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    let live = |app: &SoundApp| app.player.as_ref().unwrap().capture_states().into_iter().find(|s| s.0 == gtr).map(|s| s.2);
+    assert_eq!(live(&app), Some(a.clone()));
+
+    app.run("mix.insert_transfer", json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "a", "copy": true})).unwrap();
+    // A save or a knob's read-back can come before the frame that hands the player the session.
+    app.capture_plugin_states();
+    assert_eq!(stored(&app, gtr), Some(b.clone()), "the replaced instance's A is not stored over the copy");
+    // What the app does each frame after a document change: hand the session to the player.
+    app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    assert_eq!(live(&app), Some(b.clone()), "the live instance holds the copied settings");
+    app.capture_plugin_states();
+    assert_eq!(stored(&app, gtr), Some(b), "saving keeps the copy");
+
+    // Undo brings A back to the slot, and to its live instance.
+    app.run("edit.undo", json!({})).unwrap();
+    app.player.as_ref().unwrap().update_session(app.engine.session_arc(), app.engine.state_generations());
+    assert_eq!(live(&app), Some(a.clone()));
+    app.capture_plugin_states();
+    assert_eq!(stored(&app, gtr), Some(a));
 }
