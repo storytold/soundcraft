@@ -1,6 +1,5 @@
 //! Zoom Toggle: zoom in on the edit selection, then back out to the view before. Cancel Zoom Toggle turns it off
-//! and keeps the current view. The heights it fits tracks to are view state ([`crate::ZoomFit`]); each track
-//! keeps its own height in the document.
+//! and keeps the current view, saving the fitted heights in the document.
 use super::{CommandSpec, always, f64_or};
 use soundcraft_model::{TrackHeight, ZoomToggle};
 use soundcraft_time::MAX_POSITION;
@@ -15,12 +14,23 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// Forget the view Zoom Toggle would go back to, leaving the zoom, scroll and fitted heights as they are.
+/// Keep the fitted view, saving its heights and forgetting the view Zoom Toggle would go back to.
 fn cancel(e: &mut Engine, _: &Value) -> Result<Value> {
-    let was_on = e.session_mut().edit.zoom_toggle.take().is_some();
+    if e.session().edit.zoom_toggle.is_none() {
+        return Ok(json!({"on": false, "canceled": false}));
+    }
+
+    let shown = std::mem::take(&mut e.zoom_fit.shown);
+    let s = e.session_mut();
+    s.edit.zoom_toggle = None;
+    for track in &mut s.tracks {
+        if let Some(height) = shown.get(&track.id) {
+            track.height = *height;
+        }
+    }
     e.zoom_fit.before.clear();
     e.zoom_fit.round.clear();
-    Ok(json!({"on": false, "canceled": was_on}))
+    Ok(json!({"on": false, "canceled": true}))
 }
 
 fn toggle(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -96,12 +106,36 @@ mod tests {
     #[test]
     fn cancel_keeps_the_zoomed_view_and_the_next_toggle_zooms_in_again() {
         let mut e = engine(json!({"tracks": ["Audio 1", "Audio 3"], "start": 48_000, "end": 96_000}));
+        e.mark_clean();
+        let inactive_revision = e.revision;
+        assert_eq!(e.execute("view.zoom_toggle_cancel", &json!({})).unwrap(), json!({"on": false, "canceled": false}));
+        assert_eq!(e.revision, inactive_revision, "cancel without an active toggle is a no-op");
+        assert!(!e.is_dirty());
+
+        let undo_steps = e.undo_history().len();
         e.execute("view.zoom_toggle", &json!({"width_px": 1000.0, "height_px": 500.0})).unwrap();
+        assert!(!e.is_dirty(), "starting Zoom Toggle changes only the view");
         let zoomed = view(&e);
         assert_eq!(e.execute("view.zoom_toggle_cancel", &json!({})).unwrap(), json!({"on": false, "canceled": true}));
         assert_eq!(e.session().edit.zoom_toggle, None);
         assert_eq!(view(&e), zoomed, "cancel keeps the view Zoom Toggle zoomed in to");
+        assert_eq!(e.session().tracks[0].height, Fit(249));
+        assert_eq!(e.session().tracks[2].height, Fit(249));
+        assert!(e.is_dirty(), "keeping fitted heights changes the saved document");
+        assert_eq!(e.undo_history().len(), undo_steps, "Cancel remains a non-undoable view command");
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("cancelled.scraft");
+        crate::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
+        let mut reopened = Engine::default();
+        crate::io::open_session(&mut reopened, &path).unwrap();
+        assert_eq!(reopened.session().tracks[0].height, Fit(249));
+        assert_eq!(reopened.session().tracks[2].height, Fit(249));
+        assert!(!reopened.is_dirty());
+
+        let inactive_revision = e.revision;
         assert_eq!(e.execute("view.zoom_toggle_cancel", &json!({})).unwrap(), json!({"on": false, "canceled": false}));
+        assert_eq!(e.revision, inactive_revision, "cancel after finishing also changes nothing");
         assert_eq!(view(&e), zoomed);
         e.execute("view.zoom_set", &json!({"samples_per_px": 200.0})).unwrap();
         assert_eq!(e.execute("view.zoom_toggle", &json!({"width_px": 1000.0, "height_px": 500.0})).unwrap(), json!({"on": true}));
