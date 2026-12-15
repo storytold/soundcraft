@@ -1138,11 +1138,18 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     if selected && track.is_folder() {
         ui.painter().rect_stroke(nr.shrink(SELECTED_RING_INSET), 1.0, Stroke::new(SELECTED_RING_W, ink), StrokeKind::Inside);
     }
-    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), ink);
-    let nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
+    let font = bold(12.0);
+    let shown = crate::name_fit::fit_to(ui.painter(), &track.name, &font, nr.width() - 4.0);
+    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &shown, font, ink);
+    let mut nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     // The name plate is the strip's own node: its name is the track's, its description the folder it sits in and,
     // on a folder's strip, whether it is open.
-    nresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &track.name));
+    nresp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, crate::localized_format!("{} track name", track.name))
+    });
+    if shown != track.name {
+        nresp = nresp.on_hover_text(&track.name);
+    }
     // Built only while assistive technology is listening, from the folders `content` already found.
     let session = app.engine.session();
     let _ = ui.ctx().accesskit_node_builder(nresp.id, |node| {

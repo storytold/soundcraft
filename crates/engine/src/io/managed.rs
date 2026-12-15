@@ -147,9 +147,17 @@ impl Finder {
         Ok(())
     }
 
+    /// AAF preflight charged the declared source length. Verify it before
+    /// allocating a decoded buffer or building a streamed waveform overview.
+    pub(crate) fn load_aaf(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32) -> Result<Loaded> {
+        let file = self.open_candidate(path)?;
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, false, Some(src.frames))?;
+        check_source(src, path, rate, loaded)
+    }
+
     pub(crate) fn load_candidate(&self, src: &Source, path: &Path, selected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
         let file = self.open_candidate(path)?;
-        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, whole)?;
+        let loaded = load_open(file, path, src.media_identity.as_ref(), src.reference.digest.or(selected), rate, whole, None)?;
         check_source(src, path, rate, loaded)
     }
 
@@ -307,11 +315,31 @@ pub(crate) struct Loaded {
     pub metadata: (FileFormat, u64),
 }
 
+/// AAF preflight, in f32 samples. Short mono recordings are decoded in full.
+/// Long ones retain a block cache, one verification block, block hashes and
+/// a waveform overview (min, max, power). Allow for vector growth. Keep the
+/// original per-file ceiling even when the file can stream.
+pub(crate) fn linked_cost(frames: u64) -> Option<u64> {
+    use soundcraft_mix::{OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS};
+    if frames > MAX_IMPORT_SAMPLES as u64 {
+        return None;
+    }
+    if frames < super::session::stream_min_samples() {
+        return Some(frames);
+    }
+    let cache = (STREAM_BLOCK * STREAM_CACHE_BLOCKS) as u64;
+    let verification = (verified::BLOCK / size_of::<f32>()) as u64;
+    let overview = frames.div_ceil(OVERVIEW_FRAMES as u64) * 6;
+    // One 32-byte hash per verification block at up to four bytes per PCM sample.
+    let hashes = frames.div_ceil(verification) * 2 * (size_of::<blake3::Hash>() / size_of::<f32>()) as u64;
+    Some(cache + verification + overview + hashes)
+}
+
 /// Verify and decode from one handle. A linked file always has a digest after import,
 /// even when there is no embedded identity to check or look up in the catalog.
 pub(crate) fn load(path: &Path, identity: Option<&MediaIdentity>, expected: Option<[u8; 32]>, rate: u32, whole: bool) -> Result<Loaded> {
     file_access::check_read(path).map_err(error)?;
-    load_open(super::open_regular(path)?, path, identity, expected, rate, whole)
+    load_open(super::open_regular(path)?, path, identity, expected, rate, whole, None)
 }
 
 fn load_open(
@@ -321,6 +349,7 @@ fn load_open(
     expected: Option<[u8; 32]>,
     rate: u32,
     whole: bool,
+    aaf_frames: Option<u64>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
     let (verified, digest) = verified::Verified::new(file).map_err(|e| fail(&e))?;
@@ -344,6 +373,11 @@ fn load_open(
                 return Err(fail(&"only PCM audio at a whole sample rate can be linked"));
             };
             let frames = usize::try_from(track.stored_sample_frames()).map_err(|e| fail(&e))?;
+            // The import plan is untrusted. Check the header before a short
+            // file can trigger an unexpected decode or resample.
+            if aaf_frames.is_some_and(|n| n != frames as u64 || rate != sample_rate) {
+                return Err(fail(&"recording length or sample rate differs from the AAF"));
+            }
             if !whole && rate == sample_rate && frames as u64 >= threshold && frames > 0 {
                 // op_atom_track_by_package requires exactly one mono sound track.
                 let audio = soundcraft_mix::open_streamed_mono(path, rate, frames as u64, move |start, len| {
@@ -605,6 +639,26 @@ mod tests {
         let finder = Finder::for_import(&Engine::default(), dir.path());
         assert!(finder.open_candidate(&path).is_ok());
         assert!(finder.check_opened(&path, other.as_file()).is_err());
+    }
+
+    #[test]
+    fn linked_cost_switches_with_the_mxf_reader() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("threshold.mxf");
+        let ids = PackageIds::from_seed("threshold", "Dialogue");
+        let opts = OpAtomPcm { sample_rate: 48_000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
+        let threshold = super::super::session::stream_min_samples();
+        for frames in [threshold - 1, threshold, threshold + 1] {
+            std::fs::write(&path, write_opatom_pcm(&opts, &vec![10_000; frames as usize]).unwrap()).unwrap();
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled":true,"folders":[dir.path()]})).unwrap();
+            e.execute("file.import_audio", &json!({"path":path,"link":true})).unwrap();
+            let src = e.session().sources.last().unwrap();
+            let finder = Finder::for_import(&e, dir.path());
+            let loaded = finder.load_aaf(src, &path, None, 48_000).unwrap();
+            assert_eq!(soundcraft_mix::streamed(&loaded.audio).is_some(), frames >= threshold);
+            assert_eq!(linked_cost(frames).unwrap() < frames, frames >= threshold);
+        }
     }
 
     #[test]

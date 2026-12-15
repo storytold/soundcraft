@@ -366,7 +366,7 @@ fn each_strip_names_its_folder_and_a_folder_strip_says_whether_it_is_open() {
     let mut h = mix();
     let description = |h: &Harness<'_, SoundApp>, track: &str| {
         let x = fader_x(h, track);
-        h.get_all_by_role_and_label(Role::Button, track)
+        h.get_all_by_role_and_label(Role::Button, &format!("{track} track name"))
             .find(|n| n.rect().x_range().contains(x))
             .unwrap_or_else(|| panic!("no name node on {track}'s strip"))
             .accesskit_node()
