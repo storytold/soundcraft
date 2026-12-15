@@ -268,7 +268,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         x += w;
     }
     let main_h = app.engine.shown_height(track).points();
-    let lane = lane_rect(track, row, tl);
+    let lane = lane_rect(&s, track, row, tl);
     ui.painter().rect_filled(head, 0.0, head_bg);
     paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));

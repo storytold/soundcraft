@@ -339,7 +339,7 @@ fn clip_on_screen(h: &Harness<SoundApp>, ok: impl Fn(f32, f32) -> bool) -> (Clip
         .filter_map(|(id, r)| s.track(TrackId(*id)).map(|t| (t, r)))
         .find_map(|(t, r)| {
             let c = t.clips().iter().find(|c| ok(x_of(s, tl, c.start), x_of(s, tl, c.end())))?;
-            Some((c.clone(), lane_rect(t, rect(*r), tl)))
+            Some((c.clone(), lane_rect(s, t, rect(*r), tl)))
         })
         .expect("no such clip on screen")
 }
@@ -1241,7 +1241,7 @@ fn fade_midpoint_handles_remain_visible_and_can_be_grabbed_again() {
                     }
                     h.step();
                     let row = h.state().edit_layout.rows.iter().find(|(id, _)| *id == tid.0).unwrap().1;
-                    let lane = lane_rect(h.state().engine.session().track(tid).unwrap(), rect(row), tl);
+                    let lane = lane_rect(h.state().engine.session(), h.state().engine.session().track(tid).unwrap(), rect(row), tl);
                     let s = h.state().engine.session();
                     let clip_rect = Rect::from_min_max(pos2(x_of(s, tl, clip.start), lane.min.y), pos2(x_of(s, tl, clip.end()), lane.max.y));
                     let control = painted_fade_control(&h, clip_rect);
@@ -1723,7 +1723,7 @@ fn a_pencil_click_on_a_plugin_lane_uses_the_plugin_range() {
     let s = h.state().engine.session_arc();
     let kick = s.track_by_name("Kick").unwrap();
     let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == kick.id.0).unwrap();
-    let lane = lane_rect(kick, row(&h, i), timeline(&h));
+    let lane = lane_rect(&s, kick, row(&h, i), timeline(&h));
     // A quarter up the lane: -12 dB in the Input range of -24..24 dB.
     let at = pos2(lane.min.x + 100.0, lane.max.y - 4.0 - (lane.height() - 8.0) * 0.25);
     click(&mut h, at);
@@ -1755,7 +1755,7 @@ fn breakpoints_over_a_clip(tool: &str) -> (Harness<'static, SoundApp>, TrackId, 
     let s = h.state().engine.session_arc();
     let t = s.track(track).unwrap();
     let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap();
-    let lane = lane_rect(t, row(&h, i), tl);
+    let lane = lane_rect(&s, t, row(&h, i), tl);
     let y = lane.max.y - 4.0 - (lane.height() - 8.0) * (20.0 / 72.0);
     assert!(y > lane.center().y, "the breakpoints sit where the Smart tool grabs");
     let at = t.lane(&AutoParam::Volume).unwrap().points.iter().map(|p| pos2(x_of(&s, tl, p.at), y)).collect::<Vec<_>>();
@@ -1807,7 +1807,7 @@ fn command_click_adds_an_automation_point_without_changing_clips_and_undoes() {
         let before = volume_points(&h, track);
         let s = h.state().engine.session_arc();
         let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap();
-        let lane = lane_rect(s.track(track).unwrap(), row(&h, i), timeline(&h));
+        let lane = lane_rect(&s, s.track(track).unwrap(), row(&h, i), timeline(&h));
         let at = pos2((a.x + b.x) * 0.5, lane.center().y);
         let sample = sample_at(h.state().engine.session(), timeline(&h), at.x);
 
@@ -1837,7 +1837,7 @@ fn command_click_preserves_an_existing_edit_selection() {
         let (mut h, track, [a, b], clips) = breakpoints_over_a_clip(tool);
         let s = h.state().engine.session_arc();
         let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap();
-        let lane = lane_rect(s.track(track).unwrap(), row(&h, i), timeline(&h));
+        let lane = lane_rect(&s, s.track(track).unwrap(), row(&h, i), timeline(&h));
         let at = pos2((a.x + b.x) * 0.5, lane.min.y + lane.height() * 0.35);
         h.state_mut().engine.execute("edit.select", &json!({"clips": [clips[0].id.0]})).unwrap();
         h.run_steps(2);
@@ -1881,7 +1881,7 @@ fn command_click_adds_to_fallback_volume_views() {
         engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
         let mut h = harness_with(engine);
         let s = h.state().engine.session_arc();
-        let lane = lane_rect(s.track(track).unwrap(), row(&h, 0), timeline(&h));
+        let lane = lane_rect(&s, s.track(track).unwrap(), row(&h, 0), timeline(&h));
         let at = pos2(lane.min.x + 100.0, lane.center().y);
         let sample = sample_at(&s, timeline(&h), at.x);
         fade_shot(&mut h, &format!("automation-command-fallback-{kind:?}-before"));
@@ -1934,7 +1934,7 @@ fn command_hover_shows_insertion_only_away_from_existing_breakpoints() {
     let (mut h, track, [a, b], _) = breakpoints_over_a_clip("selector");
     let s = h.state().engine.session_arc();
     let i = h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap();
-    let lane = lane_rect(s.track(track).unwrap(), row(&h, i), timeline(&h));
+    let lane = lane_rect(&s, s.track(track).unwrap(), row(&h, i), timeline(&h));
     let at = pos2((a.x + b.x) * 0.5, lane.center().y);
     let points = volume_points(&h, track);
 
@@ -2184,7 +2184,7 @@ fn collapsed_folders_paint_only_visible_active_descendant_spans() {
     };
     let blocks = |h: &Harness<SoundApp>, id| -> Vec<(f32, f32)> {
         let row = folder_row(h, id);
-        let lane = lane_rect(h.state().engine.session().track(id).unwrap(), row, tl);
+        let lane = lane_rect(h.state().engine.session(), h.state().engine.session().track(id).unwrap(), row, tl);
         let accent = Tokens::current().accent;
         let mut spans: Vec<_> = h
             .output()
@@ -3289,6 +3289,19 @@ fn drawn_text(h: &Harness<SoundApp>, name: &str) -> Vec<(Pos2, f32)> {
 
 fn marker_named(h: &Harness<SoundApp>, name: &str) -> Option<soundcraft_model::MemoryLocation> {
     h.state().engine.session().markers.iter().find(|m| m.name == name).cloned()
+}
+
+/// The main lane stops where the marker lane begins, so turning Track Lane on leaves the clips and
+/// automation of the main lane as they were.
+#[test]
+fn the_main_lane_ends_above_the_marker_lane() {
+    let h = track_lane_harness(|_, _| {});
+    let s = h.state().engine.session_arc();
+    let t = s.track(row_ids(&h)[0]).unwrap();
+    let main = lane_rect(&s, t, row(&h, 0), timeline(&h));
+    let markers = marker_lane_rect(&h, 0);
+    assert_eq!(main.max.y, markers.min.y, "the main lane ends where the marker lane starts");
+    assert_eq!(main.height(), t.height.points(), "the main lane keeps the track's own height");
 }
 
 /// #2200: with Track Lane on, a track gets a marker lane under its main playlist; a double-click

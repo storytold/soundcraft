@@ -107,9 +107,10 @@ pub fn rect([x0, y0, x1, y1]: [f32; 4]) -> Rect {
     Rect::from_min_max(pos2(x0, y0), pos2(x1, y1))
 }
 
-/// The main lane of a track's row: the row without the playlist lanes under it.
-pub(super) fn lane_rect(track: &Track, row: Rect, tl: Rect) -> Rect {
-    Rect::from_min_max(pos2(tl.min.x, row.min.y), pos2(tl.max.x, row.max.y - playlist_lanes_h(track)))
+/// The main lane of a track's row: the row without the marker lane and the playlist lanes under it.
+pub(super) fn lane_rect(s: &Session, track: &Track, row: Rect, tl: Rect) -> Rect {
+    let below = super::track_markers::marker_lane_height(s, track) + playlist_lanes_h(track);
+    Rect::from_min_max(pos2(tl.min.x, row.min.y), pos2(tl.max.x, row.max.y - below))
 }
 
 pub fn x_of(s: &Session, tl: Rect, at: Samples) -> f32 {
