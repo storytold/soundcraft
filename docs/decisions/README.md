@@ -16,8 +16,9 @@ Write a record before implementing:
 - new `unsafe` code outside the places [0002](0002-unsafe-code.md) allows;
 - an alpha or beta gate, or a change to one.
 
-Bug fixes, small features and refactors that keep behaviour do not need a record. When in
-doubt, ask in the issue.
+Bug fixes, small features and refactors that keep behaviour do not need a record, unless they
+change a contract an accepted record sets or an established architectural contract (see 0001).
+When in doubt, ask in the issue.
 
 ## Numbering and files
 
@@ -62,6 +63,9 @@ today and what is not.
 
 ## Consequences
 What gets easier, what gets harder, what follow-up work this creates.
+
+## Compliance
+Known gaps between the code and this record, each with a linked issue. Empty when none.
 
 ## Amendments
 Dated entries, newest last. Empty until the first amendment.

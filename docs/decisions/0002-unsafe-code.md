@@ -1,15 +1,18 @@
 # 0002. Unsafe code
 
 - **Status:** Proposed
-- **Date:** 2026-12-14
+- **Date:** 2026-12-14 (revised 2026-12-15 after review)
 - **Cites:** [0001](0001-decision-records.md)
 
 ## Context
 
-SoundCraft promises an audio callback that never blocks, allocates in steady state or panics,
-and a session that a crash cannot corrupt. Safe Rust gives most of that by construction.
-`unsafe` code is where those guarantees stop being checked by the compiler, so where it may
-appear is an architectural decision, not a convenience.
+Safe Rust guarantees memory safety: no use after free, no data races, no out-of-bounds access.
+It does not stop code from allocating, blocking, panicking, missing an audio deadline or
+writing a session in the wrong order. Realtime execution and session integrity need their own
+contracts and verification; this record does not provide them.
+
+`unsafe` code is where even memory safety stops being checked by the compiler. Where it may
+appear, and what each place must document, is therefore an architectural decision.
 
 SoundCraft must still talk to code it does not control, through interfaces defined in C or in a
 C-compatible object model:
@@ -39,89 +42,138 @@ None of these can be called from safe Rust.
   are separate cargo workspaces, not members of SoundCraft's, so no workspace lint applies to
   them. They implement the plugin side of each ABI, are built only by tests and are never shipped.
 - No other workspace crate contains `unsafe` code.
+- Nothing checks where `#[allow(unsafe_code)]` appears inside an excepted crate: `deny` can be
+  overridden by an `allow` on any module, and no lint, structural rule or shared house rule
+  looks for it.
 - Every `unsafe { }` block in the three crates has a `// SAFETY:` comment just above it (a
   text search found none without), but no lint requires one.
 - CLAP and VST3 types come from binding crates (`clap-sys`, `vst3`). The Audio Unit host
-  declares its own `#[repr(C)]` structs in `crates/au-host/src/ffi.rs` (five of them), with no
-  layout assertions.
+  declares ten `#[repr(C)]` structs of its own in `crates/au-host/src/ffi.rs`. The unit test
+  `struct_layouts_match_the_c_headers` checks the size of eight of them and five field offsets
+  against the C headers. It runs on macOS only, at test time, and does not check alignment or
+  every field.
+
+## Guarantees and assumptions
+
+What this record guarantees, once its verification is in place:
+
+- No `unsafe` code outside the locations listed below.
+- At each listed location, the reasoning for soundness is written down and refers to the
+  interface's documented invariants.
+
+What it assumes and cannot guarantee:
+
+- That foreign code honours its interface contract. A native plugin running in SoundCraft's
+  process shares its address space: it can corrupt memory, abort the process or block the audio
+  thread, and no care in our bindings prevents that.
+- That the binding crates (`clap-sys`, `vst3`) match the interfaces they describe.
+
+Containing a faulty plugin at runtime (running it in another process, and what the renderer does
+when a plugin misses its deadline, live and offline) is a separate decision; see 0001's open
+questions.
 
 ## Constraints
 
 - No `unsafe` in the engine, model, mix, playback, DSP, automation or UI crates: these hold the
   realtime path and the session document.
 - Plugin hosting must keep working on every platform it ships on today.
-- A plugin's own bugs must stay contained; isolation helpers may need OS calls with no safe
-  wrapper in the standard library.
-- The rule must be checkable by the compiler, not by review alone.
+- Helpers that supervise an out-of-process scanner may need OS calls with no safe wrapper in the
+  standard library.
+- The rule must be checkable by tools, not by review alone.
 
 ## Decision
 
 1. **Forbidden by default.** `unsafe_code = "forbid"` stays the workspace setting. A crate that
    inherits it cannot opt out in code.
 2. **Exceptions follow architectural responsibility.** A crate may use `unsafe` only if its job
-   is to sit on a foreign ABI that safe Rust cannot reach, and only for that job. Convenience,
-   speed or avoiding a dependency is not a reason. Each exception is listed below and changed
-   only by amending this record.
-3. **Shape of an exception.** The crate sets `unsafe_code = "deny"`, keeps the workspace
-   clippy lints, and allows `unsafe` only on the modules or functions listed for it below.
-4. **Every `unsafe` block carries a `// SAFETY:` comment** saying why the call is sound: which
-   pointer is valid, for how long, and which thread may use it.
-5. **ABI layouts.** Where a crate declares its own `#[repr(C)]` struct for a foreign ABI, it
-   asserts that struct's size and alignment at compile time (`const _: () = assert!(...)`),
-   wherever the expected values are known for each target.
-6. **New native backends get their own crate.** A future native audio-device backend (for
-   example ASIO) needs its own crate and its own amendment to this record. It must not live
-   inside a plugin-host crate, because its responsibility, platforms and failure modes differ.
-7. **Tests and fixtures.** Integration tests of an excepted crate may allow `unsafe` on
-   individual helpers that load fixture libraries. Fixture plugins outside the workspace may use
-   `unsafe` freely, since implementing the plugin side of an ABI requires it; they are never
-   shipped.
-8. **Dependencies are out of scope.** `unsafe` inside third-party crates is weighed when the
+   is to sit on a foreign interface that safe Rust cannot reach, and only for that job.
+   Convenience, speed or avoiding a dependency is not a reason. Each exception is listed below
+   and changed only by amending this record.
+3. **Permitted locations.** An excepted crate sets `unsafe_code = "deny"`, keeps the workspace
+   clippy lints, and allows `unsafe` only at the modules or functions the table below lists for
+   it, test helpers included. An `allow` anywhere else, even inside an excepted crate, breaks
+   this record.
+4. **Interface contract.** Each exception documents, in its crate (for example in the `ffi`
+   module's documentation):
+   - the safety invariants the crate relies on;
+   - what it assumes about the foreign code, and what happens when an assumption is broken;
+   - resource ownership and lifetimes;
+   - thread affinity and synchronisation requirements;
+   - callback registration and teardown;
+   - partial initialisation and failure recovery;
+   - shutdown sequencing and operations still outstanding at shutdown.
+5. **`// SAFETY:` comments.** Every `unsafe` block carries one, saying why the operation is
+   sound and naming the invariant from the interface contract it depends on.
+6. **ABI layouts.** Where a crate declares its own `#[repr(C)]` type for a foreign interface, it
+   asserts that type's size, alignment and the offset of every field it reads or writes, at
+   compile time wherever the expected values are known for each target.
+7. **New native backends get their own crate.** A future native audio-device backend (for
+   example ASIO) needs its own crate, its own interface contract and its own amendment to this
+   record. It must not live inside a plugin-host crate, because its responsibility, threads and
+   failure modes differ.
+8. **Fixtures.** Fixture plugins outside the workspace may use `unsafe` freely, since
+   implementing the plugin side of an interface requires it; they are never shipped.
+9. **Dependencies are out of scope.** `unsafe` inside third-party crates is weighed when the
    dependency is added, not here.
 
 ### Current exceptions
 
-| Crate | Responsibility | Why `unsafe` | Where |
+| Crate | Responsibility | Why `unsafe` | Permitted locations |
 |---|---|---|---|
-| `soundcraft-clap-host` | Load and run CLAP plugins; scan them out of process | CLAP's C ABI: raw function-pointer tables, host callbacks, native editor windows | `src/ffi` tree; three OS calls in `src/isolated.rs` |
-| `soundcraft-vst3-host` | Load and run VST3 plugins; scan them out of process | VST3's COM-style ABI: vtables, reference counting, host interfaces, native editor windows | `src/ffi` tree; three OS calls in `src/isolated.rs` |
+| `soundcraft-clap-host` | Load and run CLAP plugins; scan them out of process | CLAP's C ABI: raw function-pointer tables, host callbacks, native editor windows | `src/ffi` tree; three scanner OS calls in `src/isolated.rs` |
+| `soundcraft-vst3-host` | Load and run VST3 plugins; scan them out of process | VST3's COM-style ABI: vtables, reference counting, host interfaces, native editor windows | `src/ffi` tree; three scanner OS calls in `src/isolated.rs`; three fixture helpers in `tests/common/mod.rs` |
 | `soundcraft-au-host` | List, load and run Audio Units (macOS only) | Audio Unit and CoreAudio C APIs, render callbacks, hand-declared `#[repr(C)]` structs | `src/ffi.rs` |
 
 ## Alternatives considered
 
 - **Allow `unsafe` per crate wherever convenient.** Spreads the audit surface into crates that
   hold the realtime path and the session.
-- **One shared `unsafe` crate for all FFI.** Mixes three ABIs with different lifetimes and
+- **One shared `unsafe` crate for all FFI.** Mixes three interfaces with different lifetimes and
   threading rules in one place, and makes each exception harder to review.
 - **Only out-of-process hosting, no `unsafe` in SoundCraft.** The plugin process itself still
-  has to call the ABI, so the `unsafe` moves rather than disappears, and in-process hosting is
-  needed for latency.
+  has to call the interface, so the `unsafe` moves rather than disappears. Whether and when to
+  isolate plugins is the separate decision named above.
 
 ## Verification
 
 Enforced today:
 
 - The workspace `forbid` makes any `unsafe` in an inheriting crate a compile error.
-- In the three host crates, `deny` makes any `unsafe` outside an `allow` a compile error.
+- In the three host crates, `deny` makes `unsafe` without an `allow` a compile error.
 - `cargo xtask layers` keeps the host crates at L1, below the engine and UI.
+- On macOS, `struct_layouts_match_the_c_headers` checks part of the Audio Unit layouts.
 
-Not enforced today (proposed, not implemented here):
+Required by this record (tooling may follow in later PRs, each citing this record):
 
-- Enable `clippy::undocumented_unsafe_blocks = "deny"` in the three host crates, so a missing
-  `// SAFETY:` comment fails `cargo clippy`.
-- Add compile-time size and alignment assertions for the five `#[repr(C)]` structs in
-  `crates/au-host/src/ffi.rs`.
-- A test or xtask check that the set of crates not inheriting the workspace `unsafe_code`
-  setting is exactly the table above, so a new exception cannot appear without amending this
-  record.
+- **Location check.** A check that every `#[allow(unsafe_code)]` and every crate that does not
+  inherit the workspace `unsafe_code` setting is at a location listed above, test code included.
+  It has negative controls: a sample `allow` at an unlisted location, and a crate that overrides
+  the setting without a listing, must each make the check fail.
+- **`// SAFETY:` comments.** `clippy::undocumented_unsafe_blocks = "deny"` in the three crates.
+- **Layouts.** Compile-time size, alignment and field-offset assertions for the Audio Unit
+  structs, replacing or extending the macOS test.
+- **Interface contracts.** Review checks that each `// SAFETY:` comment names an invariant
+  from its crate's interface contract.
 
 ## Consequences
 
-- Reviewers know where to look hardest: the three `ffi` trees and the listed functions.
-- A new native integration costs a crate and a record amendment, which is deliberate.
-- Follow-ups: move the scanner OS calls in `isolated.rs` into a small allowed module, or keep
-  them listed as above; correct the `Cargo.toml` comments either way; then the enforcement
-  items above, each in its own PR citing this record.
+- Reviewers know where to look hardest: the listed locations, read against each crate's
+  interface contract.
+- A new native integration costs a crate, a contract and a record amendment, which is
+  deliberate.
+- This record can be accepted before the code meets it; the gaps are tracked below.
+
+## Compliance
+
+Known gaps against this record (issues to be filed once it is accepted):
+
+- No crate has an interface contract yet.
+- No location check exists.
+- `clippy::undocumented_unsafe_blocks` is not enabled.
+- Audio Unit layout checks are test-time, macOS-only, and cover sizes and some offsets, not
+  alignment or every field.
+- The `Cargo.toml` comments in `clap-host` and `vst3-host` describe the allowed locations
+  wrongly.
 
 ## Amendments
 

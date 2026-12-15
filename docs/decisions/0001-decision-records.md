@@ -1,7 +1,7 @@
 # 0001. Decision records
 
 - **Status:** Proposed
-- **Date:** 2026-12-14
+- **Date:** 2026-12-14 (revised 2026-12-15 after review)
 
 ## Context
 
@@ -31,17 +31,28 @@ SoundCraft only.
    it. They look for failure modes, constraints it misses, conflicts with accepted records, and
    claims that cannot be tested. Findings go in the PR; the author answers each one by changing
    the record or saying why not. Agents can be reviewers.
-4. **Objection window.** 7 days after the record is marked ready. An objection that is not
-   answered blocks acceptance. Typo-level amendments (wording, links, no change of meaning) may
-   be accepted without waiting.
-5. **Acceptance.** A person with merge rights on storytold/soundcraft accepts a record by
+4. **Objection window.** 7 days after the record is marked ready. A substantive revision
+   restarts it: one that changes what the record guarantees, assumes or requires of a PR.
+   Typo-level changes (wording, links, no change of meaning) do not restart it, and typo-level
+   amendments to an accepted record may be accepted without waiting.
+5. **Objections.** Answering an objection is not resolving it. An objection is resolved when
+   the reviewer who raised it agrees, or when a maintainer with merge rights who did not write
+   the record decides it, writing the decision and the reason in the PR. An unresolved
+   objection blocks acceptance.
+6. **Acceptance.** A person with merge rights on storytold/soundcraft accepts a record by
    setting its status to Accepted and merging. Rejection works the same way, with the reason
    written in the record.
-6. **Citing.** A PR that implements a record names it in its description (`Implements 0002`).
-7. **Amendments.** If implementation shows the design is wrong, amend the record first, in its
+7. **Citing.** A PR that implements a record names it in its description (`Implements 0002`).
+8. **Amendments.** If implementation shows the design is wrong, amend the record first, in its
    own PR or as the first commit of the implementing PR, then change the code. Amendments are
    dated entries under `## Amendments` and go through the same review, except typo-level ones.
-8. **Lessons.** Mistakes worth not repeating go in [`docs/lessons.md`](../lessons.md), one
+9. **Scope of the exemption.** Bug fixes and small changes need no record, unless the fix
+   changes a contract an accepted record sets, or an established architectural contract (a
+   layer boundary, a realtime rule, a file format). Then it needs a record or an amendment first.
+10. **Compliance.** A record can be accepted before the code meets it. Known gaps are listed in
+   the record's `## Compliance` section, each with a linked issue. A PR that closes a gap
+   removes it from the list and cites the record.
+11. **Lessons.** Mistakes worth not repeating go in [`docs/lessons.md`](../lessons.md), one
    entry each. Agents read it before starting work. A lesson that becomes a rule moves into a
    record and the entry links to it.
 
@@ -77,6 +88,14 @@ SoundCraft only.
   - **0004. Order of foundations.** Realtime execution contracts and their verification first
     (cross-platform CI is blocked on #1654, #1664 and #2382), then the clock architecture,
     before the timing PRs #1735, #1736 and #1776 land.
+  - **0005. Plugin isolation and deadlines.** Which plugins run in another process and when
+    (scan, parameter discovery, playback), and what the renderer does when a plugin misses its
+    deadline: live (drop only the affected path, discard late results safely) and offline
+    (wait or fail, never silently omit). May fold into 0004.
+
+## Compliance
+
+None: this record sets a process, not code.
 
 ## Amendments
 
