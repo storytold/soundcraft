@@ -118,6 +118,7 @@ works across the suite) keep the agent to the folders you give it:
   `file.import_clip_groups`, `file.import_session_data`, `track.load_preset` and
   `mix.sampler_load`. The media a session file names is read too, so an opened session whose
   audio paths lead outside the read roots loads without that audio and lists it under `missing`.
+  `media.configure` takes only Media Folders inside a read root.
 - Every file a command writes must lie inside a **write root**: `save_session`, `session.save`,
   `session.save_as`, `session.save_copy`, `session.save_template`, `bounce_mix` and
   `file.bounce_mix`, `file.bounce_stems`, `file.export_clips`, `file.export_midi`,
@@ -141,11 +142,10 @@ works across the suite) keep the agent to the folders you give it:
   inside `/work`. Links are resolved first, so on Windows a differently cased spelling of a folder
   that is the same folder lands inside its root, while on a case-sensitive directory two folders
   that differ only in case stay apart. On Windows device names (`CON`, `NUL`, `COM1`...) are refused.
-  So are paths on another computer (`\\server\share\...`, `\\?\UNC\...`) and device paths
-  (`\\.\...`, `\\?\GLOBALROOT\...`), from their text, before anything looks them up: looking up a
-  network path connects to that computer. A root on another computer is refused at start for the
-  same reason. To work in a network folder, map it to a drive letter and give the root and the
-  paths on that drive.
+  A network path (`\\server\share\...`, `\\?\UNC\...`, WebDAV's `\\host@SSL\share\...`), a device path (`\\.\...`) or a
+  verbatim path that isn't a disk (a volume by its `\\?\Volume{…}` name is local) is refused by its name before anything looks it up, since looking it up would
+  contact that host, unless a root is on the same server and share (or the same verbatim prefix). A link whose
+  target is one of those is refused from the link's text, before it is followed. On Windows a name that ends in a period or a space, in a path or as a link's target, is refused too, since Windows trims it where it looks a name up. The check and the open are two steps on a name, so a link put in place between them is not seen: this is a known residual risk of path-based confinement, and closing it means opening every folder by a handle and working relative to it. Until then, keep a host from being contacted at all: block outbound SMB (TCP 445) and WebDAV from the machine or account that runs the server, and set the Windows policy "Restrict NTLM: Outgoing NTLM traffic to remote servers" to deny, so no credentials leave even if a link is swapped in time.
 - A refused path is an ordinary tool error the agent can read and correct, for example
   `automation path rejected: outside the write root /work/project/out: /etc/x.wav` (with several,
   `outside the write roots /work/project/out, /tmp/scratch: ...`) or

@@ -18,6 +18,7 @@ use about::{about, session_info};
 pub use clips::clip_list;
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
+pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};
