@@ -221,6 +221,19 @@ fn rust_reader_turns_an_aaf_file_into_editable_tracks() {
 }
 
 #[test]
+fn preview_names_every_missing_wav_when_no_media_resolves() {
+    let f = AafFolder::new();
+    let names = ["Diálogo á #1.wav", "Ambiente estéreo.wav"];
+    for name in names {
+        std::fs::remove_file(f.dir.join(name)).unwrap();
+    }
+    let error = f.preview().unwrap_err().to_string();
+    for name in names {
+        assert!(error.contains(name), "{error}");
+    }
+}
+
+#[test]
 fn missing_media_is_reported_and_its_edits_skipped_without_failing_the_import() {
     let f = AafFolder::new();
     std::fs::remove_file(f.dir.join("Diálogo á #1.wav")).unwrap();

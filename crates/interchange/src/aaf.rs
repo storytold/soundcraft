@@ -47,6 +47,15 @@ fn fail(s: impl Into<String>) -> ImportError {
     ImportError(s.into())
 }
 
+fn all_media_missing<'a>(paths: impl Iterator<Item = &'a str>) -> ImportError {
+    let mut message = String::from("Missing media: none of the referenced files were found");
+    for (index, path) in paths.enumerate() {
+        message.push_str(if index == 0 { ": " } else { ", " });
+        message.push_str(path);
+    }
+    fail(message)
+}
+
 /// Upper bound on mobs, slots, components and collection entries.
 pub const MAX_ITEMS: usize = 100_000;
 /// Upper bound on structured-storage directory entries (storages and streams).
@@ -949,8 +958,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         b.warnings.push(format!("Missing media: {}; locator={}; {} edit(s) skipped", m.path, m.url, m.edits));
     }
     if b.sources.is_empty() && !b.missing.is_empty() {
-        let names: Vec<&str> = b.missing.iter().map(|m| m.path.as_str()).collect();
-        return Err(fail(format!("Missing media: none of the referenced files were found: {}", names.join(", "))));
+        return Err(all_media_missing(b.missing.iter().map(|m| m.path.as_str())));
     }
     let mut rates: Vec<u32> = b.sources.iter().map(|s| s.sample_rate).collect();
     rates.sort_unstable();
@@ -1059,7 +1067,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         sources.push(Media { file_reference, key: i.to_string(), name, path, channels, frames: src.frames, sample_rate: src.sample_rate });
     }
     let Some(sample_rate) = sources.first().map(|s| s.sample_rate) else {
-        return Err(fail("Missing media: none of the referenced files were found"));
+        return Err(all_media_missing(missing.iter().map(|(_, path)| path.as_str())));
     };
     if sources.iter().any(|s| s.sample_rate != sample_rate) {
         return Err(fail("Require at least one source and a single source sample rate; no resampling yet"));
