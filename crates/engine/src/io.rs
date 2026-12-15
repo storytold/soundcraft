@@ -975,21 +975,35 @@ fn back_up(file: &Path) {
             }
         }
     }
-    let Some((next, prune)) = backup_plan(&found, &taken) else {
-        log::warn!("no backup of {}: backup numbers are exhausted", file.display());
+    // A name the scan didn't see can still be taken: on a volume that ignores case, renaming
+    // `song.scraft` to `Song.scraft` leaves `song backup 1.scraft`, which isn't this session's
+    // backup but holds the name `Song backup 1.scraft`. Such a name counts as taken and the next
+    // free one is tried; each try takes one more number, so this ends when the numbers run out.
+    loop {
+        let Some((next, prune)) = backup_plan(&found, &taken) else {
+            log::warn!("no backup of {}: backup numbers are exhausted", file.display());
+            return;
+        };
+        let dest = backups.join(format!("{prefix}{next}{suffix}"));
+        if let Err(err) = crate::file_access::check_write(&dest) {
+            log::warn!("no backup of {}: {err}", file.display());
+            return;
+        }
+        match std::fs::create_dir_all(&backups).and_then(|()| copy_new(file, &dest)) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                taken.insert(next);
+                continue;
+            }
+            Err(err) => {
+                log::warn!("no backup of {}: {err}", file.display());
+                return;
+            }
+        }
+        for name in prune {
+            let _ = std::fs::remove_file(backups.join(name));
+        }
         return;
-    };
-    let dest = backups.join(format!("{prefix}{next}{suffix}"));
-    if let Err(err) = crate::file_access::check_write(&dest) {
-        log::warn!("no backup of {}: {err}", file.display());
-        return;
-    }
-    if let Err(err) = std::fs::create_dir_all(&backups).and_then(|()| copy_new(file, &dest)) {
-        log::warn!("no backup of {}: {err}", file.display());
-        return;
-    }
-    for name in prune {
-        let _ = std::fs::remove_file(backups.join(name));
     }
 }
 

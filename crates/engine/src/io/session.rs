@@ -922,6 +922,32 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A session renamed by case only (`song.scraft` to `Song.scraft`): on a volume that ignores
+    /// case, the old `song backup 1.scraft` holds the name `Song backup 1.scraft` though the scan
+    /// doesn't count it. The save steps past such names instead of giving up, and the old backups
+    /// are left as they were. (On a volume that tells case apart nothing collides, and the same
+    /// holds.)
+    #[test]
+    fn a_session_renamed_by_case_only_still_gets_a_backup() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-case-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lower = dir.join("song.scraft");
+        for i in 0..2 {
+            std::fs::write(&lower, format!("lower {i}")).unwrap();
+            back_up(&lower);
+        }
+        let upper = dir.join("Song.scraft");
+        std::fs::rename(&lower, &upper).unwrap();
+        std::fs::write(&upper, "upper").unwrap();
+        back_up(&upper);
+        let mut contents: Vec<String> =
+            std::fs::read_dir(dir.join("Backups")).unwrap().flatten().map(|f| std::fs::read_to_string(f.path()).unwrap()).collect();
+        contents.sort();
+        assert_eq!(contents, ["lower 0", "lower 1", "upper"], "the renamed session got its backup and the old ones stayed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// On a shared folder the file server stamps each file, and its clock can run well ahead of
     /// this machine's. A backup a real save wrote is then dated in this machine's future, but not
     /// past the session file it was copied from, which the same server stamped later. It is never
