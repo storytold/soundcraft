@@ -6,6 +6,7 @@
 
 use crate::SoundApp;
 use serde_json::Value;
+use soundcraft_engine::file_access;
 use std::collections::VecDeque;
 
 /// Imports waiting and the one decoding now. One file decodes at a time: each can take gigabytes.
@@ -32,15 +33,23 @@ struct Queued {
     roots: Option<Roots>,
 }
 
-type Roots = std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>;
+impl Queued {
+    fn new(params: Value) -> Self {
+        Self { params, roots: file_access::current() }
+    }
+}
+
+type Roots = std::sync::Arc<file_access::AutomationRoots>;
 
 #[cfg(not(target_arch = "wasm32"))]
 type Worker = std::sync::mpsc::Receiver<Result<soundcraft_engine::io::DecodedImport, String>>;
 
 #[cfg(not(target_arch = "wasm32"))]
 struct Running {
-    params: Value,
-    roots: Option<Roots>,
+    job: Queued,
+    /// A Link cancelled because another document opened: its slot is kept until the decoder
+    /// returns, and what it sends is dropped.
+    cancelled: bool,
     name: String,
     /// The session rate the audio is decoded for.
     rate: u32,
@@ -67,6 +76,19 @@ impl Drop for Imports {
 }
 
 impl Imports {
+    /// A queued Link belongs to the document where it was requested.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn cancel_links(&mut self) {
+        self.queue.retain(|q| !linking(&q.params));
+        // A decoder may still own a large buffer. Keep its slot until it returns,
+        // even if the new document immediately queues another import.
+        if let Some(r) = self.running.as_mut()
+            && linking(&r.job.params)
+        {
+            r.cancelled = true;
+        }
+    }
+
     /// Whether a file is decoding or waiting.
     pub fn busy(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
@@ -119,8 +141,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
             })
             .collect();
         if !singles.is_empty() {
-            let roots = soundcraft_engine::file_access::current();
-            app.imports.queue.extend(singles.into_iter().map(|params| Queued { params, roots: roots.clone() }));
+            app.imports.queue.extend(singles.into_iter().map(Queued::new));
             return;
         }
     }
@@ -128,7 +149,7 @@ pub fn start(app: &mut SoundApp, params: Value) {
         run_now(app, params);
         return;
     }
-    app.imports.queue.push_back(Queued { params, roots: soundcraft_engine::file_access::current() });
+    app.imports.queue.push_back(Queued::new(params));
 }
 
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
@@ -140,23 +161,24 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
         // the next waits for it, so cancelling and importing again never runs two at once.
         if app.imports.running.is_none()
             && app.imports.stopping.is_empty()
-            && let Some(next) = app.imports.queue.pop_front()
+            && let Some(job) = app.imports.queue.pop_front()
         {
-            spawn(app, next, ctx);
+            spawn(app, job, ctx);
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
         let _ = ctx;
-        while let Some(next) = app.imports.queue.pop_front() {
-            soundcraft_engine::file_access::confine(next.roots.as_ref(), || run_now(app, next.params));
+        while let Some(job) = app.imports.queue.pop_front() {
+            file_access::confine(job.roots.as_ref(), || run_now(app, job.params));
         }
     }
 }
 
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn(app: &mut SoundApp, next: Queued, ctx: &egui::Context) {
-    let Queued { params, roots } = next;
+fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
+    let params = &job.params;
+    let roots = job.roots.clone();
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
     let name = file_name(&path);
     let rate = app.engine.session().sample_rate.hz();
@@ -167,22 +189,27 @@ fn spawn(app: &mut SoundApp, next: Queued, ctx: &egui::Context) {
     let cancel = large.as_ref().map_or_else(Default::default, |l| std::sync::Arc::clone(&l.cancel));
     let (tx, rx) = std::sync::mpsc::channel();
     let ctx = ctx.clone();
-    let worker_roots = roots.clone();
+    #[cfg(any(unix, windows))]
+    let folders = linking(params).then(|| app.engine.media_catalog.clone());
     let work = move || {
         // Reading the file, writing a conversion and removing it all stay inside the folders the
         // import was asked for in.
-        let r = soundcraft_engine::file_access::confine(worker_roots.as_ref(), || {
-            soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref()).map_err(|e| e.to_string())
+        let r = file_access::confine(roots.as_ref(), || {
+            #[cfg(any(unix, windows))]
+            if let Some(folders) = &folders {
+                return soundcraft_engine::io::decode_link(&path, rate, folders);
+            }
+            soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref())
         });
-        let _ = tx.send(r);
+        let _ = tx.send(r.map_err(|e| e.to_string()));
         ctx.request_repaint();
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
         // No status line here: it may hold the previous file's failure, and the progress note names this file.
-        Ok(_) => app.imports.running = Some(Running { params, roots, name, rate, session, rx, cancel }),
+        Ok(_) => app.imports.running = Some(Running { job, name, rate, session, rx, cancel, cancelled: false }),
         // No thread to spare: import the old way rather than not at all.
         Err(_) => {
-            soundcraft_engine::file_access::confine(roots.as_ref(), || run_now(app, params));
+            file_access::confine(job.roots.as_ref(), || run_now(app, job.params));
         }
     }
 }
@@ -197,18 +224,23 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { params, roots, name, rate, session, .. }) = app.imports.running.take() else { return };
+    let Some(Running { job, name, rate, session, cancelled: false, .. }) = app.imports.running.take() else { return };
     // Another session was opened meanwhile, or the rate changed: decode again for the session open
     // now. A file converted into the old session's folder is removed as `done` is dropped.
     if session != app.engine.session_serial() || rate != app.engine.session().sample_rate.hz() {
-        app.imports.queue.push_front(Queued { params, roots });
+        app.imports.queue.push_front(job);
         return;
     }
     match done {
         Ok(decoded) => {
             app.engine.offer_import(decoded);
-            if soundcraft_engine::file_access::confine(roots.as_ref(), || run_now(app, params)) {
-                app.ui.status = crate::localized_format!("Imported {name}", name = name);
+            let linking = linking(&job.params);
+            if file_access::confine(job.roots.as_ref(), || run_now(app, job.params)) {
+                app.ui.status = if linking {
+                    crate::localized_format!("Linked {name}", name = name)
+                } else {
+                    crate::localized_format!("Imported {name}", name = name)
+                };
             }
             app.engine.drop_offered_imports();
         }
@@ -218,6 +250,12 @@ fn finish(app: &mut SoundApp) {
 
 fn file_name(path: &str) -> String {
     std::path::Path::new(path).file_name().map_or_else(|| path.to_string(), |n| n.to_string_lossy().into_owned())
+}
+
+/// Whether the file is to be played from where it is, not copied into the session.
+#[cfg(not(target_arch = "wasm32"))]
+fn linking(params: &Value) -> bool {
+    params.get("link").and_then(Value::as_bool) == Some(true)
 }
 
 /// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
@@ -284,6 +322,36 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         panic!("import never finished");
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_cancelled_link_keeps_its_slot_until_the_decoder_returns() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let (tx, rx) = std::sync::mpsc::channel();
+        app.imports.running = Some(Running {
+            job: Queued::new(json!({"path":"old.wav","link":true})),
+            name: "old.wav".into(),
+            rate: 48_000,
+            session: app.engine.session_serial(),
+            rx,
+            cancel: Default::default(),
+            cancelled: false,
+        });
+        app.run("session.new", json!({"sample_rate":96000})).unwrap();
+        let wav = tone_wav("next.wav");
+        start(&mut app, json!({"path":wav}));
+        step(&mut app, &ctx);
+        assert_eq!(app.imports.queue.len(), 1, "the next decoder must wait");
+        assert!(app.imports.running.as_ref().unwrap().cancelled);
+        tx.send(Err("stale error".into())).unwrap();
+        step(&mut app, &ctx);
+        assert!(app.imports.queue.is_empty(), "the rate change must not requeue a cancelled job");
+        assert_eq!(app.imports.running.as_ref().unwrap().name, "next.wav");
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().sources.len(), 1);
+        assert!(app.ui.status.starts_with("Imported next.wav"));
     }
 
     /// Issue #597: starting an import returns at once; the clip lands, as one undo step, later.
