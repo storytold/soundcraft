@@ -1048,3 +1048,24 @@ fn empty_automation_lanes_do_not_use_up_the_event_budget() {
     let mut e = Engine::new(s);
     assert_eq!(e.execute("edit.repeat", &json!({"count": 999})).unwrap()["repeats"], 999);
 }
+
+#[test]
+fn a_sysex_event_before_tick_zero_is_refused_like_a_note_or_controller() {
+    let sysex = || soundcraft_midi::SysExEvent { tick: -1, status: 0xF0, data: vec![0x7D, 0x01, 0xF7] };
+    // A whole-clip copy and a piece copy of a clip holding the event, and a whole copy of a clip whose saved
+    // performance holds it: each is refused with nothing changed, as a negative note or controller tick is.
+    for (piece, in_performance) in [(false, false), (true, false), (false, true)] {
+        let (mut e, midi, id) = midi_fixture(48_000, 0, 1000, &[10]);
+        if in_performance {
+            let mut original = Sequence::default();
+            original.sysex.push(sysex());
+            e.session_mut().midi_originals.insert(id.0, original);
+        } else {
+            let clip = e.session_mut().track_mut(midi).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
+            let ClipContent::Midi { sequence } = &mut clip.content else { panic!("not MIDI") };
+            sequence.sysex.push(sysex());
+        }
+        let end = if piece { 500 } else { 1000 };
+        assert_refused(e, "edit.duplicate", json!({"start": 0, "end": end}));
+    }
+}

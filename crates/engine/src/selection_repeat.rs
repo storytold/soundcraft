@@ -151,7 +151,8 @@ fn check_sequence(sequence: &soundcraft_midi::Sequence) -> Result<()> {
                 soundcraft_midi::CtrlKind::PolyPressure(pitch) => pitch > 127 || !(0..=127).contains(&c.value),
                 _ => !(0..=127).contains(&c.value),
             }
-    }) {
+    }) || sequence.sysex.iter().any(|e| e.tick < 0)
+    {
         return Err(unsupported("MIDI content contains invalid events"));
     }
     Ok(())
