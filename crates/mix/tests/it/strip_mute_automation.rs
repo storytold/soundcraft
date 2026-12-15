@@ -121,6 +121,37 @@ fn a_soloed_source_mutes_the_aux_it_feeds_unless_the_aux_is_solo_safe() {
     assert_eq!(rendered(&s, 512), reference, "Solo Safe keeps the aux audible");
 }
 #[test]
+fn a_soloed_source_send_mutes_the_aux_it_feeds_unless_the_aux_is_solo_safe() {
+    let (mut s, source) = fixture();
+    let bus = s.add_bus("Feed", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Return"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.output = Route::Main;
+    let tr = s.track_mut(source).unwrap();
+    tr.mixer.output = Route::None;
+    let mut send = SendSlot::new(Route::Bus(bus));
+    send.level_db = 0.0;
+    tr.mixer.sends[0] = Some(send);
+    let reference = rendered(&s, 512);
+    s.track_mut(source).unwrap().mixer.solo = true;
+    assert!(rendered(&s, 512).iter().flatten().all(|x| x.abs() < 1e-6), "the aux fed by the soloed source's send is muted");
+    s.track_mut(aux).unwrap().mixer.solo_safe = true;
+    assert_eq!(rendered(&s, 512), reference, "Solo Safe keeps the send-fed aux audible");
+}
+#[test]
+fn a_soloed_source_keeps_the_routing_folder_it_feeds_audible_without_solo_safe() {
+    let (mut s, source) = fixture();
+    let bus = s.add_bus("Folder Bus", ChannelFormat::Stereo);
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Folder"));
+    s.track_mut(folder).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(folder).unwrap().mixer.output = Route::Main;
+    s.track_mut(source).unwrap().mixer.output = Route::Bus(bus);
+    let reference = rendered(&s, 512);
+    assert!(!s.track(folder).unwrap().mixer.solo_safe, "the folder starts with Solo Safe off");
+    s.track_mut(source).unwrap().mixer.solo = true;
+    assert_eq!(rendered(&s, 512), reference, "a routing folder keeps the implicit solo with Solo Safe off");
+}
+#[test]
 fn static_mute_and_solo_suppression_cannot_be_reopened_by_automation() {
     for solo in [false, true] {
         let (mut s, t) = fixture();

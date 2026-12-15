@@ -1,11 +1,11 @@
-//! Modifier clicks on the track headers' Solo and Mute buttons.
+//! Modifier clicks on the track headers' and Mix window strips' Solo and Mute buttons.
 
 use egui::{Event, Modifiers, PointerButton, vec2};
 use egui_kittest::Harness;
 use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::TrackKind;
-use soundcraft_ui_egui::{Services, SoundApp};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
 
 const ALT: Modifiers = Modifiers { alt: true, ..Modifiers::NONE };
 const SHIFT: Modifiers = Modifiers { shift: true, ..Modifiers::NONE };
@@ -48,6 +48,25 @@ fn harness(xor: bool) -> Harness<'static, SoundApp> {
             app,
         );
     for _ in 0..6 {
+        step(&mut h);
+    }
+    h
+}
+
+/// The Mix window with the demo tracks, whose strips carry their own Solo and Mute buttons.
+fn mix_harness() -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.window = MainWindow::Mix;
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    for _ in 0..8 {
         step(&mut h);
     }
     h
@@ -111,6 +130,24 @@ fn command_click_on_solo_toggles_solo_safe_only() {
     click(&mut h, "Solo for Kick", CMD);
     assert!(safe(&h).is_empty());
     assert!(!says_solo_safe(&h, "Solo for Kick"), "the mark goes with Solo Safe");
+}
+
+#[test]
+fn command_click_on_a_mix_strip_solo_toggles_solo_safe_only() {
+    let mut h = mix_harness();
+    let safe = |h: &Harness<'_, SoundApp>| on(h, |t| t.mixer.solo_safe);
+    click(&mut h, "Solo for Kick", CMD);
+    assert_eq!(safe(&h), ["Kick"]);
+    assert!(soloed(&h).is_empty(), "toggling Solo Safe does not solo the track");
+    assert!(says_solo_safe(&h, "Solo for Kick"), "a Solo Safe strip's Solo button says so");
+    assert!(!says_solo_safe(&h, "Solo for Snare"));
+    click(&mut h, "Solo for Snare", Modifiers::NONE);
+    assert_eq!(soloed(&h), ["Snare"], "a plain click on a Mix strip's Solo still solos that track");
+    assert_eq!(safe(&h), ["Kick"], "a plain click leaves Solo Safe alone");
+    click(&mut h, "Solo for Kick", CMD);
+    assert!(safe(&h).is_empty());
+    assert!(!says_solo_safe(&h, "Solo for Kick"), "the mark goes with Solo Safe");
+    assert_eq!(soloed(&h), ["Snare"], "clearing Solo Safe does not change the solo");
 }
 
 #[test]

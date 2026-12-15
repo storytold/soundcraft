@@ -166,25 +166,72 @@ fn member_through_aux(by_send: bool, solo_vca: bool) -> Session {
     s
 }
 
+/// The aux in a [`member_through_aux`] session.
+fn aux_of(s: &Session) -> TrackId {
+    s.tracks.iter().find(|t| t.kind == TrackKind::Aux).map(|t| t.id).unwrap()
+}
+
+/// The same routing as [`member_through_aux`] with the aux turned into a routing folder: member, other, folder, VCA.
+fn member_through_folder(solo_vca: bool) -> Session {
+    let mut s = member_through_aux(false, solo_vca);
+    let folder = aux_of(&s);
+    s.track_mut(folder).unwrap().kind = TrackKind::Folder;
+    s
+}
+
 #[test]
-fn a_soloed_vcas_member_feeds_its_aux_through_the_output() {
-    let (vca, own) = (member_through_aux(false, true), member_through_aux(false, false));
+fn a_soloed_vcas_member_mutes_the_aux_it_feeds_until_the_aux_is_solo_safe() {
+    let (mut vca, mut own) = (member_through_aux(false, true), member_through_aux(false, false));
+    for s in [&mut vca, &mut own] {
+        assert!(render_range(s, Range::new(0, 4800), 512).iter().flatten().all(|x| x.abs() < 1e-6), "the aux the soloed member feeds is muted");
+    }
+    assert_eq!(shaded(&vca), [false, true, true, false], "member, other, aux, VCA");
+    assert_eq!(shaded(&own), shaded(&vca));
+    let (vca_aux, own_aux) = (aux_of(&vca), aux_of(&own));
+    for (s, aux) in [(&mut vca, vca_aux), (&mut own, own_aux)] {
+        s.track_mut(aux).unwrap().mixer.solo_safe = true;
+    }
     let out = render_range(&vca, Range::new(0, 4800), 512);
-    assert!(out[0][2000].abs() > 0.1, "the aux carries the member: {}", out[0][2000]);
-    // Soloing the VCA sounds as soloing the member itself.
+    assert!(out[0][2000].abs() > 0.1, "the Solo Safe aux carries the member: {}", out[0][2000]);
+    // Soloing the VCA sounds as soloing the member itself once the aux is Solo Safe.
     assert_eq!(out, render_range(&own, Range::new(0, 4800), 512));
     assert_eq!(shaded(&vca), [false, true, false, false], "member, other, aux, VCA");
     assert_eq!(shaded(&own), shaded(&vca));
 }
 
 #[test]
-fn a_soloed_vcas_member_feeds_its_send_return() {
-    let (vca, own) = (member_through_aux(true, true), member_through_aux(true, false));
+fn a_soloed_vcas_member_send_mutes_the_aux_it_feeds_until_the_aux_is_solo_safe() {
+    let (mut vca, mut own) = (member_through_aux(true, true), member_through_aux(true, false));
+    for s in [&mut vca, &mut own] {
+        assert!(
+            render_range(s, Range::new(0, 4800), 512).iter().flatten().all(|x| x.abs() < 1e-6),
+            "the send return the soloed member feeds is muted"
+        );
+    }
+    assert_eq!(shaded(&vca), [false, true, true, false], "member, other, aux, VCA");
+    assert_eq!(shaded(&own), shaded(&vca));
+    let (vca_aux, own_aux) = (aux_of(&vca), aux_of(&own));
+    for (s, aux) in [(&mut vca, vca_aux), (&mut own, own_aux)] {
+        s.track_mut(aux).unwrap().mixer.solo_safe = true;
+    }
     let out = render_range(&vca, Range::new(0, 4800), 512);
-    assert!(out[0][2000].abs() > 0.1, "the send return carries the member: {}", out[0][2000]);
+    assert!(out[0][2000].abs() > 0.1, "the Solo Safe send return carries the member: {}", out[0][2000]);
     assert_eq!(out, render_range(&own, Range::new(0, 4800), 512));
     assert_eq!(shaded(&vca), [false, true, false, false], "member, other, aux, VCA");
     assert_eq!(shaded(&own), shaded(&vca));
+}
+
+#[test]
+fn a_soloed_vcas_member_keeps_the_routing_folder_it_feeds_audible_without_solo_safe() {
+    for solo_vca in [false, true] {
+        let s = member_through_folder(solo_vca);
+        let folder = s.tracks.iter().find(|t| t.kind == TrackKind::Folder).map(|t| t.id).unwrap();
+        assert_eq!(s.track(folder).unwrap().kind, TrackKind::Folder);
+        assert!(!s.track(folder).unwrap().mixer.solo_safe, "Solo Safe is off");
+        let out = render_range(&s, Range::new(0, 4800), 512);
+        assert!(out[0][2000].abs() > 0.1, "solo_vca {solo_vca}: the folder carries the member: {}", out[0][2000]);
+        assert_eq!(shaded(&s), [false, true, false, false], "solo_vca {solo_vca}: member, other, folder, VCA");
+    }
 }
 
 #[test]
