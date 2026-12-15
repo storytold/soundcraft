@@ -3759,6 +3759,39 @@ fn only_the_part_of_a_stop_in_view_is_described() {
 }
 
 #[test]
+fn markers_at_one_sample_each_show_their_colour_in_the_notch() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 300.0);
+    let (red, blue) = ([200, 40, 40], [40, 80, 220]);
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Intro", at, 1, red);
+    point_marker(s, "Count-in", at, 1, blue);
+    h.run_steps(2);
+    let x = x_of(h.state().engine.session(), tl, at);
+    let rows = h.state().edit_layout.rows.clone();
+    let gap = (rows[0].1[3] + rows[1].1[1]) / 2.0;
+    // The part of the notch each colour leaves showing: its diamond, cut to where it is clipped.
+    let shown = |colour: [u8; 3]| -> Vec<Rect> {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::Path(p) if p.fill == rgb(colour) => Some(Rect::from_points(&p.points).intersect(c.clip_rect)),
+                _ => None,
+            })
+            .filter(|r| r.is_positive() && r.x_range().contains(x) && (r.min.y - 4.0..=r.max.y + 4.0).contains(&gap))
+            .collect()
+    };
+    let (reds, blues) = (shown(red), shown(blue));
+    assert_eq!((reds.len(), blues.len()), (1, 1), "each colour has its part of the notch in the first gap");
+    let (r, b) = (reds[0], blues[0]);
+    assert!(!r.intersect(b).is_positive(), "neither colour covers the other: {r:?} {b:?}");
+    let whole = r.union(b);
+    assert!(whole.height() <= rows[0].1[3] - rows[0].1[1], "the parts stay within one notch: {whole:?}");
+}
+
+#[test]
 fn only_point_markers_on_shown_rulers_leave_notches() {
     let (mut h, _) = marker_harness();
     let tl = timeline(&h);

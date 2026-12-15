@@ -1,9 +1,10 @@
 use super::drag::move_landings;
 use super::input::midi_clip_span;
 use super::layout::x_of;
-use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane};
+use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane, stripe};
 use super::scroll::{FollowFrame, follow_update};
 use super::{Color32, EditMode, Gesture, Rect, Samples, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, pos2, rgb};
+use soundcraft_model::MemoryLocation;
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
 /// grey, apart from the insertion colour of the edit cursor that stands beside it.
@@ -150,18 +151,28 @@ fn marker_notches(painter: &egui::Painter, s: &Session, tl: Rect, rows: &[(u64, 
         return;
     }
     let lanes: Vec<u8> = s.edit.rulers.iter().filter_map(|id| marker_lane(id)).collect();
-    for m in s.markers.iter().filter(|m| lanes.iter().any(|&lane| is_ruler_point_marker(m, lane))) {
-        let x = x_of(s, tl, m.start);
+    // The shown point markers in pin order (by start, then ruler, then number), so markers at one
+    // sample, on one ruler or several, split their notch into stripes as they split their pin.
+    let mut points: Vec<(usize, &MemoryLocation)> =
+        s.markers.iter().filter_map(|m| lanes.iter().position(|&lane| is_ruler_point_marker(m, lane)).map(|l| (l, m))).collect();
+    points.sort_by_key(|(l, m)| (m.start, *l, m.number));
+    for group in points.chunk_by(|a, b| a.1.start == b.1.start) {
+        let x = x_of(s, tl, group[0].1.start);
         if x < tl.min.x - HALF_W || x > tl.max.x + HALF_W {
             continue;
         }
-        let col = marker_colour(m);
+        let n = group.len();
         for &(y, half_h) in &gaps {
-            painter.add(Shape::convex_polygon(
-                vec![pos2(x, y - half_h), pos2(x + HALF_W, y), pos2(x, y + half_h), pos2(x - HALF_W, y)],
-                col,
-                Stroke::NONE,
-            ));
+            let diamond = vec![pos2(x, y - half_h), pos2(x + HALF_W, y), pos2(x, y + half_h), pos2(x - HALF_W, y)];
+            if n == 1 {
+                painter.add(Shape::convex_polygon(diamond, marker_colour(group[0].1), Stroke::NONE));
+                continue;
+            }
+            for (k, (_, m)) in group.iter().enumerate() {
+                let (y0, y1) = stripe(y - half_h, y + half_h, k, n);
+                let band = painter.with_clip_rect(Rect::from_min_max(pos2(x - HALF_W, y0), pos2(x + HALF_W, y1)));
+                band.add(Shape::convex_polygon(diamond.clone(), marker_colour(m), Stroke::NONE));
+            }
         }
     }
 }

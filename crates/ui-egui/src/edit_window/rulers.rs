@@ -217,7 +217,7 @@ pub(super) const MIN_BAND_W: f32 = 6.0;
 const MARKER_REACH: f32 = 8.0;
 
 /// Stripe `k` of `n` between `top` and `bottom`.
-fn stripe(top: f32, bottom: f32, k: usize, n: usize) -> (f32, f32) {
+pub(super) fn stripe(top: f32, bottom: f32, k: usize, n: usize) -> (f32, f32) {
     let h = (bottom - top) / n as f32;
     (top + h * k as f32, top + h * (k + 1) as f32)
 }
