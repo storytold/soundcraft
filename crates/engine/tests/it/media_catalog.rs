@@ -355,7 +355,7 @@ fn recording_into(dir: &Path, media: &Path) -> (Engine, TrackId) {
 /// The files the recorder writes into the Media Folder for a take of `parts` files, and its plan.
 fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, Vec<(TrackId, PathBuf)>) {
     let media = io::record_folder(e).unwrap().unwrap();
-    let (track, _, path) = io::plan_takes(e, dir, 1).remove(0);
+    let (track, _, path) = io::plan_takes(e, dir, 1).unwrap().remove(0);
     let first = io::take_into(&media, &path);
     let files = (1..).zip(parts).map(|(n, audio)| {
         let path = if n == 1 { first.clone() } else { io::take_part(&first, n) };

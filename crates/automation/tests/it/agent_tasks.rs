@@ -39,6 +39,50 @@ fn handshake_and_tool_list() {
 }
 
 #[test]
+fn new_session_accepts_bit_depth_and_defaults_to_24_bit() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    let r = rpc(&mut s, 1, "tools/list", json!({}));
+    let new_session = r["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "new_session").unwrap();
+    let supported = [
+        (json!(16), "Int16"),
+        (json!("16"), "Int16"),
+        (json!(24), "Int24"),
+        (json!("24"), "Int24"),
+        (json!(32), "Float32"),
+        (json!("32"), "Float32"),
+        (json!("32f"), "Float32"),
+    ];
+    let advertised = new_session["inputSchema"]["properties"]["bit_depth"]["enum"].as_array().unwrap();
+    assert_eq!(advertised.len(), supported.len());
+    for (argument, expected) in supported {
+        assert!(advertised.contains(&argument), "{argument} is not advertised");
+        tool(&mut s, "new_session", json!({"bit_depth": argument}));
+        assert_eq!(session(&mut s)["bit_depth"], expected, "{argument}");
+    }
+    tool(&mut s, "new_session", json!({}));
+    assert_eq!(session(&mut s)["bit_depth"], "Int24");
+}
+
+#[test]
+fn new_session_rejects_an_unsupported_bit_depth_without_replacing_the_session() {
+    let mut s = Server::new(Headless::new(Engine::default()));
+    tool(&mut s, "new_session", json!({"name": "Keep this session", "template": "demo", "bit_depth": 16}));
+    let before = session(&mut s);
+    for bit_depth in [json!(20), json!("64"), Value::Null] {
+        for (name, arguments) in [
+            ("new_session", json!({"name": "Discard this request", "bit_depth": bit_depth})),
+            ("execute", json!({"command": "session.new", "params": {"name": "Discard this request", "bit_depth": bit_depth}})),
+        ] {
+            let r = rpc(&mut s, 1, "tools/call", json!({"name": name, "arguments": arguments}));
+            let result = &r["result"];
+            assert_eq!(result["isError"], true, "{name} accepted {bit_depth}: {r}");
+            assert!(result["content"][0]["text"].as_str().unwrap().contains("bit_depth"), "{r}");
+            assert_eq!(session(&mut s), before, "{name} replaced the session for {bit_depth}");
+        }
+    }
+}
+
+#[test]
 fn agent_builds_and_mixes_a_session() {
     let mut s = Server::new(Headless::new(Engine::default()));
     // 1. New demo session.
