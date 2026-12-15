@@ -22,7 +22,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let icon_r = level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y);
     let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + LETTER_WIDTH) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
-    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click());
+    // A used send's letter is also its drag handle (see `send_drag`).
+    let route_sense = if snd.is_some() { Sense::click_and_drag() } else { Sense::click() };
+    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), route_sense);
     let (letter, which) = ((b'a' + slot as u8) as char, (b'A' + slot as u8) as char);
     // Each control's name starts with the text it shows: the letter, and the destination's name.
     // A short track's square shows neither.
@@ -84,8 +86,10 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
+    super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, snd.is_some() && !compact);
     let route_resp = if snd.is_some() && !compact {
-        route_resp.on_hover_text(crate::localization::text("Click to change or remove the send"))
+        let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
+        route_resp.on_hover_text(crate::localized_format!("Click to change or remove the send · drag to move it · {alt}drag to copy it", alt = alt))
     } else {
         route_resp
     };
@@ -234,6 +238,8 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
         app.dialogs.open_rename_track(aux.0, &aux.1);
         ui.close();
     }
+    ui.separator();
+    super::send_drag::move_or_copy_menus(app, ui, id, slot);
 }
 
 /// A send level after a vertical drag of `dy` points: along the fader's taper, like the level bar,

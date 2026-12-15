@@ -120,6 +120,15 @@ pub fn specs() -> Vec<CommandSpec> {
             insert_transfer
         ),
         cmd!(
+            "mix.send_transfer",
+            "Move or Copy Send",
+            [],
+            None,
+            "{track?, slot, to_track?, to_slot, copy?: false}: moves (or copies) a send with its bus, level, pan, pre/post, mute and automation, replacing whatever `to_slot` holds; refused when the receiving track would feed itself",
+            has_selection,
+            send_transfer::send_transfer
+        ),
+        cmd!(
             "mix.send",
             "Assign Send",
             [],
@@ -934,6 +943,8 @@ fn copy_to_send(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     Ok(json!({}))
 }
+
+mod send_transfer;
 
 #[cfg(test)]
 mod tests;

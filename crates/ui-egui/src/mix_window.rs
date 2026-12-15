@@ -16,6 +16,7 @@ mod modifiers;
 mod output;
 mod plugin_menu;
 mod routing;
+mod send_drag;
 mod sends;
 mod slots;
 
