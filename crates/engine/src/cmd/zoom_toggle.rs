@@ -20,7 +20,7 @@ fn cancel(e: &mut Engine, _: &Value) -> Result<Value> {
         return Ok(json!({"on": false, "canceled": false}));
     }
 
-    let shown = std::mem::take(&mut e.zoom_fit.shown);
+    let shown = e.zoom_fit.shown.clone();
     let s = e.session_mut();
     s.edit.zoom_toggle = None;
     for track in &mut s.tracks {
