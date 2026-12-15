@@ -31,7 +31,26 @@ pub fn strip_width(narrow: bool) -> f32 {
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    if !app.ui.status.is_empty() {
+        let t = Tokens::current();
+        // Wrapped to the window, so a long summary (skip reasons) stays readable at the narrowest size.
+        let galley = status_galley(ui, &app.ui.status, (ui.available_width() - 20.0).max(40.0), t.text_dim);
+        let height = (galley.size().y + 8.0).max(22.0);
+        egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
+            let r = ui.max_rect();
+            ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        });
+    }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
+}
+
+/// The status line's text (as the Edit window has it, under its strips: the last message, such as
+/// what inserting on many tracks did and skipped) wrapped to `width`. egui's layout cache keeps it
+/// between passes and drops it when the font atlas is rebuilt, which a galley kept here would not see.
+fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut text = status.to_owned();
+    soundcraft_model::truncate_chars(&mut text, 4 * soundcraft_model::MAX_NAME_CHARS);
+    ui.painter().layout(text, regular(11.0), color, width)
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
@@ -40,16 +59,22 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("soundcraft.mix"), builder, |ui, _class| {
+    ctx.show_viewport_immediate(separate_viewport(), builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        crate::app::status_live_region(ui, &app.ui, true);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }
     });
+}
+
+/// The Mix window's own native window, while Mix is in a separate window.
+pub(crate) fn separate_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("soundcraft.mix")
 }
 
 /// The separate Mix window was closed: Mix goes back into the main window.
