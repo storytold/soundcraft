@@ -16,7 +16,7 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, from) = track_slot(e, p, CMD, SEND_SLOTS)?;
     let to_t = track_param(e, CMD, p, "to_track")?.unwrap_or(t);
     let to = slot_of(p, "to_slot", SEND_SLOTS).ok_or_else(|| bad(CMD, "`to_slot` must be 0..9 or a..j"))?;
-    let copy = p.get("copy").and_then(Value::as_bool).unwrap_or(false);
+    let copy = crate::cmd::flag_param(p, CMD, "copy")?;
     if (t, from) == (to_t, to) {
         return Err(bad(CMD, "the send is already in that slot"));
     }

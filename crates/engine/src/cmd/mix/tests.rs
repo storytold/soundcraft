@@ -840,6 +840,33 @@ fn a_track_that_reads_no_bus_does_not_loop() {
     assert!(e.session().track(gtr).unwrap().mixer.sends[1].is_some());
 }
 
+/// Across tracks onto a slot that holds a send: a copy flag that isn't true or false is refused
+/// before anything changes (both sends, their lanes, the undo history), and `true` copies.
+#[test]
+fn a_malformed_copy_flag_leaves_both_sends_and_true_copies() {
+    use soundcraft_model::Route;
+    let (mut e, vox, gtr, _) = send_session();
+    let bus = e.session().bus_by_name("Verb").unwrap().id;
+    let g = e.session_mut().track_mut(gtr).unwrap();
+    g.mixer.sends[1] = Some(SendSlot { level_db: -20.0, ..SendSlot::new(Route::Bus(bus)) });
+    g.lane_mut(&AutoParam::SendLevel(1)).set_point(50, -30.0);
+    let state = |e: &Engine| {
+        let (v, g) = (e.session().track(vox).unwrap(), e.session().track(gtr).unwrap());
+        let lanes = serde_json::to_value((&v.automation, &g.automation)).unwrap();
+        (v.mixer.sends[0].clone(), g.mixer.sends[1].clone(), lanes, e.undo_history())
+    };
+    let before = state(&e);
+    for flag in [json!("true"), json!("false"), json!(1), Value::Null] {
+        let p = json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "b", "copy": flag});
+        assert!(e.execute("mix.send_transfer", &p).is_err(), "{flag} is refused");
+        assert_eq!(state(&e), before, "{flag} changes nothing");
+    }
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "b", "copy": true})).unwrap();
+    let (v, g) = (e.session().track(vox).unwrap(), e.session().track(gtr).unwrap());
+    assert_eq!(v.mixer.sends[0], before.0, "a copy keeps the original");
+    assert_eq!(g.mixer.sends[1], before.0, "and replaces what the destination held");
+}
+
 #[test]
 fn a_send_transfer_needs_a_send_and_another_slot() {
     let (mut e, vox, gtr, _) = send_session();
