@@ -258,7 +258,7 @@ fn apply(app: &mut SoundApp, paint: Paint, shift: bool) {
     }
     let done = match target {
         PaletteTarget::Tracks => match paint {
-            Paint::Swatch(_, index) => app.run("track.color", json!({"color": index})),
+            Paint::Swatch(_, index) => app.run("track.color", json!({"swatch": index})),
             Paint::Default => app.run("track.color", json!({"color": "default"})),
             Paint::None => app.run("track.color", json!({"color": rgb})),
         },
