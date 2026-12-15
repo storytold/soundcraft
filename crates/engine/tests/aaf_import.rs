@@ -159,15 +159,26 @@ fn import_confines_the_plans_media_to_the_media_folder_again() {
     assert!(e.undo_label().is_none());
 }
 /// On a volume that ignores case, the media folder may be spelt in another case at import than in
-/// the plan preview handed back.
+/// the plan preview handed back. Where the folder holding it tells case apart, the other spelling
+/// names another folder, and the import is refused.
 #[cfg(windows)]
 #[test]
 fn a_plan_imports_with_the_media_folder_spelt_in_another_case() {
     let f = Fixture::new();
     let mut p = f.params.clone();
     p["plan"]["sources"][0]["path"] = json!(std::path::absolute(&f.dir).unwrap().join("Source á with spaces.wav"));
-    p["media_dir"] = json!(f.dir.with_file_name(f.dir.file_name().unwrap().to_string_lossy().to_uppercase()));
-    existing().execute("file.import_aaf", &p).unwrap();
+    let upper = f.dir.with_file_name(f.dir.file_name().unwrap().to_string_lossy().to_uppercase());
+    p["media_dir"] = json!(upper);
+    let same = std::fs::canonicalize(&upper).ok() == std::fs::canonicalize(&f.dir).ok();
+    let mut e = existing();
+    let before = e.session().to_json().unwrap();
+    let imported = e.execute("file.import_aaf", &p);
+    if same {
+        imported.unwrap();
+    } else {
+        assert!(imported.is_err(), "{} names another folder", upper.display());
+        assert_eq!(e.session().to_json().unwrap(), before);
+    }
 }
 
 /// A link to `target` at `link`; `false` where links can't be made (Windows without the right).

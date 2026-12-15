@@ -127,15 +127,20 @@ impl AutomationRoots {
 
     /// These roots, with nothing writable inside `dir` (the app's settings folder: the agent
     /// settings that choose these roots, the agent token), even when a write root holds it. The
-    /// app's own writes there run [`unconfined`].
+    /// app's own writes there run [`unconfined`]. Where that folder's real path can't be found,
+    /// nothing is writable.
     pub fn denying_writes_in(roots: &Arc<Self>, dir: &Path) -> Arc<Self> {
         let mut next = Self::clone(roots);
         // A folder that doesn't exist yet is compared as it would be once made. The app's own
         // folder, not a path an agent gave, so it is looked up even on another computer (a
         // roaming profile on a share, which the app reads its settings from anyway): its real
         // path then matches the same folder reached through a mapped drive inside a write root.
-        let resolved = std::path::absolute(dir).ok().and_then(|absolute| nearest_canonical(dir, &absolute).ok());
-        next.no_write.push(resolved.unwrap_or_else(|| dir.to_path_buf()));
+        // Where its real path can't be found, no write could be told apart from one in there
+        // under another spelling: nothing is writable then.
+        match std::path::absolute(dir).ok().and_then(|absolute| nearest_canonical(dir, &absolute).ok()) {
+            Some(resolved) => next.no_write.push(resolved),
+            None => next.write.clear(),
+        }
         Arc::new(next)
     }
 
@@ -767,6 +772,29 @@ mod tests {
         }
         let e = roots.check_canonical(r"\\?\GLOBALROOT\Device\Mup\127.0.0.1\no-such-share\a.wav", Access::Read).unwrap_err();
         assert!(e.contains("device paths"), "{e}");
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A settings folder whose real path can't be found can't be compared with the paths asked
+    /// for, so nothing may be written at all; reading is unchanged.
+    #[test]
+    fn a_settings_folder_that_cannot_be_resolved_refuses_every_write() {
+        let (base, roots) = folders("unresolved-settings");
+        #[cfg(unix)]
+        let made = std::os::unix::fs::symlink(base.join("gone"), base.join("profile")).is_ok();
+        #[cfg(windows)]
+        let made = std::os::windows::fs::symlink_dir(base.join("gone"), base.join("profile")).is_ok();
+        #[cfg(not(any(unix, windows)))]
+        let made = false;
+        if !made {
+            eprintln!("skipped: symbolic links can't be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let roots = AutomationRoots::denying_writes_in(&roots, &base.join("profile/settings"));
+        let e = roots.check(s(base.join("out/new.wav")), Access::Write).unwrap_err();
+        assert!(e.contains("write authority is absent"), "{e}");
+        assert_eq!(roots.check(s(base.join("in/a.scraft")), Access::Read), Ok(()));
         let _ = std::fs::remove_dir_all(base);
     }
 
