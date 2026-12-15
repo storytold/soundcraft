@@ -891,6 +891,37 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// When times can't tell backups apart and a folder holds the last number, the saves step past
+    /// it and wrap to 1. That run is still the newest: each save keeps the ten most recent versions
+    /// rather than pruning the backup it just wrote, and the folder is left alone.
+    #[test]
+    fn a_wrap_past_a_folder_at_the_last_number_keeps_the_numbering_in_order() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-wrap-folder-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let held = dir.join(format!("Backups/Song backup {BACKUP_RUN_LIMIT}.scraft"));
+        std::fs::create_dir_all(&held).unwrap();
+        let mut replaced: Vec<Vec<u8>> = Vec::new();
+        for n in BACKUP_RUN_LIMIT - 10..BACKUP_RUN_LIMIT {
+            let version = format!("old {n}").into_bytes();
+            std::fs::write(dir.join(format!("Backups/Song backup {n}.scraft")), &version).unwrap();
+            replaced.push(version);
+        }
+        same_time_for_all_backups(&dir);
+        let path = dir.join("Song.scraft");
+        for i in 0..12 {
+            let version = format!("version {i}").into_bytes();
+            std::fs::write(&path, &version).unwrap();
+            back_up(&path);
+            same_time_for_all_backups(&dir);
+            replaced.push(version);
+            let mut newest: Vec<Vec<u8>> = replaced.iter().rev().take(10).cloned().collect();
+            newest.sort();
+            assert_eq!(backup_contents(&dir), newest, "after save {i}");
+        }
+        assert!(held.is_dir(), "the folder is left alone");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// On a shared folder the file server stamps each file, and its clock can run well ahead of
     /// this machine's. A backup a real save wrote is then dated in this machine's future, but not
     /// past the session file it was copied from, which the same server stamped later. It is never

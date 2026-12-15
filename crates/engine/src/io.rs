@@ -1019,13 +1019,15 @@ const BACKUP_RUN_LIMIT: u32 = 1_000_000;
 /// any names held by something else. The lowest free number would not do: after the first prune
 /// it points back at the start of the run, so a new backup would sort as the oldest on a tie.
 fn backup_plan<T: Clone>(found: &[(u32, Option<std::time::SystemTime>, T)], taken: &std::collections::BTreeSet<u32>) -> Option<(u32, Vec<T>)> {
-    let wrapped = found.iter().any(|&(n, ..)| n == BACKUP_RUN_LIMIT);
+    // The numbering has wrapped once `BACKUP_RUN_LIMIT` is taken, by a backup or by anything else
+    // the saves stepped past to get back to 1. Only backups count towards the run, though.
+    let wrapped = taken.contains(&BACKUP_RUN_LIMIT);
     // The end of the run from 1, while wrapped: the number before the widest gap, or 0 when that
-    // gap is the step round from `BACKUP_RUN_LIMIT` to the lowest number.
+    // gap is the step round from the highest backup, over `BACKUP_RUN_LIMIT`, to the lowest.
     let numbers: std::collections::BTreeSet<u32> = found.iter().map(|&(n, ..)| n).collect();
     let mut run_end = 0;
-    if wrapped {
-        let mut widest = numbers.first().copied().unwrap_or(0);
+    if wrapped && let (Some(&lowest), Some(&highest)) = (numbers.first(), numbers.last()) {
+        let mut widest = lowest + (BACKUP_RUN_LIMIT - highest);
         for (&low, &high) in numbers.iter().zip(numbers.iter().skip(1)) {
             if high - low > widest {
                 widest = high - low;
