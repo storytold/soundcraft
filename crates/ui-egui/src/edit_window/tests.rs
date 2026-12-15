@@ -3526,6 +3526,23 @@ fn a_last_marker_name_runs_past_its_stub_only_while_the_stub_shows() {
 }
 
 #[test]
+fn a_band_that_ends_at_the_view_edge_is_not_described() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (intro, verse) = (at(50.0), at(200.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Intro", intro, 1, [200, 40, 40]);
+    point_marker(s, "Verse", verse, 1, [40, 80, 220]);
+    h.state_mut().engine.session_mut().edit.zoom.scroll = verse;
+    h.run_steps(2);
+    let x = x_of(h.state().engine.session(), tl, verse);
+    assert!((x - tl.min.x).abs() < 0.01, "Verse starts at the view's left edge, where Intro's band ends");
+    let d = description(&h);
+    assert!(d.contains("Verse") && !d.contains("Intro"), "only the band that shows is described: {d}");
+}
+
+#[test]
 fn a_long_name_leaves_the_next_pin_showing_where_a_press_reaches_it() {
     let mut h = harness(3);
     let tl = timeline(&h);

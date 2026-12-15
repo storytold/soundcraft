@@ -441,7 +441,7 @@ fn draw_pins(painter: &egui::Painter, stops: &[MarkerStop], xs: &[f32], row: Rec
         // A pin stops halfway to its neighbours' starts, as a press goes to the nearest start.
         let left = i.checked_sub(1).map_or(x - 5.0, |p| (x - 5.0).max((xs[p] + x) / 2.0));
         let right = xs.get(i + 1).map_or(x + 5.0, |next| (x + 5.0).min((x + next) / 2.0));
-        if right < row.min.x || left > row.max.x || right <= left {
+        if right <= row.min.x || left >= row.max.x || right <= left {
             continue;
         }
         seen[i].fill(true);
@@ -497,7 +497,10 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
     let xs: Vec<f32> = stops.iter().map(|stop| x_of(s, tl, stop.markers[0].start)).collect();
     let (top, bottom) = (row.min.y + 2.0, row.max.y - 2.0);
     let font = bold(11.0);
-    let in_row = |x0: f32, x1: f32| x1 >= row.min.x && x0 <= row.max.x;
+    // A band counts as in view only when some of it shows, not when it just touches the view's
+    // edge; a selection that touches it still shows half its end tick there, so it counts.
+    let in_row = |x0: f32, x1: f32| x1 > row.min.x && x0 < row.max.x;
+    let touches_row = |x0: f32, x1: f32| x1 >= row.min.x && x0 <= row.max.x;
     // Painted in layers whatever order the markers are stored in: bands, then stored selections,
     // then pins, then names, then the selections' end ticks, so a selection always shows over a
     // band, every name over both, and a selection's ends over everything.
@@ -546,7 +549,7 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         }
         for (k, m) in stop.markers.iter().enumerate().filter(|(_, m)| m.kind == MarkerKind::Selection) {
             let x1 = x_of(s, tl, m.end);
-            if in_row(x, x1) {
+            if touches_row(x, x1) {
                 seen[i][k] = true;
                 selections.push((Rect::from_min_max(pos2(x, row.min.y + 3.0), pos2(x1, row.max.y - 3.0)), marker_colour(m).gamma_multiply(0.5)));
             }
