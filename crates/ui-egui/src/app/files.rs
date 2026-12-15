@@ -16,6 +16,11 @@ impl SoundApp {
         self.plugin_browser.forget_targets();
         self.plugin_slot.forget_target();
         self.dialogs.session_replaced();
+        #[cfg(any(unix, windows))]
+        {
+            self.media.search_after_load();
+            self.imports.cancel_links();
+        }
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't
