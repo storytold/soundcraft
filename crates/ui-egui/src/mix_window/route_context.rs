@@ -481,11 +481,13 @@ mod tests {
         app.run("track.output", json!({"tracks": [speaker.0], "output": "In 1", "create_bus": false})).unwrap();
         app.run("setup.io", json!({"action": "create_bus", "name": "In 1"})).unwrap();
         app.run("track.input", json!({"tracks": [ret.0], "input": "In 1"})).unwrap();
-        // Buses get reserved names by renaming, as no route command can name them.
+        // Buses with names routing reads as the main output: no command gives a bus such a name, but a loaded
+        // session can hold one, so the names are set on the session directly.
         for (track, bus) in [(to_main, "Main"), (to_master, "Master"), (to_out, "Out 1-2")] {
             let temp = format!("Temp {bus}");
             app.run("track.output", json!({"tracks": [track.0], "output": temp})).unwrap();
-            app.run("setup.io", json!({"action": "rename_bus", "name": temp, "new_name": bus})).unwrap();
+            let b = app.engine.session_mut().busses.iter_mut().find(|b| b.name == temp).expect("the temporary bus");
+            b.name = bus.into();
         }
         app.run("track.output", json!({"tracks": [vox.0], "output": "main"})).unwrap();
         app.ui.window = MainWindow::Mix;
