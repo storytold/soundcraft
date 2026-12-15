@@ -119,6 +119,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
                 ui.close();
             }
         }
+        super::instrument_drag::move_or_copy_menus(app, ui, id);
         ui.separator();
     }
     let mut picked = None;

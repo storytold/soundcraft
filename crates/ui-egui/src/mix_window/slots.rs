@@ -1,6 +1,6 @@
 use super::modifiers::OPEN_EXTRA_WINDOW;
 use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu};
-use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
+use super::{Align2, Color32, Rect, SoundApp, Stroke, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 
 /// An instrument track's INSTRUMENT row: a click on a set instrument opens its plugin window as an
 /// insert's click does (see `insert_slot`); right-click (or click, when none is set) picks another
@@ -10,7 +10,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
     let info = ins.and_then(|i| plugin_info(&i.plugin));
-    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), Sense::click());
+    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localized_format!("Instrument for {}", track.name)));
     match info {
         Some(info) => used_slot(ui.painter(), r, t.slot_face, Mark::Dot, info.short_name, t.text, None),
@@ -24,8 +24,16 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         let keep = OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers));
         crate::plugin_windows::slot_click(app, (id, slot), keep, resp.id);
     }
-    let menu_resp =
-        if used { resp.clone().on_hover_text(crate::localization::text("Click: open instrument · right-click: change")) } else { resp.clone() };
+    super::instrument_drag::drag_and_drop(app, ui, &resp, r, crate::InstrumentDrag { track: id }, used);
+    let menu_resp = if used {
+        let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
+        resp.clone().on_hover_text(crate::localized_format!(
+            "Click: open instrument · right-click: change · drag to another instrument track to move it · {alt}drag to copy it",
+            alt = alt
+        ))
+    } else {
+        resp.clone()
+    };
     let popup = if used { egui::Popup::context_menu(&menu_resp) } else { egui::Popup::menu(&menu_resp) };
     let popup = popup.close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
     if popup.show(|ui| instrument_menu(app, ui, id)).is_some() {
@@ -129,6 +137,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         crate::plugin_windows::slot_drawn(app, &resp);
     }
     super::insert_drag::drag_and_drop(app, ui, &resp, r, crate::InsertDrag { track: id, slot }, ins.is_some());
+    super::instrument_drag::refuse_on_insert_slot(app, ui, &resp, r, id, slot);
     if resp.clicked() && ins.is_some() {
         if ui.input(|i| i.modifiers.command) {
             let _ = app.run("mix.insert_bypass", json!({"track": id.0, "slot": slot}));

@@ -1,7 +1,7 @@
 //! An instrument track's instrument (`mix.instrument`): the plugin that turns the track's MIDI
 //! into audio, built in or hosted (CLAP, VST3, Audio Units). The mixer plays `Track::instrument`;
 //! the instrument is otherwise only set when the track is created (`track.new`).
-use super::{CommandSpec, bad, has_selection, str_param, tracks_required};
+use super::{CommandSpec, bad, has_selection, str_param, track_param, tracks_required};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -26,6 +26,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{track?, param, value}: one parameter of an instrument track's built-in instrument (clamped into range)",
             has_selection,
             set_instrument_param
+        ),
+        cmd!(
+            "mix.instrument_transfer",
+            "Move or Copy Instrument",
+            [],
+            None,
+            "{track?, to_track, copy?: false}: moves (or copies) an instrument track's instrument, with its settings and plugin state, to another instrument track, replacing the instrument there",
+            has_selection,
+            transfer
         ),
     ]
 }
@@ -70,7 +79,38 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.instrument = Some(ins);
     }
+    // A new instrument is a new instance, even of the plugin the track had.
+    e.replace_plugin_state(t, soundcraft_mix::INSTRUMENT_SLOT);
     Ok(json!({"track": t, "plugin": info.id}))
+}
+
+/// Drag (or Option-drag) of an instrument onto another instrument track's instrument slot. Only
+/// instrument tracks have one, and an instrument goes nowhere else: an insert slot on a MIDI track
+/// takes an instrument plugin through `mix.insert`, not from here. The destination is given its
+/// state on purpose, so its live instance is made from it even when it once held the same bytes.
+fn transfer(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.instrument_transfer";
+    let t = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
+    let to = track_param(e, CMD, p, "to_track")?.ok_or_else(|| bad(CMD, "`to_track` required"))?;
+    let copy = p.get("copy").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    if t == to {
+        return Err(bad(CMD, "the instrument is already on that track"));
+    }
+    let s = e.session();
+    let kind = |t| s.track(t).map(|tr| tr.kind);
+    if kind(t) != Some(TrackKind::Instrument) || kind(to) != Some(TrackKind::Instrument) {
+        return Err(bad(CMD, "an instrument moves only between instrument tracks"));
+    }
+    let ins = s.track(t).and_then(|tr| tr.instrument.clone()).ok_or_else(|| bad(CMD, "the track has no instrument"))?;
+    let s = e.session_mut();
+    if !copy && let Some(tr) = s.track_mut(t) {
+        tr.instrument = None;
+    }
+    if let Some(tr) = s.track_mut(to) {
+        tr.instrument = Some(ins);
+    }
+    e.replace_plugin_state(to, soundcraft_mix::INSTRUMENT_SLOT);
+    Ok(json!({"track": to}))
 }
 
 fn set_instrument_param(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -204,5 +244,65 @@ mod tests {
         assert!(e.execute("mix.instrument", &json!({"track": audio.0, "plugin": "drum_synth"})).is_err(), "an audio track");
         assert_eq!(instrument_of(&e, inst).as_deref(), Some("subtractive_synth"));
         assert_eq!(instrument_of(&e, audio), None);
+    }
+
+    #[test]
+    fn an_instrument_moves_or_copies_to_another_instrument_track_in_one_undo_step() {
+        let mut e = Engine::default();
+        let (a, b) = (track(&mut e, "instrument"), track(&mut e, "instrument"));
+        e.execute("mix.instrument", &json!({"track": a.0, "plugin": "subtractive_synth", "params": {"cutoff": 300}})).unwrap();
+        let synth = e.session().track(a).and_then(|t| t.instrument.clone());
+        let steps = e.undo_history().len();
+        e.execute("mix.instrument_transfer", &json!({"track": a.0, "to_track": b.0})).unwrap();
+        assert_eq!(e.undo_history().len(), steps + 1);
+        let on = |e: &Engine, t: TrackId| e.session().track(t).and_then(|t| t.instrument.clone());
+        assert_eq!((on(&e, a), on(&e, b)), (None, synth.clone()), "moved with its settings");
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(on(&e, a), synth);
+        e.execute("mix.instrument_transfer", &json!({"track": a.0, "to_track": b.0, "copy": true})).unwrap();
+        assert_eq!((on(&e, a), on(&e, b)), (synth.clone(), synth), "a copy keeps the original");
+    }
+
+    /// FredApps' case on #659 for instruments: a copied instrument is a state given on purpose, so
+    /// the destination's state generation changes (its live instance is replaced), and Undo
+    /// restores the generation that went with the document. Picking an instrument does the same.
+    #[test]
+    fn a_copied_instrument_gets_a_new_state_generation_that_undo_restores() {
+        let slot = soundcraft_mix::INSTRUMENT_SLOT;
+        let mut e = Engine::default();
+        let (a, b) = (track(&mut e, "instrument"), track(&mut e, "instrument"));
+        for t in [a, b] {
+            e.execute("mix.instrument", &json!({"track": t.0, "plugin": "subtractive_synth"})).unwrap();
+        }
+        let before = e.state_generation(b, slot);
+        e.execute("mix.instrument_transfer", &json!({"track": a.0, "to_track": b.0, "copy": true})).unwrap();
+        let after = e.state_generation(b, slot);
+        assert_ne!(after, before);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(e.state_generation(b, slot), before);
+        e.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(e.state_generation(b, slot), after);
+        e.execute("mix.instrument", &json!({"track": b.0, "plugin": "subtractive_synth"})).unwrap();
+        assert_ne!(e.state_generation(b, slot), after, "re-picking the instrument starts a new instance");
+    }
+
+    #[test]
+    fn an_instrument_goes_only_to_another_instrument_track() {
+        let mut e = Engine::default();
+        let (a, empty) = (track(&mut e, "instrument"), track(&mut e, "instrument"));
+        let (midi, audio) = (track(&mut e, "midi"), track(&mut e, "audio"));
+        e.execute("mix.instrument", &json!({"track": a.0, "plugin": "drum_synth"})).unwrap();
+        // A new instrument track has an instrument; this one has had it taken away.
+        e.session_mut().track_mut(empty).unwrap().instrument = None;
+        for bad in [
+            json!({"track": a.0, "to_track": midi.0}),
+            json!({"track": a.0, "to_track": audio.0}),
+            json!({"track": a.0, "to_track": a.0}),
+            json!({"track": a.0}),
+            json!({"track": empty.0, "to_track": a.0}),
+        ] {
+            assert!(e.execute("mix.instrument_transfer", &bad).is_err(), "{bad}");
+        }
+        assert_eq!(instrument_of(&e, a).as_deref(), Some("drum_synth"), "refusals change nothing");
     }
 }

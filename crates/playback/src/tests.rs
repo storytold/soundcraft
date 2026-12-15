@@ -658,40 +658,54 @@ fn gain_of(plugin: &mut dyn soundcraft_dsp::Plugin) -> f32 {
 }
 
 /// FredApps' case on #659: a slot's instance held state A, was edited to B (read back and stored),
-/// and then another insert's state A is copied onto the slot. The copy must win: the slot gets an
-/// instance playing A, and the next read stores A, not B, though A is a state it held before.
-#[test]
-fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_bytes_before() {
-    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+/// and then another slot's state A is copied onto it. The copy must win: the slot gets an instance
+/// playing A, and the next read stores A, not B, though A is a state it held before.
+fn a_state_given_on_purpose_wins(kind: soundcraft_model::TrackKind, slot: usize) {
+    use soundcraft_model::{ChannelFormat, Insert};
     clap_fixture::fixture_dir();
     let (a, b) = (gain_state(0.5), gain_state(1.5));
     let mut side = Side::new(48_000.0, channel().1);
     let mut s = soundcraft_model::Session::default();
-    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let t = s.add_track(kind, ChannelFormat::Stereo, None);
     let store = |s: &mut soundcraft_model::Session, state: &[u8]| {
         let mut ins = Insert::new("clap:org.soundcraft.test.gain");
         ins.set_state_bytes(state);
-        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+        let tr = s.track_mut(t).unwrap();
+        if slot == soundcraft_mix::INSTRUMENT_SLOT {
+            tr.instrument = Some(ins);
+        } else {
+            tr.mixer.inserts[slot] = Some(ins);
+        }
     };
-    let mut gens = StateGenerations::from([((t, 0), 1)]);
+    let mut gens = StateGenerations::from([((t, slot), 1)]);
     store(&mut s, &a);
     let mut live = side.prepare(&s, &gens).pop().expect("the test plugin loads").plugin;
     let at_a = gain_of(live.as_mut());
 
-    // Edited in its editor to B; B is read back and stored on the insert under the same generation.
+    // Edited in its editor to B; B is read back and stored on the slot under the same generation.
     assert!(live.set_param("7", 1.5));
     let at_b = gain_of(live.as_mut());
     assert!(at_b > at_a);
-    assert_eq!(side.capture_states(), vec![(t, 0, b.clone())]);
+    assert_eq!(side.capture_states(), vec![(t, slot, b.clone())]);
     store(&mut s, &b);
     assert!(side.prepare(&s, &gens).is_empty(), "its own state read back keeps the live instance");
 
-    // Another insert's A copied onto the slot: a new generation, with bytes this instance once had.
+    // Another slot's A copied onto this one: a new generation, with bytes this instance once had.
     store(&mut s, &a);
-    gens.insert((t, 0), 2);
+    gens.insert((t, slot), 2);
     let mut copy = side.prepare(&s, &gens).pop().expect("the copy gets its own instance").plugin;
     assert!((gain_of(copy.as_mut()) - at_a).abs() < 1e-6, "the slot plays the copied settings");
-    assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
+    assert_eq!(side.capture_states(), vec![(t, slot, a)], "the next read stores the copy's state, not B");
+}
+
+#[test]
+fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_bytes_before() {
+    a_state_given_on_purpose_wins(soundcraft_model::TrackKind::Audio, 0);
+}
+
+#[test]
+fn a_copied_instrument_replaces_the_live_instrument_even_when_it_held_those_bytes_before() {
+    a_state_given_on_purpose_wins(soundcraft_model::TrackKind::Instrument, soundcraft_mix::INSTRUMENT_SLOT);
 }
 
 #[test]

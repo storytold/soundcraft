@@ -29,7 +29,7 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rec
         ui.painter().rect_stroke(r, 1.0, Stroke::new(2.0, Tokens::current().accent), StrokeKind::Inside);
     }
     super::drop_notice::show(ui, r, notice_at(here));
-    if let Some(from) = resp.dnd_release_payload::<InsertDrag>()
+    if let Some(from) = released::<InsertDrag>(resp)
         && *from != here
     {
         if let Err(e) = drop_insert(app, *from, here, mods.alt) {
@@ -42,6 +42,12 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rec
 /// Where a refusal of a move onto the insert slot `slot` shows.
 pub(super) fn notice_at(slot: InsertDrag) -> egui::Id {
     egui::Id::unique(("insert_slot", slot.track.0, slot.slot))
+}
+
+/// The payload of type `T` dropped on `resp`, if any. egui takes a dropped payload whatever its
+/// type, so a slot that takes one kind must not take (and lose) a payload of another kind.
+pub(super) fn released<T: std::any::Any + Send + Sync>(resp: &Response) -> Option<std::sync::Arc<T>> {
+    if egui::DragAndDrop::has_payload_of_type::<T>(&resp.ctx) { resp.dnd_release_payload::<T>() } else { None }
 }
 
 /// Moves (or copies) the insert `from` onto `to`, replacing what `to` holds, as one undo step. A
