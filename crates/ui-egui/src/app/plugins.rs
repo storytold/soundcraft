@@ -62,9 +62,14 @@ impl SoundApp {
         let mut failed = Vec::new();
         for (t, slot, data) in states {
             let key = (t, slot);
-            // The states were read from live instances: each is stored as its instance's, so one
-            // read from an instance the slot has since been given another state for is dropped.
-            let generation = self.player.as_ref().and_then(|p| p.state_generation(t, slot)).unwrap_or_else(|| self.engine.state_generation(t, slot));
+            // A state read from an instance the slot has since been given another state for isn't
+            // the session's to keep: it is dropped unsent, so it can't fail the slot (by its size,
+            // say). Each other state is stored as its instance's.
+            let generation = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
+            if generation.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
+                continue;
+            }
+            let generation = generation.unwrap_or_else(|| self.engine.state_generation(t, slot));
             let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
             let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation});
             // A state read while a knob is dragged (or a pass recorded) joins that gesture, so it
