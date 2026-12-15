@@ -404,7 +404,7 @@ fn number_text(t: &str) -> Option<f64> {
 
 /// A velocity field.
 fn velocity_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
-    d.range(1..=127)
+    d.range(0..=127)
 }
 
 /// A pitch field: the number and its note name ("60 C3"). Typing a number alone works too.
