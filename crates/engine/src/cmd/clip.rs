@@ -1,8 +1,10 @@
 //! Clip menu commands.
+use super::{CommandSpec, always, bad, clip_ids_param, f64_or, has_range, has_selection, i64_or, position_param, str_param, track_param};
+use soundcraft_model::ClipId;
+use soundcraft_time::Samples;
 
-use super::*;
-use crate::cmd;
-use serde_json::json;
+use crate::{Engine, Result, cmd};
+use serde_json::{Value, json};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -65,9 +67,35 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
-        cmd!("clip.loop", "Loop...", ["Clip"], Some("Cmd+Alt+L"), "{clips?, count?: n, length?: samples}", has_selection, loop_clips),
+        cmd!(
+            "clip.loop",
+            "Loop...",
+            ["Clip"],
+            Some("Cmd+Alt+L"),
+            "{clips?, count?: n, length?: samples, fill?: bool}: count is the clip plus its loops; length is the whole looped clip, with the last loop cut short to fit; fill loops up to the next clip on the track, or else to the session end",
+            has_selection,
+            loop_clips
+        ),
         cmd!("clip.rename", "Rename...", ["Clip"], Some("Cmd+Alt+Shift+R"), "{clip?, name}", has_selection, rename),
         cmd!("clip.gain", "Clip Gain", [], None, "{clips?, db | delta_db}", has_selection, gain),
+        cmd!(
+            "clip.gain_point",
+            "Set Clip Gain Breakpoint",
+            [],
+            None,
+            "{clip?, at, db, from?, anchor?: true}: at is a session position inside the clip; db is the gain line's level there (the clip gain plus the point), -144..+36; from moves the point at that position to `at` instead of adding one; on a flat line, anchor first puts points at the clip's start and end at its level, so the new point shapes only its part of the clip",
+            always,
+            gain_point
+        ),
+        cmd!(
+            "clip.gain_point_remove",
+            "Remove Clip Gain Breakpoint",
+            [],
+            None,
+            "{clip?, at}: at is the session position of the point to remove",
+            always,
+            gain_point_remove
+        ),
         cmd!("clip.gain_nudge_up", "Nudge Clip Gain Up", [], Some("Ctrl+Shift+Up"), "{clips?}", has_selection, |e, p| nudge_gain(e, p, 1.0)),
         cmd!("clip.gain_nudge_down", "Nudge Clip Gain Down", [], Some("Ctrl+Shift+Down"), "{clips?}", has_selection, |e, p| nudge_gain(e, p, -1.0)),
         cmd!("clip.gain_render", "Render", ["Clip", "Clip Gain"], None, "{clips?}", has_selection, |e, p| {
@@ -102,6 +130,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({}))
         }),
+        cmd!("clip.remove_sync_point", "Remove Sync Point", ["Clip"], None, "{clips?}", has_sync_point, remove_sync_point),
         cmd!("clip.quantize_to_grid", "Quantize to Grid", ["Clip"], Some("Cmd+0"), "{clips?}", has_selection, quantize_to_grid),
         cmd!("clip.color", "Clip Color", [], None, "{clips?, color: [r,g,b] | null}", has_selection, |e, p| {
             let ids = clip_ids_param(e, p);
@@ -151,7 +180,11 @@ pub fn specs() -> Vec<CommandSpec> {
                 let t = match track {
                     Some(t) if s.track(t).is_some_and(|x| x.kind == soundcraft_model::TrackKind::Audio) => t,
                     Some(_) => return Err(bad("clip.place_source", "audio files go on audio tracks")),
-                    None => s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::for_channels(chans.min(2)), Some(&name)),
+                    None => {
+                        let t =
+                            s.add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::for_channels(chans.min(2)), Some(&name));
+                        crate::no_input::assign_first_input(s, t)
+                    }
                 };
                 let (sh, len) = (s.edit.edit_mode == soundcraft_model::EditMode::Shuffle, frames.max(1));
                 let at = if sh { crate::edit::shuffle_slot(s, t, at, &[]) } else { at };
@@ -217,6 +250,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         nc.content = soundcraft_model::ClipContent::Audio { source: src, offset: 0 };
         nc.length = out_len;
         nc.stretch = 1.0;
+        nc.clamp_fades();
         super::more_util::replace_clip(s, t, *id, nc);
         rendered += 1;
     }
@@ -235,7 +269,7 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
             if let Some((src, off, len)) = orig {
                 c.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
                 c.length = len.max(1);
-                c.fade_out.len = c.fade_out.len.min(c.length);
+                c.clamp_fades();
                 n += 1;
             }
         }
@@ -284,15 +318,46 @@ fn layer(e: &mut Engine, p: &Value, front: bool) -> Result<Value> {
     Ok(json!({}))
 }
 
+/// The most loops `clip.loop` makes of one clip.
+const MAX_LOOPS: i64 = 1000;
+
 fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
-    let count = i64_or(p, "count", 4).clamp(1, 512);
+    let count = i64_or(p, "count", 4).clamp(1, MAX_LOOPS);
     let total = position_param(e, "clip.loop", p, "length")?;
+    let fill = p.get("fill").and_then(Value::as_bool).unwrap_or(false);
     let s = e.session_mut();
+    let session_end = s.content_end();
     let mut made = 0;
     for id in ids {
         let Some((tid, mut c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { continue };
-        let reps = total.map_or(count - 1, |l| (l / c.length.max(1)).max(1) - 1).clamp(0, 1000);
+        if c.length <= 0 {
+            continue;
+        }
+        let len = c.length;
+        // Where the looped clip ends: the next clip or the session end, or `length` after the start.
+        let end = if fill {
+            let next = s.track(tid).and_then(|t| t.clips().iter().filter(|x| x.id != c.id && x.start >= c.end()).map(|x| x.start).min());
+            Some(next.unwrap_or(session_end))
+        } else {
+            total.map(|l| c.start.saturating_add(l))
+        };
+        // Whole iterations, then one cut short to reach `end` exactly.
+        let (reps, last) = match end {
+            Some(end) => {
+                let span = end.saturating_sub(c.end()).max(0);
+                let (whole, rest) = (span / len, span % len);
+                let reps = whole.saturating_add(i64::from(rest > 0));
+                if reps > MAX_LOOPS {
+                    return Err(bad(
+                        "clip.loop",
+                        format!("“{}” would need {reps} loops to fill that; a clip loops at most {MAX_LOOPS} times", c.name),
+                    ));
+                }
+                (reps, if rest > 0 { rest } else { len })
+            }
+            None => ((count - 1).clamp(0, MAX_LOOPS), len),
+        };
         if reps > 0 && c.loop_id.is_none() {
             let lid = s.alloc();
             if let Some(src) = s.find_clip_mut(id) {
@@ -304,10 +369,15 @@ fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         for k in 1..=reps {
             let mut nc = c.clone();
             nc.start = 0;
+            if k == reps && last < c.length {
+                // `start` is 0 here, so the end is the length; the trim also shortens the fades to fit and removes a sync point past the cut.
+                nc.trim_end_to(last);
+            }
             copies.push((c.start + c.length * k, nc));
         }
         for (at, nc) in copies {
-            let _ = crate::edit::paste(s, tid, at, &[nc], c.length, false);
+            let length = nc.length;
+            let _ = crate::edit::paste(s, tid, at, &[nc], length, false);
             made += 1;
         }
     }
@@ -343,16 +413,109 @@ fn gain(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": ids.len()}))
 }
 
+/// The audio clips `p` names (or the selected ones) that span session position `at`, ends included.
+fn audio_clips_at(e: &Engine, p: &Value, at: Samples) -> Vec<ClipId> {
+    let s = e.session();
+    clip_ids_param(e, p).into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| c.is_audio() && at >= c.start && at <= c.end())).collect()
+}
+
+/// Put a breakpoint at `at` (from the clip start) in an envelope kept in time order, replacing one already there.
+fn set_env_point(env: &mut Vec<(Samples, f32)>, at: Samples, db: f32) {
+    let i = env.iter().position(|&(o, _)| o >= at).unwrap_or(env.len());
+    match env.get_mut(i) {
+        Some(p) if p.0 == at => p.1 = db,
+        _ => env.insert(i, (at, db)),
+    }
+}
+
+fn gain_point(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "clip.gain_point";
+    let at = position_param(e, CMD, p, "at")?.ok_or_else(|| bad(CMD, "`at` required"))?;
+    let db = p.get("db").and_then(Value::as_f64).filter(|v| v.is_finite()).ok_or_else(|| bad(CMD, "`db` required"))?;
+    let db = (db as f32).clamp(-144.0, 36.0);
+    let from = position_param(e, CMD, p, "from")?;
+    let anchor = p.get("anchor").and_then(Value::as_bool).unwrap_or(true);
+    let mut ids = audio_clips_at(e, p, at);
+    if ids.is_empty() {
+        return Err(bad(CMD, "no audio clip at `at`"));
+    }
+    if let Some(from) = from {
+        // A move needs a point to move: without one the clip would get a lone point, which sets the whole clip's level.
+        let s = e.session();
+        ids.retain(|id| s.find_clip(*id).is_some_and(|(_, c)| c.gain_env.iter().any(|&(o, _)| o == from.saturating_sub(c.start))));
+        if ids.is_empty() {
+            return Err(bad(CMD, "no clip gain breakpoint at `from`"));
+        }
+    }
+    let s = e.session_mut();
+    for id in &ids {
+        if let Some(c) = s.find_clip_mut(*id) {
+            if let Some(from) = from {
+                let from = from.saturating_sub(c.start);
+                c.gain_env.retain(|&(o, _)| o != from);
+            } else if anchor && c.gain_env.is_empty() {
+                c.gain_env = vec![(0, 0.0), (c.length, 0.0)];
+            }
+            set_env_point(&mut c.gain_env, at.saturating_sub(c.start), db - c.gain_db);
+        }
+    }
+    Ok(json!({"clips": ids.len(), "at": at, "db": db}))
+}
+
+fn gain_point_remove(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "clip.gain_point_remove";
+    let at = position_param(e, CMD, p, "at")?.ok_or_else(|| bad(CMD, "`at` required"))?;
+    let s = e.session();
+    let has_point = |c: &soundcraft_model::Clip| c.gain_env.iter().any(|&(o, _)| o == at.saturating_sub(c.start));
+    let ids: Vec<ClipId> = clip_ids_param(e, p).into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| has_point(c))).collect();
+    if ids.is_empty() {
+        return Err(bad(CMD, "no clip gain breakpoint at `at`"));
+    }
+    let s = e.session_mut();
+    for id in &ids {
+        if let Some(c) = s.find_clip_mut(*id) {
+            let rel = at.saturating_sub(c.start);
+            c.gain_env.retain(|&(o, _)| o != rel);
+        }
+    }
+    Ok(json!({"clips": ids.len()}))
+}
+
 fn nudge_gain(e: &mut Engine, p: &Value, db: f64) -> Result<Value> {
     let clips = clip_ids_param(e, p);
     gain(e, &json!({"clips": clips, "delta_db": db}))
+}
+
+/// Sync point 0 is "none" (edit_window only draws one when > 0).
+fn has_sync_point(e: &Engine) -> std::result::Result<(), String> {
+    let s = e.session();
+    if clip_ids_param(e, &json!({})).iter().any(|id| s.find_clip(*id).is_some_and(|(_, c)| c.sync_point != 0)) {
+        Ok(())
+    } else {
+        Err("no selected clip has a sync point".into())
+    }
+}
+
+fn remove_sync_point(e: &mut Engine, p: &Value) -> Result<Value> {
+    let s = e.session();
+    // Only clips that have a point are touched, so a call that changes nothing leaves no undo step.
+    let ids: Vec<ClipId> = clip_ids_param(e, p).into_iter().filter(|id| s.find_clip(*id).is_some_and(|(_, c)| c.sync_point != 0)).collect();
+    if !ids.is_empty() {
+        let s = e.session_mut();
+        for id in &ids {
+            if let Some(c) = s.find_clip_mut(*id) {
+                c.sync_point = 0
+            }
+        }
+    }
+    Ok(json!({"clips": ids.len()}))
 }
 
 fn quantize_to_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let s = e.session();
     let moves: Vec<(soundcraft_model::ClipId, i64)> =
-        ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, crate::edit::grid_delta(s, c, 0, false)))).collect();
+        ids.iter().filter_map(|id| s.find_clip(*id).map(|(_, c)| (*id, crate::edit::grid_delta(s, c, 0, false, &ids)))).collect();
     let s = e.session_mut();
     for (id, d) in &moves {
         crate::edit::move_clips(s, &[*id], *d, &[]);
@@ -391,8 +554,8 @@ mod tests {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Elastic"));
         let samples = (0..source_len).map(|i| if i >= tone_at { (i as f32 * 0.2).sin() * 0.4 } else { 0.0 }).collect();
-        let buf = soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![samples] };
-        let src = crate::io::add_source(&mut s, "Tone", buf, None, soundcraft_audio_io::FileFormat::Wav);
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![samples] };
+        let src = crate::io::add_source(&mut s, "Tone", buf, None, soundcraft_model::FileFormat::Wav);
         let cid = s.new_clip_id();
         crate::edit::place_clip(&mut s, t, Clip::audio(cid, "Clip", src, 0, 0, clip_len));
         let mut e = crate::Engine::new(s);
@@ -425,6 +588,27 @@ mod tests {
     }
 
     #[test]
+    fn warping_and_unwarping_keep_fades_within_the_clip() {
+        let (mut e, _, cid) = elastic_clip(20_000, 10_000, 20_000);
+        if let Some(c) = e.session_mut().find_clip_mut(cid) {
+            c.fade_in.len = 20_000;
+            c.fade_out.len = 20_000;
+        }
+        e.execute("clip.elastic_properties", &json!({"clips": [cid.0], "ratio": 0.5})).unwrap();
+        let c = e.session().find_clip(cid).unwrap().1.clone();
+        assert!(c.fade_in.len <= c.length && c.fade_out.len <= c.length, "{} {} {}", c.length, c.fade_in.len, c.fade_out.len);
+
+        let (mut e, _, cid) = elastic_clip(20_000, 10_000, 20_000);
+        e.execute("clip.elastic_properties", &json!({"clips": [cid.0], "ratio": 2.0})).unwrap();
+        if let Some(c) = e.session_mut().find_clip_mut(cid) {
+            c.fade_in.len = 40_000;
+        }
+        e.execute("clip.remove_warp", &json!({"clips": [cid.0]})).unwrap();
+        let c = e.session().find_clip(cid).unwrap().1.clone();
+        assert!(c.fade_in.len <= c.length, "{} {}", c.length, c.fade_in.len);
+    }
+
+    #[test]
     fn remove_warp_keeps_the_audio_when_the_original_file_is_gone() {
         let mut e = crate::demo::demo_engine();
         let pad = e.session().track_by_name("Pad").map(|t| t.id).unwrap();
@@ -451,5 +635,150 @@ mod tests {
         e.execute("clip.gain", &json!({"db": 35.5})).unwrap();
         e.execute("clip.gain_nudge_up", &json!({})).unwrap();
         assert_eq!(gain(&e), 36.0);
+    }
+
+    /// The gain line's level in dB `rel` samples into the clip: the clip gain plus its envelope.
+    fn line_db(e: &crate::Engine, id: ClipId, rel: i64) -> f32 {
+        let c = e.session().find_clip(id).unwrap().1;
+        c.gain_db + c.env_db_at(rel)
+    }
+
+    fn points(e: &crate::Engine, id: ClipId) -> Vec<i64> {
+        e.session().find_clip(id).unwrap().1.gain_env.iter().map(|p| p.0).collect()
+    }
+
+    #[test]
+    fn a_gain_point_shapes_its_part_of_the_line_and_undo_removes_it() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("clip.gain", &json!({"clips": [a.0], "db": -6.0})).unwrap();
+        let (start, end) = (line_db(&e, a, 0), line_db(&e, a, 10_000));
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": -20.0})).unwrap();
+        assert!(line_db(&e, a, 5_000) < line_db(&e, a, 2_500), "the line dips toward the point");
+        assert!(line_db(&e, a, 2_500) < start);
+        assert!((line_db(&e, a, 0) - start).abs() < 1e-4 && (line_db(&e, a, 10_000) - end).abs() < 1e-4, "the clip's ends keep their level");
+        assert_eq!(e.undo_label(), Some("Set Clip Gain Breakpoint"));
+        assert!(e.undo());
+        assert!(points(&e, a).is_empty());
+    }
+
+    #[test]
+    fn dragging_a_gain_point_is_one_undo_step() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": -12.0})).unwrap();
+        let before = points(&e, a);
+        let steps = e.undo_history().len();
+        let mut from = 5_000;
+        for to in [5_500, 6_000, 7_000] {
+            e.execute_merged("clip.gain_point", &json!({"clip": a.0, "from": from, "at": to, "db": -3.0}), "drag").unwrap();
+            from = to;
+        }
+        assert_eq!(e.undo_history().len(), steps + 1);
+        assert_eq!(points(&e, a).len(), before.len(), "the point moved rather than multiplied");
+        assert!(points(&e, a).contains(&7_000) && !points(&e, a).contains(&5_000));
+        assert!(points(&e, a).windows(2).all(|w| w[0] < w[1]), "points stay in time order");
+        assert!(e.undo());
+        assert_eq!(points(&e, a), before);
+    }
+
+    #[test]
+    fn gain_points_clamp_like_clip_gain_and_refuse_positions_off_the_clip() {
+        let (mut e, [a, b, _]) = three_clips();
+        e.execute("clip.gain", &json!({"clips": [b.0], "db": 100.0})).unwrap();
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": 100.0})).unwrap();
+        assert_eq!(line_db(&e, a, 5_000), line_db(&e, b, 0));
+        let off = e.execute("clip.gain_point", &json!({"clip": a.0, "at": 11_000, "db": 0.0}));
+        assert!(off.is_err(), "a point outside the clip is refused");
+    }
+
+    #[test]
+    fn moving_a_gain_point_that_is_not_there_is_refused() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": -12.0})).unwrap();
+        let with = points(&e, a);
+        let steps = e.undo_history().len();
+        let moved = e.execute("clip.gain_point", &json!({"clip": a.0, "from": 4_000, "at": 6_000, "db": -30.0}));
+        assert!(moved.is_err(), "no point at `from` to move");
+        assert_eq!(points(&e, a), with, "the line is unchanged");
+        assert_eq!(e.undo_history().len(), steps);
+    }
+
+    #[test]
+    fn removing_a_gain_point_is_undoable_and_refuses_where_there_is_none() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("clip.gain_point", &json!({"clip": a.0, "at": 5_000, "db": -12.0})).unwrap();
+        let with = points(&e, a);
+        e.execute("clip.gain_point_remove", &json!({"clip": a.0, "at": 5_000})).unwrap();
+        assert!(!points(&e, a).contains(&5_000));
+        assert!(e.execute("clip.gain_point_remove", &json!({"clip": a.0, "at": 5_000})).is_err());
+        assert!(e.undo());
+        assert_eq!(points(&e, a), with);
+    }
+
+    /// Three 10 000-sample clips side by side on one track; sync points are set by each test.
+    fn three_clips() -> (crate::Engine, [ClipId; 3]) {
+        use soundcraft_model::{ChannelFormat, Clip, Session, TrackKind};
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Dialog"));
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 10_000]] };
+        let src = crate::io::add_source(&mut s, "Line", buf, None, soundcraft_model::FileFormat::Wav);
+        let ids = [0, 1, 2].map(|k| {
+            let cid = s.new_clip_id();
+            crate::edit::place_clip(&mut s, t, Clip::audio(cid, "Line", src, 0, k * 12_000, 10_000));
+            cid
+        });
+        (crate::Engine::new(s), ids)
+    }
+
+    fn sync_of(e: &crate::Engine, id: ClipId) -> i64 {
+        e.session().find_clip(id).unwrap().1.sync_point
+    }
+
+    #[test]
+    fn remove_sync_point_clears_the_point_identify_set() {
+        let (mut e, [a, ..]) = three_clips();
+        e.execute("edit.select", &json!({"clips": [a.0]})).unwrap();
+        e.execute("clip.identify_sync_point", &json!({"at": 4_000})).unwrap();
+        assert_eq!(sync_of(&e, a), 4_000);
+        e.execute("clip.remove_sync_point", &json!({})).unwrap();
+        assert_eq!(sync_of(&e, a), 0);
+    }
+
+    #[test]
+    fn remove_sync_point_clears_every_selected_clip_and_only_those() {
+        let (mut e, [a, b, c]) = three_clips();
+        for (id, at) in [(a, 1_000), (b, 2_000), (c, 3_000)] {
+            e.session_mut().find_clip_mut(id).unwrap().sync_point = at;
+        }
+        e.execute("edit.select", &json!({"clips": [a.0, b.0]})).unwrap();
+        let r = e.execute("clip.remove_sync_point", &json!({})).unwrap();
+        assert_eq!(r["clips"], 2);
+        assert_eq!([sync_of(&e, a), sync_of(&e, b), sync_of(&e, c)], [0, 0, 3_000]);
+    }
+
+    #[test]
+    fn remove_sync_point_is_disabled_unless_a_selected_clip_has_one() {
+        let (mut e, [a, b, c]) = three_clips();
+        e.session_mut().find_clip_mut(c).unwrap().sync_point = 3_000;
+        let enabled = |e: &crate::Engine| crate::find_command("clip.remove_sync_point").unwrap().info(e).enabled;
+        e.execute("edit.select", &json!({"clips": [a.0, b.0]})).unwrap();
+        assert!(!enabled(&e), "neither selected clip has a sync point (the unselected one does)");
+        e.execute("edit.select", &json!({"clips": [b.0, c.0]})).unwrap();
+        assert!(enabled(&e));
+    }
+
+    #[test]
+    fn remove_sync_point_is_one_undo_step_that_puts_the_points_back() {
+        let (mut e, [a, b, _]) = three_clips();
+        for (id, at) in [(a, 1_000), (b, 2_000)] {
+            e.session_mut().find_clip_mut(id).unwrap().sync_point = at;
+        }
+        e.execute("edit.select", &json!({"clips": [a.0, b.0]})).unwrap();
+        let steps = e.undo_history().len();
+        e.execute("clip.remove_sync_point", &json!({})).unwrap();
+        assert_eq!(e.undo_history().len(), steps + 1);
+        assert_eq!(e.undo_label(), Some("Remove Sync Point"));
+        assert_eq!([sync_of(&e, a), sync_of(&e, b)], [0, 0]);
+        assert!(e.undo());
+        assert_eq!([sync_of(&e, a), sync_of(&e, b)], [1_000, 2_000]);
     }
 }

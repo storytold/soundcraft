@@ -1,11 +1,13 @@
 //! More Edit menu commands: Cut/Copy/Clear Special variants, Paste Special, selection helpers,
 //! Space Clips, Snap to, Copy/Move Selection to playlists, TCE, and automation coalesce/trim/glide.
+use super::{
+    CommandSpec, always, bad, clip_ids_param, has_clipboard, has_range, has_selection, position_param, range_param, str_param, tracks_required,
+};
 
 use super::more_util::{clip_db, render_stretched, replace_clip, set_clip_env, target_playlist};
-use super::*;
 use crate::edit as ops;
-use crate::{Clipboard, TransportRequest, cmd};
-use serde_json::json;
+use crate::{Clipboard, Engine, Result, TransportRequest, cmd};
+use serde_json::{Value, json};
 use soundcraft_model::{AutoParam, AutomationLane, Clip, ClipContent, ClipId, EditMode, Playlist, Session};
 use soundcraft_time::{Range, Samples};
 
@@ -446,11 +448,24 @@ fn paste_clip_effects(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": ids.len()}))
 }
 
+fn retain_midi_window(sequence: &mut soundcraft_midi::Sequence, end: i64) {
+    let window = 0..end;
+    sequence.notes.retain_mut(|note| {
+        if !window.contains(&note.start) {
+            return false;
+        }
+        note.length = note.length.min(end - note.start);
+        true
+    });
+    sequence.ctrls.retain(|event| window.contains(&event.tick));
+    sequence.sysex.retain(|event| window.contains(&event.tick));
+}
+
 fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.paste_merge_midi";
     let tracks = tracks_required(e, id, p)?;
     let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
-    let cb = e.clipboard.clone();
+    let cb = super::edit::clipboard_for_paste(e);
     let s = e.session_mut();
     let tempo = s.tempo.clone();
     let sr = s.sample_rate;
@@ -458,16 +473,22 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut placed = 0;
     for (i, t) in tracks.iter().enumerate() {
         let Some(clips) = cb.tracks.get(i % cb.tracks.len().max(1)) else { continue };
-        for c in clips {
+        for source in clips {
+            let mut c = source.clone();
             let pos = at.saturating_add(c.start);
-            let ClipContent::Midi { sequence } = &c.content else {
-                let mut nc = c.clone();
-                nc.id = s.new_clip_id();
-                nc.start = pos;
-                ops::place_clip(s, *t, nc);
+            let ClipContent::Midi { sequence } = &mut c.content else {
+                c.id = s.new_clip_id();
+                c.start = pos;
+                ops::place_clip(s, *t, c);
                 placed += 1;
                 continue;
             };
+            let paste_tick = tempo.samples_to_ticks(pos, sr);
+            let sample_end = pos.saturating_add(c.length);
+            let ticks = cb.midi_tick_lengths.get(&c.id).copied().unwrap_or_else(|| tempo.samples_to_ticks(sample_end, sr).saturating_sub(paste_tick));
+            retain_midi_window(sequence, ticks);
+            // At a slower destination tempo the same musical window needs more samples.
+            let want_end = sample_end.max(tempo.tick_to_samples(paste_tick.saturating_add(ticks), sr));
             let target = s.track(*t).and_then(|tr| {
                 let host = tr.clips().iter().find(|x| matches!(x.content, ClipContent::Midi { .. }) && x.range().contains(pos))?;
                 let next_start = tr.clips().iter().filter(|x| x.start > host.start && x.id != host.id).map(|x| x.start).min();
@@ -475,21 +496,22 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
             });
             match target {
                 Some((hid, hstart, next_start)) => {
-                    let diff = tempo.samples_to_ticks(pos, sr) - tempo.samples_to_ticks(hstart, sr);
-                    let want_end = pos.saturating_add(c.length);
+                    let diff = paste_tick - tempo.samples_to_ticks(hstart, sr);
                     let limit = next_start.unwrap_or(Samples::MAX);
                     if let Some(h) = s.find_clip_mut(hid)
                         && let ClipContent::Midi { sequence: hs } = &mut h.content
                     {
-                        for n in &sequence.notes {
-                            let mut n = *n;
+                        for mut n in sequence.notes.drain(..) {
                             n.start = n.start.saturating_add(diff);
                             hs.notes.push(n);
                         }
-                        for cc in &sequence.ctrls {
-                            let mut cc = *cc;
+                        for mut cc in sequence.ctrls.drain(..) {
                             cc.tick = cc.tick.saturating_add(diff);
                             hs.ctrls.push(cc);
+                        }
+                        for mut event in sequence.sysex.drain(..) {
+                            event.tick = event.tick.saturating_add(diff);
+                            hs.sysex.push(event);
                         }
                         hs.sort();
                         if want_end > h.end() {
@@ -499,15 +521,23 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
                     }
                 }
                 None => {
-                    let mut nc = c.clone();
-                    nc.id = s.new_clip_id();
-                    nc.start = pos;
-                    ops::place_clip(s, *t, nc);
+                    // Only extend through empty space. Keep the existing placement behavior
+                    // inside the original sample range and preserve material beyond it.
+                    if want_end > sample_end
+                        && let Some(track) = s.track(*t)
+                    {
+                        let limit = track.clips().iter().filter(|other| other.end() > sample_end).map(|other| other.start.max(sample_end)).min();
+                        c.length = want_end.min(limit.unwrap_or(Samples::MAX)).saturating_sub(pos);
+                    }
+                    c.id = s.new_clip_id();
+                    c.start = pos;
+                    ops::place_clip(s, *t, c);
                     placed += 1;
                 }
             }
         }
     }
+    e.clipboard = cb;
     Ok(json!({"merged": merged, "placed": placed}))
 }
 
@@ -720,7 +750,8 @@ fn to_playlist(e: &mut Engine, p: &Value, dest: Dest, mv: bool, id: &str) -> Res
                 tr.playlists.len() - 1
             }
         };
-        let clips = ops::copy_range(s, *t, r);
+        // A move carries only what it clears from the main playlist; locked clips stay there.
+        let clips = if mv { ops::take_range(s, *t, r) } else { ops::copy_range(s, *t, r) };
         let main = s.track(*t).map_or(0, |tr| tr.active_playlist);
         if let Some(tr) = s.track_mut(*t) {
             tr.active_playlist = idx;
@@ -854,6 +885,57 @@ fn coalesce_clip_gain_to_volume(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clips": n}))
 }
 
+/// The automation parameters a trim/glide over a range touches on `tr`.
+fn trim_params(tr: &soundcraft_model::Track, pan_only: bool) -> Vec<AutoParam> {
+    let mut params: Vec<AutoParam> = tr
+        .automation
+        .iter()
+        .filter(|l| l.enabled && !matches!(l.param, AutoParam::Mute | AutoParam::SendMute(_)))
+        .filter(|l| !pan_only || matches!(l.param, AutoParam::Pan(_)))
+        .map(|l| l.param.clone())
+        .collect();
+    if pan_only {
+        for i in 0..tr.mixer.pan.len().min(2) {
+            let pp = AutoParam::Pan(i as u8);
+            if !params.contains(&pp) {
+                params.push(pp);
+            }
+        }
+    }
+    params
+}
+
+/// Trim (shift the points inside `r` by the change at its end) or glide (ramp across `r`) one lane.
+fn trim_lane(tr: &mut soundcraft_model::Track, param: &AutoParam, r: Range, glide: bool) {
+    let cur = super::mix::current_value(tr, param);
+    let (lo, hi, _) = param.range();
+    let l = tr.lane_mut(param);
+    let before = l.value_at(r.start - 1, cur);
+    let after = l.value_at(r.end, cur);
+    let from = l.value_at(r.start, cur);
+    if glide {
+        l.clear_range(r.start, r.end.saturating_add(2));
+        if r.start > 0 {
+            l.set_point(r.start - 1, before);
+        }
+        l.set_point(r.start, from);
+        l.set_point(r.end, cur);
+        l.set_point(r.end.saturating_add(1), after);
+    } else {
+        let delta = cur - from;
+        let last = l.value_at(r.end - 1, cur);
+        if r.start > 0 {
+            l.set_point(r.start - 1, before);
+        }
+        l.set_point(r.start, from);
+        l.set_point(r.end - 1, last);
+        l.set_point(r.end, after);
+        for pt in l.points.iter_mut().filter(|pt| pt.at >= r.start && pt.at < r.end) {
+            pt.value = (pt.value + delta).clamp(lo, hi);
+        }
+    }
+}
+
 fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
     let r = nonempty_range(e, p, id)?;
@@ -861,49 +943,8 @@ fn trim_glide(e: &mut Engine, p: &Value, glide: bool, pan_only: bool, id: &str) 
     let mut lanes = 0;
     for t in &tracks {
         let Some(tr) = s.track_mut(*t) else { continue };
-        let mut params: Vec<AutoParam> = tr
-            .automation
-            .iter()
-            .filter(|l| l.enabled && !matches!(l.param, AutoParam::Mute | AutoParam::SendMute(_)))
-            .filter(|l| !pan_only || matches!(l.param, AutoParam::Pan(_)))
-            .map(|l| l.param.clone())
-            .collect();
-        if pan_only {
-            for i in 0..tr.mixer.pan.len().min(2) {
-                let pp = AutoParam::Pan(i as u8);
-                if !params.contains(&pp) {
-                    params.push(pp);
-                }
-            }
-        }
-        for param in params {
-            let cur = super::mix::current_value(tr, &param);
-            let (lo, hi, _) = param.range();
-            let l = tr.lane_mut(&param);
-            let before = l.value_at(r.start - 1, cur);
-            let after = l.value_at(r.end, cur);
-            let from = l.value_at(r.start, cur);
-            if glide {
-                l.clear_range(r.start, r.end.saturating_add(2));
-                if r.start > 0 {
-                    l.set_point(r.start - 1, before);
-                }
-                l.set_point(r.start, from);
-                l.set_point(r.end, cur);
-                l.set_point(r.end.saturating_add(1), after);
-            } else {
-                let delta = cur - from;
-                let last = l.value_at(r.end - 1, cur);
-                if r.start > 0 {
-                    l.set_point(r.start - 1, before);
-                }
-                l.set_point(r.start, from);
-                l.set_point(r.end - 1, last);
-                l.set_point(r.end, after);
-                for pt in l.points.iter_mut().filter(|pt| pt.at >= r.start && pt.at < r.end) {
-                    pt.value = (pt.value + delta).clamp(lo, hi);
-                }
-            }
+        for param in trim_params(tr, pan_only) {
+            trim_lane(tr, &param, r, glide);
             lanes += 1;
         }
     }
@@ -1129,7 +1170,7 @@ mod tests {
         e.execute("edit.select", &json!({"tracks": [keys.0], "start": r.start, "end": r.end})).unwrap();
         e.execute("edit.copy", &json!({})).unwrap();
         let copied = match &e.clipboard.tracks[0][0].content {
-            ClipContent::Midi { sequence } => sequence.notes.len(),
+            ClipContent::Midi { sequence } => sequence.notes_in(0, e.clipboard.midi_tick_lengths[&clip.id]).count(),
             _ => 0,
         };
         e.execute("edit.paste_merge_midi", &json!({"at": clip.start + 96_000})).unwrap();
@@ -1145,8 +1186,8 @@ mod tests {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let tone: Vec<f32> = (0..24_000).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
-        let buf = soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-        let src = crate::io::add_source(&mut s, "tone", buf, None, soundcraft_audio_io::FileFormat::Wav);
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
+        let src = crate::io::add_source(&mut s, "tone", buf, None, soundcraft_model::FileFormat::Wav);
         let id = s.new_clip_id();
         ops::place_clip(&mut s, t, Clip::audio(id, "tone", src, 0, 0, 24_000));
         s.edit.selected_tracks = vec![t];
