@@ -3505,6 +3505,27 @@ fn a_last_band_scrolled_past_leaves_no_name_and_no_description() {
 }
 
 #[test]
+fn a_last_marker_name_runs_past_its_stub_only_while_the_stub_shows() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = sample_at(h.state().engine.session(), tl, tl.min.x + 100.0);
+    let name = "A last marker with a long name";
+    point_marker(h.state_mut().engine.session_mut(), name, at, 1, [200, 40, 40]);
+    h.run_steps(2);
+    assert!(at >= h.state().engine.session().content_end(), "the marker sits past the session end, so it has only a stub");
+    scroll_by(&mut h, 103.0);
+    let x = x_of(h.state().engine.session(), tl, at);
+    assert!(x < tl.min.x && x + rulers::MIN_BAND_W > tl.min.x, "the stub still shows at the view's edge");
+    assert!(texts(&h, name).iter().any(|(_, _, clip, _)| clip.is_positive()), "the name runs on past the stub while it shows");
+    assert!(description(&h).contains(name));
+    scroll_by(&mut h, 30.0);
+    let x = x_of(h.state().engine.session(), tl, at);
+    assert!(x + rulers::MIN_BAND_W < tl.min.x, "the stub and its pin are out of view");
+    assert!(texts(&h, name).iter().all(|(_, _, clip, _)| !clip.is_positive()), "no tail of the name is left behind");
+    assert!(!description(&h).contains(name), "nor is it described: {}", description(&h));
+}
+
+#[test]
 fn a_long_name_leaves_the_next_pin_showing_where_a_press_reaches_it() {
     let mut h = harness(3);
     let tl = timeline(&h);

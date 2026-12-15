@@ -535,9 +535,13 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
                 }
             }
             // A name is cut off at its band's end, the last band's at the session end. A marker at
-            // or past the session end has no band to hold its name, so its name may run on.
+            // or past the session end has only a stub, so its name may run on past it while the
+            // stub or its pin shows.
             if band.end > band.start {
                 limit = limit.min(x1);
+            } else if x1 <= row.min.x {
+                // Its stub and pin have both scrolled out to the left, so its name goes with them.
+                limit = row.min.x;
             }
         }
         for (k, m) in stop.markers.iter().enumerate().filter(|(_, m)| m.kind == MarkerKind::Selection) {
