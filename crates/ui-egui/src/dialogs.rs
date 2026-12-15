@@ -620,6 +620,15 @@ fn strip_silence_form(
     (action, rename_from)
 }
 
+/// With no dialog open, forget the last one and give the keyboard focus back to the control that opened it.
+fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
+    app.dialogs.shown = false;
+    app.dialogs.duplicate_of = None;
+    if let Some(opener) = app.dialogs.return_focus.take() {
+        ctx.memory_mut(|m| m.request_focus(opener));
+    }
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -633,11 +642,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     setup_forms::finish(app);
     setup_forms::close_stale(app);
     let Some(mut d) = app.dialogs.open.take() else {
-        app.dialogs.shown = false;
-        app.dialogs.duplicate_of = None;
-        if let Some(opener) = app.dialogs.return_focus.take() {
-            ctx.memory_mut(|m| m.request_focus(opener));
-        }
+        no_dialog_open(app, ctx);
         return;
     };
     // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
