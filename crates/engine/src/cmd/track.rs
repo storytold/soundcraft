@@ -720,9 +720,11 @@ fn place_after_selection(s: &mut Session, created: &[TrackId]) {
     let anchor_at = s.track_index(anchor).unwrap_or(s.tracks.len());
     // Below the anchor's last member, wherever its members sit: unrelated rows between them stay where they are.
     let mut at = s.tracks.iter().rposition(|t| t.id == anchor || in_folder(s, t.id, anchor)).map_or(s.tracks.len(), |i| i + 1);
-    // Above a master fader at or after the anchor; one moved above the selection does not pull new tracks up.
+    // Above the master faders when one is selected or they come after the anchor; a master moved above a
+    // selected track does not pull new tracks up.
+    let anchor_is_master = s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master);
     if let Some(master) = s.tracks.iter().position(|t| t.kind == TrackKind::Master)
-        && master >= anchor_at
+        && (anchor_is_master || master >= anchor_at)
     {
         at = at.min(master);
     }

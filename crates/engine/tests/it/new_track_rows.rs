@@ -207,3 +207,17 @@ fn new_tracks_go_below_the_last_member_of_a_folder_with_rows_between_its_members
     assert_eq!(names(&e), ["F", "A", "C", "B", "New"]);
     assert_eq!(e.session().tracks[4].folder, None);
 }
+
+/// With several master faders, selecting a later one still puts new tracks above all of them.
+#[test]
+fn a_selected_later_master_keeps_new_tracks_above_every_master() {
+    let mut e = Engine::default();
+    add(&mut e, "A");
+    e.execute("track.new", &json!({"kind": "master", "name": "M1"})).unwrap();
+    let m2 = e.execute("track.new", &json!({"kind": "master", "name": "M2"})).unwrap()["tracks"][0].as_u64().unwrap();
+    assert_eq!(names(&e), ["A", "M1", "M2"]);
+    let m2 = e.session().tracks.iter().find(|t| t.id.0 == m2).unwrap().id;
+    e.session_mut().edit.selected_tracks = vec![m2];
+    e.execute("track.new", &json!({"name": "New"})).unwrap();
+    assert_eq!(names(&e), ["A", "New", "M1", "M2"]);
+}
