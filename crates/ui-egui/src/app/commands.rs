@@ -75,6 +75,10 @@ impl SoundApp {
             }
             Err(e) => {
                 self.ui.status = crate::localization::error_text(&e.to_string());
+                if id == "edit.move_clips" {
+                    // A refused drop is heard, like one that lands.
+                    self.ui.announcement.clone_from(&self.ui.status);
+                }
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }

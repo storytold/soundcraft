@@ -993,6 +993,9 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     let first = ops::first_movable(s, &ids);
+    let copy = bool_or(p, "copy", false);
+    // A copy leaves the clips, so their edges stay grid points it can snap to.
+    let excluded: &[ClipId] = if copy { &[] } else { &ids };
     let delta = match (position_param(e, "edit.move_clips", p, "by")?, position_param(e, "edit.move_clips", p, "to")?) {
         (Some(by), _) => by,
         (None, Some(to)) => to.saturating_sub(first.map_or(0, |c| c.start)),
@@ -1001,17 +1004,21 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let mode = s.edit.edit_mode;
     let delta = match first {
         Some(_) if mode.is_grid() && p.get("to").is_some() && delta == 0 && dest.iter().all(|(from, to)| from == to) => 0,
-        Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, &ids),
+        Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, excluded),
         _ => delta,
     };
     let effective_delta = first.map_or(delta, |clip| delta.max(clip.start.saturating_neg()));
     let stays = dest.iter().all(|(from, to)| from == to);
-    if bool_or(p, "copy", false) {
+    if copy {
         let by = if mode == EditMode::Shuffle { delta } else { effective_delta };
-        // A copy needs somewhere else to go: one landing on its clip would only replace it.
-        if by == 0 && stays {
+        // A copy needs somewhere else to go: one landing on its clip would only replace it. In
+        // Shuffle that is every clip's group landing back on the slot it starts at.
+        let home = |(d, first): (TrackId, Samples)| ops::shuffle_slot(s, d, first.saturating_add(delta), &[]) == first;
+        let lands_home = if mode == EditMode::Shuffle { ops::shuffle_groups(s, &ids, &dest).into_iter().all(home) } else { by == 0 };
+        if lands_home && stays {
             return Ok(json!({"moved": 0, "by": 0, "copy": true, "clips": []}));
         }
+        e.name_undo("Copy Clips");
         let s = e.session_mut();
         let copies = if mode == EditMode::Shuffle {
             ops::shuffle_copy(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?

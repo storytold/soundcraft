@@ -10,10 +10,12 @@ pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
     if recording { t.playhead } else { t.playback }
 }
 
-/// The plus in the top-left corner of a clip copy's drop outline.
-fn copy_badge(painter: &egui::Painter, t: &Tokens, outline: Rect) {
+/// The plus in the top-left corner of a clip copy's drop outline, or of the part of it the
+/// timeline `tl` shows, so it stays in view.
+fn copy_badge(painter: &egui::Painter, t: &Tokens, outline: Rect, tl: Rect) {
     let side = 16.0_f32.min(outline.height() - 4.0).max(8.0);
-    let badge = Rect::from_min_size(outline.min + egui::vec2(3.0, 3.0), egui::vec2(side, side));
+    let left = outline.min.x.max(tl.min.x).min((outline.max.x - side - 3.0).max(outline.min.x));
+    let badge = Rect::from_min_size(egui::pos2(left + 3.0, outline.min.y + 3.0), egui::vec2(side, side));
     painter.rect(badge, 3.0, t.accent_dark, Stroke::new(1.0, Color32::WHITE), StrokeKind::Inside);
     let (c, arm) = (badge.center(), side * 0.28);
     let stroke = Stroke::new(2.0, Color32::WHITE);
@@ -107,7 +109,7 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
                 let outline = Rect::from_min_max(pos2(x0, r[1] + 1.0), pos2(x1, r[3] - 1.0));
                 painter.rect_stroke(outline, 2.0, Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
                 if drag.copy {
-                    copy_badge(&painter, &t, outline);
+                    copy_badge(&painter, &t, outline, tl);
                 }
             }
         }

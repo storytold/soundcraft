@@ -430,7 +430,8 @@ fn move_delta(plan: &DragPlan, s: &Session, from: TrackId, raw: Samples, flip: b
     } else if mode.is_grid() != flip
         && let Some(c) = &plan.grabbed
     {
-        ops::grid_delta(s, c, raw, mode == EditMode::GridRelative, &plan.moving_ids)
+        // A copy leaves the clips, so their edges stay grid points it can snap to.
+        ops::grid_delta(s, c, raw, mode == EditMode::GridRelative, if copy { &[] } else { &plan.moving_ids })
     } else {
         raw
     }

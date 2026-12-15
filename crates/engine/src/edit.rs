@@ -677,8 +677,9 @@ fn copy_sources(s: &Session, ids: &[ClipId], dest: &[(TrackId, TrackId)]) -> Vec
 
 /// Copy clips to where [`move_clips`] would move them, leaving the originals in place: each copy
 /// keeps its clip's gain, fades and other settings and plays the same material, and overwrites
-/// what it lands on (an original included) but not the other copies. Returns the copies' ids;
-/// none when they would land on the originals.
+/// what it lands on (an original included) but not the other copies. With Automation Follows
+/// Edit the automation under each clip is copied too, replacing what was under the copy, as a
+/// paste does. Returns the copies' ids; none when they would land on the originals.
 pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Vec<ClipId> {
     let mut placed = copy_sources(s, ids, dest);
     let limit = placed.iter().map(|(_, _, c)| c.start.saturating_neg()).max();
@@ -686,11 +687,22 @@ pub fn copy_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return Vec::new();
     }
+    // Read every point before any lands, so one copy's automation never picks up another's.
+    let points: Vec<Vec<(AutoParam, AutomationPoint)>> = placed.iter().map(|(t, _, c)| copy_automation(s, *t, c.range())).collect();
     let mut out = Vec::with_capacity(placed.len());
     for (_, _, c) in &mut placed {
         c.id = s.new_clip_id();
         c.start = c.start.saturating_add(delta);
         out.push(c.id);
+    }
+    for ((_, d, c), pts) in placed.iter().zip(&points) {
+        if let Some(t) = s.track_mut(*d).filter(|_| !pts.is_empty()) {
+            let params: HashSet<&AutoParam> = pts.iter().map(|(param, _)| param).collect();
+            for param in params {
+                t.lane_mut(param).clear_range(c.start, c.end());
+            }
+        }
+        put_automation(s, *d, c.start, pts);
     }
     put_clips(s, placed.into_iter().map(|(_, d, c)| (d, c)).collect());
     out

@@ -312,7 +312,12 @@ fn start_gesture(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::
     } else if resp.drag_started() {
         app.gesture = match eff {
             Tool::Selector | Tool::Smart => Some(Gesture::Select { track: track.id, anchor: snap(s, at_origin), tracks: vec![track.id] }),
-            Tool::Grabber => hit.as_ref().map(|c| Gesture::MoveClips(ClipDrag::new(ui.ctx(), s, app.engine.revision, c.id, track.id, at_origin))),
+            Tool::Grabber => hit.as_ref().map(|c| {
+                // The live region drops the last drop's words, so this drop's are spoken even
+                // when they are the same ("Moved 1 clip" twice).
+                app.ui.announcement.clear();
+                Gesture::MoveClips(ClipDrag::new(ui.ctx(), s, app.engine.revision, c.id, track.id, at_origin))
+            }),
             Tool::Trim => hit.as_ref().map(|c| match near_edge(inp, c) {
                 Some(false) => Gesture::TrimEnd { clip: c.id, track: track.id, to: c.end() },
                 _ if at_origin - c.start < c.end() - at_origin => Gesture::TrimStart { clip: c.id, track: track.id, to: c.start },

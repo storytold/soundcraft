@@ -44,6 +44,11 @@ impl Spot {
         Some(Spot::new(s, Target::Clips { clips, track, copy: false }, c.start.saturating_add(delta), c.length, c.sync_point, stamp))
     }
 
+    /// Whether OK copies the clips instead of moving them.
+    pub fn copies(&self) -> bool {
+        matches!(self.target, Target::Clips { copy: true, .. })
+    }
+
     /// The same clips, copied instead of moved when `copy` (an Alt/Option drag).
     pub fn copying(mut self, copy: bool) -> Spot {
         if let Target::Clips { copy: c, .. } = &mut self.target {

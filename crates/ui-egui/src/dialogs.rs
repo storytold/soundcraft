@@ -611,6 +611,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         Dialog::DeleteTracks { .. } => "Delete Tracks",
         Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
         Dialog::TempoChange { .. } => "Tempo Change (BPM)",
+        Dialog::Spot(spot) if spot.copies() => "Spot Copy",
         Dialog::Spot(_) => "Spot",
         Dialog::Fades { .. } => "Fades",
         Dialog::StripSilence { .. } => "Strip Silence",

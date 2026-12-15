@@ -242,6 +242,8 @@ pub struct Engine {
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
+    /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
+    undo_name: Option<&'static str>,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
@@ -296,6 +298,7 @@ impl Engine {
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
+            undo_name: None,
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
@@ -513,6 +516,12 @@ impl Engine {
         }
     }
 
+    /// Name the undo step of the command now running, where one command does two kinds of edit
+    /// (`edit.move_clips` with `copy` is "Copy Clips"). Unnamed steps take the command's label.
+    pub(crate) fn name_undo(&mut self, label: &'static str) {
+        self.undo_name = Some(label);
+    }
+
     /// Record an undo point manually (for interactive gestures committed by the UI).
     pub fn push_undo(&mut self, label: &str, before: Arc<Session>) {
         if Arc::ptr_eq(&before, &self.doc) {
@@ -553,6 +562,7 @@ impl Engine {
         let before = Arc::clone(&self.doc);
         let rev = self.revision;
         let dirty = self.dirty;
+        self.undo_name = None;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         let result = match result {
@@ -573,7 +583,8 @@ impl Engine {
             Ok(v) => {
                 cmd::remember_selection(self, &before);
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
-                    self.push_undo(spec.label, before);
+                    let label = self.undo_name.take().unwrap_or(spec.label);
+                    self.push_undo(label, before);
                 }
                 if spec.journal {
                     self.journal_append(id, params);

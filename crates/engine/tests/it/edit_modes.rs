@@ -982,3 +982,50 @@ fn a_copy_that_would_land_on_its_clip_makes_nothing() {
         assert_eq!((clips(&e, t), e.undo_history().len()), (before, steps), "{mode}: no copy and no undo step");
     }
 }
+
+#[test]
+fn a_slip_copy_with_automation_following_brings_its_points_like_a_paste() {
+    for mode in ["slip", "grid", "spot"] {
+        let (mut e, t, ids) = long(mode, &[(0, 1000, 0), (6000, 1000, 0)]);
+        run(&mut e, "options.automation_follows_edit", json!({"value": true}));
+        set_points(&mut e, t, &[500, 6200, 6800]);
+        let [copy] = copied(&mut e, json!({"clips": [ids[0].0], "to": 6000, "copy": true}))[..] else { panic!("{mode}: one copy") };
+        let at = start(&e, copy);
+        let mut want: Vec<i64> = [500, 6200, 6800].into_iter().filter(|p| !(at..at + 1000).contains(p)).chain([at + 500]).collect();
+        want.sort_unstable();
+        assert!([6200, 6800].iter().any(|p| (at..at + 1000).contains(p)), "{mode}: the copy lands over points ({at})");
+        assert_eq!(points(&e, t), want, "{mode}: the clip's point is copied under the copy, replacing what was there");
+        let (mut off, t2, ids2) = long(mode, &[(0, 1000, 0)]);
+        run(&mut off, "options.automation_follows_edit", json!({"value": false}));
+        set_points(&mut off, t2, &[500]);
+        copied(&mut off, json!({"clips": [ids2[0].0], "by": 3000, "copy": true}));
+        assert_eq!(points(&off, t2), [500], "{mode}: without the option the automation stays put");
+    }
+}
+
+#[test]
+fn a_clip_copy_is_undone_as_a_copy() {
+    let (mut e, _, [a, _]) = engine("slip");
+    copied(&mut e, json!({"clips": [a.0], "by": 5000, "copy": true}));
+    assert_eq!(e.undo_label(), Some("Copy Clips"));
+    run(&mut e, "edit.move_clips", json!({"clips": [a.0], "by": 100}));
+    assert_eq!(e.undo_label(), Some("Move Clips"), "a move keeps its own name");
+}
+
+#[test]
+fn a_grid_copy_can_snap_to_its_own_original() {
+    let (mut e, _, [_, b]) = engine("grid");
+    run(&mut e, "view.grid", json!({"format": "clips_markers", "follow_main": false}));
+    let end = e.session().find_clip(b).unwrap().1.end();
+    let [copy] = copied(&mut e, json!({"clips": [b.0], "to": end + 50, "copy": true}))[..] else { panic!("one copy") };
+    assert_eq!(start(&e, copy), end, "the original stays, so its end is still a grid point");
+}
+
+#[test]
+fn a_shuffle_copy_that_snaps_back_to_its_own_slot_makes_nothing() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+    let (before, steps) = (clips(&e, t), e.undo_history().len());
+    let r = e.execute("edit.move_clips", &json!({"clips": [ids[1].0], "by": 1, "copy": true})).unwrap();
+    assert_eq!(r["moved"], 0);
+    assert_eq!((clips(&e, t), e.undo_history().len()), (before, steps), "no copy and no undo step");
+}
