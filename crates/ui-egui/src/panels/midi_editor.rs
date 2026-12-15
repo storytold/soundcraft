@@ -288,7 +288,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
     let grid_ticks = grid_ticks_of(app);
-    let toolbar_left = midi_toolbar(app, ui, header, cid, grid_ticks);
+    let toolbar_left = midi_toolbar(app, ui, header, info_x, cid, grid_ticks);
     let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
     let hint = match MidiEditorTool::current(app.engine.session()) {
         MidiEditorTool::Erase => crate::localized_format!(
@@ -515,10 +515,13 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
 }
 
 /// The header toolbar: whole-clip MIDI operations. Returns its left edge.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) -> f32 {
-    // Header toolbar: whole-clip MIDI operations.
-    let bar = Rect::from_min_max(pos2(header.max.x - 330.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, cid: ClipId, grid_ticks: i64) -> f32 {
+    // Header toolbar: whole-clip MIDI operations. It never reaches left of `min_left`, the tool
+    // palette's end: in a narrow editor its left end is cut off there, so a click on the palette
+    // can't land on a toolbar button.
+    let bar = Rect::from_min_max(pos2((header.max.x - 330.0).max(min_left), header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
+    tb.set_clip_rect(bar.intersect(ui.clip_rect()));
     tb.spacing_mut().item_spacing.x = 4.0;
     let mut op: Option<(&str, serde_json::Value)> = None;
     if tb.small_button(crate::localization::text("Legato")).clicked() {
@@ -537,7 +540,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
     }
-    tb.min_rect().min.x
+    tb.min_rect().min.x.max(bar.min.x)
 }
 
 /// Background rows, piano keys and the grid.
@@ -787,7 +790,7 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
         }
         drag.last = to;
     }
-    if app.midi.erasing.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if app.midi.erasing.is_some() && crate::framework::escape_pressed(ui.ctx()) {
         app.midi.erasing = None;
     }
     let t = Tokens::current();

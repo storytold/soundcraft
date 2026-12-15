@@ -206,4 +206,46 @@ fn an_erase_drag_is_dropped_when_the_clip_changes_under_it() {
     assert!(app.midi.erasing.is_none(), "a drag that ended while the editor was hidden is dropped");
     let left = app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().len();
     assert_eq!(left, 2);
+
+    // The tool changed and changed back before the editor drew again: the drag still belonged to
+    // the old Erase, so nothing is erased.
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(370.0))]);
+    frame(&ctx, &mut app, vec![button(at(370.0), true)]);
+    for x in [390.0, 410.0, 430.0] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(x))]);
+    }
+    assert!(app.midi.erasing.as_ref().is_some_and(|d| !d.notes.is_empty()), "the drag has marked a note");
+    app.run("midi.editor_tool", json!({"tool": "select"})).unwrap();
+    app.run("midi.editor_tool", json!({"tool": "erase"})).unwrap();
+    frame(&ctx, &mut app, vec![button(at(430.0), false)]);
+    let left = app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().len();
+    assert_eq!(left, 2, "a drag from before a tool change erases nothing");
+}
+
+#[test]
+fn in_a_narrow_editor_the_toolbar_stays_clear_of_the_tool_palette() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(800.0, 900.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
+    h.run_steps(4);
+    let erase = h.get_by_role_and_label(Role::RadioButton, "Erase").rect();
+    let before = h.state().engine.session().clone();
+    // A real click on the middle of the Erase tool, through egui's hit testing.
+    let at = erase.center();
+    h.event(Event::PointerMoved(at));
+    h.run_steps(1);
+    h.event(button(at, true));
+    h.run_steps(1);
+    h.event(button(at, false));
+    h.run_steps(2);
+    assert_eq!(tool(h.state_mut()), "erase", "the click picks the Erase tool");
+    let after = h.state().engine.session();
+    assert_eq!(serde_json::to_value(&before.tracks).unwrap(), serde_json::to_value(&after.tracks).unwrap(), "and runs no toolbar action on the clip");
 }

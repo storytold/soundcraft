@@ -17,6 +17,7 @@ impl SoundApp {
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
         let before_history = (matches!(id, "edit.undo" | "edit.redo") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
+        let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 #[cfg(any(unix, windows))]
@@ -33,6 +34,13 @@ impl SoundApp {
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
+                }
+                if tool_before.is_some_and(|t| t != soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session())) {
+                    // A gesture belongs to the tool it began with: drop it when the tool changes,
+                    // also when two changes land before the editor draws again.
+                    self.midi.erasing = None;
+                    self.midi.drag = None;
+                    self.midi.band = None;
                 }
                 if let Some(before) = before_history
                     && (v["undone"] == true || v["redone"] == true)
