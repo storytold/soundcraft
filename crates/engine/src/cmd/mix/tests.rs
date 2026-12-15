@@ -264,6 +264,20 @@ fn retargeting_a_send_keeps_its_settings() {
 }
 
 #[test]
+fn a_new_bus_refuses_names_routing_reads_as_built_in_routes() {
+    let mut e = Engine::default();
+    let before = serde_json::to_value(e.session()).unwrap();
+    for word in ["None", "no input", "NO OUTPUT", "Main", "out 1-2", "MASTER", " Main "] {
+        let err = e.execute("mix.new_bus", &json!({"name": word})).unwrap_err().to_string();
+        assert!(err.contains(word.trim()) && err.contains("reserved"), "{word}: {err}");
+    }
+    assert_eq!(serde_json::to_value(e.session()).unwrap(), before, "a refused name changes nothing");
+    e.execute("mix.new_bus", &json!({"name": "Main 2"})).unwrap();
+    let bus = e.session().bus_by_name("Main 2").unwrap().id;
+    assert_eq!(super::super::track::parse_route(e.session(), "Main 2"), soundcraft_model::Route::Bus(bus));
+}
+
+#[test]
 fn a_new_send_starts_at_the_documented_level() {
     let mut e = Engine::default();
     e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "mono"})).unwrap();
