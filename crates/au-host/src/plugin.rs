@@ -67,6 +67,21 @@ impl AuPlugin {
         link.probe()
     }
 
+    /// The unit's link once its view can be shown: the unit has a view, and the edits made in it
+    /// are heard. Every way of opening the view goes through here, because without a listener
+    /// those edits would never reach the session; the plugin window then keeps its generic
+    /// sliders, which do.
+    fn heard_link(&self) -> Result<Arc<StateLink>, String> {
+        let link = self.inst.state_link();
+        if !link.has_view() {
+            return Err("this plug-in has no editor".into());
+        }
+        if !link.listen(&self.ids) {
+            return Err("no parameter listener".into());
+        }
+        Ok(link)
+    }
+
     /// Re-reads every parameter value from the unit (after a state load).
     fn refresh_values(&mut self) {
         for ((slot, p), &id) in self.values.iter_mut().zip(self.info.params).zip(&self.ids) {
@@ -267,11 +282,7 @@ impl Plugin for AuPlugin {
     }
 
     fn open_editor(&mut self) -> Result<(), String> {
-        let link = self.inst.state_link();
-        if !link.has_view() {
-            return Err("this plug-in has no editor".into());
-        }
-        link.open(self.info.name)
+        self.heard_link()?.open(self.info.name)
     }
 
     fn close_editor(&mut self) {
@@ -279,17 +290,15 @@ impl Plugin for AuPlugin {
     }
 
     fn editor(&mut self) -> Option<Box<dyn PluginEditor>> {
-        let link = self.inst.state_link();
-        if !link.has_view() {
-            return None;
+        match self.heard_link() {
+            Ok(link) => Some(Box::new(AuEditor { link, info: self.info, ids: self.ids.clone() })),
+            Err(why) => {
+                if self.inst.state_link().has_view() {
+                    log::warn!("{}: {why}; the unit's own view is not offered", self.info.id);
+                }
+                None
+            }
         }
-        // Without a listener, edits made in the view would never reach the session: offer no view,
-        // so the plugin window keeps its generic sliders, which do.
-        if !link.listen(&self.ids) {
-            log::warn!("{}: no parameter listener; the unit's own view is not offered", self.info.id);
-            return None;
-        }
-        Some(Box::new(AuEditor { link, info: self.info, ids: self.ids.clone() }))
     }
 
     fn state_reader(&mut self) -> Option<Box<dyn soundcraft_dsp::PluginStateReader>> {
