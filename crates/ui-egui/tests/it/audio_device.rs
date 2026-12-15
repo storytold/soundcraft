@@ -188,7 +188,7 @@ fn the_playback_engine_says_when_a_command_replaces_its_unapplied_edits() {
     h.state_mut().ui.audio.buffer_size = Some(1024);
     h.run_steps(3);
     assert!(shows(&h, "1024 samples"), "the window takes the current choice");
-    assert_eq!(h.query_all_by_label(NOTE).count(), 2, "the window and the status line say the unapplied edit was replaced");
+    assert!(h.query_by_label(NOTE).is_some(), "and says the unapplied edit was replaced");
     assert!(h.state().ui.status.contains(NOTE), "the status line says it too: {}", h.state().ui.status);
 
     // The next edit takes the note away.

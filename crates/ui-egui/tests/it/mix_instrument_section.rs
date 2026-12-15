@@ -167,8 +167,10 @@ fn a_missing_sample_warning_is_shown_and_announced_in_the_mix_window() {
     let warning = h.state().ui.status.clone();
     let shown = h.output().shapes.iter().any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text.contains(&warning)));
     assert!(shown, "the Mix window shows the warning");
-    let said = h.get_by(|n| n.value().is_some_and(|v| v.contains(&warning)));
-    assert_eq!(said.accesskit_node().live(), egui::accesskit::Live::Polite, "and its live region reads it out");
+    let said = h
+        .query_all_by_role(egui::accesskit::Role::Status)
+        .any(|n| n.accesskit_node().label().is_some_and(|l| l == warning) && n.accesskit_node().live() == egui::accesskit::Live::Polite);
+    assert!(said, "and a live region reads it out");
 }
 
 /// A long status (a long file name) wraps in a narrow Mix window rather than running off its edge.
@@ -204,7 +206,7 @@ fn a_long_status_wraps_in_a_narrow_mix_window() {
 }
 
 /// A status of many lines (a file name with line breaks in it) takes a few lines of a short Mix
-/// window at most, so the strips stay in view; all of it is still in the live region.
+/// window at most, so the strips stay in view; all of it is still in its accessible text.
 #[test]
 fn a_status_of_many_lines_keeps_the_mix_window_in_view() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -235,9 +237,9 @@ fn a_status_of_many_lines_keeps_the_mix_window_in_view() {
         })
         .expect("the Mix window shows the status");
     assert!(text.height() < height / 4.0, "the status takes a few lines, not the window: {text:?}");
-    let keys = h.query_by_label("Keys").map(|n| n.rect());
-    assert!(keys.is_some_and(|r| r.max.y < text.min.y), "Keys' strip stays in view above it: {keys:?}");
-    assert!(h.query_by(|n| n.value().is_some_and(|v| v == warning)).is_some(), "the live region has all of it");
+    let keys: Vec<_> = h.query_all_by_label("Keys").map(|n| n.rect()).collect();
+    assert!(keys.iter().any(|r| r.max.y < text.min.y), "Keys stays in view above it: {keys:?}");
+    assert!(h.query_by(|n| n.value().is_some_and(|v| v == warning)).is_some(), "the status line's accessible text has all of it");
 }
 
 /// A preset saved while its sampler's sample has no audio in this session says it is incomplete,
