@@ -28,7 +28,10 @@ pub mod new_tracks;
 pub mod ops_windows;
 pub(super) mod recent;
 pub mod recovery;
+pub(crate) mod setup_forms;
 pub mod spot;
+mod value_forms;
+use value_forms::HiddenWhen as _;
 
 #[derive(Debug, Clone)]
 pub enum Dialog {
@@ -161,6 +164,8 @@ pub struct Dialogs {
     pub open: Option<Dialog>,
     /// Runs once the session has been saved from `SaveChanges`.
     after_save: Option<(String, Value)>,
+    /// Import Audio's choice to link its file instead of copying it.
+    link_audio: bool,
     /// A session the browser read while the open one had changes, waiting for `SaveChanges`.
     pending_session: Option<(String, Vec<u8>)>,
     /// The naming scheme Strip Silence gives the clips it leaves, kept from one use to the next.
@@ -171,6 +176,8 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// The setup form open on the app's dialog host, while `open` is one.
+    hosted: Option<setup_forms::Hosted>,
 }
 
 impl Dialogs {
@@ -325,6 +332,7 @@ impl Dialogs {
             return false;
         }
         self.after_save = None;
+        self.link_audio = false;
         let home = default_dir();
         let name = e.session().name.clone();
         let d = match id {
@@ -535,6 +543,15 @@ fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, for
 fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut String, key: &str, enter: bool) -> Option<(String, Value)> {
     let label = if key == "dir" { crate::localization::text("Folder path") } else { crate::localization::text("File path") };
     crate::widgets::named_text_field(ui.add(egui::TextEdit::singleline(path).desired_width(420.0)), label);
+    let mut params = json!({});
+    if cmd == "file.import_audio" && cfg!(any(unix, windows)) {
+        ui.checkbox(&mut app.dialogs.link_audio, crate::localization::text("Link to the file instead of copying it")).on_hover_text(
+            crate::localization::text("The session plays the file from where it is. Moving or changing the file changes the session."),
+        );
+        if app.dialogs.link_audio {
+            params["link"] = json!(true);
+        }
+    }
     let mut picked = None;
     // Import Audio picks several files at once; every other open dialog takes one.
     let multi = cmd == "file.import_audio" && app.services.pick_open_many.is_some();
@@ -546,7 +563,10 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         if files.len() > 1 {
             let texts: Result<Vec<&str>, _> = files.iter().map(|f| unicode(f)).collect();
             match texts {
-                Ok(texts) => return Some((cmd.to_string(), json!({"paths": texts}))),
+                Ok(texts) => {
+                    params["paths"] = json!(texts);
+                    return Some((cmd.to_string(), params));
+                }
                 Err(e) => app.ui.status = crate::localization::error_text(&e.to_string()),
             }
         } else {
@@ -588,12 +608,11 @@ fn path_prompt_form(app: &mut SoundApp, ui: &mut egui::Ui, cmd: &str, path: &mut
         ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", file.file_name().unwrap_or_default().to_string_lossy()));
     }
     if buttons(ui, crate::localization::text(if replaces { "Replace" } else { "OK" }), enter && !replaces) {
-        let mut v = json!({});
-        v[key] = json!(path);
+        params[key] = json!(path);
         if replaces {
-            v["replace"] = json!(true);
+            params["replace"] = json!(true);
         }
-        return Some((cmd.to_string(), v));
+        return Some((cmd.to_string(), params));
     }
     None
 }
@@ -652,7 +671,8 @@ fn strip_silence_form(
 }
 
 /// Show the open dialog, if any.
-pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let ctx = &ui.ctx().clone();
     audiosuite_window(app, ctx);
     crate::bounce::show(app, ctx);
     crate::import::show(app, ctx);
@@ -660,6 +680,8 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
     }
+    setup_forms::finish(app);
+    setup_forms::close_stale(app);
     let Some(mut d) = app.dialogs.open.take() else {
         app.dialogs.shown = false;
         return;
@@ -715,11 +737,24 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
     let enter = !first_frame && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
     let esc = crate::framework::escape_pressed(ctx);
+    // The one-value and setup forms are craft-ui's shared parameter dialog, which takes its own Enter and Escape; the
+    // setup forms run on the app's dialog host.
+    let shared = value_forms::handles(&d) || setup_forms::handles(&d);
+    if shared {
+        let outcome = if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title) } else { value_forms::show(ui, &mut d, &title) };
+        match outcome {
+            value_forms::Outcome::Open => {}
+            value_forms::Outcome::Cancelled => keep = false,
+            value_forms::Outcome::Accepted(cmd, params) => action = Some((cmd, params)),
+        }
+    }
+    let mut hidden = false;
     egui::Window::new(egui::RichText::new(crate::localization::text(&title)).font(bold(13.0)))
         .id(egui::Id::unique(&title))
         .collapsible(false)
         .resizable(false)
         .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
+        .hidden_when(shared, &mut hidden)
         .show(ctx, |ui| {
             // Escape owns the whole frame: no focused button or other control may act first.
             if esc {
@@ -730,24 +765,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 Dialog::NewTracks(tracks) => {
                     if let Some(params) = tracks.show(ui, enter) {
                         action = Some(("track.new".into(), params));
-                    }
-                }
-                Dialog::NewSession { name, sample_rate, demo } => {
-                    ui.horizontal(|ui| {
-                        ui.label(crate::localization::text("Name"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(name), crate::localization::text("Name"));
-                    });
-                    egui::ComboBox::from_label(crate::localization::text("Sample Rate")).selected_text(format!("{sample_rate} Hz")).show_ui(ui, |ui| {
-                        for r in soundcraft_time::SampleRate::COMMON {
-                            ui.selectable_value(sample_rate, r, format!("{r} Hz"));
-                        }
-                    });
-                    crate::widgets::checkbox(ui, demo, crate::localization::text("Start from the demo session"));
-                    if buttons(ui, "Create", enter) {
-                        action = Some((
-                            "session.new".into(),
-                            json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }}),
-                        ));
                     }
                 }
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
@@ -839,39 +856,17 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(c);
                     }
                 }
-                Dialog::Number { cmd, key, value, suffix, .. } => {
-                    ui.horizontal(|ui| {
-                        ui.add(egui::DragValue::new(value).speed(0.1)).accessible_name(crate::localized_format!("Value in {suffix}", suffix = suffix));
-                        ui.label(suffix.as_str());
-                    });
-                    if buttons(ui, "OK", enter) {
-                        let v = if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key.as_str(): value}) };
-                        action = Some((cmd.clone(), v));
-                    }
-                }
-                Dialog::TempoChange { at, bpm } => {
-                    ui.horizontal(|ui| {
-                        // Same limits the engine enforces (time crate `valid_bpm`).
-                        ui.add(egui::DragValue::new(bpm).speed(0.1).range(5.0..=1000.0)).accessible_name(crate::localization::text("Tempo (BPM)"));
-                        ui.label(crate::localization::text("bpm"));
-                    });
-                    if buttons(ui, "OK", enter) {
-                        action = Some(tempo_change_action(*at, *bpm));
-                    }
-                }
+                Dialog::Number { .. }
+                | Dialog::TempoChange { .. }
+                | Dialog::Fades { .. }
+                | Dialog::Session { .. }
+                | Dialog::ScoreSetup { .. }
+                | Dialog::NewSession { .. } => {}
                 Dialog::Spot(d) => {
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
                         keep = false;
                         action = d.command(app.engine.session());
-                    }
-                }
-                Dialog::Fades { shape } => {
-                    for s in soundcraft_model::FadeShape::ALL {
-                        ui.radio_value(shape, s.label().to_lowercase(), crate::localization::text(s.label()));
-                    }
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("edit.fades_create".into(), json!({"shape": shape})));
                     }
                 }
                 Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
@@ -934,21 +929,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         action = Some(group_action(*id, name, *edit, *mix, members, attributes, attributes_were));
                     }
                 }
-                Dialog::Session { frame_rate, bit_depth } => {
-                    egui::ComboBox::from_label(crate::localization::text("Timecode Rate")).selected_text(crate::localization::text(frame_rate.as_str())).show_ui(ui, |ui| {
-                        for r in soundcraft_time::FrameRate::ALL {
-                            ui.selectable_value(frame_rate, r.label().to_string(), crate::localization::text(r.label()));
-                        }
-                    });
-                    egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(crate::localization::text(bit_depth.as_str())).show_ui(ui, |ui| {
-                        for b in ["16", "24", "32f"] {
-                            ui.selectable_value(bit_depth, b.to_string(), crate::localization::text(b));
-                        }
-                    });
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth})));
-                    }
-                }
                 Dialog::Loop { by, count, length, format, start, filled } => {
                     let s = app.engine.session();
                     ui.horizontal(|ui| {
@@ -964,27 +944,6 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     let params = loop_params(s, *by, *count, length, *format, *start, filled);
                     if buttons_enabled(ui, "OK", enter, params.is_some()) {
                         action = params.map(|p| ("clip.loop".into(), p));
-                    }
-                }
-                Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => {
-                    egui::Grid::new("score_setup").num_columns(2).spacing(vec2(10.0, 8.0)).show(ui, |ui| {
-                        ui.label(crate::localization::text("Title"));
-                        // The painted label is not an accesskit name; name the field itself.
-                        crate::widgets::named_text_field(ui.text_edit_singleline(title), crate::localization::text("Score title"));
-                        ui.end_row();
-                        ui.label(crate::localization::text("Composer"));
-                        crate::widgets::named_text_field(ui.text_edit_singleline(composer), crate::localization::text("Score composer"));
-                        ui.end_row();
-                        ui.label(crate::localization::text("Bars per system"));
-                        ui.add(egui::DragValue::new(bars_per_system).range(1..=16)).accessible_name(crate::localization::text("Bars per system"));
-                        ui.end_row();
-                    });
-                    crate::widgets::checkbox(ui, show_track_names, crate::localization::text("Show track names"));
-                    if buttons(ui, "OK", enter) {
-                        action = Some((
-                            "file.score_setup".into(),
-                            json!({"title": title, "composer": composer, "bars_per_system": bars_per_system, "show_track_names": show_track_names}),
-                        ));
                     }
                 }
                 Dialog::SaveChanges { then } => {
@@ -1099,6 +1058,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         // A preset save's outcome belongs to the dialog that made it, not the next one.
         ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
+    setup_forms::close_stale(app);
 }
 
 /// Runs a dialog's command, or what `SaveChanges` carries on with.
@@ -1493,7 +1453,7 @@ mod tests {
             egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
         let mut output = ctx.run_ui(raw, |ui| {
             crate::shortcuts::handle(app, ui.ctx());
-            show(app, ui.ctx());
+            show(app, ui);
         });
         output.textures_delta.clear();
     }
