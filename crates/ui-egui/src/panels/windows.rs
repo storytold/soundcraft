@@ -1150,7 +1150,7 @@ mod playback_engine_menu_tests {
     fn harness() -> Harness<'static, SoundApp> {
         let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         let systems = Arc::new(Vec::<AudioSystem>::new());
-        let mut harness = Harness::builder()
+        let harness = Harness::builder()
             .with_context_setup(crate::framework::install_headless)
             .with_size(vec2(900.0, 320.0))
             .build_ui_state(move |ui, app: &mut SoundApp| playback_engine_with_systems(app, &ui.ctx().clone(), Some(Arc::clone(&systems))), app);
