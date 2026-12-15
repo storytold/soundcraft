@@ -195,6 +195,14 @@ impl AutomationRoots {
         let path = path.as_ref();
         if self.local {
             refuse_network_and_device(path)?;
+            // As in `resolve`: a device name names no file, and a name Windows trims could hide a
+            // link from the walk below.
+            if cfg!(windows) && path.components().any(|c| matches!(c, Component::Normal(n) if is_device_name(&n.to_string_lossy()))) {
+                return Err(format!("automation path rejected: reserved device names are not allowed: {}", path.display()));
+            }
+            if cfg!(windows) && has_trimmed_name(path) {
+                return Err(format!("automation path rejected: a name Windows trims: {}", path.display()));
+            }
             // A link whose text leads off this computer's disks is refused before it is followed,
             // as `resolve` does for roots. Only Windows has such prefixes.
             if cfg!(windows)
@@ -242,7 +250,11 @@ impl AutomationRoots {
     pub fn check_canonical(&self, path: impl AsRef<Path>, access: Access) -> Result<(), String> {
         let path = path.as_ref();
         if self.local && cfg!(windows) && path.to_string_lossy().starts_with(r"\\?\UNC\") {
-            return Ok(());
+            // Its own share is allowed; a link below it that leads to another one isn't.
+            return match link_leads_to_refused_prefix(path, &[path]) {
+                Some(why) => Err(format!("automation path rejected: {why}: {}", path.display())),
+                None => Ok(()),
+            };
         }
         self.check(path, access)
     }
@@ -708,10 +720,16 @@ mod tests {
             assert_eq!(local.check("relative.png", access), Ok(()));
             let remote = local.check(r"\\127.0.0.1\share\shot.png", access);
             assert_eq!(remote.is_err(), cfg!(windows), "{remote:?}");
-            // The real path of a file on a mapped drive, which `check` alone refuses.
-            let real = r"\\?\UNC\127.0.0.1\share\shot.png";
-            assert_eq!(local.check(real, access).is_err(), cfg!(windows));
-            assert_eq!(local.check_canonical(real, access), Ok(()));
+            // The real path of a file on a mapped drive, which `check` alone refuses. This
+            // computer's own administrative share stands in for one where it is there.
+            let temp = std::env::temp_dir().to_string_lossy().into_owned();
+            if cfg!(windows)
+                && let Ok(real) = std::fs::canonicalize(format!(r"\\localhost\{}$\{}", &temp[..1], &temp[3..]))
+            {
+                let real = real.join("shot.png");
+                assert!(local.check(&real, access).is_err(), "{}", real.display());
+                assert_eq!(local.check_canonical(&real, access), Ok(()));
+            }
             assert_eq!(local.check_canonical(r"\\127.0.0.1\share\shot.png", access).is_err(), cfg!(windows));
         }
     }
@@ -734,6 +752,9 @@ mod tests {
             assert!(e.contains("UNC paths are refused"), "{e}");
             assert_eq!(local.check(s(base.join("in/a.scraft")), access), Ok(()));
         }
+        // A name Windows trims is refused as written: it could hide such a link from the walk.
+        let e = local.check(s(base.join("in").join("remote ").join("x.scraft")), Access::Read).unwrap_err();
+        assert!(e.contains("a name Windows trims"), "{e}");
         let _ = std::fs::remove_dir(&alias);
         let _ = std::fs::remove_dir_all(base);
     }
