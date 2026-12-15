@@ -1697,28 +1697,36 @@ mod tests {
     #[test]
     fn an_assistive_click_on_a_focused_ok_counts_in_a_frame_with_a_held_enters_repeat() {
         use egui_kittest::kittest::{NodeT, Queryable};
-        let mut first = true;
+        // State: (OK pressed, request the focus for OK this frame).
         let mut h =
             egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(600.0, 400.0)).build_ui_state(
-                move |ui, pressed: &mut bool| {
-                    if buttons_focused(ui, "OK", false, std::mem::replace(&mut first, false)) {
+                |ui, (pressed, focus): &mut (bool, bool)| {
+                    if buttons_focused(ui, "OK", false, std::mem::take(focus)) {
                         *pressed = true;
                     }
                 },
-                false,
+                (false, false),
             );
+        h.run_steps(2);
+        // Enter goes down before OK has the focus, as the Enter that opens a question does, and stays held: egui
+        // reads a press of a key that is not down as a fresh one, whatever the event says.
+        let press = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
+        h.event(press(false));
+        h.run_steps(1);
+        h.state_mut().1 = true;
         h.run_steps(3);
         assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").is_focused(), "the question opens on OK");
-        let repeat = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        assert!(!h.state().0, "the Enter went down before OK had the focus");
+        let repeat = press(true);
         h.event(repeat.clone());
         h.run_steps(2);
-        assert!(!*h.state(), "a held Enter's repeat does not press the focused OK");
+        assert!(!h.state().0, "a held Enter's repeat does not press the focused OK");
         // Both in one frame: the harness runs a frame per queued event, so they go straight into the next frame's input.
         let (target_node, target_tree) = h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().locate();
         let click = egui::accesskit::ActionRequest { action: egui::accesskit::Action::Click, target_node, target_tree, data: None };
         h.input_mut().events.extend([repeat, egui::Event::AccessKitActionRequest(click)]);
         h.run_steps(2);
-        assert!(*h.state(), "the assistive click on OK pressed it");
+        assert!(h.state().0, "the assistive click on OK pressed it");
     }
 
     /// Track › Delete asks first: the question names the track, the keyboard focus moves into it, Escape keeps the
