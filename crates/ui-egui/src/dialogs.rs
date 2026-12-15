@@ -967,10 +967,9 @@ fn buttons(ui: &mut egui::Ui, ok: &str, enter: bool) -> bool {
     buttons_enabled(ui, ok, enter, true)
 }
 
-/// `buttons`, but a greyed-out OK when the dialog's values can't be submitted yet. Cancel always works. A held
-/// Enter or Space does not press OK when focus reaches it (see `dialog_buttons`).
+/// `buttons`, but a greyed-out OK when the dialog's values can't be submitted yet. Cancel always works.
 pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool) -> bool {
-    dialog_buttons(ui, ok, enter, ready, false, true)
+    dialog_buttons(ui, ok, enter, ready, false, false)
 }
 
 /// `buttons` for a question that puts the keyboard focus on OK as it opens (`focus`, its first frame): OK takes
@@ -994,10 +993,9 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
         if focus {
             r.request_focus();
         }
-        // egui presses a focused button on every Enter or Space it reads, a held key's repeats among them, so a key
-        // still held from before the dialog opened could press OK once focus or Tab reaches it. With
-        // `fresh_keys_only`, only a fresh press, a pointer click or an assistive-technology click counts: the filter
-        // drops keyboard repeats only, so an assistive click in a frame that also carries a repeat still presses OK.
+        // With `fresh_keys_only`, a frame whose only Enter or Space presses are a held key's repeats does not press
+        // OK by the keyboard. The filter drops keyboard repeats only: a pointer click or an assistive-technology click
+        // on OK in such a frame still presses it.
         let held_key_only = fresh_keys_only
             && ui.input(|i| {
                 let keys = i.events.iter().filter_map(|e| match e {
@@ -1694,63 +1692,33 @@ mod tests {
         assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "Tab after the Enter moves on and stays moved");
     }
 
-    /// A held Enter's repeats don't press OK once Tab has moved the focus there; a fresh Enter does.
+    /// A question whose OK takes the focus as it opens, as Delete Track's does, ignores a held Enter's repeats, but an
+    /// assistive-technology click on OK still presses it, even in a frame whose only key press is such a repeat.
     #[test]
-    fn a_held_enters_repeats_do_not_press_a_focused_ok() {
-        use egui_kittest::kittest::Queryable;
-        let mut h = name_dialog();
-        h.event(egui::Event::Text("Drums".into()));
-        h.run_steps(2);
-        let enter =
-            |pressed, repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
-        // Enter goes down on another button and stays held while Tab moves on to OK.
-        h.key_press(egui::Key::Tab);
-        h.run_steps(2);
-        h.event(enter(true, false));
-        h.run_steps(2);
-        assert_eq!(h.state().submitted, None, "Enter on another button is not OK");
-        for _ in 0..2 {
-            h.key_press(egui::Key::Tab);
-            h.run_steps(2);
-        }
-        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").is_focused(), "Tab reached OK");
-        h.event(enter(true, true));
-        h.run_steps(2);
-        assert_eq!(h.state().submitted, None, "a repeat of a held Enter is not a press of OK");
-        h.event(enter(false, false));
-        h.run_steps(2);
-        h.key_press(egui::Key::Enter);
-        h.run_steps(2);
-        assert_eq!(h.state().submitted.as_deref(), Some("Drums"), "a fresh Enter on OK presses it");
-    }
-
-    /// An assistive-technology click on OK presses it even in a frame whose only key press is a held Enter's repeat:
-    /// the repeat filter ignores keyboard repeats, not assistive activation.
-    #[test]
-    fn an_assistive_click_on_ok_counts_in_a_frame_with_a_held_enters_repeat() {
+    fn an_assistive_click_on_a_focused_ok_counts_in_a_frame_with_a_held_enters_repeat() {
         use egui_kittest::kittest::{NodeT, Queryable};
-        let mut h = name_dialog();
-        h.event(egui::Event::Text("Drums".into()));
+        let mut first = true;
+        let mut h =
+            egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(600.0, 400.0)).build_ui_state(
+                move |ui, pressed: &mut bool| {
+                    if buttons_focused(ui, "OK", false, std::mem::replace(&mut first, false)) {
+                        *pressed = true;
+                    }
+                },
+                false,
+            );
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").is_focused(), "the question opens on OK");
+        let repeat = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: true, modifiers: egui::Modifiers::NONE };
+        h.event(repeat.clone());
         h.run_steps(2);
-        let enter =
-            |pressed, repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
-        // Enter goes down on another button and stays held while Tab moves on to OK.
-        h.key_press(egui::Key::Tab);
-        h.run_steps(2);
-        h.event(enter(true, false));
-        h.run_steps(2);
-        for _ in 0..2 {
-            h.key_press(egui::Key::Tab);
-            h.run_steps(2);
-        }
-        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").is_focused(), "Tab reached OK");
-        assert_eq!(h.state().submitted, None);
+        assert!(!*h.state(), "a held Enter's repeat does not press the focused OK");
         // Both in one frame: the harness runs a frame per queued event, so they go straight into the next frame's input.
         let (target_node, target_tree) = h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().locate();
         let click = egui::accesskit::ActionRequest { action: egui::accesskit::Action::Click, target_node, target_tree, data: None };
-        h.input_mut().events.extend([enter(true, true), egui::Event::AccessKitActionRequest(click)]);
+        h.input_mut().events.extend([repeat, egui::Event::AccessKitActionRequest(click)]);
         h.run_steps(2);
-        assert_eq!(h.state().submitted.as_deref(), Some("Drums"), "the assistive click on OK pressed it");
+        assert!(*h.state(), "the assistive click on OK pressed it");
     }
 
     /// Track › Delete asks first: the question names the track, the keyboard focus moves into it, Escape keeps the
