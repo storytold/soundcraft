@@ -445,13 +445,12 @@ fn the_first_block_keeps_the_input_s_polarity() {
             assert!(ch[..64].iter().all(|v| *v > 0.0), "{params:?}: a step turned negative in the first block: {:?}", &ch[..64]);
         }
     }
-    // Invert on: a fresh instance glides into the inversion over its first control steps (the
-    // first sample keeps its sign) and is fully inverted within the first block.
+    // Invert on: a fresh instance has no earlier output to glide from, so it plays its settings
+    // from the first sample, as any new insert does: inverted throughout.
     let step = vec![0.5f32; 512];
     let mut io = vec![step.clone(), step];
     run(cleanq(&[("invert", 1.0)]).as_mut(), &mut io, 512);
-    assert!(io[0][0] > 0.0, "the first sample glides from the input's sign, got {}", io[0][0]);
-    assert!(io[0][256..].iter().all(|v| *v < -0.45), "inverted by the end of the first block");
+    assert!(io[0].iter().all(|v| *v < -0.45), "inverted from the first sample, got {:?}", &io[0][..16]);
 }
 
 #[test]
