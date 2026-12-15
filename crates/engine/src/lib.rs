@@ -18,13 +18,16 @@ pub mod feature_names;
 pub mod file_access;
 pub mod inspect;
 pub mod io;
+#[cfg(any(unix, windows))]
+pub use io::managed;
 pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, TrackId, ZoomState};
+use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use dirty::same_document;
@@ -43,6 +46,15 @@ const MAX_JOURNAL_ENTRY_BYTES: usize = 64 * 1024; // 64 KiB
 /// plugin that has been used can crash when its module exit only runs from an exit handler.
 pub fn shutdown_plugin_hosts() {
     soundcraft_vst3_host::shutdown();
+}
+
+/// The number a new memory location gets: one past the highest, or the lowest free one when that
+/// is taken (the highest is `u32::MAX`), so no two locations share a number.
+pub fn free_marker_number(s: &Session) -> u32 {
+    let used = |n: u32| s.markers.iter().any(|m| m.number == n);
+    let next = s.markers.iter().map(|m| m.number).max().unwrap_or(0).checked_add(1).filter(|n| !used(*n));
+    // A session cannot hold u32::MAX locations, so a free number exists.
+    next.or_else(|| (1..=u32::MAX).find(|n| !used(*n))).unwrap_or(1)
 }
 
 /// A new [`soundcraft_model::AutoName::id`] for a scheme in `s`: a hash of a counter, never 0 and
@@ -198,6 +210,16 @@ const MAX_OFFERED_IMPORTS: usize = 4;
 
 /// Engine state: the document, history, clipboard and transport plumbing.
 pub struct Engine {
+    /// This computer's Media Folders, from its preferences.
+    #[cfg(any(unix, windows))]
+    pub media_catalog: managed::Settings,
+    /// The file that keeps what the last search of the Media Folders found. Without one (the CLI),
+    /// they are searched whenever they are needed.
+    #[cfg(any(unix, windows))]
+    pub catalog_index: Option<std::path::PathBuf>,
+    /// The host searches for missing recordings in the background after opening a session.
+    #[cfg(any(unix, windows))]
+    pub defer_catalog: bool,
     doc: Arc<Session>,
     undo: Vec<HistoryEntry>,
     redo: Vec<HistoryEntry>,
@@ -205,6 +227,8 @@ pub struct Engine {
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
+    /// Document revision at the last stopped bar step that kept its Edit range.
+    stopped_bar_step_revision: Option<u64>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
     /// [`MAX_JOURNAL_ENTRIES`] entries of up to [`MAX_JOURNAL_ENTRY_BYTES`] params each.
     pub journal: std::collections::VecDeque<(String, Value)>,
@@ -228,6 +252,67 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// The heights Zoom Toggle fits tracks to (see `shown_height`).
+    pub(crate) zoom_fit: ZoomFit,
+    /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
+    #[cfg(any(unix, windows))]
+    refreshed: Option<managed::Refreshed>,
+}
+
+/// Track heights Zoom Toggle shows in place of each track's own height. They are view state, like
+/// the zoom and scroll: kept outside the document, so Undo and Redo never put them back, and never
+/// saved. A height the user sets on a track ends its fit, and so does the track leaving the session.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct ZoomFit {
+    /// The fitted heights shown now.
+    pub(crate) shown: HashMap<TrackId, TrackHeight>,
+    /// The fitted heights before the round that is on, which turning it off shows again.
+    pub(crate) before: HashMap<TrackId, TrackHeight>,
+    /// The tracks the round that is on fitted.
+    pub(crate) round: Vec<TrackId>,
+}
+
+impl ZoomFit {
+    /// A height set by hand replaces the fit, now and after the round that is on.
+    pub(crate) fn release(&mut self, tracks: &[TrackId]) {
+        self.keep(|id| !tracks.contains(&id));
+    }
+
+    fn keep(&mut self, keep: impl Fn(TrackId) -> bool) {
+        self.shown.retain(|id, _| keep(*id));
+        self.before.retain(|id, _| keep(*id));
+        self.round.retain(|id| keep(*id));
+    }
+
+    fn is_empty(&self) -> bool {
+        self.shown.is_empty() && self.before.is_empty() && self.round.is_empty()
+    }
+
+    /// Drops the fit of every track `now` doesn't have, and of every track `now` made, which may
+    /// reuse the ID of one that left (Undo rewinds the ID counter).
+    fn forget_gone(&mut self, then: &Session, now: &Session) {
+        let same = |a: &Track, b: &Track| a.id == b.id;
+        if self.is_empty() || (then.tracks.len() == now.tracks.len() && then.tracks.iter().zip(&now.tracks).all(|(a, b)| same(a, b))) {
+            return;
+        }
+        let ids = |s: &Session| s.tracks.iter().map(|t| t.id).collect::<std::collections::HashSet<_>>();
+        let (then, now) = (ids(then), ids(now));
+        self.keep(|id| now.contains(&id) && then.contains(&id));
+    }
+}
+
+/// A session opens with Zoom Toggle off, at the zoom and track heights it would go back to: the
+/// fitted heights aren't saved, and sessions from earlier versions saved them in the tracks. Only a
+/// fitted height goes back; one the user set by hand while the toggle was on stays.
+fn open_with_zoom_toggle_off(s: &mut Session) {
+    let Some(back) = s.edit.zoom_toggle.take() else { return };
+    s.edit.zoom.samples_per_px = back.samples_per_px.clamp(0.25, 1_000_000.0);
+    s.edit.zoom.scroll = back.scroll.clamp(0, soundcraft_time::MAX_POSITION);
+    for (id, h) in back.heights {
+        if let Some(t) = s.track_mut(id).filter(|t| matches!(t.height, TrackHeight::Fit(_))) {
+            t.height = h;
+        }
+    }
 }
 
 impl Default for Engine {
@@ -249,8 +334,15 @@ impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
         no_input::upgrade_legacy_inputs(&mut session);
+        open_with_zoom_toggle_off(&mut session);
         let doc = Arc::new(session);
         Engine {
+            #[cfg(any(unix, windows))]
+            media_catalog: Default::default(),
+            #[cfg(any(unix, windows))]
+            catalog_index: None,
+            #[cfg(any(unix, windows))]
+            defer_catalog: false,
             saved: Arc::clone(&doc),
             doc,
             undo: Vec::new(),
@@ -259,6 +351,7 @@ impl Engine {
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
+            stopped_bar_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
             revision: 1,
@@ -269,6 +362,9 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
+            zoom_fit: ZoomFit::default(),
+            #[cfg(any(unix, windows))]
+            refreshed: None,
         }
     }
 
@@ -276,10 +372,22 @@ impl Engine {
     /// of the same file at the session's rate places it instead of reading the file again. The
     /// command still checks the path may be read. Only the few newest are kept.
     pub fn offer_import(&mut self, d: io::DecodedImport) {
-        self.imports.retain(|x| x.key != d.key);
+        self.imports.retain(|x| x.key != d.key || x.link.is_some() != d.link.is_some());
         self.imports.push(d);
         let extra = self.imports.len().saturating_sub(MAX_OFFERED_IMPORTS);
         self.imports.drain(..extra);
+    }
+
+    /// Hands over a search of the Media Folders run off the UI thread: the next `media.refresh`
+    /// applies it instead of searching again.
+    #[cfg(any(unix, windows))]
+    pub fn offer_refresh(&mut self, found: managed::Refreshed) {
+        self.refreshed = Some(found);
+    }
+
+    #[cfg(any(unix, windows))]
+    pub(crate) fn take_refresh(&mut self) -> Option<managed::Refreshed> {
+        self.refreshed.take()
     }
 
     /// Drops audio offered for imports that never ran (the command failed or was not sent).
@@ -287,16 +395,27 @@ impl Engine {
         self.imports.clear();
     }
 
-    /// The offered audio of the file at `path`, if it was decoded for the session's current rate.
-    pub(crate) fn take_import(&mut self, path: &std::path::Path) -> Option<io::DecodedImport> {
+    /// The offered audio of the file at `path`, if it was decoded for the session's current rate
+    /// and the same use (a copy in the session, or a `link`).
+    pub(crate) fn take_import(&mut self, path: &std::path::Path, link: bool) -> Option<io::DecodedImport> {
         let key = io::file_key(path);
         let rate = self.session().sample_rate.hz();
-        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate)?;
+        let i = self.imports.iter().position(|d| d.key == key && d.rate == rate && d.link.is_some() == link)?;
         Some(self.imports.remove(i))
     }
 
     pub fn session(&self) -> &Session {
         &self.doc
+    }
+
+    /// The height the Edit window draws `t` at: the height Zoom Toggle fitted it to, or its own.
+    pub fn shown_height(&self, t: &Track) -> TrackHeight {
+        self.zoom_fit.shown.get(&t.id).copied().unwrap_or(t.height)
+    }
+
+    /// The tracks the Zoom Toggle round that is on fitted.
+    pub fn zoom_toggle_tracks(&self) -> &[TrackId] {
+        &self.zoom_fit.round
     }
 
     pub fn session_arc(&self) -> Arc<Session> {
@@ -317,6 +436,33 @@ impl Engine {
         Arc::make_mut(&mut self.doc)
     }
 
+    /// Changes what media is online, in the session and in every version of it Undo, Redo and the
+    /// saved state hold: a recording found after the fact is not an edit, and undoing one must not
+    /// lose it again.
+    #[cfg(any(unix, windows))]
+    pub(crate) fn update_media(&mut self, waiting: impl Fn(&Session) -> bool, mut change: impl FnMut(&mut Session)) {
+        let mut update = |doc: &mut Arc<Session>| {
+            if !waiting(doc) {
+                return false;
+            }
+            change(Arc::make_mut(doc));
+            true
+        };
+        let clean = Arc::ptr_eq(&self.saved, &self.doc);
+        for entry in self.undo.iter_mut().chain(&mut self.redo) {
+            update(&mut entry.doc);
+        }
+        let changed = update(&mut self.doc);
+        if clean {
+            self.saved = Arc::clone(&self.doc);
+        } else {
+            update(&mut self.saved);
+        }
+        if changed {
+            self.revision = self.revision.wrapping_add(1);
+        }
+    }
+
     /// Like `session_mut`, for `edit.zoom` only and without bumping `revision`.
     pub fn zoom_mut(&mut self) -> &mut ZoomState {
         self.dirty = true;
@@ -327,7 +473,9 @@ impl Engine {
     /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]).
     pub fn replace_session(&mut self, mut s: Session) {
         no_input::upgrade_legacy_inputs(&mut s);
+        open_with_zoom_toggle_off(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
+        self.stopped_bar_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
         self.doc = Arc::new(s);
@@ -335,6 +483,7 @@ impl Engine {
         self.undo.clear();
         self.redo.clear();
         self.last_selection = None;
+        self.zoom_fit = ZoomFit::default();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
     }
@@ -384,11 +533,13 @@ impl Engine {
         self.undo.drain(..excess - from_redo);
     }
 
-    /// Restore the previous document while retaining current edit mode and live input flags.
+    /// Restore the previous document while retaining current edit mode, view and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
+        self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
+        self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -396,11 +547,13 @@ impl Engine {
         true
     }
 
-    /// Restore the next document while retaining current edit mode and live input flags.
+    /// Restore the next document while retaining current edit mode, view and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
+        self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
+        self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
@@ -420,6 +573,20 @@ impl Engine {
                 ed.set_flag(f, from.edit.flag(f));
             }
         }
+    }
+
+    /// Undo and Redo revert edits, not the view: the horizontal zoom, the scroll and Zoom Toggle
+    /// (with the heights it fitted, which live outside the document) stay as they are now. Track
+    /// heights, the waveform zoom and zoom presets follow the restored document.
+    fn keep_view(&mut self, from: &Session) {
+        let (now, then) = (&from.edit, &self.doc.edit);
+        if now.zoom.samples_per_px == then.zoom.samples_per_px && now.zoom.scroll == then.zoom.scroll && now.zoom_toggle == then.zoom_toggle {
+            return;
+        }
+        let ed = &mut Arc::make_mut(&mut self.doc).edit;
+        ed.zoom.samples_per_px = now.zoom.samples_per_px;
+        ed.zoom.scroll = now.zoom.scroll;
+        ed.zoom_toggle.clone_from(&now.zoom_toggle);
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
@@ -499,7 +666,17 @@ impl Engine {
         }
         match result {
             Ok(v) => {
+                // A new transport request or an explicit range selection starts navigation again,
+                // even when the document and its selection did not change.
+                if (id == "edit.select" && (params.get("start").is_some() || params.get("clips").is_some()))
+                    || (self.transport_requests.len() != side_effects.2.len() && !matches!(id, "transport.rewind" | "transport.fast_forward"))
+                {
+                    self.stopped_bar_step_revision = None;
+                }
                 cmd::remember_selection(self, &before);
+                if !Arc::ptr_eq(&before, &self.doc) {
+                    self.zoom_fit.forget_gone(&before, &self.doc);
+                }
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
                     self.push_undo(spec.label, before);
                 }

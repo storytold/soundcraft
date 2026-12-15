@@ -10,6 +10,7 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
+mod modifiers;
 mod output;
 mod plugin_menu;
 mod routing;
@@ -30,7 +31,26 @@ pub fn strip_width(narrow: bool) -> f32 {
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    if !app.ui.status.is_empty() {
+        let t = Tokens::current();
+        // Wrapped to the window, so a long summary (skip reasons) stays readable at the narrowest size.
+        let galley = status_galley(ui, &app.ui.status, (ui.available_width() - 20.0).max(40.0), t.text_dim);
+        let height = (galley.size().y + 8.0).max(22.0);
+        egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
+            let r = ui.max_rect();
+            ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        });
+    }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
+}
+
+/// The status line's text (as the Edit window has it, under its strips: the last message, such as
+/// what inserting on many tracks did and skipped) wrapped to `width`. egui's layout cache keeps it
+/// between passes and drops it when the font atlas is rebuilt, which a galley kept here would not see.
+fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut text = status.to_owned();
+    soundcraft_model::truncate_chars(&mut text, 4 * soundcraft_model::MAX_NAME_CHARS);
+    ui.painter().layout(text, regular(11.0), color, width)
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
@@ -39,16 +59,22 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("soundcraft.mix"), builder, |ui, _class| {
+    ctx.show_viewport_immediate(separate_viewport(), builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        crate::app::status_live_region(ui, &app.ui, true);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }
     });
+}
+
+/// The Mix window's own native window, while Mix is in a separate window.
+pub(crate) fn separate_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("soundcraft.mix")
 }
 
 /// The separate Mix window was closed: Mix goes back into the main window.
@@ -105,14 +131,15 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let body_id = ui.scope_id().with("mix_strip_body");
     let body = ui.ctx().data(|d| d.get_temp::<f32>(body_id)).unwrap_or(MIN_STRIP_H).max(MIN_STRIP_H);
     let tall = ui.available_height() < body + rows as f32 * BAND_H;
-    egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).show(ui, |ui| {
+    let scroll = egui::ScrollArea::new([true, tall]).auto_shrink([false, false]).vertical_scroll_bar_label(crate::localization::text("Mix"));
+    scroll.show(ui, |ui| {
         let fill = if tall { 0.0 } else { ui.available_height() };
-        ui.horizontal_top(|ui| {
+        let strips = ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let drawn: Vec<(Rect, f32)> =
+            let drawn: Vec<StripLayout> =
                 ids.iter().map(|id| strip(app, ui, *id, scroll_to == Some(*id), rows as f32 * BAND_H, fill, body)).collect();
-            let columns: Vec<Rect> = drawn.iter().map(|d| d.0).collect();
-            let needed = drawn.iter().map(|d| d.1).fold(MIN_STRIP_H, f32::max);
+            let columns: Vec<Rect> = drawn.iter().map(|d| d.column).collect();
+            let needed = drawn.iter().map(|d| d.needed).fold(MIN_STRIP_H, f32::max);
             if (needed - body).abs() > 0.5 {
                 ui.ctx().data_mut(|d| d.insert_temp(body_id, needed));
                 ui.ctx().request_repaint();
@@ -126,8 +153,31 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
             if rest.width() > 4.0 && ui.interact(rest, ui.scope_id().with("past_strips"), Sense::click()).double_clicked() {
                 let _ = app.dialogs.open_for_command(&app.engine, "track.new");
             }
+            drawn
         });
+        if tall {
+            reveal_focused_control(ui, strips.response.rect, &strips.inner);
+        }
     });
+}
+
+/// Reveal a newly focused Mix control vertically while keeping the horizontal position.
+fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout]) {
+    let Some(id) = ui.ctx().memory(|memory| memory.focused()) else { return };
+    let Some(focus) = ui.ctx().read_response(id) else { return };
+    if focus.layer_id != ui.layer_id() || !focus.gained_focus() {
+        return;
+    }
+    // The nested text editor can grow beyond the strip, but the Mix reveals only its fixed box.
+    let rect = drawn.iter().filter_map(|strip| strip.comments).find_map(|(field, bounds)| (field == id).then_some(bounds)).unwrap_or(focus.rect);
+    if !strips.contains_rect(rect) {
+        return;
+    }
+    let visible = ui.clip_rect();
+    let dy = if rect.top() < visible.top() { visible.top() - rect.top() } else { (visible.bottom() - rect.bottom()).min(0.0) };
+    if dy != 0.0 {
+        ui.scroll_with_delta(vec2(0.0, dy));
+    }
 }
 
 /// One folder's band at one row: from the first strip it covers to the last.
@@ -296,6 +346,34 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
 const STRIP_FOOT_H: f32 = 64.0;
 /// The least height of a strip's fader.
 const MIN_FADER_H: f32 = 120.0;
+/// How many lines of a track's comments the box at the foot of its strip shows.
+const COMMENTS_ROWS: usize = 6;
+/// The comments box's padding around its text.
+const COMMENTS_MARGIN: egui::Margin = egui::Margin::symmetric(4, 2);
+
+/// The comments box's text font.
+fn comments_font() -> egui::FontId {
+    regular(10.0)
+}
+
+/// The height of one line in the comments box: its font's row height plus the theme's extra line spacing, as the
+/// text editor lays it out.
+fn comments_line_h(ui: &Ui) -> f32 {
+    ui.fonts_mut(|f| f.row_height(&comments_font())) + ui.spacing().extra_text_line_spacing
+}
+
+/// The height of the comments box at the foot of a strip, under the name plate: `COMMENTS_ROWS` lines of its
+/// font, laid out as the editor lays them out (each line rounded to whole pixels), and its padding, so it shows as
+/// many whole lines at any text size and interface scale.
+fn comments_box_h(ui: &Ui) -> f32 {
+    let mut job = egui::text::LayoutJob::simple("\n".repeat(COMMENTS_ROWS - 1), comments_font(), Color32::PLACEHOLDER, f32::INFINITY);
+    job.keep_trailing_whitespace = true;
+    let line_h = comments_line_h(ui);
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_h);
+    }
+    ui.fonts_mut(|f| f.layout_job(job)).size().y + COMMENTS_MARGIN.sum().y
+}
 
 /// One mixer strip's geometry and settings, shared by its sections.
 struct StripCtx<'a> {
@@ -309,6 +387,8 @@ struct StripCtx<'a> {
     selected: bool,
     views: Vec<String>,
     all: bool,
+    /// The comments box's height, from [`comments_box_h`].
+    comments_box_h: f32,
 }
 
 impl StripCtx<'_> {
@@ -316,15 +396,31 @@ impl StripCtx<'_> {
     fn shows(&self, view: &str) -> bool {
         self.all || self.views.iter().any(|x| x == view)
     }
+
+    /// How much the comments box adds to the strip's footer: the box and the gap above it, when the Mix shows it.
+    fn comments_h(&self) -> f32 {
+        if self.shows("comments") { self.comments_box_h + 4.0 } else { 0.0 }
+    }
+
+    /// The height of the strip's footer under the fader: volume readout, name plate and, when shown, comments.
+    fn foot_h(&self) -> f32 {
+        STRIP_FOOT_H + self.comments_h()
+    }
+}
+
+struct StripLayout {
+    column: Rect,
+    needed: f32,
+    comments: Option<(egui::Id, Rect)>,
 }
 
 /// Returns the strip's whole column, `band_h` of folder-band rows at its top included, and the body height its
 /// controls need: the sections above the fader, the fader's least height and the footer. The column is `fill`
 /// tall (the window's height) when that leaves room for a `body` tall body, as the strips needed last frame.
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32, fill: f32, body: f32) -> (Rect, f32) {
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h: f32, fill: f32, body: f32) -> StripLayout {
     let t = Tokens::current();
     let session = app.engine.session_arc();
-    let Some(track) = session.track(id) else { return (Rect::NOTHING, 0.0) };
+    let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
     let narrow = app.ui.narrow_mix;
     let w = strip_width(narrow);
     let h = fill.max(body + band_h);
@@ -345,7 +441,7 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     let x0 = r.min.x + 4.0;
     let views = app.ui.mix_views.clone();
     let all = views.iter().any(|x| x == "all");
-    let cx = StripCtx { track, id, r, w, x0, inner_w, narrow, selected, views, all };
+    let cx = StripCtx { track, id, r, w, x0, inner_w, narrow, selected, views, all, comments_box_h: comments_box_h(ui) };
     // Preamp, instrument and object rows keep their height on every strip so sections line up;
     // their controls only appear on tracks with an input.
     y = preamp_section(app, ui, &cx, y);
@@ -353,44 +449,92 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     y = object_section(app, ui, &cx, y);
     y = slot_sections(app, ui, &cx, y);
     y = eq_section(ui, &cx, y);
-    y = comments_section(app, ui, &cx, y);
     y = io_section(app, ui, &cx, y);
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
     y = toggle_rows(app, ui, &cx, y);
-    let needed = y - r.min.y + MIN_FADER_H + STRIP_FOOT_H;
+    let needed = y - r.min.y + MIN_FADER_H + cx.foot_h();
     fader_and_meter(app, ui, &cx, y);
     name_and_readout(app, ui, &cx);
-    (column, needed)
+    // Drawn last so keyboard focus reaches it after the fader and the volume readout, as it sits under them.
+    let comments = comments_section(app, ui, &cx);
+    StripLayout { column, needed, comments }
 }
 
-/// Input gain stage ahead of the inserts (the track's trim).
+/// Input gain stage ahead of the inserts (the track's trim). Only audio tracks have an input to trim:
+/// instrument and MIDI tracks take MIDI in. Other strips keep the row's height, empty, so sections line up.
 fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
-    let has_input = matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
     if cx.shows("mic_preamps") {
-        // Input gain stage ahead of the inserts (the track's trim).
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        section_label(ui, sec, "PREAMP", narrow);
-        if has_input {
-            let kr = Rect::from_min_size(pos2(x0 + 6.0, sec.min.y + 15.0), vec2(inner_w - 12.0, 16.0));
+        if track.kind == TrackKind::Audio {
+            section_label(ui, sec, "PREAMP", narrow);
+            // The row of the strip's other sections, drawn as the volume readout: the value in the
+            // readout colour on its dark box. It still drags, and a click types a value.
+            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            inset(ui.painter(), kr, t.counter_bg);
             let mut db = track.mixer.trim_db;
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
+            readout_style(c.style_mut(), t.counter_text);
             let resp = c
                 .add_sized(kr.size(), egui::DragValue::new(&mut db).range(-24.0..=24.0).speed(0.1).suffix(" dB").max_decimals(1))
-                .accessible_name(crate::localization::text("Input trim (dB)"));
+                // Starts with the row's visible label, in the interface language.
+                .accessible_name(format!(
+                    "{}, {}, {} (dB)",
+                    crate::localization::text("PREAMP"),
+                    crate::localization::text("Input Trim"),
+                    track.name
+                ));
             if resp.changed() {
                 let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
             }
             if resp.drag_stopped() || resp.lost_focus() {
                 app.engine.end_merge();
             }
+        } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
+            // No input to trim, but a trim saved on this track (by an older session) still sets its
+            // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
+            // mixer reads no trim on a Master or VCA strip, so those show none.
+            section_label(ui, sec, "PREAMP", narrow);
+            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            inset(ui.painter(), kr, t.counter_bg);
+            // The signed amount is the visible label, so it shows whole in a narrow strip; the
+            // name starts with it and adds the action, and the hover help says both.
+            let db = format!("{:+.1}", track.mixer.trim_db);
+            let shown = format!("{db} dB");
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
+            readout_style(c.style_mut(), t.counter_text);
+            let resp = c
+                .add_sized(kr.size(), egui::Button::new(shown.as_str()).truncate())
+                .accessible_name(format!("{shown}, {}, {}", crate::localization::text("reset PREAMP trim"), track.name))
+                .on_hover_text(crate::localized_format!(
+                    "This track has no input to trim, but its saved trim of {db} dB still sets its level. Click to set it to 0 dB.",
+                    db = db.as_str()
+                ));
+            if resp.clicked() {
+                let _ = app.run("mix.trim", json!({"tracks": [id.0], "db": 0.0}));
+            }
         }
         y = sec.max.y + 4.0;
     }
     y
+}
+
+/// A value widget drawn on a readout box: no fill of its own in any state, so the box shows through,
+/// the value in `text` in the readout's font. Hover and focus keep egui's outline, so the keyboard
+/// focus stays visible.
+fn readout_style(style: &mut egui::Style, text: Color32) {
+    style.override_font_id = Some(regular(9.0));
+    style.visuals.override_text_color = Some(text);
+    let w = &mut style.visuals.widgets;
+    for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        state.bg_fill = Color32::TRANSPARENT;
+        state.weak_bg_fill = Color32::TRANSPARENT;
+    }
+    w.inactive.bg_stroke = Stroke::NONE;
+    style.visuals.extreme_bg_color = Color32::TRANSPARENT;
 }
 
 /// The instrument slot.
@@ -503,24 +647,92 @@ fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     y
 }
 
-/// The comments field.
-fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
-    let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
+/// Draw the comments field under the name plate and return its fixed box for focus reveal.
+fn comments_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) -> Option<(egui::Id, Rect)> {
+    let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
     if cx.shows("comments") {
-        let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 44.0));
+        // `name_and_readout` raises the footer by `comments_h`, so its name plate ends 8 pt above that raised
+        // bottom: the box starts 4 pt under the plate and ends 8 pt above the strip's foot, over the colour band.
+        let sec = Rect::from_min_size(pos2(x0, r.max.y - cx.comments_h() - 4.0), vec2(inner_w, cx.comments_box_h));
         let mut c = track.comments.clone();
         let mut child = ui.new_child(egui::UiBuilder::new().max_rect(sec));
+        // A multiline editor grows with its text: it scrolls inside the box instead of drawing over the colour band.
+        child.set_clip_rect(sec.intersect(ui.clip_rect()));
         let hint = if narrow { "" } else { crate::localization::text("comments") };
-        let field = crate::widgets::named_text_field(
-            child.add(egui::TextEdit::multiline(&mut c).desired_width(inner_w).desired_rows(2).hint_text(hint).font(regular(10.0))),
-            &crate::localized_format!("Comments for {}", track.name),
-        );
+        let edit_id = ui.scope_id().with(("mix-comments-edit", id.0));
+        // Out of the editor, a comment longer than the box ends in an ellipsis on its last line; while it is
+        // being edited the whole text is laid out and scrolls inside the box.
+        let editing = ui.memory(|m| m.has_focus(edit_id));
+        let mut layouter = |ui: &Ui, text: &dyn egui::TextBuffer, wrap_width: f32| comments_layout(ui, text.as_str(), wrap_width, !editing);
+        let field = egui::ScrollArea::vertical()
+            .id_salt(("mix-comments", id.0))
+            .max_height(sec.height())
+            // The scroll area's default least height (64 pt) is taller than the box, and would hide its last line.
+            .min_scrolled_height(sec.height())
+            .auto_shrink([false, false])
+            .show(&mut child, |ui| {
+                // Read the stored selection before the editor sees the shortened text: it clamps a caret left in
+                // the hidden lines to the last one that shows.
+                let before = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).and_then(|s| s.cursor.char_range());
+                let mut out = egui::TextEdit::multiline(&mut c)
+                    .id(edit_id)
+                    .desired_width(inner_w)
+                    .desired_rows(COMMENTS_ROWS)
+                    .margin(COMMENTS_MARGIN)
+                    .hint_text(hint)
+                    .font(comments_font())
+                    .layouter(&mut layouter)
+                    .show(ui);
+                // The click that starts editing was placed on the shortened text, where a point past the ellipsis
+                // maps into the hidden lines: place the clicked end on the whole text, which shows from now on. A
+                // Shift-click keeps the end it selects from, where it was on the whole text. A plain click leaves the
+                // editor a bare caret, so a range here is the word or line a double- or triple-click selected. The
+                // editor found it from a point on the shortened text, so it is kept only when it holds the point
+                // clicked on the whole text; past the ellipsis it would be a hidden word, so the caret goes to that point.
+                if let Some(at) = out.response.interact_pointer_pos().filter(|_| !editing && out.response.has_focus()) {
+                    let shift = ui.input(|i| i.modifiers.shift);
+                    let full = comments_layout(ui, &c, out.galley.job.wrap.max_width, false);
+                    let clicked = full.cursor_from_pos(at - out.galley_pos);
+                    let holds_click = |r: egui::text::CCursorRange| {
+                        let [lo, hi] = r.sorted_cursors();
+                        !r.is_empty() && (lo.index..=hi.index).contains(&clicked.index)
+                    };
+                    let range = match (before.or(out.state.cursor.char_range()), out.state.cursor.char_range()) {
+                        (Some(r), _) if shift => Some(egui::text::CCursorRange::two(r.secondary, clicked)),
+                        (_, Some(selected)) if holds_click(selected) => None,
+                        _ => Some(egui::text::CCursorRange::one(clicked)),
+                    };
+                    if let Some(range) = range {
+                        out.state.cursor.set_char_range(Some(range));
+                        out.state.store(ui.ctx(), edit_id);
+                    }
+                }
+                crate::widgets::named_text_field(out.response.response, &crate::localized_format!("Comments for {}", track.name))
+            })
+            .inner;
         if field.changed() {
             let _ = app.engine.execute_merged("track.comments", &json!({"track": id.0, "comments": c}), &format!("comments:{}", id.0));
         }
-        y = sec.max.y + 4.0;
+        return Some((field.id, sec));
     }
-    y
+    None
+}
+
+/// A comment laid out as the comments box shows it: in rows of the box's line height, `capped` to the box's six,
+/// the last ending in an ellipsis when there is more.
+fn comments_layout(ui: &Ui, text: &str, wrap_width: f32, capped: bool) -> std::sync::Arc<egui::Galley> {
+    let color = ui.visuals().override_text_color.unwrap_or_else(|| ui.visuals().widgets.inactive.text_color());
+    let mut job = egui::text::LayoutJob::simple(text.to_owned(), comments_font(), color, wrap_width);
+    job.keep_trailing_whitespace = true;
+    let line_h = comments_line_h(ui);
+    for section in &mut job.sections {
+        section.format.line_height = Some(line_h);
+    }
+    if capped {
+        job.wrap.max_rows = COMMENTS_ROWS;
+        job.wrap.overflow_character = Some('…');
+    }
+    ui.fonts_mut(|f| f.layout_job(job))
 }
 
 /// Whether a track shows an input selector. A master fader has no input of its own:
@@ -750,7 +962,7 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     let StripCtx { track, id, narrow, x0, inner_w, r, .. } = *cx;
     let t = Tokens::current();
     // Fader + meter.
-    let fh = (r.max.y - STRIP_FOOT_H - y).max(MIN_FADER_H);
+    let fh = (r.max.y - cx.foot_h() - y).max(MIN_FADER_H);
     let wide_meter = (if track.kind == TrackKind::Master { app.engine.session().main_format() } else { track.format }).channels() > 2;
     let fr = Rect::from_min_size(pos2(x0, y), vec2(inner_w * if wide_meter { 0.45 } else { 0.6 }, fh));
     if let Some(db) = fader(ui, fr, track.mixer.volume_db, ui.scope_id().with(("fader", id.0)), &format!("{} level", track.name)) {
@@ -779,6 +991,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
     } else {
         meter(ui, mr, md.level[0], md.hold[0], md.clip);
     }
+    if crate::widgets::clip_light(ui, mr, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
+        let _ = app.run("track.clear_clip_indicators", json!({}));
+    }
     if md.gr > 0.1 {
         ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);
     }
@@ -788,8 +1003,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
 fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     let StripCtx { track, id, x0, inner_w, r, w, selected, .. } = *cx;
     let t = Tokens::current();
-    // Volume readout and name.
-    let vr = Rect::from_min_size(pos2(x0 + 4.0, r.max.y - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
+    // Volume readout and name, raised over the comments box when it shows.
+    let bottom = r.max.y - cx.comments_h();
+    let vr = Rect::from_min_size(pos2(x0 + 4.0, bottom - STRIP_FOOT_H + 4.0), vec2(inner_w - 8.0, 15.0));
     inset(ui.painter(), vr, t.counter_bg);
     let (_, entered) = editable_readout(
         ui,
@@ -817,7 +1033,7 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         TrackKind::Video => "video",
     };
     ui.painter().text(pos2(vr.center().x, vr.max.y + 9.0), Align2::CENTER_CENTER, crate::localization::text(kind), regular(9.5), t.text_dim);
-    let nr = Rect::from_min_size(pos2(x0, r.max.y - 26.0), vec2(inner_w, 18.0));
+    let nr = Rect::from_min_size(pos2(x0, bottom - 26.0), vec2(inner_w, 18.0));
     ui.painter().rect(
         nr,
         CornerRadius::same(2),
