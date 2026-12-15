@@ -842,7 +842,8 @@ fn the_window_shows_only_the_editor() {
     h.run_steps(3);
     // `get_by` also fails unless exactly one such window is open.
     let rows_in = |h: &Harness<'_, SoundApp>, name: &str| {
-        let w = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.ends_with(name)));
+        // A plugin window's title is "place · plugin · role".
+        let w = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.contains(&format!(" · {name} · "))));
         ["Output", "Phase Invert", "Solo Band", "Band 1 Freq"].into_iter().filter(|l| w.query_by_label(l).is_some()).count()
     };
     assert_eq!(rows_in(&h, "CleanQ"), 0, "no generic rows under CleanQ's editor");
