@@ -92,7 +92,7 @@ fn transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.instrument_transfer";
     let t = tracks_required(e, CMD, p)?.first().copied().ok_or_else(|| bad(CMD, "no track"))?;
     let to = track_param(e, CMD, p, "to_track")?.ok_or_else(|| bad(CMD, "`to_track` required"))?;
-    let copy = p.get("copy").and_then(serde_json::Value::as_bool).unwrap_or(false);
+    let copy = cmd::flag_param(p, CMD, "copy")?;
     if t == to {
         return Err(bad(CMD, "the instrument is already on that track"));
     }
@@ -318,5 +318,26 @@ mod tests {
         assert!(moved(&e, audio).is_empty(), "not an instrument track");
         e.session_mut().track_mut(keys).unwrap().instrument = None;
         assert!(moved(&e, bass).is_empty(), "nothing to move");
+    }
+
+    /// A copy flag that isn't true or false is refused before either instrument or the undo
+    /// history changes, and the instrument isn't named as moving.
+    #[test]
+    fn a_malformed_copy_flag_moves_no_instrument() {
+        let mut e = Engine::default();
+        let (a, b) = (track(&mut e, "instrument"), track(&mut e, "instrument"));
+        e.execute("mix.instrument", &json!({"track": a.0, "plugin": "subtractive_synth", "params": {"cutoff": 300}})).unwrap();
+        e.execute("mix.instrument", &json!({"track": b.0, "plugin": "drum_synth"})).unwrap();
+        let state = |e: &Engine| {
+            let on = |t: TrackId| e.session().track(t).and_then(|t| t.instrument.clone());
+            (on(a), on(b), e.undo_history())
+        };
+        let before = state(&e);
+        for flag in [json!("true"), json!("false"), json!(1), serde_json::Value::Null] {
+            let p = json!({"track": a.0, "to_track": b.0, "copy": flag});
+            assert!(e.plugin_slots_moved("mix.instrument_transfer", &p).is_empty(), "{flag} names nothing");
+            assert!(e.execute("mix.instrument_transfer", &p).is_err(), "{flag} is refused");
+            assert_eq!(state(&e), before, "{flag} changes nothing");
+        }
     }
 }

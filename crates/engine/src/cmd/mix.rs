@@ -657,7 +657,9 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             let to = track_param(e, id, p, "to_track").ok().flatten();
             let instrument_track = |t| e.session().track(t).is_some_and(|tr| tr.kind == TrackKind::Instrument);
             match (from, to) {
-                (Some(from), Some(to)) if from != to && instrument_track(from) && instrument_track(to) => {
+                (Some(from), Some(to))
+                    if from != to && instrument_track(from) && instrument_track(to) && super::flag_param(p, id, "copy").is_ok() =>
+                {
                     vec![(from, soundcraft_mix::INSTRUMENT_SLOT)]
                 }
                 _ => Vec::new(),
