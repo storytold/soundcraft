@@ -197,3 +197,52 @@ fn a_copied_state_wins_over_the_live_one_it_replaces() {
     app.capture_plugin_states();
     assert_eq!(stored(&app, gtr), Some(a));
 }
+
+/// A state stored again with the bytes the slot already holds (a script forcing a reload) gives the
+/// slot a new generation, and the app hands it to the player with the session: otherwise the player
+/// keeps the old instance and every later read-back from it is dropped as stale.
+#[test]
+fn a_state_stored_again_unchanged_still_reaches_the_player() {
+    crate::track_preset_state::common::fixture_dir();
+    let a = gain_state(0.5);
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "stereo"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": b64::encode(&a)})).unwrap();
+    let vox = e.session().track_by_name("Vox").unwrap().id;
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    let app = SoundApp::new(e, Some(player), Services::default());
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+        },
+        app,
+    );
+    h.run_steps(2);
+    let gens = |h: &Harness<'_, SoundApp>| (h.state().engine.state_generation(vox, 0), h.state().player.as_ref().unwrap().state_generation(vox, 0));
+    let before = gens(&h);
+    h.state_mut().run("mix.insert_state", json!({"track": "Vox", "slot": "a", "state": b64::encode(&a)})).unwrap();
+    h.run_steps(2);
+    let after = gens(&h);
+    assert_ne!(after.0, before.0, "a state given on purpose gets a new generation");
+    assert_eq!(after.1, Some(after.0), "and the player has it");
+}
+
+/// An instrument plugin on a MIDI track's insert goes on no audio track: the drop changes nothing
+/// and says why under the slot (the Mix window has no status line), announced as an alert.
+#[test]
+fn a_refused_drop_says_why_under_the_slot() {
+    let mut h = mix();
+    h.state_mut().run("track.new", json!({"count": 1, "name": "Keys", "kind": "midi"})).unwrap();
+    h.state_mut().run("mix.insert", json!({"track": "Keys", "slot": "a", "plugin": "drum_synth"})).unwrap();
+    h.run_steps(3);
+    let before = insert(&h, "Vox", 2);
+    let (from, to) = (slot(&h, 'A', "Keys"), slot(&h, 'C', "Vox"));
+    drag(&mut h, from, to);
+    drop(&mut h, to);
+    assert_eq!(insert(&h, "Vox", 2), before, "nothing moves");
+    assert!(insert(&h, "Keys", 0).is_some());
+    let notice = h.get_by_label_contains("MIDI track");
+    assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
+    assert!(notice.rect().top() >= to.bottom(), "the reason shows under the slot it was dropped on");
+}

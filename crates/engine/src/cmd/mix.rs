@@ -494,6 +494,9 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "mix.insert_move", p)?.first().copied().ok_or_else(|| bad("mix.insert_move", "no track"))?;
     let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`from` slot"))?;
     let to = slot_of(p, "to", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`to` slot"))?;
+    if from == to {
+        return Ok(json!({}));
+    }
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.mixer.inserts.swap(from, to);
     }
@@ -527,6 +530,9 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(AutoParam::Plugin { slot, param }) if slot == from8 && !copy => Some(param),
         _ => None,
     };
+    // Whether the plugin moved in has a parameter (a hosted plugin's are known only while it runs).
+    let info = super::clap::plugin_info(&ins.plugin);
+    let new_has = |param: &str| info.is_some_and(|i| i.param(param).is_some());
     let to_kind = s.track(to_t).map(|tr| tr.kind);
     // An instrument insert plays the MIDI of a MIDI track; anywhere else it would get none.
     if super::clap::plugin_info(&ins.plugin).is_some_and(|i| i.is_instrument) && to_kind != Some(TrackKind::Midi) {
@@ -555,6 +561,12 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if let Some(param) = shown {
         tr.view = format!("plugin:{}:{param}", char::from(b'a' + to8));
+    } else if let Some(AutoParam::Plugin { slot, param }) = AutoParam::parse(&tr.view)
+        && slot == to8
+        && !new_has(&param)
+    {
+        // The replaced plugin's lane was on show: the plugin now there may not have it.
+        tr.view = "volume".into();
     }
     e.replace_plugin_state(to_t, to);
     Ok(json!({"track": to_t, "slot": to}))

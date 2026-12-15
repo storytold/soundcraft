@@ -721,3 +721,23 @@ fn a_state_read_back_is_told_from_a_state_given_on_purpose() {
     e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SA")})).unwrap();
     assert_ne!(e.state_generation(gtr, 1), copied, "a caller's state is loaded even when the slot already stores those bytes");
 }
+
+/// The receiving track showed a lane of the plugin a transfer replaces: the plugin moved in may
+/// not have that parameter, so the track goes back to its volume lane; one that has it keeps it.
+#[test]
+fn a_transfer_leaves_no_lane_on_show_for_a_parameter_the_new_plugin_lacks() {
+    let mut e = Engine::default();
+    for name in ["Vox", "Gtr"] {
+        e.execute("track.new", &json!({"count": 1, "name": name})).unwrap();
+    }
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "chorus"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "c", "plugin": "compressor"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Gtr", "slot": "b", "plugin": "compressor"})).unwrap();
+    let gtr = e.session().track_by_name("Gtr").unwrap().id;
+    let view = |e: &Engine| e.session().track(gtr).unwrap().view.clone();
+    e.session_mut().track_mut(gtr).unwrap().view = "plugin:b:ratio".into();
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "c", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    assert_eq!(view(&e), "plugin:b:ratio", "a compressor has a ratio too");
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    assert_ne!(view(&e), "plugin:b:ratio", "a chorus has none");
+}

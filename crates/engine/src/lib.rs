@@ -481,6 +481,13 @@ impl Engine {
         Arc::make_mut(&mut self.state_gens).insert((track, slot), g);
     }
 
+    /// Moves whenever a slot is given a state on purpose. A state given again with the bytes the
+    /// slot already holds changes no document, so `revision` stays: watch this as well to hand the
+    /// player its new generations.
+    pub fn state_generation_count(&self) -> u64 {
+        self.next_state_gen
+    }
+
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.
     pub fn set_history_limit(&mut self, limit: usize) {
         let limit = limit.max(1);

@@ -138,8 +138,11 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         }
     }
     let (cmd, alt) = if ui.ctx().os().is_mac() { ("⌘", "⌥") } else { ("Ctrl+", "Alt+") };
-    let tip = format!(
-        "{name}: click to open or close · Shift-click to keep an extra window · {cmd}click to bypass · drag to move · {alt}drag to copy · right-click to change"
+    let tip = crate::localized_format!(
+        "{name}: click to open or close · Shift-click to keep an extra window · {cmd}click to bypass · drag to move · {alt}drag to copy · right-click to change",
+        name = name,
+        cmd = cmd,
+        alt = alt
     );
     let menu_resp = if ins.is_none() { resp.clone() } else { resp.clone().on_hover_text(tip) };
     let popup = if ins.is_none() { egui::Popup::menu(&menu_resp) } else { egui::Popup::context_menu(&menu_resp) };

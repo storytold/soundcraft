@@ -40,23 +40,27 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
     }
 }
 
-/// `Move to` and `Copy to`: each lists the tracks, and each track its insert slots, so the moves a
-/// drag makes (see `insert_drag`) are there without a pointer.
+/// `Move to` and `Copy to`: each lists the tracks the Mix window shows, and each track its insert
+/// slots, so the moves a drag makes (see `insert_drag`) are there without a pointer.
 fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize) {
     let from = crate::InsertDrag { track: id, slot };
-    let tracks: Vec<(TrackId, String, Vec<Option<String>>)> = app
-        .engine
-        .session()
-        .tracks
-        .iter()
-        .map(|t| {
-            let names =
-                t.mixer.inserts.iter().map(|i| i.as_ref().map(|i| plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())));
-            (t.id, t.name.clone(), names.collect())
-        })
-        .collect();
     for (label, copy) in [(crate::localization::text("Move to"), false), (crate::localization::text("Copy to"), true)] {
         ui.menu_button(label, |ui| {
+            // Built only while the submenu is open.
+            let s = app.engine.session();
+            let tracks: Vec<(TrackId, String, Vec<Option<String>>)> = s
+                .tracks
+                .iter()
+                .filter(|t| super::in_mix(s, t))
+                .map(|t| {
+                    let names = t
+                        .mixer
+                        .inserts
+                        .iter()
+                        .map(|i| i.as_ref().map(|i| plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())));
+                    (t.id, t.name.clone(), names.collect())
+                })
+                .collect();
             for (t, name, slots) in &tracks {
                 ui.menu_button(name.as_str(), |ui| {
                     for (k, used) in slots.iter().enumerate().filter(|(k, _)| (*t, *k) != (id, slot)) {
@@ -66,7 +70,10 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
                             None => crate::localized_format!("Insert {letter}", letter = letter),
                         };
                         if ui.button(text).clicked() {
-                            super::insert_drag::drop_insert(app, from, crate::InsertDrag { track: *t, slot: k }, copy);
+                            let to = crate::InsertDrag { track: *t, slot: k };
+                            if let Err(e) = super::insert_drag::drop_insert(app, from, to, copy) {
+                                super::drop_notice::refuse(ui, super::insert_drag::notice_at(to), super::drop_notice::reason(&e));
+                            }
                             ui.close();
                         }
                     }

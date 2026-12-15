@@ -10,8 +10,16 @@ pub fn fixture_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
         let manifest = Path::new(env!("CARGO_MANIFEST_DIR")).join("../clap-host/tests/fixture/Cargo.toml");
-        // Integration tests get a temp folder from Cargo; unit tests (another crate's) don't.
-        let tmp = option_env!("CARGO_TARGET_TMPDIR").map_or_else(std::env::temp_dir, PathBuf::from);
+        // Integration tests get a temp folder from Cargo; unit tests (another crate's) don't, so
+        // they use one beside their own binary (`target/<profile>/deps/..`), which `cargo clean`
+        // clears, rather than the system's temp folder.
+        let tmp = option_env!("CARGO_TARGET_TMPDIR").map_or_else(
+            || {
+                let exe = std::env::current_exe().expect("the test binary's path");
+                exe.parent().and_then(Path::parent).map_or_else(std::env::temp_dir, |profile| profile.join("tmp"))
+            },
+            PathBuf::from,
+        );
         let target = tmp.join("clap-fixture-target");
         let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
         let st = Command::new(cargo)

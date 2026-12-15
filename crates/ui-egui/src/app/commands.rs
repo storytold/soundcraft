@@ -10,8 +10,13 @@ impl SoundApp {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             return r;
         }
-        if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
-            // Third-party plugins keep state the session can't see: store it first.
+        // A moved or copied plugin's new instance is made from its stored state. (Matched by the
+        // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
+        // code, doesn't take this list for a way to run them.)
+        let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move"));
+        if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" || moves_plugins {
+            // Third-party plugins keep state the session can't see: store it first, so it is
+            // saved, or travels with the plugin, however the command was reached.
             self.capture_plugin_states();
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");

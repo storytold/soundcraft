@@ -118,6 +118,7 @@ impl SoundApp {
             last_rendered_tick: None,
             pending_open: None,
             last_rev: 0,
+            last_gen_count: 0,
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
@@ -258,8 +259,10 @@ impl SoundApp {
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
-        if self.engine.revision != self.last_rev {
+        // A state given again unchanged moves only the generations, which the player must have too.
+        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             self.last_rev = self.engine.revision;
+            self.last_gen_count = self.engine.state_generation_count();
             if let Some(p) = &self.player {
                 p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
