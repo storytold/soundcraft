@@ -54,12 +54,13 @@ SoundCraft only.
    the record's `## Compliance` section, and each gap's issue is filed and linked there before
    the record is accepted. A PR that closes a gap removes it from the list and cites the record.
 11. **Lessons.** Mistakes worth not repeating go in [`docs/lessons.md`](../lessons.md), one
-   entry each. Agents read it before starting work.
-12. **Index and agent pointer.** `docs/decisions/README.md` keeps an index of every record
-   (number, title, status, scope, link); a PR that adds a record or changes its status updates
-   it. `AGENTS.md` keeps one line pointing agents to that README, so it stays short and the
-   index lives in one place. A lesson that becomes a rule moves into a
+   entry each, linked from the decisions README. A lesson that becomes a rule moves into a
    record and the entry links to it.
+12. **Index and agent pointer.** `docs/decisions/README.md` keeps the index of every record
+   (title, status, scope and relative link). Adding, accepting, amending or superseding a record
+   updates that index in the same PR. `AGENTS.md` holds a single instruction pointing agents to
+   the README, because its contents take up an agent's context in every task; accepting,
+   amending or superseding a record does not ordinarily change `AGENTS.md`.
 
 ## Alternatives considered
 

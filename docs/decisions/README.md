@@ -7,13 +7,16 @@ rejected and how we will know it holds. Records are reviewed and accepted as des
 
 ## Index
 
-| Record | Title | Status | Scope |
-|---|---|---|---|
-| [0001](0001-decision-records.md) | Decision records | Proposed | How records are proposed, reviewed, accepted and tracked |
-| [0002](0002-unsafe-code.md) | Unsafe code | Proposed | Where `unsafe` may appear and what each exception documents |
+| Record | Title | Status | Scope | Link |
+|---|---|---|---|---|
+| 0001 | Decision records | Proposed | How records are proposed, reviewed, accepted and tracked | [0001-decision-records.md](0001-decision-records.md) |
+| 0002 | Unsafe code | Proposed | Where `unsafe` may appear and what each exception documents | [0002-unsafe-code.md](0002-unsafe-code.md) |
 
-Update this table when a record is added or its status changes. `AGENTS.md` points agents
-here with one line; keep the detail in this file.
+Adding, accepting, amending or superseding a record updates this index in the same PR. It does
+not ordinarily change `AGENTS.md`, which only points agents here.
+
+Before starting work, also read [`docs/lessons.md`](../lessons.md): mistakes from this
+repository's history that are worth not repeating.
 
 ## When a record is needed
 
