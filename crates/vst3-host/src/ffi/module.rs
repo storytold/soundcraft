@@ -178,9 +178,23 @@ fn open_library(bundle: &Path, exe: &Path) -> Result<(libloading::Library, Optio
     }
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     {
-        // SAFETY: loading a shared library runs its static initialisers. That is inherent to
-        // hosting plugins; we only load files found in VST3 plugin folders or named explicitly.
-        let lib = unsafe { libloading::Library::new(exe) }.map_err(|e| with_reason(&e))?;
+        #[cfg(windows)]
+        let lib = {
+            use libloading::os::windows::{LOAD_WITH_ALTERED_SEARCH_PATH, Library as WinLib};
+            let exe = std::path::absolute(exe).map_err(|e| format!("cannot make {} absolute: {e}", exe.display()))?;
+            // SAFETY: loading a shared library runs its static initialisers. That is inherent to
+            // hosting plugins; we only load files found in VST3 plugin folders or named explicitly.
+            // `exe` is absolute, so the altered search order is defined and dependent DLLs beside
+            // the plugin binary resolve before the host executable's directory is searched.
+            let lib = unsafe { WinLib::load_with_flags(&exe, LOAD_WITH_ALTERED_SEARCH_PATH) }.map_err(|e| with_reason(&e))?;
+            libloading::Library::from(lib)
+        };
+        #[cfg(target_os = "macos")]
+        let lib = {
+            // SAFETY: loading a shared library runs its static initialisers. That is inherent to
+            // hosting plugins; we only load files found in VST3 plugin folders or named explicitly.
+            unsafe { libloading::Library::new(exe) }.map_err(|e| with_reason(&e))?
+        };
         let mut exit: Option<ModuleExit> = None;
         #[cfg(windows)]
         {

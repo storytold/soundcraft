@@ -1,0 +1,14 @@
+# A tiny native dependency of the VST3 test fixture. It is separate so the fixture
+# Windows binary has a load-time DLL dependency, like third-party plugins do.
+[package]
+name = "vst3-fixture-dependency"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT OR Apache-2.0"
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[workspace]
