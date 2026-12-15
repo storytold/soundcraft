@@ -626,6 +626,13 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         let mut solo = s.clone();
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
+            // A pre-fader send keeps sending when its track is soloed out, so another track's
+            // send would put its signal into this stem through a shared return. Clearing the
+            // slots (rather than muting them) cannot be undone by a send-mute lane. Auxes and
+            // folders keep theirs: they are the stem's own effects chain.
+            if t.id != id && matches!(t.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi) {
+                t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
+            }
         }
         let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
         Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
