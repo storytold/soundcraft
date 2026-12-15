@@ -213,6 +213,10 @@ pub(super) fn marker_stops(markers: &[MemoryLocation], lane: u8, session_end: Sa
 /// The narrowest the last band draws when it starts at or after the session's end.
 pub(super) const MIN_BAND_W: f32 = 6.0;
 
+/// The least room before the next pin that a band's name held at the view's edge keeps; with less,
+/// it moves on past that pin.
+const MIN_NAME_ROOM: f32 = 16.0;
+
 /// How far from a marker's start a press still reaches it.
 const MARKER_REACH: f32 = 8.0;
 
@@ -556,7 +560,18 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         }
         // A name stops at the first pin it would reach, so it never hides one; pins left of
         // where it starts are behind it already.
-        let next = i + 1 + xs[i + 1..].partition_point(|nx| nx + 5.0 <= name_x);
+        let mut next = i + 1 + xs[i + 1..].partition_point(|nx| nx + 5.0 <= name_x);
+        // The name of the band held at the view's edge moves on to just after a pin that leaves it
+        // no room there (a stored selection's, inside the band), while the band goes on past it.
+        if held == Some(i) {
+            while let Some(&nx) = xs.get(next)
+                && nx - 5.0 - name_x < MIN_NAME_ROOM
+                && nx + 8.0 < limit
+            {
+                name_x = nx + 8.0;
+                next += 1 + xs[next + 1..].partition_point(|nx| nx + 5.0 <= name_x);
+            }
+        }
         limit = limit.min(xs.get(next).map_or(row.max.x, |nx| nx - 5.0));
         // A name that cannot reach the view keeps no text, so stops scrolled past cost no allocation.
         let text = if limit > row.min.x { stop.markers.iter().map(|m| m.name.as_str()).collect::<Vec<_>>().join(" / ") } else { String::new() };

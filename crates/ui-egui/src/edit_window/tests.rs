@@ -3614,6 +3614,38 @@ fn a_band_keeps_its_name_after_a_selection_inside_it_scrolls_away() {
     assert!(texts(&h, "Take").is_empty(), "a name from a stop scrolled away is not drawn over it");
 }
 
+#[test]
+fn a_band_name_held_at_the_edge_moves_past_a_selection_pin_just_inside_it() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (verse, from, to, chorus) = (at(50.0), at(100.0), at(160.0), at(600.0));
+    let s = h.state_mut().engine.session_mut();
+    point_marker(s, "Verse", verse, 1, [200, 40, 40]);
+    let take = s.add_marker("Take", soundcraft_model::MarkerKind::Selection, from, to);
+    s.markers.iter_mut().find(|m| m.id == take).unwrap().color = Some([20, 180, 180]);
+    point_marker(s, "Chorus", chorus, 1, [40, 40, 200]);
+    // Verse's start is off to the left; Take's pin sits just inside the view's left edge, where
+    // Verse's name is held.
+    scroll_by(&mut h, 97.0);
+    let x = x_of(h.state().engine.session(), tl, from);
+    assert!(x > tl.min.x && x < tl.min.x + 8.0, "Take's pin is just inside the edge: {x}");
+    let pin = h.output().shapes.iter().any(|c| match &c.shape {
+        Shape::Path(p) if p.fill == rgb([20, 180, 180]) => {
+            let r = Rect::from_points(&p.points).intersect(c.clip_rect);
+            r.is_positive() && r.x_range().contains(x)
+        }
+        _ => false,
+    });
+    assert!(pin, "Take's pin still shows");
+    let shown = texts(&h, "Verse");
+    assert!(
+        shown.iter().any(|(at, _, clip, _)| clip.is_positive() && at.x > x + 5.0 && clip.min.x >= x + 5.0 - 0.01),
+        "the band's name shows, after the pin and clear of it: {shown:?}"
+    );
+    assert!(description(&h).contains("Verse"));
+}
+
 /// Whether a stored selection's end at `x` shows: it is a two-tone tick, a wider stroke painted
 /// first with a narrower one on top along the same line, crossing the ruler; nothing painted after
 /// it covers its middle; and one of its two strokes reads (4.5:1) on each of `under`.
