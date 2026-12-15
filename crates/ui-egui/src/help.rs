@@ -259,11 +259,20 @@ const APP_MENU: [(&str, &str, &str); 5] = [
     ("Quit", "Quit SoundCraft", "app.quit"),
 ];
 
-/// Where a command is in the SoundCraft application menu on this platform.
+/// Items the egui Window menu adds by hand after its catalog items, in the same form as
+/// [`APP_MENU`]. The native Mac menu, built from the catalog, doesn't have them.
+const WINDOW_MENU_EXTRAS: [(&str, &str, &str); 1] = [("Mix in Separate Window", "", "window.mix_separate")];
+
+/// Where a command is in the SoundCraft application menu, or among the Window menu's hand-built
+/// items, on this platform.
 fn app_menu_path(id: &str, mac: bool) -> Option<String> {
-    let (label, mac_label, _) = APP_MENU.iter().find(|(_, _, c)| *c == id)?;
+    let (menu, (label, mac_label, _)) = APP_MENU
+        .iter()
+        .map(|item| ("SoundCraft", item))
+        .chain(WINDOW_MENU_EXTRAS.iter().map(|item| ("Window", item)))
+        .find(|(_, (_, _, c))| *c == id)?;
     let label = if mac { mac_label } else { label };
-    (!label.is_empty()).then(|| format!("SoundCraft › {label}"))
+    (!label.is_empty()).then(|| format!("{menu} › {label}"))
 }
 
 /// Show a registry menu path using the separators used on help pages.
@@ -1794,6 +1803,8 @@ mod tests {
         assert_eq!(app_menu_path("window.about", false).as_deref(), Some("SoundCraft › About SoundCraft"));
         assert_eq!(app_menu_path("app.quit", true).as_deref(), Some("SoundCraft › Quit SoundCraft"));
         assert_eq!(app_menu_path("app.checkForUpdates", true), None, "the Mac menu has no Check for Updates");
+        assert_eq!(app_menu_path("window.mix_separate", false).as_deref(), Some("Window › Mix in Separate Window"));
+        assert_eq!(app_menu_path("window.mix_separate", true), None, "the native Mac menu has no Mix in Separate Window");
         assert!(search("session audio health").iter().any(|e| e.page == Page::Command("window.audio_health".into())));
     }
 }

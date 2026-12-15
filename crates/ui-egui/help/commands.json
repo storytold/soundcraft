@@ -1699,7 +1699,7 @@
   },
   "ui.language": {
    "category": "workspace",
-   "text": "Chooses the language of the interface: English, Brazilian Portuguese, French, Spanish or Simplified Chinese. Menus, windows, buttons and messages switch at once, and the choice is kept for next time. To choose it yourself, open Setup > Appearance and pick a Language.",
+   "text": "Chooses the language of the interface: English, Brazilian Portuguese, French, Spanish or Simplified Chinese. Menus, windows, buttons and messages switch at once, and the choice is kept for next time. To choose it yourself, open Window > UI Customization and pick a Language.",
    "limits": "Help pages are in English in every language. The French translation is not finished yet, so some French text still shows in English."
   },
   "ui.new_tracks_dialog": {
@@ -2370,7 +2370,7 @@
   },
   "window.ui_customization": {
    "category": "workspace",
-   "text": "Opens Appearance settings (also under Setup › Appearance): interface size, reduce motion, light/dark/system theme, and auto-update of window configurations."
+   "text": "Opens the Appearance settings: interface size, reduce motion, light/dark/system theme, and auto-update of window configurations."
   },
   "window.undo_history": {
    "category": "workspace",
