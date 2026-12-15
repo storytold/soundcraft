@@ -226,3 +226,33 @@ fn invert_selection_picks_the_notes_outside_the_ranges() {
     assert!(!selected.is_empty(), "Select picked notes");
     assert!(selected.iter().all(|i| before[*i]["velocity"].as_u64() > Some(112)), "{selected:?} {before:?}");
 }
+
+/// A bound typed as text that doesn't read leaves its number as it was. While the field holds the
+/// text, the form says so and its actions are off, so Delete can't run on a number the field
+/// doesn't show; once the field gives the text up and shows its number again, they are back.
+#[test]
+fn an_unreadable_bound_keeps_the_actions_off() {
+    let (mut h, clip) = harness();
+    let before = notes(&mut h, clip);
+    h.state_mut().ops.split_by_length = true;
+    let length = h.state().ops.split_length;
+    soundcraft_ui_egui::menus::invoke_menu(h.state_mut(), "event.select_split_notes", "Event > MIDI Operations > Select/Split Notes...");
+    h.run_steps(3);
+    h.get_by_label("Duration to").focus();
+    h.run_steps(2);
+    h.key_press_modifiers(egui::Modifiers::COMMAND, Key::A);
+    h.get_by_label("Duration to").type_text("short");
+    h.run_steps(3);
+    let why = h.get_by_label_contains("can't read “short”");
+    assert_eq!(why.accesskit_node().live(), egui::accesskit::Live::Polite, "the reason is announced");
+    let delete = h.get_by_role_and_label(Role::Button, "Delete");
+    assert!(delete.accesskit_node().is_disabled(), "Delete is off");
+    delete.click();
+    h.run_steps(3);
+    assert_eq!(notes(&mut h, clip), before, "no note was deleted");
+    h.key_press(Key::Tab);
+    h.run_steps(3);
+    assert_eq!(h.state().ops.split_length, length, "the text changed the bound");
+    assert!(h.query_by_label_contains("can't read").is_none(), "the field shows its number again");
+    assert!(!h.get_by_role_and_label(Role::Button, "Delete").accesskit_node().is_disabled(), "Delete is back");
+}

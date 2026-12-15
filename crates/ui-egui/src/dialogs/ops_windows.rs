@@ -47,6 +47,11 @@ pub struct OpsState {
     pub split_invert: bool,
     /// What the last Select/Split Notes action did, in words.
     pub split_result: String,
+    /// A Select/Split Notes bound being typed whose text doesn't read as one: the field, its name
+    /// and the text. Its number stays as it was, so the actions wait until the text reads, or
+    /// until the field gives it up and shows its number again.
+    #[serde(skip)]
+    pub split_unreadable: Option<(egui::Id, String, String)>,
 }
 
 impl Default for OpsState {
@@ -84,6 +89,7 @@ impl Default for OpsState {
             split_length: (0, TICKS_PER_QUARTER),
             split_invert: false,
             split_result: String::new(),
+            split_unreadable: None,
         }
     }
 }
@@ -330,51 +336,104 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_midi_ops = open;
 }
 
+/// How one Select/Split Notes criterion's fields show and read their numbers.
+struct BoundFormat<F, P> {
+    /// Sets the field's range and how it shows its number.
+    field: F,
+    /// Reads typed text as a number, or `None`.
+    parse: P,
+}
+
 /// One Select/Split Notes criterion: a checkbox that turns it on, then the range it picks, each
-/// field drawn by `field`. Returns the checkbox.
-fn criterion(
+/// field shown and read as `format` says. Returns the checkbox.
+fn criterion<F, P>(
     ui: &mut egui::Ui,
     on: &mut bool,
     names: [&str; 3],
     range: &mut (i64, i64),
-    field: impl Fn(egui::DragValue<'_>) -> egui::DragValue<'_>,
-) -> egui::Response {
+    format: &BoundFormat<F, P>,
+    unreadable: &mut Option<(egui::Id, String, String)>,
+) -> egui::Response
+where
+    F: Fn(egui::DragValue<'_>) -> egui::DragValue<'_>,
+    P: Fn(&str) -> Option<f64>,
+{
     let [label, from, to] = names.map(crate::localization::text);
     ui.horizontal(|ui| {
         let checkbox = crate::widgets::checkbox(ui, on, label);
         ui.add_enabled_ui(*on, |ui| {
-            ui.add(field(egui::DragValue::new(&mut range.0))).accessible_name(from);
+            bound_field(ui, &mut range.0, from, format, unreadable);
             ui.label(crate::localization::text("to"));
-            ui.add(field(egui::DragValue::new(&mut range.1))).accessible_name(to);
+            bound_field(ui, &mut range.1, to, format, unreadable);
         });
         checkbox
     })
     .inner
 }
 
-/// A pitch field: the number and its note name ("60 C3"). Typing a number alone works too.
-fn pitch_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
-    d.range(0..=127)
-        .custom_formatter(|v, _| format!("{v:.0} {}", soundcraft_midi::note_name(v.clamp(0.0, 127.0) as u8)))
-        .custom_parser(|t| t.split_whitespace().next()?.parse().ok())
+/// One bound's field. Typed text that doesn't read as a number leaves the number as it was, as
+/// egui's field does. While the field holds that text it is kept in `unreadable`, so the actions
+/// don't run on a number the field doesn't show; once the field gives the text up and shows its
+/// number again, it is dropped.
+fn bound_field<F, P>(ui: &mut egui::Ui, value: &mut i64, name: &str, format: &BoundFormat<F, P>, unreadable: &mut Option<(egui::Id, String, String)>)
+where
+    F: Fn(egui::DragValue<'_>) -> egui::DragValue<'_>,
+    P: Fn(&str) -> Option<f64>,
+{
+    // The text the field read in this pass, if it read any, and whether it made a number.
+    let read: std::cell::Cell<Option<(String, bool)>> = Default::default();
+    let parse = |t: &str| {
+        let v = (format.parse)(t);
+        read.replace(Some((t.to_owned(), v.is_some())));
+        v
+    };
+    let r = ui.add((format.field)(egui::DragValue::new(value)).custom_parser(parse)).accessible_name(name);
+    let mine = unreadable.as_ref().is_some_and(|(id, ..)| *id == r.id);
+    match read.into_inner() {
+        Some((text, false)) if r.has_focus() => *unreadable = Some((r.id, name.to_owned(), text)),
+        Some(_) if mine => *unreadable = None,
+        _ if mine && !r.has_focus() => *unreadable = None,
+        _ => {}
+    }
 }
 
-/// A duration field: the ticks, and the note value they make exactly ("960 ticks (1/4)"). Typing
-/// ticks or a note value ("1/16", "1/8t") works too: what `event.select_split_notes` reads.
+/// Typed text as a number, as egui's own field reads it: spaces ignored.
+fn number_text(t: &str) -> Option<f64> {
+    t.split_whitespace().collect::<String>().parse().ok()
+}
+
+/// A velocity field.
+fn velocity_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    d.range(1..=127)
+}
+
+/// A pitch field: the number and its note name ("60 C3"). Typing a number alone works too.
+fn pitch_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
+    d.range(0..=127).custom_formatter(|v, _| format!("{v:.0} {}", soundcraft_midi::note_name(v.clamp(0.0, 127.0) as u8)))
+}
+
+/// What a pitch field reads: its number, before the note name it shows.
+fn pitch_text(t: &str) -> Option<f64> {
+    t.split_whitespace().next()?.parse().ok()
+}
+
+/// A duration field: the ticks, and the note value they make exactly ("960 ticks (1/4)").
 fn duration_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
     let ticks = crate::localization::text("ticks");
-    d.range(0..=TICKS_PER_QUARTER * 64)
-        .custom_formatter(move |v, _| {
-            let t = v.round() as i64;
-            match soundcraft_engine::cmd::note_value_name(t) {
-                Some(value) => format!("{t} {ticks} ({value})"),
-                None => format!("{t} {ticks}"),
-            }
-        })
-        .custom_parser(|t| {
-            let first = t.split_whitespace().next()?;
-            first.parse().ok().or_else(|| soundcraft_engine::cmd::note_value_ticks(first).map(|t| t as f64))
-        })
+    d.range(0..=TICKS_PER_QUARTER * 64).custom_formatter(move |v, _| {
+        let t = v.round() as i64;
+        match soundcraft_engine::cmd::note_value_name(t) {
+            Some(value) => format!("{t} {ticks} ({value})"),
+            None => format!("{t} {ticks}"),
+        }
+    })
+}
+
+/// What a duration field reads: ticks or a note value ("1/16", "1/8t"), as
+/// `event.select_split_notes` does.
+fn duration_text(t: &str) -> Option<f64> {
+    let first = t.split_whitespace().next()?;
+    first.parse().ok().or_else(|| soundcraft_engine::cmd::note_value_ticks(first).map(|t| t as f64))
 }
 
 /// The Select/Split Notes criteria, shared by the MIDI Operations window and the MIDI Editor's
@@ -382,9 +441,13 @@ fn duration_field(d: egui::DragValue<'_>) -> egui::DragValue<'_> {
 /// selection, which picks the notes outside them. Both show it, as they share its state. Returns
 /// the first checkbox, so a caller can move the focus into the form.
 pub(crate) fn select_split_controls(ui: &mut egui::Ui, o: &mut OpsState) -> egui::Response {
-    let first = criterion(ui, &mut o.split_by_pitch, ["Pitch", "Pitch from", "Pitch to"], &mut o.split_pitch, pitch_field);
-    criterion(ui, &mut o.split_by_velocity, ["Velocity", "Velocity from", "Velocity to"], &mut o.split_velocity, |d| d.range(1..=127));
-    criterion(ui, &mut o.split_by_length, ["Duration", "Duration from", "Duration to"], &mut o.split_length, duration_field);
+    let u = &mut o.split_unreadable;
+    let pitch = BoundFormat { field: pitch_field, parse: pitch_text };
+    let first = criterion(ui, &mut o.split_by_pitch, ["Pitch", "Pitch from", "Pitch to"], &mut o.split_pitch, &pitch, u);
+    let velocity = BoundFormat { field: velocity_field, parse: number_text };
+    criterion(ui, &mut o.split_by_velocity, ["Velocity", "Velocity from", "Velocity to"], &mut o.split_velocity, &velocity, u);
+    let duration = BoundFormat { field: duration_field, parse: duration_text };
+    criterion(ui, &mut o.split_by_length, ["Duration", "Duration from", "Duration to"], &mut o.split_length, &duration, u);
     let hint = crate::localization::text("Type a duration in ticks or as a note value, such as 1/16 or 1/8t.");
     ui.label(egui::RichText::new(hint).small());
     crate::widgets::checkbox(ui, &mut o.split_invert, crate::localization::text("Invert selection"))
@@ -392,9 +455,17 @@ pub(crate) fn select_split_controls(ui: &mut egui::Ui, o: &mut OpsState) -> egui
     first
 }
 
-/// Why the Select/Split Notes actions can't run as the form stands: with no criterion on, every
-/// note would match, and Delete or Move would take the whole clip.
+/// Why the Select/Split Notes actions can't run as the form stands: a bound's typed text doesn't
+/// read, so they would run on the number it had before; or no criterion is on, so every note would
+/// match, and Delete or Move would take the whole clip.
 pub(crate) fn select_split_refusal(o: &OpsState) -> Option<String> {
+    if let Some((_, field, text)) = &o.split_unreadable {
+        return Some(if text.trim().is_empty() {
+            crate::localized_format!("{field}: type a value.", field = field)
+        } else {
+            crate::localized_format!("{field}: can't read “{text}”.", field = field, text = text)
+        });
+    }
     let any = o.split_by_pitch || o.split_by_velocity || o.split_by_length;
     (!any).then(|| crate::localization::text("Turn on Pitch, Velocity or Duration to pick notes.").to_owned())
 }
