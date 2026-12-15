@@ -13,22 +13,31 @@ pub const UPDATE_APP: craft_update::app::App = craft_update::app::App {
     ..craft_update::suite::SOUNDCRAFT
 };
 
+pub mod aaf_import;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod agents;
 pub mod appearance;
 pub mod bounce;
+pub mod channel_titles;
 pub mod control;
 pub mod credits;
 pub mod dialogs;
 pub mod docking;
 pub mod edit_window;
 pub mod fonts;
+pub mod framework;
 pub mod help;
 pub mod icons;
 pub mod import;
 pub mod localization;
+#[cfg(any(unix, windows))]
+pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
+pub mod os_window;
 pub mod palette;
 pub mod panels;
+pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
 pub mod theme;
@@ -60,13 +69,33 @@ pub use panels::video_window;
 pub use panels::windows;
 
 mod app;
+mod capture;
 mod services;
+mod solo_mute;
 mod state;
 
 #[cfg(test)]
+mod exit_hook_tests;
+
+#[cfg(test)]
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
+pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
 pub use state::{DragSource, MainWindow};
+
+/// The version line this build reports: the app binary sets the compiled identity once at start-up
+/// (a Nightly build's exact feed version), so About and diagnostics never guess it.
+static BUILD_VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
+/// Record the compiled version. Later calls are ignored: the first value is the process's build.
+pub fn set_build_version(version: String) {
+    let _ = BUILD_VERSION.set(version);
+}
+
+/// The compiled version, or the crate's own when no binary recorded one (tests, the web build).
+pub fn build_version() -> &'static str {
+    BUILD_VERSION.get().map_or(env!("CARGO_PKG_VERSION"), String::as_str)
+}
 
 /// UI state (serde, so agents can read and set it).
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -99,11 +128,21 @@ pub struct UiState {
     pub edit_views: Vec<String>,
     /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
     pub track_tint: f32,
-    /// Open plugin windows (track, slot).
+    /// Open plugin windows (track, slot), kept and reusable alike.
     pub plugin_windows: Vec<(TrackId, usize)>,
+    /// Which of `plugin_windows` is the reusable one: a plain click on another insert shows that
+    /// plugin in it instead of opening another window. The rest are kept (#2242).
+    #[serde(default)]
+    pub reusable_plugin_window: Option<(TrackId, usize)>,
+    /// Where focus and the front of the stack go next frame for plugin windows (#2242).
+    #[serde(skip)]
+    pub plugin_window_focus: plugin_windows::FocusRequests,
     /// The send in the Send window (track, slot).
     #[serde(skip)]
     pub send_window: Option<(TrackId, usize)>,
+    /// The track in the Output window.
+    #[serde(skip)]
+    pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
     pub show_automation: bool,
@@ -124,6 +163,11 @@ pub struct UiState {
     pub preferences_window_pos: Option<[f32; 2]>,
     pub reduce_visual_effects: preferences::ReduceVisualEffects,
     pub undo_levels: usize,
+    /// The level a send made in the Mix window starts at (Preferences › Mixing).
+    pub sends_default: preferences::SendsDefault,
+    /// This computer's Media Folders (Preferences › Operation).
+    #[cfg(any(unix, windows))]
+    pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
@@ -157,6 +201,8 @@ pub struct UiState {
     pub window_size: [f32; 2],
     pub window_maximized: bool,
     pub ui_scale: f32,
+    /// MIDI input ports switched off in Setup, by name (all others are used).
+    pub midi_inputs_off: Vec<String>,
 }
 
 impl Default for UiState {
@@ -183,7 +229,10 @@ impl Default for UiState {
             edit_views: vec!["color".into()],
             track_tint: 0.5,
             plugin_windows: Vec::new(),
+            reusable_plugin_window: None,
+            plugin_window_focus: plugin_windows::FocusRequests::default(),
             send_window: None,
+            output_window: None,
             audiosuite: None,
             status: String::new(),
             show_automation: false,
@@ -202,6 +251,9 @@ impl Default for UiState {
             preferences_window_pos: None,
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
+            sends_default: preferences::SendsDefault::default(),
+            #[cfg(any(unix, windows))]
+            media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             mix_separate: false,
             show_io_setup: false,
@@ -226,6 +278,7 @@ impl Default for UiState {
             window_size: [1600.0, 1000.0],
             window_maximized: false,
             ui_scale: 1.0,
+            midi_inputs_off: Vec::new(),
         }
     }
 }
@@ -244,35 +297,117 @@ pub fn fit_window_to_screen(ctx: &egui::Context) {
     }
 }
 
-/// Ballistic meter display state per strip.
+/// Ballistic meter display state per strip, one level and peak hold per channel. Channels 0 and 1
+/// are the stereo pair (a mono strip repeats channel 0 in 1); a surround or immersive strip fills
+/// as many as it has, up to [`soundcraft_mix::MAX_CHANNELS`].
 #[derive(Debug, Clone, Copy, Default)]
 pub struct MeterDisplay {
-    pub level: [f32; 2],
-    pub hold: [f32; 2],
-    pub hold_age: f32,
+    pub level: [f32; soundcraft_mix::MAX_CHANNELS],
+    pub hold: [f32; soundcraft_mix::MAX_CHANNELS],
+    /// Seconds since each channel's peak hold was last set.
+    pub hold_age: [f32; soundcraft_mix::MAX_CHANNELS],
     pub clip: bool,
     pub gr: f32,
     /// [`soundcraft_mix::PluginFailures::count`] as last seen.
     pub plugin_failures: u32,
 }
 
+impl MeterDisplay {
+    /// Whether any channel still shows a level or a peak hold, so the meter keeps falling (or its
+    /// hold has yet to expire) and needs repainting.
+    pub fn is_moving(&self) -> bool {
+        self.level.iter().chain(&self.hold).any(|v| *v > 0.0001)
+    }
+}
+
 /// An in-progress mouse gesture in the Edit window.
+///
+/// `GainPoint` drags a clip gain breakpoint (`at` is its offset from the clip start); `GainLine` drags the
+/// clip gain line away from its breakpoints. In both, the level follows the pointer's vertical travel from
+/// `anchor_y`, starting at `start_db`.
 #[derive(Debug, Clone)]
 pub enum Gesture {
-    Select { track: TrackId, anchor: Samples, tracks: Vec<TrackId> },
-    MoveClips { clips: Vec<soundcraft_model::ClipId>, grab_at: Samples, delta: Samples, from_track: TrackId, to_track: TrackId },
-    TrimStart { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
-    TrimEnd { clip: soundcraft_model::ClipId, track: TrackId, to: Samples },
-    Fade { clip: soundcraft_model::ClipId, track: TrackId, fade_in: bool, to: Samples },
-    FadeCurve { clip: soundcraft_model::ClipId, fade_in: bool, curvature: f32, anchor: (f32, f32), height: f32 },
-    Scrub { last: Samples },
-    Fader { track: TrackId, start_db: f32 },
-    SendFader { track: TrackId, slot: usize },
-    ClipGain { clip: soundcraft_model::ClipId, track: TrackId, pos: f32, anchor: (f32, f32), fine: bool, fader_bottom: egui::Pos2 },
-    Pencil { track: TrackId, points: Vec<(Samples, f32)> },
-    Breakpoint { track: TrackId, param: soundcraft_model::AutoParam, at: Samples },
-    MidiClip { track: TrackId, from: Samples, to: Samples },
-    ZoomBox { start: f32 },
+    Select {
+        track: TrackId,
+        anchor: Samples,
+        tracks: Vec<TrackId>,
+    },
+    MoveClips(edit_window::ClipDrag),
+    TrimStart {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        to: Samples,
+    },
+    TrimEnd {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        to: Samples,
+    },
+    Fade {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        fade_in: bool,
+        to: Samples,
+    },
+    FadeCurve {
+        clip: soundcraft_model::ClipId,
+        fade_in: bool,
+        curvature: f32,
+        anchor: (f32, f32),
+        height: f32,
+    },
+    Scrub {
+        last: Samples,
+    },
+    Fader {
+        track: TrackId,
+        start_db: f32,
+    },
+    SendFader {
+        track: TrackId,
+        slot: usize,
+    },
+    ClipGain {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        pos: f32,
+        anchor: (f32, f32),
+        fine: bool,
+        fader_bottom: egui::Pos2,
+    },
+    Pencil {
+        track: TrackId,
+        points: Vec<(Samples, f32)>,
+    },
+    Breakpoint {
+        track: TrackId,
+        param: soundcraft_model::AutoParam,
+        at: Samples,
+    },
+    /// `slid` turns on once the pointer has moved sideways from `anchor_x`; until then the point keeps its time.
+    GainPoint {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        at: Samples,
+        start_db: f32,
+        anchor_x: f32,
+        anchor_y: f32,
+        slid: bool,
+    },
+    GainLine {
+        clip: soundcraft_model::ClipId,
+        track: TrackId,
+        start_db: f32,
+        anchor_y: f32,
+    },
+    MidiClip {
+        track: TrackId,
+        from: Samples,
+        to: Samples,
+    },
+    ZoomBox {
+        start: f32,
+    },
 }
 
 pub struct SoundApp {
@@ -282,14 +417,31 @@ pub struct SoundApp {
     recent_seen: Option<String>,
     recent_changed: bool,
     /// When the recent sessions were last checked for existence, which list, and the result.
-    recent_checked: Option<(f64, Vec<String>, Vec<bool>)>,
+    recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
     pub player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
     record_start: Samples,
+    /// How far behind `record_start` the player was hearing when the pass was punched in on the
+    /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
+    /// MIDI take starts that much earlier: MIDI is placed where it was heard.
+    record_heard_lag: Samples,
     /// Punch range to trim the take to (pre/post-roll recordings).
     punch: Option<Range>,
     recorder_failed: bool,
+    /// MIDI device input, opened on the first frame of an app that has an audio engine.
+    pub midi_inputs: Option<soundcraft_playback::midi::MidiInputs>,
+    /// When the MIDI ports were last looked for (app uptime, seconds).
+    midi_scan_at: f64,
+    /// MIDI played during the current record pass.
+    midi_take: Vec<soundcraft_playback::midi::RecordedMidi>,
+    /// Recorded MIDI events of the current pass that were dropped before they got here.
+    midi_take_lost: u64,
+    /// The MIDI input each record-enabled track had when the current pass started: the pass
+    /// records from it even if the track is switched to another device meanwhile.
+    midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
+    /// The loop the transport is playing round, when it was started with one.
+    play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
@@ -315,6 +467,7 @@ pub struct SoundApp {
     pub preset_dir: Option<std::path::PathBuf>,
     last_autosave: Option<std::time::Instant>,
     pub dialogs: dialogs::Dialogs,
+    pub aaf_import: aaf_import::ImportState,
     pub(crate) updates_rt: updates_ui::Runtime,
     pub meters: HashMap<TrackId, MeterDisplay>,
     pub main_meter: MeterDisplay,
@@ -342,6 +495,8 @@ pub struct SoundApp {
     synthetic_pointer_active: bool,
     /// Cancel that press before the next egui input pass, without a release click/drop.
     cancel_synthetic_pointer: bool,
+    /// `ui.key` requests waiting for the framework's injected input to run.
+    injected_acks: VecDeque<control::InjectedAck>,
     /// A key/text batch crossed its deadline after [`Self::raw_input_hook`] had already appended it
     /// to the pass. Do not dispatch that stale copy through shortcuts or widgets.
     cancel_synthetic_keys: bool,
@@ -380,6 +535,15 @@ pub struct SoundApp {
     sample_reads: Vec<sampler_window::SampleRead>,
     synthetic_grace: u32,
     control_rx: Option<Receiver<ControlRequest>>,
+    /// Agents in the open window through the shared agent link ([`agents::Agents`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    agents: Option<agents::Agents>,
+    /// The folders of the agent whose queued input is still being applied: what that input runs is
+    /// the agent's, and stays inside them ([`SoundApp::ui`]).
+    agent_input_roots: Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>,
+    /// A control request (an agent's, or `--control`'s) is running: it may not change who lets
+    /// agents in (`ui.agent_settings`).
+    remote_request: bool,
     /// Gestures whose reply waits for their events to be applied by a UI pass, in request order.
     gesture_acks: VecDeque<control::GestureAck>,
     pending_shots: Vec<control::PendingShot>,
@@ -411,6 +575,12 @@ pub struct SoundApp {
     theme_applied: Option<bool>,
     /// Last panel host context, used to cancel renderer-owned gestures on explicit replacement.
     pub(crate) docking_context: Option<egui::Context>,
+    /// The workspaces and panel specs the Edit and Mix docks show.
+    pub(crate) docks: docking::LiveDocks,
+    /// The framework dialogs (update check and prompt); they run once per pass after the app's own UI.
+    pub framework_dialogs: craft_ui::dialog::DialogHost,
+    /// Who SoundCraft is to the framework's components.
+    pub(crate) framework_host: std::sync::Arc<craft_host::Host>,
     /// Transport simulation when there is no player (tests, offscreen renders).
     sim: Option<(Samples, Option<Samples>, Option<Range>)>,
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
@@ -435,12 +605,16 @@ pub struct SoundApp {
     pub frame_ms: f32,
     last_frame: Option<f64>,
     last_meter_poll: f64,
+    /// When a meter take last brought new audio blocks (uptime, seconds).
+    last_meter_block: f64,
     /// Movies for the Video window and Video track (decoded in the background).
     pub video: video_track::VideoPool,
     /// The Bounce Mix in progress, rendered a slice per frame.
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    #[cfg(any(unix, windows))]
+    pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]

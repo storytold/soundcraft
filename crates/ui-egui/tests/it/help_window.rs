@@ -20,6 +20,7 @@ fn press(ctx: &egui::Context, app: &mut SoundApp, key: Key, modifiers: Modifiers
 fn rig(os: OperatingSystem) -> (egui::Context, SoundApp) {
     let ctx = egui::Context::default();
     ctx.set_os(os);
+    soundcraft_ui_egui::framework::install_headless(&ctx);
     (ctx, SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default()))
 }
 
@@ -331,14 +332,17 @@ fn every_help_page_draws_with_real_glyphs_and_fits_a_small_screen() {
     use egui_kittest::kittest::Queryable;
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_help = true;
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(760.0, 700.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(760.0, 700.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(2);
     let tabs = [Tab::Contents, Tab::Index, Tab::Search];
     for (i, page) in help::pages().into_iter().enumerate() {
@@ -460,13 +464,16 @@ fn stale_saved_help_pages_recover_to_welcome() {
 fn help_harness() -> egui_kittest::Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("help.open", json!({})).unwrap();
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1600.0, 1000.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.ctx.set_os(OperatingSystem::Nix);
     h.run_steps(4);
     h
@@ -627,14 +634,17 @@ fn help_window_labels_follow_the_interface_language() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("ui.language", json!({"language": "pt-BR"})).unwrap();
     app.ui.show_help = true;
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 760.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1000.0, 760.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(2);
     for label in ["Voltar", "Avançar", "Conteúdo", "Índice", "Boas-vindas", "Como fazer", "Temas"] {
         assert!(h.query_by_label(label).is_some(), "missing {label:?}");
@@ -681,14 +691,17 @@ fn undo_page_names_the_live_menu_item() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_help = true;
     app.ui.help.go(Page::Command("edit.undo".into()));
-    let mut h = egui_kittest::Harness::builder().with_size(egui::vec2(1000.0, 760.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(1000.0, 760.0))
+        .build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(2);
     let live = menus::live_label(h.state(), Some("edit.undo")).unwrap();
     assert!(h.query_all_by_label_contains("Can't Undo").next().is_some(), "nothing to undo yet: {live}");

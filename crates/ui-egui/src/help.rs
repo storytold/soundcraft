@@ -371,6 +371,33 @@ fn is_shortcut_of(e: &Entry, query: &str) -> bool {
     [keys.to_string(), crate::shortcuts::shortcut_label(keys, false)].iter().any(|k| k.to_lowercase().replace(' ', "") == compact)
 }
 
+/// How closely `needle`'s letters appear in order in `hay` (higher is better): 1000 less the
+/// position for a plain substring, 500 less the skipped letters for a scattered match, or `None`.
+fn subsequence_score(hay: &str, needle: &str) -> Option<i32> {
+    if needle.is_empty() {
+        return Some(0);
+    }
+    let h = hay.to_lowercase();
+    let n = needle.to_lowercase();
+    if let Some(i) = h.find(&n) {
+        return Some(1000 - i32::try_from(i).unwrap_or(999));
+    }
+    let mut it = h.chars();
+    let mut gaps = 0;
+    for c in n.chars() {
+        if !it.by_ref().any(|hc| {
+            let hit = hc == c;
+            if !hit {
+                gaps += 1;
+            }
+            hit
+        }) {
+            return None;
+        }
+    }
+    Some(500 - gaps)
+}
+
 /// `a` and `b` differ by at most one letter added, dropped, changed or swapped with its
 /// neighbour. Short words must match exactly, or "mix" would find "max".
 fn one_typo(a: &str, b: &str) -> bool {
@@ -413,7 +440,7 @@ fn search(query: &str) -> Vec<&'static Entry> {
                 2500
             } else if words.iter().all(|w| e.hay.contains(w)) {
                 1000
-            } else if let Some(s) = crate::palette::score(&e.title, &q).filter(|s| *s > 450) {
+            } else if let Some(s) = subsequence_score(&e.title, &q).filter(|s| *s > 450) {
                 s
             } else if words.iter().all(|w| title.split_whitespace().any(|t| one_typo(w, t))) {
                 // A slip of one letter ("sholo" for Solo) still finds the page.
@@ -591,7 +618,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if has_focus || hovered || active {
                 handle_history_keys(&mut app.ui.help, ctx);
             }
-            if (has_focus || had_focus || hovered || active) && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) {
+            if (has_focus || had_focus || hovered || active) && take_escape(ctx) {
                 open = false;
             }
         }
@@ -604,6 +631,14 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     app.ui.show_help = open;
     app.ui.help.typing = ctx.text_edit_focused();
+}
+
+/// Take this pass's Escape so nothing behind Help also acts on it: the key itself while a widget
+/// has the keyboard, otherwise the window's cancel, which the runtime makes of an Escape pressed
+/// while nothing has its focus.
+fn take_escape(ctx: &egui::Context) -> bool {
+    use craft_ui::runtime::keys::{Intent, with_window_intents};
+    ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape)) || with_window_intents(ctx, false, |intents| intents.take(Intent::Cancel))
 }
 
 /// Move through Help history without handing the key presses to the editor.
@@ -1357,6 +1392,14 @@ fn process_page(app: &mut SoundApp, ui: &mut Ui, process: &str) {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn subsequence_score_ranks_closer_matches_higher() {
+        assert!(super::subsequence_score("Duplicate", "dup") > super::subsequence_score("Duplicate", "dpl"));
+        assert!(super::subsequence_score("Duplicate", "dpl") > super::subsequence_score("Duplicate", "dle"));
+        assert!(super::subsequence_score("Bounce Mix", "xyz").is_none());
+        assert_eq!(super::subsequence_score("anything", ""), Some(0));
+    }
+
     use super::*;
     use std::collections::HashSet;
 

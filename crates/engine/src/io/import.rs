@@ -83,7 +83,7 @@ pub fn add_source(s: &mut Session, name: &str, mut buf: AudioBuffer, path: Optio
 }
 
 /// Register audio already at the session rate, with its peaks built, as a new source.
-fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: Option<&str>, format: FileFormat) -> SourceId {
+pub(super) fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: Option<&str>, format: FileFormat) -> SourceId {
     let id = SourceId(s.alloc());
     let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or(name).to_string();
     let stored = match path {
@@ -95,9 +95,12 @@ fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: 
         name: stem.clone(),
         path: stored,
         channels: audio.buffer.num_channels(),
-        frames: audio.frames() as u64,
+        frames: soundcraft_mix::source_frames(&audio) as u64,
         sample_rate: s.sample_rate.hz(),
         format,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: true,
     });
@@ -106,7 +109,7 @@ fn add_source_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>, path: 
 }
 
 /// A BWF time stamp (samples at the file's rate) at the session's rate, as the audio is resampled.
-fn stamp_at_rate(stamp: u64, file_rate: u32, session_rate: u32) -> u64 {
+pub(crate) fn stamp_at_rate(stamp: u64, file_rate: u32, session_rate: u32) -> u64 {
     if file_rate == 0 || file_rate == session_rate {
         return stamp;
     }
@@ -122,14 +125,37 @@ fn stamp_at_rate(stamp: u64, file_rate: u32, session_rate: u32) -> u64 {
 pub struct DecodedImport {
     pub(crate) key: PathBuf,
     pub(crate) rate: u32,
-    info: craft_audio::AudioInfo,
+    /// The file's format and its time stamp at `rate`.
+    metadata: (FileFormat, u64),
     audio: Arc<SourceAudio>,
+    /// How to link the file instead of copying its audio into the session ([`decode_link`]).
+    pub(crate) link: Option<Link>,
+}
+
+/// A file a session plays from where it is.
+#[derive(Debug, Clone)]
+pub(crate) struct Link {
+    /// Its full path.
+    path: String,
+    /// Only recordings with an embedded identity in a Media Folder can be relocated.
+    identity: Option<soundcraft_model::MediaIdentity>,
+    digest: [u8; 32],
+}
+
+impl Link {
+    /// Why a session couldn't open the file again ([`stored_path`]).
+    pub(crate) fn refusal(&self, session: Option<&str>) -> Option<String> {
+        if self.identity.is_some() {
+            return None;
+        }
+        stored_path(&self.path, Path::new(session.unwrap_or_default())).err()
+    }
 }
 
 impl DecodedImport {
     /// Frames at the session rate it was decoded for.
     pub fn frames(&self) -> usize {
-        self.audio.frames()
+        soundcraft_mix::source_frames(&self.audio)
     }
 }
 
@@ -139,7 +165,32 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
     let bytes = read_file(path)?;
     let name = Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("Audio");
     let (info, audio) = decode_import_bytes(name, &bytes, rate)?;
-    Ok(DecodedImport { key: file_key(Path::new(path)), rate, info, audio })
+    Ok(DecodedImport { key: file_key(Path::new(path)), rate, metadata: metadata(&info, rate), audio, link: None })
+}
+
+/// [`decode_import`], for a file the session is to play from where it is. One in a Media Folder
+/// with an identity is found again by it.
+#[cfg(any(unix, windows))]
+pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) -> Result<DecodedImport> {
+    let full = std::path::absolute(path).map_err(|err| EngineError::Io(format!("{path}: {err}")))?;
+    let stored = full.to_str().ok_or_else(|| EngineError::Io(format!("{path}: its name isn't valid Unicode")))?.to_owned();
+    crate::file_access::check_read(&full).map_err(EngineError::Io)?;
+    if stored_path(&stored, &full).as_deref() != Ok(full.as_path()) {
+        return Err(EngineError::Io(format!("{path}: the session cannot preserve this linked path")));
+    }
+    let identity = super::managed::identify(&full, folders);
+    let loaded = super::managed::load(&full, identity.as_ref(), None, rate, false)?;
+    Ok(DecodedImport {
+        key: file_key(&full),
+        rate,
+        metadata: loaded.metadata,
+        audio: loaded.audio,
+        link: Some(Link { path: stored, identity, digest: loaded.digest }),
+    })
+}
+
+pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat, u64) {
+    (FileFormat::of(info), info.bwf.as_ref().map_or(0, |b| stamp_at_rate(b.time_reference, info.sample_rate, rate)))
 }
 
 fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_audio::AudioInfo, Arc<SourceAudio>)> {
@@ -155,37 +206,55 @@ fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_aud
 /// Decode and place an audio file. With no target track, a new track of matching width is made.
 pub fn import_audio_bytes(e: &mut Engine, name: &str, bytes: &[u8], path: Option<&str>, target: Option<TrackId>, at: Samples) -> Result<Value> {
     let (info, audio) = decode_import_bytes(name, bytes, e.session().sample_rate.hz())?;
-    place_import(e, name, &info, audio, path, target, at)
+    let metadata = metadata(&info, e.session().sample_rate.hz());
+    place_import(e, name, metadata, audio, path, target, at)
 }
 
 /// Place audio from [`decode_import`] (made for this session's rate) as `import_audio_bytes` does.
 pub(crate) fn place_decoded(e: &mut Engine, name: &str, d: DecodedImport, path: Option<&str>, target: Option<TrackId>, at: Samples) -> Result<Value> {
-    place_import(e, name, &d.info, d.audio, path, target, at)
+    let Some(link) = d.link else {
+        return place_import(e, name, d.metadata, d.audio, path, target, at);
+    };
+    let placed = place_import(e, name, d.metadata, d.audio, Some(&link.path), target, at)?;
+    if let Some(src) = e.session_mut().sources.last_mut() {
+        src.unsaved = false;
+        src.reference.external = true;
+        src.reference.location = Some(Ok(PathBuf::from(&link.path)));
+        src.media_identity = link.identity;
+        src.reference.digest = Some(link.digest);
+    }
+    Ok(placed)
 }
 
 fn place_import(
     e: &mut Engine,
     name: &str,
-    info: &craft_audio::AudioInfo,
+    metadata: (FileFormat, u64),
     audio: Arc<SourceAudio>,
     path: Option<&str>,
     target: Option<TrackId>,
     at: Samples,
 ) -> Result<Value> {
     let channels = audio.buffer.channels.len();
-    let file_rate = info.sample_rate;
     let s = e.session_mut();
-    let session_rate = s.sample_rate.hz();
-    let src = add_source_audio(s, name, audio, path, FileFormat::of(info));
-    if let (Some(bwf), Some(sx)) = (info.bwf.as_ref(), s.sources.last_mut()) {
-        sx.time_reference = stamp_at_rate(bwf.time_reference, file_rate, session_rate);
+    // An explicit non-audio target cannot play the clip: refuse it before registering
+    // the source, like `clip.place_source` does.
+    if let Some(t) = target
+        && !s.track(t).is_some_and(|tr| tr.kind == TrackKind::Audio)
+    {
+        return Err(EngineError::BadParams("file.import_audio".into(), "audio files go on audio tracks".into()));
+    }
+    let src = add_source_audio(s, name, audio, path, metadata.0);
+    if let Some(sx) = s.sources.last_mut() {
+        sx.time_reference = metadata.1;
     }
     let frames = s.source(src).map_or(0, |x| i64::try_from(x.frames).unwrap_or(0));
     let track = match target {
         Some(t) => t,
         None => {
             let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or("Audio").to_string();
-            s.add_track(TrackKind::Audio, ChannelFormat::for_channels(channels), Some(&stem))
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::for_channels(channels), Some(&stem));
+            crate::no_input::assign_first_input(s, t)
         }
     };
     let cid = s.new_clip_id();
