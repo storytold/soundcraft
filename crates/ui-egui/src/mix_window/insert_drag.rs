@@ -102,9 +102,8 @@ pub(super) fn follow(app: &mut SoundApp, src: (TrackId, usize), dst: (TrackId, u
     let kept = app.plugin_window_role(src) == Some(crate::plugin_windows::Role::Kept);
     let editor = app.player.as_ref().is_some_and(|p| p.editor_open(src.0, src.1));
     if app.close_plugin_window(src) {
-        app.pending_open = Some(dst);
-        app.pending_open_kept = kept;
+        app.defer_open(dst, true, kept);
     } else if editor {
-        app.pending_editor = Some(dst);
+        app.defer_open(dst, false, false);
     }
 }
