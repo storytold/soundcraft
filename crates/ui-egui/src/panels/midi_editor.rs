@@ -22,6 +22,9 @@ pub struct MidiEditorState {
     pub band: Option<egui::Pos2>,
     /// The velocity-lane drag in progress.
     pub vel_drag: Option<VelocityDrag>,
+    /// Shift was held when the button went down on the velocity lane. A drag only starts once
+    /// the pointer has moved, so it reads this rather than the keys held by then.
+    pub vel_press_add: bool,
 }
 
 /// A velocity-lane drag: the selected notes it changes and their velocities when it began. The
@@ -139,6 +142,11 @@ pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
     // if its exact value identifies a single note in both snapshots.
     app.midi.drag = None;
     app.midi.band = None;
+    // The velocity drag ends but stays until the button comes up, so the held press cannot
+    // start a new one on notes the selection no longer holds.
+    if let Some(drag) = app.midi.vel_drag.as_mut() {
+        drag.end();
+    }
     if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
         app.midi.selected.clear();
         return;
@@ -723,6 +731,9 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
         ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
+    if ui.input(|i| i.pointer.primary_pressed() && i.pointer.press_origin().is_some_and(|p| vel.contains(p))) {
+        app.midi.vel_press_add = ui.input(|i| i.modifiers.shift);
+    }
     let held = vresp.dragged();
     let released = vresp.drag_stopped() || vresp.clicked();
     if !(held || released) {
@@ -731,7 +742,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     }
     let Some(at) = vresp.interact_pointer_pos() else { return };
     let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
-    let add = ui.input(|i| i.modifiers.shift);
+    let add = app.midi.vel_press_add;
     let ptr = LanePointer { held, released, press, at, add };
     velocity_lane_input(app, cid, |t| g.x_of(t), vel, ptr);
 }

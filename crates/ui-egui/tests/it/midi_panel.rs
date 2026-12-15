@@ -263,3 +263,43 @@ fn a_clip_switch_in_the_velocity_click_frame_edits_neither_clip() {
     assert_eq!([notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity], before, "a click that lands after the switch edits neither clip");
     assert!(h.state().midi.selected.is_empty(), "the old clip's selection does not carry over");
 }
+
+#[test]
+fn an_undo_that_changes_the_notes_ends_the_velocity_drag() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().run("midi.note_edit", json!({"clip": clip.0, "index": 2, "start_ticks": 600})).unwrap();
+    h.step();
+    let grabbed = notes(h.state(), clip)[1];
+    let st = &mut h.state_mut().midi;
+    st.selected = vec![1];
+    st.vel_drag = Some(midi_editor::VelocityDrag { targets: vec![1], start: vec![grabbed.velocity], press_y: 0.0, notes: 3, expect: vec![grabbed] });
+    // The control channel undoes an edit to another note while the button is held.
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert!(h.state().midi.vel_drag.as_ref().is_some_and(|d| d.targets.is_empty()), "the drag ends but stays until the button comes up");
+}
+
+#[test]
+fn shift_at_the_velocity_press_adds_the_stem_even_if_released_before_the_drag() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    // The second note's stem (start 300) in the velocity lane along the panel's bottom edge.
+    let x = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0;
+    let press = pos2(x, rect.bottom() - 20.0);
+    let shift = Modifiers::SHIFT;
+    h.event(Event::ModifiersChanged(shift));
+    h.event(Event::PointerMoved(press));
+    h.event(Event::PointerButton { pos: press, button: PointerButton::Primary, pressed: true, modifiers: shift });
+    h.step();
+    // Shift comes up before the pointer moves far enough to start the drag.
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    for dy in [10.0, 20.0] {
+        h.event(Event::PointerMoved(press - vec2(0.0, dy)));
+        h.step();
+    }
+    assert_eq!(selected_notes(h.state(), clip), [(58, 0), (62, 300)], "the pressed stem joined the selection");
+    h.event(button(press - vec2(0.0, 20.0), false));
+    h.step();
+}
