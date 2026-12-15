@@ -221,7 +221,7 @@ fn edges(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor) {
     let rr = Rect::from_min_size(pos2(g.left() + 4.0, g.center().y - h * 0.5), vec2(42.0, h));
     let label = format!("\u{00B1}{}", st.range);
     let name = format!("{label}, {}", tr("gain range"));
-    let resp = button(ui, rr, &c, Btn::new(&label).name(&name));
+    let resp = button(ui, rr, &c, Btn::new(&label).name(&name).key("range"));
     egui::Popup::menu(&resp).show(|ui| {
         for r in RANGES {
             if ui.add(egui::Button::selectable(st.range == r, format!("\u{00B1}{r} dB"))).clicked() {
@@ -411,9 +411,12 @@ fn node(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV) {
 /// turn its Q, Delete or Backspace removes it, D makes it dynamic, S sweeps it, Escape clears the
 /// selection. Each press is an undo step of its own.
 fn node_keys(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: &BandV, resp: &Response) {
-    // The arrows stay with the node instead of moving the focus.
-    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false }));
+    // The arrows stay with the node instead of moving the focus, and so does Escape until it has
+    // cleared the selection below.
+    ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: true }));
     let slot = b.slot;
+    // Each press steps from where the one before left the band, not from the frame's start.
+    let (mut freq, mut gain, mut q) = (b.freq, b.gain, b.q);
     let events = ui.input(|i| i.events.clone());
     for e in events {
         let egui::Event::Key { key, pressed: true, modifiers: m, .. } = e else { continue };
@@ -425,16 +428,16 @@ fn node_keys(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: &Band
         match key {
             Key::ArrowLeft | Key::ArrowRight => {
                 let k = if key == Key::ArrowRight { octaves } else { -octaves };
-                let f = (b.freq * 2f64.powf(k)).clamp(FREQ_MIN, BAND_FREQ_MAX);
-                params(app, cx, &[(bp(slot, cq::F_FREQ), f as f32)]);
+                freq = (freq * 2f64.powf(k)).clamp(FREQ_MIN, BAND_FREQ_MAX);
+                params(app, cx, &[(bp(slot, cq::F_FREQ), freq as f32)]);
             }
             Key::ArrowUp | Key::ArrowDown if b.has_gain() => {
-                let g = (b.gain + if key == Key::ArrowUp { db } else { -db }).clamp(-30.0, 30.0);
-                params(app, cx, &[(bp(slot, cq::F_GAIN), g as f32)]);
+                gain = (gain + if key == Key::ArrowUp { db } else { -db }).clamp(-30.0, 30.0);
+                params(app, cx, &[(bp(slot, cq::F_GAIN), gain as f32)]);
             }
             Key::PageUp | Key::PageDown => {
-                let qv = (b.q * Q_STEP.powf(if key == Key::PageUp { 1.0 } else { -1.0 })).clamp(0.025, 40.0);
-                params(app, cx, &[(bp(slot, cq::F_Q), qv as f32)]);
+                q = (q * Q_STEP.powf(if key == Key::PageUp { 1.0 } else { -1.0 })).clamp(0.025, 40.0);
+                params(app, cx, &[(bp(slot, cq::F_Q), q as f32)]);
             }
             Key::Delete | Key::Backspace => {
                 remove_band(app, cx, st, slot);

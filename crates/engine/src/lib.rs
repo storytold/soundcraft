@@ -235,8 +235,9 @@ pub struct Engine {
     auditions: Vec<audition::Held>,
     auditions_rev: u64,
     next_audition: u64,
-    /// How many times Undo or Redo has moved through history.
-    history_moves: u64,
+    /// How many times Undo, Redo, a new session or a command other than an in-place parameter or
+    /// bypass edit has changed the inserts (see [`Engine::inserts_retaken`]).
+    inserts_retaken: u64,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
@@ -285,7 +286,7 @@ impl Engine {
             auditions: Vec::new(),
             auditions_rev: 0,
             next_audition: 0,
-            history_moves: 0,
+            inserts_retaken: 0,
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
@@ -353,6 +354,7 @@ impl Engine {
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
         self.clear_auditions();
+        self.inserts_retaken += 1;
         self.undo.clear();
         self.redo.clear();
         self.last_selection = None;
@@ -412,7 +414,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
         self.follow_auditions(&cur, false);
-        self.history_moves += 1;
+        self.inserts_retaken += 1;
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -426,7 +428,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_runtime_track_states(&cur);
         self.follow_auditions(&cur, false);
-        self.history_moves += 1;
+        self.inserts_retaken += 1;
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -527,7 +529,11 @@ impl Engine {
                 if !Arc::ptr_eq(&before, &self.doc) {
                     // Only these edit an insert where it stands; anything else that changed the
                     // auditioned slot may have replaced it.
-                    self.follow_auditions(&before, matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass"));
+                    let in_place = matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass");
+                    self.follow_auditions(&before, in_place);
+                    if !in_place && inserts_differ(&before, &self.doc) {
+                        self.inserts_retaken += 1;
+                    }
                 }
                 cmd::remember_selection(self, &before);
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
@@ -601,10 +607,12 @@ impl Engine {
         self.merge_key = None;
     }
 
-    /// How many times Undo or Redo has moved through history, so a view can tell a value it set
-    /// was taken back.
-    pub fn history_moves(&self) -> u64 {
-        self.history_moves
+    /// Bumps when Undo or Redo moves through history, a session is opened, or a command other than
+    /// `mix.insert_param`, `mix.insert_params` or `mix.insert_bypass` changes any insert (adds,
+    /// replaces, moves or removes one). A view can then tell a value it set was taken back, or that
+    /// the insert it was working on may not be the same one any more.
+    pub fn inserts_retaken(&self) -> u64 {
+        self.inserts_retaken
     }
 
     /// Append a journaled command, clamping its params to [`MAX_JOURNAL_ENTRY_BYTES`] and the
@@ -640,6 +648,11 @@ impl Engine {
             s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).map(|t| t.id).collect()
         }
     }
+}
+
+/// Some track's inserts differ between `a` and `b`, or the tracks themselves do.
+fn inserts_differ(a: &Session, b: &Session) -> bool {
+    a.tracks.len() != b.tracks.len() || a.tracks.iter().zip(&b.tracks).any(|(x, y)| x.id != y.id || x.mixer.inserts != y.mixer.inserts)
 }
 
 fn install_panic_hook() {

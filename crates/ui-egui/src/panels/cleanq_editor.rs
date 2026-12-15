@@ -1,5 +1,6 @@
 //! CleanQ's full editor: the top bar, the graph with a curve and a node per band, and the selected
-//! band's card. Ported from s0lidr0ck/FreeDAWm at fbe3471209190351360b78ef2699a1e3f082893a.
+//! band's card. Author @s0lidr0ck: their own editor for their own EQ, brought here from their
+//! repository (s0lidr0ck/FreeDAWm at fbe3471209190351360b78ef2699a1e3f082893a), Apache-2.0 OR MIT.
 //!
 //! Every change goes through `mix.insert_params` (the engine's bypass through `mix.insert_bypass`),
 //! the commands the parameter list, the control channel, the CLI and agents use, so each one is an
@@ -27,7 +28,7 @@ use crate::localization::text as tr;
 use crate::theme::{CleanQColours, Tokens, bold, regular};
 use widgets::{Btn, button};
 
-/// The editor's size: the original's width, and the height the window's parameter list used to take
+/// The editor's size: the FreeDAWm version's width, and the height the window's parameter list used to take
 /// given to the graph.
 pub(super) const SIZE: Vec2 = vec2(1010.0, 660.0);
 
@@ -217,7 +218,7 @@ struct Editor {
     wheel_run: u64,
     /// Wheel movement short of a whole notch (a trackpad scrolls in small steps).
     wheel_rest: f32,
-    /// The engine's history moves as of last frame (see `Engine::history_moves`).
+    /// The engine's count of inserts retaken as of last frame (see `Engine::inserts_retaken`).
     moves: u64,
     curves: Vec<BandCurve>,
     total: Vec<f32>,
@@ -315,10 +316,13 @@ impl Cx<'_> {
 /// Sets the parameters in `list` that change, as one undo step, or joined to the gesture `merge`.
 fn send(app: &mut SoundApp, cx: &Cx, list: &[(&str, f32)], merge: Option<&str>) {
     let mut set = Map::new();
+    // Against the insert as it is now: an earlier command this frame may have changed it.
+    let session = app.engine.session();
+    let now = session.track(cx.tid).and_then(|t| t.mixer.inserts.get(cx.slot)?.as_ref()).unwrap_or(cx.ins);
     for (id, v) in list {
         let Some(p) = cq::CLEANQ_INFO.param(id) else { continue };
         let v = p.clamp(*v);
-        if (pv(cx.ins, id) - v).abs() > 1e-6 {
+        if (pv(now, id) - v).abs() > 1e-6 {
             set.insert((*id).to_string(), json!(v));
         }
     }
@@ -451,8 +455,8 @@ fn toggle_sweep(app: &mut SoundApp, cx: &Cx, st: &mut Editor, slot: usize) {
     if !b.has_gain() {
         return;
     }
-    // The sweep's own step is not a move through history.
-    st.moves = app.engine.history_moves();
+    // The sweep's own step retakes nothing.
+    st.moves = app.engine.inserts_retaken();
     let Some(sw) = st.sweeps.get_mut(slot) else { return };
     if sw.active {
         sw.active = false;
@@ -488,8 +492,9 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     }
     // A sweep lasts while its boost stays parked and its band soloed. A hand edit of the gain or Q
     // ends it and puts the solo back, folded into that edit's gesture when one is open; Undo or
-    // Redo that ends it has put the solo where history had it.
-    let moves = app.engine.history_moves();
+    // Redo that ends it has put the solo where history had it, and an insert replaced, moved or
+    // reopened is not the one the sweep was on, so its solo stays as it is.
+    let moves = app.engine.inserts_retaken();
     let moved = moves != st.moves;
     st.moves = moves;
     let solo = pv(cx.ins, "solo");
@@ -649,7 +654,7 @@ fn ab_buttons(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, ab: Rec
     let c = cx.c;
     let label = if st.on_b { "B" } else { "A" };
     let name = format!("{label}, {}", tr("switch between A and B"));
-    if button(ui, ab, &c, Btn::new(label).on(true).edge(widgets::Edge::Left).name(&name)).clicked() {
+    if button(ui, ab, &c, Btn::new(label).on(true).edge(widgets::Edge::Left).name(&name).key("ab")).clicked() {
         let current = snapshot(cx.ins);
         if let Some(other) = st.ab_other.take() {
             params(app, cx, &other);
@@ -658,7 +663,7 @@ fn ab_buttons(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, ab: Rec
         st.on_b = !st.on_b;
     }
     let copy_name = if st.on_b { tr("B to A, copy to the other slot") } else { tr("A to B, copy to the other slot") };
-    let resp = button(ui, abr, &c, Btn::new("").edge(widgets::Edge::Right).name(copy_name));
+    let resp = button(ui, abr, &c, Btn::new("").edge(widgets::Edge::Right).name(copy_name).key("ab-copy"));
     let ink = widgets::ink(&c, &resp, false);
     let ctr = abr.center();
     let p = ui.painter();
@@ -729,5 +734,13 @@ fn overlays(ui: &Ui, cx: &Cx, st: &Editor, ed: Rect) {
         fg.rect_filled(b, CornerRadius::same(4), al(c.card, 0.95));
         fg.rect_stroke(b, CornerRadius::same(4), Stroke::new(1.0, c.border), StrokeKind::Inside);
         fg.galley(b.min + vec2(8.0, 4.0), g, c.text_bright);
+        // Focus stays where it was, so the message is also said: a polite live region.
+        let id = ui.interact(b, ui.scope_id().with("cleanq-message"), Sense::hover()).id;
+        let said = m.clone();
+        let _ = ui.ctx().accesskit_node_builder(id, |node| {
+            node.set_role(egui::accesskit::Role::Status);
+            node.set_live(egui::accesskit::Live::Polite);
+            node.set_label(said);
+        });
     }
 }

@@ -277,14 +277,15 @@ impl CleanQColours {
         field: Self::hex(0x0E1115),
         card: Self::hex(0x14181D),
         card_edge: Self::hex(0x2F3842),
-        border: Self::hex(0x2A313A),
-        border_hover: Self::hex(0x3B4652),
+        // Control edges at 3:1 on the field and the surfaces around it.
+        border: Self::hex(0x657383),
+        border_hover: Self::hex(0x8A98A8),
         accent: Self::hex(0x5ED1FF),
         on_accent: Self::hex(0x08121A),
         warn: Self::hex(0xFFD166),
         text_bright: Self::hex(0xEEF1F4),
         text_dim: Self::hex(0x8FA1B3),
-        // Lighter than the original's faint grey, for 4.5:1 on the ground.
+        // Lighter than the FreeDAWm version's faint grey, for 4.5:1 on the ground.
         text_faint: Self::hex(0x8893A0),
         danger: Self::hex(0xFFB4B4),
         graph: [Self::hex(0x1A2530), Self::hex(0x12161B), Self::hex(0x0D1013)],
@@ -311,8 +312,8 @@ impl CleanQColours {
         field: Self::hex(0xFFFFFF),
         card: Self::hex(0xFBFCFD),
         card_edge: Self::hex(0x9AA6B2),
-        border: Self::hex(0x9AA6B2),
-        border_hover: Self::hex(0x6C7886),
+        border: Self::hex(0x6F7B88),
+        border_hover: Self::hex(0x4E5966),
         accent: Self::hex(0x006D99),
         on_accent: Self::hex(0xFFFFFF),
         warn: Self::hex(0x9A5B00),
@@ -806,9 +807,8 @@ mod tests {
         }
     }
 
-    #[test]
-    fn each_edit_mode_has_its_own_readable_active_colour() {
-        // WCAG relative luminance and contrast ratio.
+    /// WCAG contrast ratio between two colours.
+    fn contrast(a: Color32, b: Color32) -> f64 {
         fn lum(c: Color32) -> f64 {
             let lin = |v: u8| {
                 let v = f64::from(v) / 255.0;
@@ -816,10 +816,24 @@ mod tests {
             };
             0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
         }
-        fn contrast(a: Color32, b: Color32) -> f64 {
-            let (a, b) = (lum(a), lum(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn cleanq_control_edges_stand_out_in_both_palettes() {
+        for (name, c) in [("dark", CleanQColours::DARK), ("light", CleanQColours::LIGHT)] {
+            for (what, ground) in [("field", c.field), ("card", c.card), ("panel", c.panel), ("ground", c.ground)] {
+                for (edge, colour) in [("edge", c.border), ("hovered edge", c.border_hover)] {
+                    let ratio = contrast(colour, ground);
+                    assert!(ratio >= 3.0, "{name}: a control's {edge} on the {what} is {ratio:.2}:1, below 3:1");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn each_edit_mode_has_its_own_readable_active_colour() {
         let modes = [EditMode::Shuffle, EditMode::Spot, EditMode::Slip, EditMode::Grid, EditMode::GridRelative];
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             for (i, a) in modes.into_iter().enumerate() {

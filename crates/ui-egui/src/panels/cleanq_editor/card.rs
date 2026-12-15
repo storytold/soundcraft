@@ -238,7 +238,7 @@ fn body(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV, inn
         match it {
             0 => {
                 let label = if b.active() { tr("On") } else { tr("Off") };
-                if button(ui, r, &c, Btn::new(label).on(b.active()).name(&format!("{label}, {}", tr("band on")))).clicked() {
+                if button(ui, r, &c, Btn::new(label).on(b.active()).name(&format!("{label}, {}", tr("band on"))).key("band-on")).clicked() {
                     params(app, cx, &[(bp(slot, cq::F_ON), if b.active() { q::ON_BYPASSED as f32 } else { q::ON_ACTIVE as f32 })]);
                 }
             }
@@ -249,7 +249,7 @@ fn body(app: &mut SoundApp, ui: &mut Ui, cx: &Cx, st: &mut Editor, b: BandV, inn
             }
             2 => {
                 let label = if sweeping { tr("Cut it") } else { tr("Sweep") };
-                if button(ui, r, &c, Btn::new(label).on(sweeping)).clicked() {
+                if button(ui, r, &c, Btn::new(label).on(sweeping).key("sweep")).clicked() {
                     toggle_sweep(app, cx, st, slot);
                 }
             }

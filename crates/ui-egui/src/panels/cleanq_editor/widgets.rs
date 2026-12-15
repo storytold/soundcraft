@@ -18,6 +18,9 @@ pub(super) struct Btn<'a> {
     label: &'a str,
     /// Its spoken name, when the label alone does not say what it does (it starts with the label).
     name: Option<&'a str>,
+    /// What tells it from the editor's other buttons when its name changes as it is pressed (On
+    /// and Off), so it keeps the focus.
+    key: Option<&'static str>,
     /// Lit: a switch that is on. `None` for a plain button.
     on: Option<bool>,
     warn: bool,
@@ -26,7 +29,7 @@ pub(super) struct Btn<'a> {
 
 impl<'a> Btn<'a> {
     pub(super) fn new(label: &'a str) -> Self {
-        Self { label, name: None, on: None, warn: false, edge: Edge::Alone }
+        Self { label, name: None, key: None, on: None, warn: false, edge: Edge::Alone }
     }
     pub(super) fn on(mut self, on: bool) -> Self {
         self.on = Some(on);
@@ -43,6 +46,10 @@ impl<'a> Btn<'a> {
     }
     pub(super) fn name(mut self, name: &'a str) -> Self {
         self.name = Some(name);
+        self
+    }
+    pub(super) fn key(mut self, key: &'static str) -> Self {
+        self.key = Some(key);
         self
     }
 }
@@ -79,10 +86,10 @@ pub(super) fn focus_ring(ui: &Ui, r: Rect, c: &CleanQColours, resp: &Response) {
     }
 }
 
-/// A button in `r`. Its id comes from its name, so each name is used once per editor.
+/// A button in `r`. Its id comes from its key, else its name, so each is used once per editor.
 pub(super) fn button(ui: &mut Ui, r: Rect, c: &CleanQColours, b: Btn) -> Response {
     let name = b.name.unwrap_or(b.label);
-    let resp = ui.interact(r, ui.scope_id().with(("cleanq-btn", name)), Sense::click());
+    let resp = ui.interact(r, ui.scope_id().with(("cleanq-btn", b.key.unwrap_or(name))), Sense::click());
     let on = b.on.unwrap_or(false);
     resp.widget_info(|| match b.on {
         Some(on) => WidgetInfo::selected(Role::Button, true, on, name),
@@ -121,6 +128,10 @@ pub(super) struct SliderOut {
 /// the arrow keys (Shift for fine steps). `text` is the value as read out.
 pub(super) fn h_slider(ui: &mut Ui, r: Rect, c: &CleanQColours, name: &str, value: f32, default: f32, text: &str) -> SliderOut {
     let resp = ui.interact(r, ui.scope_id().with(("cleanq-slider", name)), Sense::click_and_drag());
+    if resp.has_focus() {
+        // The left and right arrows step the slider instead of moving the focus.
+        ui.memory_mut(|m| m.set_focus_lock_filter(resp.id, egui::EventFilter { horizontal_arrows: true, ..Default::default() }));
+    }
     resp.widget_info(|| {
         let mut info = WidgetInfo::slider(true, f64::from(value), name);
         info.current_text_value = Some(text.to_string());

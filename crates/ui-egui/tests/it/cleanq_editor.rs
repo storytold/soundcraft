@@ -218,6 +218,40 @@ fn the_keys_edit_the_focused_band() {
     assert_eq!(params(&h, track)["b01_on"], 0.0);
 }
 
+/// Presses that arrive in one frame (a key held down repeating) each count, from where the one
+/// before left the band.
+#[test]
+fn keys_in_one_frame_each_take_their_step() {
+    let (mut h, track) = harness();
+    h.get_by_role_and_label(Role::Slider, "Band 1").focus();
+    h.run_steps(2);
+    let press = |h: &mut Harness<'_, SoundApp>, keys: &[Key]| {
+        // Straight into the next frame's input: queued events would get a frame each.
+        for (n, k) in keys.iter().enumerate() {
+            h.input_mut().events.push(Event::Key { key: *k, physical_key: None, pressed: true, repeat: n > 0, modifiers: Modifiers::NONE });
+        }
+        h.run_steps(2);
+    };
+    let before = params(&h, track)["b01_freq"];
+    press(&mut h, &[Key::ArrowRight]);
+    let one = params(&h, track)["b01_freq"];
+    press(&mut h, &[Key::ArrowRight, Key::ArrowRight]);
+    let three = params(&h, track)["b01_freq"];
+    assert!((three / one - (one / before).powi(2)).abs() < 1e-3, "two presses, two steps: {before} {one} {three}");
+    press(&mut h, &[Key::ArrowRight, Key::ArrowLeft]);
+    assert!((params(&h, track)["b01_freq"] - three).abs() < 1e-2, "there and back again ends where it began");
+}
+
+#[test]
+fn escape_on_a_node_closes_its_card() {
+    let (mut h, _) = harness();
+    h.get_by_role_and_label(Role::Slider, "Band 1").focus();
+    h.run_steps(2);
+    assert!(h.query_by_label("Close the band card").is_some(), "focusing the node selects its band");
+    key(&mut h, Key::Escape);
+    assert!(h.query_by_label("Close the band card").is_none(), "Escape clears the selection");
+}
+
 #[test]
 fn sweep_boosts_and_solos_then_cuts() {
     let (mut h, track) = harness();
@@ -641,6 +675,69 @@ fn editing_a_parked_sweep_by_hand_ends_it() {
     h.get_by_label("Sweep").click();
     h.run_steps(3);
     assert_eq!(params(&h, track)["b01_gain"], 12.0, "a new sweep, not the cut over the edit");
+}
+
+/// A new insert in the slot is not the one the sweep was on: the sweep ends, and the solo the old
+/// insert had is not written over the new one's.
+#[test]
+fn replacing_the_insert_ends_a_sweep_without_touching_the_new_one() {
+    let (mut h, track) = harness();
+    h.state_mut()
+        .engine
+        .execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b03_on": 2.0, "b03_freq": 3000.0, "solo": 3.0}}))
+        .unwrap();
+    h.run_steps(1);
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["solo"], 1.0, "the sweep solos band 1");
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert", &json!({"track": track.0, "slot": SLOT, "plugin": "cleanq", "params": {"b01_on": 2.0, "b03_on": 2.0, "solo": 1.0}}))
+        .unwrap();
+    let n = steps(&h);
+    h.run_steps(3);
+    assert!(h.query_by_label("Cut it").is_none(), "the sweep ended");
+    assert_eq!(params(&h, track)["solo"], 1.0, "the new insert keeps its own solo");
+    assert_eq!(steps(&h), n, "and gets no step it didn't ask for");
+}
+
+/// A button whose label changes when pressed keeps the focus, so the key presses it back.
+#[test]
+fn a_button_that_changes_its_label_keeps_the_focus() {
+    let (mut h, track) = harness();
+    let at = node(&h, 1).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("On, band on").focus();
+    h.run_steps(2);
+    key(&mut h, Key::Enter);
+    assert_eq!(params(&h, track)["b01_on"], 1.0, "the band off");
+    assert!(h.get_by_label("Off, band on").is_focused(), "the focus stays on the button");
+    key(&mut h, Key::Enter);
+    assert_eq!(params(&h, track)["b01_on"], 2.0, "and on again by the same key");
+}
+
+/// The arrows stay with the focused OUT slider: each press is a step of it.
+#[test]
+fn the_out_slider_keeps_its_arrows() {
+    let (mut h, track) = harness();
+    h.get_by_role_and_label(Role::Slider, "OUT").focus();
+    h.run_steps(2);
+    for _ in 0..3 {
+        key(&mut h, Key::ArrowRight);
+    }
+    assert!(h.get_by_role_and_label(Role::Slider, "OUT").is_focused(), "the focus stays on OUT");
+    assert!(params(&h, track)["output_gain"] > 1.4, "three steps up: {}", params(&h, track)["output_gain"]);
+}
+
+/// A message shown away from focus is said too: a polite live region with its text.
+#[test]
+fn the_editors_messages_are_announced() {
+    let (mut h, _) = harness();
+    h.get_by_label("A to B, copy to the other slot").click();
+    h.run_steps(2);
+    let node = h.get_by_role_and_label(Role::Status, "A copied to the other slot");
+    assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&node).live(), egui::accesskit::Live::Polite);
 }
 
 #[test]
