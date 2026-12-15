@@ -110,7 +110,17 @@ pub fn tool_definitions() -> Vec<Value> {
             "bounce_mix",
             "Bounce Mix",
             "Render the mix to an audio file. Returns peak dBFS and integrated LUFS.",
-            json!({"path": {"type": "string"}, "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS}, "bit_depth": {"type": "string"}, "start": {}, "end": {}, "normalize": {"type": "boolean"}}),
+            json!({
+                "path": {"type": "string"},
+                "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS},
+                "bit_depth": {"type": "string"},
+                "start": {},
+                "end": {},
+                "normalize": {"type": "boolean"},
+                "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
+                "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
+                "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
+            }),
             &["path"],
             Effect::Files,
         ),
@@ -350,6 +360,26 @@ mod tests {
                 assert_eq!(t["annotations"]["openWorldHint"], true, "{name} openWorldHint");
             }
         }
+    }
+
+    #[test]
+    fn tools_list_advertises_optional_bounce_mix_options() {
+        let text = reply(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let response: Value = serde_json::from_str(text.trim()).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let bounce = tools.iter().find(|tool| tool["name"] == "bounce_mix").unwrap();
+        let schema = &bounce["inputSchema"];
+        let properties = &schema["properties"];
+
+        assert_eq!(schema["required"], json!(["path"]));
+        assert_eq!(properties["source"]["type"], "string");
+        let source_description = properties["source"]["description"].as_str().unwrap();
+        assert!(source_description.contains("Omit for the main mix"));
+        assert!(source_description.contains("reserved \"main\" alias"));
+        assert!(source_description.contains("case-insensitive"));
+        assert!(source_description.contains("even if a bus has that name"));
+        assert_eq!(properties["dither"]["type"], "boolean");
+        assert_eq!(properties["fold_down"]["type"], "string");
     }
 
     #[test]
