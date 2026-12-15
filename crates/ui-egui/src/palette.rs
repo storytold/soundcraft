@@ -1,130 +1,111 @@
-//! Search: a command palette over every engine and UI command (Window › Search, Cmd+Ctrl+S).
+//! Search: the shared command palette (craft-ui's `CommandPalette`) over every engine and UI command
+//! (Window › Search, Cmd+Ctrl+S).
 
 use crate::SoundApp;
-use crate::theme::{Tokens, mono};
-use egui::{Align2, Key, vec2};
+use crate::localization::Language;
+use craft_keymap::scope::Scope;
+use craft_keymap::{Binding, CommandDef, CommandRef, Dispatch};
+use craft_ui::contract::Bind;
+use craft_ui::menu::search::{HelpEntry, SearchIndex, SearchWords, Synonyms};
+use craft_ui::patterns::panels::CommandPalette;
+use craft_ui::runtime::commands::AppCatalog;
+use craft_ui::runtime::env::Env;
+use std::sync::OnceLock;
 
-#[derive(Debug, Clone, Default)]
+/// What the palette keeps between passes: the entries and their index in the language they were built in, and the
+/// commands run from it, newest first.
+#[derive(Default)]
 pub struct PaletteState {
-    pub query: String,
-    pub selected: usize,
+    built: Option<(Language, Vec<HelpEntry>, SearchIndex)>,
+    recents: Vec<CommandRef>,
 }
 
-struct Entry {
-    id: String,
-    label: String,
-    path: String,
-    shortcut: String,
+/// One command the palette lists, in English as the registry has it.
+struct Command {
+    id: &'static str,
+    label: &'static str,
+    path: Vec<&'static str>,
+    shortcut: Option<&'static str>,
 }
 
-fn entries() -> Vec<Entry> {
-    let mut v: Vec<Entry> = soundcraft_engine::command_specs()
-        .iter()
-        .map(|c| Entry {
-            id: c.id.to_string(), label: c.label.to_string(), path: c.menu.join(" › "), shortcut: c.shortcut.unwrap_or("").to_string()
+/// The engine commands, then the UI commands; an id listed twice keeps its first row.
+fn commands() -> Vec<Command> {
+    let mut seen = std::collections::HashSet::new();
+    let engine = soundcraft_engine::command_specs().iter().map(|c| Command { id: c.id, label: c.label, path: c.menu.to_vec(), shortcut: c.shortcut });
+    let ui = crate::menus::UI_COMMANDS.iter().map(|&(id, label, path, shortcut)| Command { id, label, path: path.split(" > ").collect(), shortcut });
+    engine.chain(ui).filter(|c| seen.insert(c.id)).collect()
+}
+
+/// Every command as the runtime's app catalog, so the palette shows each one's chord and runs it when picked. The
+/// keys stay SoundCraft's own (`Dispatch::App`): the runtime's key stage runs none of them. A chord SoundCraft shows
+/// nothing for on this system (a Mac-only Control chord) is left out. `None` if the runtime refuses the catalog (an id
+/// listed twice); the palette then lists the commands but cannot run them. `mac` is the platform egui reports at run
+/// time (`ctx.os()`), so a Mac browser gets the Mac chords like `shortcuts.rs` does; one catalog is kept per platform.
+pub(crate) fn catalog(mac: bool) -> Option<AppCatalog> {
+    static CATALOGS: [OnceLock<Option<AppCatalog>>; 2] = [OnceLock::new(), OnceLock::new()];
+    CATALOGS[usize::from(mac)]
+        .get_or_init(|| {
+            let defs = commands()
+                .into_iter()
+                .map(|c| {
+                    let def = CommandDef::new(c.id, c.label, Scope::app())
+                        .with_dispatch(Dispatch::App)
+                        .with_path(c.path.iter().map(|p| p.to_string()).collect());
+                    let chord = c.shortcut.map(|s| crate::shortcuts::shortcut_label(s, mac)).filter(|s| !s.is_empty());
+                    match chord.and_then(|s| Binding::parse(&s).ok()) {
+                        Some(binding) => def.with_default(binding),
+                        None => def,
+                    }
+                })
+                .collect();
+            AppCatalog::new(defs, 1).ok()
         })
-        .collect();
-    for (id, label, path, sc) in crate::menus::UI_COMMANDS {
-        v.push(Entry { id: id.to_string(), label: label.to_string(), path: path.replace(" > ", " › "), shortcut: sc.unwrap_or("").to_string() });
-    }
-    v
+        .clone()
 }
 
-/// Subsequence match score (higher is better), or None.
-fn score(hay: &str, needle: &str) -> Option<i32> {
-    if needle.is_empty() {
-        return Some(0);
-    }
-    let h = hay.to_lowercase();
-    let n = needle.to_lowercase();
-    if let Some(i) = h.find(&n) {
-        return Some(1000 - i32::try_from(i).unwrap_or(999));
-    }
-    let mut it = h.chars();
-    let mut gaps = 0;
-    for c in n.chars() {
-        let mut found = false;
-        for hc in it.by_ref() {
-            if hc == c {
-                found = true;
-                break;
-            }
-            gaps += 1;
-        }
-        if !found {
-            return None;
-        }
-    }
-    Some(500 - gaps)
+/// The palette's rows in the interface language: the translated label and menu path, found by the English label, the
+/// English menu path and the command id too.
+fn entries() -> Vec<HelpEntry> {
+    let text = crate::localization::text;
+    commands()
+        .into_iter()
+        .map(|c| {
+            HelpEntry::new(CommandRef::new(c.id), text(c.label).to_owned())
+                .with_english(c.label)
+                .with_path(c.path.iter().map(|p| text(p).to_owned()))
+                .with_words(c.path.join(" "))
+                .with_ids([c.id])
+        })
+        .collect()
 }
 
-pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
+pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if !app.ui.show_search {
         return;
     }
-    let t = Tokens::current();
-    let mut run: Option<String> = None;
-    let mut close = ctx.input(|i| i.key_pressed(Key::Escape));
-    egui::Window::new("Search")
-        .collapsible(false)
-        .resizable(false)
-        .title_bar(false)
-        .anchor(Align2::CENTER_TOP, vec2(0.0, 90.0))
-        .fixed_size(vec2(560.0, 380.0))
-        .show(ctx, |ui| {
-            let r = ui
-                .add(egui::TextEdit::singleline(&mut app.palette.query).hint_text("Search commands…").desired_width(f32::INFINITY).font(mono(15.0)));
-            r.request_focus();
-            let q = app.palette.query.trim().to_string();
-            let mut hits: Vec<(i32, Entry)> =
-                entries().into_iter().filter_map(|e| score(&format!("{} {} {}", e.label, e.path, e.id), &q).map(|s| (s, e))).collect();
-            hits.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.label.cmp(&b.1.label)));
-            hits.truncate(14);
-            let (down, up, enter) = ctx.input(|i| (i.key_pressed(Key::ArrowDown), i.key_pressed(Key::ArrowUp), i.key_pressed(Key::Enter)));
-            if down {
-                app.palette.selected = (app.palette.selected + 1).min(hits.len().saturating_sub(1));
-            }
-            if up {
-                app.palette.selected = app.palette.selected.saturating_sub(1);
-            }
-            app.palette.selected = app.palette.selected.min(hits.len().saturating_sub(1));
-            ui.separator();
-            for (i, (_, e)) in hits.iter().enumerate() {
-                let sel = i == app.palette.selected;
-                let resp = ui.horizontal(|ui| {
-                    let l = ui.selectable_label(sel, &e.label);
-                    ui.label(egui::RichText::new(&e.path).small().color(t.text_dim));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        let sc = crate::shortcuts::shortcut_label(&e.shortcut, ctx.os().is_mac());
-                        ui.label(egui::RichText::new(sc).font(mono(10.0)).color(t.text_dim));
-                    });
-                    l
-                });
-                if resp.inner.clicked() {
-                    run = Some(e.id.clone());
-                }
-            }
-            if enter && let Some((_, e)) = hits.get(app.palette.selected) {
-                run = Some(e.id.clone());
-            }
-        });
-    if let Some(id) = run {
-        close = true;
-        let path = entries().into_iter().find(|e| e.id == id).map(|e| e.path.replace(" › ", " > ")).unwrap_or_default();
-        crate::menus::invoke_menu(app, &id, &path);
+    let language = crate::localization::current_language();
+    if app.palette.built.as_ref().is_none_or(|(built, _, _)| *built != language) {
+        let entries = entries();
+        let env = Env::of(ui);
+        let view = env.view();
+        let index = SearchIndex::new(&view, &entries, &Synonyms::of(&view.words::<SearchWords>()));
+        app.palette.built = Some((language, entries, index));
     }
-    if close {
+    let PaletteState { built: Some((_, entries, index)), recents } = &mut app.palette else {
+        return;
+    };
+    let mut open = true;
+    let out = CommandPalette::new(crate::localization::text("Search"), entries, index, Bind::bound(&mut open))
+        .recents(Bind::bound(recents))
+        .placeholder(crate::localization::text("Search commands…"))
+        .show(ui);
+    if !open {
         app.ui.show_search = false;
-        app.palette = PaletteState::default();
     }
-}
-
-#[cfg(test)]
-mod tests {
-    #[test]
-    fn scoring_prefers_substrings() {
-        assert!(super::score("Duplicate", "dup") > super::score("Duplicate", "dpl"));
-        assert!(super::score("Bounce Mix", "xyz").is_none());
-        assert_eq!(super::score("anything", ""), Some(0));
+    if let Some(command) = out.picked {
+        let path = commands().into_iter().find(|c| c.id == command.id).map(|c| c.path.join(" > ")).unwrap_or_default();
+        crate::menus::invoke_menu(app, &command.id, &path);
+        // After the command: picking Window › Search toggles the flag, and the palette must still close.
+        app.ui.show_search = false;
     }
 }

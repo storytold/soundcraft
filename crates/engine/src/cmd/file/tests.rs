@@ -1,12 +1,12 @@
 use super::*;
 use crate::Engine;
-use soundcraft_audio_io::{AudioBuffer, EncodeOptions};
+use craft_audio::{AudioBuffer, EncodeOptions};
 use soundcraft_model::ChannelFormat;
 
 fn tone_wav(dir: &std::path::Path, name: &str) -> String {
     let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.1).sin() * 0.2).collect();
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-    let bytes = soundcraft_audio_io::encode(&buf, &EncodeOptions::default()).unwrap();
+    let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).unwrap();
     let path = dir.join(name);
     std::fs::write(&path, bytes).unwrap();
     path.to_string_lossy().into_owned()
@@ -49,6 +49,23 @@ fn import_audio_places_audio_offered_by_a_worker() {
     e.offer_import(other);
     assert!(e.execute("file.import_audio", &json!({"path": good})).is_err());
     e.drop_offered_imports();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn import_audio_refuses_a_non_audio_target() {
+    let dir = std::env::temp_dir().join(format!("sc-import-non-audio-target-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = tone_wav(&dir, "tone.wav");
+
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
+    let err = e.execute("file.import_audio", &json!({"path": wav, "track": "Keys"})).unwrap_err();
+    assert!(err.to_string().contains("audio track"), "{err}");
+    assert_eq!(e.session().tracks.len(), 1);
+    assert!(e.session().sources.is_empty());
+    assert!(e.session().tracks[0].clips().is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -116,6 +133,71 @@ fn import_audio_honours_new_tracks() {
     assert_eq!(e.session().tracks[0].format, ChannelFormat::Mono);
 
     let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn bounce_stems_rejects_unsupported_formats_before_writing() {
+    let dir = std::env::temp_dir().join(format!("sc-stems-unsupported-format-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let stems = dir.join("stems");
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Tone", "format": "mono"})).unwrap();
+    let result = e.execute("file.bounce_stems", &json!({"dir": stems, "format": "not-a-format", "start": 0, "end": 1}));
+    let created_output = stems.exists();
+    // Own this directory exclusively; remove any baseline output before the assertion can fail.
+    std::fs::remove_dir_all(&dir).unwrap();
+    let err = result.map(|_| ()).unwrap_err();
+    assert!(err.to_string().contains("cannot write `not-a-format`"), "{err}");
+    assert!(err.to_string().contains("supported: wav"), "{err}");
+    assert!(!created_output, "an unsupported format must not create the output directory");
+}
+
+#[test]
+fn bounce_stems_rejects_non_string_formats_before_writing() {
+    let dir = std::env::temp_dir().join(format!("sc-stems-format-type-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Tone", "format": "mono"})).unwrap();
+    let results: Vec<_> = [json!(null), json!(123), json!(false), json!([]), json!({})]
+        .into_iter()
+        .enumerate()
+        .map(|(index, format)| {
+            let stems = dir.join(index.to_string());
+            let result = e.execute("file.bounce_stems", &json!({"dir": stems, "format": format, "start": 0, "end": 1}));
+            (result, stems.exists())
+        })
+        .collect();
+    std::fs::remove_dir_all(&dir).unwrap();
+    for (result, created_output) in results {
+        let err = result.map(|_| ()).unwrap_err();
+        assert!(err.to_string().contains("`format` must be a string"), "{err}");
+        assert!(!created_output, "a non-string format must not create the output directory");
+    }
+}
+
+#[test]
+fn bounce_stems_accepts_explicit_wav_format() {
+    let dir = std::env::temp_dir().join(format!("sc-stems-explicit-wav-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let mut e = Engine::default();
+    let wav = tone_wav(&dir, "tone.wav");
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let stems = dir.join("stems");
+    let result = e.execute("file.bounce_stems", &json!({"dir": stems, "format": "wav", "start": 0, "end": 32, "dither": false})).unwrap();
+    let files = result["files"].as_array().unwrap();
+    assert_eq!(files.len(), 1);
+    let path = std::path::Path::new(files[0].as_str().unwrap());
+    assert_eq!(path.parent(), Some(stems.as_path()));
+    assert_eq!(path.extension().and_then(|extension| extension.to_str()), Some("wav"));
+    let (info, audio) = craft_audio::decode(&std::fs::read(path).unwrap(), None).unwrap();
+    assert_eq!(info.container, craft_audio::Container::Wav);
+    assert_eq!(audio.frames(), 32);
+    assert_eq!(audio.channels.len(), e.session().main_format().channels());
+    assert!(audio.channels.iter().flatten().any(|sample| sample.abs() > 0.01));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
@@ -224,7 +306,7 @@ fn tone_engine() -> (Engine, u64) {
     let track = e.session().tracks[0].id;
     let tone: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
     let buf = AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-    let src = crate::io::add_source(e.session_mut(), "tone", buf, None, soundcraft_audio_io::FileFormat::Wav);
+    let src = crate::io::add_source(e.session_mut(), "tone", buf, None, soundcraft_model::FileFormat::Wav);
     let id = e.session_mut().new_clip_id();
     crate::edit::place_clip(e.session_mut(), track, soundcraft_model::Clip::audio(id, "tone", src, 0, 0, 4_800));
     e.session_mut().edit.selected_tracks = vec![track];
@@ -325,26 +407,40 @@ fn midi_export_keeps_controllers_and_honours_tracks() {
 
 #[test]
 fn import_surround_creates_a_matching_track() {
-    let channels: Vec<Vec<f32>> = (0..6).map(|ch| vec![0.1 * (ch as f32 + 1.0); 32]).collect();
-    let buf = AudioBuffer { sample_rate: 48_000, channels };
-    let bytes = soundcraft_audio_io::encode(&buf, &EncodeOptions::default()).unwrap();
-    let mut e = Engine::default();
-    let v = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, None, 0).unwrap();
-    assert_eq!(v["channels"], 6);
-    assert_eq!(e.session().tracks.len(), 1);
-    assert_eq!(e.session().tracks[0].format, ChannelFormat::Surround51);
-    let src = e.session().sources[0].id;
-    let audio = e.session().pool.get(src).unwrap();
-    assert_eq!(audio.buffer.channels.len(), 6);
-    assert!((audio.buffer.channels[5][0] - 0.6).abs() < 1e-3);
+    for (channel_count, auto_format, target_format) in
+        [(6, ChannelFormat::Surround51, ChannelFormat::Surround51), (12, ChannelFormat::Atmos714, ChannelFormat::Stereo)]
+    {
+        let channels = (1..=channel_count).map(|ch| vec![0.05 * ch as f32; 32]).collect();
+        let buf = AudioBuffer { sample_rate: 48_000, channels };
+        let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).unwrap();
 
-    let mut e = Engine::default();
-    e.execute("track.new", &json!({"name": "Bed", "format": "5.1"})).unwrap();
-    let id = e.session().tracks[0].id;
-    crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, Some(id), 0).unwrap();
-    assert_eq!(e.session().tracks.len(), 1);
-    assert_eq!(e.session().tracks[0].format, ChannelFormat::Surround51);
-    assert_eq!(e.session().tracks[0].clips().len(), 1);
+        for explicit_format in [None, Some(target_format)] {
+            let mut e = Engine::default();
+            let target = explicit_format.map(|format| {
+                e.execute("track.new", &json!({"name": "Bed", "format": format.label()})).unwrap();
+                e.session().tracks[0].id
+            });
+            let imported = crate::io::import_audio_bytes(&mut e, "bed.wav", &bytes, None, target, 0).unwrap();
+            let session = e.session();
+            assert_eq!(session.tracks.len(), 1);
+            let track = &session.tracks[0];
+            assert_eq!(track.format, explicit_format.unwrap_or(auto_format));
+            assert_eq!(imported["track"], track.id.0);
+            if let Some(target) = target {
+                assert_eq!(track.id, target);
+            }
+            assert_eq!(track.clips().len(), 1);
+
+            assert_eq!(imported["channels"], channel_count);
+            assert_eq!(session.sources.len(), 1);
+            let audio = session.pool.get(session.sources[0].id).unwrap();
+            assert_eq!(audio.buffer.channels.len(), buf.channels.len());
+            for (actual, expected) in audio.buffer.channels.iter().zip(&buf.channels) {
+                assert_eq!(actual.len(), expected.len());
+                assert!(actual.iter().zip(expected).all(|(actual, expected)| (actual - expected).abs() < 1e-3));
+            }
+        }
+    }
 }
 
 #[test]
@@ -399,5 +495,28 @@ fn save_copy_leaves_the_open_session_alone() {
     from_copy.execute("session.open", &json!({"path": copy.to_string_lossy()})).unwrap();
     assert_eq!(from_copy.session().tracks.len(), 2);
     assert!(from_copy.session().track_by_name("Extra").is_some());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
+    let info = |e: &Engine| e.session().edit.flag("view.clip.gain_info");
+    let mut e = Engine::default();
+    assert!(info(&e));
+    for (id, p) in [("session.new", json!({})), ("session.new", json!({"template": "demo"})), ("session.close", json!({}))] {
+        e.execute("view.clip_gain_info", &json!({"value": false})).unwrap();
+        e.execute(id, &p).unwrap();
+        assert!(info(&e), "{id} {p}");
+    }
+
+    let dir = std::env::temp_dir().join(format!("sc-gain-info-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("Off.scraft");
+    e.execute("view.clip_gain_info", &json!({"value": false})).unwrap();
+    e.execute("session.save_as", &json!({"path": path.to_string_lossy()})).unwrap();
+    let mut opened = Engine::default();
+    opened.execute("session.open", &json!({"path": path.to_string_lossy()})).unwrap();
+    assert!(!info(&opened), "opening a session turned its Clip Gain Info back on");
     let _ = std::fs::remove_dir_all(&dir);
 }

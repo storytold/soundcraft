@@ -75,6 +75,8 @@ pub(crate) struct Instance {
     pub(super) active: bool,
     pub(super) processing: bool,
     pub(super) max_frames: usize,
+    /// `kRealtime` or `kOffline`, for `setupProcessing` and every `process` call.
+    pub(super) process_mode: i32,
     pub(super) in_params: ComWrapper<ParamChanges>,
     pub(super) out_params: ComWrapper<ParamChanges>,
     pub(super) in_events: ComWrapper<EventList>,
@@ -251,6 +253,12 @@ impl Instance {
         self.active
     }
 
+    /// Offline (`kOffline`: no realtime pressure, e.g. a bounce) or realtime processing, from the
+    /// next [`Instance::configure`] on.
+    pub fn set_offline(&mut self, offline: bool) {
+        self.process_mode = if offline { sv::ProcessModes_::kOffline } else { sv::ProcessModes_::kRealtime } as i32;
+    }
+
     fn bus_count(&self, media: sv::MediaTypes, dir: sv::BusDirections) -> i32 {
         // SAFETY: valid component.
         unsafe { self.component.getBusCount(media as sv::MediaType, dir as sv::BusDirection) }.max(0)
@@ -359,12 +367,8 @@ impl Instance {
             return Err(Vst3Error::Process("plugin cannot process 32-bit float".into()));
         }
         let max = i32::try_from(max_frames).unwrap_or(i32::MAX);
-        let mut setup = sv::ProcessSetup {
-            processMode: sv::ProcessModes_::kRealtime as i32,
-            symbolicSampleSize: sample32,
-            maxSamplesPerBlock: max,
-            sampleRate: sample_rate,
-        };
+        let mut setup =
+            sv::ProcessSetup { processMode: self.process_mode, symbolicSampleSize: sample32, maxSamplesPerBlock: max, sampleRate: sample_rate };
         // SAFETY: valid processor, inactive; `setup` is a valid struct for the call.
         if !ok(unsafe { p.setupProcessing(&mut setup) }) {
             return Err(Vst3Error::Process("setupProcessing failed".into()));
@@ -401,6 +405,43 @@ impl Instance {
             unsafe { self.component.setActive(0) };
             self.active = false;
         }
+    }
+
+    /// Flushes the plugin's internal state (delay lines, filter memory, reverb tails) without
+    /// touching its parameters. Follows the same lifecycle rules as [`Instance::shutdown`]:
+    /// `setProcessing(false)` only if processing had started, then `setActive(false)`,
+    /// `setActive(true)`, then `setProcessing(true)` again only if it had been on before (otherwise
+    /// the next `process` call starts it, as after `configure`).
+    ///
+    /// Errors, without calling the plugin at all, when the instance is not active (never
+    /// configured, or an earlier reactivation failed: call [`Instance::configure`] again), or when
+    /// there is no audio processor. When the plugin refuses `setActive(true)` it is left inactive.
+    /// A plugin may answer `setProcessing` with "not implemented"; that is fine.
+    pub fn reactivate(&mut self) -> Result<(), Vst3Error> {
+        if !self.active {
+            return Err(Vst3Error::Process("not active".into()));
+        }
+        let p = self.processor().ok_or_else(|| Vst3Error::Process("no audio processor".into()))?.clone();
+        let was_processing = self.processing;
+        if was_processing {
+            // SAFETY: valid processor in the processing state.
+            unsafe { p.setProcessing(0) };
+            self.processing = false;
+        }
+        // SAFETY: valid, active component.
+        unsafe { self.component.setActive(0) };
+        self.active = false;
+        // SAFETY: valid component, deactivated just above; the plugin keeps its setup.
+        if !ok(unsafe { self.component.setActive(1) }) {
+            return Err(Vst3Error::Process("setActive failed".into()));
+        }
+        self.active = true;
+        if was_processing {
+            // SAFETY: valid, active processor. Many plugins return kNotImplemented here; that is not an error.
+            unsafe { p.setProcessing(1) };
+            self.processing = true;
+        }
+        Ok(())
     }
 
     /// Runs one `process` call over `frames` frames: `params` become one point each at offset 0,
@@ -450,7 +491,7 @@ impl Instance {
             None => self.context.projectTimeSamples = project_time,
         }
         let mut data = sv::ProcessData {
-            processMode: sv::ProcessModes_::kRealtime as i32,
+            processMode: self.process_mode,
             symbolicSampleSize: sv::SymbolicSampleSizes_::kSample32 as i32,
             numSamples: i32::try_from(frames).unwrap_or(0),
             numInputs: i32::try_from(inputs.bufs.len()).unwrap_or(0),

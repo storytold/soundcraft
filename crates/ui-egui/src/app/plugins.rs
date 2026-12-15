@@ -62,24 +62,24 @@ impl SoundApp {
         }
     }
 
-    /// Opens the insert just picked from its menu: a hosted plugin's own editor, else (a built-in
-    /// plugin, no audio engine, or an editor that can't open here) its plugin window.
+    /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
+    /// plugin's own editor with it. The editor belongs to that window (#2242): it closes when the
+    /// window moves on to another insert or closes.
     pub(super) fn open_inserted(&mut self) {
         let Some((track, slot)) = self.pending_open.take() else { return };
-        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).cloned().flatten()).map(|i| i.plugin) else {
+        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).as_ref()?.as_ref().map(|i| i.plugin.clone()))
+        else {
             return;
         };
+        self.show_plugin_window((track, slot), false);
         if soundcraft_mix::is_third_party(&plugin)
             && let Some(p) = &self.player
             && p.has_editor(track, slot)
+            && let Err(e) = p.open_editor(track, slot)
         {
-            match p.open_editor(track, slot) {
-                Ok(()) => return,
-                Err(e) => self.ui.status = format!("{}: {e}", mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name)),
-            }
-        }
-        if !self.ui.plugin_windows.contains(&(track, slot)) {
-            self.ui.plugin_windows.push((track, slot));
+            let name = mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
+            let reason = crate::localization::error_text(&e.to_string());
+            self.ui.status = format!("{name}: {reason}");
         }
     }
 
@@ -130,5 +130,9 @@ pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId
     let t = s.track(track)?;
     let ins = if slot == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() }?;
     let name = crate::mix_window::plugin_info(&ins.plugin).map_or(ins.plugin.as_str(), |p| p.name);
-    Some(format!("{name} on {} put out invalid audio, so it is bypassed until playback stops or starts again.", t.name))
+    Some(crate::localized_format!(
+        "{name} on {track} put out invalid audio, so it is bypassed until playback stops or starts again.",
+        name = name,
+        track = t.name
+    ))
 }

@@ -27,13 +27,15 @@
 //! Plugin editors (`IPlugView`): on macOS the view is attached to the content `NSView` of a host
 //! `NSWindow` (titled and closable, floating above the app, resized on `IPlugFrame::resizeView`);
 //! on Windows it is attached to a host `HWND` owned by the app's window (no taskbar button,
-//! closing it hides it until the link tears it down).
+//! closing it hides it until the link tears it down); on Linux and the BSDs it is embedded into
+//! an X11 window of ours (`kPlatformTypeX11EmbedWindowID`, through XWayland on Wayland desktops),
+//! and the frame is also the view's `Linux::IRunLoop`, whose descriptors and timers the handle's
+//! `idle` services.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! main thread while the instance processes on the audio thread (VST3's own threading model:
 //! the controller and its views live on the UI thread). Parameter edits made in the editor
 //! (`IComponentHandler::performEdit`) are reported by the handle's `idle` so the host can write
-//! them into the session. Linux (X11) editor windows are not hosted yet: opening reports
-//! "unsupported".
+//! them into the session.
 //!
 //! Not hosted yet: `IMessage`/`IAttributeList` creation through the host (plugins that need it
 //! for processor ↔ controller messaging may lose those messages), sidechain (aux buses are kept
@@ -46,6 +48,8 @@ pub mod scan;
 #[cfg(not(target_arch = "wasm32"))]
 #[allow(unsafe_code)]
 mod ffi;
+#[cfg(not(target_arch = "wasm32"))]
+pub mod isolated;
 #[cfg(not(target_arch = "wasm32"))]
 mod plugin;
 #[cfg(not(target_arch = "wasm32"))]
@@ -78,7 +82,7 @@ pub fn parse_id(id: &str) -> Option<[u8; 16]> {
 }
 
 /// One plugin found by a scan.
-#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Vst3Descriptor {
     /// SoundCraft id: `vst3:<class_id>`.
     pub id: String,
@@ -114,7 +118,7 @@ pub enum Vst3Error {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, Vst3Descriptor, Vst3Error, ffi, registry};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
@@ -124,6 +128,9 @@ mod api {
     }
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
+    }
+    pub fn scan_in_background() -> ScanState {
+        registry::scan_in_background()
     }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
@@ -147,7 +154,7 @@ mod api {
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, Vst3Descriptor, Vst3Error};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
@@ -157,6 +164,9 @@ mod api {
     }
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
+    }
+    pub fn scan_in_background() -> ScanState {
+        ScanState::Ready(Vec::new())
     }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
@@ -186,6 +196,22 @@ pub fn scan() -> Vec<Vst3Descriptor> {
 /// Forgets the cached scan (and remembered failures) and scans again.
 pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
+}
+
+/// Where [`scan_in_background`] got to.
+#[derive(Debug, Clone, PartialEq)]
+pub enum ScanState {
+    /// The scan is done: every plugin found.
+    Ready(Vec<Vst3Descriptor>),
+    /// Still scanning: `done` of `total` files so far (`total` is 0 until the files are listed).
+    Scanning { done: usize, total: usize },
+}
+
+/// For the UI thread: the plugins if the scan is done, otherwise how far it got, never waiting
+/// on a plugin. With helper processes ([`isolated::enable`]) the first call starts the scan on a
+/// background thread; without them it scans here, like [`scan`].
+pub fn scan_in_background() -> ScanState {
+    api::scan_in_background()
 }
 
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many
@@ -307,6 +333,21 @@ mod tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    /// A binary the system refuses to load reports the system's reason (missing library, wrong
+    /// glibc, not an ELF file), not just "dlopen failed".
+    #[test]
+    fn a_binary_that_does_not_load_says_why() {
+        let d = std::env::temp_dir().join(format!("soundcraft-vst3-reason-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let f = d.join("garbage.vst3");
+        std::fs::write(&f, b"\x7fELF this is not a plugin \x00\x01\x02").unwrap();
+        let msg = load_bundle(&f).err().map(|e| e.to_string()).unwrap_or_default();
+        let reason = msg.split_once("failed: ").map_or("", |(_, r)| r.trim());
+        assert!(!reason.is_empty(), "no reason in: {msg}");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     // Unix only: the test points a ".vst3" at a system library through a symlink.
     #[cfg(unix)]
     #[test]
@@ -326,6 +367,7 @@ mod tests {
         std::os::unix::fs::symlink(&lib, d.join("z.vst3")).unwrap();
         let e = load_bundle(&d.join("z.vst3")).unwrap_err();
         assert!(e.to_string().contains("not a VST3 plugin"), "{e}");
+        assert!(e.to_string().contains("GetPluginFactory"), "the system's reason names the missing export: {e}");
         let _ = std::fs::remove_dir_all(&d);
     }
 }
