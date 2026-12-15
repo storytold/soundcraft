@@ -20,8 +20,9 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
-    /// What the editor last said through its live region (see [`live_region`]).
-    pub announcement: Option<String>,
+    /// What the editor last said through its live region (see [`live_region`]), and how many
+    /// times it has spoken, which gives each announcement a node of its own.
+    pub announcement: Option<(u64, String)>,
     /// An Erase drag in progress: the notes it has crossed, deleted together when it ends.
     pub erasing: Option<EraseDrag>,
     /// The header toolbar's width last frame, so it can be laid out left to right yet end at the
@@ -43,11 +44,12 @@ impl MidiEditorState {
     }
 }
 
-/// An Erase drag: the notes crossed so far and where the pointer was last frame, so a fast drag
-/// takes the notes between two frames too.
+/// An Erase drag: the notes crossed so far, each with its index and the note itself so a change to
+/// the clip during the drag is noticed, and where the pointer was last frame, so a fast drag takes
+/// the notes between two frames too.
 #[derive(Debug, Clone)]
 pub struct EraseDrag {
-    pub notes: Vec<usize>,
+    pub notes: Vec<(usize, soundcraft_midi::Note)>,
     pub last: egui::Pos2,
 }
 
@@ -305,18 +307,21 @@ fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
 /// Say `words` through the editor's live region: the result or refusal of something the editor
 /// ran, which the focused control does not show itself.
 fn announce(app: &mut SoundApp, words: String) {
-    app.midi.announcement = Some(words);
+    let count = app.midi.announcement.as_ref().map_or(0, |(n, _)| n + 1);
+    app.midi.announcement = Some((count, words));
 }
 
 /// The editor's live region: a node carrying the last announcement, so a screen reader speaks it.
-/// The words also reach the status line, which is what sighted users read.
+/// The words also reach the status line, which is what sighted users read. Each announcement gets a
+/// node id the tree has not had, so a screen reader speaks the same words again when they repeat
+/// (a live node whose text doesn't change raises no event).
 fn live_region(app: &SoundApp, ui: &mut Ui, header: Rect) {
-    let Some(words) = app.midi.announcement.as_deref() else { return };
-    let id = ui.scope_id().with("midi_editor_announcement");
+    let Some((count, words)) = app.midi.announcement.as_ref() else { return };
+    let id = ui.scope_id().with(("midi_editor_announcement", count));
     ui.interact(Rect::from_min_size(header.min, vec2(1.0, 1.0)), id, Sense::hover());
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(egui::accesskit::Role::Label);
-        node.set_label(words);
+        node.set_label(words.as_str());
         node.set_live(egui::accesskit::Live::Polite);
     });
 }
@@ -685,6 +690,9 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
     if tool == MidiEditorTool::Erase {
+        // The tool changed during a Select move, trim or box: drop it, so it can't be committed later.
+        app.midi.drag = None;
+        app.midi.band = None;
         erase_pointer(app, ui, g, cid, &resp);
         return;
     }
@@ -795,24 +803,33 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
 }
 
 /// The Erase tool: a click deletes the note under the pointer; a drag marks every note it crosses
-/// and deletes them all when it ends, as one undo step. Escape drops the drag without deleting.
+/// and deletes them all when it ends, as one undo step. Escape drops the drag without deleting. If
+/// the clip changes during the drag (an undo, a command from elsewhere), the notes it marked may
+/// have moved, so it is dropped and nothing is deleted.
 fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &egui::Response) {
     if resp.drag_started() {
         // A drag is reported only past egui's threshold: start from where the button went down.
         let origin = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
         app.midi.erasing = origin.map(|last| EraseDrag { notes: Vec::new(), last });
     }
-    if resp.dragged()
-        && let (Some(drag), Some(to)) = (app.midi.erasing.as_mut(), resp.interact_pointer_pos())
+    if let Some(drag) = &app.midi.erasing
+        && drag.notes.iter().any(|(i, n)| g.sequence.notes.get(*i) != Some(n))
     {
-        // Every few points along the way from the last frame, so no narrow note is skipped.
-        let from = drag.last;
-        let steps = (from.distance(to) / 2.0).ceil().max(1.0) as usize;
-        for k in 0..=steps {
-            if let Some((i, _)) = g.hit(from.lerp(to, k as f32 / steps as f32))
-                && !drag.notes.contains(&i)
-            {
-                drag.notes.push(i);
+        app.midi.erasing = None;
+        announce(app, crate::localization::text("The notes changed during the drag; nothing was erased").to_string());
+    }
+    // The last stretch is taken on the frame the button comes up too.
+    if (resp.dragged() || resp.drag_stopped())
+        && let Some(drag) = app.midi.erasing.as_mut()
+        && let Some(to) = resp.interact_pointer_pos().or_else(|| ui.input(|i| i.pointer.latest_pos()))
+    {
+        // Every note whose rectangle the path from the last frame crosses, inside the roll.
+        if let Some((from, to)) = clip_segment(drag.last, to, g.roll) {
+            for (i, n) in g.sequence.notes.iter().enumerate() {
+                let r = g.note_rect(n.start, n.length, i32::from(n.pitch));
+                if clip_segment(from, to, r).is_some() && !drag.notes.iter().any(|(j, _)| *j == i) {
+                    drag.notes.push((i, *n));
+                }
             }
         }
         drag.last = to;
@@ -821,11 +838,11 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
         app.midi.erasing = None;
     }
     let t = Tokens::current();
-    for n in app.midi.erasing.iter().flat_map(|d| &d.notes).filter_map(|&i| g.sequence.notes.get(i)) {
+    for (_, n) in app.midi.erasing.iter().flat_map(|d| &d.notes) {
         ui.painter().rect_stroke(g.note_rect(n.start, n.length, i32::from(n.pitch)), 0.0, Stroke::new(2.0, t.rec), StrokeKind::Outside);
     }
-    let gone = if resp.drag_stopped() {
-        app.midi.erasing.take().map(|d| d.notes).unwrap_or_default()
+    let gone: Vec<usize> = if resp.drag_stopped() {
+        app.midi.erasing.take().map(|d| d.notes.into_iter().map(|(i, _)| i).collect()).unwrap_or_default()
     } else if resp.clicked() {
         resp.interact_pointer_pos().and_then(|p| g.hit(p)).map(|(i, _)| vec![i]).unwrap_or_default()
     } else {
@@ -834,6 +851,30 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
     if !gone.is_empty() && app.run("midi.note_delete", json!({"clip": cid.0, "indices": gone})).is_ok() {
         app.midi.selected.clear();
     }
+}
+
+/// The part of the segment `a`–`b` inside `r`, if any (Liang–Barsky clipping).
+fn clip_segment(a: egui::Pos2, b: egui::Pos2, r: Rect) -> Option<(egui::Pos2, egui::Pos2)> {
+    let d = b - a;
+    let (mut t0, mut t1) = (0.0_f32, 1.0_f32);
+    for (p, q) in [(-d.x, a.x - r.min.x), (d.x, r.max.x - a.x), (-d.y, a.y - r.min.y), (d.y, r.max.y - a.y)] {
+        if p == 0.0 {
+            if q < 0.0 {
+                return None;
+            }
+        } else {
+            let t = q / p;
+            if p < 0.0 {
+                t0 = t0.max(t);
+            } else {
+                t1 = t1.min(t);
+            }
+            if t0 > t1 {
+                return None;
+            }
+        }
+    }
+    Some((a + d * t0, a + d * t1))
 }
 
 /// Over a note's trim zone, and through a trim drag, the pointer becomes a horizontal resize
@@ -942,6 +983,15 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_erase_path_that_clips_a_note_corner_crosses_it() {
+        // A short diagonal across a narrow note's corner, where points two apart along it all miss.
+        let note = Rect::from_min_max(pos2(100.0, 100.0), pos2(103.0, 109.0));
+        assert!(clip_segment(pos2(62.0, 139.0), pos2(104.0, 97.0), note).is_some());
+        assert!(clip_segment(pos2(62.0, 139.0), pos2(98.0, 97.0), note).is_none(), "a path that passes by misses");
+        assert!(clip_segment(pos2(90.0, 104.0), pos2(110.0, 104.0), note).is_some(), "straight through the middle");
+    }
 
     #[test]
     fn grid_lines_are_bounded_by_the_roll_width_not_the_clip_length() {
