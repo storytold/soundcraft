@@ -15,7 +15,7 @@ log.workspace = true
 
 # The Windows host window for embedded editors (a top-level HWND the plugin parents its GUI in).
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Pipes", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 # The X11 host window for embedded editors on Linux and the BSDs, and the polling behind
 # `clap.posix-fd-support`.
@@ -28,6 +28,7 @@ name = "editor_main_thread"
 harness = false
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+serde_json.workspace = true
 clap-sys = "0.5"
 libloading = "0.9"
 
@@ -44,3 +45,7 @@ dbg_macro = "warn"
 todo = "warn"
 too_many_arguments = "deny"
 type_complexity = "allow"
+
+# Waiting on a scan helper's output without blocking, so its reader can be cancelled.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

@@ -633,6 +633,7 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Machine Track Arming" => "Armar faixa da máquina",
         "Machine Track Arming Profiles..." => "Perfis de armação de faixa da máquina...",
         "Main Counter" => "Contador principal",
+        "Make Active" => "Ativar",
         "Make Inactive" => "Desativar",
         "Marker Controls" => "Controles de marcadores",
         "Marker Displays" => "Exibições de marcadores",
