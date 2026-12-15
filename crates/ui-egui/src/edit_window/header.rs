@@ -174,7 +174,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     }
     // A folder's name plate says what its tab shape shows, so a screen reader hears it is a folder.
     if track.is_folder() {
-        let label = crate::localized_format!("{name}, folder track", name = shown_name);
+        let label = crate::localized_format!("{name}, folder track", name = format!("{number}{}", track.name));
         nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
     }
     if nresp.double_clicked() {
