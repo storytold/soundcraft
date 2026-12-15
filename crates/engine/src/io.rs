@@ -1090,14 +1090,18 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
     // records, so the folder still opens on a volume that tells names apart by case. The listing
     // gives that spelling: every entry that is one of the take's names, its case ignored, is
     // compared, in name order. On a volume that ignores case these are the very files that block
-    // the names below, so a file passed over for reuse never blocks its name unseen.
-    let lower = stem.to_lowercase();
+    // the names below, so a file passed over for reuse never blocks its name unseen. Case is
+    // folded one character at a time, so a letter folds the same alone in the stem as inside the
+    // file name (a whole-string lowercase turns a capital sigma that ends the stem into a final
+    // sigma, but not one followed by ".wav").
+    let fold = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<String>();
+    let lower = fold(stem);
     match list_folder(dir) {
         Some(entries) => {
             let mut found: Vec<(u32, String)> = entries
                 .filter_map(|entry| {
                     let file = entry.ok()?.file_name().into_string().ok()?;
-                    Some((take_number(&file.to_lowercase(), &lower)?, file))
+                    Some((take_number(&fold(&file), &lower)?, file))
                 })
                 .collect();
             found.sort_unstable();
