@@ -90,6 +90,13 @@ fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body
     egui::Window::new(crate::localization::text(title)).id(egui::Id::unique(title)).open(open).default_size(size).show(ctx, body);
 }
 
+fn scroll_win(ctx: &egui::Context, open: &mut bool, title: &str, id: egui::Id, size: egui::Vec2, body: impl FnOnce(&mut egui::Ui)) {
+    if !*open {
+        return;
+    }
+    egui::Window::new(crate::localization::text(title)).id(id).open(open).default_size(size).vscroll(true).show(ctx, body);
+}
+
 fn automation(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_automation;
     win(ctx, &mut open, "Automation", vec2(260.0, 260.0), |ui| {
@@ -608,18 +615,50 @@ fn clear_replaced_edits_status(app: &mut SoundApp) {
     }
 }
 
+fn playback_engine_window_id() -> egui::Id {
+    egui::Id::unique("playback_engine_window")
+}
+
+fn playback_engine_draft_id() -> egui::Id {
+    egui::Id::unique("playback_engine_audio_draft")
+}
+
+fn playback_engine_replaced_id() -> egui::Id {
+    egui::Id::unique("playback_engine_audio_draft_replaced")
+}
+
+fn playback_engine_title(section: crate::PlaybackEngineSection) -> &'static str {
+    match section {
+        crate::PlaybackEngineSection::Hardware => "Hardware",
+        crate::PlaybackEngineSection::Combined | crate::PlaybackEngineSection::PlaybackEngine => "Playback Engine",
+    }
+}
+
+fn playback_engine_scroll_target(section: crate::PlaybackEngineSection) -> crate::PlaybackEngineSection {
+    match section {
+        crate::PlaybackEngineSection::Combined | crate::PlaybackEngineSection::Hardware => crate::PlaybackEngineSection::Hardware,
+        crate::PlaybackEngineSection::PlaybackEngine => crate::PlaybackEngineSection::PlaybackEngine,
+    }
+}
+
 /// Setup › Playback Engine / Hardware: choose the audio system, devices, rate and buffer size.
 pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
+    let systems = app.ui.show_playback_engine.then(|| audio_systems(ctx, false));
+    playback_engine_with_systems(app, ctx, systems);
+}
+
+fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems: Option<Arc<Vec<AudioSystem>>>) {
     let mut open = app.ui.show_playback_engine;
     // The window's unapplied edits, with the choice they started from. A choice changed elsewhere
     // (`ui.audio_device`, `setup.playback_engine`) replaces them, so the window never shows, or
     // applies, an earlier choice. A reconnect reopens the same choice and leaves them alone.
-    let draft_id = egui::Id::unique("audio_draft");
+    let draft_id = playback_engine_draft_id();
     // Set while the window shows a choice made elsewhere that replaced its unapplied edits.
-    let replaced_id = egui::Id::unique("audio_draft_replaced");
+    let replaced_id = playback_engine_replaced_id();
     if !open {
         // Closed from the menu or by command: unapplied edits go, as with the close button.
         clear_replaced_edits_status(app);
+        app.ui.playback_engine_section_request = None;
         ctx.data_mut(|d| {
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
@@ -643,13 +682,20 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
     };
     let mut refresh = false;
     let mut apply = false;
-    let systems = audio_systems(ctx, false);
-    win(ctx, &mut open, "Playback Engine", vec2(460.0, 360.0), |ui| {
+    let systems = systems.unwrap_or_else(|| audio_systems(ctx, false));
+    let section_request = app.ui.playback_engine_section_request.take();
+    let scroll_target = section_request.map(playback_engine_scroll_target);
+    let title = playback_engine_title(app.ui.playback_engine_section);
+    scroll_win(ctx, &mut open, title, playback_engine_window_id(), vec2(460.0, 360.0), |ui| {
+        let hardware_heading = ui.heading(crate::localization::text("Hardware"));
+        if scroll_target == Some(crate::PlaybackEngineSection::Hardware) {
+            ui.scroll_to_rect(hardware_heading.rect, Some(egui::Align::Min));
+        }
         let t = Tokens::current();
+        let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
+        let shown = draft.system.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = def));
         egui::Grid::new("pe").num_columns(2).spacing(vec2(12.0, 6.0)).show(ui, |ui| {
             let system_label = ui.label(crate::localization::text("Audio system"));
-            let def = systems.iter().find(|s| s.is_default).map_or("none".to_string(), |s| s.name.clone());
-            let shown = draft.system.clone().unwrap_or_else(|| crate::localized_format!("Default ({default})", default = def));
             let system = egui::ComboBox::from_id_salt("pe-system").width(300.0).selected_text(shown).show_ui(ui, |ui| {
                 let before = draft.system.clone();
                 ui.selectable_value(&mut draft.system, None, crate::localized_format!("Default ({default})", default = def));
@@ -675,12 +721,19 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(crate::localization::text("Sample rate"));
             number_combo(ui, "pe-rate", "Sample rate", &mut draft.sample_rate, out.map_or(&[][..], |d| &d.sample_rates), "Hz");
             ui.end_row();
+        });
+        let sys = chosen_system(&systems, &draft);
+        let out = sys.and_then(|s| chosen_device(&s.outputs, draft.output.as_deref()));
+        ui.separator();
+        let playback_heading = ui.heading(crate::localization::text("Playback Engine"));
+        if scroll_target == Some(crate::PlaybackEngineSection::PlaybackEngine) {
+            ui.scroll_to_rect(playback_heading.rect, Some(egui::Align::Min));
+        }
+        ui.horizontal(|ui| {
             ui.label(crate::localization::text("Buffer size"));
-            // The combo lists standard power-of-two sizes. `setup.playback_engine` does not round
-            // onto this list: it keeps any integer 16..=8192, the same as `ui.audio_device`.
+            // The combo lists standard power-of-two sizes. The commands keep any integer 16..=8192.
             let buffers = out.map(DeviceInfo::buffer_sizes).unwrap_or_else(|| soundcraft_playback::devices::STANDARD_BUFFERS.to_vec());
             number_combo(ui, "pe-buffer", "Buffer size", &mut draft.buffer_size, &buffers, "samples");
-            ui.end_row();
         });
         ui.add_space(4.0);
         ui.horizontal(|ui| {
@@ -701,9 +754,9 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         });
         if draft != app.ui.audio {
             // A new edit: the replaced ones are no longer the news.
-            ui.ctx().data_mut(|d| d.remove_temp::<bool>(replaced_id));
+            ctx.data_mut(|d| d.remove_temp::<bool>(replaced_id));
             clear_replaced_edits_status(app);
-        } else if ui.ctx().data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
+        } else if ctx.data(|d| d.get_temp::<bool>(replaced_id)).unwrap_or(false) {
             ui.label(egui::RichText::new(crate::localization::text(REPLACED_EDITS)).color(ui.visuals().warn_fg_color));
         }
         ui.separator();
@@ -1082,5 +1135,101 @@ mod audio_health_tests {
         let mut output = ctx.run_ui(egui::RawInput::default(), |ui| audio_health(&mut app, ui.ctx()));
         output.textures_delta.clear();
         assert!(app.audio_health_report.is_some());
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod playback_engine_menu_tests {
+    use super::*;
+    use egui::accesskit::Role;
+    use egui_kittest::{Harness, kittest::Queryable};
+
+    fn harness() -> Harness<'static, SoundApp> {
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let systems = Arc::new(Vec::<AudioSystem>::new());
+        Harness::builder()
+            .with_context_setup(crate::framework::install_headless)
+            .with_size(vec2(900.0, 320.0))
+            .build_ui_state(move |ui, app: &mut SoundApp| playback_engine_with_systems(app, &ui.ctx().clone(), Some(Arc::clone(&systems))), app)
+    }
+
+    fn section_rect(harness: &Harness<'_, SoundApp>, label: &str) -> egui::Rect {
+        harness.get_by_role_and_label(Role::Label, label).rect()
+    }
+
+    fn visible_in_window(section: egui::Rect, window: egui::Rect) -> bool {
+        section.max.y > window.min.y + 40.0 && section.min.y < window.max.y - 10.0
+    }
+
+    fn render_section(harness: &mut Harness<'_, SoundApp>, path: &str) -> (egui::Rect, egui::Rect) {
+        let aliases = crate::menus::ui_aliases();
+        let command = crate::menus::command_for_path(path, &aliases).unwrap();
+        crate::menus::invoke_menu(harness.state_mut(), &command, path);
+        harness.run_steps(3);
+        let (title, section) = match path {
+            "Setup > Hardware..." => ("Hardware", "Hardware"),
+            "Setup > Playback Engine..." => ("Playback Engine", "Playback Engine"),
+            _ => panic!("unexpected setup menu path"),
+        };
+        // egui exposes the real window title as Role::Window and ui.heading as Role::Label.
+        let _title = harness.get_by_role_and_label(Role::Window, title).rect();
+        let window = harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())).unwrap();
+        (window, section_rect(harness, section))
+    }
+
+    #[test]
+    fn setup_menus_select_sections_without_replacing_the_open_audio_draft() {
+        let mut harness = harness();
+        let original = harness.state().ui.audio.clone();
+        let mut draft = original.clone();
+        draft.buffer_size = Some(1024);
+        // Use the shared production renderer with an empty device list, so rendering never enumerates hardware.
+        harness.ctx.data_mut(|data| {
+            data.insert_temp(playback_engine_draft_id(), (original.clone(), draft.clone()));
+        });
+
+        let (hardware_window, hardware_section) = render_section(&mut harness, "Setup > Hardware...");
+        assert!(hardware_window.height() < 360.0, "the headless viewport constrains the window to require scrolling");
+        assert!(visible_in_window(hardware_section, hardware_window), "Hardware section is visible in the rendered window");
+        let engine_before_switch = section_rect(&harness, "Playback Engine");
+        let (engine_window, engine_heading) = render_section(&mut harness, "Setup > Playback Engine...");
+        assert_eq!(engine_window, hardware_window, "switching menu intent reuses the same rendered window");
+        assert!(visible_in_window(engine_heading, engine_window), "Playback Engine section is visible in the rendered window");
+        assert!(engine_heading.min.y < engine_before_switch.min.y, "the Playback Engine section moves toward the viewport when selected");
+
+        let app = harness.state();
+        assert!(app.ui.show_playback_engine);
+        assert_eq!(app.ui.playback_engine_section, crate::PlaybackEngineSection::PlaybackEngine);
+        assert_eq!(app.ui.playback_engine_section_request, None, "the renderer consumes the section request");
+        assert_eq!(
+            harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())),
+            Some((original.clone(), draft.clone()))
+        );
+        assert_eq!(app.ui.audio, original, "opening a menu section must not apply device settings");
+        assert!(app.player.is_none());
+        assert!(!app.engine.is_dirty());
+
+        harness.state_mut().run("window.playback_engine", json!({"value": true})).unwrap();
+        harness.run_steps(3);
+        assert_eq!(harness.state().ui.playback_engine_section, crate::PlaybackEngineSection::Combined);
+        let _default_title = harness.get_by_role_and_label(Role::Window, "Playback Engine").rect();
+        let default_section = section_rect(&harness, "Hardware");
+        let default_window = harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())).unwrap();
+        assert_eq!(default_window, hardware_window);
+        assert!(visible_in_window(default_section, default_window), "direct window command retains the default Hardware section view");
+        assert_eq!(harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())), Some(hardware_window));
+
+        let midi_path = "Setup > MIDI > MIDI Input Devices...";
+        let aliases = crate::menus::ui_aliases();
+        let command = crate::menus::command_for_path(midi_path, &aliases).unwrap();
+        crate::menus::invoke_menu(harness.state_mut(), &command, midi_path);
+        harness.run_steps(3);
+        assert_eq!(harness.state().ui.playback_engine_section, crate::PlaybackEngineSection::Combined);
+        assert_eq!(harness.state().ui.playback_engine_section_request, None);
+        assert!(visible_in_window(section_rect(&harness, "Hardware"), hardware_window));
+        assert_eq!(harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())), Some((original, draft)));
+        assert!(harness.state().player.is_none());
+        assert!(!harness.state().engine.is_dirty());
     }
 }

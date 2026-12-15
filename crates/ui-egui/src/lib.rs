@@ -163,6 +163,12 @@ pub struct UiState {
     pub show_workspace: bool,
     pub show_configurations: bool,
     pub show_playback_engine: bool,
+    /// The selected section of the combined audio setup window. This is transient menu intent.
+    #[serde(skip)]
+    pub(crate) playback_engine_section: PlaybackEngineSection,
+    /// A menu selection to scroll to on the next frame, if the window is open.
+    #[serde(skip)]
+    pub(crate) playback_engine_section_request: Option<PlaybackEngineSection>,
     /// Setup › Preferences. The selected page is kept per machine; the search and staged values
     /// live in [`preferences::PreferencesState`] and are discarded when the window closes.
     pub show_preferences: bool,
@@ -252,6 +258,8 @@ impl Default for UiState {
             show_workspace: false,
             show_configurations: false,
             show_playback_engine: false,
+            playback_engine_section: PlaybackEngineSection::default(),
+            playback_engine_section_request: None,
             show_preferences: false,
             preferences_page: preferences::PreferencesPage::default(),
             preferences_window_pos: None,
@@ -285,6 +293,16 @@ impl Default for UiState {
             midi_inputs_off: Vec::new(),
         }
     }
+}
+
+/// Which part of the still-combined audio setup window a menu entry opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PlaybackEngineSection {
+    /// Preserve the existing default route for direct window, control and MIDI-menu calls.
+    #[default]
+    Combined,
+    Hardware,
+    PlaybackEngine,
 }
 
 /// File-system-safe folder name for a plugin id (`clap:com.x.y` → `clap_com.x.y`).

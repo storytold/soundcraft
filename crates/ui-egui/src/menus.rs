@@ -634,6 +634,15 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         && w.starts_with("window.")
     {
         let _ = app.run(w, json!({"value": true}));
+        let section = match path {
+            "Setup > Hardware..." => Some(crate::PlaybackEngineSection::Hardware),
+            "Setup > Playback Engine..." => Some(crate::PlaybackEngineSection::PlaybackEngine),
+            _ => None,
+        };
+        if let Some(section) = section {
+            app.ui.playback_engine_section = section;
+            app.ui.playback_engine_section_request = Some(section);
+        }
         return;
     }
     if id == "audiosuite.process" {
@@ -781,7 +790,13 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.time_ops" => toggle(&mut app.ui.show_time_ops),
         "window.midi_ops" => toggle(&mut app.ui.show_midi_ops),
         "window.rtp" => toggle(&mut app.ui.show_rtp),
-        "window.playback_engine" => toggle(&mut app.ui.show_playback_engine),
+        "window.playback_engine" => {
+            let open = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.show_playback_engine);
+            app.ui.show_playback_engine = open;
+            app.ui.playback_engine_section = crate::PlaybackEngineSection::Combined;
+            app.ui.playback_engine_section_request = open.then_some(crate::PlaybackEngineSection::Combined);
+            json!({"value": open})
+        }
         // The engine catalog already exposes this command. Handling it here keeps the menu,
         // control channel and scripted callers on the same public command id.
         "setup.preferences" => {
