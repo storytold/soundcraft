@@ -1,0 +1,68 @@
+//! The MIDI Editor's header holds a view switch: Piano roll, Step grid and Fretboard as radio
+//! buttons. Only the piano roll exists yet, so the other two say so in their names and report
+//! disabled, and choosing one by keyboard leaves the editor on the piano roll.
+use egui::accesskit::{Live, Role, Toggled};
+use egui::{Event, Key, Modifiers, vec2};
+use egui_kittest::{
+    Harness,
+    kittest::{NodeT, Queryable},
+};
+use serde_json::json;
+use soundcraft_ui_egui::{Services, SoundApp};
+
+fn harness() -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("edit.select", json!({"tracks": ["Keys"]})).unwrap();
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+const PIANO: &str = "Piano roll";
+const STEPS: &str = "Step grid (not available yet)";
+const FRETS: &str = "Fretboard (not available yet)";
+
+fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
+    h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+}
+
+#[test]
+fn the_switch_shows_three_views_with_only_the_piano_roll_available() {
+    let h = harness();
+    let piano = h.get_by_role_and_label(Role::RadioButton, PIANO);
+    assert_eq!(piano.accesskit_node().toggled(), Some(Toggled::True));
+    assert!(!piano.accesskit_node().is_disabled());
+    for name in [STEPS, FRETS] {
+        let node = h.get_by_role_and_label(Role::RadioButton, name);
+        assert_eq!(node.accesskit_node().toggled(), Some(Toggled::False), "{name}");
+        assert!(node.accesskit_node().is_disabled(), "{name} should report that it is not available");
+    }
+}
+
+#[test]
+fn arrows_walk_the_switch_and_an_unavailable_view_is_refused() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::RadioButton, PIANO).focus();
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::RadioButton, PIANO).accesskit_node().is_focused());
+    press(&mut h, Key::ArrowRight);
+    assert!(h.get_by_role_and_label(Role::RadioButton, STEPS).accesskit_node().is_focused(), "Right moves to the next view");
+    let before = h.state().engine.session().edit.values.clone();
+    press(&mut h, Key::Space);
+    assert_eq!(h.state().engine.session().edit.values, before, "choosing an unavailable view changes nothing");
+    let said: Vec<String> =
+        h.query_all_by_role(Role::Label).filter(|n| n.accesskit_node().live() == Live::Polite).filter_map(|n| n.accesskit_node().label()).collect();
+    assert!(said.iter().any(|w| w.contains("not available")), "the refusal is announced through a live region: {said:?}");
+    assert_eq!(h.get_by_role_and_label(Role::RadioButton, PIANO).accesskit_node().toggled(), Some(Toggled::True));
+}

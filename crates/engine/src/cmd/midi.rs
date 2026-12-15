@@ -1,10 +1,10 @@
 //! MIDI note editing (MIDI Editor, pencil on MIDI tracks).
-use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, tracks_required};
+use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, str_param, tracks_required};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_midi::{Note, Sequence};
-use soundcraft_model::{Clip, ClipContent, ClipId};
+use soundcraft_model::{Clip, ClipContent, ClipId, Session};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 pub fn specs() -> Vec<CommandSpec> {
@@ -23,7 +23,68 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("midi.note_edit", "Edit Note", [], None, "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?}", always, note_edit),
         cmd!("midi.note_delete", "Delete Notes", [], None, "{clip, indices: [n]}", always, note_delete),
         cmd!("midi.notes_move", "Move Notes", [], None, "{clip, indices: [n], ticks?: 0, semitones?: 0}", always, notes_move),
+        cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
     ]
+}
+
+/// How the MIDI Editor shows the clip it edits. Only the piano roll exists so far; the step grid
+/// and the fretboard are named so the editor's view switch can show them as not available yet.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MidiEditorView {
+    PianoRoll,
+    StepGrid,
+    Fretboard,
+}
+
+impl MidiEditorView {
+    pub const ALL: [MidiEditorView; 3] = [MidiEditorView::PianoRoll, MidiEditorView::StepGrid, MidiEditorView::Fretboard];
+
+    /// The id `midi.editor_view` takes and returns.
+    pub fn id(self) -> &'static str {
+        match self {
+            MidiEditorView::PianoRoll => "piano_roll",
+            MidiEditorView::StepGrid => "step_grid",
+            MidiEditorView::Fretboard => "fretboard",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|v| v.id() == id)
+    }
+
+    /// Whether the editor can show this view yet.
+    pub fn available(self) -> bool {
+        self == MidiEditorView::PianoRoll
+    }
+
+    /// The view the MIDI Editor shows in `s`. A saved value naming a view that is not available
+    /// (from a newer version, say) shows the piano roll.
+    pub fn current(s: &Session) -> Self {
+        let code = s.edit.value(VIEW_KEY, 0.0);
+        Self::ALL.into_iter().find(|v| f64::from(*v as u8) == code && v.available()).unwrap_or(MidiEditorView::PianoRoll)
+    }
+}
+
+/// The key in the session's view settings that keeps the MIDI Editor's view.
+const VIEW_KEY: &str = "midi.editor_view";
+
+/// Set (or, without `view`, report) the MIDI Editor's view. A view that is not available yet is
+/// refused and the current one kept, so no caller lands on an empty editor.
+fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
+    if p.get("view").is_none_or(Value::is_null) {
+        return Ok(json!({"view": MidiEditorView::current(e.session()).id()}));
+    }
+    let Some(id) = str_param(p, "view") else {
+        return Err(bad("midi.editor_view", "view must be a string: piano_roll, step_grid or fretboard"));
+    };
+    let view = MidiEditorView::from_id(id).ok_or_else(|| bad("midi.editor_view", "unknown view; use piano_roll, step_grid or fretboard"))?;
+    if !view.available() {
+        return Err(bad("midi.editor_view", format!("the {} view is not available yet", id.replace('_', " "))));
+    }
+    if MidiEditorView::current(e.session()) != view {
+        e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));
+    }
+    Ok(json!({"view": view.id()}))
 }
 
 fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
@@ -155,6 +216,18 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, TrackKind};
+
+    #[test]
+    fn editor_view_keeps_the_piano_roll_and_refuses_views_not_built_yet() {
+        let mut e = Engine::default();
+        assert_eq!(e.execute("midi.editor_view", &json!({"view": "piano_roll"})).unwrap()["view"], "piano_roll");
+        for view in [json!("step_grid"), json!("fretboard"), json!("score"), json!(1)] {
+            let before = e.session().edit.values.clone();
+            assert!(e.execute("midi.editor_view", &json!({"view": view})).is_err(), "{view} should be refused");
+            assert_eq!(e.session().edit.values, before, "a refused {view} changed the settings");
+            assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "piano_roll");
+        }
+    }
 
     #[test]
     fn create_clip_add_edit_move_delete() {

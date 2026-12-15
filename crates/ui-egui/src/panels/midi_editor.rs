@@ -4,6 +4,7 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
+use soundcraft_engine::cmd::MidiEditorView;
 use soundcraft_model::{ClipContent, ClipId, Tool};
 use soundcraft_time::TICKS_PER_QUARTER;
 
@@ -19,6 +20,8 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
+    /// What the editor last said through its live region (see [`live_region`]).
+    pub announcement: Option<String>,
 }
 
 impl MidiEditorState {
@@ -195,13 +198,15 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     ui.painter().rect_filled(full, 0.0, t.panel_bg);
     let header = Rect::from_min_size(full.min, vec2(full.width(), 22.0));
     ui.painter().rect_filled(header, 0.0, t.panel_bg2);
-    ui.painter().text(
+    let title = ui.painter().text(
         pos2(header.min.x + 8.0, header.center().y),
         Align2::LEFT_CENTER,
         crate::localization::text("MIDI EDITOR"),
         bold(11.5),
         t.header_text,
     );
+    let info_x = view_switch(app, ui, header, title.max.x + SWITCH_GAP);
+    live_region(app, ui, header);
     let Some(cid) = target_clip(app) else {
         empty_state(app, ui, full, header);
         return;
@@ -210,7 +215,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
     ui.painter().text(
-        pos2(header.min.x + 110.0, header.center().y),
+        pos2(info_x, header.center().y),
         Align2::LEFT_CENTER,
         crate::localized_format!(
             "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove",
@@ -253,6 +258,97 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     note_pointer(app, ui, &g, cid, s.edit.tool == Tool::Pencil);
     note_keys(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
+}
+
+/// The space between the editor's title, the view switch and the text after it.
+const SWITCH_GAP: f32 = 12.0;
+/// One view button of the switch.
+const SWITCH_BUTTON: egui::Vec2 = vec2(22.0, 18.0);
+
+/// Each view's icon and its translated name, which says so while the view is not available yet.
+fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
+    match view {
+        MidiEditorView::PianoRoll => ("piano_keys", crate::localization::text("Piano roll")),
+        MidiEditorView::StepGrid => ("drum", crate::localization::text("Step grid (not available yet)")),
+        MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard (not available yet)")),
+    }
+}
+
+/// Say `words` through the editor's live region: the result or refusal of something the editor
+/// ran, which the focused control does not show itself.
+fn announce(app: &mut SoundApp, words: String) {
+    app.midi.announcement = Some(words);
+}
+
+/// The editor's live region: a node carrying the last announcement, so a screen reader speaks it.
+/// The words also reach the status line, which is what sighted users read.
+fn live_region(app: &SoundApp, ui: &mut Ui, header: Rect) {
+    let Some(words) = app.midi.announcement.as_deref() else { return };
+    let id = ui.scope_id().with("midi_editor_announcement");
+    ui.interact(Rect::from_min_size(header.min, vec2(1.0, 1.0)), id, Sense::hover());
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_label(words);
+        node.set_live(egui::accesskit::Live::Polite);
+    });
+}
+
+/// The view switch in the header: one radio button per view, drawn as an icon. Views that are not
+/// built yet show as unavailable but stay in the Tab order, so a keyboard or screen-reader user
+/// finds them and hears why; choosing one runs `midi.editor_view`, whose refusal is announced. egui's
+/// arrow-key focus moves along the switch. Returns where the header's text goes next.
+///
+/// The buttons are drawn here rather than with the shared icon button because an unavailable view
+/// has to report disabled while it keeps the focus and the click.
+fn view_switch(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 {
+    let t = Tokens::current();
+    let current = MidiEditorView::current(app.engine.session());
+    let mut x = left;
+    let mut chosen = None;
+    for view in MidiEditorView::ALL {
+        let (icon, name) = view_icon_and_name(view);
+        let available = view.available();
+        let r = Rect::from_min_size(pos2(x, header.center().y - SWITCH_BUTTON.y / 2.0), SWITCH_BUTTON);
+        x = r.max.x + 2.0;
+        let id = ui.scope_id().with(("midi_view", view.id()));
+        let resp = ui.interact(r, id, Sense::click());
+        let on = view == current;
+        // Reported as disabled while it is not available, though it keeps the focus and the click.
+        resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::RadioButton, available, on, name));
+        let fill = if on {
+            t.mode_on
+        } else if available && resp.hovered() {
+            t.button_hi
+        } else {
+            t.button
+        };
+        let tint = if on {
+            t.mode_on_text
+        } else if available {
+            t.text
+        } else {
+            t.text_dim
+        };
+        ui.painter().rect(r, 3.0, fill, Stroke::new(1.0, t.button_border), StrokeKind::Inside);
+        let icon_rect = Rect::from_center_size(r.center(), vec2(r.height() - 4.0, r.height() - 4.0));
+        crate::icons::draw(ui.painter(), icon_rect, icon, tint);
+        if !available {
+            // A slash over the icon, so "not available" is not told by colour alone.
+            ui.painter().line_segment([icon_rect.left_top(), icon_rect.right_bottom()], Stroke::new(1.2, t.text_dim));
+        }
+        if resp.has_focus() {
+            crate::widgets::focus_ring(ui.painter(), r);
+        }
+        if resp.on_hover_text(name).clicked() {
+            chosen = Some(view);
+        }
+    }
+    if let Some(view) = chosen
+        && let Err(e) = app.run("midi.editor_view", json!({"view": view.id()}))
+    {
+        announce(app, e);
+    }
+    x + SWITCH_GAP
 }
 
 /// The empty state: a prompt that adds a clip on the selected MIDI track when clicked.
