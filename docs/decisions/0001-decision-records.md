@@ -1,7 +1,7 @@
 # 0001. Decision records
 
 - **Status:** Proposed
-- **Date:** 2026-12-14 (revised 2026-12-15 after review)
+- **Date:** 2026-12-14 (revised 2026-12-15 after review, twice)
 
 ## Context
 
@@ -26,13 +26,14 @@ SoundCraft only.
 1. **Records** live in `docs/decisions/`, follow the template in its README, and start as
    Proposed. The README says when a record is needed.
 2. **Ready for review.** The author marks a record ready by taking its PR out of draft. The
-   objection window starts then.
+   objection window starts then. Review while the PR is a draft is welcome, but no time counts
+   toward the window and nothing restarts it.
 3. **Adversarial review.** At least one reviewer who did not write the record is asked to break
    it. They look for failure modes, constraints it misses, conflicts with accepted records, and
    claims that cannot be tested. Findings go in the PR; the author answers each one by changing
    the record or saying why not. Agents can be reviewers.
-4. **Objection window.** 7 days after the record is marked ready. A substantive revision
-   restarts it: one that changes what the record guarantees, assumes or requires of a PR.
+4. **Objection window.** 7 days after the record is marked ready. A substantive revision made
+   after that restarts it: one that changes what the record guarantees, assumes or requires of a PR.
    Typo-level changes (wording, links, no change of meaning) do not restart it, and typo-level
    amendments to an accepted record may be accepted without waiting.
 5. **Objections.** Answering an objection is not resolving it. An objection is resolved when
@@ -50,10 +51,14 @@ SoundCraft only.
    changes a contract an accepted record sets, or an established architectural contract (a
    layer boundary, a realtime rule, a file format). Then it needs a record or an amendment first.
 10. **Compliance.** A record can be accepted before the code meets it. Known gaps are listed in
-   the record's `## Compliance` section, each with a linked issue. A PR that closes a gap
-   removes it from the list and cites the record.
+   the record's `## Compliance` section, and each gap's issue is filed and linked there before
+   the record is accepted. A PR that closes a gap removes it from the list and cites the record.
 11. **Lessons.** Mistakes worth not repeating go in [`docs/lessons.md`](../lessons.md), one
-   entry each. Agents read it before starting work. A lesson that becomes a rule moves into a
+   entry each. Agents read it before starting work.
+12. **Index and agent pointer.** `docs/decisions/README.md` keeps an index of every record
+   (number, title, status, scope, link); a PR that adds a record or changes its status updates
+   it. `AGENTS.md` keeps one line pointing agents to that README, so it stays short and the
+   index lives in one place. A lesson that becomes a rule moves into a
    record and the entry links to it.
 
 ## Alternatives considered
@@ -91,7 +96,8 @@ SoundCraft only.
   - **0005. Plugin isolation and deadlines.** Which plugins run in another process and when
     (scan, parameter discovery, playback), and what the renderer does when a plugin misses its
     deadline: live (drop only the affected path, discard late results safely) and offline
-    (wait or fail, never silently omit). May fold into 0004.
+    (wait or fail, never silently omit). Kept separate from 0004: the renderer needs a
+    missed-deadline policy whether or not a plugin runs in another process.
 
 ## Compliance
 

@@ -1,7 +1,7 @@
 # 0002. Unsafe code
 
 - **Status:** Proposed
-- **Date:** 2026-12-14 (revised 2026-12-15 after review)
+- **Date:** 2026-12-14 (revised 2026-12-15 after review, twice)
 - **Cites:** [0001](0001-decision-records.md)
 
 ## Context
@@ -90,9 +90,10 @@ questions.
    Convenience, speed or avoiding a dependency is not a reason. Each exception is listed below
    and changed only by amending this record.
 3. **Permitted locations.** An excepted crate sets `unsafe_code = "deny"`, keeps the workspace
-   clippy lints, and allows `unsafe` only at the modules or functions the table below lists for
-   it, test helpers included. An `allow` anywhere else, even inside an excepted crate, breaks
-   this record.
+   clippy lints, and allows `unsafe` only in the modules and named functions the table below
+   lists for it, test helpers included, and only for the operations listed. An `allow` anywhere
+   else, even inside an excepted crate and even if the number of exceptions stays the same,
+   breaks this record.
 4. **Interface contract.** Each exception documents, in its crate (for example in the `ffi`
    module's documentation):
    - the safety invariants the crate relies on;
@@ -120,8 +121,8 @@ questions.
 
 | Crate | Responsibility | Why `unsafe` | Permitted locations |
 |---|---|---|---|
-| `soundcraft-clap-host` | Load and run CLAP plugins; scan them out of process | CLAP's C ABI: raw function-pointer tables, host callbacks, native editor windows | `src/ffi` tree; three scanner OS calls in `src/isolated.rs` |
-| `soundcraft-vst3-host` | Load and run VST3 plugins; scan them out of process | VST3's COM-style ABI: vtables, reference counting, host interfaces, native editor windows | `src/ffi` tree; three scanner OS calls in `src/isolated.rs`; three fixture helpers in `tests/common/mod.rs` |
+| `soundcraft-clap-host` | Load and run CLAP plugins; scan them out of process | CLAP's C ABI: raw function-pointer tables, host callbacks, native editor windows | `src/ffi` tree; in `src/isolated.rs`: `wait_readable` (`poll` on Unix, `PeekNamedPipe` on Windows) and `reaped` (`waitpid` on Unix) |
+| `soundcraft-vst3-host` | Load and run VST3 plugins; scan them out of process | VST3's COM-style ABI: vtables, reference counting, host interfaces, native editor windows | `src/ffi` tree; in `src/isolated.rs`: `wait_readable` (`poll` on Unix, `PeekNamedPipe` on Windows) and `reaped` (`waitpid` on Unix); in `tests/common/mod.rs`: `set_fixture_activation_mode`, `set_fixture_echo_memory` and `take_fixture_calls` (loading the fixture library and calling its test symbols) |
 | `soundcraft-au-host` | List, load and run Audio Units (macOS only) | Audio Unit and CoreAudio C APIs, render callbacks, hand-declared `#[repr(C)]` structs | `src/ffi.rs` |
 
 ## Alternatives considered
@@ -147,8 +148,9 @@ Required by this record (tooling may follow in later PRs, each citing this recor
 
 - **Location check.** A check that every `#[allow(unsafe_code)]` and every crate that does not
   inherit the workspace `unsafe_code` setting is at a location listed above, test code included.
-  It has negative controls: a sample `allow` at an unlisted location, and a crate that overrides
-  the setting without a listing, must each make the check fail.
+  It has negative controls, each of which must make the check fail: an `allow` on an unlisted
+  function in a file that has listed ones (for example a new function in `src/isolated.rs`), an
+  `allow` on an unlisted module, and a crate that overrides the setting without a listing.
 - **`// SAFETY:` comments.** `clippy::undocumented_unsafe_blocks = "deny"` in the three crates.
 - **Layouts.** Compile-time size, alignment and field-offset assertions for the Audio Unit
   structs, replacing or extending the macOS test.
@@ -165,15 +167,15 @@ Required by this record (tooling may follow in later PRs, each citing this recor
 
 ## Compliance
 
-Known gaps against this record (issues to be filed once it is accepted):
+Known gaps against this record. Each gets an issue, linked here before the record is accepted:
 
-- No crate has an interface contract yet.
-- No location check exists.
-- `clippy::undocumented_unsafe_blocks` is not enabled.
+- No crate has an interface contract yet (issue: to be filed).
+- No location check exists (issue: to be filed).
+- `clippy::undocumented_unsafe_blocks` is not enabled (issue: to be filed).
 - Audio Unit layout checks are test-time, macOS-only, and cover sizes and some offsets, not
-  alignment or every field.
+  alignment or every field (issue: to be filed).
 - The `Cargo.toml` comments in `clap-host` and `vst3-host` describe the allowed locations
-  wrongly.
+  wrongly (issue: to be filed).
 
 ## Amendments
 

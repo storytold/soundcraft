@@ -5,6 +5,16 @@ implements it: what problem it solves, what it must not break, what was chosen, 
 rejected and how we will know it holds. Records are reviewed and accepted as described in
 [0001](0001-decision-records.md).
 
+## Index
+
+| Record | Title | Status | Scope |
+|---|---|---|---|
+| [0001](0001-decision-records.md) | Decision records | Proposed | How records are proposed, reviewed, accepted and tracked |
+| [0002](0002-unsafe-code.md) | Unsafe code | Proposed | Where `unsafe` may appear and what each exception documents |
+
+Update this table when a record is added or its status changes. `AGENTS.md` points agents
+here with one line; keep the detail in this file.
+
 ## When a record is needed
 
 Write a record before implementing:
@@ -28,7 +38,8 @@ first, renumber yours before merging.
 
 ## Status
 
-- **Proposed**: open for review. Not binding.
+- **Proposed**: open for review. Not binding. The objection window starts when the record's PR
+  leaves draft (see 0001).
 - **Accepted**: binding. PRs that implement it cite it.
 - **Rejected**: kept for the record, with the reason.
 - **Superseded by NNNN**: replaced by a later record, which links back.
