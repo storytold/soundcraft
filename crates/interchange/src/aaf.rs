@@ -47,10 +47,13 @@ fn fail(s: impl Into<String>) -> ImportError {
     ImportError(s.into())
 }
 
-fn all_media_missing<'a>(paths: impl Iterator<Item = &'a str>) -> ImportError {
-    let mut message = String::from("Missing media: none of the referenced files were found");
-    for (index, path) in paths.enumerate() {
-        message.push_str(if index == 0 { ": " } else { ", " });
+fn no_audio_sources<'a>(mut paths: impl Iterator<Item = &'a str>) -> ImportError {
+    let Some(first) = paths.next() else {
+        return fail("AAF composition contains no audio sources to import");
+    };
+    let mut message = format!("Missing media: none of the referenced files were found: {first}");
+    for path in paths {
+        message.push_str(", ");
         message.push_str(path);
     }
     fail(message)
@@ -957,8 +960,8 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     for m in &b.missing {
         b.warnings.push(format!("Missing media: {}; locator={}; {} edit(s) skipped", m.path, m.url, m.edits));
     }
-    if b.sources.is_empty() && !b.missing.is_empty() {
-        return Err(all_media_missing(b.missing.iter().map(|m| m.path.as_str())));
+    if b.sources.is_empty() {
+        return Err(no_audio_sources(b.missing.iter().map(|m| m.path.as_str())));
     }
     let mut rates: Vec<u32> = b.sources.iter().map(|s| s.sample_rate).collect();
     rates.sort_unstable();
@@ -1067,7 +1070,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         sources.push(Media { file_reference, key: i.to_string(), name, path, channels, frames: src.frames, sample_rate: src.sample_rate });
     }
     let Some(sample_rate) = sources.first().map(|s| s.sample_rate) else {
-        return Err(all_media_missing(missing.iter().map(|(_, path)| path.as_str())));
+        return Err(no_audio_sources(missing.iter().map(|(_, path)| path.as_str())));
     };
     if sources.iter().any(|s| s.sample_rate != sample_rate) {
         return Err(fail("Require at least one source and a single source sample rate; no resampling yet"));

@@ -721,6 +721,20 @@ fn sound_composition(name: &str, rate: craft_aaf::time::FrameRate, items: Vec<cr
     }
 }
 
+#[test]
+fn filler_only_preview_does_not_ask_to_relink_missing_files() {
+    use craft_aaf::model::{CItem, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let composition = sound_composition("Silence", FrameRate::FPS_25, vec![CItem::Filler(Tick::from_units(25, 25))]);
+    f.write(&Document { compositions: vec![composition], ..Default::default() });
+    let mut engine = existing();
+    let before = engine.session().to_json().unwrap();
+    let err = engine.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap_err().to_string();
+    assert!(err.contains("no audio sources") && !err.contains("Missing media"), "{err}");
+    assert_eq!(engine.session().to_json().unwrap(), before);
+}
+
 /// One edit of `frames` (at 25 fps) from `source`, starting `start` samples into it.
 fn cut(source: usize, start: i64, frames: i64) -> craft_aaf::model::CItem {
     use craft_aaf::time::Tick;
