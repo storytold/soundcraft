@@ -11,9 +11,9 @@ pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
     for t in s.tracks.iter().filter(|t| in_edit_window(s, t)) {
         found |= t.id == id;
         if !found {
-            top += track_height(t) + 1.0;
+            top += track_height(&app.engine, t) + 1.0;
         }
-        total += track_height(t) + 1.0;
+        total += track_height(&app.engine, t) + 1.0;
     }
     if found {
         let l = &mut app.edit_layout;
@@ -93,11 +93,19 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
         (Some(z), None) => {
             l.zoom_back = Some(l.scroll_y);
             let content_top = l.rows.first().map_or(0.0, |(_, r)| r[1]);
-            if let Some((_, r)) = l.rows.iter().find(|(id, _)| z.heights.iter().any(|(t, _)| t.0 == *id)) {
+            // A toggle set on the document directly may list the fitted tracks in `heights`.
+            let fitted = |id: u64| app.engine.zoom_toggle_tracks().iter().chain(z.heights.iter().map(|(t, _)| t)).any(|t| t.0 == id);
+            if let Some((_, r)) = l.rows.iter().find(|(id, _)| fitted(*id)) {
                 l.scroll_y = r[1] - content_top;
             }
         }
-        (None, Some(y)) => (l.scroll_y, l.zoom_back) = (y, None),
+        (None, Some(y)) => {
+            // The tracks may have changed since (another session opened), so stay within them.
+            let s = app.engine.session();
+            let content: f32 = s.tracks.iter().filter(|t| in_edit_window(s, t)).map(|t| track_height(&app.engine, t) + 1.0).sum();
+            let view_h = l.timeline[3] - l.timeline[1];
+            (l.scroll_y, l.zoom_back) = (y.clamp(0.0, (content - view_h + 40.0).max(0.0)), None);
+        }
         _ => {}
     }
 }
