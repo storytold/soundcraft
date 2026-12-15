@@ -31,6 +31,12 @@ impl SoundApp {
     /// Build an app around an engine and optional player, initialising UI, recording, autosave, control and
     /// synthetic-input state.
     pub fn new(engine: Engine, player: Option<Player>, services: Services) -> Self {
+        #[cfg(any(unix, windows))]
+        let engine = {
+            let mut engine = engine;
+            engine.defer_catalog = true;
+            engine
+        };
         SoundApp {
             recent_seen: engine.path.clone(),
             recent_changed: false,
@@ -39,6 +45,7 @@ impl SoundApp {
             player,
             recorder: None,
             record_start: 0,
+            record_heard_lag: 0,
             punch: None,
             recorder_failed: false,
             midi_inputs: None,
@@ -96,6 +103,10 @@ impl SoundApp {
             sample_reads: Vec::new(),
             synthetic_grace: 0,
             control_rx: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            agents: None,
+            agent_input_roots: None,
+            remote_request: false,
             gesture_acks: VecDeque::new(),
             pending_shots: Vec::new(),
             doc_epoch: 0,
@@ -133,6 +144,8 @@ impl SoundApp {
             video: video_track::VideoPool::default(),
             bounce: None,
             imports: import::Imports::default(),
+            #[cfg(any(unix, windows))]
+            media: Default::default(),
             #[cfg(test)]
             _palette_lock: theme::lock_test_palette(),
             #[cfg(test)]
@@ -143,6 +156,32 @@ impl SoundApp {
     pub fn with_control(mut self, rx: Receiver<ControlRequest>) -> Self {
         self.control_rx = Some(rx);
         self
+    }
+
+    /// Lets agents into this window while they may use it ([`crate::agents::Agents::allowed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn with_agents(mut self, agents: crate::agents::Agents) -> Self {
+        self.agents = Some(agents);
+        self
+    }
+
+    /// The agents link, for the AI Agents page of Preferences.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn agents(&self) -> Option<&crate::agents::Agents> {
+        self.agents.as_ref()
+    }
+
+    /// The agents link, for `ui.agent_settings`.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn agents_mut(&mut self) -> Option<&mut crate::agents::Agents> {
+        self.agents.as_mut()
+    }
+
+    /// Agent input has all been applied: what runs next is the person's again.
+    pub(crate) fn release_agent_input(&mut self) {
+        if self.agent_input_roots.is_some() && !crate::control::gesture_pending(self) {
+            self.agent_input_roots = None;
+        }
     }
 
     /// Per-frame logic: control channel, transport, document sync.
@@ -202,6 +241,8 @@ impl SoundApp {
         if ctx.current_pass_index() == 0 {
             bounce::step(self, ctx);
             import::step(self, ctx);
+            #[cfg(any(unix, windows))]
+            crate::media_catalog::step(self, ctx);
             updates_ui::tick(self, ctx);
         }
         if !self.pointer_down {
@@ -261,8 +302,15 @@ impl SoundApp {
         (elapsed as f32).clamp(0.0, 0.25)
     }
 
-    /// Lay out the whole window.
+    /// Lay out the whole window. While an agent's queued input is applied, the commands it runs
+    /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
+        let roots = self.agent_input_roots.clone();
+        soundcraft_engine::file_access::confine(roots.as_ref(), || self.ui_pass(ui));
+        self.release_agent_input();
+    }
+
+    fn ui_pass(&mut self, ui: &mut egui::Ui) {
         let _language = crate::localization::enter(self.ui.language);
         let ctx = ui.ctx().clone();
         // egui just processed the scripted key events. A scripted release while the host still
@@ -352,6 +400,7 @@ impl SoundApp {
             MainWindow::Edit => edit_window::show(self, ui),
             MainWindow::Mix => mix_window::show(self, ui),
         }
+        status_live_region(ui, &self.ui, false);
         if self.ui.mix_separate {
             mix_window::show_separate(self, &ctx);
         }
@@ -363,8 +412,8 @@ impl SoundApp {
         extra_windows::show(self, &ctx);
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
-        palette::show(self, &ctx);
-        dialogs::show(self, &ctx);
+        palette::show(self, ui);
+        dialogs::show(self, ui);
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
@@ -422,4 +471,31 @@ impl SoundApp {
             ctx.request_repaint();
         }
     }
+}
+
+/// The status line's message as a polite live region while it is one a feature asked screen
+/// readers to hear (`UiState::announcement`), in either window: the Mix window draws no status
+/// line of its own. Shown again every pass it applies. Each announcement is a new node, which
+/// screen readers announce on arrival, so the same message made twice is heard twice. With Mix in
+/// its own window, only one window publishes it, the Mix window while it has focus and the main
+/// window otherwise, so it isn't heard once per window. `in_separate_mix` says which is asking.
+pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separate_mix: bool) {
+    let announcement = &state.announcement;
+    if announcement.is_empty() || state.status != *announcement {
+        return;
+    }
+    if state.mix_separate {
+        let mix_focused = ui.ctx().input_for(crate::mix_window::separate_viewport(), |i| i.viewport().focused) == Some(true);
+        if in_separate_mix != mix_focused {
+            return;
+        }
+    }
+    let id = ui.unique_id().with(("status_live_region", state.announcements));
+    let ctx = ui.ctx();
+    ctx.register_accesskit_parent(id, ui.unique_id());
+    let _ = ctx.accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Status);
+        node.set_live(egui::accesskit::Live::Polite);
+        node.set_label(announcement.to_string());
+    });
 }

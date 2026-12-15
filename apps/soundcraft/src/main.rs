@@ -59,7 +59,7 @@ impl eframe::App for App {
         self.0.guarded(|app| app.logic(ctx));
         #[cfg(target_os = "macos")]
         if let Some(menu) = &mut self.3 {
-            menu.sync(&self.0);
+            menu.sync(&mut self.0);
         }
         // Files dropped on the window: audio on an instrument track or a Sampler window loads
         // the sampler; otherwise sessions open and audio/MIDI import.
@@ -187,6 +187,47 @@ fn services() -> Services {
     }
 }
 
+/// The window's agents link: the ArtCraft Launcher's switch (with the suite's `AI-MCP` flag) or
+/// SoundCraft's own consent (without it), the agent settings saved in the
+/// settings folder `dir` (where `soundcraft-cli mcp` reads them) and the folders agent requests run
+/// in. With `--control` the launch options manage the control channel for the whole run instead.
+fn agents(ctx: &egui::Context, dir: Option<std::path::PathBuf>, control_port: Option<u16>) -> soundcraft_ui_egui::agents::Agents {
+    use soundcraft_automation::agents as cli;
+    // A file a crashed (or, on macOS, quit) launch left behind names a port nothing serves.
+    if let Some(dir) = &dir {
+        craft_control::agents::remove_stale_connection(dir);
+    }
+    let switch = craft_control::agents::AgentSwitch::watch(cli::LAUNCHER_APP_ID, {
+        let ctx = ctx.clone();
+        move || ctx.request_repaint()
+    });
+    // One read of the file, so the settings and the consent come from the same save.
+    let (settings, connect_agents) = dir.as_deref().map(cli::read_agents).unwrap_or_default();
+    let save_dir = dir.clone();
+    let save: soundcraft_ui_egui::agents::SaveFn = Box::new(move |settings, connect_agents| match &save_dir {
+        Some(dir) => cli::write_settings(dir, settings, connect_agents).map_err(|e| format!("couldn't save the agent settings: {e}")),
+        None => Err("SoundCraft has no settings folder, so the agent settings can't be saved".into()),
+    });
+    let app = format!("SoundCraft {}", env!("SOUNDCRAFT_BUILT_VERSION"));
+    let scope_dir = dir.clone();
+    let scope: soundcraft_ui_egui::agents::ScopeFn = Box::new(move |folders| agent_scope(folders, scope_dir.as_deref()));
+    let agents = soundcraft_ui_egui::agents::Agents::new(dir, app, switch, connect_agents, settings, save, scope);
+    match control_port {
+        Some(port) => agents.launched_with_control(port),
+        None => agents,
+    }
+}
+
+/// What agent requests in the window may do with `folders`: the folder checks a headless agent
+/// session runs under (`soundcraft-cli mcp`), nothing writable in the settings folder `settings`.
+fn agent_scope(
+    folders: &craft_control::agents::AgentFolders,
+    settings: Option<&std::path::Path>,
+) -> Result<soundcraft_ui_egui::control::AgentScope, soundcraft_engine::file_access::RootError> {
+    let roots = soundcraft_automation::agents::roots_for(folders, settings)?;
+    Ok(soundcraft_ui_egui::control::AgentScope { folders: soundcraft_automation::agents::folders_answer(Some(&roots)), roots })
+}
+
 /// The window, Dock, taskbar and Alt-Tab icon. macOS gets Apple's icon grid (transparent margin);
 /// elsewhere the full tile. Regenerate with `packaging/icons.sh`.
 fn app_icon() -> Option<egui::IconData> {
@@ -281,6 +322,15 @@ fn prepare_launch() -> Option<Vec<std::ffi::OsString>> {
 }
 
 fn main() -> eframe::Result {
+    // A plugin-scan helper, started by the app itself to load one plugin file out of process
+    // (`soundcraft_vst3_host::isolated`): answer and exit before anything else, so it never opens
+    // a window, the user's log file or a launch profile.
+    let helper_args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
+    if let Some(code) =
+        soundcraft_vst3_host::isolated::worker_main(&helper_args).or_else(|| soundcraft_clap_host::isolated::worker_main(&helper_args))
+    {
+        std::process::exit(code);
+    }
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     // The compiled identity, so About and diagnostics report the Nightly feed version verbatim.
     soundcraft_ui_egui::set_build_version(env!("SOUNDCRAFT_BUILT_VERSION").to_owned());
@@ -321,8 +371,24 @@ fn main() -> eframe::Result {
         }
     }
 
-    let engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    // Scan VST3 and CLAP plugins in helper copies of this program, so one that crashes while it loads
+    // costs that plugin, not the session, and keep the results beside the log for next time.
+    match std::env::current_exe() {
+        Ok(exe) => {
+            let dir = env.config_dir.as_deref().filter(|_| env.prefs_enabled()).map(|d| d.join("plugin-scan"));
+            soundcraft_vst3_host::isolated::enable(exe.clone(), dir.as_ref().map(|d| d.join("vst3.json")));
+            soundcraft_clap_host::isolated::enable(exe, dir.map(|d| d.join("clap.json")));
+        }
+        Err(e) => log::warn!("plugins are scanned in-process: cannot find this program's path: {e}"),
+    }
+
+    let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
     let prefs = load_prefs(&env).unwrap_or_default();
+    #[cfg(any(unix, windows))]
+    {
+        engine.media_catalog = prefs.media_catalog.clone();
+        engine.catalog_index = env.config_dir.as_ref().map(|d| d.join("media-catalog.sqlite"));
+    }
     let mut options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(os_window::name_for(os_window::identity()))
@@ -397,6 +463,13 @@ fn main() -> eframe::Result {
             if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
                 let rx = control_server::start(port, cc.egui_ctx.clone());
                 app = app.with_control(rx);
+            }
+            // Agents in the open window: while agents may use SoundCraft (Let AI agents use this window on
+            // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
+            // window serves agents and publishes where. Not in a Nightly
+            // session, which the launcher doesn't list, nor in a run without preferences.
+            if !launch_profile::current().is_nightly() && env.prefs_enabled() {
+                app = app.with_agents(agents(&cc.egui_ctx, env.config_dir.clone(), control_port));
             }
             if previous_nightly_unclean || session_health_warning {
                 app.ui.status = if previous_nightly_unclean {
