@@ -640,8 +640,8 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
             _ => None,
         };
         if let Some(section) = section {
-            app.ui.playback_engine_section = section;
-            app.ui.playback_engine_section_request = Some(section);
+            app.playback_engine_section = section;
+            app.playback_engine_section_request = Some(section);
         }
         return;
     }
@@ -793,8 +793,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.playback_engine" => {
             let open = p.get("value").and_then(Value::as_bool).unwrap_or(!app.ui.show_playback_engine);
             app.ui.show_playback_engine = open;
-            app.ui.playback_engine_section = crate::PlaybackEngineSection::Combined;
-            app.ui.playback_engine_section_request = open.then_some(crate::PlaybackEngineSection::Combined);
+            app.playback_engine_section = crate::PlaybackEngineSection::Combined;
+            app.playback_engine_section_request = open.then_some(crate::PlaybackEngineSection::Combined);
             json!({"value": open})
         }
         // The engine catalog already exposes this command. Handling it here keeps the menu,
@@ -970,6 +970,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
                         app.ui = ns;
+                        app.playback_engine_section = crate::PlaybackEngineSection::Combined;
+                        app.playback_engine_section_request = None;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // The list is newest first, so this keeps the newest, as `recent::note` does.

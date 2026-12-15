@@ -463,6 +463,8 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);
     app.ui = st;
+    app.playback_engine_section = crate::PlaybackEngineSection::Combined;
+    app.playback_engine_section_request = None;
     Ok(())
 }
 
@@ -658,7 +660,7 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
     if !open {
         // Closed from the menu or by command: unapplied edits go, as with the close button.
         clear_replaced_edits_status(app);
-        app.ui.playback_engine_section_request = None;
+        app.playback_engine_section_request = None;
         ctx.data_mut(|d| {
             d.remove_temp::<(AudioConfig, AudioConfig)>(draft_id);
             d.remove_temp::<bool>(replaced_id);
@@ -683,9 +685,9 @@ fn playback_engine_with_systems(app: &mut SoundApp, ctx: &egui::Context, systems
     let mut refresh = false;
     let mut apply = false;
     let systems = systems.unwrap_or_else(|| audio_systems(ctx, false));
-    let section_request = app.ui.playback_engine_section_request.take();
+    let section_request = app.playback_engine_section_request.take();
     let scroll_target = section_request.map(playback_engine_scroll_target);
-    let title = playback_engine_title(app.ui.playback_engine_section);
+    let title = playback_engine_title(app.playback_engine_section);
     scroll_win(ctx, &mut open, title, playback_engine_window_id(), vec2(460.0, 360.0), |ui| {
         let hardware_heading = ui.heading(crate::localization::text("Hardware"));
         if scroll_target == Some(crate::PlaybackEngineSection::Hardware) {
@@ -1200,8 +1202,8 @@ mod playback_engine_menu_tests {
 
         let app = harness.state();
         assert!(app.ui.show_playback_engine);
-        assert_eq!(app.ui.playback_engine_section, crate::PlaybackEngineSection::PlaybackEngine);
-        assert_eq!(app.ui.playback_engine_section_request, None, "the renderer consumes the section request");
+        assert_eq!(app.playback_engine_section, crate::PlaybackEngineSection::PlaybackEngine);
+        assert_eq!(app.playback_engine_section_request, None, "the renderer consumes the section request");
         assert_eq!(
             harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())),
             Some((original.clone(), draft.clone()))
@@ -1212,7 +1214,7 @@ mod playback_engine_menu_tests {
 
         harness.state_mut().run("window.playback_engine", json!({"value": true})).unwrap();
         harness.run_steps(3);
-        assert_eq!(harness.state().ui.playback_engine_section, crate::PlaybackEngineSection::Combined);
+        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::Combined);
         let _default_title = harness.get_by_role_and_label(Role::Window, "Playback Engine").rect();
         let default_section = section_rect(&harness, "Hardware");
         let default_window = harness.ctx.memory(|memory| memory.area_rect(playback_engine_window_id())).unwrap();
@@ -1225,8 +1227,8 @@ mod playback_engine_menu_tests {
         let command = crate::menus::command_for_path(midi_path, &aliases).unwrap();
         crate::menus::invoke_menu(harness.state_mut(), &command, midi_path);
         harness.run_steps(3);
-        assert_eq!(harness.state().ui.playback_engine_section, crate::PlaybackEngineSection::Combined);
-        assert_eq!(harness.state().ui.playback_engine_section_request, None);
+        assert_eq!(harness.state().playback_engine_section, crate::PlaybackEngineSection::Combined);
+        assert_eq!(harness.state().playback_engine_section_request, None);
         assert!(visible_in_window(section_rect(&harness, "Hardware"), hardware_window));
         assert_eq!(harness.ctx.data(|data| data.get_temp::<(AudioConfig, AudioConfig)>(playback_engine_draft_id())), Some((original, draft)));
         assert!(harness.state().player.is_none());
