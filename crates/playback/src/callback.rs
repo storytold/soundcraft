@@ -836,6 +836,9 @@ impl AudioState {
         let monitoring = midi_live || audio_monitoring;
         if !self.playing && !monitoring {
             self.drop_midi();
+            // Rendered frames not yet played are stale too: monitoring that starts again begins fresh.
+            self.pending_len = 0;
+            self.read = 0.0;
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
