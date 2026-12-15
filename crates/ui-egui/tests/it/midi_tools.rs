@@ -132,4 +132,60 @@ fn draw_adds_notes_and_erase_removes_them_by_click_and_by_drag() {
     assert_eq!(notes(&app, clip), 0, "a drag with Erase deletes every note it crosses, also between frames");
     app.run("edit.undo", json!({})).unwrap();
     assert_eq!(notes(&app, clip), 3, "and one undo brings them all back");
+
+    // The last stretch and the release in one frame: the notes on that stretch go too.
+    frame(&ctx, &mut app, vec![Event::PointerMoved(a)]);
+    frame(&ctx, &mut app, vec![button(a, true)]);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(a + vec2(12.0, 0.0))]);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(b), button(b, false)]);
+    assert_eq!(notes(&app, clip), 0, "the stretch moved on the release frame is erased too");
+    app.run("edit.undo", json!({})).unwrap();
+
+    // A second note in the very same place as the middle one: a drag across takes both.
+    let first = app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"][1].clone();
+    app.run("midi.note_add", json!({"clip": clip, "pitch": first["pitch"], "start_ticks": first["start"], "length_ticks": first["length"]})).unwrap();
+    assert_eq!(notes(&app, clip), 4);
+    frame(&ctx, &mut app, vec![Event::PointerMoved(a)]);
+    frame(&ctx, &mut app, vec![button(a, true)]);
+    for step in 1..=10 {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(a + (b - a) * (step as f32 / 10.0))]);
+    }
+    frame(&ctx, &mut app, vec![button(b, false)]);
+    assert_eq!(notes(&app, clip), 0, "notes stacked in one place are all erased");
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(notes(&app, clip), 3);
+}
+
+#[test]
+fn an_erase_drag_is_dropped_when_the_clip_changes_under_it() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    for _ in 0..6 {
+        frame(&ctx, &mut app, vec![]);
+    }
+    let body = ctx.data(|d| d.get_temp::<Rect>(Id::unique("soundcraft-midi-body"))).unwrap();
+    let at = |x: f32| pos2(body.left() + x, body.top() + 60.0);
+    app.run("midi.editor_tool", json!({"tool": "draw"})).unwrap();
+    for x in [200.0, 300.0, 400.0] {
+        click(&ctx, &mut app, at(x));
+    }
+    assert_eq!(notes(&app, clip), 3);
+    app.run("midi.editor_tool", json!({"tool": "erase"})).unwrap();
+    // Across the middle note only.
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(270.0))]);
+    frame(&ctx, &mut app, vec![button(at(270.0), true)]);
+    for x in [290.0, 310.0, 330.0] {
+        frame(&ctx, &mut app, vec![Event::PointerMoved(at(x))]);
+    }
+    // Something else deletes the first note meanwhile: the middle one's index now names the last.
+    app.run("midi.note_delete", json!({"clip": clip, "indices": [0]})).unwrap();
+    frame(&ctx, &mut app, vec![Event::PointerMoved(at(330.0))]);
+    frame(&ctx, &mut app, vec![button(at(330.0), false)]);
+    let left = app.run("midi.notes", json!({"clip": clip})).unwrap()["notes"].as_array().unwrap().len();
+    assert_eq!(left, 2, "nothing the drag did not cross is erased");
 }
