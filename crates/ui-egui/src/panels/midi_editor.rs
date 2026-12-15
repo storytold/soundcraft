@@ -306,9 +306,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // The insertion point is shared with the Edit window.
-    let cursor = s.tempo.samples_to_ticks_f(s.edit.selection.start, sr) - base_tick as f64;
-    if (0.0..=len_ticks as f64).contains(&cursor) {
-        let x = roll.min.x + cursor as f32 * px_per_tick;
+    let cursor = s.edit.selection.start;
+    if (clip.start..=clip.end()).contains(&cursor) {
+        // The roll's edges represent the actual clip bounds, which may fall between ticks.
+        let start_tick = s.tempo.samples_to_ticks_f(clip.start, sr);
+        let end_tick = s.tempo.samples_to_ticks_f(clip.end(), sr);
+        let cursor_tick = s.tempo.samples_to_ticks_f(cursor, sr);
+        let fraction = if end_tick > start_tick { ((cursor_tick - start_tick) / (end_tick - start_tick)).clamp(0.0, 1.0) } else { 0.0 };
+        let x = roll.min.x + fraction as f32 * roll.width();
         ui.painter().with_clip_rect(roll).line_segment([pos2(x, roll.min.y), pos2(x, roll.max.y)], Stroke::new(1.0, t.insertion));
     }
     // Notes.

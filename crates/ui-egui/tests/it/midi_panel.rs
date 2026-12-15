@@ -186,6 +186,58 @@ fn clicking_empty_roll_places_the_edit_cursor() {
 }
 
 #[test]
+fn the_edit_cursor_is_visible_only_within_the_actual_clip_bounds() {
+    use soundcraft_ui_egui::theme::Tokens;
+
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("track.new", json!({"name":"Keys", "kind":"midi"})).unwrap();
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+
+    for start in [1200, 1013] {
+        let end = start + 48_000;
+        let clip = app.run("midi.new_clip", json!({"track":"Keys", "start":start, "end":end})).unwrap()["clip"].as_u64().unwrap();
+        app.run("edit.select", json!({"clips":[clip]})).unwrap();
+        for (sample, expected_fraction) in [(start - 1, None), (start, Some(0.0)), (start + 24_000, Some(0.5)), (end, Some(1.0)), (end + 1, None)] {
+            app.run("edit.select", json!({"start":sample, "keep_clips":true})).unwrap();
+            for _ in 0..3 {
+                frame(&ctx, &mut app, vec![]);
+            }
+            let body = panel(&ctx);
+            let roll_left = body.left() + 48.0;
+            let roll_right = body.right() - 4.0;
+            let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), ..Default::default() };
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            });
+            output.textures_delta.clear();
+            let cursors: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::LineSegment { points, stroke }
+                        if stroke.color == Tokens::current().insertion && points[0].y == body.top() + 22.0 && points[0].x == points[1].x =>
+                    {
+                        Some(points[0].x)
+                    }
+                    _ => None,
+                })
+                .collect();
+            match expected_fraction {
+                Some(fraction) => {
+                    assert_eq!(cursors.len(), 1, "cursor at sample {sample} in clip {start}..{end}");
+                    let expected_x = egui::lerp(roll_left..=roll_right, fraction);
+                    assert!((cursors[0] - expected_x).abs() < 0.02, "cursor at sample {sample}: {} vs {expected_x}", cursors[0]);
+                }
+                None => assert!(cursors.is_empty(), "cursor outside clip at sample {sample}"),
+            }
+        }
+    }
+}
+
+#[test]
 fn an_empty_roll_click_in_slip_mode_keeps_the_chosen_position() {
     use soundcraft_time::TICKS_PER_QUARTER;
 
