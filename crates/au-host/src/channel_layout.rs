@@ -46,7 +46,8 @@ impl AudioChannelLayout {
 pub(crate) enum BusLayout {
     /// The unit has no layout property on the bus (`kAudioUnitErr_InvalidProperty`).
     NotTaken,
-    /// The property is there but holds no layout (size 0).
+    /// The property is there but holds no layout: size 0, or `kAudioUnitErr_PropertyNotInUse`,
+    /// which is how Apple documents a layout property that is implemented but not set.
     Empty,
     /// A layout: its tag and how many channels it describes.
     Layout { tag: u32, channels: u32 },
@@ -54,6 +55,8 @@ pub(crate) enum BusLayout {
 
 /// `kAudioUnitErr_InvalidProperty`: the unit has no such property on the bus.
 pub(crate) const ERR_INVALID_PROPERTY: i32 = -10879;
+/// `kAudioUnitErr_PropertyNotInUse`: the bus takes a layout but has none set.
+const ERR_PROPERTY_NOT_IN_USE: i32 = -10850;
 /// `kAudio_ParamError`, for a reply too short to be a layout.
 const ERR_PARAM: i32 = -50;
 
@@ -76,7 +79,7 @@ impl BusLayout {
     pub(crate) fn read(info: (i32, u32), read: impl FnOnce(&mut [u32]) -> (i32, u32)) -> Result<BusLayout, i32> {
         let size = match info {
             (ERR_INVALID_PROPERTY, _) => return Ok(BusLayout::NotTaken),
-            (0, 0) => return Ok(BusLayout::Empty),
+            (0, 0) | (ERR_PROPERTY_NOT_IN_USE, _) => return Ok(BusLayout::Empty),
             (0, size) => size as usize,
             (st, _) => return Err(st),
         };
@@ -84,7 +87,7 @@ impl BusLayout {
         let mut buf = vec![0u32; size.max(TAG_LAYOUT_SIZE).div_ceil(4)];
         let reply = read(&mut buf);
         match (reply, buf.as_slice()) {
-            ((0, 0), _) => Ok(BusLayout::Empty),
+            ((0, 0) | (ERR_PROPERTY_NOT_IN_USE, _), _) => Ok(BusLayout::Empty),
             ((0, got), &[tag, bitmap, descriptions, ..]) if got as usize >= TAG_LAYOUT_SIZE => Ok(BusLayout::from_header(tag, bitmap, descriptions)),
             ((0, _), _) => Err(ERR_PARAM),
             ((st, _), _) => Err(st),
@@ -138,6 +141,9 @@ mod tests {
         let unread = |_: &mut [u32]| -> (i32, u32) { panic!("nothing to read") };
         assert_eq!(BusLayout::read((ERR_INVALID_PROPERTY, 0), unread), Ok(BusLayout::NotTaken));
         assert_eq!(BusLayout::read((0, 0), unread), Ok(BusLayout::Empty));
+        // Implemented but not set, whether asking about it or reading it says so.
+        assert_eq!(BusLayout::read((ERR_PROPERTY_NOT_IN_USE, 0), unread), Ok(BusLayout::Empty));
+        assert_eq!(BusLayout::read((0, 12), |_| (ERR_PROPERTY_NOT_IN_USE, 0)), Ok(BusLayout::Empty));
         assert_eq!(BusLayout::read((-10851, 0), unread), Err(-10851), "asking about it failed");
         // Stereo by two channel descriptions: 52 bytes, more than a tag layout.
         let described = |buf: &mut [u32]| {
