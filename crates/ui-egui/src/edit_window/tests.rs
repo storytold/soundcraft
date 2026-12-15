@@ -2974,6 +2974,27 @@ fn clip_name_pills_read_on_every_clip_body() {
     }
 }
 
+/// Where a crossfade's overlap lies on a selected clip, the neighbour's waveform is drawn over the
+/// selected body: on every selected body, solid or see-through over its lane, it keeps 3:1 and
+/// stays fainter than the clip's own waveform.
+#[test]
+fn a_crossfade_tail_reads_on_every_selected_body() {
+    let steps = [0u8, 85, 170, 255];
+    for rgb in steps.into_iter().flat_map(|r| steps.into_iter().flat_map(move |g| steps.into_iter().map(move |b| [r, g, b]))) {
+        let solid = clip_colors(rgb, true).0;
+        let see_through = [0u8, 40, 128, 230].map(|v| {
+            let lane = Color32::from_rgb(v, v, v);
+            crate::theme::composite(crate::theme::selected_body_over(rgb, lane, super::clips::CLIP_TRANSPARENCY), lane)
+        });
+        for body in std::iter::once(solid).chain(see_through) {
+            let tail = contrast(crate::theme::composite(crate::theme::crossfade_tail(rgb, true), body), body);
+            let own = contrast(clip_colors(rgb, true).2, body);
+            assert!(tail >= 3.0, "the crossfade tail over {body:?} is only {tail:.2}:1");
+            assert!(tail < own, "the crossfade tail over {body:?} ({tail:.2}:1) is no fainter than the clip's own waveform ({own:.2}:1)");
+        }
+    }
+}
+
 /// Where a tick is shorter than a sample and the view is zoomed in past one sample a point, a
 /// note's start can round onto a sample the tick cull reads back as the tick before. A note that
 /// starts inside the view, just short of its right edge, is still drawn.

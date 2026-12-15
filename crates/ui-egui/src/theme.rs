@@ -486,6 +486,13 @@ pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) 
     (shade(0.34), bar, tint(0.35))
 }
 
+/// The waveform of the clip a crossfade overlaps, drawn over this clip's body: fainter than the
+/// clip's own so it reads as the neighbour's. Over a selected body it stays dark enough to keep
+/// 3:1 on the darkest one `clip_colors` gives.
+pub fn crossfade_tail(rgb: [u8; 3], selected: bool) -> Color32 {
+    if selected { SELECTED_WAVE.gamma_multiply(0.75) } else { clip_colors(rgb, false).2.gamma_multiply(0.6) }
+}
+
 /// The waveform of a selected clip: near black, on the clip's full colour.
 const SELECTED_WAVE: Color32 = Color32::from_rgb(16, 16, 18);
 

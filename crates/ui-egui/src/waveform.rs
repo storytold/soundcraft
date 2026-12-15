@@ -181,10 +181,13 @@ impl Grid {
         let spp = s.edit.zoom.samples_per_px.max(0.01);
         let step = spp * f64::from(px);
         let scroll = s.edit.zoom.scroll as f64;
-        let p0 = (vis.min.x * ppp).floor();
+        // The columns reach a pixel past what is painted, within the band, so the outline of an
+        // edge column meets its true neighbour where a clip is painted in parts.
+        let reach = vis.expand2(vec2(px, 0.0)).intersect(band);
+        let p0 = (reach.min.x * ppp).floor();
         let k0 = ((scroll + f64::from((p0 + 0.5) * px - tl.min.x) * spp) / step).floor();
         let cy = ((band.center().y - weight * 0.5) * ppp).round() * px + weight * 0.5;
-        let cols = ((vis.max.x * ppp).ceil() - p0).max(0.0) as usize;
+        let cols = ((reach.max.x * ppp).ceil() - p0).max(0.0) as usize;
         Some(Grid { vis, tl_x: tl.min.x, scroll, spp, step, px, weight, cy, half: band.height() * 0.46, p0, k0, cols })
     }
 
@@ -278,8 +281,27 @@ impl Grid {
 
 #[cfg(test)]
 mod tests {
-    use super::mean_power;
+    use super::{Grid, mean_power};
+    use egui::{Painter, Rect, pos2};
     use soundcraft_mix::OVERVIEW_FRAMES;
+
+    /// A clip a selection covers in part is painted in parts, each through its own clip rect. Each
+    /// part's columns reach one pixel past it, so an outline at the part's edge is shaped by its
+    /// true neighbour, as when the clip is painted whole; they never reach past the clip itself.
+    #[test]
+    fn a_part_of_a_waveform_sees_the_columns_beside_it() {
+        let s = soundcraft_model::Session::default();
+        let ctx = egui::Context::default();
+        let (tl, band) = (Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 50.0)), Rect::from_min_max(pos2(100.0, 0.0), pos2(300.0, 50.0)));
+        let span = |clip: Rect| {
+            let g = Grid::new(&Painter::new(ctx.clone(), egui::LayerId::background(), clip), &s, tl, band).unwrap();
+            (g.p0 * g.px, (g.p0 + g.cols as f32) * g.px)
+        };
+        let (from, to) = span(Rect::from_min_max(pos2(150.0, 0.0), pos2(200.0, 50.0)));
+        assert!(from < 150.0 && to > 200.0, "the part's columns span {from}..{to}, not past 150..200");
+        let (from, to) = span(Rect::from_min_max(pos2(50.0, 0.0), pos2(350.0, 50.0)));
+        assert!(from >= 100.0 && to <= 300.0, "the columns span {from}..{to}, past the clip at 100..300");
+    }
 
     #[test]
     fn a_short_last_run_weighs_by_its_frames_in_the_power_view() {

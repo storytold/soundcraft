@@ -319,7 +319,7 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
 }
 
 /// How opaque a clip body is with Clip Transparency on.
-const CLIP_TRANSPARENCY: f32 = 0.55;
+pub(super) const CLIP_TRANSPARENCY: f32 = 0.55;
 
 /// The clip's filled body and outline. With a cut on the right, the single line between the two
 /// clips is drawn by the next one.
@@ -429,11 +429,7 @@ fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
     {
         let xf = Rect::from_min_max(pos2(x0, body_r.min.y), pos2(x_of(s, tl, prev.end()).min(x1), body_r.max.y)).intersect(vis);
         let tail = |selected: bool| {
-            if prev.muted || dim {
-                Color32::from_rgb(70, 70, 70)
-            } else {
-                clip_colors(prev.color.unwrap_or(track.color), selected).2.gamma_multiply(0.6)
-            }
+            if prev.muted || dim { Color32::from_rgb(70, 70, 70) } else { crate::theme::crossfade_tail(prev.color.unwrap_or(track.color), selected) }
         };
         // The tail takes the colours of the part of this clip it lies over.
         let (a, b) = g.covered.unwrap_or((x1, x1));
