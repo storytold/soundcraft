@@ -225,10 +225,7 @@ mod tests {
 
         e.execute("mix.record_arm", &json!({"tracks": [existing.0, next.0], "value": true})).unwrap();
         let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT);
-        assert_eq!(
-            plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
-            vec![(existing, vec![1, 2]), (next, vec![4, 5])]
-        );
+        assert_eq!(plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(), vec![(existing, vec![1, 2]), (next, vec![4, 5])]);
     }
 
     #[test]
