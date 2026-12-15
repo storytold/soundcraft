@@ -7,6 +7,7 @@ mod consolidate_selection;
 mod current_feet_frames_position;
 mod edit_modes;
 mod fader_merge_full_history;
+mod float_source_preservation;
 mod hostile_params;
 mod hostile_sessions;
 mod long_renders;
