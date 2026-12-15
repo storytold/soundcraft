@@ -732,6 +732,67 @@ fn locate_while_playing_drops_the_old_position_audio() {
     }
 }
 
+/// Stop, back to the session start and Play again (#2011): no effect on the track carries what
+/// it held from the last pass into the new one. The clip lies past the start, so anything heard
+/// at the start is left over.
+#[test]
+fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
+    use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+    let tone: Vec<f32> = (0..9600).map(|i| 0.5 * (i as f32 * 0.07).sin()).collect();
+    let effects = soundcraft_dsp::plugins().iter().filter(|i| !i.is_instrument && !soundcraft_dsp::is_generator(i.id));
+    let mut compared = 0;
+    for info in effects {
+        let mut s = soundcraft_model::Session::default();
+        s.edit.click = false;
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone()] })));
+        let id = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 48_000, 9600));
+        tr.mixer.inserts[0] = Some(Insert::new(info.id));
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
+        });
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+        let mut out = vec![0.0f32; 2 * 512];
+        // A fresh start is the reference: what the effect makes of silence on its own.
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        let mut fresh = Vec::new();
+        for _ in 0..8 {
+            st.fill(&mut out, 2);
+            fresh.extend_from_slice(&out);
+        }
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Locate(48_000)).unwrap();
+        tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+        let mut heard = 0.0f32;
+        for _ in 0..20 {
+            st.fill(&mut out, 2);
+            heard = out.iter().fold(heard, |m, x| m.max(x.abs()));
+        }
+        if heard < 0.01 {
+            continue; // this effect passes nothing of the fixture through
+        }
+        compared += 1;
+        tx.send(Cmd::Stop).unwrap();
+        st.fill(&mut out, 2);
+        tx.send(Cmd::Locate(0)).unwrap();
+        st.fill(&mut out, 2);
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        for (b, want) in fresh.chunks(out.len()).enumerate() {
+            st.fill(&mut out, 2);
+            let left = out.iter().zip(want).fold(0.0f32, |m, (x, w)| m.max((x - w).abs()));
+            assert!(left < 1e-4, "{}: block {b} from the start carries {left} of the last pass", info.id);
+        }
+    }
+    assert!(compared > 5, "the sweep compares the built-in effects ({compared} pass the fixture through)");
+}
+
 #[test]
 fn armed_tracks_are_heard_and_metered_after_playback_stops() {
     use soundcraft_model::{ChannelFormat, TrackKind};
