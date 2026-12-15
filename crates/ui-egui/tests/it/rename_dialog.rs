@@ -1,6 +1,7 @@
 use egui::{Event, Key, Modifiers, vec2};
-use egui_kittest::Harness;
+use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
 use serde_json::json;
+use soundcraft_ui_egui::dialogs::Dialog;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 #[test]
@@ -28,4 +29,78 @@ fn typing_in_the_rename_clip_dialog_replaces_the_old_name() {
     let session = h.state().engine.session();
     let renamed = session.tracks.iter().flat_map(|t| t.clips()).find(|c| c.id == clip.id).map(|c| c.name.clone());
     assert_eq!(renamed.as_deref(), Some("Intro"));
+}
+
+type AppHarness = Harness<'static, SoundApp>;
+
+/// Rename Track open for the track named `track`, drawn for a few passes.
+fn rename_track(track: &str) -> AppHarness {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let t = app.engine.session().track_by_name(track).unwrap().id;
+    app.dialogs.open_rename_track(t, track);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    h
+}
+
+/// The accessibility name of the widget that has the keyboard focus.
+fn focused_name(h: &AppHarness) -> Option<String> {
+    h.query_by(|n| n.is_focused()).and_then(|n| n.accesskit_node().label())
+}
+
+fn press(h: &mut AppHarness, key: Key) {
+    h.key_press_modifiers(Modifiers::NONE, key);
+    h.run_steps(3);
+}
+
+fn track_names(h: &AppHarness) -> Vec<String> {
+    h.state().engine.session().tracks.iter().map(|t| t.name.clone()).collect()
+}
+
+#[test]
+fn tab_reaches_cancel_and_keeps_it_so_enter_cancels() {
+    let mut h = rename_track("Kick");
+    let before = track_names(&h);
+    assert_eq!(focused_name(&h).as_deref(), Some("Name"), "the Name field takes the focus as the dialog opens");
+    let mut seen = Vec::new();
+    while !focused_name(&h).is_some_and(|n| n.starts_with("Cancel")) {
+        assert!(seen.len() < 4, "Tab did not reach Cancel: {seen:?}");
+        press(&mut h, Key::Tab);
+        seen.push(focused_name(&h).unwrap_or_default());
+    }
+    h.run_steps(4);
+    assert!(focused_name(&h).is_some_and(|n| n.starts_with("Cancel")), "the Name field does not take the focus back");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter on Cancel closes the dialog");
+    assert_eq!(track_names(&h), before, "and renames nothing");
+}
+
+#[test]
+fn a_rename_set_in_the_place_of_another_opens_with_its_own_name() {
+    let mut h = rename_track("Kick");
+    h.event(Event::Text("Typed".into()));
+    h.run_steps(2);
+    let app = h.state_mut();
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    app.dialogs.open_rename_track(snare, "Snare");
+    h.run_steps(4);
+    assert!(
+        matches!(&h.state().dialogs.open, Some(Dialog::RenameTrack { id, name }) if *id == snare && name == "Snare"),
+        "the form Kick left is not kept"
+    );
+    assert_eq!(focused_name(&h).as_deref(), Some("Name"));
+    h.event(Event::Text("Snare 2".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let names = track_names(&h);
+    assert!(names.contains(&"Snare 2".to_owned()) && names.contains(&"Kick".to_owned()), "only Snare is renamed: {names:?}");
 }

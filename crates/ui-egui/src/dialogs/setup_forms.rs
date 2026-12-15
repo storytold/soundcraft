@@ -1,10 +1,10 @@
-//! The setup forms: Session Setup (`Dialog::Session`), Score Setup and New Session, and the memory-location dialog, as
-//! craft-ui's shared parameter dialog on the app's dialog host ([`SoundApp::framework_dialogs`]), so the host's clients
+//! The setup forms: Session Setup (`Dialog::Session`), Score Setup and New Session, the memory-location dialog and the
+//! rename forms ([`rename_forms`](super::rename_forms)), as craft-ui's shared parameter dialog on the app's dialog host ([`SoundApp::framework_dialogs`]), so the host's clients
 //! see and set their fields (`json_fields`, `set_json_field`). The dialog's values stay in [`Dialog`]: each pass copies
 //! the host's fields back into it, so automation, the tests and the rest of `dialogs` read them as before.
 
-use super::Dialog;
 use super::value_forms::Outcome;
+use super::{Dialog, rename_forms};
 use crate::SoundApp;
 use craft_ui::contract::Bind;
 use craft_ui::dialog::{DialogId, DialogResult};
@@ -25,11 +25,12 @@ pub(super) fn stays_open(hosted: Option<Hosted>, closed: &Closed, d: &Dialog) ->
     hosted.is_some_and(|Hosted(_, key, n)| handles(d) && command(d) == key && instance(d) == n) && !closed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
-/// Which of its command's dialogs `d` is: each memory-location dialog is its own (a new location, or an edit of one),
-/// while a setup form is the one of its command.
+/// Which of its command's dialogs `d` is: each memory-location dialog is its own (a new location, or an edit of one), a
+/// rename form is the one for its track or clips, and a setup form is the one of its command.
 fn instance(d: &Dialog) -> u64 {
     match d {
         Dialog::MemoryLocation(l) => l.serial(),
+        d if rename_forms::handles(d) => rename_forms::instance(d),
         _ => 0,
     }
 }
@@ -37,6 +38,7 @@ fn instance(d: &Dialog) -> u64 {
 /// Whether `d` is shown here rather than in `dialogs::show`'s own window.
 pub(super) fn handles(d: &Dialog) -> bool {
     matches!(d, Dialog::Session { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_))
+        || rename_forms::handles(d)
 }
 
 /// The command a form answers for: the key of its shared dialog.
@@ -45,6 +47,7 @@ fn command(d: &Dialog) -> &'static str {
         Dialog::Session { .. } => "setup.session",
         Dialog::ScoreSetup { .. } => "file.score_setup",
         Dialog::MemoryLocation(l) => l.key(),
+        d if rename_forms::handles(d) => rename_forms::command(d),
         _ => "session.new",
     }
 }
@@ -81,7 +84,7 @@ fn params(d: &Dialog) -> Vec<Param> {
             ]
         }
         Dialog::MemoryLocation(l) => l.params(),
-        _ => Vec::new(),
+        d => rename_forms::params(d),
     }
 }
 
@@ -103,7 +106,7 @@ fn fields(d: &Dialog) -> DialogFields {
             ("demo", FieldValue::Bool(*demo)),
         ]),
         Dialog::MemoryLocation(l) => l.fields(),
-        _ => DialogFields::new(),
+        d => rename_forms::fields(d),
     }
 }
 
@@ -138,7 +141,7 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
             }
             *demo = fields.bool("demo").unwrap_or(*demo);
         }
-        _ => {}
+        d => rename_forms::store(d, fields),
     }
 }
 
@@ -154,7 +157,7 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
         Dialog::NewSession { name, sample_rate, demo } => {
             Some(("session.new".into(), json!({"name": name, "sample_rate": sample_rate, "template": if *demo { "demo" } else { "blank" }})))
         }
-        _ => None,
+        d => rename_forms::action(d),
     }
 }
 
@@ -167,6 +170,8 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, closed: Closed) -> Hoste
     let ok = crate::localization::text(ok_word(d)).to_owned();
     let cancel = crate::localization::text("Cancel").to_owned();
     let (held, n) = (matches!(d, Dialog::MemoryLocation(_)), instance(d));
+    // Auto Rename shows the first clip's name under its rows, as the values give it.
+    let example = matches!(d, Dialog::AutoRename { .. });
     let verdict = if let Dialog::MemoryLocation(l) = d { Some(l.verdict()) } else { None };
     // Modal on purpose: craft-ui holds a key over (its repeats answer nothing) only when a modal layer opens, so a
     // modeless form would let the repeats of a held Enter that opened it press its OK. The host holds the form's values
@@ -179,7 +184,11 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, closed: Closed) -> Hoste
             let v = v.lock().ok()?;
             v.1.clone().filter(|_| v.0 == super::memory_location::snapshot(values))
         });
-        let form = ParamDialog::command(key.to_owned(), title.clone(), params.clone());
+        let mut rows = params.clone();
+        if example {
+            rows.push(rename_forms::example(values));
+        }
+        let form = ParamDialog::command(key.to_owned(), title.clone(), rows);
         let form = match refused {
             Some(reason) => form.ok_enabled(false).ok_reason(reason.into()),
             None => form,
@@ -192,9 +201,14 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, closed: Closed) -> Hoste
     });
     // The memory-location dialog's OK files its values for `finish` to check, so a refused number or position keeps it
     // open with the reason, whichever pass or client pressed OK.
-    // Each memory-location dialog is its own instance on the host, so one set in the place of another opens anew.
+    // Each memory-location dialog, and each rename form's track or clips, is its own instance on the host, so one set in
+    // the place of another opens anew.
     let form = form.on_close_values(move |_, _, _| closed.store(true, std::sync::atomic::Ordering::Relaxed));
-    if held { form.held_ok().instance(n) } else { form }
+    match (held, rename_forms::handles(d)) {
+        (true, _) => form.held_ok().instance(n),
+        (false, true) => form.instance(n),
+        (false, false) => form,
+    }
 }
 
 /// One pass of the setup form `d`, titled `title`: opens it on the host when it is not open there yet, and copies the

@@ -28,6 +28,7 @@ pub mod new_tracks;
 pub mod ops_windows;
 pub(super) mod recent;
 pub mod recovery;
+mod rename_forms;
 pub(crate) mod setup_forms;
 pub mod spot;
 mod value_forms;
@@ -583,8 +584,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
     let enter = !first_frame && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
     let esc = crate::framework::escape_pressed(ctx);
-    // The one-value and setup forms and the memory-location dialog are craft-ui's shared parameter dialog, which takes
-    // its own Enter and Escape; all but the one-value forms run on the app's dialog host.
+    // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, which
+    // takes its own Enter and Escape; all but the one-value forms run on the app's dialog host.
     let shared = value_forms::handles(&d) || setup_forms::handles(&d);
     if shared {
         let outcome = if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title) } else { value_forms::show(ui, &mut d, &title) };
@@ -645,18 +646,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         );
                     }
                 }
-                Dialog::RenameTrack { id, name } => {
-                    name_field(ui, name);
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("track.rename".into(), json!({"track": id.0, "name": name})));
-                    }
-                }
-                Dialog::RenameClip { id, name } => {
-                    name_field(ui, name);
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("clip.rename".into(), json!({"clip": id.0, "name": name})));
-                    }
-                }
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
                     ui.label(message.as_str());
@@ -691,7 +680,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::Session { .. }
                 | Dialog::ScoreSetup { .. }
                 | Dialog::NewSession { .. }
-                | Dialog::MemoryLocation(_) => {}
+                | Dialog::MemoryLocation(_)
+                | Dialog::RenameTrack { .. }
+                | Dialog::RenameClip { .. }
+                | Dialog::AutoRename { .. } => {}
                 Dialog::Spot(d) => {
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
@@ -715,13 +707,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     // Enter on a focused Clear clicks it, and leaves the dialog open.
                     if buttons(ui, "OK", enter) && !cleared {
                         renamed = Some(names.clone());
-                    }
-                }
-                Dialog::AutoRename { clips, names } => {
-                    ui.label(crate::localization::text("Text for naming the clips that editing makes from the selected clips:"));
-                    strip_name_fields(ui, names, AUTO_NAME_LABELS);
-                    if buttons(ui, "OK", enter) {
-                        action = Some(auto_rename_action(clips, names));
                     }
                 }
                 Dialog::Group { id, name, edit, mix, members } => {
@@ -912,18 +897,6 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
         }
     });
     pressed && !canceled
-}
-
-/// A name field that takes the focus with its text selected, so typing replaces the old name.
-fn name_field(ui: &mut egui::Ui, name: &mut String) {
-    let mut out = egui::TextEdit::singleline(name).show(ui);
-    let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
-    if !out.response.has_focus() {
-        out.response.request_focus();
-        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
-        out.state.cursor.set_char_range(Some(all));
-        out.state.store(ui.ctx(), out.response.id);
-    }
 }
 
 /// The command the Unloop dialog runs: Remove (`remove`) or Flatten.
