@@ -329,6 +329,19 @@ impl Cfb {
     }
 }
 
+/// A locator naming a file on another computer, plain or percent-encoded, is refused from its text
+/// before anything looks it up, even with a media folder that would only take its file name.
+/// `127.0.0.1` is this computer: the test reaches no other host even where the check is missing.
+#[cfg(windows)]
+#[test]
+fn a_locator_on_another_computer_is_refused_before_it_is_looked_up() {
+    for url in [r"\\127.0.0.1\no-such-share\aa.wav", "%5C%5C127.0.0.1%5Cshare%5Caa.wav", "%2F%2F127.0.0.1%2Fshare%2Faa.wav"] {
+        let f = AafFolder::new();
+        let err = with_locator(&f, url).unwrap_err().to_string();
+        assert!(err.contains("another computer"), "{url}: {err}");
+    }
+}
+
 /// Whether the preview found the dialogue file in the media folder, relinked from `locator`.
 fn found_in_media_folder(f: &AafFolder, preview: &Value) {
     let plan = &preview["plan"];

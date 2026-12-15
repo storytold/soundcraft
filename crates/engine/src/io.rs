@@ -1381,17 +1381,25 @@ pub struct LocalMedia {
 impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
     fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
         use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
-        let source = lenient_canonical(locator);
+        // Text from the AAF file: one naming another computer or a device is refused from the
+        // text alone, before anything below looks it up.
+        crate::file_access::refuse_network_and_device(locator)
+            .map_err(|_| MediaError::Invalid(format!("Locator names a file on another computer or a device: {}", locator.display())))?;
         let (path, relinked_from) = match &self.media_dir {
-            None => (source, None),
+            None => {
+                crate::file_access::check_read(locator).map_err(MediaError::Invalid)?;
+                (lenient_canonical(locator), None)
+            }
+            // Only the locator's file name is used: the locator itself is never looked up.
             Some(dir) => {
-                let name = source.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", source.display())))?;
+                let name = locator.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
                 let chosen = dir.join(name);
                 let resolved = lenient_canonical(&chosen);
                 if resolved.parent() != Some(dir.as_path()) {
                     return Err(MediaError::Invalid(format!("Relink escapes media directory: {}", chosen.display())));
                 }
-                let from = (chosen != source).then(|| source.display().to_string());
+                // Compared as text: looking the locator up is what this avoids.
+                let from = (resolved != locator).then(|| locator.display().to_string());
                 (resolved, from)
             }
         };

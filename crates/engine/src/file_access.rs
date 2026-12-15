@@ -282,6 +282,19 @@ pub fn check_read(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Read))
 }
 
+/// `Err` when `path`, read as text, starts with a Windows network, device or non-disk verbatim
+/// prefix (elsewhere such paths name local files), whether or not roots are in force. For paths
+/// taken from a file's contents, such as an AAF locator: refused before anything looks them up.
+pub fn refuse_network_and_device(path: &Path) -> Result<(), String> {
+    let refused = |p: &Path| refused_prefix(p, &[]).map_or(Ok(()), |why| Err(format!("automation path rejected: {why}: {}", path.display())));
+    refused(path)?;
+    // `absolute` reads `\\server` written with mixed separators as the share it names.
+    if let Ok(absolute) = std::path::absolute(path) {
+        refused(&absolute)?;
+    }
+    Ok(())
+}
+
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Write))
