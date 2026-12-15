@@ -98,9 +98,6 @@ pub struct Dialogs {
     shown: bool,
     /// The setup form open on the app's dialog host, while `open` is one.
     hosted: Option<setup_forms::Hosted>,
-    /// Whether the last Enter, Space or pointer press was only a key held down, repeating: New Session's Create, which
-    /// the host hands over a pass after it is pressed, does not answer it.
-    held_key: bool,
 }
 
 impl Dialogs {
@@ -585,7 +582,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
         app.dialogs.strip_rectangles = StripRectangles::default();
     }
-    setup_forms::finish(app, ctx);
+    setup_forms::finish(app);
     setup_forms::close_stale(app);
     let Some(mut d) = app.dialogs.open.take() else {
         app.dialogs.shown = false;
