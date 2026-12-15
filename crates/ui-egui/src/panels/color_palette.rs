@@ -120,7 +120,7 @@ fn swatches(app: &mut SoundApp, ui: &mut Ui) {
                         if ui.input(|i| i.modifiers.shift) {
                             let _ = app.run("clip.color", json!({"color": color}));
                         } else {
-                            let _ = app.run("track.color", json!({"color": row * PALETTE_COLUMNS + column}));
+                            let _ = app.run("track.color", json!({"swatch": row * PALETTE_COLUMNS + column}));
                         }
                     }
                 }
