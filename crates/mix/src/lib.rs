@@ -242,10 +242,17 @@ impl MixEngine {
 
     /// Slots the host was to give a new instance (a state given to them on purpose) but could not
     /// make one for: the next render's `sync` takes their current instance out of service, so the
-    /// slot doesn't go on playing settings the session no longer holds.
+    /// slot doesn't go on playing settings the session no longer holds. An instance still waiting
+    /// for one of those slots (made for an earlier state the session no longer holds either) is
+    /// retired with it; one adopted later takes the slot as usual.
     pub fn unload(&mut self, slots: Vec<(TrackId, usize)>) {
         if slots.is_empty() {
             return;
+        }
+        for k in &slots {
+            if let Some(p) = self.adopt.remove(k) {
+                self.retired.push(p.plugin);
+            }
         }
         self.unload.extend_from_slice(&slots);
         self.synced = (usize::MAX, usize::MAX, usize::MAX);

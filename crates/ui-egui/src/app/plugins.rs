@@ -44,17 +44,21 @@ impl SoundApp {
         let _ = self.capture_plugin_states_checked();
     }
 
-    /// As [`Self::capture_plugin_states`], returning the slots whose live instance failed to give
-    /// its state.
+    /// As [`Self::capture_plugin_states`], returning the slots whose live state the session doesn't
+    /// now hold: their instance failed to give it, or it couldn't be stored (too large, say). A
+    /// state not stored because the slot was given another since isn't a failure.
     pub(crate) fn capture_plugin_states_checked(&mut self) -> Vec<(soundcraft_model::TrackId, usize)> {
         let Some(p) = &self.player else { return Vec::new() };
-        let (states, failed) = p.capture_states_checked();
-        self.store_plugin_states(states);
+        let (states, mut failed) = p.capture_states_checked();
+        failed.extend(self.store_plugin_states(states));
         failed
     }
 
-    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) {
+    /// Stores states read from live instances, returning the slots whose state couldn't be stored.
+    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> Vec<(TrackId, usize)> {
+        let mut failed = Vec::new();
         for (t, slot, data) in states {
+            let key = (t, slot);
             // The states were read from live instances: each is stored as its instance's, so one
             // read from an instance the slot has since been given another state for is dropped.
             let generation = self.player.as_ref().and_then(|p| p.state_generation(t, slot)).unwrap_or_else(|| self.engine.state_generation(t, slot));
@@ -68,14 +72,24 @@ impl SoundApp {
             };
             if let Err(e) = stored {
                 log::warn!("storing plugin state: {e}");
+                failed.push(key);
             }
         }
+        failed
     }
 
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
     /// plugin's own editor with it. The editor belongs to that window (#2242): it closes when the
     /// window moves on to another insert or closes.
     pub(super) fn open_inserted(&mut self) {
+        if let Some((track, slot)) = self.pending_editor.take()
+            && let Some(p) = &self.player
+            && p.has_editor(track, slot)
+            && !p.editor_open(track, slot)
+            && let Err(e) = p.open_editor(track, slot)
+        {
+            self.ui.status = crate::localization::error_text(&e);
+        }
         let keep = std::mem::take(&mut self.pending_open_kept);
         let Some((track, slot)) = self.pending_open.take() else { return };
         let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).as_ref()?.as_ref().map(|i| i.plugin.clone()))
@@ -128,10 +142,16 @@ impl SoundApp {
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 continue;
             }
+            // Made in the editor of an instance the slot has since been given a new one for (the
+            // player not yet told): the value belongs to the plugin that was there, not this one.
+            let live = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
+            if live.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
+                continue;
+            }
             let key = format!("param:{}:{slot}:{param}", t.0);
             let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
         }
-        self.store_plugin_states(states);
+        let _ = self.store_plugin_states(states);
     }
 }
 

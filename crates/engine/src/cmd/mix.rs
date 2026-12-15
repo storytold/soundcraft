@@ -491,10 +491,18 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The used insert slots `mix.insert_transfer` (its source) or `mix.insert_move` (both slots) would
-/// take plugins from (see [`Engine::plugin_slots_moved`]).
+/// take plugins from (see [`Engine::plugin_slots_moved`]). A move the command would refuse for its
+/// destination (a bad slot, the slot it is already in) takes none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
-        "mix.insert_transfer" => track_slot(e, p, id, INSERT_SLOTS).map(|ts| vec![ts]).unwrap_or_default(),
+        "mix.insert_transfer" => {
+            let from = track_slot(e, p, id, INSERT_SLOTS).ok();
+            let to_t = from.and_then(|(t, _)| track_param(e, id, p, "to_track").ok().map(|to| to.unwrap_or(t)));
+            match (from, to_t, slot_of(p, "to_slot", INSERT_SLOTS)) {
+                (Some(src), Some(to_t), Some(to)) if src != (to_t, to) => vec![src],
+                _ => Vec::new(),
+            }
+        }
         "mix.insert_move" => {
             match (tracks_required(e, id, p).ok().and_then(|t| t.first().copied()), slot_of(p, "from", INSERT_SLOTS), slot_of(p, "to", INSERT_SLOTS))
             {

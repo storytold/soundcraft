@@ -741,3 +741,15 @@ fn a_transfer_leaves_no_lane_on_show_for_a_parameter_the_new_plugin_lacks() {
     e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
     assert_ne!(view(&e), "plugin:b:ratio", "a chorus has none");
 }
+
+/// A transfer the command would refuse for its destination names no plugin it would move, so a
+/// caller checking those first reports the real refusal.
+#[test]
+fn a_transfer_to_a_bad_destination_moves_no_plugin() {
+    let (e, _, _) = two_compressors();
+    let moved = |to: Value| e.plugin_slots_moved("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": to}));
+    assert!(!moved(json!("b")).is_empty(), "a good destination names the source");
+    assert!(moved(json!("z")).is_empty(), "no such slot");
+    let same = e.plugin_slots_moved("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_slot": "a"}));
+    assert!(same.is_empty(), "the slot it is already in");
+}

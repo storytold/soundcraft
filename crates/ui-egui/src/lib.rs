@@ -563,6 +563,9 @@ pub struct SoundApp {
     /// `pending_open` opens in a window of its own, not the reusable one: a moved plugin whose
     /// window was kept.
     pub(crate) pending_open_kept: bool,
+    /// A moved plugin whose own editor was open without a window: its editor opens on its new
+    /// slot once the audio engine has its instance there.
+    pub(crate) pending_editor: Option<(TrackId, usize)>,
     /// The document epoch, and what the source held, when the current insert, send or
     /// instrument drag started: a drop after either changed (another session opened, an Undo
     /// mid-drag) moves nothing.

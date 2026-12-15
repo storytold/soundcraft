@@ -10,6 +10,11 @@ impl SoundApp {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             return r;
         }
+        // Undo and Redo can change what a drag picked up in ways its snapshot doesn't see (the
+        // automation that goes with it): a drag in progress drops nothing after either.
+        if matches!(id, "edit.undo" | "edit.redo") {
+            self.drag_origin = None;
+        }
         // A moved or copied plugin's new instance is made from its stored state. (Matched by the
         // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
         // code, doesn't take this list for a way to run them.)
