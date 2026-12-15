@@ -61,15 +61,20 @@ pub(super) fn new_note_track(s: &mut Session, source: TrackId, suffix: &str) -> 
     nt
 }
 
-/// Puts `notes` on `track` in a copy of clip `from`: the same place and length, a new id, and only
-/// these notes. Controllers and SysEx stay on `from`. (Split, trim, Merge MIDI and consolidate
-/// re-anchor packets to the new clip start.) Returns the new clip's id.
+/// Puts `notes` on `track`, which [`new_note_track`] made for this command, in a copy of clip
+/// `from`: the same place and length, a new id, and only these notes. Controllers and SysEx stay on
+/// `from`. (Split, trim, Merge MIDI and consolidate re-anchor packets to the new clip start.) It
+/// clears nothing: the track holds only this command's other copies, and clips that overlapped on
+/// the source keep each other there, with all their notes. Returns the new clip's id.
 pub(super) fn place_notes(s: &mut Session, track: TrackId, from: &Clip, notes: Vec<Note>) -> ClipId {
     let mut c = from.clone();
     c.id = s.new_clip_id();
     c.content = ClipContent::Midi { sequence: Sequence { notes, ctrls: Vec::new(), sysex: Vec::new() } };
     let id = c.id;
-    crate::edit::place_clip(s, track, c);
+    if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(c);
+        pl.sort();
+    }
     id
 }
 

@@ -1185,6 +1185,28 @@ mod tests {
         assert_eq!(notes_of(&e, clip).len(), 5);
     }
 
+    /// Clips that overlap on the source, such as a crossfaded pair, keep each other on the new
+    /// track: every matched note gets there, whichever clip goes first.
+    #[test]
+    fn overlapping_clips_bring_every_matched_note_to_the_new_track() {
+        let (mut e, t, clip) = legato_and_staccato();
+        // The same clip again, half a beat later: the first clip's loud notes after its start lie
+        // under it.
+        let s = e.session_mut();
+        let mut other = s.find_clip(clip).unwrap().1.clone();
+        other.id = s.new_clip_id();
+        other.start += 12_000;
+        let pl = s.track_mut(t).unwrap().playlist_mut().unwrap();
+        pl.clips.push(other.clone());
+        pl.sort();
+        for action in ["copy", "split"] {
+            let r = e.execute("event.select_split_notes", &json!({"clips": [clip.0, other.id.0], "velocity_from": 100, "action": action})).unwrap();
+            let nt = TrackId(r["tracks"][0].as_u64().unwrap());
+            let arrived: usize = e.session().track(nt).unwrap().clips().iter().map(|c| notes_of(&e, c.id).len()).sum();
+            assert_eq!(Some(arrived as u64), r["matched"].as_u64(), "{action}: {r}");
+        }
+    }
+
     /// A bound or an invert it can't read is refused, not read as its default: a pitch range given
     /// as note names would otherwise delete every note, and a misread invert the wrong ones.
     #[test]
