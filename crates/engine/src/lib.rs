@@ -523,6 +523,11 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
+    /// The documents Undo and Redo can bring back.
+    pub(crate) fn history_docs(&self) -> impl Iterator<Item = &Session> {
+        self.undo.iter().chain(&self.redo).map(|h| h.doc.as_ref())
+    }
+
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.
     pub fn set_history_limit(&mut self, limit: usize) {
         let limit = limit.max(1);

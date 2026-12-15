@@ -64,26 +64,26 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 /// take with a placed clip keeps all its files, even those that hold only pre-roll: until the
 /// finished session is saved, recovering an interrupted session finds the take from its first
 /// file on. A take with a file that couldn't be read (that is reported) is kept, and so is a file
-/// the session already uses as a source.
+/// a source names, in the session or in a document Undo or Redo can bring back.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
     let (clips, unused) = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
     if unused.is_empty() {
         return clips;
     }
-    // Each source's file resolved once, so a Stop with many takes and sources stays cheap.
+    // Each path a source names, resolved once, so a Stop with many takes, sources and undo steps
+    // stays cheap. A relative path is taken both ways: a saved source's is relative to the session
+    // folder, an import's since the last save to the working folder.
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).map(Path::to_path_buf);
-    let used: std::collections::HashSet<PathBuf> = e
-        .session()
-        .sources
-        .iter()
-        .map(|src| {
-            let named = Path::new(&src.path);
-            super::resolved(&match &dir {
-                Some(d) if named.is_relative() => d.join(named),
-                _ => named.to_path_buf(),
-            })
-        })
-        .collect();
+    let named: std::collections::HashSet<&str> =
+        std::iter::once(e.session()).chain(e.history_docs()).flat_map(|s| s.sources.iter().map(|src| src.path.as_str())).collect();
+    let mut used = std::collections::HashSet::new();
+    for path in named {
+        let path = Path::new(path);
+        used.insert(super::resolved(path));
+        if let Some(d) = dir.as_deref().filter(|_| path.is_relative()) {
+            used.insert(super::resolved(&d.join(path)));
+        }
+    }
     for path in unused {
         if !used.contains(&super::resolved(&path))
             && let Err(err) = super::remove_file(&path)
@@ -599,6 +599,62 @@ mod record_tests {
         assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).is_empty());
         assert!(!take.exists(), "the take of the deleted track is removed");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take file a source named before a step that dropped it stays: Undo brings the source back.
+    #[test]
+    fn a_take_file_an_undo_step_still_names_stays() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-undo-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        let take = plan_takes(&e, &dir, 2).unwrap()[0].2.clone();
+        write_take(&take, 1_000);
+        let linked = add_source(
+            e.session_mut(),
+            "Vox_01",
+            AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 100]] },
+            Some(&take.to_string_lossy()),
+            FileFormat::Wav,
+        );
+        let before = std::sync::Arc::new(e.session().clone());
+        e.session_mut().sources.retain(|src| src.id != linked);
+        e.push_undo("Clear", before);
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
+        e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
+        assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).is_empty());
+        assert!(take.exists(), "the file a source in the undo history names stays");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A source imported since the last save names its file relative to the working folder, not
+    /// the session's: the take file it names stays.
+    #[test]
+    fn a_take_file_an_import_names_from_the_working_folder_stays() {
+        let session = std::env::temp_dir().join(format!("soundcraft-take-cwd-session-{}", std::process::id()));
+        let rel = PathBuf::from(format!("soundcraft-take-cwd-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&session);
+        let _ = std::fs::remove_dir_all(&rel);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        e.execute("session.save_as", &json!({"path": session.join("Song.scraft").to_string_lossy()})).unwrap();
+        let named = rel.join("Audio Files/Vox_01.wav");
+        let take = std::env::current_dir().unwrap().join(&named);
+        write_take(&take, 1_000);
+        add_source(
+            e.session_mut(),
+            "Vox_01",
+            AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 100]] },
+            Some(&named.to_string_lossy()),
+            FileFormat::Wav,
+        );
+        let plan = Recording { start: 0, pass: None, punch: None, rate: 48_000, takes: vec![Take { track: vox, path: take.clone(), channels: 1 }] };
+        e.execute("track.delete", &json!({"tracks": [vox.0]})).unwrap();
+        assert!(finish_recording(&mut e, &plan, vec![(vox, take.clone())]).is_empty());
+        let stayed = take.exists();
+        let _ = std::fs::remove_dir_all(&session);
+        let _ = std::fs::remove_dir_all(&rel);
+        assert!(stayed, "the file the import names stays");
     }
 
     /// The clips on `vox`'s playlists, by playlist: (source file, start, length, offset in the file).
