@@ -3,6 +3,7 @@ use super::{
     CommandSpec, always, bad, bool_or, has_selection, has_tracks, i64_or, range_param, str_param, track_param, tracks_param, tracks_required,
 };
 
+use crate::no_input::NewTrackInputs;
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
 use soundcraft_model::{ChannelFormat, ClipContent, Group, GroupId, Playlist, Route, Session, Track, TrackHeight, TrackId, TrackKind};
@@ -250,6 +251,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 /// Creates either one legacy row or several validated rows as one command.
 fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
+    let mut inputs = NewTrackInputs::default();
     let ids = if let Some(rows) = p.get("rows") {
         let rows = rows.as_array().ok_or_else(|| bad("track.new", "`rows` must be an array"))?;
         if rows.is_empty() || rows.len() > 128 {
@@ -267,19 +269,19 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let mut ids = Vec::new();
         for row in rows {
-            ids.extend(new_track_row(e, row)?);
+            ids.extend(new_track_row(e, row, &mut inputs)?);
         }
         ids
     } else {
-        new_track_row(e, p)?
+        new_track_row(e, p, &mut inputs)?
     };
     e.session_mut().edit.selected_tracks = ids.clone();
     Ok(json!({"tracks": ids}))
 }
 
 /// All rows run inside one command, so failures roll back and Undo covers the whole creation.
-fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
-    let count = i64_or(p, "count", 1).clamp(1, 128);
+fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Result<Vec<TrackId>> {
+    let count = i64_or(p, "count", 1).clamp(1, 128) as usize;
     let kind = match str_param(p, "kind") {
         Some(k) => TrackKind::from_id(k).ok_or_else(|| bad("track.new", format!("unknown kind `{k}`")))?,
         None => TrackKind::Audio,
@@ -313,11 +315,16 @@ fn new_track_row(e: &mut Engine, p: &Value) -> Result<Vec<TrackId>> {
         }
     };
     let s = e.session_mut();
+    let mut inputs = (kind == TrackKind::Audio).then(|| inputs.for_row(s, format, count)).into_iter().flatten();
     let mut ids = Vec::new();
     for _ in 0..count {
         let id = s.add_track(kind, format, name.as_deref());
-        crate::no_input::assign_first_input(s, id);
         if let Some(t) = s.track_mut(id) {
+            if let Some(input) = inputs.next()
+                && t.mixer.input == Route::None
+            {
+                t.mixer.input = input;
+            }
             if let Some(tb) = ticks {
                 t.ticks_timebase = tb;
             }
@@ -875,6 +882,8 @@ fn delete(e: &mut Engine, p: &Value) -> Result<Value> {
     for g in &mut s.groups {
         g.members.retain(|t| !tracks.contains(t));
     }
+    // A track's own markers go with it.
+    s.markers.retain(|m| m.track.is_none_or(|t| !tracks.contains(&t)));
     for (bus, replacement) in removed_busses {
         s.busses.retain(|candidate| candidate.id != bus);
         reroute_deleted_bus(s, bus, &replacement);
@@ -951,10 +960,17 @@ fn height(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(points) => TrackHeight::from_points(points as f32),
         None => str_param(p, "height").and_then(TrackHeight::from_id).ok_or_else(|| bad("track.height", "unknown height"))?,
     };
-    let s = e.session_mut();
-    for t in &tracks {
-        if let Some(tr) = s.track_mut(*t) {
-            tr.height = h;
+    e.zoom_fit.release(&tracks);
+    // Ending a fit alone is a view change: no undo step when no stored height changes.
+    let changed: Vec<_> = tracks.iter().copied().filter(|t| e.session().track(*t).is_some_and(|tr| tr.height != h)).collect();
+    if changed.is_empty() {
+        e.revision = e.revision.wrapping_add(1);
+    } else {
+        let s = e.session_mut();
+        for t in &changed {
+            if let Some(tr) = s.track_mut(*t) {
+                tr.height = h;
+            }
         }
     }
     Ok(json!({"height": h}))
@@ -963,12 +979,19 @@ fn height(e: &mut Engine, p: &Value) -> Result<Value> {
 fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
     let tracks = tracks_required(e, if taller { "track.height_up" } else { "track.height_down" }, p)?;
     let mut steps = Vec::new();
+    // Step from the height the track is shown at, so a fitted track steps from its fit.
     for tr in tracks.iter().filter_map(|t| e.session().track(*t)) {
-        let h = tr.height.step(taller);
-        if h != tr.height {
+        let shown = e.shown_height(tr);
+        let h = shown.step(taller);
+        if h != shown {
             steps.push((tr.id, h));
         }
     }
+    e.zoom_fit.release(&steps.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+    e.revision = e.revision.wrapping_add(1);
+    let shown_changed = steps.len();
+    // Ending a fit alone is a view change: only stored heights that change make an undo step.
+    steps.retain(|(t, h)| e.session().track(*t).is_some_and(|tr| tr.height != *h));
     if !steps.is_empty() {
         let s = e.session_mut();
         for (t, h) in &steps {
@@ -977,7 +1000,7 @@ fn height_step(e: &mut Engine, p: &Value, taller: bool) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"changed": steps.len()}))
+    Ok(json!({"changed": shown_changed}))
 }
 
 fn view(e: &mut Engine, p: &Value) -> Result<Value> {
