@@ -6,7 +6,8 @@ use super::{Rect, Samples, Sense, SoundApp, Tokens, Track, TrackId, Ui, json, po
 /// The tracks the Edit window shows, each with its top in the content and the gutter below it,
 /// and the content's height: the layout the next frame will draw, worked out from the session
 /// rather than from the rows the last frame drew.
-fn content_rows(s: &soundcraft_model::Session) -> (Vec<(&Track, f32, f32)>, f32) {
+fn content_rows(e: &soundcraft_engine::Engine) -> (Vec<(&Track, f32, f32)>, f32) {
+    let s = e.session();
     let shown: Vec<&Track> = s.tracks.iter().filter(|t| in_edit_window(s, t)).collect();
     let (above, below) = gutters(s, &shown);
     let mut y = above;
@@ -15,7 +16,7 @@ fn content_rows(s: &soundcraft_model::Session) -> (Vec<(&Track, f32, f32)>, f32)
         .zip(below)
         .map(|(t, gutter)| {
             let top = y;
-            y += track_height(t) + gutter;
+            y += track_height(e, t) + gutter;
             (t, top, gutter)
         })
         .collect();
@@ -25,7 +26,7 @@ fn content_rows(s: &soundcraft_model::Session) -> (Vec<(&Track, f32, f32)>, f32)
 /// Scroll Into View: track `id` to the top, as far as the scroll bar reaches. A track the Edit
 /// window doesn't show (hidden, or in a closed folder) leaves the view where it is.
 pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
-    let (rows, total) = content_rows(app.engine.session());
+    let (rows, total) = content_rows(&app.engine);
     if let Some(top) = rows.iter().find(|(t, ..)| t.id == id).map(|(_, top, _)| *top) {
         let l = &mut app.edit_layout;
         l.content_h = total;
@@ -112,18 +113,21 @@ pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
 /// The engine fits the tracks Zoom Toggle selects with a one-point gap below each of them. What
 /// the Edit window draws from the first selected row to the last beyond that (wider folder
 /// gutters, rows left out of the selection with their gutters, and the alternate playlist lanes
-/// of selected tracks in Playlists view) comes out of a supplied
+/// of selected tracks in Playlists view, and their marker lanes) comes out of a supplied
 /// `height_px` first, so every caller of [`SoundApp::run`] (shortcut, toolbar, menu, control
 /// channel) gets the selection inside the height it asked for.
-pub(crate) fn leave_room_for_gutters(s: &soundcraft_model::Session, params: &mut serde_json::Value) {
+pub(crate) fn leave_room_for_gutters(e: &soundcraft_engine::Engine, params: &mut serde_json::Value) {
     let Some(height) = params.get("height_px").and_then(serde_json::Value::as_f64) else { return };
-    let (rows, _) = content_rows(s);
+    let s = e.session();
+    let (rows, _) = content_rows(e);
     let selected = |t: &Track| s.edit.selected_tracks.contains(&t.id);
     let (Some(first), Some(last)) = (rows.iter().position(|(t, ..)| selected(t)), rows.iter().rposition(|(t, ..)| selected(t))) else { return };
     let between = &rows[first..last];
     let picked = between.iter().filter(|(t, ..)| selected(t)).count();
-    let drawn: f32 = between.iter().map(|(t, _, gutter)| gutter + if selected(t) { 0.0 } else { track_height(t) }).sum();
-    let lanes: f32 = rows[first..=last].iter().filter(|(t, ..)| selected(t)).map(|(t, ..)| track_height(t) - t.height.points()).sum();
+    let drawn: f32 = between.iter().map(|(t, _, gutter)| gutter + if selected(t) { 0.0 } else { track_height(e, t) }).sum();
+    // A fitted track's row also holds what it draws beyond the height the engine fits: its marker lane and alternate
+    // playlist lanes.
+    let lanes: f32 = rows[first..=last].iter().filter(|(t, ..)| selected(t)).map(|(t, ..)| track_height(e, t) - e.shown_height(t).points()).sum();
     let wider = drawn + lanes - picked as f32 * GUTTER;
     params["height_px"] = json!(height - f64::from(wider));
 }
@@ -135,13 +139,20 @@ pub(super) fn follow_zoom_toggle(app: &mut SoundApp) {
         (Some(z), None) => {
             l.zoom_back = Some(l.scroll_y);
             // Measured from the session, as the next frame lays it out, not from the rows the
-            // last frame drew under rulers a queued command may since have changed.
-            let (rows, _) = content_rows(app.engine.session());
-            if let Some((_, top, _)) = rows.iter().find(|(t, ..)| z.heights.iter().any(|(id, _)| *id == t.id)) {
+            // last frame drew under rulers a queued command may since have changed. A toggle set on
+            // the document directly may list the fitted tracks in `heights`.
+            let fitted = |id: TrackId| app.engine.zoom_toggle_tracks().iter().chain(z.heights.iter().map(|(t, _)| t)).any(|t| *t == id);
+            let (rows, _) = content_rows(&app.engine);
+            if let Some((_, top, _)) = rows.iter().find(|(t, ..)| fitted(t.id)) {
                 l.scroll_y = *top;
             }
         }
-        (None, Some(y)) => (l.scroll_y, l.zoom_back) = (y, None),
+        (None, Some(y)) => {
+            // The tracks may have changed since (another session opened), so stay within them.
+            let (_, content) = content_rows(&app.engine);
+            let view_h = l.timeline[3] - l.timeline[1];
+            (l.scroll_y, l.zoom_back) = (y.clamp(0.0, (content - view_h + 40.0).max(0.0)), None);
+        }
         _ => {}
     }
 }
