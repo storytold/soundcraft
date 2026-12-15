@@ -24,6 +24,10 @@ fn engine() -> soundcraft_engine::Engine {
 }
 
 fn harness() -> Harness<'static, SoundApp> {
+    // A lookup of a hosted plugin id scans the plugin folders: only the test ones, never the
+    // machine's installed plugins (some crash or never let a test process exit once loaded).
+    soundcraft_clap_host::set_system_folders(false);
+    soundcraft_vst3_host::set_system_folders(false);
     let mut app = SoundApp::new(engine(), None, Services::default());
     app.ui.window = MainWindow::Mix;
     let mut h =
