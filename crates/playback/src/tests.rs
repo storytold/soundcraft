@@ -694,6 +694,25 @@ fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_b
     assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
 }
 
+/// A slot given a new state whose new instance can't be made: the audio thread, which still runs
+/// an instance of the same plugin there, is told to stop playing it.
+#[test]
+fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let id = "clap:org.soundcraft.test.not-installed";
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new(id));
+    // An instance of this plugin is live there (as one would be before it went missing).
+    side.shadow.insert((t, 0), (id.to_string(), 2, true));
+    side.prepare(&s, &StateGenerations::from([((t, 0), 1)]));
+    assert_eq!(side.take_failed(), vec![(t, 0)]);
+    // Never made, nothing to unload.
+    side.prepare(&s, &StateGenerations::from([((t, 0), 2)]));
+    assert!(side.take_failed().is_empty());
+}
+
 #[test]
 fn replaced_sessions_are_freed_on_the_ui_thread() {
     let shared = Arc::new(Shared {

@@ -61,24 +61,28 @@ fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize)
                     (t.id, t.name.clone(), names.collect())
                 })
                 .collect();
-            for (t, name, slots) in &tracks {
-                ui.menu_button(name.as_str(), |ui| {
-                    for (k, used) in slots.iter().enumerate().filter(|(k, _)| (*t, *k) != (id, slot)) {
-                        let letter = char::from(b'A'.saturating_add(k as u8));
-                        let text = match used {
-                            Some(p) => crate::localized_format!("Insert {letter}: {plugin}", letter = letter, plugin = p),
-                            None => crate::localized_format!("Insert {letter}", letter = letter),
-                        };
-                        if ui.button(text).clicked() {
-                            let to = crate::InsertDrag { track: *t, slot: k };
-                            if let Err(e) = super::insert_drag::drop_insert(app, from, to, copy) {
-                                super::drop_notice::refuse(ui, super::insert_drag::notice_at(to), super::drop_notice::reason(&e));
+            super::scrolled_menu(ui, |ui| {
+                for (t, name, slots) in &tracks {
+                    ui.menu_button(name.as_str(), |ui| {
+                        for (k, used) in slots.iter().enumerate().filter(|(k, _)| (*t, *k) != (id, slot)) {
+                            let letter = char::from(b'A'.saturating_add(k as u8));
+                            let text = match used {
+                                Some(p) => crate::localized_format!("Insert {letter}: {plugin}", letter = letter, plugin = p),
+                                None => crate::localized_format!("Insert {letter}", letter = letter),
+                            };
+                            if ui.button(text).clicked() {
+                                let to = crate::InsertDrag { track: *t, slot: k };
+                                // The refusal shows under the slot whose menu this is: the one moved to
+                                // may be in a section the Mix window hides.
+                                if let Err(e) = super::insert_drag::drop_insert(app, from, to, copy) {
+                                    super::drop_notice::refuse(ui, super::insert_drag::notice_at(from), super::drop_notice::reason(&e));
+                                }
+                                ui.close();
                             }
-                            ui.close();
                         }
-                    }
-                });
-            }
+                    });
+                }
+            });
         });
     }
 }
@@ -141,7 +145,10 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 /// it (`SoundApp::open_inserted`).
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
     match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
-        Ok(_) => app.pending_open = Some((id, slot)),
+        Ok(_) => {
+            app.pending_open = Some((id, slot));
+            app.pending_open_kept = false;
+        }
         Err(e) => app.ui.status = e,
     }
     ui.close();

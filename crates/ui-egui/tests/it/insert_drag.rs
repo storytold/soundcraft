@@ -246,3 +246,84 @@ fn a_refused_drop_says_why_under_the_slot() {
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= to.bottom(), "the reason shows under the slot it was dropped on");
 }
+
+/// A drag with the secondary button (the one that opens the menu) moves nothing.
+#[test]
+fn a_secondary_button_drag_moves_nothing() {
+    let mut h = mix();
+    let (a, b) = (insert(&h, "Vox", 0), insert(&h, "Gtr", 1));
+    let (from, to) = (slot(&h, 'A', "Vox"), slot(&h, 'B', "Gtr"));
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    h.hover_at(from.center());
+    h.step();
+    h.event(button(from.center(), true));
+    h.step();
+    for k in 1..=4 {
+        h.hover_at(from.center().lerp(to.center(), k as f32 / 4.0));
+        h.step();
+    }
+    h.event(button(to.center(), false));
+    h.run_steps(2);
+    assert_eq!((insert(&h, "Vox", 0), insert(&h, "Gtr", 1)), (a, b));
+}
+
+/// The slot a drag picked an insert up from holds something else by the drop (an Undo made
+/// mid-drag): nothing moves, and the drop says why.
+#[test]
+fn a_change_under_a_drag_moves_nothing() {
+    let mut h = mix();
+    let b = insert(&h, "Gtr", 1);
+    let (from, to) = (slot(&h, 'A', "Vox"), slot(&h, 'B', "Gtr"));
+    drag(&mut h, from, to);
+    h.state_mut().run("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": "chorus"})).unwrap();
+    drop(&mut h, to);
+    assert_eq!(insert(&h, "Gtr", 1), b, "nothing replaces Gtr's insert");
+    assert!(insert(&h, "Vox", 0).is_some_and(|i| i.plugin == "chorus"));
+    assert_eq!(h.get_by_label_contains("changed during the drag").accesskit_node().role(), egui::accesskit::Role::Alert);
+}
+
+/// A plugin moved with its window kept open (Shift-click) reopens kept on its new slot, and the
+/// reusable window, showing another insert, stays as it is.
+#[test]
+fn a_moved_kept_window_stays_kept() {
+    use soundcraft_ui_egui::plugin_windows::Role;
+    let mut h = mix();
+    let (vox, gtr) = {
+        let s = h.state().engine.session();
+        (s.track_by_name("Vox").unwrap().id, s.track_by_name("Gtr").unwrap().id)
+    };
+    h.state_mut().show_plugin_window((vox, 0), true);
+    h.state_mut().show_plugin_window((gtr, 1), false);
+    h.run_steps(2);
+    let (from, to) = (slot(&h, 'A', "Vox"), slot(&h, 'C', "Gtr"));
+    drag(&mut h, from, to);
+    drop(&mut h, to);
+    let app = h.state();
+    assert_eq!(app.plugin_window_role((gtr, 2)), Some(Role::Kept), "the moved window stays kept");
+    assert_eq!(app.plugin_window_role((gtr, 1)), Some(Role::Reusable), "the reusable window keeps its insert");
+}
+
+/// A move refused from the menu onto a slot the Mix window hides (F to J) still says why, under
+/// the slot whose menu it is.
+#[test]
+fn a_menu_move_refused_onto_a_hidden_slot_says_why() {
+    let mut h = mix();
+    h.state_mut().run("track.new", json!({"count": 1, "name": "Keys", "kind": "midi"})).unwrap();
+    h.state_mut().run("mix.insert", json!({"track": "Keys", "slot": "a", "plugin": "drum_synth"})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Insert F for Vox").is_none(), "F to J are hidden");
+    let source = slot(&h, 'A', "Keys");
+    h.get_by_label("Insert A for Keys").click_secondary();
+    h.run_steps(3);
+    let menu = h.get_by_label("Move to").rect();
+    h.get_by_label("Move to").hover();
+    h.run_steps(3);
+    h.query_all_by_label("Vox").find(|n| n.rect().left() >= menu.right() - 1.0).expect("Vox in the menu").hover();
+    h.run_steps(3);
+    h.query_all_by_label_contains("Insert F").find(|n| n.accesskit_node().label().is_some_and(|l| !l.contains(" for "))).unwrap().click();
+    h.run_steps(3);
+    assert_eq!(insert(&h, "Vox", 5), None, "nothing moves");
+    let notice = h.get_by_label_contains("MIDI track");
+    assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
+    assert!(notice.rect().top() >= source.bottom(), "the reason shows under the slot whose menu it is");
+}

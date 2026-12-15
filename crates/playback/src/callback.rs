@@ -294,6 +294,7 @@ impl AudioState {
                     self.midi_loss_seen = [i64::MIN; 64];
                     self.midi_flag_seen = [i64::MIN; 64];
                 }
+                Cmd::Unload(slots) => self.mix.unload(slots),
                 Cmd::Forget(gone) => {
                     self.unsent.forget(&gone);
                     if self.forget_shared.is_empty() {
@@ -1150,6 +1151,9 @@ pub(crate) struct Side {
     old_sessions: Option<Receiver<Arc<Session>>>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
+    /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
+    /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
+    failed: Vec<(TrackId, usize)>,
 }
 
 impl Side {
@@ -1164,6 +1168,7 @@ impl Side {
             garbage,
             old_sessions: None,
             tracks: HashSet::new(),
+            failed: Vec::new(),
         }
     }
 
@@ -1228,7 +1233,19 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
 
 impl Side {
     pub(crate) fn capture_states(&mut self) -> PluginStates {
-        self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)).filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?))).collect()
+        self.capture_states_checked().0
+    }
+
+    /// Every live instance's state, and the slots whose instance failed to give one.
+    pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
+        let (mut read, mut failed) = (Vec::new(), Vec::new());
+        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
+            match r.save_state() {
+                Some(data) => read.push((t, slot, data)),
+                None => failed.push((t, slot)),
+            }
+        }
+        (read, failed)
     }
 
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
@@ -1254,6 +1271,11 @@ impl Side {
         e.open()?;
         self.refused.remove(&key);
         Ok(())
+    }
+
+    /// The slots the last `prepare` could not make a new instance of the plugin they run for.
+    pub(crate) fn take_failed(&mut self) -> Vec<(TrackId, usize)> {
+        std::mem::take(&mut self.failed)
     }
 
     /// The state generation the live instance of `key` was made for, if it has one.
@@ -1290,9 +1312,14 @@ impl Side {
             {
                 continue;
             }
+            // The audio thread keeps an instance of the same plugin unless it is told otherwise.
+            let was_live = self.shadow.get(&key).is_some_and(|(id, ch, made)| *made && *id == spec.id && *ch == spec.ch);
             self.forget(key);
             self.made_for.insert(key, generation);
             let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
+            if made.is_none() && was_live {
+                self.failed.push(key);
+            }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {

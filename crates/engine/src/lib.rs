@@ -488,6 +488,13 @@ impl Engine {
         self.next_state_gen
     }
 
+    /// The plugin slots whose plugins command `id` would move or copy with `params`, so a host
+    /// can store their live state first and refuse the command when it can't: empty for any other
+    /// command, or for params the command itself would refuse.
+    pub fn plugin_slots_moved(&self, id: &str, params: &serde_json::Value) -> Vec<(TrackId, usize)> {
+        cmd::plugin_slots_moved(self, id, params)
+    }
+
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.
     pub fn set_history_limit(&mut self, limit: usize) {
         let limit = limit.max(1);
