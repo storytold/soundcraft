@@ -7,9 +7,10 @@ use std::collections::HashSet;
 
 /// Moves (or copies) a send to another send slot. It keeps its destination, level, pan, pre/post
 /// and mute, and its automation lanes (keyed by slot) go with it; whatever the slot held is
-/// replaced, with its lanes. A send that would feed the receiving track's own output back into
-/// that track, through busses and the tracks that read them, is refused, as is one to a bus that
-/// no longer exists.
+/// replaced, with its lanes. A send copied, or moved to another track, that would feed the
+/// receiving track's own output back into that track, through busses and the tracks that read
+/// them, is refused, as is one to a bus that no longer exists. A move within one track changes no
+/// routing, so it is never refused for either.
 pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "mix.send_transfer";
     let (t, from) = track_slot(e, p, CMD, SEND_SLOTS)?;
@@ -24,7 +25,10 @@ pub(super) fn send_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let src = s.track(t).ok_or_else(|| bad(CMD, "no track"))?;
     let snd = src.mixer.sends.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
     let dst = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
-    if let Route::Bus(bus) = &snd.target {
+    // A move within its track changes no routing: a send that already loops (a feedback delay) or
+    // whose bus is gone can still change slots.
+    let reroutes = copy || t != to_t;
+    if reroutes && let Route::Bus(bus) = &snd.target {
         let b = s.busses.iter().find(|b| b.id == *bus).ok_or_else(|| bad(CMD, "the send's bus no longer exists"))?;
         // A moved send leaves its slot first, so a move is judged by the routing it ends with.
         let leaving = (!copy).then_some((t, from));
@@ -87,7 +91,8 @@ fn view_id(a: &AutoParam) -> String {
     format!("send_{}_{what}", char::from(b'a'.saturating_add(send_of(a).unwrap_or(0))))
 }
 
-/// Whether audio sent to `bus` reaches `track`: through a track that reads the bus as its input and
+/// Whether audio sent to `bus` reaches `track`: through an aux or folder track that reads the bus
+/// as its input (no other kind reads one) and
 /// whose output or sends write another bus, and so on. `leaving` is a send not counted (one being
 /// moved off its slot).
 fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(TrackId, usize)>) -> bool {
@@ -97,7 +102,7 @@ fn feeds(s: &Session, bus: BusId, track: TrackId, leaving: Option<(TrackId, usiz
         if !seen.insert(b) {
             continue;
         }
-        for tr in s.tracks.iter().filter(|tr| tr.mixer.input == Route::Bus(b)) {
+        for tr in s.tracks.iter().filter(|tr| tr.mixer.input == Route::Bus(b) && soundcraft_mix::reads_bus(tr)) {
             if tr.id == track {
                 return true;
             }

@@ -740,6 +740,8 @@ fn a_transfer_leaves_no_lane_on_show_for_a_parameter_the_new_plugin_lacks() {
     assert_eq!(view(&e), "plugin:b:ratio", "a compressor has a ratio too");
     e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
     assert_ne!(view(&e), "plugin:b:ratio", "a chorus has none");
+}
+
 /// Vox sends to Reverb (bus "Verb", read by the Verb aux) at -6 dB, panned left, pre-fader, muted,
 /// with a level lane; Gtr has no sends.
 fn send_session() -> (Engine, TrackId, TrackId, TrackId) {
@@ -804,6 +806,24 @@ fn a_send_that_would_feed_its_track_back_into_itself_is_refused() {
     let s = e.session();
     assert!(s.track(vox).unwrap().mixer.sends[0].as_ref().is_some_and(|x| x.target == Route::Bus(bus)), "a refused move changes nothing");
     assert!(s.track(delay).unwrap().mixer.sends[1].is_none());
+    // A feedback delay: Delay sends to its own bus, which the mix allows. Moving that send to
+    // another slot of Delay changes no routing, so it isn't refused; copying it would add a route.
+    e.session_mut().track_mut(delay).unwrap().mixer.sends[0] = Some(SendSlot::new(Route::Bus(delay_bus)));
+    assert!(e.execute("mix.send_transfer", &json!({"track": delay.0, "slot": "a", "to_slot": "c", "copy": true})).is_err());
+    e.execute("mix.send_transfer", &json!({"track": delay.0, "slot": "a", "to_slot": "c"})).unwrap();
+    assert!(e.session().track(delay).unwrap().mixer.sends[2].is_some());
+}
+
+/// Only aux and folder tracks read a bus: an audio track given a bus as its input doesn't, so a
+/// send to that bus on it is no loop.
+#[test]
+fn a_track_that_reads_no_bus_does_not_loop() {
+    use soundcraft_model::Route;
+    let (mut e, vox, gtr, _) = send_session();
+    let bus = e.session().bus_by_name("Verb").unwrap().id;
+    e.session_mut().track_mut(gtr).unwrap().mixer.input = Route::Bus(bus);
+    e.execute("mix.send_transfer", &json!({"track": vox.0, "slot": "a", "to_track": gtr.0, "to_slot": "b", "copy": true})).unwrap();
+    assert!(e.session().track(gtr).unwrap().mixer.sends[1].is_some());
 }
 
 #[test]
