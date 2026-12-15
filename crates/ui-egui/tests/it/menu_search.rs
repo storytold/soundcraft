@@ -4,7 +4,7 @@
 use egui::accesskit::Role;
 use egui::{Key, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::Queryable;
+use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_model::Route;
 use soundcraft_ui_egui::{MainWindow, Services, SoundApp};
@@ -75,6 +75,18 @@ fn an_insert_menu_searches_as_soon_as_it_opens() {
     let insert = h.state().engine.session().tracks[0].mixer.inserts[0].clone().expect("Enter inserts the highlighted plugin");
     assert_eq!(insert.plugin, reverbs[1].id);
     assert!(h.query_by_label(reverbs[0].name).is_none(), "picking closes the menu");
+
+    h.state_mut().ui.plugin_windows.clear();
+    h.run_steps(2);
+    h.get_by_label("Insert A for Vox").click_secondary();
+    h.run_steps(3);
+    assert!(h.query_by_role(Role::TextInput).is_none(), "an occupied slot opens its actions first");
+    open(&mut h, "Replace");
+    type_text(&mut h, "reverb");
+    assert!(h.query_by_label(reverbs[0].name).is_some(), "typing went to the replacement picker");
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().engine.session().tracks[0].mixer.inserts[0].as_ref().unwrap().plugin, reverbs[0].id);
+    assert!(h.query_by_label("Replace").is_none(), "choosing a replacement closes the context menu");
 }
 
 /// Reopening a menu clears its old search, Escape closes it, and Enter with no matches picks nothing.
@@ -106,6 +118,10 @@ fn picks_without_the_search_still_close_the_menu() {
     for (plugin, click) in [(first, egui::PointerButton::Primary), (other, egui::PointerButton::Secondary)] {
         h.get_by_label("Insert C for Vox").click_button(click);
         h.run_steps(3);
+        if click == egui::PointerButton::Secondary {
+            assert!(h.query_by_label(&category).is_none(), "categories live under Replace for occupied slots");
+            open(&mut h, "Replace");
+        }
         h.get_by_label(&category).hover();
         h.run_steps(3);
         h.get_by_label(plugin.name).click();
@@ -117,9 +133,14 @@ fn picks_without_the_search_still_close_the_menu() {
     h.state_mut().ui.plugin_windows.clear();
     h.run_steps(2);
 
-    for (item, bypassed) in [("Bypass", Some(true)), ("no insert", None)] {
+    for (item, bypassed) in [("Bypass", Some(true)), ("Bypass", Some(false)), ("Remove Insert", None)] {
         h.get_by_label("Insert C for Vox").click_secondary();
         h.run_steps(3);
+        if item == "Bypass" {
+            let node = h.get_by_role_and_label(Role::CheckBox, item);
+            let before = if bypassed == Some(true) { egui::accesskit::Toggled::False } else { egui::accesskit::Toggled::True };
+            assert_eq!(node.accesskit_node().toggled(), Some(before), "Bypass reads the current insert state");
+        }
         h.get_by_label(item).click();
         h.run_steps(3);
         assert_eq!(h.state().engine.session().tracks[0].mixer.inserts[2].as_ref().map(|i| i.bypass), bypassed);
