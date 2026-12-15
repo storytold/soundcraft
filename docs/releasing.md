@@ -227,3 +227,15 @@ those tools. `apps/soundcraft/src/main.rs` sets the runtime window/Dock/taskbar 
 workflows or the icons: actionlint, shellcheck, a PowerShell parse, xmllint (WiX, plists,
 AppStream, MIME), `desktop-file-validate`, `appstreamcli validate`, and a check that the two
 Flatpak manifests agree on runtime, finish-args and plugin extensions.
+
+## Flatpak OCI images
+
+The release run builds and signs the Flatpak OCI images but pushes no registry tag
+(`stage-flatpak-oci: true`, storytold/craft-common-actions#536). Publishing the draft starts the
+Release workflow's `flatpak-oci` job, which pushes the staged images to
+`ghcr.io/storytold/soundcraft` (`<version>-<arch>` and, for a stable version, `stable-<arch>`), so
+nothing reaches Flatpak users while the release is a draft. Publish in the GitHub UI or with `gh`
+as yourself: a release published with the workflow's `GITHUB_TOKEN` fires no `release` event. If
+the job fails, rerun it, or run the Release workflow by hand on `release` with `flatpak-oci-tag`
+set to the tag (`v1.2.3`). The staged images expire with the run's artifacts (90 days by default),
+so publish before then, or push to `release` again to rebuild the draft.
