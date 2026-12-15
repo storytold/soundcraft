@@ -88,4 +88,5 @@ mod value_forms;
 mod waveform;
 mod window_configurations;
 mod window_shortcuts;
+mod zoom_centre;
 mod zoom_toggle;

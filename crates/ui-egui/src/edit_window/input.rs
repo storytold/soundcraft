@@ -393,7 +393,9 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                 }
             }
             Tool::Zoom => {
-                let _ = app.run(if mods.alt { "view.zoom_out" } else { "view.zoom_in" }, json!({}));
+                // The clicked spot stays under the pointer, as with wheel and pinch zoom.
+                let x = p.x.clamp(c.inp.tl.min.x, c.inp.tl.max.x) - c.inp.tl.min.x;
+                let _ = app.run("view.zoom_by", json!({"factor": if mods.alt { 0.5 } else { 2.0 }, "x": x}));
             }
             Tool::Pencil => {
                 if let Some(param) = auto_view {
