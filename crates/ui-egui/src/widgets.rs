@@ -914,11 +914,6 @@ mod tests {
         h.run_steps(2);
     }
 
-    /// A harness with the craft-ui runtime installed, as the app has it: the check boxes are craft-ui components.
-    fn runtime<'a, S>(app: impl FnMut(&mut egui::Ui, &mut S) + 'a, state: S) -> Harness<'a, S> {
-        Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(app, state)
-    }
-
     fn boxes() -> (Harness<'static, [bool; 4]>, Vec<Pos2>) {
         let mut h = runtime(
             |ui, s: &mut [bool; 4]| {
