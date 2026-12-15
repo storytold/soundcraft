@@ -126,10 +126,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
                         }
                     }
-                    if open && ui.button(crate::localization::text("Capture Thumbnail")).clicked() {
-                        if let Err(e) = app.run("ui.plugin_thumbnail", json!({"track": tid.0, "slot": slot_value(slot)})) {
-                            app.ui.status = crate::localization::error_text(&e);
-                        }
+                    if open
+                        && ui.button(crate::localization::text("Capture Thumbnail")).clicked()
+                        && let Err(e) = app.run("ui.plugin_thumbnail", json!({"track": tid.0, "slot": slot_value(slot)}))
+                    {
+                        app.ui.status = crate::localization::error_text(&e);
                     }
                 }
             });
