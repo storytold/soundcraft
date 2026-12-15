@@ -2,7 +2,8 @@
 //! with its settings, plugin state and automation (`mix.insert_transfer`), replacing what that
 //! slot held, as one undo step; Alt (Option on macOS) held at the drop copies it instead. Escape
 //! cancels a drag. A drag doesn't start with Cmd/Ctrl or Shift held: those keys belong to the
-//! slot's click gestures.
+//! slot's click gestures. Without a pointer, the insert's menu has the same moves (`Move to` and
+//! `Copy to`, see `plugin_menu`).
 
 use super::{SoundApp, Stroke, Tokens, Ui, json};
 use crate::InsertDrag;

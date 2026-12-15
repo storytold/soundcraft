@@ -1,7 +1,7 @@
 use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
-/// Bypass and removal and the plugins by category and format.
+/// Bypass, removal, moving and copying, and the plugins by category and format.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
     let search = MenuSearch::show(ui, egui::Id::unique(("plugin-search", id.0, slot)), crate::localization::text("Search plugins…"));
     if search.typing() {
@@ -17,6 +17,7 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
         if ui.button(crate::localization::text("no insert")).clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }
+        move_or_copy_menus(app, ui, id, slot);
         ui.separator();
     }
     let mut cats: Vec<soundcraft_dsp::Category> = Vec::new();
@@ -36,6 +37,42 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
     }
     if let Some(plugin) = hosted_menus(ui, false) {
         pick_insert(app, ui, id, slot, &plugin);
+    }
+}
+
+/// `Move to` and `Copy to`: each lists the tracks, and each track its insert slots, so the moves a
+/// drag makes (see `insert_drag`) are there without a pointer.
+fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize) {
+    let from = crate::InsertDrag { track: id, slot };
+    let tracks: Vec<(TrackId, String, Vec<Option<String>>)> = app
+        .engine
+        .session()
+        .tracks
+        .iter()
+        .map(|t| {
+            let names =
+                t.mixer.inserts.iter().map(|i| i.as_ref().map(|i| plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())));
+            (t.id, t.name.clone(), names.collect())
+        })
+        .collect();
+    for (label, copy) in [(crate::localization::text("Move to"), false), (crate::localization::text("Copy to"), true)] {
+        ui.menu_button(label, |ui| {
+            for (t, name, slots) in &tracks {
+                ui.menu_button(name.as_str(), |ui| {
+                    for (k, used) in slots.iter().enumerate().filter(|(k, _)| (*t, *k) != (id, slot)) {
+                        let letter = char::from(b'A'.saturating_add(k as u8));
+                        let text = match used {
+                            Some(p) => crate::localized_format!("Insert {letter}: {plugin}", letter = letter, plugin = p),
+                            None => crate::localized_format!("Insert {letter}", letter = letter),
+                        };
+                        if ui.button(text).clicked() {
+                            super::insert_drag::drop_insert(app, from, crate::InsertDrag { track: *t, slot: k }, copy);
+                            ui.close();
+                        }
+                    }
+                });
+            }
+        });
     }
 }
 

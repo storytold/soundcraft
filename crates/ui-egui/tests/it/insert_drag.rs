@@ -4,7 +4,7 @@
 use egui::{DragAndDrop, Event, Key, Modifiers, Rect};
 use egui_kittest::{
     Harness,
-    kittest::Queryable,
+    kittest::{NodeT, Queryable},
 };
 use serde_json::json;
 use soundcraft_model::{Insert, TrackId, b64};
@@ -121,6 +121,31 @@ fn a_click_still_opens_the_insert() {
     let vox = h.state().engine.session().track_by_name("Vox").unwrap().id;
     assert!(h.state().ui.plugin_windows.contains(&(vox, 0)));
     assert_eq!(insert(&h, "Vox", 0), a);
+}
+
+/// The insert's menu moves and copies it too, so nothing needs a drag.
+#[test]
+fn the_insert_menu_moves_and_copies_without_a_drag() {
+    let mut h = mix();
+    let a = insert(&h, "Vox", 0);
+    for (item, slot) in [("Copy to", 'C'), ("Move to", 'B')] {
+        h.get_by_label("Insert A for Vox").click_secondary();
+        h.run_steps(3);
+        let menu = h.get_by_label(item).rect();
+        h.get_by_label(item).hover();
+        h.run_steps(3);
+        // The submenu's Gtr opens to the right of the item, apart from the strip's own Gtr.
+        h.query_all_by_label("Gtr").find(|n| n.rect().left() >= menu.right() - 1.0).expect("Gtr in the menu").hover();
+        h.run_steps(3);
+        h.query_all_by_label_contains(&format!("Insert {slot}"))
+            .find(|n| n.accesskit_node().label().is_some_and(|l| !l.contains(" for ")))
+            .unwrap()
+            .click();
+        h.run_steps(3);
+        assert!(h.query_by_label(item).is_none(), "{item} closes the menu");
+    }
+    assert_eq!((insert(&h, "Gtr", 2), insert(&h, "Gtr", 1)), (a.clone(), a));
+    assert_eq!(insert(&h, "Vox", 0), None, "Move to empties the slot it came from");
 }
 
 /// The test CLAP gain's state: its gain, then its mode, as little-endian f64s.
