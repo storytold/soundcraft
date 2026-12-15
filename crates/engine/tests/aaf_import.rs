@@ -578,6 +578,46 @@ fn separate_mono_pcm_wav_aaf_imports_one_mono_track_per_file() {
     assert_ne!(sources[0], sources[1], "each channel file is its own source");
 }
 
+/// `dir` reached the way a mapped drive reaches a share: through a folder link to this computer's
+/// own administrative share, so its real path is `\\?\UNC\localhost\…` while the path given
+/// is a local one. `None` where links or that share aren't available.
+#[cfg(windows)]
+fn through_a_share(dir: &std::path::Path) -> Option<PathBuf> {
+    let text = dir.to_string_lossy().into_owned();
+    let share = PathBuf::from(format!(r"\\localhost\{}$\{}", &text[..1], &text[3..]));
+    let link = dir.with_extension("mapped");
+    if let Err(e) = std::os::windows::fs::symlink_dir(&share, &link) {
+        eprintln!("skipped: cannot link {} to {}: {e}", link.display(), share.display());
+        return None;
+    }
+    match std::fs::canonicalize(&link) {
+        Ok(real) if real.to_string_lossy().starts_with(r"\\?\UNC\") => Some(link),
+        other => {
+            eprintln!("skipped: {} does not reach a share: {other:?}", link.display());
+            let _ = std::fs::remove_dir(&link);
+            None
+        }
+    }
+}
+
+/// An AAF on a mapped drive opens at its real path, `\\?\UNC\…`, so its relative WAV locators
+/// are joined onto that share. They name no other host and are found in the media folder.
+#[cfg(windows)]
+#[test]
+fn relative_locators_of_an_aaf_on_a_mapped_drive_are_found() {
+    let f = AafFolder::new();
+    let Some(mapped) = through_a_share(&f.dir) else { return };
+    let roots = file_access::AutomationRoots::new(&[&mapped], &[]).unwrap();
+    let params = json!({"path": mapped.join("Montaje sintético.aaf"), "media_dir": mapped});
+    let preview = file_access::confine(roots.as_ref(), || Engine::default().execute("file.preview_aaf", &params));
+    let _ = std::fs::remove_dir(&mapped);
+    let preview = preview.unwrap();
+    let plan = &preview["plan"];
+    let warnings: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+    assert!(!warnings.iter().any(|w| w.starts_with("Missing media")), "{warnings:?}");
+    assert_eq!(plan["sources"].as_array().unwrap().len(), 2, "{warnings:?}");
+}
+
 #[test]
 fn a_pcm_descriptor_whose_channel_count_differs_from_its_wav_is_refused() {
     let f = MonoWavAaf::new(2);
