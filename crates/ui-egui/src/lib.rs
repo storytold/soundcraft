@@ -144,6 +144,14 @@ pub struct UiState {
     pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
+    /// A status message screen readers should hear: published as a live region while the status
+    /// line still shows it (see `app::status_live_region`).
+    #[serde(skip)]
+    pub announcement: String,
+    /// How many announcements were made: each gets a live region of its own, so a message the same
+    /// as the last one is heard again.
+    #[serde(skip)]
+    pub announcements: u64,
     pub show_automation: bool,
     pub show_color_palette: bool,
     pub show_disk_usage: bool,
@@ -231,6 +239,8 @@ impl Default for UiState {
             output_window: None,
             audiosuite: None,
             status: String::new(),
+            announcement: String::new(),
+            announcements: 0,
             show_automation: false,
             show_color_palette: false,
             show_disk_usage: false,
@@ -325,6 +335,10 @@ pub enum Gesture {
         track: TrackId,
         anchor: Samples,
         tracks: Vec<TrackId>,
+        /// Tracks a Shift-press drag keeps selected besides the rows it spans.
+        kept: Vec<TrackId>,
+        /// A range a Shift-press inside the selection keeps: the drag only grows it.
+        hold: Option<soundcraft_time::Range>,
     },
     MoveClips(edit_window::ClipDrag),
     TrimStart {
