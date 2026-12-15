@@ -55,21 +55,27 @@ pub(crate) fn report(error: &eframe::Error, language: soundcraft_ui_egui::locali
         let show = move || {
             let _ = rfd::MessageDialog::new().set_title("SoundCraft").set_description(&text).set_level(rfd::MessageLevel::Error).show();
         };
-        if wait_for_dialog(show, DIALOG_WAIT) == Dialog::NotClosed {
-            log::error!(
+        match wait_for_dialog(show, DIALOG_WAIT) {
+            Dialog::Closed => {}
+            Dialog::NotClosed => log::error!(
                 "The error dialog was not closed within {} seconds (there may be no desktop to show it on); exiting with the error.",
                 DIALOG_WAIT.as_secs()
-            );
+            ),
+            Dialog::NotShown(why) => log::error!("The error dialog could not be shown ({why}); exiting with the error."),
         }
     }
 }
 
-/// Whether the dialog was closed in time.
+/// What became of the dialog.
 #[cfg(any(not(target_os = "macos"), test))]
 #[derive(Debug, PartialEq, Eq)]
 enum Dialog {
+    /// Closed in time.
     Closed,
+    /// Still up when the wait ran out.
     NotClosed,
+    /// Never shown, or gone without being closed, and why: the app need not wait at all.
+    NotShown(String),
 }
 
 /// Runs `show`, a dialog that returns once it is closed, on its own thread and waits for it at
@@ -77,13 +83,23 @@ enum Dialog {
 #[cfg(any(not(target_os = "macos"), test))]
 fn wait_for_dialog(show: impl FnOnce() + Send + 'static, wait: Duration) -> Dialog {
     let (closed, done) = std::sync::mpsc::channel();
-    let thread = std::thread::Builder::new().name("start-failure dialog".into()).spawn(move || {
+    let started = std::thread::Builder::new().name("start-failure dialog".into()).spawn(move || {
         show();
         let _ = closed.send(());
     });
-    match thread.map(|_| done.recv_timeout(wait)) {
-        Ok(Ok(())) => Dialog::Closed,
-        _ => Dialog::NotClosed,
+    outcome(started.map(drop), &done, wait)
+}
+
+/// The dialog's fate, given whether its thread `started` and the channel it reports closing on.
+#[cfg(any(not(target_os = "macos"), test))]
+fn outcome(started: std::io::Result<()>, done: &std::sync::mpsc::Receiver<()>, wait: Duration) -> Dialog {
+    if let Err(e) = started {
+        return Dialog::NotShown(format!("its thread could not start: {e}"));
+    }
+    match done.recv_timeout(wait) {
+        Ok(()) => Dialog::Closed,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Dialog::NotClosed,
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Dialog::NotShown("it failed before it was closed".into()),
     }
 }
 
@@ -126,6 +142,22 @@ mod tests {
     #[test]
     fn a_closed_dialog_ends_the_wait() {
         assert_eq!(wait_for_dialog(|| {}, Duration::from_secs(60)), Dialog::Closed);
+    }
+
+    /// A dialog thread that can't start is reported as not shown, at once, not as a dialog left open.
+    #[test]
+    fn a_dialog_thread_that_cannot_start_is_not_a_timeout() {
+        let (_keep, done) = std::sync::mpsc::channel::<()>();
+        let shown = outcome(Err(std::io::Error::other("no threads left")), &done, Duration::from_secs(60));
+        assert!(matches!(&shown, Dialog::NotShown(why) if why.contains("no threads left")), "{shown:?}");
+    }
+
+    /// A dialog thread that ends without the dialog being closed (it failed) doesn't count as a timeout either.
+    #[test]
+    fn a_dialog_that_fails_is_not_a_timeout() {
+        let (gone, done) = std::sync::mpsc::channel::<()>();
+        drop(gone);
+        assert!(matches!(outcome(Ok(()), &done, Duration::from_secs(60)), Dialog::NotShown(_)));
     }
 
     #[test]
