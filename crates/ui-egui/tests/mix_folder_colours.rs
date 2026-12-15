@@ -251,7 +251,7 @@ fn a_focused_name_plate_shows_a_focus_ring() {
                 h.run_steps(2);
                 let (_, fill, plate) = text_on(&h, track, col);
                 assert!(ring(&h, plate).is_none(), "{what}: an unfocused plate has a focus ring");
-                h.get_all_by_role_and_label(Role::Button, track)
+                h.get_all_by_role_and_label(Role::Button, &format!("{track} track name"))
                     .find(|n| col.x_range().contains(n.rect().center().x))
                     .expect("the name plate")
                     .focus();
