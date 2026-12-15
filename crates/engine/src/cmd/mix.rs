@@ -641,7 +641,7 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
             let from = track_slot(e, p, id, INSERT_SLOTS).ok();
             let to_t = from.and_then(|(t, _)| track_param(e, id, p, "to_track").ok().map(|to| to.unwrap_or(t)));
             match (from, to_t, slot_of(p, "to_slot", INSERT_SLOTS)) {
-                (Some(src), Some(to_t), Some(to)) if src != (to_t, to) => vec![src],
+                (Some(src), Some(to_t), Some(to)) if src != (to_t, to) && super::flag_param(p, id, "copy").is_ok() => vec![src],
                 _ => Vec::new(),
             }
         }
@@ -698,7 +698,7 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, from) = track_slot(e, p, CMD, INSERT_SLOTS)?;
     let to_t = track_param(e, CMD, p, "to_track")?.unwrap_or(t);
     let to = slot_of(p, "to_slot", INSERT_SLOTS).ok_or_else(|| bad(CMD, "`to_slot` must be 0..9 or a..j"))?;
-    let copy = p.get("copy").and_then(Value::as_bool).unwrap_or(false);
+    let copy = super::flag_param(p, CMD, "copy")?;
     if (t, from) == (to_t, to) {
         return Err(bad(CMD, "the insert is already in that slot"));
     }
