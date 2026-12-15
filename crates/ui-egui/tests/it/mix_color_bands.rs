@@ -176,7 +176,8 @@ fn a_members_band_starts_with_its_folders_colour_at_the_outer_edge() {
             let what = format!("{track}, {} band", if top { "top" } else { "foot" });
             let (first, last) = (rows.first().expect("a band").0, rows.last().expect("a band").0);
             let height = (first.max.y.max(last.max.y)) - first.min.y.min(last.min.y);
-            let plate = h.get_all_by_label(track).map(|n| n.rect()).find(|r| r.min.y > rect_of(&h, &format!("{track} level")).max.y);
+            let plate =
+                h.get_all_by_label(&format!("{track} track name")).map(|n| n.rect()).find(|r| r.min.y > rect_of(&h, &format!("{track} level")).max.y);
             let plate = plate.unwrap_or_else(|| panic!("{track}: no name plate"));
             assert!(height >= plate.height() - 0.5, "{what} is {height} pt tall, under its name plate's {}", plate.height());
             let shown = runs(&rows);

@@ -44,7 +44,7 @@ fn right_click_on_a_track_name_opens_the_track_menu() {
     assert!(h.query_by_label("Make Inactive").is_none());
     let strip = h.get_by_label_contains("Record enable").rect();
     // The strip's name plate is its node named after the track, under its controls.
-    let plate = h.get_all_by_label("Voice").map(|n| n.rect()).find(|r| r.x_range().contains(strip.center().x) && r.min.y > strip.max.y);
+    let plate = h.get_all_by_label("Voice track name").map(|n| n.rect()).find(|r| r.x_range().contains(strip.center().x) && r.min.y > strip.max.y);
     right_click(&mut h, plate.expect("the Mix strip's name plate").center());
     assert!(h.query_by_label("Make Inactive").is_some(), "the Mix strip's name plate");
 }
@@ -92,10 +92,11 @@ fn open_activation_menu(h: &mut Harness<SoundApp>, context_track: Option<TrackId
         }
         MainWindow::Mix => {
             let name = &h.state().engine.session().track(id).unwrap().name;
-            // The strip's name plate: the lowest button named for the track, under a folder's own button.
+            // The strip's name plate, named for its track.
+            let label = format!("{name} track name");
             let plate = h
                 .query_all_by_role(Role::Button)
-                .filter(|n| n.accesskit_node().label().as_deref() == Some(name.as_str()))
+                .filter(|n| n.accesskit_node().label().as_deref() == Some(label.as_str()))
                 .map(|n| n.rect())
                 .max_by(|a, b| a.min.y.total_cmp(&b.min.y))
                 .unwrap();
