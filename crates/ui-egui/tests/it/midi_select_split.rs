@@ -256,3 +256,30 @@ fn an_unreadable_bound_keeps_the_actions_off() {
     assert!(h.query_by_label_contains("can't read").is_none(), "the field shows its number again");
     assert!(!h.get_by_role_and_label(Role::Button, "Delete").accesskit_node().is_disabled(), "Delete is back");
 }
+
+/// When the editor's clip changes while To New Track is being clicked, it moves nothing: the
+/// selection belonged to the clip it showed before, and its indices would pick other notes in the
+/// new one.
+#[test]
+fn to_new_track_never_sends_one_clips_notes_with_another() {
+    let (mut h, clip) = harness();
+    let app = h.state_mut();
+    let other = app.run("midi.new_clip", json!({"track": "Strings", "start": 96_000, "end": 192_000})).unwrap()["clip"].as_u64().unwrap();
+    app.run("midi.note_add", json!({"clip": other, "pitch": 60, "start_ticks": 0, "length_ticks": 120, "velocity": 10})).unwrap();
+    app.midi.selected = vec![0];
+    h.run_steps(2);
+    let tracks = h.state().engine.session().tracks.len();
+    let pos = h.get_by_label("To New Track").rect().center();
+    let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    h.event(egui::Event::PointerMoved(pos));
+    h.event(button(true));
+    h.step();
+    // The clip changes before the release, between passes, as a queued command changes it.
+    h.state_mut().run("edit.select", json!({"clips": [other]})).unwrap();
+    h.event(button(false));
+    h.run_steps(3);
+    assert_eq!(h.state().midi.clip.map(|c| c.0), Some(other), "the editor shows the other clip");
+    assert_eq!(notes(&mut h, other).len(), 1, "the other clip's note moved");
+    assert_eq!(notes(&mut h, clip).len(), 4, "the first clip lost a note");
+    assert_eq!(h.state().engine.session().tracks.len(), tracks, "a new track was made");
+}

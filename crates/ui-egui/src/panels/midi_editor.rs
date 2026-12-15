@@ -19,7 +19,9 @@ pub struct MidiEditorState {
     pub clip: Option<ClipId>,
     /// Rubber-band selection start (screen position).
     pub band: Option<egui::Pos2>,
-    /// A selection made for a clip the editor hasn't shown yet: applied when it shows that clip.
+    /// A selection made for a clip the editor hasn't shown yet: applied when it next shows a clip,
+    /// if that is the clip. Another clip drops it, as switching clips drops a selection: by the
+    /// time the editor shows its clip again, its indices may point at other notes.
     pub pending: Option<(ClipId, Vec<usize>)>,
     /// Whether the Select… popup was opened from the keyboard or by an assistive technology, so
     /// opening it moves the focus into it and closing it gives its button the focus back. Opened
@@ -40,8 +42,8 @@ impl MidiEditorState {
         self.clip = Some(id);
     }
 
-    /// Select `indices` of clip `id`. A clip the editor isn't showing yet keeps the selection
-    /// until it does, so the switch to it doesn't clear it.
+    /// Select `indices` of clip `id`. For a clip the editor isn't showing yet the selection waits
+    /// for the switch to it, which would otherwise clear it (see `pending`).
     pub fn select_notes(&mut self, id: ClipId, indices: Vec<usize>) {
         self.drag = None;
         self.band = None;
@@ -241,6 +243,23 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
+    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
+    let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
+    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
+    // Switch to the clip before anything reads the selection, so the toolbar never sends one
+    // clip's note indices with another clip. Vertical range: centre on the notes the first time.
+    let rows = (roll.height() / ROW_H).floor() as i32;
+    if app.midi.clip != Some(cid) {
+        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
+        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
+        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
+        app.midi.switch_clip(cid);
+    }
+    if let Some((pending, indices)) = app.midi.pending.take()
+        && pending == cid
+    {
+        app.midi.selected = indices;
+    }
     ui.painter().text(
         pos2(header.min.x + 110.0, header.center().y),
         Align2::LEFT_CENTER,
@@ -259,22 +278,6 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
-    let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
-    let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
-    // Vertical range: centre on the notes the first time.
-    let rows = (roll.height() / ROW_H).floor() as i32;
-    if app.midi.clip != Some(cid) {
-        let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
-        let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
-        app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
-        app.midi.switch_clip(cid);
-    }
-    if let Some((pending, indices)) = app.midi.pending.take()
-        && pending == cid
-    {
-        app.midi.selected = indices;
-    }
     if ui.rect_contains_pointer(roll) {
         app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
     }
