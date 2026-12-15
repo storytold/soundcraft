@@ -97,7 +97,7 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, s
                 .collect();
             super::scrolled_menu(ui, |ui| {
                 for (t, name, slots) in &tracks {
-                    ui.menu_button(name.as_str(), |ui| {
+                    let entry = ui.menu_button(name.as_str(), |ui| {
                         for (k, used) in slots.iter().enumerate().filter(|(k, _)| (*t, *k) != (id, slot)) {
                             let text = match used {
                                 Some(bus) => crate::localized_format!("Send {letter}: {bus}", letter = letter(k), bus = bus),
@@ -114,6 +114,7 @@ pub(super) fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, s
                             }
                         }
                     });
+                    super::keep_in_view(&entry.response);
                 }
             });
         });
