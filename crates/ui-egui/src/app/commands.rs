@@ -55,6 +55,13 @@ impl SoundApp {
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
+                if id == "track.group_suspend_all" {
+                    // Said aloud too: the groups list that shows the change may be out of view or focus.
+                    let message = if v["suspended"] == true { "All groups suspended" } else { "Groups resumed" };
+                    self.ui.status = crate::localization::text(message).into();
+                    self.ui.announcement = self.ui.status.clone();
+                    self.ui.announcements += 1;
+                }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }

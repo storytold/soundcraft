@@ -355,9 +355,14 @@ fn cmd_shift_g_suspends_all_groups_and_a_second_press_resumes_them() {
         let active = |app: &SoundApp| app.engine.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
         assert_eq!(active(&app), [false, true, true], "{os:?}");
         let chord = Modifiers { shift: true, ..cmd };
+        let said = app.ui.announcements;
         type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
         assert_eq!(active(&app), [false, false, false], "{os:?}: {}", app.ui.status);
+        // Each press is announced to screen readers, wherever the focus is.
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("All groups suspended", said + 1), "{os:?}");
+        assert_eq!(app.ui.status, app.ui.announcement);
         type_in_app(&ctx, &mut app, &[(Key::G, chord)]);
         assert_eq!(active(&app), [false, true, true], "{os:?}: {}", app.ui.status);
+        assert_eq!((app.ui.announcement.as_str(), app.ui.announcements), ("Groups resumed", said + 2), "{os:?}");
     }
 }

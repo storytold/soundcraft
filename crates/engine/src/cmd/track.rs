@@ -405,8 +405,12 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 /// Suspend All Groups (#1991), as in Pro Tools: every group goes inactive at once, and the next press
 /// brings back exactly the groups that were active. The suspension and the groups it turned off are
 /// kept in the session's edit flags, so they are saved with the session and undone with the edit.
+/// The edit flag set while every group is suspended; `{GROUPS_SUSPENDED}.<group id>` marks each group the
+/// suspension turned off, so resuming brings back exactly those.
+pub(crate) const GROUPS_SUSPENDED: &str = "groups_suspended";
+
 fn suspend_all_groups(e: &mut Engine, p: &Value) -> Result<Value> {
-    const SUSPENDED: &str = "groups_suspended";
+    const SUSPENDED: &str = GROUPS_SUSPENDED;
     let was = |g: &Group| format!("{SUSPENDED}.{}", g.id.0);
     let suspended = e.session().edit.flag(SUSPENDED);
     let suspend = match p.get("suspend") {
@@ -1503,6 +1507,21 @@ mod tests {
         e.execute("track.group_suspend_all", &json!({"suspend": false})).unwrap();
         assert_eq!(active(&e), [false, true, true]);
         assert!(e.execute("track.group_suspend_all", &json!({"suspend": "yes"})).is_err());
+    }
+
+    /// #1991: Reset Edit Settings while the groups are suspended keeps what the next press brings back.
+    #[test]
+    fn reset_edit_settings_keeps_the_groups_a_suspension_will_bring_back() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.group", &json!({"tracks": ["Kick", "Snare"], "name": "Drums"})).unwrap();
+        e.execute("track.group", &json!({"tracks": ["Bass", "Pad"], "name": "Low"})).unwrap();
+        let active = |e: &Engine| e.session().groups.iter().map(|g| g.active).collect::<Vec<_>>();
+        e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(active(&e), [false, false]);
+        e.execute("setup.reset_edit_state", &json!({})).unwrap();
+        let r = e.execute("track.group_suspend_all", &json!({})).unwrap();
+        assert_eq!(r["suspended"].as_bool(), Some(false), "the reset leaves the groups suspended");
+        assert_eq!(active(&e), [true, true]);
     }
 
     /// #1991: asking for the state the groups are already in changes nothing, so it adds no undo step.
