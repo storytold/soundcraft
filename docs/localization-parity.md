@@ -1,6 +1,6 @@
 # Localization parity
 
-> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-12-15 · **Change:** minor (Help menu and Help window labels in the catalogs; Help pages stay English; previously minor: zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-28 · **Change:** minor (zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish and
 Simplified Chinese. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
@@ -8,10 +8,10 @@ the French catalog is partial (missing strings show in English). The pt-BR and z
 cover all fixed UI strings found in the current source: command labels, menus, Appearance,
 About/Credits, Audio Health, Playback Engine, System Usage, Workspace, plugin parameter and display
 names, dialogs and buttons, tooltips (including those localized inside buttons and toggles),
-accessibility names, the Edit-window status bar, the remove-session question, formatted
-messages, and the Help menu and Help window labels. Engine errors are matched against catalog templates at display time by
+accessibility names, the Edit-window status bar, the remove-session question and formatted
+messages. Engine errors are matched against catalog templates at display time by
 `localization::error_text`; zh-Hans keeps engine diagnostics in English. Values built at run time
-(file, track and device names), engine command parameter documentation, the text of Help pages and third-party plugin names
+(file, track and device names), engine command parameter documentation and third-party plugin names
 stay as they are, and neither the pt-BR nor the zh-Hans catalog has been independently or
 native-speaker reviewed. Pro Tools ships its UI in **8 languages** (bundle `.lproj` folders:
 English, German, Spanish, French, Japanese, Korean, Simplified Chinese, Traditional Chinese).
@@ -65,7 +65,6 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-15 | minor | Help menu items, Help window buttons, tabs, messages and menu locations in the catalogs; Help page text stays English |
 | 2026-11-27 | minor | Completed the Spanish catalog (all fixed UI strings and engine errors) with a native-speaker terminology review; Spanish menu-coverage test; the path prompt's `File path` and `Folder path` fields are translated apart from the Auto Pan `Path` parameter |
 | 2026-11-24 | minor | French and Spanish catalogs (`locales/fr`, `locales/es`, 1,368 strings each) from PR #143, on the `localization` layer; Appearance ▸ Language lists them; estimates unchanged |
 | 2026-11-22 | minor | Added the Simplified Chinese catalog on the shared `localization` module (1,383 strings, all menu labels and every `text`/`localized_format!` source covered), a Han system-font fallback ordered ahead of Hangul except for Korean, and a 1.1 MiB OFL Noto Sans SC subset for the web build; catalog and font tests added; localization estimate ~12 % → ~19 % |
