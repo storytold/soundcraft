@@ -50,6 +50,9 @@ impl SoundApp {
     pub(crate) fn capture_plugin_states_checked(&mut self) -> Vec<(soundcraft_model::TrackId, usize)> {
         let Some(p) = &self.player else { return Vec::new() };
         let (states, mut failed) = p.capture_states_checked();
+        // An instance the slot has since been given another state for holds nothing the session
+        // needs: a failed read of it doesn't hold the slot's move back.
+        failed.retain(|&(t, slot)| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot)));
         failed.extend(self.store_plugin_states(states));
         failed
     }
@@ -78,20 +81,33 @@ impl SoundApp {
         failed
     }
 
+    /// Opens `key`'s window (a kept one when `kept`), or with `window` false only its hosted
+    /// plugin's own editor, once the audio engine has the instance the command just run gave the
+    /// slot; dropped if the slot is given another first (see [`crate::DeferredOpen`]).
+    pub(crate) fn defer_open(&mut self, key: (TrackId, usize), window: bool, kept: bool) {
+        let (epoch, generation) = (self.doc_epoch, self.engine.state_generation(key.0, key.1));
+        self.pending_open = Some(crate::DeferredOpen { key, window, kept, epoch, generation });
+    }
+
     /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
     /// plugin's own editor with it. The editor belongs to that window (#2242): it closes when the
     /// window moves on to another insert or closes.
-    pub(super) fn open_inserted(&mut self) {
-        if let Some((track, slot)) = self.pending_editor.take()
-            && let Some(p) = &self.player
-            && p.has_editor(track, slot)
-            && !p.editor_open(track, slot)
-            && let Err(e) = p.open_editor(track, slot)
-        {
-            self.ui.status = crate::localization::error_text(&e);
+    pub(crate) fn open_inserted(&mut self) {
+        let Some(d) = self.pending_open.take() else { return };
+        if (d.epoch, d.generation) != (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1)) {
+            return;
         }
-        let keep = std::mem::take(&mut self.pending_open_kept);
-        let Some((track, slot)) = self.pending_open.take() else { return };
+        let ((track, slot), keep) = (d.key, d.kept);
+        if !d.window {
+            if let Some(p) = &self.player
+                && p.has_editor(track, slot)
+                && !p.editor_open(track, slot)
+                && let Err(e) = p.open_editor(track, slot)
+            {
+                self.ui.status = crate::localization::error_text(&e);
+            }
+            return;
+        }
         let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).as_ref()?.as_ref().map(|i| i.plugin.clone()))
         else {
             return;

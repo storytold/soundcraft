@@ -147,8 +147,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
     match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
         Ok(_) => {
-            app.pending_open = Some((id, slot));
-            app.pending_open_kept = false;
+            app.defer_open((id, slot), true, false);
         }
         Err(e) => app.ui.status = e,
     }
