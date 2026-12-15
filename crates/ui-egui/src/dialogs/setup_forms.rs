@@ -231,6 +231,11 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
                 {
                     form.answer_path(request.key, path);
                 }
+                // A template of spaces is no template, as Create reads it: clear it, so the rate and demo rows it
+                // disables come back.
+                if form.fields().text(TEMPLATE).is_some_and(|t| !t.is_empty() && t.trim().is_empty()) {
+                    form.set_field(TEMPLATE, FieldValue::Text(String::new()));
+                }
                 store(d, form.fields());
             }
         }

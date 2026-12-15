@@ -75,11 +75,17 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "new_session",
             "New Session",
-            "Start a new session (optionally the built-in demo).",
+            "Start a new session: blank, the built-in demo, or from a saved template.",
             json!({
                 "name": {"type": "string"},
-                "sample_rate": {"type": "integer"},
-                "template": {"type": "string", "enum": ["blank", "demo"]},
+                "sample_rate": {
+                    "type": ["integer", "null"],
+                    "description": "Sample rate in Hz. A saved template keeps its own rate: leave it out or pass null.",
+                },
+                "template": {
+                    "type": "string",
+                    "description": "\"blank\" (default), \"demo\" for the built-in demo, or the path of a saved template (.scraft).",
+                },
                 "bit_depth": {
                     "anyOf": [{"type": "integer"}, {"type": "string"}],
                     "enum": [16, 24, 32, "16", "24", "32", "32f"],

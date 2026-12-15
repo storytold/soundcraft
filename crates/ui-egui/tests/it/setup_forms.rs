@@ -336,3 +336,15 @@ fn a_setup_form_opened_after_a_host_cancel_of_another_stays_open() {
         assert!(h.state().framework_dialogs.open_dialogs().iter().any(|d| d.key.as_deref() == Some(cmd)), "{cmd} is on the dialog host");
     }
 }
+
+#[test]
+fn a_template_of_spaces_leaves_the_rate_and_demo_rows_enabled() {
+    let mut h = harness(|app| menus::invoke_menu(app, "session.new", "File > New Session..."));
+    tab_to(&mut h, "Template");
+    type_over(&mut h, "   ");
+    h.run_steps(2);
+    for label in ["Sample Rate", "Start from the demo session"] {
+        let row = h.query_by(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with(label))).expect("the row");
+        assert!(!row.accesskit_node().is_disabled(), "{label} stays enabled: Create reads spaces as no template");
+    }
+}
