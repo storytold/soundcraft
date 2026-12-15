@@ -115,8 +115,8 @@ pub(crate) struct SourceReader {
     recordings: std::collections::HashMap<(String, Option<[u8; 32]>), Vec<(Source, Found)>>,
 }
 
-/// Where a source's file is, and its audio.
-type Found = std::result::Result<(PathBuf, Arc<SourceAudio>), String>;
+/// Where a source's file is, its audio and, for an identified recording, its digest.
+type Found = std::result::Result<(PathBuf, Arc<SourceAudio>, Option<[u8; 32]>), String>;
 
 impl SourceReader {
     /// A reader at `rate`, looking for identified recordings in `e`'s Media Folders.
@@ -137,10 +137,11 @@ impl SourceReader {
     pub(crate) fn read(&mut self, src: &mut Source, links: &Path, whole: bool) -> std::result::Result<Arc<SourceAudio>, String> {
         let found = self.find(src, links, whole);
         if linked(src) {
-            src.reference.location = Some(found.as_ref().map(|(path, _)| path.clone()).map_err(Clone::clone));
-            return found.map(|(_, audio)| audio).map_err(|why| format!("{}: {why}", src.name));
+            src.reference.location = Some(found.as_ref().map(|(path, ..)| path.clone()).map_err(Clone::clone));
+            src.reference.digest = src.reference.digest.or(found.as_ref().ok().and_then(|(_, _, digest)| *digest));
+            return found.map(|(_, audio, _)| audio).map_err(|why| format!("{}: {why}", src.name));
         }
-        found.map(|(_, audio)| audio)
+        found.map(|(_, audio, _)| audio)
     }
 
     fn find(&mut self, src: &Source, links: &Path, whole: bool) -> Found {
@@ -161,27 +162,42 @@ impl SourceReader {
         // Legacy external links without either a digest or an ID still open by path.
         let path = saved?;
         let audio = decode_file(&mut self.files, &path, self.rate, whole)?;
-        Ok((path, audio))
+        Ok((path, audio, None))
     }
 
     /// Only an embedded identity allows searching Media Folders after the saved path fails.
     #[cfg(any(unix, windows))]
     fn find_recording(&mut self, src: &Source, saved: std::result::Result<PathBuf, String>, whole: bool) -> Found {
         use super::managed::load_source;
-        let why = match saved {
-            Ok(path) => match load_source(src, &path, self.rate, whole) {
-                Ok(loaded) => return Ok((path, loaded.audio)),
+        // A digestless AAF path is only a hint. Import may have refused it
+        // because copies disagreed. Never grant it a digest by reopening.
+        let unresolved = src.reference.digest.is_none() && matches!(src.media_identity, Some(soundcraft_model::MediaIdentity::Mxf { .. }));
+        if unresolved && !self.finder.enabled() {
+            return Err("unverified MXF recording: scan Media Folders to resolve it".into());
+        }
+        let why = match &saved {
+            Ok(path) => match if unresolved {
+                self.finder.load_candidate(src, path, None, self.rate, whole)
+            } else {
+                load_source(src, path, self.rate, whole)
+            } {
+                Ok(loaded) => {
+                    if unresolved && let Some(identity) = &src.media_identity {
+                        self.finder.agrees(identity, path, loaded.digest).map_err(|err| err.to_string())?;
+                    }
+                    return Ok((path.clone(), loaded.audio, Some(loaded.digest)));
+                }
                 Err(err) => err.to_string(),
             },
-            Err(why) => why,
+            Err(why) => why.clone(),
         };
         let Some(identity) = &src.media_identity else { return Err(why) };
         if !self.finder.enabled() {
             return Err(why);
         }
-        let (path, _) = self.finder.find(identity, src.reference.digest).map_err(|err| format!("{why}; {err}"))?;
-        let loaded = load_source(src, &path, self.rate, whole).map_err(|err| format!("{why}; {err}"))?;
-        Ok((path, loaded.audio))
+        let (path, digest) = self.finder.find_saved(identity, src.reference.digest, saved.as_deref().ok()).map_err(|err| format!("{why}; {err}"))?;
+        let loaded = self.finder.load_candidate(src, &path, Some(digest), self.rate, whole).map_err(|err| format!("{why}; {err}"))?;
+        Ok((path, loaded.audio, Some(loaded.digest)))
     }
 }
 
@@ -239,7 +255,7 @@ impl Drop for StreamThreshold {
     }
 }
 
-fn stream_file(p: &Path, rate: u32) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
+pub(super) fn stream_file(p: &Path, rate: u32) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
     if cfg!(target_arch = "wasm32") {
         return Ok(None);
     }
