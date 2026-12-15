@@ -1039,7 +1039,8 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         vec![track_param(e, "track.move", p, "track")?.ok_or_else(|| bad("track.move", "`track` or `tracks` required"))?]
     };
-    let to = i64_or(p, "to", 0).max(0) as usize;
+    // Saturated, so a huge `to` stays "past the end" where `usize` is 32 bits instead of wrapping to the start.
+    let to = usize::try_from(i64_or(p, "to", 0).max(0)).unwrap_or(usize::MAX);
     let chosen = match p.get("folder") {
         None => None,
         Some(Value::Null) => Some(None),
@@ -1058,7 +1059,9 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let (at, folder) = match chosen {
         None => {
             let at = to.min(rest.len());
-            (at, rest.get(at).and_then(|next| parent(*next)))
+            // In a folder cycle the row below can sit in a moved track's folder; the move then goes to the top level
+            // rather than make a track its own folder, as an explicit `folder` naming a moved track is refused.
+            (at, rest.get(at).and_then(|next| parent(*next)).filter(|f| !carried.contains(f)))
         }
         Some(folder) => {
             if let Some(f) = folder
@@ -1106,7 +1109,11 @@ fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
             moved.mixer.output = bus.clone();
         }
     }
-    Ok(json!({"moved": true, "index": at, "folder": folder.map(|f| f.0)}))
+    // A move that breaks a folder cycle can leave a folder before its new parent: put the order right here, so the
+    // index reported is where the first moved track ends up.
+    crate::folders::normalize_folder_order(s);
+    let index = moved.first().and_then(|first| s.tracks.iter().position(|t| t.id == *first)).unwrap_or(at);
+    Ok(json!({"moved": true, "index": index, "folder": folder.map(|f| f.0)}))
 }
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {

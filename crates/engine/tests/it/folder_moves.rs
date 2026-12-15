@@ -409,3 +409,26 @@ fn many_tracks_from_different_places_join_a_routing_folder_in_one_move() {
     assert_eq!(output(&e, "T5"), folder_bus(&e, "Folder 2"), "a track left behind keeps its folder's bus");
     assert_blocks_whole(&e);
 }
+
+#[test]
+fn a_move_in_a_folder_cycle_never_makes_a_track_its_own_folder_and_reports_where_it_lands() {
+    let e = session();
+    let mut cyclic = e.session().clone();
+    let (f1, f2) = (id(&e, "Folder 1"), id(&e, "Folder 2"));
+    cyclic.track_mut(f1).unwrap().folder = Some(f2);
+    cyclic.track_mut(f2).unwrap().folder = Some(f1);
+    let count = cyclic.tracks.len();
+    for track in ["Folder 1", "Folder 2", "T1", "T3"] {
+        for to in 0..=count {
+            let mut opened = Engine::default();
+            opened.replace_session(cyclic.clone());
+            let out = opened.execute("track.move", &json!({"track": track, "to": to})).unwrap();
+            for t in &opened.session().tracks {
+                assert_ne!(t.folder, Some(t.id), "moving {track} to {to} made {} its own folder", t.name);
+            }
+            if out["moved"] == true {
+                assert_eq!(out["index"], index(&opened, track), "moving {track} to {to} reports where it landed");
+            }
+        }
+    }
+}
