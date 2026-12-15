@@ -255,10 +255,11 @@ fn a_tempo_change_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_f
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
-    menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
+    // A dialog in SoundCraft's own window, which leaves the rulers behind it live.
+    assert!(app.dialogs.open_for_command(&app.engine, "markers.add"));
     run_frame(&ctx, &mut app, vec![]);
     let shapes = run_frame(&ctx, &mut app, vec![]);
-    assert_eq!(app.dialogs.open_name(), Some("session"));
+    assert_eq!(app.dialogs.open_name(), Some("new_memory_location"));
     let [left, ..] = app.edit_layout.timeline;
     let y = shapes
         .iter()
@@ -290,6 +291,23 @@ fn a_held_enter_does_not_press_the_default_button_until_it_is_pressed_again() {
     run_frame(&ctx, &mut app, vec![enter_up()]);
     run_frame(&ctx, &mut app, vec![enter_key(false)]);
     assert_eq!(app.dialogs.open_name(), None, "a new press of Enter presses Create");
+}
+
+#[test]
+fn an_enter_held_through_opening_session_setup_presses_nothing() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    run_frame(&ctx, &mut app, vec![]);
+    let before = app.engine.session().frame_rate;
+    menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
+    run_frame(&ctx, &mut app, vec![enter_key(false)]);
+    for _ in 0..3 {
+        run_frame(&ctx, &mut app, vec![enter_key(true)]);
+    }
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.dialogs.open_name(), Some("session"), "the held Enter's repeats press no OK and open nothing in its place");
+    assert_eq!(app.engine.session().frame_rate, before, "nothing was applied");
 }
 
 #[test]
@@ -367,31 +385,32 @@ fn a_template_that_cannot_be_used_keeps_the_new_session_form_open() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let tracks = app.engine.session().tracks.len();
     let template = missing.to_string_lossy().into_owned();
-    app.dialogs.open =
-        Some(Dialog::NewSession { name: "Song B".into(), sample_rate: 48_000, demo: false, template: template.clone(), error: String::new() });
+    app.dialogs.open = Some(Dialog::NewSession { name: "Song B".into(), sample_rate: 48_000, demo: false, template: template.clone() });
     let mut h = harness(app);
     enter_on(&mut h, "Create");
-    // The form stays with what was typed, says why, and the open session is untouched.
+    // The form stays with what was typed, says why in its live region, and the open session is untouched.
     assert!(
-        matches!(&h.state().dialogs.open, Some(Dialog::NewSession { name, template: t, error, .. })
-            if name == "Song B" && *t == template && error.contains("cannot use the template")),
+        matches!(&h.state().dialogs.open, Some(Dialog::NewSession { name, template: t, .. }) if name == "Song B" && *t == template),
         "{:?}",
         h.state().dialogs.open
     );
-    let error = match &h.state().dialogs.open {
-        Some(Dialog::NewSession { error, .. }) => error.clone(),
-        _ => unreachable!(),
-    };
+    let error = template_error(&h).expect("the status line says why");
     let node = h.get_by_role_and_label(Role::Status, &error);
     assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&node).live(), egui::accesskit::Live::Polite);
     assert_eq!(h.state().engine.session().tracks.len(), tracks);
 }
 
+/// The New Session status line, when it says why a template can't be used.
+fn template_error(h: &Harness<'_, SoundApp>) -> Option<String> {
+    h.query_all_by_role(Role::Status)
+        .filter_map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).label())
+        .find(|l| l.contains("cannot use the template"))
+}
+
 #[test]
 fn the_new_session_status_gives_the_demo_its_own_rate() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
-    app.dialogs.open =
-        Some(Dialog::NewSession { name: "Untitled".into(), sample_rate: 44_100, demo: false, template: String::new(), error: String::new() });
+    app.dialogs.open = Some(Dialog::NewSession { name: "Untitled".into(), sample_rate: 44_100, demo: false, template: String::new() });
     let mut h = harness(app);
     let status = |h: &Harness<'_, SoundApp>| {
         let all: Vec<String> = h.query_all_by_role(Role::Status).filter_map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).label()).collect();
