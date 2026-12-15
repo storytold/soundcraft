@@ -48,6 +48,12 @@ fn occupied_input_start(name: &str) -> Option<usize> {
     })
 }
 
+/// Whether an existing route's channel range overlaps an aligned picker path.
+fn overlaps_input_path(start: usize, path: usize, width: usize) -> bool {
+    let path_start = path.saturating_mul(width);
+    start < path_start.saturating_add(width) && path_start < start.saturating_add(width)
+}
+
 /// Input assignment shared by all rows of one Track New command.
 #[derive(Default)]
 pub(crate) struct NewTrackInputs {
@@ -79,11 +85,13 @@ impl InputPaths {
                 && track.format.channels() == width
                 && let Route::Hardware(input) = &track.mixer.input
                 && let Some(start) = occupied_input_start(input)
-                && start.is_multiple_of(width)
-                && let Some(used) = used.get_mut(start / width)
             {
-                *used = true;
-                next = (start / width + 1) % count;
+                for (path, occupied) in used.iter_mut().enumerate() {
+                    if overlaps_input_path(start, path, width) {
+                        *occupied = true;
+                        next = (path + 1) % count;
+                    }
+                }
             }
         }
         let unused: VecDeque<_> = used.iter().enumerate().filter_map(|(index, used)| (!used).then_some(index)).collect();
@@ -203,6 +211,37 @@ mod tests {
             plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
             vec![(existing, vec![0, 1]), (mono, vec![0]), (stereo, vec![2, 3])]
         );
+    }
+
+    #[test]
+    fn track_new_skips_stereo_paths_overlapping_an_existing_route() {
+        let mut e = Engine::default();
+        let existing = new_track(&mut e, "stereo");
+        e.execute("track.input", &json!({"tracks": [existing.0], "input": "In 2", "create_bus": false})).unwrap();
+        let next = new_track(&mut e, "stereo");
+
+        assert_eq!(input(&e, existing), Route::Hardware("In 2".into()));
+        assert_eq!(input(&e, next), Route::Hardware("In 5-6".into()));
+
+        e.execute("mix.record_arm", &json!({"tracks": [existing.0, next.0], "value": true})).unwrap();
+        let plan = crate::io::plan_takes(&e, std::path::Path::new("."), NUMBERED_INPUT_COUNT);
+        assert_eq!(
+            plan.into_iter().map(|(id, inputs, _)| (id, inputs)).collect::<Vec<_>>(),
+            vec![(existing, vec![1, 2]), (next, vec![4, 5])]
+        );
+    }
+
+    #[test]
+    fn an_out_of_catalog_route_does_not_move_the_picker_wrap_cursor() {
+        let mut e = Engine::default();
+        let routes = ["In 1-2", "In 3-4", "In 5-6", "In 7-8", "In 99"];
+        for route in routes {
+            let track = new_track(&mut e, "stereo");
+            e.execute("track.input", &json!({"tracks": [track.0], "input": route, "create_bus": false})).unwrap();
+        }
+
+        let next = new_track(&mut e, "stereo");
+        assert_eq!(input(&e, next), Route::Hardware("In 1-2".into()));
     }
 
     #[test]
