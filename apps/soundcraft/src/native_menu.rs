@@ -1,4 +1,5 @@
 //! macOS system menu bar. All actions use the same menu dispatch as the egui host.
+use muda::accelerator::{Accelerator, Code, Modifiers};
 use muda::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu};
 use objc2::MainThreadMarker;
 use objc2_app_kit::NSApplication;
@@ -46,7 +47,7 @@ impl NativeMenu {
         let mut native = Self { menu, entries: Vec::new(), dynamic: Vec::new(), events, last_sync: None };
         let app_menu = Submenu::new("SoundCraft", true);
         native.add_item(app, &app_menu, "About SoundCraft", "", Some("window.about".into()))?;
-        native.add_item(app, &app_menu, "Preferences...", "", Some("setup.preferences".into()))?;
+        native.add_item(app, &app_menu, menus::SETTINGS_MENU_LABEL, "", Some("setup.preferences".into()))?;
         native.add_item(app, &app_menu, "Session Info", "", Some("window.session_info".into()))?;
         native.add_item(app, &app_menu, "Session Audio Health", "", Some("window.audio_health".into()))?;
         app_menu.append(&PredefinedMenuItem::separator())?;
@@ -60,7 +61,7 @@ impl NativeMenu {
         native.add_item(app, &app_menu, "Quit SoundCraft", "", Some("app.quit".into()))?;
         native.menu.append(&app_menu)?;
         let aliases = menus::ui_aliases();
-        for root in menus::tree() {
+        for root in menus::menu_tree(true) {
             let submenu = native.add_branch(app, &root, &aliases)?;
             native.menu.append(&submenu)?;
         }
@@ -95,8 +96,10 @@ impl NativeMenu {
 
     fn add_item(&mut self, app: &SoundApp, parent: &Submenu, label: &str, path: &str, command: Option<String>) -> muda::Result<()> {
         let (enabled, checked) = menus::item_state(app, path, command.as_deref());
-        // egui owns keyboard shortcuts, so a key press is dispatched only once.
-        let item = CheckMenuItem::new(label, enabled, checked, None);
+        // The application menu exposes the standard macOS Settings shortcut.
+        let shortcut = (path.is_empty() && command.as_deref() == Some("setup.preferences")).then(|| Accelerator::new(Modifiers::META, Code::Comma));
+        let label = if command.as_deref() == Some("setup.preferences") { app.ui.language.text(label) } else { label };
+        let item = CheckMenuItem::new(label, enabled, checked, shortcut);
         parent.append(&item)?;
         self.entries.push(Leaf { item, command, path: path.into(), enabled, checked });
         Ok(())
@@ -140,7 +143,12 @@ impl NativeMenu {
         self.last_sync = Some(now);
         for entry in &mut self.entries {
             let (enabled, checked) = menus::item_state(app, &entry.path, entry.command.as_deref());
-            if let Some(label) = menus::live_label(app, entry.command.as_deref())
+            let label = if entry.command.as_deref() == Some("setup.preferences") {
+                Some(app.ui.language.text(menus::SETTINGS_MENU_LABEL).to_owned())
+            } else {
+                menus::live_label(app, entry.command.as_deref())
+            };
+            if let Some(label) = label
                 && entry.item.text() != label
             {
                 entry.item.set_text(label);

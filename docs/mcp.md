@@ -24,7 +24,7 @@ over stdio. There are two setups.
 The agent works in the SoundCraft window you have open: it sees and changes the session you are
 working on, and the window's tools (`screenshot`, `click`, `key`, ...) work.
 
-1. Let agents in: in SoundCraft, open *Preferences › AI Agents*, turn on *Let AI agents use this window* (off by
+1. Let agents in: in SoundCraft, open *Settings › AI Agents*, turn on *Let AI agents use this window* (off by
    default) and leave *Allow Agent Control* on. The window starts serving agents at once, on a
    loopback port only (the *Control Port*; 0, the default, picks a free one), with a token readable
    only by your user account (on Linux and macOS a file of mode `0600`; on Windows a file whose
@@ -51,7 +51,7 @@ so the documents don't move under the agent: restart the MCP session in your cli
 window after letting agents in.
 
 In the window an agent's files stay inside the agent folders: the folders saved in `agents.json`
-(`readRoot`, `writeRoot`; shown on *Preferences › AI Agents* where the suite's `AI-MCP` flag is
+(`readRoot`, `writeRoot`; shown on *Settings › AI Agents* where the suite's `AI-MCP` flag is
 on), or `Documents/ArtCraft/Agents/SoundCraft` for one left empty. Every file a command reads or
 writes, what its queued input runs and a screenshot path go through the same checks as the
 automation roots [below](#confining-file-access), and nothing is written in SoundCraft's settings

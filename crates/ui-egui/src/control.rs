@@ -85,7 +85,7 @@ fn agent_refuses(method: &str, p: &Value, scope: &AgentScope) -> Result<(), Stri
     if matches!(method, "engine.execute" | "command" | "ui.menu.invoke")
         && let Some(id) = command.filter(|id| NOT_FOR_AGENTS.contains(id))
     {
-        return Err(format!("`{id}` changes what agents may do; only the person can change it, in Preferences › AI Agents"));
+        return Err(format!("`{id}` changes what agents may do; only the person can change it, in Settings › AI Agents"));
     }
     if method == "ui.screenshot"
         && let Some(path) = p.get("path").and_then(Value::as_str)

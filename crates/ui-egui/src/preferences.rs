@@ -1,4 +1,4 @@
-//! SoundCraft / Setup › Preferences: the complete settings surface, including placeholders for features whose
+//! SoundCraft settings: the complete settings surface, including placeholders for features whose
 //! underlying behaviour does not exist yet. A placeholder is never interactive: enabling a row
 //! requires a real command and persistence policy first.
 
@@ -809,7 +809,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         ui.allocate_exact_size(screen.size(), egui::Sense::click_and_drag());
     });
 
-    let mut window = egui::Window::new(crate::localization::text("SoundCraft Preferences"))
+    let mut window = egui::Window::new(crate::localization::text("Settings"))
         .id(egui::Id::unique("preferences_window"))
         .open(&mut open)
         .order(egui::Order::Foreground)
@@ -1640,9 +1640,15 @@ mod tests {
     #[test]
     fn soundcraft_menu_opens_preferences_through_the_same_command() {
         let app = SoundApp::new(Engine::default(), None, crate::Services::default());
-        let mut harness =
-            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        let mut harness = Harness::builder()
+            .with_context_setup(|ctx| {
+                ctx.set_os(egui::os::OperatingSystem::Mac);
+                crate::framework::install_headless(ctx);
+            })
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
                 |ui, app: &mut SoundApp| {
+                    ui.ctx().set_os(egui::os::OperatingSystem::Mac);
                     app.logic(&ui.ctx().clone());
                     app.ui(ui);
                 },
@@ -1651,7 +1657,7 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);
-        harness.get_by_label("Preferences...").click();
+        harness.get_by_label("Settings... Cmd+,").click();
         harness.run_steps(2);
         assert!(harness.state().ui.show_preferences);
     }
@@ -1661,9 +1667,15 @@ mod tests {
     fn soundcraft_menu_disables_preferences_during_playback() {
         let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
         app.engine.transport.playing = true;
-        let mut harness =
-            Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        let mut harness = Harness::builder()
+            .with_context_setup(|ctx| {
+                ctx.set_os(egui::os::OperatingSystem::Mac);
+                crate::framework::install_headless(ctx);
+            })
+            .with_size(egui::vec2(1600.0, 1000.0))
+            .build_ui_state(
                 |ui, app: &mut SoundApp| {
+                    ui.ctx().set_os(egui::os::OperatingSystem::Mac);
                     app.logic(&ui.ctx().clone());
                     app.ui(ui);
                 },
@@ -1672,7 +1684,7 @@ mod tests {
         harness.run_steps(4);
         harness.get_by_label("SoundCraft").click();
         harness.run_steps(2);
-        assert!(harness.get_by_label("Preferences...").accesskit_node().is_disabled());
+        assert!(harness.get_by_label("Settings... Cmd+,").accesskit_node().is_disabled());
     }
 
     /// Page declaration order remains identical to number-shortcut order.

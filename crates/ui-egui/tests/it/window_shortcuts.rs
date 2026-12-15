@@ -41,3 +41,18 @@ fn cmd_ctrl_equals_opens_the_score_editor_on_a_mac() {
     press(&ctx, &mut app, Key::Equals, MAC_CMD);
     assert_eq!(app.ui.window, MainWindow::Mix);
 }
+
+#[test]
+fn cmd_comma_opens_settings_on_a_mac() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let ctx = egui::Context::default();
+    ctx.set_os(OperatingSystem::Mac);
+    app.engine.transport.playing = true;
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(!app.ui.show_preferences, "Settings is unavailable during playback");
+    app.engine.transport.playing = false;
+    press(&ctx, &mut app, Key::Comma, Modifiers::CTRL);
+    assert!(!app.ui.show_preferences, "Control+Comma is distinct from Command+Comma");
+    press(&ctx, &mut app, Key::Comma, MAC_CMD);
+    assert!(app.ui.show_preferences);
+}
