@@ -10,6 +10,7 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
+mod modifiers;
 mod output;
 mod plugin_menu;
 mod routing;
@@ -30,7 +31,26 @@ pub fn strip_width(narrow: bool) -> f32 {
 }
 
 pub fn show(app: &mut SoundApp, ui: &mut Ui) {
+    if !app.ui.status.is_empty() {
+        let t = Tokens::current();
+        // Wrapped to the window, so a long summary (skip reasons) stays readable at the narrowest size.
+        let galley = status_galley(ui, &app.ui.status, (ui.available_width() - 20.0).max(40.0), t.text_dim);
+        let height = (galley.size().y + 8.0).max(22.0);
+        egui::Panel::bottom("mix_status").exact_size(height).frame(egui::Frame::NONE.fill(t.toolbar_bg)).show(ui, |ui| {
+            let r = ui.max_rect();
+            ui.painter().galley(pos2(r.min.x + 10.0, r.center().y - galley.size().y / 2.0), galley, t.text_dim);
+        });
+    }
     crate::docking::show(app, ui, crate::MainWindow::Mix);
+}
+
+/// The status line's text (as the Edit window has it, under its strips: the last message, such as
+/// what inserting on many tracks did and skipped) wrapped to `width`. egui's layout cache keeps it
+/// between passes and drops it when the font atlas is rebuilt, which a galley kept here would not see.
+fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync::Arc<egui::Galley> {
+    let mut text = status.to_owned();
+    soundcraft_model::truncate_chars(&mut text, 4 * soundcraft_model::MAX_NAME_CHARS);
+    ui.painter().layout(text, regular(11.0), color, width)
 }
 
 /// The Mix window in its own native window (Window › Mix in Separate Window), so Edit and Mix can
@@ -39,16 +59,22 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
-    ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("soundcraft.mix"), builder, |ui, _class| {
+    ctx.show_viewport_immediate(separate_viewport(), builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        crate::app::status_live_region(ui, &app.ui, true);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
         }
     });
+}
+
+/// The Mix window's own native window, while Mix is in a separate window.
+pub(crate) fn separate_viewport() -> egui::ViewportId {
+    egui::ViewportId::from_hash_of("soundcraft.mix")
 }
 
 /// The separate Mix window was closed: Mix goes back into the main window.
@@ -407,33 +433,80 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, scroll_here: bool, band_h
     StripLayout { column, needed, comments }
 }
 
-/// Input gain stage ahead of the inserts (the track's trim).
+/// Input gain stage ahead of the inserts (the track's trim). Only audio tracks have an input to trim:
+/// instrument and MIDI tracks take MIDI in. Other strips keep the row's height, empty, so sections line up.
 fn preamp_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
     let StripCtx { track, id, narrow, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
-    let has_input = matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
     if cx.shows("mic_preamps") {
-        // Input gain stage ahead of the inserts (the track's trim).
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 34.0));
         inset(ui.painter(), sec, t.strip_section);
-        section_label(ui, sec, "PREAMP", narrow);
-        if has_input {
-            let kr = Rect::from_min_size(pos2(x0 + 6.0, sec.min.y + 15.0), vec2(inner_w - 12.0, 16.0));
+        if track.kind == TrackKind::Audio {
+            section_label(ui, sec, "PREAMP", narrow);
+            // The row of the strip's other sections, drawn as the volume readout: the value in the
+            // readout colour on its dark box. It still drags, and a click types a value.
+            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            inset(ui.painter(), kr, t.counter_bg);
             let mut db = track.mixer.trim_db;
             let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
+            readout_style(c.style_mut(), t.counter_text);
             let resp = c
                 .add_sized(kr.size(), egui::DragValue::new(&mut db).range(-24.0..=24.0).speed(0.1).suffix(" dB").max_decimals(1))
-                .accessible_name(crate::localization::text("Input trim (dB)"));
+                // Starts with the row's visible label, in the interface language.
+                .accessible_name(format!(
+                    "{}, {}, {} (dB)",
+                    crate::localization::text("PREAMP"),
+                    crate::localization::text("Input Trim"),
+                    track.name
+                ));
             if resp.changed() {
                 let _ = app.engine.execute_merged("mix.trim", &json!({"tracks": [id.0], "db": db}), &format!("trim:{}", id.0));
             }
             if resp.drag_stopped() || resp.lost_focus() {
                 app.engine.end_merge();
             }
+        } else if track.mixer.trim_db != 0.0 && !matches!(track.kind, TrackKind::Master | TrackKind::Vca) {
+            // No input to trim, but a trim saved on this track (by an older session) still sets its
+            // level: show it, and let it go back to 0 dB, rather than change the mix unseen. The
+            // mixer reads no trim on a Master or VCA strip, so those show none.
+            section_label(ui, sec, "PREAMP", narrow);
+            let kr = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 16.0), vec2(inner_w - 4.0, 15.0));
+            inset(ui.painter(), kr, t.counter_bg);
+            // The signed amount is the visible label, so it shows whole in a narrow strip; the
+            // name starts with it and adds the action, and the hover help says both.
+            let db = format!("{:+.1}", track.mixer.trim_db);
+            let shown = format!("{db} dB");
+            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(kr));
+            readout_style(c.style_mut(), t.counter_text);
+            let resp = c
+                .add_sized(kr.size(), egui::Button::new(shown.as_str()).truncate())
+                .accessible_name(format!("{shown}, {}, {}", crate::localization::text("reset PREAMP trim"), track.name))
+                .on_hover_text(crate::localized_format!(
+                    "This track has no input to trim, but its saved trim of {db} dB still sets its level. Click to set it to 0 dB.",
+                    db = db.as_str()
+                ));
+            if resp.clicked() {
+                let _ = app.run("mix.trim", json!({"tracks": [id.0], "db": 0.0}));
+            }
         }
         y = sec.max.y + 4.0;
     }
     y
+}
+
+/// A value widget drawn on a readout box: no fill of its own in any state, so the box shows through,
+/// the value in `text` in the readout's font. Hover and focus keep egui's outline, so the keyboard
+/// focus stays visible.
+fn readout_style(style: &mut egui::Style, text: Color32) {
+    style.override_font_id = Some(regular(9.0));
+    style.visuals.override_text_color = Some(text);
+    let w = &mut style.visuals.widgets;
+    for state in [&mut w.inactive, &mut w.hovered, &mut w.active] {
+        state.bg_fill = Color32::TRANSPARENT;
+        state.weak_bg_fill = Color32::TRANSPARENT;
+    }
+    w.inactive.bg_stroke = Stroke::NONE;
+    style.visuals.extreme_bg_color = Color32::TRANSPARENT;
 }
 
 /// The instrument slot.
@@ -834,6 +907,9 @@ fn fader_and_meter(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, y: f32) {
         meter(ui, Rect::from_min_size(pos2(mr.min.x + mw + 2.0, mr.min.y), vec2(mw, mr.height())), md.level[1], md.hold[1], md.clip);
     } else {
         meter(ui, mr, md.level[0], md.hold[0], md.clip);
+    }
+    if crate::widgets::clip_light(ui, mr, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
+        let _ = app.run("track.clear_clip_indicators", json!({}));
     }
     if md.gr > 0.1 {
         ui.painter().text(pos2(mr.center().x, mr.min.y - 3.0), Align2::CENTER_BOTTOM, format!("-{:.0}", md.gr), regular(8.0), t.meter_yellow);
