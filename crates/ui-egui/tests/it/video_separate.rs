@@ -14,6 +14,8 @@ thread_local! {
     static ASKED: RefCell<Option<ViewportBuilder>> = const { RefCell::new(None) };
     /// Whether a menu was open in the Video window when it was last drawn.
     static MENU: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether anything in the Video window had the keyboard when it was last drawn.
+    static FOCUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn video_id() -> ViewportId {
@@ -40,6 +42,7 @@ fn render(ctx: &egui::Context, viewport: egui::ImmediateViewport<'_>) {
     ctx.run_ui(input, |ui| {
         show(ui);
         MENU.set(egui::Popup::is_any_open(ui.ctx()));
+        FOCUS.set(ui.ctx().memory(|m| m.focused().is_some()));
     })
     .textures_delta
     .clear();
@@ -255,6 +258,31 @@ fn a_secondary_click_on_the_picture_opens_its_menu() {
     frames(&ctx, &mut app, click);
     assert!(MENU.get(), "a secondary click on the picture opens its menu");
     assert!(app.ui.video_fullscreen, "and changes nothing by itself");
+}
+
+/// The picture takes clicks (double-click for full screen, secondary click for its menu) but never the keyboard:
+/// neither a click on it nor Tab gives it focus, so the shortcuts keep working while it fills the screen.
+#[test]
+fn the_picture_takes_clicks_but_never_the_keyboard() {
+    let (ctx, mut app) = native();
+    app.run("window.video_fullscreen", json!({})).unwrap();
+    place(Rect::from_min_size(pos2(1920.0, 0.0), vec2(1920.0, 1080.0)), Rect::from_min_size(pos2(1920.0, 0.0), vec2(1920.0, 1080.0)), true);
+    frames(&ctx, &mut app, Vec::new());
+    let at = pos2(480.0, 300.0);
+    let mut click = vec![Event::PointerMoved(at)];
+    click.extend([true, false].map(|pressed| Event::PointerButton {
+        pos: at,
+        button: egui::PointerButton::Primary,
+        pressed,
+        modifiers: Modifiers::NONE,
+    }));
+    frames(&ctx, &mut app, click);
+    assert!(!FOCUS.get(), "a click on the picture does not give it the keyboard");
+    // Full screen shows nothing but the picture, so Tab has nowhere to stop.
+    let tab = |pressed| Event::Key { key: Key::Tab, physical_key: None, pressed, repeat: false, modifiers: Modifiers::NONE };
+    frames(&ctx, &mut app, vec![tab(true), tab(false)]);
+    assert!(!FOCUS.get(), "Tab does not stop on the picture");
+    assert!(app.ui.video_fullscreen);
 }
 
 /// Before the first frame the app has not asked its backend. A desktop build takes the request then (the browser
