@@ -75,11 +75,12 @@ fn help_chord(key: Key, m: Modifiers, mac: bool) -> bool {
     m.command && !m.alt && !(mac && m.ctrl) && (key == Key::Questionmark || m.shift)
 }
 
-/// Help gives way only to text entry and modal windows. A focused button or tab has no use for
-/// Cmd+?, and egui keeps a clicked menu item focused until the next frame drops it, so blocking on
-/// any focus would swallow the first press after a menu click.
+/// Help gives way only to text entry and modal windows, SoundCraft's own or the framework's (such
+/// as Check for Updates). A focused button or tab has no use for Cmd+?, and egui keeps a clicked
+/// menu item focused until the next frame drops it, so blocking on any focus would swallow the
+/// first press after a menu click.
 fn help_blocked(app: &SoundApp, ctx: &egui::Context) -> bool {
-    ctx.text_edit_focused() || dialog_open(app)
+    ctx.text_edit_focused() || dialog_open(app) || ctx.memory(|m| m.top_modal_layer()).is_some()
 }
 
 /// Whether this pass holds a fresh press of the Help chord.
@@ -233,8 +234,11 @@ fn fixed(app: &mut SoundApp, ctx: &egui::Context, key: Key, m: Modifiers, mac: b
         // Cmd+? (Ctrl+Shift+/ off macOS) opens Help. egui may report the key as `?` or as `/`, and
         // on some keyboards `?` isn't Shift+/ at all, so both spellings count. Help opens on the page
         // for the window under the pointer.
+        // A modal window keeps the chord too, so its registered shortcut doesn't open Help either.
         Key::Questionmark | Key::Slash if help_chord(key, m, mac) => {
-            crate::help::open_here(app, ctx);
+            if !help_blocked(app, ctx) {
+                crate::help::open_here(app, ctx);
+            }
             true
         }
         Key::S if search_chord(m, mac) => {
@@ -672,7 +676,7 @@ mod tests {
     #[test]
     fn help_shortcuts_respect_modal_preferences() {
         for dispatch in [super::handle, super::handle_mix_help] {
-            for owner in ["preferences", "dialog", "text"] {
+            for owner in ["preferences", "dialog", "text", "modal"] {
                 let ctx = egui::Context::default();
                 ctx.set_os(egui::os::OperatingSystem::Nix);
                 let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
@@ -682,13 +686,22 @@ mod tests {
                         crate::menus::invoke_menu(&mut app, "session.new", "File > New Session...");
                         assert_eq!(app.dialogs.open_name(), Some("new_session"));
                     }
-                    _ => {
+                    "text" => {
                         ctx.run_ui(egui::RawInput::default(), |ui| {
                             ui.text_edit_singleline(&mut String::new()).request_focus();
                         })
                         .textures_delta
                         .clear();
                         assert!(ctx.text_edit_focused());
+                    }
+                    // A framework dialog such as Check for Updates is an egui modal.
+                    _ => {
+                        ctx.run_ui(egui::RawInput::default(), |ui| {
+                            egui::Modal::new(egui::Id::unique("modal")).show(ui.ctx(), |ui| ui.label("Modal"));
+                        })
+                        .textures_delta
+                        .clear();
+                        assert!(ctx.memory(|m| m.top_modal_layer()).is_some());
                     }
                 }
                 let modifiers = PC_CTRL | Modifiers::SHIFT;

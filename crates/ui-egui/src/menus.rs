@@ -226,6 +226,20 @@ fn insert_path(roots: &mut Vec<MenuNode>, line: &str) {
     }
 }
 
+/// A catalog menu path (`Event > Beat Detective`) as the menu bar labels it (`Event > Beat Analysis`).
+pub(crate) fn display_path(path: &str) -> String {
+    let mut prefix = String::new();
+    let mut shown = Vec::new();
+    for part in path.split(" > ") {
+        if !prefix.is_empty() {
+            prefix.push_str(" > ");
+        }
+        prefix.push_str(part);
+        shown.push(display_menu_label(&prefix, part));
+    }
+    shown.join(" > ")
+}
+
 /// Offline leaves whose name waits on RFC-0029. They keep the catalog's own text and are listed
 /// beside the processor that implements them, so no menu item disappears.
 const DEFERRED_LABELS: &[&str] = &["AudioSuite > Pitch Shift > Pitch Shift Legacy", "AudioSuite > Other > Time Compression Expansion"];

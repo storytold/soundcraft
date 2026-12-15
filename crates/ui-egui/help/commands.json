@@ -155,7 +155,7 @@
   "clip.capture": {
    "category": "clips",
    "text": "Renames the selected clips (to 'Captured' unless you give a name).",
-   "limits": "Differs from Pro Tools: it only renames the selected clips and does not add a new clip to the Clip List."
+   "limits": "It only renames the selected clips; it does not add a new clip to the Clip List yet."
   },
   "clip.clear": {
    "category": "clips",
@@ -668,7 +668,7 @@
   },
   "engine.parity": {
    "category": "scripting",
-   "text": "Reports which Pro Tools menu items SoundCraft implements."
+   "text": "Reports which items of the full reference menu catalog SoundCraft implements so far."
   },
   "engine.plugins": {
    "category": "plugins",
@@ -1464,7 +1464,7 @@
   },
   "track.freeze": {
    "category": "tracks",
-   "text": "Marks a track as frozen. In Pro Tools this renders the plugins to save CPU.",
+   "text": "Marks a track as frozen. Freezing is meant to render the track through its plugins so they stop using CPU.",
    "limits": "Display only: the Freeze button lights, but nothing is rendered and CPU use doesn't change."
   },
   "track.group": {
@@ -2329,7 +2329,7 @@
   },
   "window.search": {
    "category": "workspace",
-   "text": "Opens the command search box (listed in the Window menu as 'Pro Tools Search'). Type part of a command's name and press Enter to run it; each result shows its menu location and shortcut."
+   "text": "Opens the command search box. Type part of a command's name and press Enter to run it; each result shows its menu location and shortcut."
   },
   "window.session_info": {
    "category": "scripting",

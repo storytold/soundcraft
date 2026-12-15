@@ -712,3 +712,54 @@ fn undo_page_names_the_live_menu_item() {
     assert!(h.query_all_by_label_contains(&format!("Edit › {live}")).next().is_some(), "the page does not show {live:?}");
     assert!(h.query_all_by_label_contains("Can't Undo").next().is_none());
 }
+
+/// Press and release `key` with `modifiers`, then let a frame settle.
+fn tap(ctx: &egui::Context, app: &mut SoundApp, key: Key, modifiers: Modifiers) {
+    let presses = [true, false].map(|pressed| Event::Key { key, physical_key: None, pressed, repeat: false, modifiers }).to_vec();
+    app_frame(ctx, app, presses);
+    app_frame(ctx, app, vec![]);
+}
+
+/// Click at `at`.
+fn click_at(ctx: &egui::Context, app: &mut SoundApp, at: egui::Pos2) {
+    app_frame(ctx, app, vec![Event::PointerMoved(at)]);
+    for pressed in [true, false] {
+        let button = Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        app_frame(ctx, app, vec![button]);
+    }
+}
+
+/// With Help and the Output window both open, one Escape closes the one in use: Help after it was
+/// raised or clicked, the Output window after a click in it.
+#[test]
+fn escape_closes_help_or_the_output_window_not_both() {
+    for click_output in [false, true] {
+        let (ctx, mut app) = rig(OperatingSystem::Nix);
+        let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+        app.ui.output_window = Some(kick);
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        app.run("help.open", json!({})).unwrap();
+        for _ in 0..3 {
+            app_frame(&ctx, &mut app, vec![]);
+        }
+        let help_rect = ctx.memory(|m| m.area_rect(help::window_id("SoundCraft Help"))).unwrap();
+        if click_output {
+            // Move the Output window out from under Help, as a person would drag it.
+            let id = egui::Id::unique("output_window");
+            let mut area = egui::AreaState::load(&ctx, id).expect("the Output window is open");
+            area.pivot_pos = Some(egui::pos2(1100.0, 200.0));
+            ctx.memory_mut(|m| m.areas_mut().set_state(egui::LayerId::new(egui::Order::Middle, id), area));
+            app_frame(&ctx, &mut app, vec![]);
+            let rect = ctx.memory(|m| m.area_rect(id)).expect("the Output window is open");
+            assert!(!rect.intersects(help_rect), "the Output window {rect:?} is clear of Help {help_rect:?}");
+            click_at(&ctx, &mut app, egui::pos2(rect.center().x, rect.top() + 6.0));
+        } else {
+            app_frame(&ctx, &mut app, vec![Event::PointerMoved(help_rect.center())]);
+        }
+        tap(&ctx, &mut app, Key::Escape, Modifiers::NONE);
+        assert_eq!(app.ui.show_help, click_output, "click_output={click_output}");
+        assert_eq!(app.ui.output_window.is_none(), click_output, "click_output={click_output}");
+    }
+}

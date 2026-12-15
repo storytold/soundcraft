@@ -99,7 +99,8 @@ pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {
     // egui closes menus and drops text focus on Escape before this runs, so whether this Escape
     // was theirs comes from the last frame. A dialog or the search on top takes it too.
     let busy_id = egui::Id::unique("send_window_escape");
-    let busy = ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search;
+    let busy =
+        ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search || crate::help::takes_escape(app);
     if !busy && crate::framework::escape_pressed(ctx) {
         app.ui.send_window = None;
     }

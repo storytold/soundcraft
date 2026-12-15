@@ -271,9 +271,14 @@ fn pretty_path(path: &str) -> String {
     path.replace(" > ", " › ")
 }
 
+/// A catalog menu path as the menu bar labels it, in English ("Event › Beat Analysis").
+fn display_path(path: &str) -> String {
+    pretty_path(&crate::menus::display_path(&path.replace(" › ", " > ")))
+}
+
 /// A menu location as the menus show it in the current language ("File › Save Session").
 fn shown_path(path: &str) -> String {
-    path.split(['>', '›']).map(|part| crate::localization::text(part.trim())).collect::<Vec<_>>().join(" › ")
+    display_path(path).split(" › ").map(|part| crate::localization::text(part.trim())).collect::<Vec<_>>().join(" › ")
 }
 
 /// A command's menu location as the menu shows it right now: Undo and Redo name the step they
@@ -317,12 +322,14 @@ fn entries() -> &'static [Entry] {
             let keys = crate::menus::shortcut_for(id).unwrap_or("");
             let shortcut = format!("{keys} {}", crate::shortcuts::shortcut_label(keys, false));
             let app_menu = [true, false].map(|mac| app_menu_path(id, mac).unwrap_or_default()).join(" ");
-            let hay = format!("{title} {} {} {app_menu} {shortcut} {id}", h.text, paths.join(" ")).to_lowercase();
+            let shown: Vec<String> = paths.iter().map(|p| display_path(p)).collect();
+            let hay = format!("{title} {} {} {} {app_menu} {shortcut} {id}", h.text, paths.join(" "), shown.join(" ")).to_lowercase();
             v.push(Entry { page: Page::Command(id.clone()), name: title.clone(), title, paths, text: h.text.clone(), hay });
         }
         for p in &d.audiosuite {
             let paths: Vec<String> = process_paths(&p.process).iter().map(|s| pretty_path(s)).collect();
-            let hay = format!("{} {} {} audiosuite", p.title, p.text, paths.join(" ")).to_lowercase();
+            let shown: Vec<String> = paths.iter().map(|p| display_path(p)).collect();
+            let hay = format!("{} {} {} {} audiosuite", p.title, p.text, paths.join(" "), shown.join(" ")).to_lowercase();
             v.push(Entry { page: Page::Process(p.process.clone()), title: p.title.clone(), name: p.title.clone(), paths, text: p.text.clone(), hay });
         }
         for g in &d.guides {
@@ -355,7 +362,7 @@ fn entries() -> &'static [Entry] {
                     Page::Command(id) => app_menu_path(id, false),
                     _ => None,
                 };
-                let place = e.paths.first().cloned().or(app_menu).unwrap_or_else(|| "for scripts".into());
+                let place = e.paths.first().map(|p| display_path(p)).or(app_menu).unwrap_or_else(|| "for scripts".into());
                 e.name = format!("{}  ({place})", e.title);
             }
         }
@@ -526,7 +533,7 @@ fn spans(line: &str, mac: bool) -> Vec<(String, bool)> {
 fn token_text(token: &str, mac: bool) -> Option<String> {
     let (kind, value) = token.split_once(':')?;
     match kind {
-        "menu" => menu_paths().get(value).and_then(|p| p.first()).map(|p| pretty_path(p)),
+        "menu" => menu_paths().get(value).and_then(|p| p.first()).map(|p| display_path(p)),
         "key" => crate::menus::shortcut_for(value).map(|k| key_text(k, mac)),
         "keys" => Some(key_text(value, mac)),
         _ => None,
@@ -631,6 +638,12 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     app.ui.show_help = open;
     app.ui.help.typing = ctx.text_edit_focused();
+}
+
+/// Whether Help is the window an Escape now closes: open, and last clicked, focused or raised. Other
+/// floating windows that close on Escape leave it to Help then, so one press closes one window.
+pub(crate) fn takes_escape(app: &SoundApp) -> bool {
+    app.ui.show_help && app.ui.help.active
 }
 
 /// Take this pass's Escape so nothing behind Help also acts on it: the key itself while a widget
@@ -1235,7 +1248,7 @@ fn guide_page(app: &mut SoundApp, ui: &mut Ui, id: &str) {
         ui.horizontal_wrapped(|ui| {
             for e in related {
                 // A menu location names a command better than its label alone ("Track › New...", not "New").
-                let name = e.paths.first().unwrap_or(&e.title);
+                let name = e.paths.first().map_or_else(|| e.title.clone(), |p| display_path(p));
                 if ui.link(name).clicked() {
                     go = Some(e.page.clone());
                 }
@@ -1605,6 +1618,22 @@ mod tests {
         assert_eq!(back.tab, Tab::Index);
     }
 
+    /// Help names menu items as the menu bar labels them, so a page never shows a catalog name the
+    /// menus replaced with our own (Event › Beat Detective is shown as Event › Beat Analysis).
+    #[test]
+    fn menu_locations_use_the_menu_bar_labels() {
+        let retired = ["Beat Detective", "QuickPunch", "Pro Tools", "Ableton Link"];
+        for e in entries() {
+            for path in &e.paths {
+                let shown = super::display_path(path);
+                assert!(!retired.iter().any(|name| shown.contains(name)), "{path} is shown as {shown}");
+            }
+        }
+        let search = entries().iter().find(|e| e.page == Page::Command("window.search".into())).unwrap();
+        assert!(search.paths.iter().any(|p| super::display_path(p) == "Window › Search"), "{:?}", search.paths);
+        assert!(super::search("beat analysis").iter().any(|e| e.page == Page::Command("window.beat_detective".into())));
+    }
+
     /// Every character help can show has a glyph in the fonts SoundCraft bundles, so no page draws
     /// a box on a system without extra fonts.
     #[test]
@@ -1617,6 +1646,7 @@ mod tests {
             text.push_str(&e.title);
             text.push_str(&e.text);
             text.extend(e.paths.iter().map(String::as_str));
+            text.extend(e.paths.iter().map(|p| super::display_path(p)));
         }
         let mut chars: Vec<char> = text.chars().filter(|c| !c.is_ascii()).collect();
         chars.sort_unstable();
