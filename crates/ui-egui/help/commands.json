@@ -871,7 +871,7 @@
   },
   "file.import_session_data": {
    "category": "sessions",
-   "text": "Copies tracks from another SoundCraft session into this one, including their clips, playlists, mixer settings, automation and audio."
+   "text": "Copies tracks from another SoundCraft session into this one, including their clips, playlists, mixer settings, automation and audio. Choosing File > Import > Session Data... from the menu opens the AAF importer instead; this command takes a SoundCraft session."
   },
   "file.import_video": {
    "category": "video",
@@ -1318,13 +1318,11 @@
   },
   "setup.midi_input_devices": {
    "category": "midi",
-   "text": "Chooses which MIDI keyboards and controllers to listen to.",
-   "limits": "Setting stored only; nothing uses it yet."
+   "text": "Chooses which MIDI keyboards and controllers SoundCraft listens to. Devices switched on play the record-enabled or input-monitored instrument tracks live and are recorded; a device you switch off stays off when you plug it in again. The same switches are in Setup > Playback Engine."
   },
   "setup.midi_input_filter": {
    "category": "midi",
-   "text": "Chooses which kinds of MIDI data (aftertouch, pitch bend and so on) to ignore when recording.",
-   "limits": "Setting stored only; nothing uses it yet."
+   "text": "Chooses which kinds of MIDI data (notes, pitch bend, aftertouch, controllers, program changes, SysEx and so on) are left out when recording MIDI."
   },
   "setup.midi_studio": {
    "category": "midi",
@@ -1701,8 +1699,8 @@
   },
   "ui.language": {
    "category": "workspace",
-   "text": "Chooses the language of the interface: English or Brazilian Portuguese (Português do Brasil). Menus, windows, buttons and messages switch at once, and the choice is kept for next time. To choose it yourself, open Setup > Appearance and pick a Language.",
-   "limits": "Help pages are in English in every language."
+   "text": "Chooses the language of the interface: English, Brazilian Portuguese, French, Spanish or Simplified Chinese. Menus, windows, buttons and messages switch at once, and the choice is kept for next time. To choose it yourself, open Setup > Appearance and pick a Language.",
+   "limits": "Help pages are in English in every language. The French translation is not finished yet, so some French text still shows in English."
   },
   "ui.new_tracks_dialog": {
    "category": "tracks",
@@ -2227,7 +2225,7 @@
   },
   "window.close": {
    "category": "workspace",
-   "text": "Closes the floating windows (Transport, Big Counter, Memory Locations, Undo History, Session Info, Automation, plugin and AudioSuite windows).",
+   "text": "Closes the floating windows (Transport, Big Counter, Memory Locations, Undo History, Session Info, Automation, Output, plugin and AudioSuite windows).",
    "limits": "Closes all floating windows, not just the front one."
   },
   "window.color_palette": {
@@ -2411,6 +2409,75 @@
    "category": "workspace",
    "text": "Opens the same Workspace file browser (there is no separate sound library browser yet).",
    "limits": "No separate sound library yet."
+  },
+  "clip.gain_point": {
+   "category": "clips",
+   "text": "Adds or moves a point on a clip's gain line, so the clip's volume can rise and fall inside the clip instead of staying at one level. To do it yourself, switch the track to the Clip Gain view and turn on View > Clip > Clip Gain Line, then Cmd-click (Ctrl-click on Windows and Linux) on the line or click it with the Pencil tool to add a point, and drag a point to move it. Dragging the line between points raises or lowers the whole clip."
+  },
+  "clip.gain_point_remove": {
+   "category": "clips",
+   "text": "Removes one point from a clip's gain line, so the line runs straight between the points on either side. To do it yourself in the Clip Gain view, Alt-click the point."
+  },
+  "edit.room_tone_set": {
+   "category": "editing",
+   "text": "Makes the selected clip the session's room tone: a stretch of recorded quiet, such as the hum of the room between lines of dialogue. Select part of the clip first to use just that part. The room tone must be at least 0.1 seconds long. Fill Gaps with Room Tone then uses it."
+  },
+  "edit.room_tone_fill": {
+   "category": "editing",
+   "text": "Fills the empty gaps in the selected range of each selected audio track with the room tone, so edits don't drop to dead silence. Each gap gets the tone with short fades at its edges, repeated with crossfades where the gap is longer than the tone. The fill is made of ordinary clips named Room Tone, so you can edit or delete them like any other clip. Set a room tone first with Set Room Tone."
+  },
+  "edit.room_tone_clear": {
+   "category": "editing",
+   "text": "Forgets the session's room tone. Clips already filled with it stay where they are."
+  },
+  "edit.room_tone": {
+   "category": "scripting",
+   "text": "Reports the session's room tone: which audio file it comes from, where in that file it starts, how long it is and its gain. Reports nothing when no room tone is set."
+  },
+  "media.configure": {
+   "category": "sessions",
+   "text": "Turns the Media Catalog on or off and sets its Media Folders: folders on this computer where SoundCraft looks for recordings a session can't find where it saved them. When several folders hold the same recording, the one marked Prefer is used. To set it yourself, open Setup > Preferences > Operation and use the Media Catalog section."
+  },
+  "media.refresh": {
+   "category": "sessions",
+   "text": "Searches the Media Folders for recordings and brings back online any the open session is missing. To run it yourself, click Scan Media Folders in the Linked Media section of the Clips panel. Turn on the Media Catalog in Preferences first."
+  },
+  "media.sources": {
+   "category": "scripting",
+   "text": "Lists where each audio file the session uses is on disk, or why it is offline. The Linked Media section of the Clips panel shows the same information."
+  },
+  "window.import_aaf": {
+   "category": "sessions",
+   "text": "Opens the Import Session Data window for an AAF file, the format other editing and post-production programs export to share a timeline. It analyzes the file and lists its tracks so you can choose which to bring in, where the media files are and whether to copy them. File > Import > Session Data... opens it, and so does opening an .aaf file."
+  },
+  "file.preview_aaf": {
+   "category": "scripting",
+   "text": "Reads an AAF file without changing anything and reports what an import would bring in: its tracks, clips and the media files they use. The Import Session Data window runs it when you choose a file."
+  },
+  "file.import_aaf": {
+   "category": "sessions",
+   "text": "Brings the chosen tracks from an AAF file into the session as new tracks with editable clips. Each clip keeps all the audio the source file has before and after it, so you can still trim it open. WAV files are copied into the session; MXF recordings play from where they are. Stop playback and recording first. Afterwards an import report lists anything that could not be brought over exactly.",
+   "limits": "Automation, plugins, routing and video are not imported. For AAFs that point to separate WAV files, clip gain and fade shapes are not imported either; check the import report for details."
+  },
+  "window.plugin": {
+   "category": "plugins",
+   "text": "Shows a plugin's window. A plain click on an insert or instrument slot shows that plugin in the shared plugin window, which then switches to whichever plugin you click next. To keep a plugin's window open while you look at others, tick Keep this window in that window."
+  },
+  "window.plugin_close": {
+   "category": "plugins",
+   "text": "Closes one plugin's window. Click the close button on the window to do it yourself."
+  },
+  "window.plugin_keep": {
+   "category": "plugins",
+   "text": "Keeps a plugin window open, so clicking another plugin opens a new window instead of replacing this one. Untick it to make the window the shared one again. It is the Keep this window box in each plugin window."
+  },
+  "ui.sends_default": {
+   "category": "mixing",
+   "text": "Chooses the level a new send starts at in the Mix window: silent (-inf dB) so you can bring it up yourself, or 0 dB so it sends at full level straight away. You can also set it in Setup > Preferences > Mixing, under Sends Default to."
+  },
+  "ui.agent_settings": {
+   "category": "scripting",
+   "text": "Saves the settings for AI agents: whether agents may connect to SoundCraft and use this window, and which folders they may read and write. Only you can change these settings, in Setup > Preferences > AI Agents; agents can't change them themselves."
   }
  },
  "audiosuite": [
