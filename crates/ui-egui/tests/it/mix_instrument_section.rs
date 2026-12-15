@@ -116,7 +116,12 @@ fn an_instrument_slot_opens_its_menu_from_the_keyboard() {
         h.get_by_label_contains("Instrument for Seq").click();
         h.run_steps(3);
         assert!(h.query_by_label(search).is_none(), "{key:?}: a click after the keyboard's menu doesn't open the menu");
-        assert_eq!(h.state().ui.plugin_windows.len(), 1, "{key:?}: a click after the keyboard's menu opens the plugin window: {}", h.state().ui.status);
+        assert_eq!(
+            h.state().ui.plugin_windows.len(),
+            1,
+            "{key:?}: a click after the keyboard's menu opens the plugin window: {}",
+            h.state().ui.status
+        );
         // And a right-click opens the menu at the pointer again.
         h.get_by_label_contains("Instrument for Seq").click_secondary();
         h.run_steps(3);
