@@ -91,8 +91,14 @@ fn drag_window(h: &mut Harness<SoundApp>, t: TrackId, slot: usize, by: egui::Vec
 fn a_click_shows_the_plugin_in_the_one_reusable_window() {
     let mut h = harness();
     let (vox, gtr) = (track(&h, "Vox"), track(&h, "Gtr"));
-    // Gtr's A gets the built-in effect with the most parameters, so its window is the tallest.
-    let big = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).max_by_key(|p| p.params.len()).unwrap().id;
+    // Gtr's A gets the built-in effect with the most parameters in its list, so its window is the
+    // tallest. CleanQ shows its own fixed-size editor instead of a list.
+    let big = soundcraft_dsp::plugins()
+        .iter()
+        .filter(|p| !p.is_instrument && !matches!(p.view(), Some(soundcraft_dsp::PluginView::CleanQ)))
+        .max_by_key(|p| p.params.len())
+        .unwrap()
+        .id;
     h.state_mut().engine.execute("mix.insert", &json!({"track": "Gtr", "slot": 0, "plugin": big})).unwrap();
     click(&mut h, "Insert A for Vox", Modifiers::NONE);
     assert_eq!(open(&h), vec![(vox, 0)]);
