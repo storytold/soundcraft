@@ -255,10 +255,11 @@ fn a_tempo_change_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_f
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
-    menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
+    // A dialog in SoundCraft's own window, which leaves the rulers behind it live.
+    assert!(app.dialogs.open_for_command(&app.engine, "markers.add"));
     run_frame(&ctx, &mut app, vec![]);
     let shapes = run_frame(&ctx, &mut app, vec![]);
-    assert_eq!(app.dialogs.open_name(), Some("session"));
+    assert_eq!(app.dialogs.open_name(), Some("new_memory_location"));
     let [left, ..] = app.edit_layout.timeline;
     let y = shapes
         .iter()
@@ -290,6 +291,23 @@ fn a_held_enter_does_not_press_the_default_button_until_it_is_pressed_again() {
     run_frame(&ctx, &mut app, vec![enter_up()]);
     run_frame(&ctx, &mut app, vec![enter_key(false)]);
     assert_eq!(app.dialogs.open_name(), None, "a new press of Enter presses Create");
+}
+
+#[test]
+fn an_enter_held_through_opening_session_setup_presses_nothing() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    run_frame(&ctx, &mut app, vec![]);
+    let before = app.engine.session().frame_rate;
+    menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
+    run_frame(&ctx, &mut app, vec![enter_key(false)]);
+    for _ in 0..3 {
+        run_frame(&ctx, &mut app, vec![enter_key(true)]);
+    }
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.dialogs.open_name(), Some("session"), "the held Enter's repeats press no OK and open nothing in its place");
+    assert_eq!(app.engine.session().frame_rate, before, "nothing was applied");
 }
 
 #[test]
