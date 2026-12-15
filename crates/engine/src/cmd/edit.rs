@@ -1015,7 +1015,9 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         // Shuffle that is every clip's group landing back on the slot it starts at.
         let home = |(d, first): (TrackId, Samples)| ops::shuffle_slot(s, d, first.saturating_add(delta), &[]) == first;
         let lands_home = if mode == EditMode::Shuffle { ops::shuffle_groups(s, &ids, &dest).into_iter().all(home) } else { by == 0 };
-        if lands_home && stays {
+        // Nothing to copy (every clip locked or gone) is no edit, so it leaves the undo and redo
+        // history alone.
+        if first.is_none() || lands_home && stays {
             return Ok(json!({"moved": 0, "by": 0, "copy": true, "clips": []}));
         }
         e.name_undo("Copy Clips");

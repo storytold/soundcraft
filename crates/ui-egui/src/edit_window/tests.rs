@@ -3349,6 +3349,62 @@ fn alt_pressed_or_released_mid_drag_switches_between_copy_and_move() {
 }
 
 #[test]
+fn alt_changed_in_the_same_input_as_the_release_decides_the_drop() {
+    for (held, at_release) in [(false, true), (true, false)] {
+        let (mut h, a, _) = move_harness("slip");
+        let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+        let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+        let to = pos2(from.x + 230.0, row(&h, 1).center().y);
+        if held {
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+        }
+        hold_drag(&mut h, from, to);
+        assert_eq!(drag_copies(&h), held);
+        // The harness feeds queued events one frame at a time, so play the release frame by hand:
+        // the button already up and Alt already changed, in one input.
+        let modifiers = if at_release { egui::Modifiers::ALT } else { egui::Modifiers::NONE };
+        let release = egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers };
+        let raw = egui::RawInput { events: vec![egui::Event::ModifiersChanged(modifiers), release], ..Default::default() };
+        let ctx = h.ctx.clone();
+        let app = h.state_mut();
+        let _ = ctx.run_ui(raw, |ui| drive_drag(app, ui.ctx()));
+        assert!(h.state().gesture.is_none(), "the release ends the drag");
+        let s = h.state().engine.session();
+        let original = s.find_clip(a).map(|(_, c)| c.start);
+        if at_release {
+            assert_eq!(original, Some(old_a.start), "Alt pressed with the release copies: the original stays");
+            assert_eq!(h.state().ui.announcement, "Copied 1 clip");
+        } else {
+            assert_ne!(original, Some(old_a.start), "Alt let go with the release moves the clip");
+            assert_eq!(h.state().ui.announcement, "Moved 1 clip");
+        }
+    }
+}
+
+#[test]
+fn an_alt_drop_on_a_track_that_cannot_hold_the_clip_says_why() {
+    let (mut h, a, _) = move_harness("slip");
+    h.state_mut().run("track.new", json!({"kind": "instrument", "name": "Synth"})).unwrap();
+    h.run_steps(2);
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let midi = h.state().edit_layout.rows.len() - 1;
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(from.x + 230.0, row(&h, midi).center().y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, to);
+    let steps = h.state().engine.undo_history().len();
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.step();
+    assert_eq!(h.state().engine.undo_history().len(), steps, "nothing is copied");
+    assert_eq!(h.state().engine.session().find_clip(a).map(|(_, c)| c), Some(&old_a));
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("can't land there"), "the status says why ({status})");
+    assert!(announced(&h, &status), "and the live region speaks it");
+}
+
+#[test]
 fn an_alt_drag_in_spot_mode_asks_where_and_then_copies() {
     let (mut h, a, _) = move_harness("spot");
     let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();

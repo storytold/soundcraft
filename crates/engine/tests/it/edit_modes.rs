@@ -984,6 +984,24 @@ fn a_copy_that_would_land_on_its_clip_makes_nothing() {
 }
 
 #[test]
+fn a_copy_of_only_locked_or_missing_clips_leaves_the_undo_and_redo_history_alone() {
+    for mode in ["slip", "grid", "spot", "shuffle"] {
+        let (mut e, t, [a, b]) = engine(mode);
+        run(&mut e, "edit.move_clips", json!({"clips": [b.0], "by": 500}));
+        e.undo();
+        assert!(e.can_redo(), "{mode}: a step to redo");
+        e.session_mut().find_clip_mut(a).unwrap().time_locked = true;
+        let (before, steps) = (clips(&e, t), e.undo_history().len());
+        for p in [json!({"clips": [a.0], "by": 1000, "copy": true}), json!({"clips": [987_654], "by": 1000, "copy": true})] {
+            let r = e.execute("edit.move_clips", &p).unwrap();
+            assert_eq!(r["moved"], 0, "{mode}: {p}");
+            assert_eq!((clips(&e, t), e.undo_history().len()), (before.clone(), steps), "{mode}: {p}: no copy and no undo step");
+            assert!(e.can_redo(), "{mode}: {p}: the redo is kept");
+        }
+    }
+}
+
+#[test]
 fn a_slip_copy_with_automation_following_brings_its_points_like_a_paste() {
     for mode in ["slip", "grid", "spot"] {
         let (mut e, t, ids) = long(mode, &[(0, 1000, 0), (6000, 1000, 0)]);

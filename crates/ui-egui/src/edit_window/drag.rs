@@ -70,6 +70,16 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(p) = p {
             super::gain_line::drive(app, &s, tl, p, sample_at(&s, tl, p.x).max(0));
         }
+        // Alt pressed or let go in the same input as the release still decides the drop.
+        let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
+        if let Some(Gesture::MoveClips(drag)) = &mut app.gesture
+            && drag.copy != alt
+        {
+            drag.copy = alt;
+            if let Some(p) = p {
+                drag.delta = move_delta(&drag.plan, &s, drag.from, sample_at(&s, tl, p.x).max(0) - drag.grab_at, flip, alt);
+            }
+        }
         finish_drag(app, &s, tl, p);
         return;
     }
@@ -451,7 +461,12 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
     // Treat a structural change as a cancelled drag. The engine skips missing or locked
     // clips, so letting this command run on an invalid plan could move only part of it.
     // Group membership does not matter here: the ghost already showed the resolved IDs.
-    let Some(dest) = &plan.dest else { return };
+    let Some(dest) = &plan.dest else {
+        // A track the clips can't land on: say so, as the command would.
+        app.ui.status = crate::localization::text("The clips can't land there: past the last track, or on a track that can't hold them.").into();
+        app.ui.announcement.clone_from(&app.ui.status);
+        return;
+    };
     let ids = plan.clips.iter().copied().collect();
     if plan.mode != s.edit.edit_mode
         || !movable_clips(s, &ids).eq(plan.moving.iter().copied())
