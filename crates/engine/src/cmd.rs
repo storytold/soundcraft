@@ -246,14 +246,14 @@ pub fn bool_or(p: &Value, key: &str, d: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(d)
 }
 
-/// A flag that changes what a command does (`copy` on a clip move): `d` when it is left out, a
-/// JSON boolean as given, and anything else refused, so `"true"`, `1` or `null` can't quietly
-/// run the other edit.
-pub fn bool_param(cmd: &str, p: &Value, key: &str, d: bool) -> Result<bool> {
+/// A yes-or-no parameter read strictly: absent or `false` is false, `true` is true, and anything
+/// else (a string such as `"true"`, a number, null) is refused, so a command can check it before
+/// changing anything rather than reading a malformed value as false.
+pub fn flag_param(p: &Value, cmd: &str, key: &str) -> Result<bool> {
     match p.get(key) {
-        None => Ok(d),
-        Some(Value::Bool(b)) => Ok(*b),
-        Some(v) => Err(bad(cmd, format!("`{key}` must be true or false, not {v}"))),
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
     }
 }
 

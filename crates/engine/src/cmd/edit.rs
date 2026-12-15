@@ -1,6 +1,6 @@
 //! Edit menu commands.
 use super::{
-    CommandSpec, always, bad, bool_or, bool_param, can_redo, can_undo, clip_id, clip_ids_param, f32_or, has_clipboard, has_range, has_selection,
+    CommandSpec, always, bad, bool_or, can_redo, can_undo, clip_id, clip_ids_param, f32_or, flag_param, has_clipboard, has_range, has_selection,
     has_tracks, i64_or, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
 };
 use soundcraft_time::Samples;
@@ -175,7 +175,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Clips",
             [],
             None,
-            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance, copy?: false} — with `copy` the clips stay and copies (same audio, gain, fades and settings) land where they would have moved, are selected, and are returned as `clips`",
+            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance, copy?: true or false} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land where they would have moved, are selected with their range and tracks, and are returned as `clips`; a copy that lands over a clip, its own original included, overwrites it as any landing does",
             has_selection,
             move_clips
         ),
@@ -1012,7 +1012,7 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     let first = ops::first_movable(s, &ids);
-    let copy = bool_param("edit.move_clips", p, "copy", false)?;
+    let copy = flag_param(p, "edit.move_clips", "copy")?;
     // A copy leaves the clips, so their edges stay grid points it can snap to.
     let excluded: &[ClipId] = if copy { &[] } else { &ids };
     let delta = match (position_param(e, "edit.move_clips", p, "by")?, position_param(e, "edit.move_clips", p, "to")?) {
@@ -1047,7 +1047,11 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
             ops::copy_clips(s, &ids, effective_delta, &dest)
         };
         if !copies.is_empty() {
-            s.edit.selected_clips.clone_from(&copies);
+            // The copies are what the next edit acts on: their range and tracks too, not the
+            // originals' (a Cut would take an original otherwise).
+            let mut ed = s.edit.clone();
+            select_clip_ids(s, &mut ed, copies.clone());
+            s.edit = ed;
         }
         return Ok(json!({"moved": copies.len(), "by": by, "copy": true, "clips": copies.iter().map(|c| c.0).collect::<Vec<_>>()}));
     }

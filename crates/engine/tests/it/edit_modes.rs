@@ -1401,6 +1401,25 @@ fn a_copy_of_only_locked_or_missing_clips_leaves_the_undo_and_redo_history_alone
 }
 
 #[test]
+fn a_cut_right_after_a_copy_takes_the_copy_and_leaves_the_original() {
+    for mode in ["slip", "shuffle"] {
+        let (mut e, t, ids) = long(mode, &[(1_000, 1_000, 0), (6_000, 1_000, 0)]);
+        run(&mut e, "edit.select", json!({"clips": [ids[0].0]}));
+        let original = e.session().find_clip(ids[0]).unwrap().1.clone();
+        let copy = e.execute("edit.move_clips", &json!({"clips": [ids[0].0], "by": 7_000, "copy": true})).unwrap()["clips"][0]
+            .as_u64()
+            .map(ClipId)
+            .expect("a copy");
+        let landed = e.session().find_clip(copy).unwrap().1.range();
+        let ed = &e.session().edit;
+        assert_eq!((ed.selection, ed.selected_tracks.clone()), (landed, vec![t]), "{mode}: the copy's range and track are selected");
+        run(&mut e, "edit.cut", json!({}));
+        assert!(e.session().find_clip(copy).is_none(), "{mode}: Cut takes the copy");
+        assert_eq!(e.session().find_clip(ids[0]).map(|(_, c)| c), Some(&original), "{mode}: and leaves the original");
+    }
+}
+
+#[test]
 fn a_copy_flag_that_is_not_true_or_false_is_refused_and_changes_nothing() {
     for mode in ["slip", "shuffle"] {
         let (mut e, t, ids) = long(mode, &[(0, 1000, 0), (6000, 1000, 0)]);

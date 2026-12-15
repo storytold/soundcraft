@@ -4446,6 +4446,35 @@ fn a_shuffle_copy_whose_slot_moved_before_the_release_is_cancelled_not_misplaced
 }
 
 #[test]
+fn an_alt_let_go_with_the_release_after_the_session_changed_cancels_rather_than_landing_off_the_ghost() {
+    let (mut h, a, b) = move_harness("shuffle");
+    let s = h.state().engine.session();
+    let (old_a, old_b) = (s.find_clip(a).unwrap().1.clone(), s.find_clip(b).unwrap().1.clone());
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = pos2(clip_x(&h, old_b.end()) + 40.0, from.y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, to);
+    assert!(drag_copies(&h));
+    assert_eq!(move_landing(&h, a).1, old_b.end(), "the ghost shows the copy after B");
+    // The session changes without touching any clip, so the drawn plan goes stale but stays valid.
+    let track = h.state().edit_layout.rows[0].0;
+    h.state_mut().run("track.rename", json!({"track": track, "name": "Renamed"})).unwrap();
+    let (clips, steps) = (h.state().engine.session().tracks[0].clips().to_vec(), h.state().engine.undo_history().len());
+    // Alt let go in the release frame itself: a move would land A where no ghost was drawn.
+    let release = egui::Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE };
+    let raw = egui::RawInput { events: vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE), release], ..Default::default() };
+    let ctx = h.ctx.clone();
+    let app = h.state_mut();
+    let _ = ctx.run_ui(raw, |ui| drive_drag(app, ui.ctx()));
+    assert!(h.state().gesture.is_none(), "the release ends the drag");
+    let s = h.state().engine.session();
+    assert_eq!((s.tracks[0].clips().to_vec(), h.state().engine.undo_history().len()), (clips, steps), "nothing moves or copies");
+    let status = h.state().ui.status.clone();
+    assert!(status.contains("cancelled"), "the status says why ({status})");
+    assert_eq!(h.state().ui.announcement, status, "and screen readers hear it");
+}
+
+#[test]
 fn an_alt_drop_on_a_track_that_cannot_hold_the_clip_says_why() {
     let (mut h, a, _) = move_harness("slip");
     h.state_mut().run("track.new", json!({"kind": "instrument", "name": "Synth"})).unwrap();

@@ -21,6 +21,9 @@ pub struct ClipDrag {
     /// Alt (Option) is held: the drop leaves the clips and lands copies. Read every frame, so
     /// pressing or releasing it mid-drag switches, and what it is at the release decides.
     pub(super) copy: bool,
+    /// Alt changed in the release frame after the document did, and copying or not would land
+    /// the clips somewhere the ghost wasn't drawn: the drop is cancelled.
+    stale_turn: bool,
 }
 
 impl ClipDrag {
@@ -29,7 +32,7 @@ impl ClipDrag {
         let clips = if selected { s.edit.selected_clips.clone() } else { vec![clip] };
         let group_companions = !selected;
         let plan = drag_plan(ctx, s, revision, &clips, group_companions, (from, from), grab_at);
-        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan, plan_rev: revision, copy: false }
+        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan, plan_rev: revision, copy: false, stale_turn: false }
     }
 }
 
@@ -94,7 +97,8 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         // A move, or an Alt press or let-go, in the same input as the release still decides the
         // drop: where it lands, on which track, and whether it copies. If the document changed
         // since the last frame, the painted plan stands, so the drop commits what was shown or
-        // is cancelled, never rebuilt against clips the ghost didn't show.
+        // is cancelled, never rebuilt against clips the ghost didn't show. An Alt change then
+        // stands only if copying or not lands the clips where the ghost was drawn.
         if let (Some(Gesture::MoveClips(drag)), Some(p)) = (&mut app.gesture, p) {
             let at = sample_at(&s, tl, p.x).max(0);
             if drag.plan_rev == app.engine.revision {
@@ -102,8 +106,9 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             } else {
                 let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
                 if drag.copy != alt {
-                    drag.copy = alt;
-                    drag.delta = move_delta(&drag.plan, &s, drag.from, at - drag.grab_at, flip, alt);
+                    let delta = move_delta(&drag.plan, &s, drag.from, at - drag.grab_at, flip, alt);
+                    drag.stale_turn = move_landings(&drag.plan, delta, alt) != move_landings(&drag.plan, drag.delta, drag.copy);
+                    (drag.copy, drag.delta) = (alt, delta);
                 }
             }
         }
@@ -499,7 +504,8 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
         return;
     };
     let ids = plan.clips.iter().copied().collect();
-    if plan.mode != s.edit.edit_mode
+    if drag.stale_turn
+        || plan.mode != s.edit.edit_mode
         || !movable_clips(s, &ids).eq(plan.moving.iter().copied())
         || (from != to && ops::destinations(s, &plan.clips, from, to).as_ref() != Some(dest))
         // The clips around the landing may have changed too (a Shuffle slot moves with them):
