@@ -468,6 +468,8 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, ci
     let width = if app.midi.toolbar_width > 0.0 { app.midi.toolbar_width } else { 420.0 };
     let bar = Rect::from_min_max(pos2((right - width).max(min_left), header.min.y + 1.0), pos2(right, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
+    // Labels don't wrap, so in a narrow editor the controls run past the bar: cut them off there.
+    tb.set_clip_rect(bar.intersect(ui.clip_rect()));
     tb.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     tb.spacing_mut().item_spacing.x = 4.0;
     // The label is announced with the result, so it is kept translated.
