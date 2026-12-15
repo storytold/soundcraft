@@ -127,8 +127,9 @@ pub type PluginStates = Vec<(TrackId, usize, Vec<u8>)>;
 pub type EditorEdit = (TrackId, usize, String, f32);
 
 enum Cmd {
-    /// A new snapshot plus the third-party instances it needs (created on the UI thread).
-    Session(Arc<Session>, Vec<PreparedInstance>),
+    /// A new snapshot plus the third-party instances it needs (created on the UI thread), and the
+    /// auditions that changed with it, taken in the same step.
+    Session(Arc<Session>, Vec<PreparedInstance>, Option<Auditions>),
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
     Input(Arc<record::InputRing>),
@@ -471,11 +472,18 @@ impl Player {
     /// Sends a new session snapshot to the audio thread, with freshly created (state-restored,
     /// prepared) instances of any third-party plugin it newly needs. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>) {
+        self.update_session_with(s, None);
+    }
+
+    /// [`Player::update_session`], with the auditions that changed with it (`Some`). The callback
+    /// takes both at once, so it never plays an audition on the slot the old session had (an insert
+    /// moved while it is auditioned).
+    pub fn update_session_with(&self, s: Arc<Session>, auditions: Option<Auditions>) {
         let (instances, gone) = {
             let mut side = self.side();
             (side.prepare(&s), side.gone_tracks(&s))
         };
-        let _ = self.tx.send(Cmd::Session(s, instances));
+        let _ = self.tx.send(Cmd::Session(s, instances, auditions));
         if !gone.is_empty() {
             let _ = self.tx.send(Cmd::Forget(gone));
         }

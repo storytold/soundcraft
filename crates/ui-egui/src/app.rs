@@ -255,11 +255,18 @@ impl SoundApp {
         self.handle_transport(dt);
         if self.engine.revision != self.last_rev {
             self.last_rev = self.engine.revision;
+            // Auditions that changed with the session (an insert moved while auditioned) go in the
+            // same message, so playback never pairs the new session with the old slots.
+            let auditions = (self.engine.auditions_rev() != self.last_audition_rev).then(|| {
+                self.last_audition_rev = self.engine.auditions_rev();
+                self.engine.auditions()
+            });
             if let Some(p) = &self.player {
-                p.update_session(self.engine.session_arc());
+                p.update_session_with(self.engine.session_arc(), auditions);
             }
         }
-        self.follow_auditions(ctx.input(|i| i.pointer.any_down()));
+        // While hidden the pointer state is stale (see above): a held audition ends.
+        self.follow_auditions(!hidden && ctx.input(|i| i.pointer.any_down()));
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();
