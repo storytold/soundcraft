@@ -35,7 +35,7 @@ pub mod record;
 pub use devices::AudioConfig;
 
 use soundcraft_dsp::{Plugin, PluginEditor, PluginStateReader};
-use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, StripMeter, itu_stereo_fold, main_channels};
+use soundcraft_mix::{MAX_CHANNELS, MixEngine, PreparedInstance, PreparedPathPdc, StripMeter, itu_stereo_fold, main_channels};
 use soundcraft_model::{Session, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -155,6 +155,16 @@ struct Shared {
     meters: Mutex<MeterSnapshot>,
     /// What the output stream's callbacks report (see [`OutputLatency`]).
     output_latency: OutputLatency,
+    path_pdc: Mutex<PathPdcExchange>,
+}
+
+/// Latest control-prepared plan and a single return slot. The callback only try-locks and
+/// replaces when the return slot is empty; an undrained slot cannot drop a plan in realtime.
+#[derive(Default)]
+struct PathPdcExchange {
+    key: Option<(usize, u32)>,
+    pending: Option<((usize, u32), Option<PreparedPathPdc>)>,
+    returned: Option<PreparedPathPdc>,
 }
 
 /// The output latency the stream's callbacks report: from a callback to when its first frame is
@@ -296,6 +306,7 @@ impl Player {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            path_pdc: Mutex::new(PathPdcExchange::default()),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -471,12 +482,32 @@ impl Player {
     pub fn update_session(&self, s: Arc<Session>) {
         let (instances, gone) = {
             let mut side = self.side();
+            self.prepare_path_pdc(&s);
             (side.prepare(&s), side.gone_tracks(&s))
         };
         let _ = self.tx.send(Cmd::Session(s, instances));
         if !gone.is_empty() {
             let _ = self.tx.send(Cmd::Forget(gone));
         }
+    }
+
+    fn prepare_path_pdc(&self, s: &Session) {
+        let key = PreparedPathPdc::session_key(s);
+        let (previous, retired) = {
+            let mut exchange = self.shared.path_pdc.lock().unwrap_or_else(PoisonError::into_inner);
+            (exchange.key, exchange.returned.take())
+        };
+        drop(retired);
+        if previous == Some(key) {
+            return;
+        }
+        let plan = PreparedPathPdc::prepare(s, BLOCK);
+        let replaced = {
+            let mut exchange = self.shared.path_pdc.lock().unwrap_or_else(PoisonError::into_inner);
+            exchange.key = Some(key);
+            exchange.pending.replace((key, plan))
+        };
+        drop(replaced);
     }
 
     /// Reads the state of every live third-party plugin, for saving the session.
@@ -498,6 +529,8 @@ impl Player {
     /// Per-UI-frame housekeeping: drops retired instances and services plugin editors. Returns
     /// the parameter edits made in open editors since the last call.
     pub fn idle(&self) -> Vec<EditorEdit> {
+        let retired = { self.shared.path_pdc.lock().unwrap_or_else(PoisonError::into_inner).returned.take() };
+        drop(retired);
         let mut side = self.side();
         side.collect_garbage();
         let mut out = Vec::new();

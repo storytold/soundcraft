@@ -224,6 +224,7 @@ fn new_engine(sr: f32) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
     m.midi = Vec::with_capacity(MIDI_EVENTS);
     m.set_external_instances(true);
+    m.set_path_pdc_controlled();
     m.metronome = true;
     m
 }
@@ -331,6 +332,9 @@ impl AudioState {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
+                        // Keep even an incompatible graph owned until the control-side return
+                        // slot is available. Rate checks keep its histories out of the render.
+                        self.mix.replace_path_pdc(old.replace_path_pdc(None));
                         let _ = self.garbage.send(old.drain_plugins());
                         self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
                     }
@@ -388,6 +392,17 @@ impl AudioState {
             // Place adopted instances now (not only once playback starts), so editors see them;
             // `sync` creates no third-party plugins here.
             self.mix.ensure_synced(&self.session);
+        }
+        if let Ok(mut exchange) = self.shared.path_pdc.try_lock()
+            && exchange.returned.is_none()
+            && let Some((key, _)) = &exchange.pending
+            && self.mix.accepts_path_pdc(*key, self.session.sample_rate.hz())
+            && let Some((_, plan)) = exchange.pending.take()
+        {
+            exchange.returned = self.mix.replace_path_pdc(plan);
+            if self.playing {
+                self.mix.warm_path_pdc_on_edit();
+            }
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);

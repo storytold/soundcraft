@@ -1,0 +1,256 @@
+//! Synthetic impulse measurement for #2040. No third-party plug-ins or user sessions.
+
+use craft_audio::AudioBuffer;
+use soundcraft_mix::{MixEngine, PreparedPathPdc, render_bus, render_range};
+use soundcraft_model::{BusId, ChannelFormat, Clip, Insert, Route, SendSlot, Session, SourceAudio, SourceId, TrackId, TrackKind};
+use soundcraft_time::{Range, SampleRate};
+use std::sync::Arc;
+
+const MARKER: usize = 2048;
+const FRAMES: usize = 4096;
+const AMPLITUDE: f32 = 0.125;
+
+fn click(s: &mut Session, name: &str, id: SourceId, channel: usize) -> TrackId {
+    let mut channels = vec![vec![0.0f32; FRAMES]; 2];
+    channels[channel][MARKER] = AMPLITUDE;
+    s.pool.insert(id, Arc::new(SourceAudio::new(AudioBuffer { sample_rate: s.sample_rate.hz(), channels })));
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, Some(name));
+    let clip = s.new_clip_id();
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(clip, name, id, 0, 0, FRAMES as i64));
+    track
+}
+
+fn node(s: &mut Session, kind: TrackKind, name: &str, input: BusId, output: Route) -> TrackId {
+    let id = s.add_track(kind, ChannelFormat::Stereo, Some(name));
+    let mixer = &mut s.track_mut(id).unwrap().mixer;
+    mixer.input = Route::Bus(input);
+    mixer.output = output;
+    id
+}
+
+fn send(s: &mut Session, source: TrackId, target: BusId, level_db: f32) {
+    let mut slot = SendSlot::new(Route::Bus(target));
+    slot.level_db = level_db;
+    s.track_mut(source).unwrap().mixer.sends[0] = Some(slot);
+}
+
+fn lookahead(ms: f32) -> Insert {
+    let mut ins = Insert::new("compressor");
+    ins.params.insert("lookahead".into(), ms);
+    ins.params.insert("ratio".into(), 1.0);
+    ins
+}
+
+fn peaks(channel: &[f32], positive: bool) -> Vec<usize> {
+    channel
+        .iter()
+        .enumerate()
+        .filter_map(|(i, sample)| {
+            let sample = if positive { *sample } else { -*sample };
+            (sample > 1e-4).then_some(i)
+        })
+        .collect()
+}
+
+#[test]
+fn parallel_folder_pdc_single_aux_control() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let vox = click(&mut s, "Vox", SourceId(902), 0);
+    click(&mut s, "Ref", SourceId(903), 1);
+    let bus = s.add_bus("Vox", ChannelFormat::Stereo);
+    s.track_mut(vox).unwrap().mixer.output = Route::Bus(bus);
+    let aux = node(&mut s, TrackKind::Aux, "Vox return", bus, Route::Main);
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    for block in [64, 256, 1024] {
+        let pcm = render_range(&s, Range::new(0, FRAMES as i64), block);
+        assert_eq!(peaks(&pcm[0], true), [MARKER], "control Vox, block {block}");
+        assert_eq!(peaks(&pcm[1], true), [MARKER], "control Ref, block {block}");
+    }
+}
+
+#[test]
+fn parallel_folder_pdc_aligns_vocal_returns_and_reference() {
+    let mut s = Session::default();
+    s.edit.delay_compensation = true;
+    let vox = click(&mut s, "Vox", SourceId(902), 0);
+    let reference = click(&mut s, "Ref", SourceId(903), 1);
+    let folder_in = s.add_bus("Folder In", ChannelFormat::Stereo);
+    let parallel_in = s.add_bus("Parallel In", ChannelFormat::Stereo);
+    let fx_in = s.add_bus("FX In", ChannelFormat::Stereo);
+    let submix_in = s.add_bus("Submix In", ChannelFormat::Stereo);
+    let vox_mixer = &mut s.track_mut(vox).unwrap().mixer;
+    vox_mixer.output = Route::Bus(folder_in);
+    vox_mixer.inserts[0] = Some(Insert::new("maximizer"));
+    vox_mixer.inserts[1] = Some(lookahead(1.0));
+    s.track_mut(reference).unwrap().mixer.output = Route::Bus(submix_in);
+
+    let parallel = node(&mut s, TrackKind::Aux, "Parallel return", parallel_in, Route::Bus(folder_in));
+    s.track_mut(parallel).unwrap().mixer.inserts[0] = Some(lookahead(0.5));
+    let folder = node(&mut s, TrackKind::Folder, "Vocal folder", folder_in, Route::Bus(submix_in));
+    let mut bypassed = Insert::new("maximizer");
+    bypassed.bypass = true;
+    s.track_mut(folder).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    s.track_mut(folder).unwrap().mixer.inserts[1] = Some(bypassed);
+    let fx = node(&mut s, TrackKind::Aux, "FX return (polarity marker)", fx_in, Route::Bus(submix_in));
+    s.track_mut(fx).unwrap().mixer.phase_invert = true;
+    let submix = node(&mut s, TrackKind::Aux, "Submix", submix_in, Route::Main);
+    s.track_mut(submix).unwrap().mixer.inserts[0] = Some(Insert::new("maximizer"));
+    send(&mut s, vox, parallel_in, -6.0);
+    // Invert and attenuate the synthetic FX copy: it is detectable as a distinct negative
+    // marker when late, but does not cancel the dry positive marker when aligned.
+    send(&mut s, folder, fx_in, -12.0);
+
+    // Keep every send slot and bus in the graph in all variants. Muted sends have
+    // been relevant to previous PDC fallbacks, so don't conflate graph and gain.
+    let mut folder_fx_muted = s.clone();
+    folder_fx_muted.track_mut(folder).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    let mut both_sends_muted = folder_fx_muted.clone();
+    both_sends_muted.track_mut(vox).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+
+    fn roundtrip(pcm: Vec<Vec<f32>>, rate: u32) -> AudioBuffer {
+        let wav = craft_audio::encode(
+            &AudioBuffer { sample_rate: rate, channels: pcm },
+            &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32),
+        )
+        .unwrap();
+        let (_, decoded) = craft_audio::decode(&wav, None).unwrap();
+        assert_eq!(decoded.sample_rate, rate);
+        decoded
+    }
+    let mut measured = Vec::new();
+    for block in [64, 256, 1024] {
+        let pcm = roundtrip(render_range(&s, Range::new(0, FRAMES as i64), block), s.sample_rate.hz()).channels;
+        assert_eq!(pcm[0].len(), FRAMES);
+        measured.push((block, peaks(&pcm[0], true), peaks(&pcm[0], false), peaks(&pcm[1], true), pcm[0][MARKER]));
+    }
+    eprintln!("marker {MARKER}; (block, Vox+parallel, inverted FX, Ref, vocal sample at marker): {measured:?}");
+    // Selected bus uses its own latency, and its range origin is not sample zero.
+    let selected = roundtrip(render_bus(&s, submix_in, Range::new(1024, 3072), 177), s.sample_rate.hz());
+    assert_eq!(selected.channels[0].len(), 2048);
+    assert_eq!(peaks(&selected.channels[0], true), [MARKER - 1024]);
+    assert_eq!(peaks(&selected.channels[1], true), [MARKER - 1024]);
+
+    let mut no_sends = s.clone();
+    no_sends.track_mut(vox).unwrap().mixer.sends[0] = None;
+    no_sends.track_mut(folder).unwrap().mixer.sends[0] = None;
+    let pcm = render_range(&no_sends, Range::new(0, FRAMES as i64), 256);
+    assert_eq!(peaks(&pcm[0], true), [MARKER]);
+    assert_eq!(peaks(&pcm[1], true), [MARKER]);
+    for (block, vocal, fx, reference, full) in measured {
+        assert_eq!(reference, [MARKER], "offline Ref timeline, block {block}");
+        assert_eq!(vocal, [MARKER], "dry/parallel Vox alignment, block {block}");
+        assert!(fx.is_empty(), "FX contributes no separate late pulse, block {block}: {fx:?}");
+        let dry_parallel = render_range(&folder_fx_muted, Range::new(0, FRAMES as i64), block)[0][MARKER];
+        let dry = render_range(&both_sends_muted, Range::new(0, FRAMES as i64), block)[0][MARKER];
+        assert!(dry_parallel > dry + 1e-3, "the parallel return must contribute to the aligned pulse");
+        assert!(full < dry_parallel - 1e-3, "the inverted FX return must contribute to the aligned pulse");
+    }
+}
+
+fn serial_session(rate: SampleRate) -> (Session, TrackId, TrackId) {
+    let mut s = Session::new("Synthetic serial graph", rate);
+    let vox = click(&mut s, "Vox", SourceId(902), 0);
+    let reference = click(&mut s, "Ref", SourceId(903), 1);
+    let first = s.add_bus("First", ChannelFormat::Stereo);
+    let second = s.add_bus("Second", ChannelFormat::Stereo);
+    s.track_mut(vox).unwrap().mixer.output = Route::Bus(first);
+    node(&mut s, TrackKind::Aux, "First return", first, Route::Bus(second));
+    let latent = node(&mut s, TrackKind::Aux, "Latent return", second, Route::Main);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    (s, reference, latent)
+}
+
+#[test]
+fn parallel_folder_pdc_unused_muted_send_does_not_disable_serial_alignment() {
+    for rate in [SampleRate::HZ_48000, SampleRate::HZ_44100] {
+        let (mut s, reference, _) = serial_session(rate);
+        for with_send in [false, true] {
+            if with_send {
+                let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+                send(&mut s, reference, unused, 0.0);
+                s.track_mut(reference).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+            }
+            let pcm = render_range(&s, Range::new(0, FRAMES as i64), 256);
+            assert_eq!(peaks(&pcm[0], true), [MARKER], "serial, muted unused send {with_send}");
+            assert_eq!(peaks(&pcm[1], true), [MARKER], "reference, muted unused send {with_send}");
+        }
+    }
+}
+
+#[test]
+fn parallel_folder_pdc_one_layer_send_aligns_and_creative_echo_stays_late() {
+    let mut s = Session::default();
+    let vox = click(&mut s, "Vox", SourceId(902), 0);
+    click(&mut s, "Ref", SourceId(903), 1);
+    let source = s.add_bus("Folder In", ChannelFormat::Stereo);
+    let fx_bus = s.add_bus("FX In", ChannelFormat::Stereo);
+    s.track_mut(vox).unwrap().mixer.output = Route::Bus(source);
+    let folder = node(&mut s, TrackKind::Folder, "Folder", source, Route::Main);
+    s.track_mut(folder).unwrap().mixer.inserts[0] = Some(lookahead(5.0));
+    send(&mut s, folder, fx_bus, -6.0);
+    let fx = node(&mut s, TrackKind::Aux, "Return", fx_bus, Route::Main);
+    let pcm = render_range(&s, Range::new(0, FRAMES as i64), 256);
+    assert_eq!(peaks(&pcm[0], true), [MARKER]);
+    assert_eq!(peaks(&pcm[1], true), [MARKER]);
+    assert!(pcm[0][MARKER] > pcm[1][MARKER] + 0.01, "the zero-latency return is present");
+
+    // This deliberate parallel offset has a tail, but no reported processing latency.
+    let mut creative = Insert::new("time_shift");
+    creative.params.insert("delay_samples".into(), 480.0);
+    s.track_mut(fx).unwrap().mixer.inserts[0] = Some(creative);
+    let pcm = render_range(&s, Range::new(0, FRAMES as i64), 256);
+    let positions = peaks(&pcm[0], true);
+    assert_eq!(positions.first(), Some(&MARKER));
+    assert!(positions.contains(&(MARKER + 480)), "creative echo keeps its delay: {positions:?}");
+    assert_eq!(peaks(&pcm[1], true), [MARKER]);
+}
+
+#[test]
+fn parallel_folder_pdc_control_preparation_keeps_sustained_reference_during_edits() {
+    let (mut s, reference, latent) = serial_session(SampleRate::HZ_48000);
+    s.pool.insert(
+        SourceId(903),
+        Arc::new(SourceAudio::new(AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; FRAMES], vec![AMPLITUDE; FRAMES]] })),
+    );
+    let mut audio = MixEngine::new(48_000.0, 64);
+    audio.set_path_pdc_controlled();
+    let prepared = PreparedPathPdc::prepare(&s, 64).unwrap();
+    assert!(audio.replace_path_pdc(Some(prepared)).is_none());
+    let mut out = vec![vec![0.0; 64]; 2];
+    for pos in (0..1024).step_by(64) {
+        audio.render(&s, pos, 64, &mut out);
+    }
+    assert!(out[1].iter().all(|sample| (*sample - AMPLITUDE).abs() < 1e-4));
+
+    // A shape change adds a new unrelated edge. The existing reference ring is
+    // retained across the edit, then the same ring handles a 240-frame larger tap.
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    send(&mut s, reference, unused, 0.0);
+    s.track_mut(reference).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    let submitted = PreparedPathPdc::prepare(&s, 64).unwrap();
+    let returned = audio.replace_path_pdc(Some(submitted));
+    audio.render(&s, 1024, 64, &mut out);
+    assert!(out[1].iter().all(|sample| (*sample - AMPLITUDE).abs() < 1e-4), "no edit silence");
+    drop(returned); // imitate ownership being returned to the control thread
+    let old_latency = audio.latency;
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(lookahead(10.0));
+    audio.render(&s, 1088, 64, &mut out);
+    assert!(audio.latency > old_latency, "fixture must increase actual lookahead");
+    assert!(out[1].iter().all(|sample| (*sample - AMPLITUDE).abs() < 1e-4), "no latency-change silence");
+}
+
+#[test]
+fn parallel_folder_pdc_feedback_uses_legacy_fallback() {
+    let (mut s, _, latent) = serial_session(SampleRate::HZ_48000);
+    let input = s
+        .tracks
+        .iter()
+        .find_map(|t| match (&t.kind, &t.mixer.input) {
+            (TrackKind::Aux, Route::Bus(bus)) => Some(*bus),
+            _ => None,
+        })
+        .unwrap();
+    send(&mut s, latent, input, -18.0);
+    assert!(PreparedPathPdc::prepare(&s, 64).is_none(), "cyclic routing must not enter the DAG path");
+}
