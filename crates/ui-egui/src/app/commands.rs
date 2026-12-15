@@ -1,4 +1,4 @@
-use super::{SoundApp, Value, bounce, menus};
+use super::{SoundApp, Value, bounce, menus, midi_editor};
 
 impl SoundApp {
     /// Say on the status line, and through its live region, how many clips a move or copy
@@ -15,12 +15,13 @@ impl SoundApp {
             (false, 1) => crate::localized_format!("Moved 1 clip"),
             (false, _) => crate::localized_format!("Moved {n} clips", n = n),
         };
-        self.ui.announcement.clone_from(&self.ui.status);
+        self.ui.announce_status();
     }
 
     /// Run a command; errors go to the status line. Returns the result.
-    pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
+    pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
+        self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
         }
@@ -32,6 +33,7 @@ impl SoundApp {
             self.capture_plugin_states();
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        let before_history = (matches!(id, "edit.undo" | "edit.redo") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 #[cfg(any(unix, windows))]
@@ -48,6 +50,11 @@ impl SoundApp {
                 if replacing {
                     // Note indices and gestures belong to the old session's clips (#443).
                     self.document_replaced();
+                }
+                if let Some(before) = before_history
+                    && (v["undone"] == true || v["redone"] == true)
+                {
+                    midi_editor::reconcile_note_history(self, &before);
                 }
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);
@@ -77,11 +84,22 @@ impl SoundApp {
                 self.ui.status = crate::localization::error_text(&e.to_string());
                 if id == "edit.move_clips" {
                     // A refused drop is heard, like one that lands.
-                    self.ui.announcement.clone_from(&self.ui.status);
+                    self.ui.announce_status();
                 }
                 log::warn!("{id}: {e}");
                 Err(e.to_string())
             }
+        }
+    }
+
+    /// Zoom In / Out centre the insertion point on the timeline, whose width only the window knows.
+    fn add_timeline_width(&self, id: &str, params: &mut Value) {
+        let [x0, _, x1, _] = self.edit_layout.timeline;
+        if matches!(id, "view.zoom_in" | "view.zoom_out")
+            && x1 > x0
+            && let Some(p) = params.as_object_mut()
+        {
+            p.entry("width_px").or_insert(serde_json::json!(x1 - x0));
         }
     }
 }

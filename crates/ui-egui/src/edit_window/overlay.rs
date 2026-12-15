@@ -1,8 +1,10 @@
 use super::drag::move_landings;
 use super::input::midi_clip_span;
 use super::layout::x_of;
+use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane, stripe};
 use super::scroll::{FollowFrame, follow_update};
-use super::{Color32, EditMode, Gesture, Rect, Samples, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, pos2, rgb};
+use super::{Color32, EditMode, Gesture, Rect, Samples, Session, Shape, SoundApp, Stroke, StrokeKind, Tokens, TrackId, Ui, json, pos2, rgb};
+use soundcraft_model::MemoryLocation;
 
 /// The playback cursor is red only while recording; plain playback draws it in its own neutral
 /// grey, apart from the insertion colour of the edit cursor that stands beside it.
@@ -47,6 +49,7 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
             }
         }
     }
+    marker_notches(&painter.with_clip_rect(tl), s, tl, &app.edit_layout.rows);
     let sel = s.edit.selection;
     // The insertion point blinks while playing too, standing still at its place
     // while the playhead (its own colour) moves on, like the incumbent.
@@ -144,5 +147,48 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeNwSe);
     } else if matches!(app.gesture, Some(Gesture::FadeCurve { .. })) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeVertical);
+    }
+}
+
+/// Each point marker on a shown marker ruler leaves a small notch in its colour in the gap
+/// between every two track rows, so where it falls shows on every track without the full-height
+/// marker lines. Rows are the shown tracks only: hidden ones and those in closed folders have none.
+fn marker_notches(painter: &egui::Painter, s: &Session, tl: Rect, rows: &[(u64, [f32; 4])]) {
+    const HALF_W: f32 = 4.0;
+    const HALF_H: f32 = 3.0;
+    // Each gap with how far a notch may reach into the rows beside it: never past a quarter of
+    // the shorter one, so a notch stays a notch on the smallest tracks.
+    let gaps: Vec<(f32, f32)> = rows
+        .windows(2)
+        .map(|w| ((w[0].1[3] + w[1].1[1]) / 2.0, HALF_H.min((w[0].1[3] - w[0].1[1]).min(w[1].1[3] - w[1].1[1]) / 4.0)))
+        .filter(|(y, _)| (tl.min.y..=tl.max.y).contains(y))
+        .collect();
+    if gaps.is_empty() {
+        return;
+    }
+    let lanes: Vec<u8> = s.edit.rulers.iter().filter_map(|id| marker_lane(id)).collect();
+    // The shown point markers in pin order (by start, then ruler, then number), so markers at one
+    // sample, on one ruler or several, split their notch into stripes as they split their pin.
+    let mut points: Vec<(usize, &MemoryLocation)> =
+        s.markers.iter().filter_map(|m| lanes.iter().position(|&lane| is_ruler_point_marker(m, lane)).map(|l| (l, m))).collect();
+    points.sort_by_key(|(l, m)| (m.start, *l, m.number));
+    for group in points.chunk_by(|a, b| a.1.start == b.1.start) {
+        let x = x_of(s, tl, group[0].1.start);
+        if x < tl.min.x - HALF_W || x > tl.max.x + HALF_W {
+            continue;
+        }
+        let n = group.len();
+        for &(y, half_h) in &gaps {
+            let diamond = vec![pos2(x, y - half_h), pos2(x + HALF_W, y), pos2(x, y + half_h), pos2(x - HALF_W, y)];
+            if n == 1 {
+                painter.add(Shape::convex_polygon(diamond, marker_colour(group[0].1), Stroke::NONE));
+                continue;
+            }
+            for (k, (_, m)) in group.iter().enumerate() {
+                let (y0, y1) = stripe(y - half_h, y + half_h, k, n);
+                let band = painter.with_clip_rect(Rect::from_min_max(pos2(x - HALF_W, y0), pos2(x + HALF_W, y1)));
+                band.add(Shape::convex_polygon(diamond.clone(), marker_colour(m), Stroke::NONE));
+            }
+        }
     }
 }

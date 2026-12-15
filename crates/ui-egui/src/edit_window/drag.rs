@@ -120,10 +120,16 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     let to_track = track_under(rows, tl, p);
     let mut invalid_fade = false;
     match &mut app.gesture {
-        Some(Gesture::Select { track, tracks, .. }) => {
+        Some(Gesture::Select { track, tracks, kept, .. }) => {
             let row_of = |t: TrackId| rows.iter().position(|(i, _)| *i == t.0);
             if let (Some(a), Some(b)) = (row_of(*track), to_track.and_then(row_of)) {
-                *tracks = rows.get(a.min(b)..=a.max(b)).unwrap_or_default().iter().map(|(i, _)| TrackId(*i)).collect();
+                let spanned = a.min(b)..=a.max(b);
+                *tracks = rows
+                    .iter()
+                    .enumerate()
+                    .filter(|(k, (i, _))| spanned.contains(k) || kept.contains(&TrackId(*i)))
+                    .map(|(_, (i, _))| TrackId(*i))
+                    .collect();
             }
         }
         Some(Gesture::MoveClips(drag)) => steer_clips(drag, ctx, &s, app.engine.revision, to_track, at),
@@ -159,7 +165,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 && let Some(points) = t.lane(param).map(|l| l.points.as_slice())
                 && let Some(i) = points.iter().position(|pt| pt.at == *from)
             {
-                let lane = lane_rect(t, rect(*row), tl);
+                let lane = lane_rect(&s, t, rect(*row), tl);
                 let after = i.checked_sub(1).and_then(|j| points.get(j)).map_or(0, |pt| pt.at.saturating_add(1));
                 let before = points.get(i + 1).map_or(Samples::MAX, |pt| pt.at.saturating_sub(1));
                 let to = snap(&s, at).clamp(after, before.max(after));
@@ -181,7 +187,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 && let Some(param) = AutoParam::parse(&t.view)
                 && let Some((_, row)) = rows.iter().find(|(i, _)| *i == t.id.0)
             {
-                let lane = lane_rect(t, rect(*row), tl);
+                let lane = lane_rect(&s, t, rect(*row), tl);
                 let (lo, hi, _) = param.range();
                 let (lo, hi) = if matches!(param, AutoParam::Volume | AutoParam::SendLevel(_)) {
                     (-60.0, 12.0)
@@ -201,8 +207,10 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     if invalid_fade {
         app.gesture = None;
     }
-    if let Some(Gesture::Select { anchor, tracks, .. }) = &app.gesture {
-        let r = Range::new(*anchor, snap(&s, at));
+    if let Some(Gesture::Select { anchor, tracks, hold, .. }) = &app.gesture {
+        let to = snap(&s, at);
+        let (lo, hi) = hold.map_or((to.min(*anchor), to.max(*anchor)), |h| (h.start.min(to), h.end.max(to)));
+        let r = Range::new(lo, hi);
         if *tracks != s.edit.selected_tracks || r != s.edit.selection {
             let ids: Vec<u64> = tracks.iter().map(|x| x.0).collect();
             let _ = app.run("edit.select", json!({"tracks": ids, "start": r.start, "end": r.end}));
@@ -508,7 +516,7 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
 /// Ends a clip drop that makes no edit, saying why on the status line and to screen readers.
 fn refuse_drop(app: &mut SoundApp, why: &str) {
     app.ui.status = crate::localization::text(why).into();
-    app.ui.announcement.clone_from(&app.ui.status);
+    app.ui.announce_status();
 }
 
 fn trim_clip(app: &mut SoundApp, clip: ClipId, to: Samples, start: bool) {
