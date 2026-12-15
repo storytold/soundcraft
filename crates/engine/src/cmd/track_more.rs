@@ -58,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             has_selection,
             extract_midi
         ),
-        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?} — writes the track's type, width, mixer, inserts, sends and instrument as JSON", has_selection, save_preset),
+        cmd!(noundo "track.save_preset", "Save Track Preset...", ["Track"], None, "{path, track?} — writes the track's type, width, mixer, inserts, sends and instrument as JSON; a sampler sample with no audio in this session is saved by name only, and `incomplete_samples` and `warning` say so", has_selection, save_preset),
         cmd!(
             "track.load_preset",
             "Load Track Preset",
@@ -270,12 +270,26 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
     // A sampler's sample is a source of this session: the preset keeps its name and a fingerprint of
     // its audio, which another session (or this one, after a save renames the file) can look up.
+    // A sample whose audio this session couldn't read (its file missing when the session opened)
+    // has no fingerprint: the preset keeps its name, and the result says the save is incomplete.
     let s = e.session();
-    let sample = tr.instrument.as_ref().and_then(|i| i.sample).and_then(|id| Some((s.sources.iter().find(|x| x.id == id)?, s.pool.get(id)?)));
-    let sample = sample.map(|(x, audio)| {
-        let b = &audio.buffer;
-        json!({"name": x.name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)})
-    });
+    let mut incomplete = Vec::new();
+    let sample = match tr.instrument.as_ref().and_then(|i| i.sample) {
+        None => Value::Null,
+        Some(id) => {
+            let name = s.sources.iter().find(|x| x.id == id).map(|x| x.name.clone());
+            match s.pool.get(id) {
+                Some(audio) => {
+                    let b = &audio.buffer;
+                    json!({"name": name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)})
+                }
+                None => {
+                    incomplete.push(name.clone().unwrap_or_else(|| "sample".to_string()));
+                    name.map_or(Value::Null, |n| json!({"name": n}))
+                }
+            }
+        }
+    };
     let preset = json!({
         "format": PRESET_FORMAT,
         "version": 1,
@@ -291,7 +305,11 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     });
     let text = serde_json::to_string_pretty(&preset).map_err(|err| EngineError::Io(err.to_string()))?;
     crate::io::write_file(&path, text.as_bytes())?;
-    Ok(json!({"path": path, "track": first}))
+    if incomplete.is_empty() {
+        return Ok(json!({"path": path, "track": first}));
+    }
+    let note = format!("saved without the sampler's sample, which has no audio in this session: load {} again", incomplete.join(", "));
+    Ok(json!({"path": path, "track": first, "incomplete_samples": incomplete, "warning": note}))
 }
 
 /// Load persistent mixer settings while retaining destination routing and live input flags.
