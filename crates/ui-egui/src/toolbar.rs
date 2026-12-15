@@ -764,6 +764,10 @@ fn tap_key(app: &mut SoundApp, ui: &mut Ui, rect: Rect) {
     let resp = ui.interact(rect, ui.scope_id().with("tap_tempo"), Sense::click());
     key(ui.painter(), rect, &resp, t.counter_off);
     ui.painter().text(rect.center(), Align2::CENTER_CENTER, crate::localization::text("Tap"), bold(10.0), t.mode_off_text);
+    // Keyboard users see which control Enter will activate, as on the other toolbar keys.
+    if resp.has_focus() {
+        ui.painter().rect_stroke(rect.expand(1.0), 3.0, Stroke::new(1.5, t.accent), StrokeKind::Outside);
+    }
     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, crate::localization::text("Tap Tempo")));
     // A mouse tap counts when the button goes down, on the beat, however long it is held; a keyboard or
     // accessibility activation, which has no press of its own, counts when it comes. A click pressed and released

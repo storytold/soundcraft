@@ -126,3 +126,32 @@ fn taps_in_a_replaced_session_do_not_count_for_the_new_one() {
     tap(&mut e, 1_100.0);
     assert_eq!(bpm(&e), start, "the first tap in the new session only starts the count");
 }
+
+/// Scrolling the view between taps, as follow-scroll does during playback, keeps the series one undo step.
+#[test]
+fn scrolling_between_taps_keeps_the_series_one_undo_step() {
+    let mut e = Engine::default();
+    let before = bpm(&e);
+    // Each tap changes the tempo: 100, then about 109, then 120 BPM.
+    tap(&mut e, 0.0);
+    tap(&mut e, 600.0);
+    e.execute("view.scroll", &json!({"to": 48_000})).unwrap();
+    tap(&mut e, 1_100.0);
+    e.execute("view.scroll", &json!({"to": 96_000})).unwrap();
+    tap(&mut e, 1_500.0);
+    assert!((bpm(&e) - 120.0).abs() < 1e-6, "bpm {}", bpm(&e));
+    assert_eq!(e.undo_history().len(), 1, "history: {:?}", e.undo_history());
+    assert!(e.undo());
+    assert_eq!(bpm(&e), before);
+}
+
+/// An edit between taps closes the series' undo step: the next tap starts its own.
+#[test]
+fn an_edit_between_taps_starts_a_new_undo_step() {
+    let mut e = Engine::default();
+    tap(&mut e, 0.0);
+    tap(&mut e, 600.0);
+    e.execute("track.new", &json!({"name": "A"})).unwrap();
+    tap(&mut e, 1_100.0);
+    assert_eq!(e.undo_history().len(), 3, "history: {:?}", e.undo_history());
+}

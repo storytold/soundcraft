@@ -247,7 +247,7 @@ pub struct Engine {
     merge_hold: Option<String>,
     /// Times (ms) of the current tap-tempo series, oldest first (see `event.tap_tempo`).
     tap_times: Vec<f64>,
-    /// The document the last tap left, so later taps of the series join its undo step.
+    /// The document the tap series' undo step restores, so later taps join that step while it is the last one.
     tap_doc: Option<Arc<Session>>,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
