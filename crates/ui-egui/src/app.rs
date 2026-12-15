@@ -133,6 +133,7 @@ impl SoundApp {
             touched: std::collections::HashSet::new(),
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
+            write_pass: crate::WritePass::default(),
             editor_states: Vec::new(),
             editor_poll_due: true,
             #[cfg(test)]
@@ -249,10 +250,7 @@ impl SoundApp {
             if matches!(self.gesture, Some(Gesture::Fader { .. } | Gesture::SendFader { .. })) {
                 self.gesture = None;
             }
-            // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard && self.touched.is_empty() && self.touched_sends.is_empty() {
-                self.engine.end_merge();
-            }
+            self.end_idle_merge();
         }
         self.watch_output();
         self.watch_input();

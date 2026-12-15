@@ -408,7 +408,12 @@ fn a_dragged_send_level_writes_send_automation() {
         }
         let released = points(&app, &AutoParam::SendLevel(0));
         if mode == "touch" {
-            assert_eq!(released, dragged, "Touch stops writing when the send is let go");
+            // Letting go writes the glide back to the curve from before the pass, and nothing after it.
+            assert!(released <= dragged + 2, "Touch stops writing when the send is let go ({dragged} -> {released})");
+            for _ in 0..3 {
+                pass(&mut app);
+            }
+            assert_eq!(points(&app, &AutoParam::SendLevel(0)), released, "Touch writes nothing more after the glide back");
         } else {
             assert!(released > dragged, "{mode}: keeps writing after the release");
         }
@@ -1813,4 +1818,319 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history().len(), undo);
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
+}
+
+/// A Kick track whose volume rides -10 dB from 0 to 8 s, then up to 0 dB at 16 s, in `mode`.
+/// Returns the app, the track and samples per second.
+fn kick_ride(mode: &str) -> (SoundApp, TrackId, i64) {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let sec = i64::from(app.engine.session().sample_rate.hz());
+    app.run("automation.clear", json!({"track": "Kick", "param": "volume"})).unwrap();
+    for (at, v) in [(0, -10.0), (8 * sec, -10.0), (16 * sec, 0.0)] {
+        app.run("automation.set_point", json!({"track": "Kick", "at": at, "value": v})).unwrap();
+    }
+    app.run("mix.automation_mode", json!({"tracks": ["Kick"], "mode": mode})).unwrap();
+    (app, kick, sec)
+}
+
+/// Plays on for `frames` UI frames of 50 ms, writing automation after each.
+fn play_frames(app: &mut SoundApp, frames: usize) {
+    for _ in 0..frames {
+        app.handle_transport(0.05);
+        app.write_automation();
+    }
+}
+
+/// What the Mix window does when its fader is grabbed and moved to `db`.
+fn grab_fader(app: &mut SoundApp, kick: TrackId, db: f32) {
+    app.pointer_down = true;
+    app.gesture = Some(super::Gesture::Fader { track: kick, start_db: db });
+    app.engine.execute_merged("mix.volume", &json!({"track": kick.0, "db": db}), &format!("fader:{}", kick.0)).unwrap();
+}
+
+fn let_go(app: &mut SoundApp) {
+    app.pointer_down = false;
+    app.gesture = None;
+}
+
+/// Stops and lets the pass finish; returns the stop position.
+fn stop_pass(app: &mut SoundApp) -> soundcraft_time::Samples {
+    app.run("transport.stop", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.write_automation();
+    app.engine.transport.position
+}
+
+fn kick_volume(app: &SoundApp, at: soundcraft_time::Samples) -> f32 {
+    app.engine.session().track_by_name("Kick").unwrap().lane(&soundcraft_model::AutoParam::Volume).unwrap().value_at(at, 0.0)
+}
+
+/// Latch writes up to the stop point and then steps straight back to the curve that was there,
+/// instead of ramping from the stop point to the next old breakpoint. The mode stays Latch.
+#[test]
+fn a_latch_pass_steps_back_to_the_old_curve_at_stop() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 36); // to about 5 s
+    let stop = stop_pass(&mut app);
+    assert!((kick_volume(&app, stop) - -30.0).abs() < 0.5, "the latched value is written up to the stop point");
+    let after = kick_volume(&app, stop + sec / 10);
+    assert!((after - -10.0).abs() < 0.5, "just after the stop point the old curve plays again, not a ramp from the stop point ({after})");
+    assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+}
+
+/// Letting go of the fader in Touch returns to the old curve over a short glide, then the old curve plays on.
+#[test]
+fn a_touch_release_glides_back_to_the_old_curve() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 20); // held until 4 s
+    let_go(&mut app);
+    let released = app.engine.transport.position;
+    play_frames(&mut app, 40); // to about 6 s
+    stop_pass(&mut app);
+    let mid = kick_volume(&app, released + sec / 10);
+    assert!(mid > -30.0 && mid < -10.0, "on the way back ({mid})");
+    let back = kick_volume(&app, released + sec / 2);
+    assert!((back - -10.0).abs() < 0.5, "half a second after the release the old curve plays again ({back})");
+}
+
+/// A Write pass with nothing touched writes the fader flat to the stop point, and leaves the track in
+/// Latch so the next pass doesn't overwrite everything again.
+#[test]
+fn a_write_pass_leaves_the_track_in_latch() {
+    let (mut app, kick, sec) = kick_ride("write");
+    let fader = app.engine.session().track(kick).unwrap().mixer.volume_db;
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 80); // to 5 s
+    let stop = stop_pass(&mut app);
+    assert!((kick_volume(&app, stop) - fader).abs() < 1e-3, "a point at the stop point holds the fader");
+    assert!((kick_volume(&app, 3 * sec) - fader).abs() < 1e-3, "flat up to it");
+    assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+}
+
+/// Looping in Latch: each round writes only where it is touched; at the loop end the curve steps back
+/// to what was there, and the latched value is not carried across the wrap.
+#[test]
+fn a_looped_latch_pass_ends_each_round_at_the_loop_end() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20); // round 1, 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    play_frames(&mut app, 98); // round 2, 4 s
+    grab_fader(&mut app, kick, -5.0);
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    play_frames(&mut app, 58); // round 3, 3 s
+    stop_pass(&mut app);
+    assert!((kick_volume(&app, 7 * sec / 2) - -30.0).abs() < 0.5, "round 1 is kept before round 2's touch");
+    assert!((kick_volume(&app, 11 * sec / 2) - -5.0).abs() < 0.5, "round 2 overwrites round 1 from its touch to the loop end");
+    let past_end = kick_volume(&app, 6 * sec + sec / 10);
+    assert!((past_end - -10.0).abs() < 0.5, "past the loop end the old curve plays ({past_end})");
+    let before_touch = kick_volume(&app, 5 * sec / 2);
+    assert!((before_touch - -10.0).abs() < 0.5, "a round doesn't write before it is touched ({before_touch})");
+}
+
+/// Looping in Touch with the fader held across the wrap: nothing is written in the new round until
+/// the fader is grabbed again.
+#[test]
+fn a_touch_held_across_the_loop_wrap_writes_nothing_after_it() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 60); // round 1, 5 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 40); // held into round 2, 3 s
+    let_go(&mut app);
+    play_frames(&mut app, 40); // 5 s
+    stop_pass(&mut app);
+    assert!((kick_volume(&app, 11 * sec / 2) - -30.0).abs() < 0.5, "round 1 is written while held");
+    let after_wrap = kick_volume(&app, 5 * sec / 2);
+    assert!((after_wrap - -10.0).abs() < 0.5, "nothing is written after the wrap while still held ({after_wrap})");
+    let past_end = kick_volume(&app, 6 * sec + sec / 10);
+    assert!((past_end - -10.0).abs() < 0.5, "past the loop end the old curve plays ({past_end})");
+}
+
+/// A lane with no points plays the fader level; a pass that writes into it keeps that level before
+/// its first written point instead of the written value.
+#[test]
+fn a_pass_into_an_empty_lane_keeps_the_fader_level_before_it() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.run("automation.clear", json!({"track": "Kick", "param": "volume"})).unwrap();
+    app.run("mix.volume", json!({"track": kick.0, "db": -10.0})).unwrap();
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 4);
+    let_go(&mut app);
+    play_frames(&mut app, 36);
+    stop_pass(&mut app);
+    let before = kick_volume(&app, 2 * sec);
+    assert!((before - -10.0).abs() < 0.5, "before the first written point the fader level plays ({before})");
+}
+
+/// A looped Latch pass is one undo step, even when a round with nothing touched lets the pointer-up
+/// tick run in between.
+#[test]
+fn a_looped_latch_pass_touched_in_two_rounds_is_one_undo_step() {
+    let (mut app, kick, sec) = kick_ride("latch");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    let undo = app.engine.undo_history().len();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20); // round 1, 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    app.end_idle_merge();
+    play_frames(&mut app, 70); // round 2, 2.5 s: the wrap ended round 1's latch
+    app.end_idle_merge();
+    grab_fader(&mut app, kick, -5.0);
+    play_frames(&mut app, 2);
+    let_go(&mut app);
+    app.end_idle_merge();
+    play_frames(&mut app, 10);
+    stop_pass(&mut app);
+    assert_eq!(app.engine.undo_history().len(), undo + 1, "the pass and its touches are one undo step");
+}
+
+/// Letting go in Touch and stopping before the next write still ends the lane at the stop point
+/// and steps back to the old curve just after it.
+#[test]
+fn a_touch_released_right_before_stop_steps_back_at_stop() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 20); // held until 4 s
+    let_go(&mut app);
+    let stop = stop_pass(&mut app);
+    assert!((kick_volume(&app, stop) - -30.0).abs() < 0.5, "the held value is written up to the stop point");
+    let after = kick_volume(&app, stop + sec / 10);
+    assert!((after - -10.0).abs() < 0.5, "just after the stop point the old curve plays again ({after})");
+}
+
+/// Stop during the glide back after a Touch release cuts the glide at the stop point: the old
+/// curve plays just after it, not the rest of the glide.
+#[test]
+fn stop_during_a_touch_glide_cuts_it_at_the_stop_point() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 20); // held until 4 s
+    let_go(&mut app);
+    play_frames(&mut app, 2); // 0.1 s into the 0.25 s glide
+    let stop = stop_pass(&mut app);
+    let after = kick_volume(&app, stop + sec / 20);
+    assert!((after - -10.0).abs() < 0.5, "just after the stop point the old curve plays, not the glide ({after})");
+    assert!((kick_volume(&app, 12 * sec) - -5.0).abs() < 0.5, "the old curve further on is unchanged");
+}
+
+/// The loop end cuts a Touch glide still running there, like Stop does.
+#[test]
+fn the_loop_end_cuts_a_touch_glide_running_past_it() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": 2 * sec, "end": 6 * sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 70); // round 1, 5.5 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 8); // held until 5.9 s
+    let_go(&mut app);
+    play_frames(&mut app, 20); // round 2, about 2.9 s
+    stop_pass(&mut app);
+    let past_end = kick_volume(&app, 6 * sec + sec / 20);
+    assert!((past_end - -10.0).abs() < 0.5, "past the loop end the old curve plays, not the glide ({past_end})");
+}
+
+/// Stop and Play handled in the same batch of transport requests: the pass ends at the Stop, so a
+/// Write track is in Latch for the pass the Play starts.
+#[test]
+fn stop_then_play_in_one_batch_ends_the_pass_at_the_stop() {
+    let (mut app, kick, sec) = kick_ride("write");
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 20);
+    app.run("transport.stop", json!({})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.0);
+    app.write_automation();
+    assert!(app.is_playing());
+    assert_eq!(app.engine.session().track(kick).unwrap().mixer.automation_mode, soundcraft_model::AutomationMode::Latch);
+}
+
+/// Grabbing a Touch fader again during its glide back cuts the glide there: the sample before the
+/// new ride keeps the glide's value, and the old curve the glide had replaced comes back past the
+/// stop point.
+#[test]
+fn a_touch_fader_grabbed_again_during_its_glide_keeps_the_glide_and_the_old_curve() {
+    let (mut app, kick, sec) = kick_ride("touch");
+    // A notch inside the glide back from the release written at 4.05 s, which ends at 4.3 s.
+    for (at, v) in [(sec * 424 / 100, -10.0), (sec * 426 / 100, -50.0), (sec * 428 / 100, -10.0)] {
+        app.run("automation.set_point", json!({"track": "Kick", "at": at, "value": v})).unwrap();
+    }
+    app.run("transport.locate", json!({"at": sec})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    play_frames(&mut app, 40); // to 3 s
+    grab_fader(&mut app, kick, -30.0);
+    play_frames(&mut app, 20); // held until 4 s
+    let_go(&mut app);
+    play_frames(&mut app, 2); // the release is written at 4.05 s; 4.1 s
+    grab_fader(&mut app, kick, -20.0);
+    play_frames(&mut app, 1); // the ride starts at 4.15 s, 0.1 s into the glide
+    let regrab = app.engine.transport.position;
+    play_frames(&mut app, 1); // 4.2 s
+    stop_pass(&mut app);
+    let before = kick_volume(&app, regrab - 1);
+    assert!((before - -22.0).abs() < 0.5, "the sample before the new ride keeps the glide's value ({before})");
+    let notch = kick_volume(&app, sec * 426 / 100);
+    assert!((notch - -50.0).abs() < 0.5, "the old notch past the stop point plays again ({notch})");
+    assert!((kick_volume(&app, sec * 424 / 100) - -10.0).abs() < 0.5);
+}
+
+/// A locate back during the glide after a Touch release ends the glide where the playhead left:
+/// grabbing the fader again, or stopping, before the release point keeps the ride written before
+/// the locate.
+#[test]
+fn a_locate_back_during_a_touch_glide_keeps_the_ride_before_it() {
+    for regrab in [true, false] {
+        let (mut app, kick, sec) = kick_ride("touch");
+        app.run("transport.locate", json!({"at": sec})).unwrap();
+        app.run("transport.play", json!({})).unwrap();
+        play_frames(&mut app, 40); // to 3 s
+        grab_fader(&mut app, kick, -30.0);
+        play_frames(&mut app, 20); // held until 4 s
+        let_go(&mut app);
+        play_frames(&mut app, 2); // the release is written at 4.05 s, the glide ends at 4.3 s; 4.1 s
+        app.run("transport.locate", json!({"at": sec * 205 / 100})).unwrap();
+        play_frames(&mut app, 1);
+        if regrab {
+            grab_fader(&mut app, kick, -20.0);
+            play_frames(&mut app, 1);
+        }
+        stop_pass(&mut app);
+        let ride = kick_volume(&app, sec * 35 / 10);
+        assert!((ride - -30.0).abs() < 0.5, "the ride before the locate stays (regrab {regrab}: {ride})");
+        let past = kick_volume(&app, sec * 45 / 10);
+        assert!((past - -10.0).abs() < 0.5, "past the glide the old curve plays (regrab {regrab}: {past})");
+    }
 }
