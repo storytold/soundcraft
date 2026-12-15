@@ -904,7 +904,7 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
         }
         drag.last = to;
     }
-    if app.midi.erasing.is_some() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if app.midi.erasing.is_some() && crate::framework::escape_pressed(ui.ctx()) {
         app.midi.erasing = None;
     }
     let t = Tokens::current();
