@@ -1,6 +1,7 @@
 //! The built-in plugins and their registry.
 
 pub mod auto_pan;
+pub mod convolution;
 pub mod drums;
 pub mod dynamics;
 pub mod eq;
@@ -27,6 +28,7 @@ pub(crate) static REGISTRY: &[&PluginInfo] = &[
     &strip::STRIP_INFO,
     &reverb::ROOM_INFO,
     &reverb::PLATE_INFO,
+    &convolution::INFO,
     &modulation::DELAY_INFO,
     &auto_pan::AUTOPAN_INFO,
     &modulation::CHORUS_INFO,
@@ -63,6 +65,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "channel_strip" => Box::new(strip::ChannelStrip::new()),
         "room_reverb" => Box::new(reverb::Reverb::room()),
         "plate_reverb" => Box::new(reverb::Reverb::plate()),
+        "convolution_reverb" => Box::new(convolution::ConvolutionReverb::new()),
         "mod_delay" => Box::new(modulation::ModDelay::new()),
         "auto_pan" => Box::new(auto_pan::AutoPan::new()),
         "chorus" => Box::new(modulation::ModFx::chorus()),
