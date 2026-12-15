@@ -42,6 +42,11 @@ mod view_more;
 mod vst3;
 mod zoom_toggle;
 
+/// See [`Engine::plugin_slots_moved`].
+pub(crate) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    mix::plugin_slots_moved(e, id, p)
+}
+
 #[cfg(test)]
 mod panic_probe {
     use super::*;

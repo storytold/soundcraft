@@ -14,9 +14,21 @@ impl SoundApp {
         // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
         // code, doesn't take this list for a way to run them.)
         let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer"));
-        if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" || moves_plugins {
+        if moves_plugins {
+            // A moved plugin takes its stored parameters and state with it: store the edits made in
+            // its editor that the next poll would have stored, then its state. A plugin whose
+            // state can't be read now would carry older settings, so it isn't moved.
+            self.editor_poll_due = true;
+            self.apply_editor_edits();
+            let failed = self.capture_plugin_states_checked();
+            if self.engine.plugin_slots_moved(id, &params).iter().any(|k| failed.contains(k)) {
+                let why = "couldn't read the plugin's current settings, so it wasn't moved";
+                self.ui.status = crate::localization::text(why).to_string();
+                return Err(why.to_string());
+            }
+        } else if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
             // Third-party plugins keep state the session can't see: store it first, so it is
-            // saved, or travels with the plugin, however the command was reached.
+            // saved however the command was reached.
             self.capture_plugin_states();
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");

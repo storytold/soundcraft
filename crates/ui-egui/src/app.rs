@@ -117,6 +117,8 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            pending_open_kept: false,
+            drag_origin: None,
             last_rev: 0,
             last_gen_count: 0,
             fonts_ready: false,

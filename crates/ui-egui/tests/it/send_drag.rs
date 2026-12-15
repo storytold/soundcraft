@@ -123,3 +123,50 @@ fn the_send_menu_moves_and_copies_without_a_drag() {
     assert_eq!((send(&h, "Gtr", 2), send(&h, "Gtr", 1)), (a.clone(), a));
     assert_eq!(send(&h, "Vox", 0), None, "Move to empties the slot it came from");
 }
+
+/// The slot a drag picked a send up from holds something else by the drop (an Undo made
+/// mid-drag): nothing moves, and the drop says why.
+#[test]
+fn a_change_under_a_send_drag_moves_nothing() {
+    let mut h = mix();
+    let (from, to) = (slot(&h, 'A', "Vox"), slot(&h, 'C', "Gtr"));
+    h.hover_at(from.center());
+    h.step();
+    h.drag_at(from.center());
+    h.step();
+    for k in 1..=4 {
+        h.hover_at(from.center().lerp(to.center(), k as f32 / 4.0));
+        h.step();
+    }
+    let vox = h.state().engine.session().track_by_name("Vox").unwrap().id;
+    if let Some(x) = h.state_mut().engine.session_mut().track_mut(vox).and_then(|t| t.mixer.sends[0].as_mut()) {
+        x.level_db = 0.0;
+    }
+    h.drop_at(to.center());
+    h.run_steps(2);
+    assert_eq!(send(&h, "Gtr", 2), None, "nothing moves");
+    assert!(send(&h, "Vox", 0).is_some());
+    assert_eq!(h.get_by_label_contains("changed during the drag").accesskit_node().role(), egui::accesskit::Role::Alert);
+}
+
+/// A move refused from the menu onto a send the Mix window hides (F to J) still says why, under
+/// the send whose menu it is.
+#[test]
+fn a_menu_move_refused_onto_a_hidden_send_says_why() {
+    let mut h = mix();
+    assert!(h.query_by_label_contains("Send F for Verb").is_none(), "F to J are hidden");
+    let source = slot(&h, 'A', "Vox");
+    h.get_by_label("Verb, Send A level for Vox").click_secondary();
+    h.run_steps(3);
+    let menu = h.get_by_label("Move to").rect();
+    h.get_by_label("Move to").hover();
+    h.run_steps(3);
+    h.query_all_by_label("Verb").find(|n| n.rect().left() >= menu.right() - 1.0).expect("Verb in the menu").hover();
+    h.run_steps(3);
+    h.query_all_by_label("Send F").find(|n| n.rect().left() >= menu.right() - 1.0).expect("the slot in the menu").click();
+    h.run_steps(3);
+    assert_eq!(send(&h, "Verb", 5), None, "nothing moves");
+    let notice = h.get_by_label_contains("back into itself");
+    assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
+    assert!(notice.rect().top() >= source.bottom(), "the reason shows under the send whose menu it is");
+}

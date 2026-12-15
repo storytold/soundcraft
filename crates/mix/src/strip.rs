@@ -198,6 +198,8 @@ pub(crate) struct SlotCtx<'a> {
     /// The engine renders offline: plugins it creates are told so.
     pub(crate) offline: bool,
     pub(crate) adopt: &'a mut HashMap<(TrackId, usize), PreparedInstance>,
+    /// Slots whose new instance the host could not make (see [`crate::MixEngine::unload`]).
+    pub(crate) unload: &'a [(TrackId, usize)],
     pub(crate) retired: &'a mut Vec<Box<dyn Plugin>>,
 }
 
@@ -211,8 +213,9 @@ impl SlotCtx<'_> {
     /// True when the host handed over an instance for this slot. It replaces whatever the slot
     /// holds, even an instance of the same plugin: the host made it because it no longer tracks
     /// the old one (it was removed and re-added between two renders), and drives its editor.
+    /// A slot the host could not make a new instance for counts too: it is emptied.
     pub(crate) fn waiting(&self, t: TrackId, idx: usize) -> bool {
-        self.external && self.adopt.contains_key(&(t, idx))
+        self.external && (self.adopt.contains_key(&(t, idx)) || self.unload.contains(&(t, idx)))
     }
 
     /// A new instance for `ins` on track `t`, slot `idx`, prepared for `ch` channels.

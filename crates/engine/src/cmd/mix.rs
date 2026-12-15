@@ -499,6 +499,24 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"set": n}))
 }
 
+/// The used insert slots `mix.insert_transfer` (its source) or `mix.insert_move` (both slots) would
+/// take plugins from (see [`Engine::plugin_slots_moved`]).
+pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    let slots = match id {
+        "mix.insert_transfer" => track_slot(e, p, id, INSERT_SLOTS).map(|ts| vec![ts]).unwrap_or_default(),
+        "mix.insert_move" => {
+            match (tracks_required(e, id, p).ok().and_then(|t| t.first().copied()), slot_of(p, "from", INSERT_SLOTS), slot_of(p, "to", INSERT_SLOTS))
+            {
+                (Some(t), Some(from), Some(to)) if from != to => vec![(t, from), (t, to)],
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    let used = |&(t, k): &(TrackId, usize)| e.session().track(t).is_some_and(|tr| tr.mixer.inserts.get(k).is_some_and(Option::is_some));
+    slots.into_iter().filter(used).collect()
+}
+
 fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "mix.insert_move", p)?.first().copied().ok_or_else(|| bad("mix.insert_move", "no track"))?;
     let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`from` slot"))?;

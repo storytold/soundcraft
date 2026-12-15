@@ -560,6 +560,13 @@ pub struct SoundApp {
     last_rendered_tick: Option<web_time::Instant>,
     /// An insert just picked from its menu, opened once the audio engine has its instance.
     pub(crate) pending_open: Option<(TrackId, usize)>,
+    /// `pending_open` opens in a window of its own, not the reusable one: a moved plugin whose
+    /// window was kept.
+    pub(crate) pending_open_kept: bool,
+    /// The document epoch, and what the source held, when the current insert, send or
+    /// instrument drag started: a drop after either changed (another session opened, an Undo
+    /// mid-drag) moves nothing.
+    pub(crate) drag_origin: Option<(u64, String)>,
     last_rev: u64,
     /// `Engine::state_generation_count` as of the last session handed to the player.
     last_gen_count: u64,
