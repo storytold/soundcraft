@@ -3022,7 +3022,7 @@ fn bodies_in_row(h: &Harness<SoundApp>, i: usize, x0: f32) -> Vec<(Rect, Color32
 /// Where the current clip drag will leave `clip`: its track and start.
 fn move_landing(h: &Harness<SoundApp>, clip: ClipId) -> (TrackId, Samples) {
     let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
-    let (_, t, start) = super::drag::move_landings(&drag.plan, drag.delta).into_iter().find(|l| l.0 == clip).expect("the clip moves");
+    let (_, t, start) = super::drag::move_landings(&drag.plan, drag.delta, drag.copy).into_iter().find(|l| l.0 == clip).expect("the clip moves");
     (t, start)
 }
 
@@ -3252,4 +3252,108 @@ fn context_menu_delete_opens_the_delete_track_dialog() {
     assert_eq!(h.state().dialogs.open_name(), Some("delete_tracks"));
     assert!(h.state().engine.session().track(kick).is_some(), "the menu must not delete before the answer");
     assert_eq!(h.state().engine.session().tracks.len(), tracks);
+}
+
+/// The held clip drag's copy flag.
+fn drag_copies(h: &Harness<SoundApp>) -> bool {
+    let Some(Gesture::MoveClips(drag)) = &h.state().gesture else { panic!("not moving") };
+    drag.copy
+}
+
+/// Whether the drop outline of the held clip drag carries the copy plus.
+fn has_copy_badge(h: &Harness<SoundApp>) -> bool {
+    let badge = Tokens::current().accent_dark;
+    h.output().shapes.iter().any(|c| matches!(&c.shape, Shape::Rect(r) if r.fill == badge && r.rect.width() <= 16.5 && r.rect.height() <= 16.5))
+}
+
+/// The status bar's live region says `text`.
+fn announced(h: &Harness<SoundApp>, text: &str) -> bool {
+    h.query_by_role_and_label(Role::Status, text).is_some()
+}
+
+#[test]
+fn an_alt_drag_drops_copies_and_a_plain_drag_moves() {
+    for mode in ["slip", "grid", "shuffle"] {
+        for alt in [true, false] {
+            let (mut h, a, b) = move_harness(mode);
+            let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+            let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+            let to = pos2(from.x + 230.0, row(&h, 1).center().y);
+            if alt {
+                h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+            }
+            hold_drag(&mut h, from, to);
+            assert_eq!(drag_copies(&h), alt, "{mode}");
+            assert_eq!(has_copy_badge(&h), alt, "{mode}: the ghost shows a copy, by more than colour");
+            assert_eq!(h.output().platform_output.cursor_icon == egui::CursorIcon::Copy, alt, "{mode}: the copy pointer");
+            let (t, start) = move_landing(&h, a);
+            assert_ne!(t, TrackId(h.state().edit_layout.rows[0].0), "{mode}: dropped on the other track");
+            let steps = h.state().engine.undo_history().len();
+            h.drop_at(to);
+            h.step();
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.step();
+            let s = h.state().engine.session();
+            assert_eq!(h.state().engine.undo_history().len(), steps + 1, "{mode}: one undo step");
+            let landed: Vec<&Clip> = s.track(t).unwrap().clips().iter().filter(|c| c.start == start).collect();
+            assert_eq!(landed.len(), 1, "{mode}: a clip lands where the ghost was drawn");
+            assert_eq!((landed[0].source_offset(), landed[0].length), (old_a.source_offset(), old_a.length), "{mode}: the same audio");
+            if alt {
+                assert_eq!(s.find_clip(a).map(|(_, c)| c), Some(&old_a), "{mode}: the original stays");
+                assert_ne!(landed[0].id, a, "{mode}: the copy is a new clip");
+                assert_eq!(s.edit.selected_clips, vec![landed[0].id], "{mode}: the copy is selected");
+                assert!(announced(&h, "Copied 1 clip"), "{mode}");
+            } else {
+                assert_eq!(landed[0].id, a, "{mode}: the clip itself moved");
+                assert!(announced(&h, "Moved 1 clip"), "{mode}");
+            }
+            assert!(s.find_clip(b).is_some(), "{mode}");
+        }
+    }
+}
+
+#[test]
+fn alt_pressed_or_released_mid_drag_switches_between_copy_and_move() {
+    let (mut h, a, _) = move_harness("slip");
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    let to = from + vec2(150.0, 0.0);
+    hold_drag(&mut h, from, to);
+    assert!(!drag_copies(&h) && !has_copy_badge(&h));
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.hover_at(to);
+    h.step();
+    assert!(drag_copies(&h) && has_copy_badge(&h), "pressing Alt turns the drag into a copy");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.hover_at(to);
+    h.step();
+    assert!(!drag_copies(&h) && !has_copy_badge(&h), "releasing it turns it back into a move");
+    let (_, start) = move_landing(&h, a);
+    let clips = h.state().engine.session().tracks[0].clips().len();
+    h.drop_at(to);
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!((s.tracks[0].clips().len(), s.find_clip(a).unwrap().1.start), (clips, start), "what Alt is at the release decides: a move");
+}
+
+#[test]
+fn an_alt_drag_in_spot_mode_asks_where_and_then_copies() {
+    let (mut h, a, _) = move_harness("spot");
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    // Past the clip's end, so the copy does not overwrite part of it.
+    let to = from + vec2(260.0, 0.0);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, to);
+    h.drop_at(to);
+    h.step();
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    let Some(crate::dialogs::Dialog::Spot(spot)) = &h.state().dialogs.open else { panic!("the Spot dialog opens") };
+    let (id, p) = spot.command(h.state().engine.session()).expect("the dropped position differs");
+    assert_eq!((id.as_str(), &p["copy"]), ("edit.move_clips", &json!(true)), "OK copies");
+    h.state_mut().run(&id, p).unwrap();
+    let s = h.state().engine.session();
+    assert_eq!(s.find_clip(a).map(|(_, c)| c), Some(&old_a), "the original stays");
+    let copies = s.tracks[0].clips().iter().filter(|c| c.id != a && c.source_offset() == old_a.source_offset() && c.length == old_a.length).count();
+    assert_eq!(copies, 1, "and a copy of it lands where the dialog says");
 }

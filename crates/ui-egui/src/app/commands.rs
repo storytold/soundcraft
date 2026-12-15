@@ -1,6 +1,23 @@
 use super::{SoundApp, Value, bounce, menus};
 
 impl SoundApp {
+    /// Say on the status line, and through its live region, how many clips a move or copy
+    /// placed, so a drop away from focus is heard.
+    fn announce_clip_move(&mut self, v: &Value) {
+        let n = v["moved"].as_u64().unwrap_or(0);
+        if n == 0 {
+            return;
+        }
+        let copy = v["copy"] == true;
+        self.ui.status = match (copy, n) {
+            (true, 1) => crate::localized_format!("Copied 1 clip"),
+            (true, _) => crate::localized_format!("Copied {n} clips", n = n),
+            (false, 1) => crate::localized_format!("Moved 1 clip"),
+            (false, _) => crate::localized_format!("Moved {n} clips", n = n),
+        };
+        self.ui.announcement.clone_from(&self.ui.status);
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -47,6 +64,9 @@ impl SoundApp {
                 }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
+                }
+                if id == "edit.move_clips" {
+                    self.announce_clip_move(&v);
                 }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);

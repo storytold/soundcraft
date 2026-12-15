@@ -16,6 +16,9 @@ pub struct ClipDrag {
     from: TrackId,
     to: TrackId,
     pub(super) plan: Arc<DragPlan>,
+    /// Alt (Option) is held: the drop leaves the clips and lands copies. Read every frame, so
+    /// pressing or releasing it mid-drag switches, and what it is at the release decides.
+    pub(super) copy: bool,
 }
 
 impl ClipDrag {
@@ -24,7 +27,7 @@ impl ClipDrag {
         let clips = if selected { s.edit.selected_clips.clone() } else { vec![clip] };
         let group_companions = !selected;
         let plan = drag_plan(ctx, s, revision, &clips, group_companions, (from, from), grab_at);
-        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan }
+        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan, copy: false }
     }
 }
 
@@ -92,7 +95,8 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
                 drag.to = t2;
             }
             drag.plan = drag_plan(ctx, &s, app.engine.revision, &drag.clips, drag.group_companions, (drag.from, drag.to), drag.grab_at);
-            drag.delta = move_delta(&drag.plan, &s, drag.from, at - drag.grab_at, ctx.input(|i| i.modifiers.command));
+            drag.copy = ctx.input(|i| i.modifiers.alt);
+            drag.delta = move_delta(&drag.plan, &s, drag.from, at - drag.grab_at, ctx.input(|i| i.modifiers.command), drag.copy);
         }
         Some(Gesture::TrimStart { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, true, ctx.input(|i| i.modifiers.command)),
         Some(Gesture::TrimEnd { clip, to, .. }) => *to = trim_drag_snap(&s, *clip, at, false, ctx.input(|i| i.modifiers.command)),
@@ -188,7 +192,7 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn finish_drag(app: &mut SoundApp, s: &Session, tl: Rect, p: Option<Pos2>) {
     match app.gesture.take() {
-        Some(Gesture::MoveClips(drag)) => drop_clips(app, &drag.plan, drag.delta, drag.from, drag.to),
+        Some(Gesture::MoveClips(drag)) => drop_clips(app, &drag),
         Some(Gesture::Fade { clip, fade_in, to, .. }) => {
             let to = p.map_or(to, |p| sample_at(s, tl, p.x).max(0));
             if let Some(fade) = s.find_clip(clip).and_then(|(_, c)| fade_drag_preview(c, fade_in, to)) {
@@ -256,6 +260,8 @@ pub(super) fn trim_drag_snap(s: &Session, clip: ClipId, at: Samples, start: bool
 pub(super) struct DragPlan {
     pub(super) dest: Option<Vec<(TrackId, TrackId)>>,
     pub(super) groups: Vec<(TrackId, Samples, Vec<Samples>)>,
+    /// The Shuffle slots for a copy, which leaves the clips (and so their slots) in place.
+    copy_groups: Vec<(TrackId, Samples, Vec<Samples>)>,
     pub(super) moving: Vec<MovingClip>,
     clips: Vec<ClipId>,
     mode: EditMode,
@@ -333,12 +339,13 @@ fn drag_plan(
     let clips = horizontal_move_clips(s, clips, group_companions, from, to);
     let clips = clips.as_ref();
     let dest = if to == from { Some(Vec::new()) } else { ops::destinations(s, clips, from, to) };
-    let groups = match &dest {
+    let slots = |lifted: &[ClipId]| match &dest {
         Some(d) if s.edit.edit_mode == EditMode::Shuffle => {
-            ops::shuffle_groups(s, clips, d).into_iter().map(|(t, first)| (t, first, ops::shuffle_slots(s, t, clips))).collect()
+            ops::shuffle_groups(s, clips, d).into_iter().map(|(t, first)| (t, first, ops::shuffle_slots(s, t, lifted))).collect()
         }
         _ => Vec::new(),
     };
+    let (groups, copy_groups) = (slots(clips), slots(&[]));
     let ids: HashSet<ClipId> = clips.iter().copied().collect();
     let movable = |c: &&Clip| ids.contains(&c.id) && !ops::locked(c);
     let moving: Vec<_> = movable_clips(s, &ids).collect();
@@ -346,16 +353,23 @@ fn drag_plan(
     let mine: Vec<&Clip> = s.track(from).map(|t| t.clips().iter().filter(movable).collect()).unwrap_or_default();
     let grabbed = mine.iter().rev().find(|c| c.range().contains(grab_at)).or_else(|| mine.iter().min_by_key(|c| c.start)).map(|c| (*c).clone());
     let floor = (s.edit.edit_mode != EditMode::Shuffle).then(|| moving.iter().map(|clip| clip.start).min()).flatten();
-    let plan = Arc::new(DragPlan { dest, groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, floor, moving_ids, grabbed });
+    let plan = Arc::new(DragPlan { dest, groups, copy_groups, moving, clips: clips.to_vec(), mode: s.edit.edit_mode, floor, moving_ids, grabbed });
     ctx.data_mut(|d| d.insert_temp(id, (key, Arc::clone(&plan))));
     plan
 }
 
+impl DragPlan {
+    /// The Shuffle groups and slots a move, or a `copy`, lands on.
+    fn slots(&self, copy: bool) -> &[(TrackId, Samples, Vec<Samples>)] {
+        if copy { &self.copy_groups } else { &self.groups }
+    }
+}
+
 /// Where each moving clip of `plan` lands when dragged by `delta`: its id, the track it goes to
-/// and its new start, as `edit.move_clips` places it (in Shuffle, on the target track's nearest
-/// slot; elsewhere no further left than takes the earliest clip to zero). Empty when the clips
-/// cannot land on the target.
-pub(super) fn move_landings(plan: &DragPlan, delta: Samples) -> Vec<(ClipId, TrackId, Samples)> {
+/// and its new start, as `edit.move_clips` places it, or its copy with `copy` (in Shuffle, on the
+/// target track's nearest slot; elsewhere no further left than takes the earliest clip to zero).
+/// Empty when the clips cannot land on the target.
+pub(super) fn move_landings(plan: &DragPlan, delta: Samples, copy: bool) -> Vec<(ClipId, TrackId, Samples)> {
     let Some(dest) = &plan.dest else { return Vec::new() };
     // No move on the same track is no edit at all: the drop runs nothing, even in Shuffle where
     // a clip off a slot would otherwise be drawn on the nearest one.
@@ -368,7 +382,7 @@ pub(super) fn move_landings(plan: &DragPlan, delta: Samples) -> Vec<(ClipId, Tra
         .map(|clip| {
             let (id, start) = (clip.id, clip.start);
             let d = ops::lands(dest, clip.track);
-            let start = plan.groups.iter().find(|g| g.0 == d).map_or(start.saturating_add(delta), |(_, first, slots)| {
+            let start = plan.slots(copy).iter().find(|g| g.0 == d).map_or(start.saturating_add(delta), |(_, first, slots)| {
                 ops::nearest_slot(slots, first.saturating_add(delta)).saturating_add(start - first)
             });
             (id, d, start)
@@ -383,7 +397,7 @@ pub(super) fn move_lane_preview(app: &SoundApp, s: &Session, track: TrackId, vie
     let Some(Gesture::MoveClips(drag)) = &app.gesture else { return Vec::new() };
     let plan = &drag.plan;
     let mut out = Vec::new();
-    for (clip, (_, d, start)) in plan.moving.iter().zip(move_landings(plan, drag.delta)) {
+    for (clip, (_, d, start)) in plan.moving.iter().zip(move_landings(plan, drag.delta, drag.copy)) {
         let (id, from, len) = (clip.id, clip.track, clip.length);
         if d != track || !Range::new(start, start.saturating_add(len)).overlaps(&view) {
             continue;
@@ -398,10 +412,10 @@ pub(super) fn move_lane_preview(app: &SoundApp, s: &Session, track: TrackId, vie
     out
 }
 
-/// How far a Grabber drag by `raw` from track `from` takes the clips in the current Edit mode.
-/// Shuffle lands the earliest clip bound for the target track on a slot there, as
-/// `edit.move_clips` does; Grid snaps the grabbed clip.
-fn move_delta(plan: &DragPlan, s: &Session, from: TrackId, raw: Samples, flip: bool) -> Samples {
+/// How far a Grabber drag by `raw` from track `from` takes the clips, or their copies with
+/// `copy`, in the current Edit mode. Shuffle lands the earliest clip bound for the target track
+/// on a slot there, as `edit.move_clips` does; Grid snaps the grabbed clip.
+fn move_delta(plan: &DragPlan, s: &Session, from: TrackId, raw: Samples, flip: bool, copy: bool) -> Samples {
     let track_changed = plan.dest.as_ref().is_some_and(|dest| ops::lands(dest, from) != from);
     if raw == 0 && !track_changed {
         return 0;
@@ -409,7 +423,7 @@ fn move_delta(plan: &DragPlan, s: &Session, from: TrackId, raw: Samples, flip: b
     let mode = s.edit.edit_mode;
     if mode == EditMode::Shuffle {
         let to = plan.dest.as_ref().map_or(from, |d| ops::lands(d, from));
-        plan.groups
+        plan.slots(copy)
             .iter()
             .find(|g| g.0 == to)
             .map_or(raw, |(_, first, slots)| ops::nearest_slot(slots, first.saturating_add(raw)).saturating_sub(*first))
@@ -430,7 +444,8 @@ fn grabbed_first(s: &Session, clips: &[ClipId], from: TrackId) -> Vec<ClipId> {
     v
 }
 
-fn drop_clips(app: &mut SoundApp, plan: &DragPlan, delta: Samples, from: TrackId, to: TrackId) {
+fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
+    let (plan, delta, from, to) = (&drag.plan, drag.delta, drag.from, drag.to);
     let s = app.engine.session();
     // Treat a structural change as a cancelled drag. The engine skips missing or locked
     // clips, so letting this command run on an invalid plan could move only part of it.
@@ -443,7 +458,7 @@ fn drop_clips(app: &mut SoundApp, plan: &DragPlan, delta: Samples, from: TrackId
     {
         return;
     }
-    let spot = Spot::clips(s, grabbed_first(s, &plan.clips, from), (to != from).then_some(to), delta);
+    let spot = Spot::clips(s, grabbed_first(s, &plan.clips, from), (to != from).then_some(to), delta).map(|spot| spot.copying(drag.copy));
     spot_or_run(app, spot);
 }
 

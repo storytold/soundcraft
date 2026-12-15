@@ -144,6 +144,10 @@ pub struct UiState {
     pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
+    /// A `status` the status bar's live region speaks: an edit done away from focus, such as
+    /// a clip drag's drop. Spoken only while the status still says it.
+    #[serde(skip)]
+    pub announcement: String,
     pub show_automation: bool,
     pub show_color_palette: bool,
     pub show_disk_usage: bool,
@@ -231,6 +235,7 @@ impl Default for UiState {
             output_window: None,
             audiosuite: None,
             status: String::new(),
+            announcement: String::new(),
             show_automation: false,
             show_color_palette: false,
             show_disk_usage: false,
