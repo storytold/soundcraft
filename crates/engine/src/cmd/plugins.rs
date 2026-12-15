@@ -431,7 +431,7 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     let (marks, readable) = &marks_for_call(e);
     let saved = e.plugin_marks.saved_as(*readable);
     let policy = e.plugin_marks.in_force();
-    let entries = plugin_catalog::entries_with(scan, |f| policy.format_on(f));
+    let entries = plugin_catalog::entries_with(scan, every, |f| policy.format_on(f));
     if scan {
         // What a scan found shows in open windows too.
         e.plugin_marks.touch();

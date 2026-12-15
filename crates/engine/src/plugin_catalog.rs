@@ -102,12 +102,13 @@ pub struct PluginEntry {
 /// come from the hosts' last scan; with `scan` each host reads its folders as they are now for new and changed files
 /// (the first scan loads every plugin binary, so it can take a while).
 pub fn entries(scan: bool) -> Vec<PluginEntry> {
-    entries_with(scan, |_| true)
+    entries_with(scan, true, |_| true)
 }
 
 /// [`entries`], scanning only the formats `on` lets scan (a format switched off is never scanned; what an earlier
-/// scan found is still listed, for the caller to leave out).
-pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
+/// scan found is still listed, for the caller to leave out). Audio Units are listed while `on` lets them, or with
+/// `every` (a list of switched-off formats too) even when it doesn't.
+pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
     let scan_clap = scan && on(Format::Clap);
     let scan_vst3 = scan && on(Format::Vst3);
     let kind = |instrument: bool| if instrument { Kind::Instrument } else { Kind::Effect };
@@ -149,9 +150,9 @@ pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry>
         version: d.version,
         path: Some(d.path.display().to_string()),
     }));
-    // Listing Audio Units only reads the system's component list; no plugin code is loaded. Not read at all while the
-    // format is switched off.
-    let au = if on(Format::Au) { soundcraft_au_host::scan() } else { Vec::new() };
+    // Listing Audio Units only reads the system's component list; no plugin code is loaded. Not read while the format
+    // is switched off, unless the caller lists switched-off formats too.
+    let au = if every || on(Format::Au) { soundcraft_au_host::scan() } else { Vec::new() };
     out.extend(au.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
