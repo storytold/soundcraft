@@ -322,6 +322,8 @@ fn live_region(app: &SoundApp, ui: &mut Ui, header: Rect) {
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(egui::accesskit::Role::Label);
         node.set_label(words.as_str());
+        // Some platforms speak a label node's value, not its name.
+        node.set_value(words.as_str());
         node.set_live(egui::accesskit::Live::Polite);
     });
 }
@@ -814,11 +816,18 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
         let origin = ui.input(|i| i.pointer.press_origin()).or(resp.interact_pointer_pos());
         app.midi.erasing = origin.map(|last| EraseDrag { notes: Vec::new(), last });
     }
+    // A drag that ended while the editor wasn't drawn (hidden mid-drag, say) was never released here:
+    // drop it rather than keep its marks.
+    if app.midi.erasing.is_some() && !resp.dragged() && !resp.drag_stopped() {
+        app.midi.erasing = None;
+    }
     if let Some(drag) = &app.midi.erasing
         && drag.notes.iter().any(|(i, n)| g.sequence.notes.get(*i) != Some(n))
     {
         app.midi.erasing = None;
-        announce(app, crate::localization::text("The notes changed during the drag; nothing was erased").to_string());
+        let words = crate::localization::text("The notes changed during the drag; nothing was erased").to_string();
+        app.ui.status.clone_from(&words);
+        announce(app, words);
     }
     // The last stretch is taken on the frame the button comes up too.
     if (resp.dragged() || resp.drag_stopped())
