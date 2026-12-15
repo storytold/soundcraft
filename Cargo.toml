@@ -11,9 +11,9 @@ rust-version = "1.95"
 repository = "https://github.com/storytold/soundcraft"
 
 [workspace.dependencies]
-craft-score = { git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-xml = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
+craft-score = { git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-xml = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-mime = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
 # internal
 soundcraft-interchange = { path = "crates/interchange" }
 soundcraft-time = { path = "crates/time" }
@@ -61,40 +61,40 @@ cpal = { git = "https://github.com/storytold/cpal", rev = "46a1628163deed5c3304e
 midir = "=0.11.1"
 
 # Which file paths stored in a session may be opened.
-craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
+craft-docpath = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
 
 # Video containers and bitstreams, shared with the other craft apps.
-craft-media-catalog = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-media = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
+craft-media-catalog = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-media = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
 # H.264 and ProRes codecs shared with the other Craft apps.
-craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad", default-features = false, features = ["h264-decode", "prores", "mjpeg"] }
+craft-video = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6", default-features = false, features = ["h264-decode", "prores", "mjpeg"] }
 # Audio file formats, codecs and waveform overviews, shared with the other craft apps. It shares
 # types with craft-media, so both stay on one rev.
 # Standard MIDI Files and the note/controller model, shared with the other craft apps.
-craft-midi = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad", features = ["serde"] }
-craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad", features = ["decode", "lossless-encode", "peaks", "serde"] }
-craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
+craft-midi = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6", features = ["serde"] }
+craft-audio = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6", features = ["decode", "lossless-encode", "peaks", "serde"] }
+craft-time = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
 # AAF property-stream framing, shared with the other craft apps.
-craft-aaf = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-scraft-format = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
+craft-aaf = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-scraft-format = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
 # craft-update: app-specific pretend versions apply to startup and manual checks.
-craft-update = { version = "=0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad", features = ["ui"] }
-craft-mcp-server = { version = "=0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
+craft-update = { version = "=0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6", features = ["ui"] }
+craft-mcp-server = { version = "=0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-nightly = { git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
 # Agents in the open window through the ArtCraft Launcher's switch: the link host and the Agents
 # page (`craft-automation`), and the CLI's live client and agent settings (`craft-control`).
-craft-automation = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-control = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
+craft-automation = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-control = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
 
 # ui
-craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-behavior = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
+craft-ui = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-behavior = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
 # The framework runtime's host: the app's identity, its window services, its key overrides and the theme mode
 # the framework's components draw in (craft-libs).
-craft-host = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-keymap = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-theme = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
-craft-window = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad" }
+craft-host = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-keymap = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-theme = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
+craft-window = { version = "0.1.0", git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6" }
 egui = { version = "0.37" }
 # Resizable table columns (About ▸ Contributors / Models); no image loaders.
 egui_extras = { version = "0.37", default-features = false }

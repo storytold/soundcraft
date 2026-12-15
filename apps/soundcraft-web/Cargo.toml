@@ -18,7 +18,7 @@ soundcraft-engine = { workspace = true }
 craft-audio.workspace = true
 soundcraft-ui-egui.workspace = true
 # The page command API (storytold/craft-libs#413): window.soundcraft over the control channel.
-craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "f0fc6bd6d667d74562c6ccec81aaa45fc25543ad", version = "0.1.0" }
+craft-web-api = { git = "https://github.com/storytold/craft-libs", rev = "bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6", version = "0.1.0" }
 soundcraft-playback = { workspace = true }
 soundcraft-model = { workspace = true }
 egui = { workspace = true, features = ["default_fonts", "monochrome_emoji_fonts"] }
