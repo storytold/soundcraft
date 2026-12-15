@@ -50,8 +50,13 @@ impl Settings {
 
     /// Whether `path` is inside a Media Folder that is in use.
     pub(crate) fn holds(&self, path: &Path) -> bool {
-        self.enabled
-            && super::canonical_path(path).is_ok_and(|path| self.folders.iter().any(|f| super::canonical_path(f).is_ok_and(|f| path.starts_with(f))))
+        self.enabled && super::canonical_path(path).is_ok_and(|path| self.holds_resolved(&path))
+    }
+
+    /// [`Settings::holds`] for a path that is already real (links followed): it isn't checked
+    /// again as text, where a mapped drive's real path names its share.
+    fn holds_resolved(&self, resolved: &Path) -> bool {
+        self.enabled && self.folders.iter().any(|f| super::canonical_path(f).is_ok_and(|f| resolved.starts_with(f)))
     }
 }
 
@@ -134,10 +139,11 @@ impl Finder {
 
     fn check_opened(&self, path: &Path, file: &super::RegularFile) -> Result<()> {
         use same_file::Handle;
+        // `path` was checked as given; its real path (on a mapped drive, the share) as a real path.
         let resolved = super::canonical_path(path)?;
-        file_access::check_read(&resolved).map_err(error)?;
+        file_access::check_read_canonical(&resolved).map_err(error)?;
         let direct = self.import_root.as_deref().is_some_and(|root| resolved.parent() == Some(root));
-        if !direct && !self.settings.holds(&resolved) {
+        if !direct && !self.settings.holds_resolved(&resolved) {
             return Err(error(format!("{}: outside the selected folders", path.display())));
         }
         let opened = Handle::from_file(file.try_clone().map_err(error)?).map_err(error)?;

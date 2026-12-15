@@ -131,8 +131,8 @@ impl AutomationRoots {
     }
 
     /// Every path on this computer, read and written alike; on Windows a network, device or
-    /// non-disk verbatim path is refused from its text, before anything looks it up (looking it up
-    /// would contact that host). What a request on the person's own control channel (`--control`)
+    /// non-disk verbatim path, or a link whose text leads to one, is refused before anything looks
+    /// it up (looking it up would contact that host). What a request on the person's own control channel (`--control`)
     /// runs under: unconfined, but never reaching out to another computer.
     pub fn local() -> Arc<Self> {
         Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new(), local: true })
@@ -194,7 +194,16 @@ impl AutomationRoots {
     pub fn check(&self, path: impl AsRef<Path>, access: Access) -> Result<(), String> {
         let path = path.as_ref();
         if self.local {
-            return refuse_network_and_device(path);
+            refuse_network_and_device(path)?;
+            // A link whose text leads off this computer's disks is refused before it is followed,
+            // as `resolve` does for roots. Only Windows has such prefixes.
+            if cfg!(windows)
+                && let Ok(absolute) = std::path::absolute(path)
+                && let Some(why) = link_leads_to_refused_prefix(&absolute, &[])
+            {
+                return Err(format!("automation path rejected: {why}: {}", path.display()));
+            }
+            return Ok(());
         }
         let shown_path = path.display();
         let roots = match access {
@@ -705,6 +714,28 @@ mod tests {
             assert_eq!(local.check_canonical(real, access), Ok(()));
             assert_eq!(local.check_canonical(r"\\127.0.0.1\share\shot.png", access).is_err(), cfg!(windows));
         }
+    }
+
+    /// The local scope refuses a link whose text leads to another computer before following it.
+    /// `127.0.0.1` is this computer: the test reaches no other host even where the check is missing.
+    #[cfg(windows)]
+    #[test]
+    fn the_local_scope_refuses_a_link_to_another_computer() {
+        let (base, _) = folders("local-link");
+        let alias = base.join("in/alias");
+        if std::os::windows::fs::symlink_dir(r"\\127.0.0.1\no-such-share", &alias).is_err() {
+            eprintln!("skipped: symbolic links can't be made here");
+            let _ = std::fs::remove_dir_all(base);
+            return;
+        }
+        let local = AutomationRoots::local();
+        for access in [Access::Read, Access::Write] {
+            let e = local.check(s(alias.join("x.scraft")), access).unwrap_err();
+            assert!(e.contains("UNC paths are refused"), "{e}");
+            assert_eq!(local.check(s(base.join("in/a.scraft")), access), Ok(()));
+        }
+        let _ = std::fs::remove_dir(&alias);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// A settings folder that is off this computer's disks and on no write root's share leaves the write roots as
