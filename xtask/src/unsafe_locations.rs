@@ -5,6 +5,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::{cargo_bin, root};
 use serde_json::Value;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
@@ -77,7 +78,7 @@ fn attribute_changes_unsafe_lint(attr: &Attribute) -> bool {
 }
 
 fn allowed_item_location(file: &str, item: &ItemLocation, direct: bool) -> bool {
-    let in_ffi_file = ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs", "crates/au-host/src/ffi.rs"].iter().any(|root| file == *root);
+    let in_ffi_file = ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs", "crates/au-host/src/ffi.rs"].contains(&file);
     let in_clap_or_vst3_ffi_tree = ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs"]
         .iter()
         .any(|root| file == *root || root.strip_suffix(".rs").is_some_and(|dir| file.starts_with(&format!("{dir}/"))));
@@ -264,11 +265,11 @@ fn check_workspace() -> Result<(), String> {
     for package in packages {
         let manifest_path = PathBuf::from(package["manifest_path"].as_str().ok_or("package omitted manifest_path")?);
         let canonical_manifest = manifest_path.canonicalize().map_err(|e| format!("{}: {e}", manifest_path.display()))?;
-        package_manifests.insert(canonical_manifest);
-        let manifest_rel = relative(&root, &manifest_path)?;
-        let text = fs::read_to_string(&manifest_path).map_err(|e| format!("{}: {e}", manifest_path.display()))?;
+        let manifest_rel = relative(&root, &canonical_manifest)?;
+        let text = fs::read_to_string(&canonical_manifest).map_err(|e| format!("{}: {e}", canonical_manifest.display()))?;
         check_package_manifest(&manifest_rel, &text, &mut problems)?;
-        source_roots.push(manifest_path.parent().ok_or("manifest has no parent")?.to_path_buf());
+        source_roots.push(canonical_manifest.parent().ok_or("manifest has no parent")?.to_path_buf());
+        package_manifests.insert(canonical_manifest);
     }
     for (path, _) in ALLOWED_CRATE_OVERRIDES {
         if !package_manifests.contains(&root.join(path).canonicalize().map_err(|e| format!("{path}: {e}"))?) {
@@ -297,6 +298,7 @@ pub fn check() -> Result<(), String> {
     check_workspace()
 }
 
+#[cfg(test)]
 fn check_source(path: &str, source: &str) -> Vec<String> {
     let Ok(parsed) = syn::parse_file(source) else { return vec![format!("{path}: invalid Rust source")] };
     let mut visitor =
