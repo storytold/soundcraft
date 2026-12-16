@@ -270,6 +270,9 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
     let tr = e.session().track(first).ok_or_else(|| bad("track.save_preset", "no track"))?;
     // A sampler's sample is a source of this session: the preset keeps its name and a fingerprint of
     // its audio, which another session (or this one, after a save renames the file) can look up.
+    // The audio the session plays was resampled to its rate, so the preset also keeps a fingerprint
+    // of the sample's file as decoded at the file's own rate, which a session at another rate finds
+    // in the same file.
     // A sample whose audio this session couldn't read (its file missing when the session opened)
     // has no fingerprint: the preset keeps its name, and the result says the save is incomplete.
     let s = e.session();
@@ -281,7 +284,11 @@ fn save_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             match s.pool.get(id) {
                 Some(audio) => {
                     let b = &audio.buffer;
-                    json!({"name": name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)})
+                    let mut v = json!({"name": name, "frames": b.frames(), "channels": b.channels.len(), "audio": audio_fingerprint(&b.channels, b.sample_rate)});
+                    if let Some((file, frames, rate)) = file_fingerprint(e, id) {
+                        v["file"] = json!({"audio": file, "frames": frames, "sample_rate": rate});
+                    }
+                    v
                 }
                 None => {
                     incomplete.push(name.clone().unwrap_or_else(|| "sample".to_string()));
@@ -346,6 +353,16 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
             (Some(want), Some(frames), Some(channels)) => find_audio(e.session(), want, frames, channels),
             _ => None,
         };
+        // Not the same samples at this session's rate: the same file, decoded at its own rate.
+        if ins.sample.is_none() {
+            let file = saved.and_then(|x| x.get("file"));
+            let want = file.and_then(|x| x.get("audio")).and_then(Value::as_str);
+            let frames = file.and_then(|x| x.get("frames")).and_then(Value::as_u64);
+            let rate = file.and_then(|x| x.get("sample_rate")).and_then(Value::as_u64).and_then(|r| u32::try_from(r).ok());
+            if let (Some(want), Some(frames), Some(rate), Some(channels)) = (want, frames, rate, size("channels")) {
+                ins.sample = find_file_audio(e, want, frames, rate, channels);
+            }
+        }
         if ins.sample.is_none() {
             let name = v.get("sample").and_then(|x| x.get("name")).and_then(Value::as_str);
             missing.push(name.unwrap_or("sample").to_string());
@@ -407,6 +424,62 @@ fn find_audio(s: &soundcraft_model::Session, want: &str, frames: usize, channels
         .filter_map(|x| Some((x.id, s.pool.get(x.id)?)))
         .filter(|(_, a)| a.buffer.frames() == frames && a.buffer.channels.len() == channels)
         .find(|(_, a)| audio_fingerprint(&a.buffer.channels, a.buffer.sample_rate) == want)
+        .map(|(id, _)| id)
+}
+
+/// A fingerprint of the audio in source `id`'s file, decoded at the file's own rate and not
+/// resampled, so the same file gives the same one in a session at any rate; with that audio's
+/// length in frames and its rate. None where the file can't be read or decoded, or no longer holds
+/// the audio the session plays from it: the file may have been edited outside SoundCraft since the
+/// session loaded it, so it counts only while it still decodes, at the session's rate, to exactly
+/// the samples in the pool.
+fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
+    let s = e.session();
+    let src = s.sources.iter().find(|x| x.id == id)?;
+    let audio = s.pool.get(id)?;
+    let path = match e.path.as_deref() {
+        Some(session) => crate::io::stored_path(&src.path, std::path::Path::new(session)).ok()?,
+        None => Some(std::path::PathBuf::from(&src.path)).filter(|p| p.is_absolute())?,
+    };
+    let bytes = crate::io::read_file(&path).ok()?;
+    let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
+    let (_, buf) = craft_audio::decode(&bytes, ext.as_deref()).ok()?;
+    let frames = buf.frames() as u64;
+    let (played, at) = (&audio.buffer.channels, s.sample_rate.hz());
+    if buf.channels.len() != played.len() || !same_length(frames, buf.sample_rate, audio.buffer.frames() as u64, at) {
+        return None;
+    }
+    // Converted to the session's rate the way loading it was (`io::at_rate`, `io::add_source`).
+    let still = if buf.sample_rate != at && buf.sample_rate > 0 {
+        same_samples(&soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, at), played)
+    } else {
+        same_samples(&buf.channels, played)
+    };
+    still.then(|| (audio_fingerprint(&buf.channels, buf.sample_rate), frames, buf.sample_rate))
+}
+
+/// Whether `a` and `b` hold the same samples, bit for bit.
+fn same_samples(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()))
+}
+
+/// Whether `frames` at `rate` last as long as `at` frames at `at_rate`, to within the two frames
+/// resampling may add or drop.
+fn same_length(frames: u64, rate: u32, at: u64, at_rate: u32) -> bool {
+    rate > 0 && (u128::from(frames) * u128::from(at_rate)).abs_diff(u128::from(at) * u128::from(rate)) <= 2 * u128::from(rate)
+}
+
+/// The source in `e`'s session whose file holds audio with fingerprint `want` at its own rate
+/// ([`file_fingerprint`]). Only sources as long as that audio and with its channel count have their
+/// file read.
+fn find_file_audio(e: &Engine, want: &str, frames: u64, rate: u32, channels: usize) -> Option<soundcraft_model::SourceId> {
+    let s = e.session();
+    let at_rate = s.sample_rate.hz();
+    s.sources
+        .iter()
+        .filter_map(|x| Some((x.id, s.pool.get(x.id)?)))
+        .filter(|(_, a)| a.buffer.channels.len() == channels && same_length(frames, rate, a.buffer.frames() as u64, at_rate))
+        .find(|(id, _)| file_fingerprint(e, *id).is_some_and(|(got, ..)| got == want))
         .map(|(id, _)| id)
 }
 
