@@ -249,3 +249,52 @@ fn in_a_narrow_editor_the_toolbar_stays_clear_of_the_tool_palette() {
     let after = h.state().engine.session();
     assert_eq!(serde_json::to_value(&before.tracks).unwrap(), serde_json::to_value(&after.tracks).unwrap(), "and runs no toolbar action on the clip");
 }
+
+#[test]
+fn at_its_narrowest_the_editor_keeps_every_toolbar_button_whole_and_clickable() {
+    // The editor at the narrowest the dock lets it be (420 px wide), drawn on its own.
+    const WIDTH: f32 = 420.0;
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 96000})).unwrap()["clip"].as_u64().unwrap();
+    // Off the grid, with a gap and a middling velocity, so each toolbar operation changes the notes.
+    for (start, length) in [(37, 200), (1000, 100)] {
+        app.run("midi.note_add", json!({"clip": clip, "pitch": 60, "start_ticks": start, "length_ticks": length, "velocity": 64})).unwrap();
+    }
+    app.run("edit.select", json!({"clips": [clip]})).unwrap();
+    let setup = |ctx: &egui::Context| {
+        soundcraft_ui_egui::framework::install_headless(ctx);
+        soundcraft_ui_egui::fonts::install(ctx, false);
+    };
+    let mut h = Harness::builder().with_context_setup(setup).with_size(vec2(WIDTH, 320.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let editor = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 320.0));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(editor), |ui| soundcraft_ui_egui::panels::midi_editor::show(app, ui));
+        },
+        app,
+    );
+    h.run_steps(4);
+    let palette_end = h.get_by_role_and_label(Role::RadioButton, "Erase").rect().max.x;
+    let editor = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 320.0));
+    for name in ["Legato", "Vel −10", "Vel +10", "Quantize"] {
+        let r = h.get_by_role_and_label(Role::Button, name).rect();
+        assert!(editor.contains_rect(r), "{name} lies inside the editor: {r:?}");
+        let beside_palette = r.min.y < h.get_by_role_and_label(Role::RadioButton, "Erase").rect().max.y;
+        assert!(!beside_palette || r.min.x > palette_end, "{name} doesn't overlap the tool palette: {r:?}");
+        let before = app_notes(h.state(), clip);
+        let at = r.center();
+        h.event(Event::PointerMoved(at));
+        h.run_steps(1);
+        h.event(button(at, true));
+        h.run_steps(1);
+        h.event(button(at, false));
+        h.run_steps(2);
+        assert_ne!(app_notes(h.state(), clip), before, "a click on {name} runs it");
+    }
+}
+
+fn app_notes(app: &SoundApp, clip: u64) -> serde_json::Value {
+    match app.engine.session().find_clip(ClipId(clip)).map(|(_, c)| &c.content) {
+        Some(ClipContent::Midi { sequence }) => serde_json::to_value(&sequence.notes).unwrap(),
+        _ => panic!("MIDI clip required"),
+    }
+}

@@ -288,7 +288,27 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
     let grid_ticks = grid_ticks_of(app);
-    let toolbar_left = midi_toolbar(app, ui, header, info_x, cid, grid_ticks);
+    // The toolbar sits at the right end of the header. When it would not fit between the tool
+    // palette and the right edge (a narrow editor), it moves to a row of its own below the header,
+    // so every button stays whole and clickable. Its width is the one measured last frame.
+    let width_id = ui.scope_id().with("midi_toolbar_width");
+    let needed = ui.data(|d| d.get_temp::<f32>(width_id)).unwrap_or(0.0);
+    let own_row = toolbar_needs_own_row(header, info_x, needed);
+    let (bar_row, bar_left) = if own_row {
+        let row = Rect::from_min_size(pos2(full.min.x, header.max.y), vec2(full.width(), header.height()));
+        ui.painter().rect_filled(row, 0.0, t.panel_bg2);
+        (row, row.min.x + 6.0)
+    } else {
+        (header, info_x)
+    };
+    let (toolbar_left, width) = midi_toolbar(app, ui, bar_row, bar_left, cid, grid_ticks);
+    if width != needed {
+        ui.data_mut(|d| d.insert_temp(width_id, width));
+        if toolbar_needs_own_row(header, info_x, width) != own_row {
+            ui.ctx().request_discard("the MIDI Editor's toolbar changed rows");
+        }
+    }
+    let hint_end = if own_row { header.max.x } else { toolbar_left };
     let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
     let hint = match MidiEditorTool::current(app.engine.session()) {
         MidiEditorTool::Erase => crate::localized_format!(
@@ -311,13 +331,13 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         ),
     };
     // The hint stops short of the toolbar rather than running under it in a narrow editor.
-    let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(toolbar_left - 8.0, header.max.y));
+    let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(hint_end - 8.0, header.max.y));
     ui.painter().with_clip_rect(hint_room).text(pos2(info_x, header.center().y), Align2::LEFT_CENTER, hint, regular(11.0), t.text_dim);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
+    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, bar_row.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
     // Vertical range: centre on the notes the first time.
@@ -514,12 +534,18 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations. Returns its left edge.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, cid: ClipId, grid_ticks: i64) -> f32 {
-    // Header toolbar: whole-clip MIDI operations. It never reaches left of `min_left`, the tool
-    // palette's end: in a narrow editor its left end is cut off there, so a click on the palette
-    // can't land on a toolbar button.
-    let bar = Rect::from_min_max(pos2((header.max.x - 330.0).max(min_left), header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
+/// Whether a toolbar `width` wide leaves the header for a row of its own: it does when it would
+/// reach left of `info_x`, where the tool palette ends.
+fn toolbar_needs_own_row(header: Rect, info_x: f32, width: f32) -> bool {
+    header.max.x - 6.0 - width < info_x
+}
+
+/// The toolbar: whole-clip MIDI operations, right-aligned in `row`. Returns its left edge and the
+/// width its buttons need.
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, cid: ClipId, grid_ticks: i64) -> (f32, f32) {
+    // It is clipped at `min_left` (the tool palette's end when it shares the header), so a click on
+    // the palette can't land on a toolbar button even in the frame before it moves to its own row.
+    let bar = Rect::from_min_max(pos2(min_left, row.min.y + 1.0), pos2(row.max.x - 6.0, row.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
     tb.set_clip_rect(bar.intersect(ui.clip_rect()));
     tb.spacing_mut().item_spacing.x = 4.0;
@@ -540,7 +566,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, ci
         p["clips"] = json!([cid.0]);
         let _ = app.run(id, p);
     }
-    tb.min_rect().min.x.max(bar.min.x)
+    (tb.min_rect().min.x.max(bar.min.x), tb.min_rect().width())
 }
 
 /// Background rows, piano keys and the grid.
