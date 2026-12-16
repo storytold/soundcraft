@@ -143,3 +143,37 @@ fn a_model_outside_the_automation_read_roots_is_not_read() {
     let folder = models::model_dir(&models_dir, models::find(models::DEFAULT_MODEL).unwrap());
     assert!(err.contains(&folder.display().to_string()), "refused for the model's files: {err}");
 }
+
+/// Says "sound" when the audio it is given has any, "silence" when it has none.
+struct HearsSound;
+
+impl Transcriber for HearsSound {
+    fn id(&self) -> String {
+        "hears-sound".into()
+    }
+    fn transcribe(&self, audio: &[f32], _: &Options, _: craft_asr::transcribe::ProgressFn) -> std::result::Result<Transcript, asr::SpeechError> {
+        let text = if audio.iter().any(|x| x.abs() > 1e-4) { "sound" } else { "silence" };
+        let word = Word { text: text.into(), start: seconds_tick(0.1), end: seconds_tick(0.2), speaker: None, confidence: 1.0 };
+        Ok(Transcript { language: "en".into(), source: String::new(), speakers: Vec::new(), words: vec![word] })
+    }
+}
+
+#[test]
+fn a_clip_is_heard_without_another_that_overlaps_it() {
+    let (mut e, _) = engine_with_clip(0);
+    let s = e.session_mut();
+    let n = 2 * RATE as usize;
+    s.pool.insert(SourceId(8), Arc::new(SourceAudio::new(AudioBuffer { sample_rate: RATE, channels: vec![vec![0.0; n]] })));
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Overlap"));
+    let quiet = s.new_clip_id();
+    crate::edit::place_clip(s, t, Clip::audio(quiet, "quiet", SourceId(8), 0, 0, n as i64));
+    // a loud clip over the middle of it, as clip-group import can leave on one track
+    let loud = s.new_clip_id();
+    let over = Clip::audio(loud, "loud", SourceId(7), 0, RATE as i64 / 2, RATE as i64);
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips.push(over);
+    e.transcriber = Some(Arc::new(HearsSound));
+    let heard = words(&e.execute("transcript.clips", &json!({"clip": quiet.0})).unwrap());
+    assert_eq!(heard.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["silence"], "the overlapping clip was heard as part of this one");
+    let heard = words(&e.execute("transcript.clips", &json!({"clip": loud.0})).unwrap());
+    assert_eq!(heard.iter().map(|w| w.0.as_str()).collect::<Vec<_>>(), ["sound"]);
+}
