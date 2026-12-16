@@ -6,7 +6,7 @@
 //! host callbacks read are leaked `Box`es freed only after the unit is disposed, and output buffers
 //! are re-pointed before each render.
 
-use crate::channel_layout::{self, AudioChannelLayout, BusLayout, TAG_LAYOUT_SIZE};
+use crate::channel_layout::{self, AudioChannelLayout, BusLayout, Cleared, TAG_LAYOUT_SIZE};
 use soundcraft_dsp::Transport;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -654,7 +654,7 @@ impl Instance {
             }
             // A layout from an earlier try or configure would not match a wider format.
             let cleared_o = self.clear_channel_layout(SCOPE_OUTPUT);
-            let cleared_i = if self.has_input { self.clear_channel_layout(SCOPE_INPUT) } else { Ok(()) };
+            let cleared_i = if self.has_input { self.clear_channel_layout(SCOPE_INPUT) } else { Cleared::NotTaken };
             let o = self.format(SCOPE_OUTPUT, sample_rate, ch);
             let i = if self.has_input { self.format(SCOPE_INPUT, sample_rate, ch) } else { 0 };
             if o != 0 || i != 0 {
@@ -692,12 +692,10 @@ impl Instance {
         Ok(ch)
     }
 
-    /// `kAudioUnitErr_PropertyNotWritable`: the unit's layout is its own and can't be changed.
-    const ERR_PROPERTY_NOT_WRITABLE: OSStatus = -10865;
-
     /// Tells the unit what the `channels` channels of a bus are (mono, stereo), so it doesn't
-    /// have to guess (some show the layout in their view). True when the unit took it. Units
-    /// that take no layout refuse it, which is fine; other refusals are only logged.
+    /// have to guess (some show the layout in their view). True when the unit took it; false
+    /// when it refused it or SoundCraft has no layout for that many channels. Units that take no
+    /// layout refuse it, which is fine; other refusals are only logged.
     fn set_channel_layout(&self, scope: u32, channels: usize) -> bool {
         let Some(tag) = channel_layout::tag_for(channels) else { return false };
         let layout = AudioChannelLayout::from_tag(tag);
@@ -717,42 +715,30 @@ impl Instance {
         st == 0
     }
 
-    /// Removes the bus's channel layout, so the unit goes back to assuming one from the channel
-    /// count. A null value of size 0 is how a property is cleared. `Err` is the unit refusing
-    /// (some buses refuse to clear a layout they require); a unit that takes no layout, or
-    /// whose layout is its own and read-only, has none of ours to clear.
-    fn clear_channel_layout(&self, scope: u32) -> Result<(), OSStatus> {
+    /// Asks the unit to remove the bus's channel layout, so it goes back to assuming one from
+    /// the channel count. A null value of size 0 is how a property is cleared. A unit with no
+    /// layout property says so; a read-only layout, or one the bus requires, is kept, which
+    /// [`Self::settle_channel_layout`] then checks against the format.
+    fn clear_channel_layout(&self, scope: u32) -> Cleared {
         // SAFETY: a null pointer with size 0 asks the unit to clear the property; it reads nothing.
         let st = unsafe { AudioUnitSetProperty(self.unit, PROP_AUDIO_CHANNEL_LAYOUT, scope, 0, ptr::null(), 0) };
         Self::log_layout_refusal("clear", scope, st);
-        match st {
-            0 | channel_layout::ERR_INVALID_PROPERTY | Self::ERR_PROPERTY_NOT_WRITABLE => Ok(()),
-            _ => Err(st),
-        }
+        Cleared::from_status(st)
     }
 
     /// Gives the bus the layout for `channels` channels, after the format, and makes sure no
-    /// layout that doesn't fit them is left: `cleared` is how clearing the bus went. When the
-    /// clear was refused and no layout of ours replaced the old one, the layout the unit now
-    /// reports must be absent or have `channels` channels; otherwise (or if it can't be read)
-    /// this returns the refusal, so the format isn't used under a stale layout.
-    fn settle_channel_layout(&self, scope: u32, channels: usize, cleared: Result<(), OSStatus>) -> Result<(), OSStatus> {
+    /// layout that doesn't fit them is left ([`channel_layout::settle`]): `cleared` is how
+    /// clearing the bus went. When the unit didn't take our layout, the one it reports now must
+    /// be absent or have `channels` channels, or the format isn't used.
+    fn settle_channel_layout(&self, scope: u32, channels: usize, cleared: Cleared) -> Result<(), OSStatus> {
         let set = self.set_channel_layout(scope, channels);
-        let Err(refused) = cleared else { return Ok(()) };
-        if set {
-            return Ok(());
-        }
-        match self.channel_layout(scope) {
-            Ok(BusLayout::NotTaken | BusLayout::Empty) => Ok(()),
-            Ok(BusLayout::Layout { channels: n, .. }) if n as usize == channels => Ok(()),
-            _ => Err(refused),
-        }
+        channel_layout::settle(channels, cleared, set, || self.channel_layout(scope))
     }
 
     /// Logs a channel layout the unit refused, unless it takes no layout at all or its layout
-    /// is read-only, which is fine: it then assumes one from the channel count.
+    /// is read-only, which is fine here: the layout left is checked before the format is used.
     fn log_layout_refusal(what: &str, scope: u32, st: OSStatus) {
-        if st != 0 && st != channel_layout::ERR_INVALID_PROPERTY && st != Self::ERR_PROPERTY_NOT_WRITABLE {
+        if st != 0 && st != channel_layout::ERR_INVALID_PROPERTY && st != channel_layout::ERR_PROPERTY_NOT_WRITABLE {
             log::debug!("au: channel layout {what} refused on scope {scope} ({st})");
         }
     }

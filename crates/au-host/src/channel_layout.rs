@@ -95,6 +95,55 @@ impl BusLayout {
     }
 }
 
+/// `kAudioUnitErr_PropertyNotWritable`: the unit's layout is its own and can't be changed.
+pub(crate) const ERR_PROPERTY_NOT_WRITABLE: i32 = -10865;
+/// `kAudioUnitErr_FormatNotSupported`, for a format the bus's remaining layout doesn't fit.
+const ERR_FORMAT_NOT_SUPPORTED: i32 = -10868;
+
+/// How asking the unit to clear a bus's channel layout went.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cleared {
+    /// The unit cleared it.
+    Cleared,
+    /// The unit has no layout property on the bus (`kAudioUnitErr_InvalidProperty`).
+    NotTaken,
+    /// The unit left its layout as it was: read-only (`kAudioUnitErr_PropertyNotWritable`), or
+    /// another refusal (some buses refuse to clear a layout they require). The status says which.
+    Kept(i32),
+}
+
+impl Cleared {
+    /// What the unit's answer to a clear (`AudioUnitSetProperty` with no value) means.
+    pub(crate) fn from_status(st: i32) -> Cleared {
+        match st {
+            0 => Cleared::Cleared,
+            ERR_INVALID_PROPERTY => Cleared::NotTaken,
+            st => Cleared::Kept(st),
+        }
+    }
+}
+
+/// Whether a bus may play a format of `channels` channels once it is set: `cleared` is how the
+/// clear before the format went and `set` whether the unit took the layout for `channels` after
+/// it. When it did, that layout is in place. Otherwise (refused, or none for that many channels)
+/// whatever layout the bus reports now (`read`) must be absent or have `channels` channels: a
+/// clear the unit accepted may still leave one (a unit can set its own for the new format), and
+/// a read-only one is never cleared. `Err` is a layout that doesn't fit, with the clear's refusal
+/// when there was one, or a read that failed, so the format isn't used under a stale layout.
+pub(crate) fn settle(channels: usize, cleared: Cleared, set: bool, read: impl FnOnce() -> Result<BusLayout, i32>) -> Result<(), i32> {
+    if set {
+        return Ok(());
+    }
+    match read()? {
+        BusLayout::NotTaken | BusLayout::Empty => Ok(()),
+        BusLayout::Layout { channels: n, .. } if n as usize == channels => Ok(()),
+        BusLayout::Layout { .. } => Err(match cleared {
+            Cleared::Kept(st) => st,
+            Cleared::Cleared | Cleared::NotTaken => ERR_FORMAT_NOT_SUPPORTED,
+        }),
+    }
+}
+
 /// The layout tag for a bus of `channels` channels, when SoundCraft knows what they are: mono
 /// and stereo. Wider buses get none, since the strip's speaker arrangement isn't known here.
 pub(crate) fn tag_for(channels: usize) -> Option<u32> {
@@ -134,6 +183,26 @@ mod tests {
         assert_eq!(channels(TAG_STEREO, 0, 0), 2);
         assert_eq!(channels(TAG_USE_DESCRIPTIONS, 0, 4), 4, "by its descriptions");
         assert_eq!(channels(TAG_USE_BITMAP, 0b1011, 0), 3, "by its bitmap");
+    }
+
+    /// A wider format is accepted only once the layout left on the bus fits it: a read-only
+    /// stereo layout, or a stereo one the unit still reports after a clear it accepted, refuses
+    /// four channels; an absent or fitting layout, or one of ours just set, is fine.
+    #[test]
+    fn a_format_is_kept_only_under_a_layout_that_fits_it() {
+        let stereo = || Ok(BusLayout::Layout { tag: TAG_STEREO, channels: 2 });
+        let read_only = Cleared::from_status(ERR_PROPERTY_NOT_WRITABLE);
+        assert_eq!(read_only, Cleared::Kept(ERR_PROPERTY_NOT_WRITABLE), "a read-only layout is not cleared");
+        assert_eq!(Cleared::from_status(ERR_INVALID_PROPERTY), Cleared::NotTaken);
+        assert_eq!(settle(4, read_only, false, stereo), Err(ERR_PROPERTY_NOT_WRITABLE), "the read-only stereo layout stays");
+        assert!(settle(4, Cleared::Cleared, false, stereo).is_err(), "a clear that left stereo in place");
+        assert_eq!(settle(4, Cleared::Cleared, false, || Ok(BusLayout::Empty)), Ok(()));
+        assert_eq!(settle(4, Cleared::NotTaken, false, || Ok(BusLayout::NotTaken)), Ok(()));
+        assert_eq!(settle(4, read_only, false, || Ok(BusLayout::Layout { tag: TAG_USE_DESCRIPTIONS, channels: 4 })), Ok(()));
+        assert_eq!(settle(2, read_only, false, stereo), Ok(()), "a read-only layout that fits");
+        assert_eq!(settle(4, Cleared::Cleared, false, || Err(-10851)), Err(-10851), "a failed read is not an absent layout");
+        let unread = || -> Result<BusLayout, i32> { panic!("our layout was just set") };
+        assert_eq!(settle(2, read_only, true, unread), Ok(()));
     }
 
     #[test]
