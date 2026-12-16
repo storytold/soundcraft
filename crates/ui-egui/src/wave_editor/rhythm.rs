@@ -4,6 +4,7 @@ use soundcraft_dsp::spectral_edit::beats::Grid;
 pub(super) struct Rhythm {
     pub grid: Option<Grid>,
     bar: usize,
+    beat: usize,
 }
 impl Editor {
     pub(super) fn rhythm_panel(&mut self, ui: &mut Ui, rate: u32) {
@@ -11,6 +12,7 @@ impl Editor {
             let channels: Vec<_> = self.audio.iter().map(|x| &x[self.selection.clone()]).collect();
             self.rhythm.grid = soundcraft_dsp::spectral_edit::beats::detect(&channels, rate);
             self.rhythm.bar = 1;
+            self.rhythm.beat = 1;
             if let Some(g) = &mut self.rhythm.grid {
                 for b in &mut g.beats {
                     *b += self.selection.start;
@@ -21,7 +23,21 @@ impl Editor {
             }
         }
         let Some(g) = &self.rhythm.grid else { return };
-        ui.label(crate::localized_format!("{} BPM, pulse score {}%", format!("{:.2}", g.bpm), (g.confidence * 100.).round() as usize));
+        if g.tempo.is_empty() {
+            ui.label(crate::localized_format!("{} BPM, pulse score {}%", format!("{:.2}", g.bpm), (g.confidence * 100.).round() as usize));
+        } else {
+            let lo = g.tempo.iter().copied().fold(f64::INFINITY, f64::min);
+            let hi = g.tempo.iter().copied().fold(0., f64::max);
+            ui.label(crate::localized_format!("Variable tempo {} to {} BPM", lo.round() as usize, hi.round() as usize));
+            let r = ui.label(text("Beat number"));
+            ui.add(egui::DragValue::new(&mut self.rhythm.beat).range(1..=g.tempo.len())).labelled_by(r.id);
+            let i = self.rhythm.beat.clamp(1, g.tempo.len()) - 1;
+            ui.label(crate::localized_format!("{} BPM at sample {}", format!("{:.1}", g.tempo[i]), g.beats[i]));
+            if ui.button(text("Select beat")).clicked() {
+                self.selection = g.beats[i]..g.beats[i + 1];
+                self.view = 0..self.audio[0].len();
+            }
+        }
         if let Some((first, m)) = g.meter {
             ui.label(crate::localized_format!("Estimated meter {}/4", m));
             let count = g.beats.len().saturating_sub(first + 1) / m;

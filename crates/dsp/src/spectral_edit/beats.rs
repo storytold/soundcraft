@@ -1,5 +1,8 @@
-//! Constant-tempo grid inferred from multiband energy attacks, independent of session tempo.
+//! Audio-derived grid inferred from multiband energy attacks, independent of session tempo.
+mod adaptive;
 pub struct Grid {
+    /// Local BPM per interval. Empty for constant tempo.
+    pub tempo: Vec<f64>,
     pub bpm: f64,
     pub confidence: f32,
     pub beats: Vec<usize>,
@@ -71,6 +74,9 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     if !power.is_finite() || power < 1e-8 {
         return None;
     }
+    if let Some(grid) = adaptive::follow(&x, rate, hop) {
+        return Some(grid);
+    }
     let correlation = |lag: usize| x.iter().zip(x.iter().skip(lag)).map(|(a, b)| a * b).sum::<f32>() / power;
     let scores: Vec<_> = (0..=(fps * 1.04) as usize).map(correlation).collect();
     let weight = |i: usize| scores[i] + 0.85 * (scores[i - 1] + scores[i + 1]) + 0.45 * (scores[i - 2] + scores[i + 2]);
@@ -110,11 +116,40 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     let step = hits.iter().map(|(i, t)| (i - mean) * t).sum::<f64>() / hits.iter().map(|(i, _)| (i - mean).powi(2)).sum::<f64>();
     let offset = hits.iter().map(|(i, t)| t - step * i).sum::<f64>() / count;
     let beats = (0..strength.len()).map(|i| ((offset + i as f64 * step) * hop as f64).round() as usize).take_while(|i| *i < n).collect();
-    Some(Grid { bpm: 60. * fps / step, confidence, beats, meter: accent(&strength) })
+    Some(Grid { tempo: Vec::new(), bpm: 60. * fps / step, confidence, beats, meter: accent(&strength) })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waveform_tempo_steps_and_ramps_keep_phase() {
+        for periods in [
+            vec![24000; 8].into_iter().chain(vec![25040; 8]).collect(),
+            vec![24000; 8].into_iter().chain(vec![32000; 8]).chain(vec![19200; 8]).collect::<Vec<_>>(),
+            (0..24).map(|i| 32000 - 500 * i).collect(),
+        ] {
+            let mut x = vec![0.; periods.iter().sum::<usize>() + 7200];
+            let mut at = 6000;
+            let mut expected = vec![at];
+            for (i, p) in periods.iter().enumerate() {
+                x[at] = if i % 4 == 0 { 1. } else { 0.65 };
+                x[at + p / 2] = 0.1;
+                at += p;
+                expected.push(at);
+            }
+            x[at] = 1.;
+            let g = detect(&[&x], 48000).unwrap();
+            assert_eq!(g.meter, Some((0, 4)));
+            assert_eq!(g.beats.len(), expected.len());
+            assert_eq!(g.tempo.len(), periods.len());
+            for (a, b) in g.beats.iter().zip(expected) {
+                assert!(a.abs_diff(b) < 240, "{a} {b}");
+            }
+            for (p, bpm) in periods.iter().zip(g.tempo) {
+                assert!((bpm - 2880000. / *p as f64).abs() < 2.);
+            }
+        }
+    }
     #[test]
     fn fractional_period_preserves_first_downbeat() {
         let mut x = vec![0.; 270000];
@@ -135,6 +170,7 @@ mod tests {
                 x[t + 4000] = 0.08;
             }
             let g = detect(&[&x], 48000).unwrap();
+            assert!(g.tempo.is_empty());
             assert!((g.bpm - bpm).abs() < 0.3, "{}", g.bpm);
             assert_eq!(g.meter, Some((0, meter)));
             assert!(g.beats[0].abs_diff(6000) < 260);
