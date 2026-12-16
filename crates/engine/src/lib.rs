@@ -565,9 +565,10 @@ impl Engine {
         self.next_state_gen
     }
 
-    /// The plugin slots whose plugins command `id` would move or copy with `params`, so a host
-    /// can store their live state first and refuse the command when it can't: empty for any other
-    /// command, or for params the command itself would refuse.
+    /// The plugin slots whose plugins command `id` would move, copy or replace with `params`, so a
+    /// host can store their live state first and refuse the command when it can't (a replaced
+    /// plugin's state is what Undo brings back): empty for any other command, or for params the
+    /// command itself would refuse.
     pub fn plugin_slots_moved(&self, id: &str, params: &serde_json::Value) -> Vec<(TrackId, usize)> {
         cmd::plugin_slots_moved(self, id, params)
     }

@@ -700,12 +700,13 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"set": n}))
 }
 
-/// The used insert slots `mix.insert_transfer` (its source) or `mix.insert_move` (both slots) would
-/// take plugins from (see [`Engine::plugin_slots_moved`]). A move the command would refuse for its
-/// destination (a bad slot, the slot it is already in) takes none.
+/// The used insert slots `mix.insert_transfer` or `mix.insert_move` would take plugins from or
+/// replace (both slots of either; see [`Engine::plugin_slots_moved`]). A replaced plugin's live
+/// state is what Undo brings back, so it must be stored first too. A move the command would refuse
+/// for its destination (a bad slot, the slot it is already in) names none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
-        "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, _, _)| vec![src]).unwrap_or_default(),
+        "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, dst, _)| vec![src, dst]).unwrap_or_default(),
         "mix.insert_move" => {
             match (tracks_required(e, id, p).ok().and_then(|t| t.first().copied()), slot_of(p, "from", INSERT_SLOTS), slot_of(p, "to", INSERT_SLOTS))
             {
@@ -740,7 +741,7 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
 /// state is replaced on purpose, so its live instance takes the stored one even when the plugin
 /// there once held the same bytes.
 /// Every refusal of `mix.insert_transfer`, checked before anything changes: its source and
-/// destination slots and whether it copies. [`plugin_slots_moved`] names a source only when this
+/// destination slots and whether it copies. [`plugin_slots_moved`] names slots only when this
 /// passes, so a host never reads a plugin's state for a transfer the command would refuse.
 fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (TrackId, usize), bool)> {
     const CMD: &str = "mix.insert_transfer";
