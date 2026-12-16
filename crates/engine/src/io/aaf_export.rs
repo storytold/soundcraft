@@ -55,6 +55,8 @@ fn bits_param(session: &Session, p: &Value, notes: &mut Vec<String>) -> Result<u
 
 // The encoder builds a complete mono WAV. Bound that allocation even for very long
 // disk recordings and extreme stretches. Only the current channel is materialized.
+// 134,217,728 frames: about 46 min at 48 kHz, 23 min at 96 kHz and 11 min at 192 kHz. The export
+// dialog states these figures, so change them there too if this changes.
 const MAX_CHANNEL_FRAMES: usize = (512 << 20) / std::mem::size_of::<f32>();
 
 fn samples(session: &Session, media: &Media) -> Result<Vec<f32>> {
