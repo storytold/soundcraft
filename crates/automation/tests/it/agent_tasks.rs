@@ -257,6 +257,7 @@ fn new_session_advertises_saved_templates_and_a_null_rate() {
     let new_session = r["result"]["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "new_session").unwrap();
     let props = &new_session["inputSchema"]["properties"];
     // A schema-following client can pass a template path, and null to keep the template's rate.
+    assert_eq!(props["template"]["type"], "string", "the template is advertised as text: {}", props["template"]);
     assert!(props["template"].get("enum").is_none(), "a template path is allowed: {}", props["template"]);
     let rate_types = props["sample_rate"]["type"].as_array().expect("the rate's types");
     assert!(rate_types.contains(&json!("null")) && rate_types.contains(&json!("integer")), "{}", props["sample_rate"]);

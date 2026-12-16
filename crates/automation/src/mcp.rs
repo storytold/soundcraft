@@ -89,7 +89,7 @@ pub fn tool_definitions() -> Vec<Value> {
                 "bit_depth": {
                     "anyOf": [{"type": "integer"}, {"type": "string"}],
                     "enum": [16, 24, 32, "16", "24", "32", "32f"],
-                    "description": "Session bit depth: 16, 24 (default), or 32 (float, also \"32f\").",
+                    "description": "Session bit depth: 16, 24, or 32 (float, also \"32f\"). Left out, a blank or demo session is 24-bit and a saved template keeps its own depth.",
                 },
             }),
             &[],

@@ -423,3 +423,26 @@ fn the_new_session_status_gives_the_demo_its_own_rate() {
     let rate = soundcraft_engine::demo::SAMPLE_RATE.hz().to_string();
     assert!(demo.contains(&rate) && !demo.contains("chosen"), "the demo's own rate, not the one chosen: {demo}");
 }
+
+/// A picked file whose name is not valid Unicode leaves the Template field as it was and says why in the live region:
+/// a lossy rendering of the name would point Create at another file.
+#[test]
+fn browse_refuses_a_template_name_that_is_not_unicode() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = std::os::unix::ffi::OsStrExt::from_bytes(&b"Band\xff.scraft"[..]).to_owned();
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x42, 0xD800, 0x2E, 0x73]);
+    #[cfg(not(any(unix, windows)))]
+    return;
+    let picked = std::env::temp_dir().join(name);
+    let services = Services { pick_open: Some(Box::new(move |_, _| Some(picked.clone()))), ..Services::default() };
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let mut h = harness(app);
+    enter_on(&mut h, "Browse…");
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::NewSession { template, .. }) if template.is_empty()), "the field is unchanged");
+    assert!(
+        h.query_by(|n| n.role() == Role::Status && n.label().is_some_and(|l| l.contains("not valid Unicode"))).is_some(),
+        "the live region says why"
+    );
+}

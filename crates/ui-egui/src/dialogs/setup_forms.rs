@@ -229,7 +229,18 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
                     && let Some(pick) = &app.services.pick_open
                     && let Some(path) = pick(key, &[SESSION_EXTENSION])
                 {
-                    form.answer_path(request.key, path);
+                    // A name that is not valid Unicode would reach the field as a lossy rendering, naming another
+                    // file: keep the field as it was and say why in the status line.
+                    match super::unicode(&path) {
+                        Ok(_) => form.answer_path(request.key, path),
+                        Err(e) => {
+                            let said = crate::localization::error_text(&e.to_string());
+                            let template = form.fields().text(TEMPLATE).unwrap_or("").trim().to_owned();
+                            form.set_field(ERROR, FieldValue::Text(said.clone()));
+                            form.set_field(ERROR_FOR, FieldValue::Text(template));
+                            app.ui.status = said;
+                        }
+                    }
                 }
                 // A template of spaces is no template, as Create reads it: clear it, so the rate and demo rows it
                 // disables come back.
