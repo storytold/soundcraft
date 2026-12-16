@@ -224,6 +224,7 @@ struct LocationVisitor {
     current_item: Option<ItemLocation>,
     direct_item_attributes: HashSet<usize>,
     approved_statement_attributes: HashSet<usize>,
+    explicit_module_sources: Vec<Option<String>>,
     item_depth: usize,
     problems: Vec<String>,
 }
@@ -265,6 +266,11 @@ impl<'ast> Visit<'ast> for LocationVisitor {
             Item::Mod(module) => {
                 let file = self.file.clone();
                 let paths = module_path_values(&module.attrs);
+                if !paths.is_empty() && (module.content.is_some() || self.item_depth != 0) {
+                    self.problems
+                        .push(format!("{}: explicit module source inside an inline or nested module has an ambiguous base directory", self.file));
+                }
+                self.explicit_module_sources.extend(paths.iter().cloned());
                 self.visit_item_with_location(
                     &module.attrs,
                     ItemLocation {
@@ -394,7 +400,25 @@ fn collect_rust_files(dir: &Path, package_manifests: &HashSet<PathBuf>, files: &
     Ok(())
 }
 
-fn scan_source_file(root: &Path, path: &Path, problems: &mut Vec<String>) -> Result<(), String> {
+fn explicit_module_source_is_scanned(file: &Path, source: &str, scanned_files: &HashSet<PathBuf>) -> bool {
+    if source.contains('\\') || source.contains(':') || Path::new(source).is_absolute() {
+        return false;
+    }
+    file.parent().map(|parent| parent.join(source)).and_then(|path| path.canonicalize().ok()).is_some_and(|path| scanned_files.contains(&path))
+}
+
+fn explicit_module_source_problems(file: &Path, relative_file: &str, sources: &[Option<String>], scanned_files: &HashSet<PathBuf>) -> Vec<String> {
+    sources
+        .iter()
+        .filter_map(|source| match source {
+            Some(source) if explicit_module_source_is_scanned(file, source, scanned_files) => None,
+            Some(source) => Some(format!("{relative_file}: explicit module source {source:?} is missing or outside the scanned Rust source set")),
+            None => Some(format!("{relative_file}: explicit module source is not a literal relative path")),
+        })
+        .collect()
+}
+
+fn scan_source_file(root: &Path, path: &Path, scanned_files: &HashSet<PathBuf>, problems: &mut Vec<String>) -> Result<(), String> {
     let relative_path = relative(root, path)?;
     let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let parsed = syn::parse_file(&source).map_err(|e| format!("{relative_path}: {e}"))?;
@@ -403,10 +427,12 @@ fn scan_source_file(root: &Path, path: &Path, problems: &mut Vec<String>) -> Res
         current_item: None,
         direct_item_attributes: HashSet::new(),
         approved_statement_attributes: HashSet::new(),
+        explicit_module_sources: Vec::new(),
         item_depth: 0,
         problems: Vec::new(),
     };
     visitor.visit_file(&parsed);
+    visitor.problems.extend(explicit_module_source_problems(path, &relative_path, &visitor.explicit_module_sources, scanned_files));
     problems.extend(visitor.problems);
     Ok(())
 }
@@ -453,8 +479,10 @@ fn check_workspace() -> Result<(), String> {
     }
     files.sort();
     files.dedup();
+    let scanned_files: HashSet<PathBuf> =
+        files.iter().map(|path| path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))).collect::<Result<_, _>>()?;
     for path in files {
-        scan_source_file(&root, &path, &mut problems)?;
+        scan_source_file(&root, &path, &scanned_files, &mut problems)?;
     }
     if problems.is_empty() {
         println!("unsafe-locations: ok");
@@ -476,6 +504,7 @@ fn check_source(path: &str, source: &str) -> Vec<String> {
         current_item: None,
         direct_item_attributes: HashSet::new(),
         approved_statement_attributes: HashSet::new(),
+        explicit_module_sources: Vec::new(),
         item_depth: 0,
         problems: Vec::new(),
     };
@@ -504,12 +533,52 @@ mod tests {
     }
 
     #[test]
-    fn rejects_a_nested_same_name_function_and_inline_ffi_module() {
+    fn rejects_top_level_and_nested_same_name_functions_and_inline_ffi_module() {
         let source = "#[allow(unsafe_code)] fn wait_readable() {}\nmod nested { #[allow(unsafe_code)] fn wait_readable() {} }\n#[allow(unsafe_code)] mod added {}";
         let problems = check_source("crates/clap-host/src/isolated.rs", source);
-        assert_eq!(problems.len(), 2);
-        assert!(problems.iter().any(|problem| problem.contains("wait_readable")));
+        assert_eq!(problems.len(), 3);
+        assert_eq!(problems.iter().filter(|problem| problem.contains("wait_readable")).count(), 2);
         assert!(problems.iter().any(|problem| problem.contains("mod added")));
+    }
+
+    #[test]
+    fn rejects_explicit_module_sources_outside_the_scanned_rust_set() {
+        let root = super::root().canonicalize().unwrap();
+        let file = root.join("xtask/src/unsafe_locations.rs").canonicalize().unwrap();
+        let main = root.join("xtask/src/main.rs").canonicalize().unwrap();
+        let scanned = std::collections::HashSet::from([main]);
+        let parse_sources = |source: &str| {
+            let parsed = syn::parse_file(source).unwrap();
+            let mut visitor = super::LocationVisitor {
+                file: "xtask/src/unsafe_locations.rs".into(),
+                current_item: None,
+                direct_item_attributes: std::collections::HashSet::new(),
+                approved_statement_attributes: std::collections::HashSet::new(),
+                explicit_module_sources: Vec::new(),
+                item_depth: 0,
+                problems: Vec::new(),
+            };
+            syn::visit::Visit::visit_file(&mut visitor, &parsed);
+            visitor.explicit_module_sources
+        };
+        let supported = parse_sources("#[path = \"main.rs\"] mod direct; #[cfg_attr(unix, path = \"main.rs\")] mod conditional;");
+        assert_eq!(supported.len(), 2);
+        assert!(super::explicit_module_source_problems(&file, "xtask/src/unsafe_locations.rs", &supported, &scanned).is_empty());
+        let alternate_suffix = root.join("xtask/Cargo.toml");
+        assert!(alternate_suffix.is_file());
+        let skipped = parse_sources("#[path = \"../Cargo.toml\"] mod unsupported;");
+        let problems = super::explicit_module_source_problems(&file, "xtask/src/unsafe_locations.rs", &skipped, &scanned);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("../Cargo.toml"));
+        let escaped = parse_sources("#[path = \"../../../../outside.rs\"] mod outside;");
+        assert_eq!(super::explicit_module_source_problems(&file, "xtask/src/unsafe_locations.rs", &escaped, &scanned).len(), 1);
+    }
+
+    #[test]
+    fn rejects_explicit_module_sources_inside_inline_modules() {
+        let problems = check_source("crates/clap-host/src/lib.rs", "mod inline { #[path = \"child.rs\"] mod child; }");
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("ambiguous base directory"));
     }
 
     #[test]
