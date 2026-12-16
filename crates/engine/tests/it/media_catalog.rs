@@ -612,6 +612,28 @@ fn linking_refuses_a_path_that_would_reopen_a_different_file() {
     assert!(e.session().sources.is_empty());
 }
 
+/// A Media Folder whose path a session would read as another one: nothing imported is left
+/// there, and a take recorded there is kept with the session instead of linked.
+#[cfg(unix)]
+#[test]
+fn a_media_folder_path_a_session_cant_keep_is_not_linked() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, r"Stage\Two");
+    let good = dir.join("good.wav");
+    fs::write(&good, wave(None, 0.25)).unwrap();
+    let mut e = engine(&dir, &[&media]);
+    assert!(e.execute("file.import_audio", &json!({"path": good, "media_folder": media})).is_err());
+    assert!(e.session().sources.is_empty() && recordings(&media).is_empty());
+
+    let (mut e, _) = recording_into(&dir, &media);
+    let audio = ramp(0, 1000);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&audio]);
+    assert_eq!(io::place_recording(&mut e, &plan, files).len(), 1);
+    let src = &e.session().sources[0];
+    assert!(src.unsaved && !src.reference.external, "{src:?}");
+    assert_eq!(e.session().pool.get(src.id).unwrap().buffer.channels[0], audio);
+}
+
 #[test]
 fn save_as_from_a_relative_session_keeps_the_original_link() {
     let temp = tempfile::tempdir_in(".").unwrap();

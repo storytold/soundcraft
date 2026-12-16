@@ -166,6 +166,10 @@ impl Link {
     #[cfg(any(unix, windows))]
     pub(super) fn to_wave(wave: &craft_media_catalog::PublishedWave) -> Result<Link> {
         let path = wave.path.to_str().ok_or_else(|| EngineError::Io(format!("{}: its name isn't valid Unicode", wave.path.display())))?;
+        // As for any link ([`decode_link`]): a session must open the same file from the path.
+        if stored_path(path, &wave.path).as_deref() != Ok(wave.path.as_path()) {
+            return Err(EngineError::Io(format!("{path}: the session cannot preserve this path")));
+        }
         Ok(Link { path: path.to_owned(), identity: Some(soundcraft_model::MediaIdentity::BroadcastWave(wave.umid)), digest: wave.digest })
     }
 

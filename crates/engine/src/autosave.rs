@@ -368,7 +368,10 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let mut s = r.session().clone();
     let mut keep_plan = false;
     let unfinished = unfinished_takes(e, left, &s, &mut missing, &mut keep_plan);
-    if let Some(home) = left.origin.as_deref().and_then(|o| Path::new(o).parent()) {
+    // A session file saved since this autosave (one kept to place a take again) holds newer work:
+    // the recovery gets no file, so saving it asks where instead of replacing that work.
+    let origin = left.origin.clone().filter(|o| !saved_since(Path::new(o), left.saved));
+    if let Some(home) = origin.as_deref().and_then(|o| Path::new(o).parent()) {
         for src in s.sources.iter_mut().filter(|src| !src.unsaved && !crate::io::linked(src)) {
             if let Ok(rel) = Path::new(&src.path).strip_prefix(home) {
                 src.path = rel.components().map(|c| c.as_os_str().to_string_lossy()).collect::<Vec<_>>().join("/");
@@ -377,7 +380,7 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     }
     e.replace_session(Session::default());
     *e.session_mut() = s;
-    e.path = left.origin.clone();
+    e.path = origin;
     if let Some((plan, takes)) = unfinished {
         // A take repaired in a Media Folder whose drive went away before it could be read is
         // placed by recovering again from the plan, once the drive is back.
@@ -388,6 +391,11 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
         }
     }
     Ok((missing, keep_plan))
+}
+
+/// `file` was modified after `time`.
+fn saved_since(file: &Path, time: SystemTime) -> bool {
+    std::fs::metadata(file).and_then(|m| m.modified()).is_ok_and(|m| m > time)
 }
 
 /// The takes of the recording `left` holds the plan of, repaired, minus those already in `s`.
@@ -732,6 +740,32 @@ mod tests {
         assert_eq!(paths, [(true, false), (false, true)]);
         assert_eq!(levels(&r), [0.5, -0.25]);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Recovering again from an autosave whose session was saved since (one kept to place a take
+    /// later) doesn't take that session's file, so a Save can't replace the newer work in it.
+    #[test]
+    fn a_recovery_of_a_session_saved_since_gets_no_file() {
+        let dir = Gone(folder("autosave-saved-since"));
+        let path = dir.0.join("Song/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        record(&mut e, -0.25);
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("Autosave")).remove(0);
+        let mut first = Engine::default();
+        recover(&mut first, &left).unwrap();
+        assert_eq!(first.path, left.origin, "the session's own file, before it's saved again");
+
+        std::fs::File::options().write(true).open(&path).unwrap().set_modified(left.saved + Duration::from_secs(2)).unwrap();
+        let mut again = Engine::default();
+        recover(&mut again, &left).unwrap();
+        assert_eq!(again.path, None);
+        assert_eq!(levels(&again), [0.5, -0.25], "with all its audio");
     }
 
     #[test]

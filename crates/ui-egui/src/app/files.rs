@@ -137,7 +137,7 @@ impl SoundApp {
                 if self.write_autosave() && !keep_plan {
                     soundcraft_engine::autosave::discard(left);
                 }
-                self.ui.status = match missing.len() {
+                let mut status = match missing.len() {
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
                     n => crate::localized_format!(
                         "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes.",
@@ -145,6 +145,20 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                if keep_plan {
+                    let kept = crate::localized_format!(
+                        "A take recorded into a Media Folder that isn't connected stays on disk: reconnect that folder, then recover “{name}” again to place it.",
+                        name = left.name
+                    );
+                    status = format!("{status} {kept}");
+                }
+                // The session file was saved since this autosave, so the recovery has no file of
+                // its own and saving it can't replace that newer work.
+                if left.origin.is_some() && self.engine.path.is_none() {
+                    let elsewhere = crate::localization::text("Its session was saved since, so save this recovery as a new session.");
+                    status = format!("{status} {elsewhere}");
+                }
+                self.ui.status = status;
             }
             Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),
         }
