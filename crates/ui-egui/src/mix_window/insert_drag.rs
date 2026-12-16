@@ -3,7 +3,8 @@
 //! slot held, as one undo step; Alt (Option on macOS) held at the drop copies it instead. Escape
 //! cancels a drag, and so does a change under it (an Undo, another session opened): the drop then
 //! moves nothing. A drag takes the primary button only, and only its release drops. A drag
-//! doesn't start with Cmd/Ctrl or Shift held: those keys belong to the slot's click gestures. A move the engine refuses (an instrument plugin onto a track that isn't
+//! doesn't start with Cmd/Ctrl or Shift held: those keys belong to the slot's bypass gestures,
+//! a Cmd/Ctrl drag over slots among them (#2233). A move the engine refuses (an instrument plugin onto a track that isn't
 //! a MIDI track) changes nothing and says why in a notice under the slot. Without a pointer, the
 //! insert's menu has the same moves (`Move to` and `Copy to`, see `plugin_menu`).
 

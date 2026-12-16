@@ -28,7 +28,7 @@ pub(crate) use routing::{input_name, route_name, route_popup};
 use sends::dragged_send_db;
 pub(crate) use sends::{Readout, editable_readout, parse_db, parse_pan};
 pub(crate) use sends::{send_slot, send_window};
-pub(crate) use slots::{insert_slot, instrument_slot};
+pub(crate) use slots::{finish_bypass_gesture, gesture_holds_merge, insert_slot, instrument_slot};
 
 pub fn strip_width(narrow: bool) -> f32 {
     if narrow { 64.0 } else { 98.0 }
@@ -63,12 +63,18 @@ fn status_galley(ui: &Ui, status: &str, width: f32, color: Color32) -> std::sync
 pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let title = format!("{}  —  {}", app.engine.session().name, crate::localization::text("Mix"));
     let builder = egui::ViewportBuilder::default().with_title(title).with_inner_size([1100.0, 720.0]).with_min_inner_size([480.0, 320.0]);
-    ctx.show_viewport_immediate(separate_viewport(), builder, |ui, _class| {
+    let id = separate_viewport();
+    ctx.show_viewport_immediate(id, builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
         show(app, ui);
+        // This window's own bypass gesture: its pointer and pass are not the main window's. Shown
+        // inside the main window instead, the main window's pass runs it.
+        if ui.ctx().viewport_id() == id {
+            finish_bypass_gesture(app, &ui.ctx().clone());
+        }
         crate::app::status_live_region(ui, &app.ui, true);
         if ui.ctx().input(|i| i.viewport().close_requested()) {
             separate_closed(app);
@@ -1095,11 +1101,18 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     if selected && track.is_folder() {
         ui.painter().rect_stroke(nr.shrink(SELECTED_RING_INSET), 1.0, Stroke::new(SELECTED_RING_W, ink), StrokeKind::Inside);
     }
-    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &track.name, bold(12.0), ink);
-    let nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
+    let font = bold(12.0);
+    let shown = crate::name_fit::fit_to(ui.painter(), &track.name, &font, nr.width() - 4.0);
+    ui.painter().with_clip_rect(nr).text(nr.center(), Align2::CENTER_CENTER, &shown, font, ink);
+    let mut nresp = ui.interact(nr, ui.scope_id().with(("strip_name", id.0)), Sense::click());
     // The name plate is the strip's own node: its name is the track's, its description the folder it sits in and,
     // on a folder's strip, whether it is open.
-    nresp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, &track.name));
+    nresp.widget_info(|| {
+        egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), selected, crate::localized_format!("{} track name", track.name))
+    });
+    if shown != track.name {
+        nresp = nresp.on_hover_text(&track.name);
+    }
     // Built only while assistive technology is listening, from the folders `content` already found.
     let session = app.engine.session();
     let _ = ui.ctx().accesskit_node_builder(nresp.id, |node| {
