@@ -450,7 +450,7 @@ pub(crate) fn focus_ring_colors(t: &Tokens) -> [Color32; 2] {
 
 /// A two-tone keyboard-focus outline drawn just outside `r`, for small controls whose surroundings change between
 /// light and dark (a clip light sits between a panel and a meter body).
-fn focus_ring(p: &Painter, r: Rect) {
+pub(crate) fn focus_ring(p: &Painter, r: Rect) {
     let [outer, inner] = focus_ring_colors(&Tokens::current());
     p.rect_stroke(r.expand(1.0), 0.0, Stroke::new(1.0, inner), StrokeKind::Outside);
     p.rect_stroke(r.expand(2.0), 0.0, Stroke::new(1.0, outer), StrokeKind::Outside);
