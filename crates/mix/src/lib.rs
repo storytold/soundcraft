@@ -169,13 +169,14 @@ pub struct MixEngine {
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
-    /// record-armed tracks do too only with Options > Monitor Input on Record-Enabled Tracks.
+    /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
+    /// silent where they record with it off (see `punch`).
     pub recording: bool,
     /// Recording into this range (a punch with pre/post-roll). Record-armed tracks play their clips
     /// before and after it and never the take it replaces inside it: with Options > Monitor Input
     /// on Record-Enabled Tracks on they hear their input there, to the sample; with it off they are
-    /// silent there and their input is only captured. `None`: with the option on they hear their
-    /// input for the whole recording; with it off they play their clips.
+    /// silent there and their input is only captured. `None`: they hear their input for the whole
+    /// recording with the option on, and are silent with it off (input captured, never the old take).
     pub punch: Option<Range>,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.

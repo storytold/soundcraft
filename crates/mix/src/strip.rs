@@ -255,7 +255,8 @@ pub(crate) struct LiveInput<'a> {
 pub(crate) enum ArmedInput {
     /// Not recording, or a block outside the punch range: they play their clips.
     Clips,
-    /// Recording with no punch range: their input for the whole block.
+    /// Recording with no punch range: their input for the whole block (silence with Options >
+    /// Monitor Input on Record-Enabled Tracks off).
     Input,
     /// A punch range covers frames `from..to` of the block: their input there (silence with
     /// Options > Monitor Input on Record-Enabled Tracks off), their clips around it. The clips (and their clip effects) are rendered across the whole block, so a
@@ -595,6 +596,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 }
             }
         }
+        // Recording with no punch range and the option off: an armed track is silent, never the
+        // take it replaces; its input is only captured (#42). The strip is already zeroed.
+        TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {}
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes).
         TrackKind::Instrument | TrackKind::Midi if live.monitor_only && !midi_thru(t) && !strip.live.touched() => {}

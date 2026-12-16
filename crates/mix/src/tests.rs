@@ -1221,11 +1221,11 @@ fn record_arm_alone_does_not_monitor_input() {
     eng.monitor_only = true;
     eng.render(&s, 0, 512, &mut out);
     assert!(out[0][100].abs() < 1e-6, "stopped, armed: {}", out[0][100]);
-    // Recording and armed: the clips play as on any track, and the input is not heard.
+    // Recording and armed: silent, neither the take it replaces nor the input.
     eng.monitor_only = false;
     eng.recording = true;
     eng.render(&s, 0, 512, &mut out);
-    assert!((out[0][100] - clip).abs() < 1e-3, "recording, armed: {}", out[0][100]);
+    assert!(out[0][100].abs() < 1e-6, "recording, armed: {}", out[0][100]);
     // Playing back after the take, still armed and unmuted: the clips play.
     eng.recording = false;
     eng.render(&s, 512, 512, &mut out);
@@ -1235,6 +1235,34 @@ fn record_arm_alone_does_not_monitor_input() {
     eng.recording = true;
     eng.render(&s, 1024, 512, &mut out);
     assert!((out[0][100] - 0.25 * std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "recording, monitored: {}", out[0][100]);
+}
+
+/// With Options > Monitor Input on Record-Enabled Tracks off, a recording pass with no punch range
+/// leaves a clean hole on an armed track: every sample is silent, neither the clip under it (the
+/// take it replaces) nor the input, which is only captured (#42). An unarmed track beside it keeps
+/// playing its clip, and the armed one plays its clip again once the pass ends.
+#[test]
+fn a_recording_pass_with_the_option_off_silences_the_armed_track() {
+    let (mut s, t) = session_with_dc(0.5, 4800);
+    s.edit.click = false;
+    s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.input = vec![vec![0.25; 512]];
+    eng.recording = true;
+    let clip = 0.5 * std::f32::consts::FRAC_1_SQRT_2;
+    let mut out = vec![vec![0.0; 512]; 2];
+    for b in 0..3i64 {
+        eng.render(&s, b * 512, 512, &mut out);
+        assert!(out[0].iter().all(|x| x.abs() < 1e-6), "block {b} of the pass: {:?}", out[0].iter().find(|x| x.abs() >= 1e-6));
+    }
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    eng.render(&s, 1536, 512, &mut out);
+    assert!(out[0].iter().all(|x| (x - clip).abs() < 1e-3), "unarmed while recording: the clip plays");
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    eng.recording = false;
+    eng.render(&s, 2048, 512, &mut out);
+    assert!(out[0].iter().all(|x| (x - clip).abs() < 1e-3), "armed, pass over: the clip plays");
 }
 
 /// With Options > Monitor Input on Record-Enabled Tracks on, record-enable alone makes the input

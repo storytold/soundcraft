@@ -119,7 +119,8 @@ pub fn midi_thru(t: &Track) -> bool {
 /// track hears its input while stopped and while recording, without its input-monitor switch. Off
 /// (the default, and every session as it opens: the engine ignores a saved "on"): only the
 /// input-monitor switch makes the input heard, so arming a track never feeds the microphone back to
-/// the speakers (#42). Inside a punch an armed track is silent with it off.
+/// the speakers (#42). With it off, an armed track is silent wherever it is recording (inside a punch, or the whole
+/// pass with no punch range): never the take it replaces.
 pub const MONITOR_ARMED_INPUT: &str = "options.monitor_record_enabled_input";
 
 /// Whether record-enabled audio tracks hear their input without the input-monitor switch.
