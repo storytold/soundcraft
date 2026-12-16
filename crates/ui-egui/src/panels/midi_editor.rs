@@ -805,7 +805,8 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
         painter.rect_filled(key_rect(pitch), 1.0, t.mode_on);
     }
     if resp.has_focus() {
-        crate::widgets::focus_ring(&painter, key_rect(app.midi.key.unwrap_or(60)));
+        // Inside the key: the ring is drawn outside its rect, and the keys' edge would clip it.
+        crate::widgets::focus_ring(&painter, key_rect(app.midi.key.unwrap_or(60)).shrink(3.0));
     }
 }
 

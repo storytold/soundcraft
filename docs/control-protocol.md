@@ -124,6 +124,19 @@ refuses it. A plugin's own editor belongs to its slot's window: picking a hosted
 insert opens both, and the editor closes when the slot leaves the window (Hide All Floating
 Windows included) and comes forward with it.
 
+Note audition: `midi.audition {"track":"Keys","note":60,"on":true}` plays one note on a MIDI or
+instrument track's instrument, as pressing a piano key or a fret in the MIDI Editor does; the
+track needs no record-enable or input monitor. `note` is 0-127 and `velocity` 1-127 (default
+100). `{"track","note","on":false}` releases that note, and `{"track","on":false}` releases every
+note auditioned on the track. A note sounds until its release, a stop or a seek; nothing is
+written to the session and nothing is undoable. The reply is `{track, note, on, sent}`: `sent:
+true` when the note went to the audio engine. When nothing can play it, `sent` is false and
+`reason` says why (`no_audio_output`: no audio device, as in `soundcraft-cli run` and a headless
+MCP session; `no_instrument`: the track has none; `inactive`: the track is inactive), with a
+`message` to show. A release with `on: false` is still sent whenever there is an audio output, so
+a note is never left sounding. An audio track, an unknown track or a note out of range is refused
+with an error.
+
 ## Panel docking
 
 Tracks and Groups, Clips, MIDI Editor, Memory Locations, and Undo History use movable panels. Commands target the active Edit or Mix view; floating panels stay inside the current viewport. Edit and Mix retain separate arrangements; Clips and MIDI Editor belong to Edit. Transport, plug-in, and specialist utility windows retain their existing hosts. The document/session view is protected.
