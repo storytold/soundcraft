@@ -1043,8 +1043,9 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             if let Some(from) = &info.relinked_from {
                 warnings.push(format!("Relinked {from} -> {}", info.path));
             }
-            // Name the file, so a turnover of many files says which one to fix.
-            let file = if src.name.is_empty() { info.path.as_str() } else { src.name.as_str() };
+            // Name the resolved file, so a turnover of many files says which one to fix; the
+            // source's own name, when it has one, follows as context.
+            let file = if src.name.is_empty() { info.path.clone() } else { format!("{} ({})", info.path, src.name) };
             if !matches!(info.channels, 1 | 2) {
                 return Err(fail(format!("Only mono/stereo PCM WAV supported: {file}")));
             }
