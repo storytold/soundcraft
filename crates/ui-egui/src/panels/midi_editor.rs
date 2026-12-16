@@ -271,7 +271,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let t = Tokens::current();
     let full = ui.max_rect();
     ui.painter().rect_filled(full, 0.0, t.panel_bg);
-    let header = Rect::from_min_size(full.min, vec2(full.width(), 22.0));
+    let header = Rect::from_min_size(full.min, vec2(full.width(), HEADER_H));
     ui.painter().rect_filled(header, 0.0, t.panel_bg2);
     let title = ui.painter().text(
         pos2(header.min.x + 8.0, header.center().y),
@@ -291,7 +291,31 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
     let grid_ticks = grid_ticks_of(app);
-    let toolbar_left = midi_toolbar(app, ui, header, info_x, cid, grid_ticks);
+    // The toolbar sits at the right end of the header. When it would not fit between the tool
+    // palette and the right edge (a narrow editor), it moves to a row of its own below the header,
+    // so every control stays whole and clickable. Its width is the one measured last frame.
+    let needed = toolbar_width(app);
+    let own_row = toolbar_needs_own_row(header, info_x, needed);
+    let (bar_row, bar_left) = if own_row {
+        // As tall as it needs: in the narrowest editor the toolbar wraps onto a second line.
+        (Rect::from_min_max(pos2(full.min.x, header.max.y), pos2(full.max.x, full.max.y - VEL_H)), full.min.x + 6.0)
+    } else {
+        (header, info_x)
+    };
+    // The row's background goes under the toolbar, but its height is known only once it is drawn.
+    let row_bg = ui.painter().add(egui::Shape::Noop);
+    let (toolbar_left, toolbar_bottom) = midi_toolbar(app, ui, bar_row, bar_left, own_row, cid, grid_ticks);
+    let body_top = if own_row {
+        let row = Rect::from_min_max(bar_row.min, pos2(bar_row.max.x, (toolbar_bottom + 2.0).max(header.max.y + header.height())));
+        ui.painter().set(row_bg, egui::Shape::rect_filled(row, 0.0, t.panel_bg2));
+        row.max.y
+    } else {
+        header.max.y
+    };
+    if toolbar_needs_own_row(header, info_x, toolbar_width(app)) != own_row {
+        ui.ctx().request_discard("the MIDI Editor's toolbar changed rows");
+    }
+    let hint_end = if own_row { header.max.x } else { toolbar_left };
     let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
     let hint = match MidiEditorTool::current(app.engine.session()) {
         MidiEditorTool::Erase => crate::localized_format!(
@@ -314,13 +338,13 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         ),
     };
     // The hint stops short of the toolbar rather than running under it in a narrow editor.
-    let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(toolbar_left - 8.0, header.max.y));
+    let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(hint_end - 8.0, header.max.y));
     ui.painter().with_clip_rect(hint_room).text(pos2(info_x, header.center().y), Align2::LEFT_CENTER, hint, regular(11.0), t.text_dim);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
     let len_ticks = (s.tempo.samples_to_ticks(clip.end(), sr) - base_tick).max(1);
-    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, header.max.y), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
+    let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
     // Vertical range: centre on the notes the first time.
@@ -349,6 +373,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
 }
 
+/// The height of the editor's header, and of each line of the toolbar when it has a row of its own.
+const HEADER_H: f32 = 22.0;
 /// The space between the editor's title, the view switch and the text after it.
 const SWITCH_GAP: f32 = 12.0;
 /// One view button of the switch.
@@ -517,26 +543,45 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header's right side, left to right: the Actions menu, the Grid menu, the velocity buttons,
-/// and Quantize with its options. Every item runs a registered command on the edited clip; settings
-/// the engine doesn't keep yet (note colour, snap, note length, the time ruler, audition, follow)
-/// have no item. It is laid out left to right, so Tab follows what the eye reads, and right-aligned
-/// with last frame's width, but never left of `min_left`: in an editor too narrow for it, its right
-/// end is cut off rather than drawn over the tools. Returns its left edge.
-fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, cid: ClipId, grid_ticks: i64) -> f32 {
-    let right = header.max.x - 6.0;
-    // Before the first frame has measured it, a width that fits the English labels.
-    let width = if app.midi.toolbar_width > 0.0 { app.midi.toolbar_width } else { 420.0 };
-    let bar = Rect::from_min_max(pos2((right - width).max(min_left), header.min.y + 1.0), pos2(right, header.max.y - 1.0));
-    let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::left_to_right(egui::Align::Center)));
-    // Labels don't wrap, so in a narrow editor the controls run past the bar: cut them off there.
-    tb.set_clip_rect(bar.intersect(ui.clip_rect()));
+/// Whether a toolbar `width` wide leaves the header for a row of its own: it does when it would
+/// reach left of `info_x`, where the tool palette ends.
+fn toolbar_needs_own_row(header: Rect, info_x: f32, width: f32) -> bool {
+    header.max.x - 6.0 - width < info_x
+}
+
+/// The toolbar's width as last measured or, before the first frame has measured it, a width that
+/// fits the English labels.
+fn toolbar_width(app: &SoundApp) -> f32 {
+    if app.midi.toolbar_width > 0.0 { app.midi.toolbar_width } else { 420.0 }
+}
+
+/// The toolbar, left to right: the Actions menu, the Grid menu, the velocity buttons, and Quantize
+/// with its options. Every item runs a registered command on the edited clip; settings the engine
+/// doesn't keep yet (note colour, snap, note length, the time ruler, audition, follow) have no
+/// item. It is laid out left to right, so Tab follows what the eye reads, and right-aligned in
+/// `row` with last frame's width, but never left of `min_left`: the tool palette's end when it
+/// shares the header. There it is cut off rather than drawn over the tools, for the one frame
+/// before it moves to a row of its own. On its own row (`own_row`) it starts at the left and, if
+/// even that row is too narrow, wraps onto more lines. Returns its left edge and its bottom.
+fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_row: bool, cid: ClipId, grid_ticks: i64) -> (f32, f32) {
+    let right = row.max.x - 6.0;
+    let width = toolbar_width(app);
+    let left = if own_row { min_left } else { (right - width).max(min_left) };
+    // One line high: on its own row, further lines wrap below it, inside `row`.
+    let bar = Rect::from_min_max(pos2(left, row.min.y + 1.0), pos2(right, row.min.y + HEADER_H - 1.0));
+    let layout = egui::Layout::left_to_right(egui::Align::Center).with_main_wrap(own_row);
+    let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(layout));
+    // Labels don't wrap, so a toolbar sharing the header and wider than its room runs past it: cut
+    // it off there.
+    tb.set_clip_rect(Rect::from_min_max(bar.min, pos2(bar.max.x, row.max.y)).intersect(ui.clip_rect()));
     tb.style_mut().wrap_mode = Some(egui::TextWrapMode::Extend);
     tb.spacing_mut().item_spacing.x = 4.0;
     // The label is announced with the result, so it is kept translated.
     let mut op: Option<(&str, &str, serde_json::Value)> = None;
     let quantize = |strength: u8, swing: u8| json!({"grid": grid_ticks, "strength": strength, "swing": swing});
-    tb.menu_button(crate::localization::text("Actions"), |ui| {
+    // The width each control takes, to sum the toolbar's width on one line even when it wraps.
+    let mut widths: Vec<f32> = Vec::new();
+    let actions = tb.menu_button(crate::localization::text("Actions"), |ui| {
         let items = [
             (crate::localization::text("Legato"), "event.change_duration", json!({"legato": 0})),
             (crate::localization::text("Transpose up a semitone"), "event.transpose", json!({"semitones": 1})),
@@ -551,21 +596,28 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, ci
             }
         }
     });
-    grid_menu(app, &mut tb);
+    widths.push(actions.response.rect.width());
+    widths.push(grid_menu(app, &mut tb));
     let vel_down = crate::localization::text("Vel −10");
-    if tb.small_button(vel_down).clicked() {
+    let resp = tb.small_button(vel_down);
+    widths.push(resp.rect.width());
+    if resp.clicked() {
         op = Some((vel_down, "event.change_velocity", json!({"add": -10})));
     }
     let vel_up = crate::localization::text("Vel +10");
-    if tb.small_button(vel_up).clicked() {
+    let resp = tb.small_button(vel_up);
+    widths.push(resp.rect.width());
+    if resp.clicked() {
         op = Some((vel_up, "event.change_velocity", json!({"add": 10})));
     }
     let plain = crate::localization::text("Quantize");
-    if tb.small_button(plain).on_hover_text(crate::localization::text("Quantize to the grid")).clicked() {
+    let resp = tb.small_button(plain).on_hover_text(crate::localization::text("Quantize to the grid"));
+    widths.push(resp.rect.width());
+    if resp.clicked() {
         op = Some((plain, "event.quantize", quantize(100, 0)));
     }
     let mut picked: Option<(String, serde_json::Value)> = None;
-    tb.menu_button(crate::localization::text("Quantize options"), |ui| {
+    let options = tb.menu_button(crate::localization::text("Quantize options"), |ui| {
         for strength in [100u8, 75, 50, 25] {
             let label = crate::localized_format!("Quantize at {strength}% strength", strength = strength);
             if ui.button(&label).clicked() {
@@ -580,7 +632,9 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, ci
             }
         }
     });
-    let used = tb.min_rect().width();
+    widths.push(options.response.rect.width());
+    let used = widths.iter().sum::<f32>() + tb.spacing().item_spacing.x * (widths.len().saturating_sub(1)) as f32;
+    let bottom = tb.min_rect().max.y;
     if (used - width).abs() > 0.5 {
         app.midi.toolbar_width = used;
         ui.ctx().request_repaint();
@@ -605,14 +659,14 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, ci
             Err(e) => announce(app, e),
         }
     }
-    bar.min.x
+    (bar.min.x, bottom)
 }
 
 /// The Grid menu: the session's grid, which the editor snaps to, as note values with triplet and
 /// dotted. It runs `view.grid`, so the Edit window's grid changes with it. Its name carries the
 /// grid in use, so a screen reader hears the value without opening it. When the session's grid is
 /// not a note value (timecode, say) the editor snaps to sixteenths, and the menu says so.
-fn grid_menu(app: &mut SoundApp, ui: &mut Ui) {
+fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
     use crate::toolbar::{note_value_id, note_value_name};
     use soundcraft_time::{GridValue, NoteValue};
     let current = match app.engine.session().edit.grid {
@@ -657,12 +711,14 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) {
             pick = Some(id(value, !dotted, false));
         }
     });
+    let width = resp.response.rect.width();
     if current.is_none() {
         resp.response.on_hover_text(crate::localization::text("The session's grid is not a note value; the editor snaps to 1/16 notes"));
     }
     if let Some(value) = pick {
         let _ = app.run("view.grid", json!({"value": value}));
     }
+    width
 }
 
 /// Background rows, piano keys and the grid.
