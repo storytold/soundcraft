@@ -429,7 +429,7 @@ fn the_new_session_status_gives_the_demo_its_own_rate() {
 #[test]
 fn browse_refuses_a_template_name_that_is_not_unicode() {
     #[cfg(unix)]
-    let name: std::ffi::OsString = std::os::unix::ffi::OsStrExt::from_bytes(&b"Band\xff.scraft"[..]).to_owned();
+    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"Band\xff.scraft").to_os_string();
     #[cfg(windows)]
     let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x42, 0xD800, 0x2E, 0x73]);
     #[cfg(not(any(unix, windows)))]
