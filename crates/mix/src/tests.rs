@@ -961,6 +961,48 @@ fn reset_clears_delay_compensation_history() {
     assert!(out.iter().flatten().all(|x| *x == 0.0), "old aligned audio after a reset");
 }
 
+/// Live input that delay compensation holds for an armed track is not played after the track
+/// stops hearing it: neither when the option turns off while the engine keeps rendering, nor when
+/// it turns on again after rendering paused ([`MixEngine::forget_live_input`]).
+#[test]
+fn delay_compensation_does_not_replay_input_after_monitoring_stops() {
+    let mut s = Session::default();
+    s.edit.click = false;
+    let armed = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let tr = s.track_mut(armed).unwrap();
+    tr.mixer.record_arm = true;
+    tr.mixer.input = Route::Hardware("In 1".into());
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let mut comp = Insert::new("compressor");
+    comp.params.insert("lookahead".into(), 5.0);
+    s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.monitor_only = true;
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let monitor = |eng: &mut MixEngine, s: &Session, out: &mut Vec<Vec<f32>>| {
+        eng.input = vec![vec![0.25; 512]];
+        for _ in 0..4 {
+            eng.render(s, 0, 512, out);
+        }
+    };
+    monitor(&mut eng, &s, &mut out);
+    assert!(eng.latency > 0 && out[0][500] > 0.1, "the input is heard through the alignment delay");
+    // On to off, the engine still rendering (as for an armed instrument): silence at once.
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, false);
+    eng.input = vec![vec![0.0; 512]];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out.iter().flatten().all(|x| x.abs() < 1e-6), "option off: the delayed input is not played out");
+    // Off to on after rendering paused: the old input is not replayed ahead of the new.
+    s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+    monitor(&mut eng, &s, &mut out);
+    eng.forget_live_input();
+    eng.input = vec![vec![0.1; 512]];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(out[0].iter().all(|x| *x < 0.1), "on again: none of the 0.25 heard before the pause");
+    assert!(out[0][500] > 0.05, "and the fresh input is heard");
+}
+
 /// A reset (stop, locate) must clear the cached clip EQ/compressor history too.
 #[test]
 fn reset_clears_clip_effect_history() {
@@ -1394,6 +1436,41 @@ fn a_punch_with_the_option_off_is_silent_inside_and_plays_the_clip_around_it() {
                 assert!((x - clip).abs() < 1e-3, "sample {at}, outside the punch: {x}, want the clip's {clip}");
             }
         }
+    }
+}
+
+/// A punch replaces the source, not the effects: with the option off the armed track's clip is
+/// silenced inside the punch, but its inserts keep running, so a reverb fed by the pre-roll rings
+/// out into the punch and decays naturally. Inside the punch the output is the same as a clip that
+/// ends where the punch starts.
+#[test]
+fn a_punch_lets_insert_tails_from_the_pre_roll_decay() {
+    let render = |clip_frames: usize| {
+        let (mut s, t) = session_with_dc(0.5, clip_frames);
+        s.edit.click = false;
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.input = Route::Hardware("In 1".into());
+        tr.mixer.record_arm = true;
+        tr.mixer.inserts[0] = Some(Insert::new("room_reverb"));
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.input = vec![vec![0.0; 512]];
+        eng.recording = true;
+        eng.punch = Some(Range::new(2048, 4096));
+        let mut out = vec![vec![0.0; 512]; 2];
+        let mut punched = Vec::new();
+        for b in 0..8i64 {
+            eng.render(&s, b * 512, 512, &mut out);
+            if (4..8).contains(&b) {
+                punched.extend_from_slice(&out[0]);
+            }
+        }
+        punched
+    };
+    let long = render(4800);
+    let ends_at_punch = render(2048);
+    assert!(long.iter().take(512).any(|x| x.abs() > 1e-4), "the reverb tail rings into the punch");
+    for (i, (a, b)) in long.iter().zip(&ends_at_punch).enumerate() {
+        assert!((a - b).abs() < 1e-6, "punch sample {i}: {a}, but {b} with the clip ending at the punch: the source is heard");
     }
 }
 

@@ -84,6 +84,9 @@ pub(crate) struct Strip {
     pub(crate) align: DelayLine,
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
+    /// The last block fed this track's live input to it ([`listens`]): when that stops, the input
+    /// still in its delay lines is dropped ([`Strip::forget_delay`]).
+    pub(crate) listening: bool,
     pub(crate) outbuf: Vec<Vec<f32>>,
     pub(crate) failures: PluginFailures,
 }
@@ -160,6 +163,14 @@ impl DelayLine {
 }
 
 impl Strip {
+    /// Zero the delay-compensation lines in place (no allocation), so what they hold is never
+    /// played: the live input of a track that stopped hearing it.
+    pub(crate) fn forget_delay(&mut self) {
+        self.align.clear();
+        self.align_pre.clear();
+        self.out_extra.clear();
+    }
+
     pub(crate) fn new() -> Self {
         Strip {
             buf: Vec::new(),
@@ -184,6 +195,7 @@ impl Strip {
             align: DelayLine::default(),
             align_pre: DelayLine::default(),
             out_extra: DelayLine::default(),
+            listening: false,
             outbuf: Vec::new(),
             failures: PluginFailures::default(),
         }
@@ -567,9 +579,24 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
     }
 }
 
+/// Whether this block may feed `t` its live input: an audio track with its input-monitor switch
+/// on, or record-enabled with Options > Monitor Input on Record-Enabled Tracks on while stopped or
+/// recording. A punch-out does not change it, so the input heard up to there plays out.
+pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
+    t.kind == TrackKind::Audio
+        && (t.mixer.input_monitor || (t.mixer.record_arm && (live.monitor_only || live.recording) && crate::monitors_armed_input(s)))
+}
+
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
     let Block { pos, frames, any_solo } = blk;
     zero_buf(&mut strip.buf, frames);
+    // A track that stops hearing its input (the option or its monitor switch turned off) drops
+    // the input its delay compensation still holds, instead of playing it out after the switch.
+    let listening = listens(s, t, live);
+    if strip.listening && !listening {
+        strip.forget_delay();
+    }
+    strip.listening = listening;
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
@@ -585,7 +612,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         // Inside the punch an armed track never plays the take it replaces. With Options > Monitor
         // Input on Record-Enabled Tracks on it plays its input there, or nothing (no input, or no
         // device to give it); with the option off, nothing: its input is only captured (#42). Its
-        // clips play before and after the punch either way.
+        // clips play before and after the punch either way. Only the source is replaced: the
+        // inserts below keep running, so a reverb or delay fed by the pre-roll decays naturally
+        // into the punch, as punching in on hardware does.
         TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
             render_audio_clips(s, t, strip, blk);
             if let ArmedInput::Punch { from, to } = live.armed_input {

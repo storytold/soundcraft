@@ -77,3 +77,19 @@ fn a_session_saved_with_the_option_on_opens_with_it_off() {
     reopened.execute("options.monitor_record_enabled_input", &json!({"value": true})).unwrap();
     assert!(stopped_block(&reopened) > 0.1, "it can still be turned on after opening");
 }
+
+/// Only a JSON boolean sets the option, and only an omitted value toggles it: `"false"`, `0` or
+/// `null` is an error that leaves it off, so the armed input stays silent.
+#[test]
+fn a_value_that_is_not_a_boolean_is_refused_and_changes_nothing() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let track = e.session_mut().track_mut(t).unwrap();
+    track.mixer.record_arm = true;
+    track.mixer.input = Route::Hardware("In 1".into());
+    for value in [json!("false"), json!(0), json!(null), json!("true"), json!(1)] {
+        let r = e.execute("options.monitor_record_enabled_input", &json!({ "value": value }));
+        assert!(r.is_err(), "{value} is refused");
+        assert!(stopped_block(&e).abs() < 1e-6, "{value} leaves the option off");
+    }
+}

@@ -174,8 +174,10 @@ pub struct MixEngine {
     pub recording: bool,
     /// Recording into this range (a punch with pre/post-roll). Record-armed tracks play their clips
     /// before and after it and never the take it replaces inside it: with Options > Monitor Input
-    /// on Record-Enabled Tracks on they hear their input there, to the sample; with it off they are
-    /// silent there and their input is only captured. `None`: they hear their input for the whole
+    /// on Record-Enabled Tracks on they hear their input there, to the sample; with it off their
+    /// source is silent there and their input is only captured. Either way only the source is
+    /// replaced: their inserts keep running, so reverb and delay tails from the pre-roll decay
+    /// naturally into the punch. `None`: they hear their input for the whole
     /// recording with the option on, and are silent with it off (input captured, never the old take).
     pub punch: Option<Range>,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
@@ -319,6 +321,16 @@ impl MixEngine {
         // play, stop and locate.
         self.meters.values_mut().for_each(StripMeter::reset_levels);
         self.main_meter.reset_levels();
+    }
+
+    /// Rendering pauses (stopped, nothing monitored): drop the live input still in the delay
+    /// compensation of the tracks that were hearing it, so monitoring that starts again does not
+    /// replay it. Only those tracks: the rest keep their state. Zeroed in place, no allocation.
+    pub fn forget_live_input(&mut self) {
+        for s in self.strips.values_mut().filter(|s| s.listening) {
+            s.forget_delay();
+            s.listening = false;
+        }
     }
 
     /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
