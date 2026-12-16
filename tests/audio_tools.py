@@ -47,5 +47,14 @@ class AudioTests(unittest.TestCase):
         assert y.shape == x.shape and m["ai"] and not np.allclose(x, y)
 
 
+    def test_words(self):
+        x = np.ones((2, SR*2))
+        words = [dict(text=t, start=a, end=b) for t,a,b in
+                 [("Hi",0,.3),("um",.3,.5),("hi",1.5,1.8)]]
+        y, m = render("word_cuts", x, words=words, fillers=True, pauses=True, pause=.2)
+        assert y.shape == (2, SR) and len(m["words"]) == 2
+        assert abs(m["words"][1]["start"]-.5)<1e-6
+
+
 if __name__ == "__main__":
     unittest.main()

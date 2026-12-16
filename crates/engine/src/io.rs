@@ -20,6 +20,15 @@ pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<()> {
     file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| EngineError::Io(e.to_string()))
 }
 
+pub fn save_subtitles(path: &Path, cues: &str) -> Result<()> {
+    use std::io::Write;
+    if !matches!(path.extension().and_then(OsStr::to_str), Some("srt" | "vtt")) {
+        return Err(EngineError::Io("Use .srt or .vtt".into()));
+    }
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    file.write_all(cues.as_bytes()).map_err(|e| EngineError::Io(e.to_string()))
+}
 mod bundle;
 mod import;
 #[cfg(any(unix, windows))]

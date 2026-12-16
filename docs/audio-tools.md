@@ -23,3 +23,7 @@ Use `clip.wave_process` with clip, page, start, end and tool. The non-editing
 ai (boolean), amount, room, wind and breaths (0 to 1).
 
 From the repository root run `& $python tests/audio_tools.py -v` for the optional integration tests.
+
+## Transcript editor
+
+Install openai-whisper==20250625 with the same interpreter. Put [Whisper tiny](https://openaipublic.azureedge.net/main/whisper/models/65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9/tiny.pt) in the environment root as tiny.pt. The worker verifies its digest. Select speech and transcribe. Speaker estimates cluster utterances by spectral shape and may confuse similar voices. Review timed word checkboxes, preview cuts, then save captions to a new path before applying. Captions are relative to the selection, with one cue per word. Transcripts are temporary. The word_cuts tool also accepts timed words with text, start and end in seconds and an optional cut flag.

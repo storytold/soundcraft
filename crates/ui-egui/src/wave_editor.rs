@@ -21,6 +21,7 @@ mod studio;
 mod tools;
 mod unmix;
 mod voice;
+mod word_cuts;
 use tools::{Mode, Tools};
 
 const WIDTH: usize = 1024;
@@ -106,6 +107,7 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 fresh.path = ed.path;
                 fresh.studio = ed.studio;
+                fresh.studio.lab = Default::default();
                 fresh.studio.scan = Value::Null;
                 fresh.db = ed.db;
                 ed = fresh;
@@ -388,6 +390,7 @@ impl Editor {
             match Self::at_page(app, id, page) {
                 Ok(mut fresh) => {
                     fresh.studio = std::mem::take(&mut self.studio);
+                    fresh.studio.lab = Default::default();
                     fresh.studio.scan = Value::Null;
                     *self = fresh;
                 }

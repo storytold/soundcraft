@@ -52,6 +52,7 @@ fn process(_: &AudioBuffer, _: &Value, _: impl Fn() -> bool) -> Result<(Value, V
 fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<(Value, Vec<Vec<f32>>)> {
     let script = match p["tool"].as_str() {
         Some("studio_voice") => include_str!("studio_voice.py"),
+        Some("word_cuts") => include_str!("word_cuts.py"),
         _ => return Err(bad(EDIT, "Unknown audio tool")),
     };
     crate::io::neural::render(input, p, script, cancel)

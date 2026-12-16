@@ -1,0 +1,70 @@
+"""Word timecodes are relative to the selected audio, in seconds."""
+def transcribe(x, rate, p):
+    import torch
+    import whisper
+    torch.set_num_threads(min(4, os.cpu_count() or 1))
+    model = whisper.load_model(str(checked("tiny.pt", "65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9")), device="cpu")
+    mono = convert(x.mean(axis=0), rate, 16000)
+    result = model.transcribe(mono, fp16=False, word_timestamps=True, temperature=0,
+                              condition_on_previous_text=False, language=p.get("language") or None, verbose=None)
+    words = []
+    for seg in result["segments"]:
+        for item in seg.get("words", []):
+            words.append(dict(text=item["word"].strip(), start=item["start"], end=item["end"]))
+    if not words:
+        raise ValueError("No speech detected")
+    # Optional two-cluster voice estimates. Group neighbours into utterances first.
+    boundaries = [0] + [i for i in range(1,len(words)) if words[i]["start"]-words[i-1]["end"] > .35] + [len(words)]
+    if p.get("speakers") and len(boundaries) >= 3:
+        features = []
+        for a,b in zip(boundaries,boundaries[1:]):
+            frame = mono[int(words[a]["start"]*16000):int(words[b-1]["end"]*16000)]
+            spec = abs(np.fft.rfft(np.pad(frame, (0, 512-len(frame)%512)).reshape(-1,512))).mean(axis=0)
+            feat = np.log(1e-6+spec[2:130].reshape(16,8).mean(axis=1))
+            features.append(feat-feat.mean())
+        from scipy.cluster.vq import kmeans2
+        _, labels = kmeans2(np.stack(features), 2, minit="++", seed=1)
+        for a,b,label in zip(boundaries,boundaries[1:],labels):
+            for w in words[a:b]:
+                w["speaker"] = int(label)+1
+    return words
+
+
+def process(x, rate, p):
+    words = p.get("words") or transcribe(x, rate, p)
+    skip = []
+    previous = ""
+    last = 0
+    limit = number(p, "pause", .45, .05, 5.)
+    for w in words:
+        a, b = round(w["start"]*rate), round(w["end"]*rate)
+        if not 0 <= a <= b <= x.shape[1]+rate*.1 or a < last-rate*.1:
+            raise ValueError("Invalid word timing")
+        token = w["text"].lower().strip(".,!?- ")
+        filler = token in ("\u00e4h","\u00e4hm","\u00f6hm","uh","um","erm","hm")
+        w["suggest"] = filler or bool(token and token == previous)
+        if w.get("cut") or (p.get("fillers") and filler) or (p.get("repeats") and previous == token):
+            skip.append((a,b))
+        if last and p.get("pauses") and a-last > rate*limit:
+            keep = int(rate*limit/2)
+            skip.append((last+keep,a-keep))
+        previous, last = token, b
+    keep = np.ones(x.shape[1],dtype=bool)
+    for a,b in skip:
+        keep[a:b] = False
+    if not keep.any():
+        raise ValueError("Keep at least one word")
+    y = x[:,keep].copy()
+    cuts = np.flatnonzero(np.diff(np.flatnonzero(keep))>1)+1
+    for at in cuts:
+        n = min(rate//250, at, y.shape[1]-at)
+        fade = np.linspace(0,1,n)
+        y[:, at-n:at] *= 1-fade
+        y[:, at:at+n] *= fade
+    clock = np.concatenate(([0], np.cumsum(keep)))
+    edited = []
+    for w in words:
+        a,b = [clock[min(round(w[k]*rate),len(keep))]/rate for k in ("start","end")]
+        if b>a:
+            edited.append(dict(w,start=float(a),end=float(b)))
+    return y, {"words": edited, "removed": int((~keep).sum())}
