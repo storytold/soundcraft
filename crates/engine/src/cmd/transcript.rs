@@ -15,7 +15,6 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use craft_asr::transcribe::{self as asr, Options, Transcriber, models};
 use serde_json::{Value, json};
 use soundcraft_model::{ClipContent, ClipId, TrackId};
-use soundcraft_time::Samples;
 
 use super::{CommandSpec, always, bad, clip_ids_param, str_param};
 use crate::{Engine, Result, cmd};
@@ -80,7 +79,13 @@ fn model_param(cmd: &str, p: &Value) -> Result<&'static models::ModelInfo> {
 }
 
 fn list_models(e: &mut Engine, _: &Value) -> Result<Value> {
-    let dir = e.speech_models.clone();
+    Ok(model_list(e.speech_models.clone()))
+}
+
+/// What `transcript.models` reports for the speech-model folder `dir`. Whether a model is installed
+/// is found by reading and hashing its files, which takes a while for models of hundreds of MB, so
+/// the app calls this on a thread of its own rather than through the command.
+pub fn model_list(dir: Option<PathBuf>) -> Value {
     let list: Vec<Value> = models::catalogue()
         .iter()
         .map(|m| {
@@ -98,13 +103,13 @@ fn list_models(e: &mut Engine, _: &Value) -> Result<Value> {
             })
         })
         .collect();
-    Ok(json!({
+    json!({
         "models": list,
         "default": models::DEFAULT_MODEL,
         "transcribe": asr::available(),
         "download": cfg!(feature = "speech-download"),
         "dir": dir.map(|d| d.to_string_lossy().into_owned()),
-    }))
+    })
 }
 
 fn download_model(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -185,11 +190,11 @@ fn remove_model(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// The recogniser a transcription uses: the engine's own [`Engine::transcriber`] when one is set
-/// (tests and agents that bring their own transcript), otherwise a downloaded model, loaded when
-/// the job runs.
+/// (tests and agents that bring their own transcript), otherwise a downloaded model, checked and
+/// loaded when the job runs.
 enum Recogniser {
     Ready(Arc<dyn Transcriber>),
-    Load(PathBuf, &'static str),
+    Load(PathBuf, &'static models::ModelInfo),
 }
 
 fn recogniser(e: &Engine, cmd: &str, p: &Value) -> Result<Recogniser> {
@@ -202,36 +207,36 @@ fn recogniser(e: &Engine, cmd: &str, p: &Value) -> Result<Recogniser> {
     if !asr::available() {
         return Err(bad(cmd, "this build cannot transcribe (built without the `whisper` feature)"));
     }
-    if !models::installed(&dir, m) {
-        return Err(bad(cmd, format!("{} is not downloaded yet (transcript.download_model)", m.name)));
-    }
-    Ok(Recogniser::Load(dir, m.id))
+    // whether the model is all there is found by hashing its files: the job does that when it runs
+    Ok(Recogniser::Load(dir, m))
 }
 
-/// One clip's audio, ready for the recogniser.
-struct Prepared {
+/// One clip a transcription hears, checked but not rendered yet.
+struct Planned {
     id: ClipId,
     track: TrackId,
-    /// The clip's start on the timeline.
-    start: Samples,
-    /// Mono at the recogniser's rate.
-    speech: Vec<f32>,
+    /// Where the clip sits on the timeline.
+    range: soundcraft_time::Range,
+    name: String,
 }
 
-/// A transcription prepared on the caller's thread (the clips rendered as heard) and run on any
-/// thread, so the app can keep drawing and stop it: what `transcript.clips` does.
+/// A transcription checked on the caller's thread and run on any thread, so the app can keep
+/// drawing and stop it: what `transcript.clips` does. The run renders each clip as heard from a
+/// copy of the session taken when the job was made, so nothing heavy happens on the caller's
+/// thread and later edits do not change what is heard.
 pub struct TranscribeJob {
     recogniser: Recogniser,
     opts: Options,
     rate: u32,
-    clips: Vec<Prepared>,
+    session: soundcraft_model::Session,
+    clips: Vec<Planned>,
     stop: AtomicBool,
-    /// Thousandths of the speech heard so far.
+    /// Thousandths of the clips' length heard so far.
     done: AtomicU32,
 }
 
-/// The transcription `transcript.clips` runs for `p`: the clips checked and rendered as heard
-/// (gain, envelope and fades applied), the recogniser chosen.
+/// The transcription `transcript.clips` runs for `p`: the clips checked (audio, not too long to
+/// hear or render) and the recogniser chosen. Rendering waits for [`TranscribeJob::run`].
 pub fn transcribe_job(e: &Engine, p: &Value) -> Result<TranscribeJob> {
     let cmd = "transcript.clips";
     let ids: Vec<ClipId> = clip_ids_param(e, p);
@@ -260,18 +265,11 @@ pub fn transcribe_job(e: &Engine, p: &Value) -> Result<TranscribeJob> {
         // nor a clip longer than one offline render holds, which would come back cut short too
         let channels = s.track(track).map_or(1, |t| t.channels());
         crate::io::refuse_longer(s, cmd, &clip.name, "transcribe", range.end - range.start, crate::io::render_limit(channels))?;
-        // only this clip: one overlapping it on the track (clip-group import allows that) would be
-        // mixed in and its words given to this clip
-        let mut alone = s.clone();
-        if let Some(pl) = alone.track_mut(track).and_then(|t| t.playlist_mut()) {
-            pl.clips.retain(|c| c.id == id);
-        }
-        let audio = crate::io::render_track_checked(&alone, track, range, &clip.name, soundcraft_mix::render_clips)?;
-        let mono = asr::downmix(&audio);
-        let speech = craft_asr::audio::resample_linear(&mono, rate, asr::SAMPLE_RATE);
-        clips.push(Prepared { id, track, start: range.start, speech });
+        clips.push(Planned { id, track, range, name: clip.name.clone() });
     }
-    Ok(TranscribeJob { recogniser, opts, rate, clips, stop: AtomicBool::new(false), done: AtomicU32::new(0) })
+    // the audio is shared, not copied: this copies the session's lists, not its sound
+    let session = s.clone();
+    Ok(TranscribeJob { recogniser, opts, rate, session, clips, stop: AtomicBool::new(false), done: AtomicU32::new(0) })
 }
 
 impl TranscribeJob {
@@ -280,7 +278,7 @@ impl TranscribeJob {
         self.clips.len()
     }
 
-    /// How much of the speech has been heard, 0 to 1.
+    /// How much of the clips has been heard, 0 to 1.
     pub fn progress(&self) -> f32 {
         self.done.load(Ordering::Relaxed) as f32 / 1000.0
     }
@@ -290,29 +288,58 @@ impl TranscribeJob {
         self.stop.store(true, Ordering::Relaxed);
     }
 
-    /// Hear every clip: the words of each, start and end in session samples.
+    fn stopped(&self) -> Result<()> {
+        if self.stop.load(Ordering::Relaxed) { Err(bad("transcript.clips", "stopped")) } else { Ok(()) }
+    }
+
+    /// One clip as heard on its track (gain, envelope, fades and clip effects applied), mono at
+    /// the recogniser's rate.
+    fn prepare(&self, c: &Planned) -> Result<Vec<f32>> {
+        // only this clip: one overlapping it on the track (clip-group import allows that) would be
+        // mixed in and its words given to this clip
+        let mut alone = self.session.clone();
+        if let Some(pl) = alone.track_mut(c.track).and_then(|t| t.playlist_mut()) {
+            pl.clips.retain(|x| x.id == c.id);
+        }
+        let audio = crate::io::render_track_checked(&alone, c.track, c.range, &c.name, soundcraft_mix::render_clips)?;
+        self.stopped()?;
+        let mono = asr::downmix(&audio);
+        drop(audio);
+        Ok(craft_asr::audio::resample_linear(&mono, self.rate, asr::SAMPLE_RATE))
+    }
+
+    /// Hear every clip: the words of each, start and end in session samples. Checks the model's
+    /// files, renders each clip and listens to it, stopping between steps when asked.
     pub fn run(&self) -> Result<Value> {
         let cmd = "transcript.clips";
         let t = match &self.recogniser {
             Recogniser::Ready(t) => Arc::clone(t),
-            Recogniser::Load(dir, id) => asr::load(dir, id).map_err(|err| bad(cmd, err.to_string()))?,
+            Recogniser::Load(dir, m) => {
+                if !models::installed(dir, m) {
+                    return Err(bad(cmd, format!("{} is not downloaded yet (transcript.download_model)", m.name)));
+                }
+                self.stopped()?;
+                asr::load(dir, m.id).map_err(|err| bad(cmd, err.to_string()))?
+            }
         };
-        let total = self.clips.iter().map(|c| c.speech.len()).sum::<usize>().max(1) as f64;
-        let mut before = 0usize;
+        let total = self.clips.iter().map(|c| (c.range.end - c.range.start).max(1) as f64).sum::<f64>().max(1.0);
+        let mut before = 0.0f64;
         let mut out = Vec::new();
         for c in &self.clips {
-            let len = c.speech.len();
+            self.stopped()?;
+            let len = (c.range.end - c.range.start).max(1) as f64;
+            let speech = self.prepare(c)?;
             let mut heard = |part: f32, _: &str| {
-                let at = (before as f64 + f64::from(part.clamp(0.0, 1.0)) * len as f64) / total;
+                let at = (before + f64::from(part.clamp(0.0, 1.0)) * len) / total;
                 self.done.store((at * 1000.0) as u32, Ordering::Relaxed);
                 !self.stop.load(Ordering::Relaxed)
             };
-            let words = t.transcribe(&c.speech, &self.opts, &mut heard).map_err(|err| match err {
+            let words = t.transcribe(&speech, &self.opts, &mut heard).map_err(|err| match err {
                 asr::SpeechError::Cancelled => bad(cmd, "stopped"),
                 err => bad(cmd, format!("clip {}: {err}", c.id.0)),
             })?;
             before += len;
-            let at = |tick: craft_time::Tick| c.start + ticks_to_samples(tick, self.rate);
+            let at = |tick: craft_time::Tick| c.range.start + ticks_to_samples(tick, self.rate);
             let list: Vec<Value> = words
                 .words
                 .iter()
