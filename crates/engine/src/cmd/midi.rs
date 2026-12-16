@@ -1,5 +1,5 @@
 //! MIDI note editing (MIDI Editor, pencil on MIDI tracks).
-use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, str_param, tracks_required};
+use super::{CommandSpec, always, bad, clip_id, has_tracks, i64_or, range_param, str_param, track_param, tracks_required};
 
 use crate::{Engine, Result, cmd};
 use serde_json::{Value, json};
@@ -31,6 +31,15 @@ pub fn specs() -> Vec<CommandSpec> {
             "{clip, string: 1-6 (1 = high E, standard tuning), fret: 0-24, start_ticks? (default: the insertion point, which then moves on by the length), length_ticks? (default: the grid), velocity?: 100}",
             always,
             fret_write
+        ),
+        cmd!(
+            noundo "midi.audition",
+            "Audition Note",
+            [],
+            None,
+            "{track, on: bool, note: 0-127 (required with on: true; without it, on: false releases every auditioned note on the track), velocity?: 1-127 (default 100)}",
+            always,
+            audition
         ),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
     ]
@@ -95,6 +104,57 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
         e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));
     }
     Ok(json!({"view": view.id()}))
+}
+
+/// Sound or release a note on a track's instrument, the way the MIDI Editor's piano keys and frets
+/// do, whether or not the track is armed or monitored. The host plays it on the audio output; the
+/// reply says `sent: false`, with a `reason`, when nothing can sound it (no audio output, as in
+/// the CLI and headless MCP, no instrument on the track, or an inactive track), so a caller never
+/// takes a silent note for a played one. Releases follow the same path: whoever sounds a note
+/// releases it, or releases them all with `{track, on: false}`.
+fn audition(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.audition";
+    let track = track_param(e, CMD, p, "track")?.ok_or_else(|| bad(CMD, "`track` required"))?;
+    let on = p.get("on").ok_or_else(|| bad(CMD, "`on` required: true sounds the note, false releases it"))?;
+    let on = on.as_bool().ok_or_else(|| bad(CMD, "`on` must be true or false"))?;
+    let note = match p.get("note") {
+        None if on => return Err(bad(CMD, "`note` required: a MIDI pitch, 0-127")),
+        None => None,
+        Some(v) => {
+            Some(v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| *n <= 127).ok_or_else(|| bad(CMD, "`note` must be a MIDI pitch, 0-127"))?)
+        }
+    };
+    let velocity = match p.get("velocity") {
+        None => 100,
+        Some(v) => {
+            v.as_u64().and_then(|n| u8::try_from(n).ok()).filter(|n| (1..=127).contains(n)).ok_or_else(|| bad(CMD, "`velocity` must be 1-127"))?
+        }
+    };
+    let t = e.session().track(track).ok_or_else(|| bad(CMD, "no such track"))?;
+    if !t.kind.is_midi() {
+        return Err(bad(CMD, format!("`{}` is not a MIDI or instrument track", t.name)));
+    }
+    let why = if t.inactive {
+        Some(("inactive", "the track is inactive"))
+    } else if t.instrument.is_none() {
+        Some(("no_instrument", "the track has no instrument to play the note"))
+    } else if !e.live_audio {
+        Some(("no_audio_output", "there is no audio output to play the note on (the CLI and headless MCP have none)"))
+    } else {
+        None
+    };
+    // A release goes out even when nothing could sound now: the note may have been sounded
+    // before the track or the output changed.
+    let send = why.is_none() || (!on && e.live_audio);
+    if send {
+        e.transport_requests.push(crate::TransportRequest::Audition { track, note, velocity: if on { velocity } else { 0 } });
+    }
+    let mut reply = json!({"track": track.0, "note": note, "on": on, "sent": send});
+    if let Some((code, message)) = why.filter(|_| !send) {
+        reply["reason"] = json!(code);
+        reply["message"] = json!(message);
+    }
+    Ok(reply)
 }
 
 /// The open strings of a six-string guitar in standard tuning, as MIDI pitches, from string 1 (the
@@ -307,6 +367,7 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::TransportRequest;
     use soundcraft_model::{ChannelFormat, TrackKind};
 
     #[test]
@@ -374,6 +435,65 @@ mod tests {
         let at = e.session().edit.selection;
         e.execute("midi.fret_write", &json!({"clip": clip, "string": 6, "fret": 3, "start_ticks": 240})).unwrap();
         assert_eq!(e.session().edit.selection, at);
+    }
+
+    #[test]
+    fn an_audition_goes_to_an_unarmed_track_and_its_release_follows() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        e.session_mut().track_mut(t).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
+        assert!(!e.session().track(t).unwrap().mixer.record_arm);
+        // No audio output (the CLI, headless MCP): the reply says so, and nothing is queued.
+        let r = e.execute("midi.audition", &json!({"track": t.0, "note": 60, "on": true})).unwrap();
+        assert_eq!((r["sent"].clone(), r["reason"].clone()), (json!(false), json!("no_audio_output")));
+        assert!(e.transport_requests.is_empty());
+        // With one, the note goes to the host, then its release, then a release of them all.
+        e.live_audio = true;
+        let r = e.execute("midi.audition", &json!({"track": "Keys", "note": 60, "velocity": 90, "on": true})).unwrap();
+        assert_eq!(r["sent"], true);
+        e.execute("midi.audition", &json!({"track": t.0, "note": 60, "on": false})).unwrap();
+        e.execute("midi.audition", &json!({"track": t.0, "on": false})).unwrap();
+        assert_eq!(
+            e.transport_requests,
+            [
+                TransportRequest::Audition { track: t, note: Some(60), velocity: 90 },
+                TransportRequest::Audition { track: t, note: Some(60), velocity: 0 },
+                TransportRequest::Audition { track: t, note: None, velocity: 0 },
+            ]
+        );
+        assert!(!e.can_undo(), "auditioning changes nothing in the session");
+        // A track without an instrument says why it is silent, and still lets a release through.
+        e.transport_requests.clear();
+        e.session_mut().track_mut(t).unwrap().instrument = None;
+        let r = e.execute("midi.audition", &json!({"track": t.0, "note": 60, "on": true})).unwrap();
+        assert_eq!((r["sent"].clone(), r["reason"].clone()), (json!(false), json!("no_instrument")));
+        assert_eq!(e.execute("midi.audition", &json!({"track": t.0, "note": 60, "on": false})).unwrap()["sent"], true);
+    }
+
+    #[test]
+    fn a_hostile_audition_is_refused_and_queues_nothing() {
+        let mut e = Engine { live_audio: true, ..Default::default() };
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        e.session_mut().track_mut(t).unwrap().instrument = Some(soundcraft_model::Insert::new("subtractive_synth"));
+        let audio = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
+        for p in [
+            json!({"track": 999_999, "note": 60, "on": true}),
+            json!({"track": "nobody", "note": 60, "on": true}),
+            json!({"track": audio.0, "note": 60, "on": true}),
+            json!({"note": 60, "on": true}),
+            json!({"track": t.0, "note": 128, "on": true}),
+            json!({"track": t.0, "note": -1, "on": true}),
+            json!({"track": t.0, "note": "C3", "on": true}),
+            json!({"track": t.0, "note": 60.5, "on": true}),
+            json!({"track": t.0, "on": true}),
+            json!({"track": t.0, "note": 60}),
+            json!({"track": t.0, "note": 60, "on": "yes"}),
+            json!({"track": t.0, "note": 60, "on": true, "velocity": 0}),
+            json!({"track": t.0, "note": 60, "on": true, "velocity": 300}),
+        ] {
+            assert!(e.execute("midi.audition", &p).is_err(), "{p} should be refused");
+        }
+        assert!(e.transport_requests.is_empty());
     }
 
     #[test]

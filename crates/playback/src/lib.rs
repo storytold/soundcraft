@@ -53,6 +53,7 @@ pub use callback::AudioHealth;
 /// marked thread itself; the cpal callbacks here set it.
 pub use soundcraft_mix::{mark_audio_thread, on_audio_thread};
 
+mod audition;
 mod callback;
 mod stream;
 
@@ -157,6 +158,8 @@ struct Shared {
     meters: Mutex<MeterSnapshot>,
     /// What the output stream's callbacks report (see [`OutputLatency`]).
     output_latency: OutputLatency,
+    /// Notes the editor auditions, for the callback ([`Player::audition`]).
+    audition: audition::AuditionQueue,
 }
 
 /// The output latency the stream's callbacks report: from a callback to when its first frame is
@@ -298,6 +301,7 @@ impl Player {
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
             output_latency: Default::default(),
+            audition: Default::default(),
         });
         let want = session.sample_rate.hz();
         let want_ch = u16::try_from(main_channels(&session)).unwrap_or(2);
@@ -578,6 +582,15 @@ impl Player {
     /// Play MIDI devices through record-enabled and input-monitored MIDI and instrument tracks.
     pub fn set_midi(&self, feed: Arc<midi::MidiFeed>) {
         let _ = self.tx.send(Cmd::Midi(feed));
+    }
+
+    /// Sound or release a note on `track`'s instrument, whether or not the track is
+    /// record-enabled or monitored (the editor's piano keys and frets). The callback plays it at
+    /// its next block, also while the transport is stopped. False when the queue was full: the
+    /// note is dropped, and every auditioned note is released at the next block, as the dropped
+    /// one may have been a release. With the silent clock (no device) nothing is heard.
+    pub fn audition(&self, track: TrackId, event: soundcraft_mix::AuditionEvent) -> bool {
+        self.shared.audition.push(soundcraft_mix::Audition { track, event })
     }
 
     pub fn set_recording(&self, on: bool) {

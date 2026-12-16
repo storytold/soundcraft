@@ -225,6 +225,7 @@ pub(crate) const MIDI_EVENTS: usize = 256;
 fn new_engine(sr: f32) -> MixEngine {
     let mut m = MixEngine::new(sr, BLOCK);
     m.midi = Vec::with_capacity(MIDI_EVENTS);
+    m.audition = Vec::with_capacity(crate::audition::AUDITIONS);
     m.set_external_instances(true);
     m.metronome = true;
     m
@@ -651,6 +652,22 @@ impl AudioState {
         self.midi_lost = u64::MAX;
     }
 
+    /// Hand the engine the auditions queued since the last callback, for the next block it
+    /// renders. What does not fit counts as dropped: every auditioned note is released after
+    /// the ones it gets.
+    fn take_auditions(&mut self) {
+        while let Some(a) = self.shared.audition.pop() {
+            if self.mix.audition.len() < self.mix.audition.capacity() {
+                self.mix.audition.push(a);
+            } else {
+                self.mix.audition_lost = true;
+            }
+        }
+        if self.shared.audition.take_lost() {
+            self.mix.audition_lost = true;
+        }
+    }
+
     /// Hand the engine the live MIDI events due in the next `n` frames.
     fn due_midi(&mut self, n: usize) {
         self.mix.midi.clear();
@@ -726,6 +743,9 @@ impl AudioState {
         self.mix.recording = self.recording;
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
+        // The block played the auditions.
+        self.mix.audition.clear();
+        self.mix.audition_lost = false;
         self.send_garbage();
         self.pending_len = n;
         self.publish_meters();
@@ -829,7 +849,11 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
-        let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
+        // A note the editor auditions plays while stopped too, until its tail has rung out.
+        self.take_auditions();
+        let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
+        let monitoring =
+            midi_live || auditioning || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
         if !self.playing && !monitoring {
             self.drop_midi();
             out.iter_mut().for_each(|x| *x = 0.0);

@@ -2214,6 +2214,80 @@ fn live_midi_plays_record_enabled_instruments_while_stopped() {
     assert!(live_peak(&mut eng, &s, &[], 400) < 1e-4);
 }
 
+/// Renders `blocks` stopped blocks with the auditions in the first one and returns the last
+/// block's peak.
+fn audition_peak(eng: &mut MixEngine, s: &Session, auditions: &[Audition], blocks: usize) -> f32 {
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.monitor_only = true;
+    eng.audition.clear();
+    eng.audition.extend_from_slice(auditions);
+    for _ in 0..blocks {
+        eng.render(s, 0, 512, &mut out);
+        eng.audition.clear();
+        eng.audition_lost = false;
+    }
+    peak(&out[0])
+}
+
+#[test]
+fn an_audition_sounds_on_a_track_that_is_neither_armed_nor_monitored() {
+    let s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    assert!(!midi_thru(&s.tracks[0]), "the track does not take live input");
+    let on = |note| Audition { track: t, event: AuditionEvent::On { note, velocity: 100 } };
+    let off = |note| Audition { track: t, event: AuditionEvent::Off { note } };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    assert!(audition_peak(&mut eng, &s, &[on(60)], 8) > 0.01, "the auditioned note sounds while stopped");
+    assert!(audition_peak(&mut eng, &s, &[], 40) > 0.01, "and is held until its release");
+    assert!(eng.auditioning());
+    assert!(audition_peak(&mut eng, &s, &[off(60)], 400) < 1e-4, "its release ends it");
+    // The tail is over: the stopped engine has nothing to render for it any more.
+    assert!(!eng.auditioning());
+    // An audition for another track leaves this one silent.
+    let other = Audition { track: soundcraft_model::TrackId(t.0 + 1000), event: AuditionEvent::On { note: 60, velocity: 100 } };
+    assert_eq!(audition_peak(&mut eng, &s, &[other], 8), 0.0);
+}
+
+#[test]
+fn an_auditioned_note_outlasts_a_device_release_and_ends_with_all_off_or_a_loss() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    audition_peak(&mut eng, &s, &[on], 4);
+    // A keyboard plays the same pitch and lets go: the audition still holds it.
+    live_peak(&mut eng, &s, &[(0x90, 60, 100)], 4);
+    assert!(live_peak(&mut eng, &s, &[(0x80, 60, 0)], 40) > 0.01, "the device's release cut the audition");
+    // The track stops taking live input: what the device held goes, the audition stays.
+    s.track_mut(t).unwrap().mixer.record_arm = false;
+    assert!(audition_peak(&mut eng, &s, &[], 40) > 0.01, "leaving record cut the audition");
+    assert!(audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::AllOff }], 400) < 1e-4, "all off releases it");
+    // Dropped auditions release what is held, as their release may be among them.
+    audition_peak(&mut eng, &s, &[on], 4);
+    eng.audition_lost = true;
+    assert!(audition_peak(&mut eng, &s, &[], 400) < 1e-4, "a loss leaves the audition held");
+}
+
+#[test]
+fn hostile_auditions_stay_in_range_and_a_stop_ends_what_they_hold() {
+    let s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    // Out-of-range bytes are masked; a release of a note never auditioned does nothing.
+    let hostile = [
+        Audition { track: t, event: AuditionEvent::On { note: 0xFF, velocity: 0 } },
+        Audition { track: t, event: AuditionEvent::Off { note: 200 } },
+        Audition { track: t, event: AuditionEvent::Off { note: 61 } },
+    ];
+    audition_peak(&mut eng, &s, &hostile, 4);
+    // A stop silences the instrument and forgets the audition; its late release is harmless.
+    eng.reset();
+    let late = [Audition { track: t, event: AuditionEvent::Off { note: 0x7F } }];
+    assert!(audition_peak(&mut eng, &s, &late, 400) < 1e-4);
+    assert!(!eng.auditioning());
+}
+
 #[test]
 fn live_midi_honours_the_track_input_device_and_channel() {
     let mut s = synth_session(-6.0);

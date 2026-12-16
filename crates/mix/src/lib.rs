@@ -81,7 +81,7 @@ mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
-pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
+pub use live_midi::{AUDITION_TAIL_SECS, Audition, AuditionEvent, LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
 use midi::sync_sample;
 pub use offline::{
@@ -166,6 +166,13 @@ pub struct MixEngine {
     /// Ports ([`midi_port_bit`]) whose events were dropped before this block, set by the audio
     /// host for one block: what they hold is released at its start, before `midi` is played.
     pub midi_lost: u64,
+    /// Notes the editor auditions for the next block, set by the audio host: each reaches its
+    /// track's instrument whether or not the track is record-enabled or monitored (see
+    /// [`Audition`]). Keep its capacity; `render` only reads.
+    pub audition: Vec<Audition>,
+    /// Auditions were dropped before this block, set by the audio host for one block: after
+    /// `audition` is played, every auditioned note is released, as a release may be among them.
+    pub audition_lost: bool,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
     /// Recording: record-armed tracks hear their input (auto input).
@@ -213,6 +220,8 @@ impl MixEngine {
             midi: Vec::new(),
             midi_ports: None,
             midi_lost: 0,
+            audition: Vec::new(),
+            audition_lost: false,
             monitor_only: false,
             recording: false,
             punch: None,
@@ -485,6 +494,12 @@ impl MixEngine {
         self.write_output(s, blk, out);
     }
 
+    /// Whether an instrument holds an auditioned note, or still rings after one: a stopped host
+    /// keeps rendering meanwhile, though nothing is monitored.
+    pub fn auditioning(&self) -> bool {
+        self.strips.values().any(|s| s.live.auditioning())
+    }
+
     /// The live audio and MIDI input of the block.
     fn live_input(&self, armed_input: ArmedInput) -> LiveInput<'_> {
         LiveInput {
@@ -492,6 +507,8 @@ impl MixEngine {
             midi: &self.midi,
             ports: self.midi_ports.as_deref(),
             midi_lost: self.midi_lost,
+            audition: &self.audition,
+            audition_lost: self.audition_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
             armed_input,

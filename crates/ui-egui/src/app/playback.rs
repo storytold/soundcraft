@@ -432,9 +432,40 @@ impl SoundApp {
         }
     }
 
+    /// Send the auditions `midi.audition` queued to the player now, without waiting for the next
+    /// frame: the editor's piano keys and frets sound as they are pressed.
+    pub(crate) fn forward_auditions(&mut self) {
+        let mut reqs = std::mem::take(&mut self.engine.transport_requests);
+        reqs.retain(|r| match *r {
+            TransportRequest::Audition { track, note, velocity } => {
+                self.send_audition(track, note, velocity);
+                false
+            }
+            _ => true,
+        });
+        // Nothing else adds requests meanwhile; keep any that came before, in order.
+        reqs.append(&mut self.engine.transport_requests);
+        self.engine.transport_requests = reqs;
+    }
+
+    /// One audition to the player: `velocity` 0 releases `note`, no `note` releases them all.
+    fn send_audition(&self, track: soundcraft_model::TrackId, note: Option<u8>, velocity: u8) {
+        use soundcraft_mix::AuditionEvent;
+        let Some(p) = &self.player else { return };
+        let event = match note {
+            Some(note) if velocity > 0 => AuditionEvent::On { note, velocity },
+            Some(note) => AuditionEvent::Off { note },
+            None => AuditionEvent::AllOff,
+        };
+        // A full queue makes the engine release every auditioned note: none is left sounding.
+        let _ = p.audition(track, event);
+    }
+
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
+        // `midi.audition` tells its callers whether a note can be heard: not with the silent clock.
+        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent);
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
             match r {
@@ -534,6 +565,7 @@ impl SoundApp {
                 }
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
                 TransportRequest::AllNotesOff => {}
+                TransportRequest::Audition { track, note, velocity } => self.send_audition(track, note, velocity),
             }
         }
         // Read back the position.

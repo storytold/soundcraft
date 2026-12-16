@@ -436,6 +436,8 @@ impl SoundApp {
         mix_window::announce_send_pre_fader_changes(self, &ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
+        // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
+        crate::midi_editor::settle_audition(self, &ctx);
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
         crate::control::injected_settled(self, &ctx);
         // The pass that actually received the injected events has already dispatched their widget

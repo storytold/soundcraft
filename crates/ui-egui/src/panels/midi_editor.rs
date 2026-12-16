@@ -1,14 +1,16 @@
 //! The MIDI Editor: a piano roll with a velocity lane, or a fretboard, docked under the Edit window.
+//! Its piano keys and frets sound their note on the track's instrument ([`audition`]).
 
+mod audition;
 mod fretboard;
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
-use egui::{Align2, Color32, CursorIcon, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Color32, CursorIcon, Key, Modifiers, PointerButton, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_engine::cmd::MidiEditorView;
 use soundcraft_midi::Note;
-use soundcraft_model::{ClipContent, ClipId, Session, Tool};
+use soundcraft_model::{ClipContent, ClipId, Session, Tool, TrackId};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 const KEY_W: f32 = 48.0;
@@ -31,6 +33,10 @@ pub struct MidiEditorState {
     /// The string each note written from the Fretboard view went on, by clip, start tick and
     /// pitch, so the neck marks it there rather than at the lowest fret that plays it.
     pub(crate) fingering: std::collections::HashMap<(u64, i64, u8), usize>,
+    /// The note the editor sounds on the track's instrument.
+    pub(crate) audition: audition::AuditionState,
+    /// The piano key the keyboard has chosen (`None`: middle C), which Enter sounds.
+    pub(crate) key: Option<u8>,
 }
 
 impl MidiEditorState {
@@ -52,6 +58,11 @@ impl MidiEditorState {
     pub(crate) fn has_note_interaction(&self) -> bool {
         self.clip.is_some() && (!self.selected.is_empty() || self.drag.is_some() || self.band.is_some())
     }
+}
+
+/// End of a UI pass: release an auditioned note nobody holds any more (see [`audition`]).
+pub(crate) fn settle_audition(app: &mut SoundApp, ctx: &egui::Context) {
+    audition::settle(app, ctx);
 }
 
 /// The end of a note a drag trims.
@@ -298,7 +309,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             let s = app.engine.session();
             s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate) - s.tempo.samples_to_ticks(clip.start, s.sample_rate)
         };
-        fretboard::show(app, ui, Rect::from_min_max(pos2(full.min.x, header.max.y), full.max), cid, &sequence.notes, at);
+        fretboard::show(app, ui, Rect::from_min_max(pos2(full.min.x, header.max.y), full.max), (track, cid), &sequence.notes, at);
         return;
     }
     ui.painter().text(
@@ -341,7 +352,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Notes.
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
     draw_notes(app, &painter, &g, base);
-    note_pointer(app, ui, &g, cid, s.edit.tool == Tool::Pencil);
+    note_pointer(app, ui, &g, (track, cid), s.edit.tool == Tool::Pencil);
+    piano_keys(app, ui, &g, track);
     note_keys(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
 }
@@ -598,7 +610,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
 }
 
 /// Pointer interaction on the roll: note and band selection, drags and clicks.
-fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, pencil: bool) {
+fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, (track, cid): (TrackId, ClipId), pencil: bool) {
     let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
@@ -689,7 +701,9 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, penc
                 } else {
                     app.midi.selected = vec![i];
                 }
-                // Audition on the instrument would go here (needs a live MIDI input path).
+                if let Some(n) = sequence.notes.get(i) {
+                    audition::tap(app, track, n.pitch, n.velocity);
+                }
             }
             None if pencil => {
                 let pitch = g.pitch_at(p.y).clamp(0, 127);
@@ -732,6 +746,67 @@ fn trim_feedback(app: &SoundApp, ui: &Ui, g: &Roll<'_>, resp: &egui::Response) {
     // A halo in the window background keeps the bracket visible on light and dark notes alike.
     painter.add(Shape::line(points.clone(), Stroke::new(4.0, t.window_bg)));
     painter.add(Shape::line(points, Stroke::new(2.0, t.text)));
+}
+
+/// The piano keys left of the roll. Pressing one sounds its note on the track's instrument until the
+/// button goes up or the pointer leaves the keys; sliding to another key plays that one instead.
+/// The keys are one stop in the Tab order: Up and Down (Shift: an octave) choose a key, which is
+/// announced, and Enter or Space sounds it for a moment. The key that sounds is lit, so the sound is
+/// not the only sign that it played.
+fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
+    let t = Tokens::current();
+    let id = ui.scope_id().with("midi_piano_keys");
+    let cursor = app.midi.key.unwrap_or(60);
+    let resp = ui.interact(g.keys, id, Sense::click_and_drag());
+    let name =
+        crate::localized_format!("Piano keys, {key}: press a key, or use Up, Down and Enter, to hear it", key = soundcraft_midi::note_name(cursor));
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+    if resp.has_focus() {
+        // Up and Down choose a key here; they do not move egui's focus to another widget.
+        let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
+        ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+        let moves = [
+            (Modifiers::NONE, Key::ArrowUp, 1),
+            (Modifiers::NONE, Key::ArrowDown, -1),
+            (Modifiers::SHIFT, Key::ArrowUp, 12),
+            (Modifiers::SHIFT, Key::ArrowDown, -12),
+        ];
+        if let Some(step) = moves.into_iter().find(|(m, k, _)| ui.input_mut(|i| i.consume_key(*m, *k))).map(|(.., step)| step) {
+            let next = (i32::from(cursor) + step).clamp(0, 127);
+            app.midi.key = u8::try_from(next).ok();
+            // Keep the chosen key in view.
+            let y = g.y_of(next);
+            if y < g.roll.min.y {
+                app.midi.scroll -= g.roll.min.y - y;
+            } else if y + ROW_H > g.roll.max.y {
+                app.midi.scroll += y + ROW_H - g.roll.max.y;
+            }
+            announce(app, soundcraft_midi::note_name(u8::try_from(next).unwrap_or(60)));
+        }
+    }
+    // The pointer holds a key while the button is down on the keys and the pointer is over them.
+    if resp.is_pointer_button_down_on()
+        && let Some(p) = resp.interact_pointer_pos().filter(|p| g.keys.contains(*p))
+        && let Ok(pitch) = u8::try_from(g.pitch_at(p.y).clamp(0, 127))
+    {
+        if !resp.has_focus() {
+            resp.request_focus();
+        }
+        app.midi.key = Some(pitch);
+        audition::hold(app, track, pitch);
+    } else if resp.clicked() && !resp.clicked_by(PointerButton::Primary) {
+        // Enter or Space on the focused keys.
+        audition::tap(app, track, cursor, 100);
+    }
+    // Light the key that sounds, and ring the chosen one while the keys have the focus.
+    let painter = ui.painter().with_clip_rect(g.keys);
+    let key_rect = |pitch: u8| Rect::from_min_size(pos2(g.keys.min.x, g.y_of(i32::from(pitch))), vec2(KEY_W - 2.0, ROW_H - 1.0));
+    if let Some(pitch) = app.midi.audition.sounding(track) {
+        painter.rect_filled(key_rect(pitch), 1.0, t.mode_on);
+    }
+    if resp.has_focus() {
+        crate::widgets::focus_ring(&painter, key_rect(app.midi.key.unwrap_or(60)));
+    }
 }
 
 /// Keyboard: select all, move and delete notes.

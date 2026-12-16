@@ -12,15 +12,18 @@
 //! and move egui's focus with it, so screen readers and magnifiers follow, and the neck scrolls the
 //! focused fret into view when the panel is too narrow for all of it. Enter or Space writes the
 //! note, and what was written is announced through the editor's live region.
+//!
+//! Frets sound on the track's instrument ([`super::audition`]): a fret pressed with the pointer
+//! sounds while the button is down on it, and one written from the keyboard sounds for a moment.
 
-use super::announce;
+use super::{announce, audition};
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
-use egui::{Align2, Id, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Id, Key, Modifiers, Painter, PointerButton, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
 use soundcraft_engine::cmd::{MAX_FRET, STANDARD_TUNING, fret_pitch, scientific_note_name};
 use soundcraft_midi::Note;
-use soundcraft_model::ClipId;
+use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::TICKS_PER_QUARTER;
 use std::collections::{BTreeMap, HashMap};
 
@@ -208,7 +211,7 @@ impl Neck {
 const STRING_COUNT: f32 = STANDARD_TUNING.len() as f32;
 
 /// Draw the Fretboard view in `body` and write a fret into `cid` when one is clicked or chosen by keyboard.
-pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, notes: &[Note], at: i64) {
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (TrackId, ClipId), notes: &[Note], at: i64) {
     let t = Tokens::current();
     let base = ui.scope_id().with("midi_fretboard");
     keyboard(app, ui, base);
@@ -225,6 +228,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, not
     }
     let mut hovered = None;
     let mut chosen = None;
+    let mut pressed = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view).layout(egui::Layout::left_to_right(egui::Align::Min)));
     egui::ScrollArea::horizontal().id_salt(base.with("scroll")).auto_shrink([false, true]).show(&mut child, |ui| {
         let width = Neck::width_for(view.width());
@@ -254,8 +258,13 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, not
                 if resp.hovered() {
                     hovered = Some(at);
                 }
-                if resp.on_hover_text(name).clicked() {
-                    chosen = Some(at);
+                // The pointer holds the fret while the button is down on it and it is still over it.
+                if resp.is_pointer_button_down_on() && resp.contains_pointer() {
+                    pressed = Some(at);
+                }
+                let resp = resp.on_hover_text(name);
+                if resp.clicked() {
+                    chosen = Some((at, !resp.clicked_by(PointerButton::Primary)));
                 }
             }
         }
@@ -265,9 +274,16 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, not
     let keys = Rect::from_min_size(pos2(view.min.x, view.max.y + GAP), vec2(view.width(), KEYS_H));
     draw_keyboard(ui, keys, shown.pitch(), &marks.pitches);
     status_line(app, ui, pos2(view.min.x, keys.max.y + GAP), shown, marks.frets.get(&shown).copied());
-    if let Some(at) = chosen {
+    if let Some(at) = pressed {
+        audition::hold(app, track, at.pitch());
+    }
+    if let Some((at, by_keyboard)) = chosen {
         app.midi.fret = at;
         ui.memory_mut(|m| m.request_focus(cell_id(base, at)));
+        // A pointer heard the fret while it held it; Enter or Space hears it now.
+        if by_keyboard {
+            audition::tap(app, track, at.pitch(), 100);
+        }
         write(app, cid, at);
     }
 }
@@ -290,9 +306,6 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
 
 /// Write the note `at` plays into `cid` at the insertion point, remember the string it was written
 /// on so the neck marks it there, and say what happened.
-///
-/// The note is not heard: there is no way yet to send a single note to a track's instrument from
-/// the editor (the piano roll can't audition either).
 fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) {
     let words = match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
         Ok(v) => {
