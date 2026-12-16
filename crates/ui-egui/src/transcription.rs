@@ -8,7 +8,8 @@
 use crate::SoundApp;
 use crate::theme::{Tokens, bold};
 use serde_json::{Value, json};
-use soundcraft_engine::cmd::transcript::{DownloadJob, TranscribeJob, download_job, transcribe_job};
+use soundcraft_engine::cmd::transcript::{DownloadJob, TranscribeJob, download_job, model_list, transcribe_job};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
@@ -27,6 +28,9 @@ pub struct TranscriptionState {
     pub show_models: bool,
     /// What `transcript.models` said when the window last read it.
     models: Option<Result<Value, String>>,
+    /// The model list being read on a thread of its own: finding which models are installed
+    /// hashes their files, hundreds of MB each, which would freeze the window.
+    listing: Option<Running<Option<PathBuf>>>,
     download: Option<Running<DownloadJob>>,
     transcribe: Option<Running<TranscribeJob>>,
     /// Where the keyboard focus was before the progress window or Speech Models took it, given
@@ -34,6 +38,9 @@ pub struct TranscriptionState {
     focus_before: Option<Option<egui::Id>>,
     /// The Speech Models window has taken the focus since it opened.
     models_focused: bool,
+    /// The progress window has given Stop the focus since the transcription started. Kept apart
+    /// from `focus_before`, which Speech Models may already have set.
+    progress_focused: bool,
     /// How the last job ended, spoken through a live region while the status line still says it.
     said: Option<String>,
 }
@@ -99,6 +106,7 @@ fn start_transcribing(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         Ok(job) => {
             let clips = job.clip_count();
             app.transcription.transcribe = Some(spawn("transcribe-clips", job, TranscribeJob::run));
+            app.transcription.progress_focused = false;
             Ok(json!({"started": true, "clips": clips}))
         }
         Err(e) => {
@@ -109,25 +117,35 @@ fn start_transcribing(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     }
 }
 
-/// Collects a finished job's result. Called once per host frame.
+/// Collects a finished job's result. Called once per host frame. When both jobs end in the same
+/// frame, the status line and the announcement say both.
 pub fn step(app: &mut SoundApp) {
+    let mut said = Vec::new();
     if let Some(r) = app.transcription.transcribe.as_ref().and_then(|r| finished(&r.done)) {
         app.transcription.transcribe = None;
-        app.ui.status = match r {
+        said.push(match r {
             Ok(v) => heard(&v),
             Err(e) => crate::localization::error_text(&e),
-        };
-        app.transcription.said = Some(app.ui.status.clone());
+        });
+        // Speech Models, if it is still open, takes the focus back from the closed progress window
+        app.transcription.models_focused = false;
     }
     if let Some(r) = app.transcription.download.as_ref().and_then(|r| finished(&r.done)) {
         let name = app.transcription.download.as_ref().map_or("", |d| d.job.name());
-        app.ui.status = match r {
+        said.push(match r {
             Ok(_) => crate::localized_format!("{name} is downloaded", name = name),
             Err(e) => crate::localization::error_text(&e),
-        };
-        app.transcription.said = Some(app.ui.status.clone());
+        });
         app.transcription.download = None;
         app.transcription.models = None;
+    }
+    if let Some(r) = app.transcription.listing.as_ref().and_then(|r| finished(&r.done)) {
+        app.transcription.listing = None;
+        app.transcription.models = Some(r);
+    }
+    if !said.is_empty() {
+        app.ui.status = said.join(" ");
+        app.transcription.said = Some(app.ui.status.clone());
     }
 }
 
@@ -172,7 +190,7 @@ fn give_focus_back(t: &mut TranscriptionState, ctx: &egui::Context) {
 
 /// Whether a button was pressed by the pointer or a fresh Enter or Space. egui presses a focused
 /// button on a repeated key too, so an Enter still held from the menu that started the job would
-/// otherwise press it at once.
+/// otherwise press it at once (Stop, and Download, Remove or Close as Speech Models opens).
 fn pressed_on_purpose(ui: &egui::Ui, button: &egui::Response) -> bool {
     if !button.clicked() || button.clicked_by(egui::PointerButton::Primary) {
         return button.clicked();
@@ -224,8 +242,9 @@ fn progress(app: &mut SoundApp, ctx: &egui::Context) {
         bar.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ProgressIndicator, true, &title));
         ui.horizontal(|ui| {
             let button = ui.button(crate::localization::text("Stop"));
-            if t.focus_before.is_none() {
+            if !t.progress_focused {
                 take_focus(t, ctx, &button);
+                t.progress_focused = true;
             }
             stop |= pressed_on_purpose(ui, &button);
             ui.label(egui::RichText::new(format!("{:.0}%", job.progress() * 100.0)).color(Tokens::current().text_dim));
@@ -252,8 +271,10 @@ fn models_window(app: &mut SoundApp, ctx: &egui::Context) {
         app.transcription.models_focused = false;
         return;
     }
-    if app.transcription.models.is_none() {
-        app.transcription.models = Some(app.engine.execute("transcript.models", &json!({})).map_err(|e| e.to_string()));
+    if app.transcription.models.is_none() && app.transcription.listing.is_none() {
+        // what `transcript.models` reports, read off this thread
+        let dir = app.engine.speech_models.clone();
+        app.transcription.listing = Some(spawn("speech-model-list", dir, |dir| Ok(model_list(dir.clone()))));
     }
     let mut action: Option<(&'static str, String)> = None;
     // The first Download or Remove button, or else Close, which takes the focus when the window opens.
@@ -274,7 +295,10 @@ fn models_window(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(crate::localization::error_text(e));
                         return;
                     }
-                    None => return,
+                    None => {
+                        ui.label(egui::RichText::new(crate::localization::text("Checking the downloaded models…")).color(dim));
+                        return;
+                    }
                 };
                 if listed["transcribe"] != true {
                     ui.label(crate::localization::text("This build cannot transcribe: it was built without a speech recogniser."));
@@ -309,7 +333,7 @@ fn models_window(app: &mut SoundApp, ctx: &egui::Context) {
                                 ui.label(crate::localization::text("Downloaded"));
                                 let remove = ui.button(crate::localization::text("Remove"));
                                 first.get_or_insert_with(|| remove.clone());
-                                if remove.clicked() {
+                                if pressed_on_purpose(ui, &remove) {
                                     action = Some(("transcript.remove_model", id.clone()));
                                 }
                             });
@@ -319,7 +343,7 @@ fn models_window(app: &mut SoundApp, ctx: &egui::Context) {
                             if download.enabled() {
                                 first.get_or_insert_with(|| download.clone());
                             }
-                            if download.clicked() {
+                            if pressed_on_purpose(ui, &download) {
                                 action = Some(("transcript.download_model", id.clone()));
                             }
                         }
@@ -329,13 +353,16 @@ fn models_window(app: &mut SoundApp, ctx: &egui::Context) {
             ui.separator();
             let close = ui.button(crate::localization::text("Close"));
             first.get_or_insert_with(|| close.clone());
-            if close.clicked() {
+            if pressed_on_purpose(ui, &close) {
                 closed = true;
             }
         });
     let open = open && !closed;
     app.transcription.show_models = open;
-    if let Some(first) = first.filter(|_| open && !app.transcription.models_focused) {
+    // once the list is there: the buttons above Close change its id when the list arrives, so a
+    // focus given while it is read would be lost
+    let listed = app.transcription.models.is_some();
+    if let Some(first) = first.filter(|_| open && listed && !app.transcription.models_focused) {
         take_focus(&mut app.transcription, ctx, &first);
         app.transcription.models_focused = true;
     }
@@ -352,7 +379,7 @@ fn models_window(app: &mut SoundApp, ctx: &egui::Context) {
         }
         None => {}
     }
-    if app.transcription.download.is_some() {
+    if app.transcription.download.is_some() || app.transcription.listing.is_some() {
         ctx.request_repaint_after(std::time::Duration::from_millis(250));
     }
 }
@@ -469,6 +496,7 @@ mod tests {
         let before = h.ctx.memory(|m| m.focused());
         assert!(before.is_some(), "a control in the main window has the focus");
         h.state_mut().run("window.speech_models", serde_json::json!({"value": true})).unwrap();
+        until_listed(&mut h);
         h.run_steps(3);
         let inside = h.get_all_by_role(egui::accesskit::Role::Button).any(|b| {
             let name = b.accesskit_node().label().unwrap_or_default();
@@ -479,6 +507,92 @@ mod tests {
         h.run_steps(3);
         assert!(!h.state().transcription.show_models, "Escape closes the window");
         assert_eq!(h.ctx.memory(|m| m.focused()), before, "the focus goes back where it was");
+    }
+
+    /// Steps frames until Speech Models has its list (read on a thread of its own).
+    fn until_listed(h: &mut Harness<'static, SoundApp>) {
+        for _ in 0..500 {
+            if h.state().transcription.models.is_some() {
+                return;
+            }
+            h.step();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        panic!("the model list did not arrive");
+    }
+
+    /// Enter still held from the menu that opened Speech Models repeats; the repeats must not press
+    /// the button that took the focus (Download, Remove or Close).
+    #[test]
+    fn a_held_enter_does_not_press_a_speech_models_button() {
+        let mut h = harness(false);
+        h.run_steps(2);
+        let enter = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
+        // the Enter that chose the menu item goes down before the window opens, and stays down
+        h.event(enter(false));
+        h.run_steps(1);
+        h.state_mut().run("window.speech_models", serde_json::json!({"value": true})).unwrap();
+        until_listed(&mut h);
+        h.run_steps(3);
+        let focused = h.ctx.memory(|m| m.focused());
+        assert!(focused.is_some(), "a button of the window has the focus, so a held key could press it");
+        let status = h.state().ui.status.clone();
+        for _ in 0..3 {
+            h.event(enter(true));
+            h.run_steps(1);
+        }
+        let t = &h.state().transcription;
+        assert!(t.show_models, "a held key closed the window");
+        assert!(t.download.is_none(), "a held key started a download");
+        assert_eq!(h.state().ui.status, status, "a held key ran a model command");
+    }
+
+    /// A transcription and a download that end in the same frame are both said.
+    #[test]
+    fn two_jobs_ending_together_are_both_said() {
+        let mut h = harness(false);
+        h.run_steps(2);
+        let app = h.state_mut();
+        // a folder that is never written: the download job is made, not run
+        app.engine.speech_models = Some(std::env::temp_dir().join("soundcraft-speech-models-unused"));
+        let download = download_job(&app.engine, &serde_json::json!({})).unwrap();
+        let transcribe = transcribe_job(&app.engine, &serde_json::json!({})).unwrap();
+        let ended = |v: Value| {
+            let (tx, rx) = std::sync::mpsc::channel();
+            tx.send(Ok(v)).unwrap();
+            rx
+        };
+        app.transcription.transcribe =
+            Some(Running { job: Arc::new(transcribe), done: ended(serde_json::json!({"clips": [{"words": [{"text": "hello"}]}]})) });
+        app.transcription.download = Some(Running { job: Arc::new(download), done: ended(serde_json::json!({})) });
+        step(app);
+        let status = app.ui.status.clone();
+        assert!(status.contains("Heard 1 words") && status.contains("is downloaded"), "{status}");
+        assert_eq!(app.transcription.said.as_deref(), Some(status.as_str()), "the announcement says both");
+    }
+
+    /// With Speech Models already open, Stop still takes the focus when a transcription starts, and
+    /// Speech Models has it again when the transcription ends.
+    #[test]
+    fn stop_takes_the_focus_over_speech_models_and_gives_it_back() {
+        use egui_kittest::kittest::NodeT;
+        let mut h = harness(true);
+        h.run_steps(2);
+        h.state_mut().run("window.speech_models", serde_json::json!({"value": true})).unwrap();
+        until_listed(&mut h);
+        h.run_steps(3);
+        h.state_mut().run("ui.transcribe_clips", serde_json::json!({})).unwrap();
+        h.run_steps(3);
+        assert!(h.get_by_label("Stop").is_focused(), "Stop takes the focus");
+        h.key_press(egui::Key::Escape);
+        until_done(&mut h);
+        h.run_steps(3);
+        assert!(h.state().transcription.show_models, "Speech Models is still open");
+        let inside = h.get_all_by_role(egui::accesskit::Role::Button).any(|b| {
+            let name = b.accesskit_node().label().unwrap_or_default();
+            b.is_focused() && ["Download", "Remove", "Close"].iter().any(|l| name.starts_with(l))
+        });
+        assert!(inside, "a button of Speech Models has the focus again");
     }
 
     #[test]
