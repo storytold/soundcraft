@@ -260,7 +260,13 @@ pub fn transcribe_job(e: &Engine, p: &Value) -> Result<TranscribeJob> {
         // nor a clip longer than one offline render holds, which would come back cut short too
         let channels = s.track(track).map_or(1, |t| t.channels());
         crate::io::refuse_longer(s, cmd, &clip.name, "transcribe", range.end - range.start, crate::io::render_limit(channels))?;
-        let audio = crate::io::render_track_checked(s, track, range, &clip.name, soundcraft_mix::render_clips)?;
+        // only this clip: one overlapping it on the track (clip-group import allows that) would be
+        // mixed in and its words given to this clip
+        let mut alone = s.clone();
+        if let Some(pl) = alone.track_mut(track).and_then(|t| t.playlist_mut()) {
+            pl.clips.retain(|c| c.id == id);
+        }
+        let audio = crate::io::render_track_checked(&alone, track, range, &clip.name, soundcraft_mix::render_clips)?;
         let mono = asr::downmix(&audio);
         let speech = craft_asr::audio::resample_linear(&mono, rate, asr::SAMPLE_RATE);
         clips.push(Prepared { id, track, start: range.start, speech });
