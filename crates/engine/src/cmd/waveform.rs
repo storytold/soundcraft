@@ -10,6 +10,7 @@ use soundcraft_model::{ClipContent, ClipId, FileFormat, Session};
 pub mod batch;
 mod diagnostics;
 pub mod files;
+mod master;
 pub mod rack;
 pub mod stems;
 pub mod suite;

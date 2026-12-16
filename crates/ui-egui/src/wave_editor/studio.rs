@@ -47,6 +47,7 @@ impl Editor {
                     ui.collapsing(text("Music arranger"), |ui| self.arrange(ui, app));
                     ui.collapsing(text("Pitch graph"), |ui| self.tune(ui, app));
                     ui.collapsing(text("Essential audio"), |ui| self.essential(ui, app));
+                    ui.collapsing(text("Mastering assistant"), |ui| self.master(ui, app));
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
                 if !self.message.is_empty() {

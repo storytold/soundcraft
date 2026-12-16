@@ -78,5 +78,11 @@ class AudioTests(unittest.TestCase):
         assert np.std(a)<np.std(b) and a.shape==x.shape
 
 
+    def test_master(self):
+        x = np.random.default_rng(42).normal(size=(2,SR))*.15
+        y,m = render("master", x, width=0, profile=[-3,-8,-14])
+        assert np.allclose(y[0],y[1]) and len(m["profile"])==3
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -16,6 +16,7 @@ mod arrange;
 mod batch;
 mod essential;
 mod lab;
+mod master;
 mod rack;
 mod rhythm;
 mod stems;

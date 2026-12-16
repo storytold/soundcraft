@@ -39,3 +39,7 @@ Install pyworld==0.3.5 in the same environment. Select 0.1 to 45 seconds of mono
 ## Essential audio
 
 Tool essential accepts role Auto, Dialogue, Podcast, Music, Effects, Ambience or Vocals. Automatic suggestions estimate foreground voice with Hybrid Demucs on up to twelve seconds and use levels and gaps to choose a role. Confirm the suggestion or select a role manually. The adjustable preset changes tone, level and stereo width. Related tools have their own preview and apply controls.
+
+## Mastering assistant
+
+Tool master provides adjustable loudness and true-peak targets, linked three-band compression, width, reference tone matching (reference clip ID, first page) and crest / loudness reports. Presets are starting points. Preview shows the rendered meter readings. Export and verify WAV writes a new file, decodes it and reports its measured LUFS and true peak. The ceiling has priority over loudness.

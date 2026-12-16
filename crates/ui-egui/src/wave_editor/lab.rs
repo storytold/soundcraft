@@ -22,11 +22,13 @@ pub(super) enum Action {
     Preview,
     Apply,
     Analyze,
+    Export,
 }
 #[derive(Default)]
 pub(super) struct Lab {
     job: Option<Job>,
     pub live_note: Option<(usize, f32)>,
+    pub master_path: String,
     pub order: String,
     pub subtitle_path: String,
     pub config: Value,
@@ -130,6 +132,16 @@ impl Editor {
         self.studio.lab.reports[tool] = render.report.clone();
         self.message = match job.action {
             Action::Analyze => String::new(),
+            Action::Export => render.export_master(std::path::Path::new(&self.studio.lab.master_path)).map_or_else(
+                |e| e.to_string(),
+                |r| {
+                    crate::localized_format!(
+                        "Verified WAV, {} LUFS and {} dBTP",
+                        format!("{:.2}", r["lufs"].as_f64().unwrap_or_default()),
+                        format!("{:.2}", r["true_peak"].as_f64().unwrap_or_default())
+                    )
+                },
+            ),
             Action::Preview => render.preview().map_err(|e| e.to_string()).and_then(|(s, r)| app.monitor_wave(s, r)).err().unwrap_or_default(),
             Action::Apply => render.install(&mut app.engine).map_or_else(|e| e.to_string(), |_| text("Applied").to_string()),
         };

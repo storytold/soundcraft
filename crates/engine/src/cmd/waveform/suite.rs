@@ -8,6 +8,9 @@ pub struct Render {
     pub(super) audio: Vec<Vec<f32>>,
 }
 impl Render {
+    pub(super) fn sample_rate(&self) -> u32 {
+        self.source.sample_rate.hz()
+    }
     pub fn current(&self, e: &Engine) -> bool {
         Arc::ptr_eq(&self.source, &e.session_arc()) && !e.transport.recording
     }
@@ -40,7 +43,16 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     if input.sample_rate < 8000 || input.sample_rate > 192000 || input.channels[0].len() < 128 {
         return Err(bad(EDIT, "Select at least 128 samples at 8 to 192 kHz"));
     }
-    let (report, audio) = process(&input, &params, cancel)?;
+    let mut config = params.clone();
+    if params["tool"] == "master"
+        && let Some(data) = super::master::reference(&source, &params)?
+    {
+        config["profile"] = process(&data, &json!({"tool":"master"}), &cancel)?.0["profile"].clone();
+    }
+    let (mut report, mut audio) = process(&input, &config, cancel)?;
+    if params["tool"] == "master" {
+        super::master::level(&mut audio, input.sample_rate, &params, &mut report)?;
+    }
     Ok(Render { source, params, report, audio })
 }
 
@@ -56,6 +68,7 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
         Some("arrange") => concat!(include_str!("studio_voice.py"), "\n", include_str!("arrange.py")),
         Some("tune") => include_str!("tune.py"),
         Some("essential") => concat!(include_str!("studio_voice.py"), "\n", include_str!("essential.py")),
+        Some("master") => include_str!("master.py"),
         _ => return Err(bad(EDIT, "Unknown audio tool")),
     };
     if p["tool"] == "arrange" {
