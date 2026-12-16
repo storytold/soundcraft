@@ -672,6 +672,12 @@ fn an_instrument_insert_only_goes_to_a_midi_track() {
     e.execute("track.new", &json!({"count": 1, "name": "Gtr"})).unwrap();
     e.execute("mix.insert", &json!({"track": "Keys", "slot": "a", "plugin": "subtractive_synth"})).unwrap();
     let synth = insert_at(&e, "Keys", 0);
+    // A host reads the state of the plugins a command names as moving before it runs: none for a
+    // transfer the command refuses, so the refusal it reports is the real one.
+    let moved =
+        |e: &Engine, to: &str| e.plugin_slots_moved("mix.insert_transfer", &json!({"track": "Keys", "slot": "a", "to_track": to, "to_slot": "a"}));
+    assert!(moved(&e, "Gtr").is_empty(), "not onto an audio track");
+    assert!(!moved(&e, "Pad").is_empty(), "onto a MIDI track");
     let err = e.execute("mix.insert_transfer", &json!({"track": "Keys", "slot": "a", "to_track": "Gtr", "to_slot": "a", "copy": true})).unwrap_err();
     assert!(err.to_string().contains("MIDI"), "{err}");
     assert_eq!(insert_at(&e, "Gtr", 0), None);
