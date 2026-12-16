@@ -84,6 +84,19 @@ fn an_action_that_removes_notes_drops_the_selection() {
 }
 
 #[test]
+fn a_velocity_change_keeps_the_selection() {
+    let (mut h, clip) = harness(0);
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": 64, "start_ticks": 960, "length_ticks": 240, "velocity": 80})).unwrap();
+    h.state_mut().midi.selected = vec![1];
+    h.run_steps(2);
+    h.get_by_role_and_label(Role::Button, "Vel +10").click();
+    h.run_steps(3);
+    let notes = h.state_mut().run("midi.notes", json!({"clip": clip})).unwrap()["notes"].clone();
+    assert!(notes[1]["velocity"].as_i64().unwrap() > 80, "the velocity went up: {notes}");
+    assert_eq!(h.state().midi.selected, vec![1], "no note moved, so the same note stays selected");
+}
+
+#[test]
 fn the_grid_menu_names_and_sets_the_editor_grid() {
     let (mut h, _) = harness(480);
     open(&mut h, "Grid: 1/4 note");

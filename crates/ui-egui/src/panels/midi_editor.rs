@@ -588,10 +588,18 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, min_left: f32, ci
     let run = op.map(|(label, id, p)| (label.to_string(), id, p)).or(picked.map(|(label, p)| (label, "event.quantize", p)));
     if let Some((label, id, mut p)) = run {
         p["clips"] = json!([cid.0]);
+        let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
         match app.run(id, p) {
             Ok(_) => {
-                // These reorder or remove notes, so the selected indices would name other notes.
-                app.midi.selected.clear();
+                // A velocity change leaves every note where it was, so the selection still names
+                // the same notes. Anything that moved, re-sorted or removed a note would leave the
+                // selected indices naming other notes.
+                let only_velocity = before
+                    .zip(clip_notes(app.engine.session(), cid))
+                    .is_some_and(|(old, new)| old.len() == new.len() && old.iter().zip(new).all(|(a, b)| Note { velocity: b.velocity, ..*a } == *b));
+                if !only_velocity {
+                    app.midi.selected.clear();
+                }
                 announce(app, crate::localized_format!("Done: {action}", action = label));
             }
             Err(e) => announce(app, e),
