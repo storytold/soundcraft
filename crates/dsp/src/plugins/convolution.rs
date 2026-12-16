@@ -1,14 +1,20 @@
 //! IR Reverb: the track convolved with an impulse response loaded from an audio file (the
 //! recorded sound of a room, a plate, a spring).
 //!
-//! The response is split in two. Its first [`BLOCK`] samples are convolved directly, sample by
-//! sample, so the reverb adds no latency. The rest is cut into partitions of [`BLOCK`] samples whose
-//! spectra are worked out once, when the response is loaded; each block of input is transformed
-//! once and multiplied with every partition (uniformly partitioned convolution, overlap-save). A
-//! partition that starts `k` blocks into the response is due `k` blocks after its input, so the
-//! output of the block to come is ready when the block before it ends.
+//! The response's first [`BLOCK`] samples are convolved directly, sample by sample, so the reverb
+//! adds no latency. The rest is cut into partitions whose spectra are worked out once, when the
+//! response is loaded (partitioned convolution, overlap-save), in four stages ([`STAGES`]): short
+//! partitions for what follows the head, longer ones further into the response, the longest for
+//! its far end. A stage transforms each block of its input once and multiplies it with every one
+//! of its partitions, so a longer partition costs less for each sample of the response it covers.
 //!
-//! Loading a response and `prepare` allocate and transform; `process` does neither.
+//! A long partition cannot answer at once: its block must be complete first. So a stage of long
+//! partitions begins two of its blocks into the response, which leaves it a whole block of time
+//! for the work of each block. That work is spread over the short blocks in between, a few
+//! partitions at each, so no moment carries all of it. The stages' blocks are out of step with
+//! each other, and from channel to channel, for the same reason.
+//!
+//! Loading a response and `prepare` allocate and transform; `process` allocates nothing.
 
 use crate::params::{Params, lin};
 use crate::util::{Smoother, frames_in, sane_channels, sane_sr};
@@ -17,16 +23,23 @@ use rustfft::num_complex::Complex32;
 use rustfft::{Fft, FftPlanner};
 use std::sync::Arc;
 
-/// Samples convolved directly, and the length of a partition of the rest.
-const BLOCK: usize = 512;
-const FFT: usize = 2 * BLOCK;
-/// The bins kept of a real signal's spectrum: the others mirror them.
-const BINS: usize = BLOCK + 1;
+/// Samples convolved directly, and the length of the shortest partitions.
+const BLOCK: usize = 64;
+/// The stages: how long the partitions of each are, where in the response its partitions begin
+/// (the stage before it covers the response up to there), and how far into a block its count of
+/// samples begins on the first channel. But for the first, which answers within the block, a
+/// stage begins two of its blocks in. The counts differ from stage to stage, and from channel to
+/// channel by a quarter of a block, so that no two of the long transforms fall in one short block.
+const STAGES: [(usize, usize, usize); 4] = [(BLOCK, BLOCK, 0), (512, 1024, 0), (4096, 8192, 128), (16_384, 32_768, 1600)];
+/// What the stages give is added here, each sample where it is due. Longer than the furthest a
+/// stage writes ahead (the start of the last stage), and a power of two.
+const RING: usize = 65_536;
+/// Length below 100 % fades the response out over this much of it, or over one partition where
+/// partitions are longer.
+const FADE: usize = 4096;
 const MAX_PREDELAY_MS: f32 = 250.0;
 /// A longer response is cut to this length.
 pub const MAX_IMPULSE_SECONDS: f32 = 30.0;
-/// Length below 100 % fades the response out over this many partitions, a step a partition.
-const FADE_PARTS: usize = 8;
 /// The per-sample mix and gain of a stretch of a block are worked out for all channels at once.
 const RAMP: usize = 256;
 
@@ -48,68 +61,203 @@ pub static INFO: PluginInfo = PluginInfo {
     audiosuite: false,
 };
 
+/// The partitions of one length of one lane.
+struct Stage {
+    /// The length of a partition, and of a block of input.
+    size: usize,
+    /// Where in the response the first partition begins.
+    start: usize,
+    /// How far into a block the count of samples begins.
+    phase: usize,
+    /// The spectra of the partitions, `size + 1` bins each, scaled for the inverse transform.
+    kernel: Vec<Complex32>,
+    /// The spectra of the last blocks of input, one for each partition; `newest` was written last.
+    spectra: Vec<Complex32>,
+    newest: usize,
+    /// The block before this one and this one so far.
+    window: Vec<f32>,
+    fill: usize,
+    /// The sum of the block in hand, partition by partition, then its inverse transform.
+    acc: Vec<Complex32>,
+    /// A block is in hand: `done` of its steps are taken, after `ticks` short blocks, and its
+    /// output begins at sample `due`.
+    pending: bool,
+    done: usize,
+    ticks: usize,
+    due: usize,
+}
+
+impl Stage {
+    fn bins(&self) -> usize {
+        self.size + 1
+    }
+
+    fn parts(&self) -> usize {
+        self.kernel.len() / self.bins()
+    }
+
+    /// Where partition `j` ends in the response.
+    fn end(&self, j: usize) -> usize {
+        self.start + (j + 1) * self.size
+    }
+
+    /// How loud partition `j` plays when the response is cut at `heard`: all of it, none of it,
+    /// or a step of the fade towards the cut.
+    fn level(&self, j: usize, heard: usize) -> f32 {
+        if heard == usize::MAX {
+            return 1.0;
+        }
+        let left = heard.saturating_sub(self.start + j * self.size);
+        (left as f32 / FADE.max(self.size) as f32).min(1.0)
+    }
+
+    fn clear(&mut self) {
+        self.spectra.iter_mut().chain(&mut self.acc).for_each(|v| *v = Complex32::default());
+        self.window.iter_mut().for_each(|v| *v = 0.0);
+        (self.newest, self.fill, self.pending, self.done, self.ticks, self.due) = (0, self.phase, false, 0, 0, 0);
+    }
+
+    /// Takes the short block that just ended. When that completes a block of this stage, its
+    /// spectrum is kept and its sum begun; `now` is the sample that comes next.
+    fn take(&mut self, block: &[f32], t: &mut Transform, ring: &mut [f32], heard: usize, now: usize) {
+        let at = self.size + self.fill;
+        if let Some(slot) = self.window.get_mut(at..at + block.len()) {
+            slot.copy_from_slice(block);
+        }
+        self.fill += block.len();
+        if self.fill < self.size {
+            return;
+        }
+        // The block before this one is always summed by now; were it not, it is finished here.
+        while self.pending {
+            self.step(t, ring, heard);
+        }
+        for (w, x) in self.acc.iter_mut().zip(&self.window) {
+            *w = Complex32::new(*x, 0.0);
+        }
+        t.forward.process_with_scratch(&mut self.acc, &mut t.scratch);
+        let (parts, bins) = (self.parts(), self.bins());
+        self.newest = (self.newest + 1) % parts.max(1);
+        let slot = self.newest * bins;
+        if let (Some(kept), Some(spectrum)) = (self.spectra.get_mut(slot..slot + bins), self.acc.get(..bins)) {
+            kept.copy_from_slice(spectrum);
+        }
+        self.acc.iter_mut().for_each(|v| *v = Complex32::default());
+        self.window.copy_within(self.size.., 0);
+        (self.fill, self.pending, self.done, self.ticks) = (0, true, 0, 0);
+        self.due = now + self.start - self.size;
+    }
+
+    /// A short block has ended: takes this stage's share of the steps of the block in hand, so
+    /// that the last is taken one short block before the output is due.
+    fn advance(&mut self, t: &mut Transform, ring: &mut [f32], heard: usize) {
+        if !self.pending {
+            return;
+        }
+        self.ticks += 1;
+        let (steps, slots) = (self.parts() + 1, self.size / BLOCK);
+        let target = (steps * self.ticks).div_ceil(slots.max(1)).min(steps);
+        while self.pending && self.done < target {
+            self.step(t, ring, heard);
+        }
+    }
+
+    /// One step of the block in hand: one partition into the sum, or, after the last of them, the
+    /// inverse transform, whose second half is added where it is due.
+    fn step(&mut self, t: &mut Transform, ring: &mut [f32], heard: usize) {
+        let (parts, bins, j) = (self.parts(), self.bins(), self.done);
+        self.done += 1;
+        if j < parts {
+            let level = self.level(j, heard);
+            let input = ((self.newest + parts - j) % parts) * bins;
+            let (Some(x), Some(h)) = (self.spectra.get(input..input + bins), self.kernel.get(j * bins..(j + 1) * bins)) else { return };
+            if level > 0.0 {
+                for ((acc, x), h) in self.acc.iter_mut().zip(x).zip(h) {
+                    *acc += *x * *h * level;
+                }
+            }
+            return;
+        }
+        // The other half of a real signal's spectrum mirrors the half that was kept.
+        let (kept, mirror) = self.acc.split_at_mut(bins);
+        for (v, k) in mirror.iter_mut().rev().zip(kept.iter().skip(1)) {
+            *v = k.conj();
+        }
+        t.inverse.process_with_scratch(&mut self.acc, &mut t.scratch);
+        for (m, v) in self.acc.iter().skip(self.size).enumerate() {
+            if let Some(slot) = ring.get_mut((self.due + m) % RING) {
+                *slot += v.re;
+            }
+        }
+        self.pending = false;
+    }
+}
+
 /// One channel's convolution with one channel of the response.
 #[derive(Default)]
 struct Lane {
     /// The response's first [`BLOCK`] samples, last first.
     head: Vec<f32>,
-    /// The spectra of the partitions after the head, [`BINS`] each, scaled for the inverse transform.
-    kernel: Vec<Complex32>,
     /// The last [`BLOCK`] input samples, written twice so that they are always one slice.
     history: Vec<f32>,
     at: usize,
-    /// The block before this one and this one so far.
-    window: Vec<f32>,
-    /// Where in the block the next sample goes.
+    /// The short block so far.
+    block: Vec<f32>,
     pos: usize,
-    /// The spectra of the last blocks, [`BINS`] each, one for each partition; `newest` was written last.
-    spectra: Vec<Complex32>,
-    newest: usize,
-    /// What the partitions give for this block.
-    tail: Vec<f32>,
+    stages: Vec<Stage>,
+    /// What the stages give, each sample where it is due; `now` is the sample that comes next.
+    ring: Vec<f32>,
+    now: usize,
     pre: Vec<f32>,
     pre_at: usize,
 }
 
 impl Lane {
-    fn parts(&self) -> usize {
-        self.kernel.len() / BINS
-    }
-
     fn clear(&mut self) {
-        for buf in [&mut self.history, &mut self.window, &mut self.tail, &mut self.pre] {
+        for buf in [&mut self.history, &mut self.block, &mut self.ring, &mut self.pre] {
             buf.iter_mut().for_each(|v| *v = 0.0);
         }
-        self.spectra.iter_mut().for_each(|v| *v = Complex32::default());
-        (self.at, self.pos, self.newest, self.pre_at) = (0, 0, 0, 0);
+        self.stages.iter_mut().for_each(Stage::clear);
+        (self.at, self.pos, self.now, self.pre_at) = (0, 0, 0, 0);
+    }
+
+    /// The short block is full: every stage takes it and does its share of work.
+    fn tick(&mut self, transforms: &mut [Transform], heard: usize) {
+        for (stage, t) in self.stages.iter_mut().zip(transforms) {
+            stage.take(&self.block, t, &mut self.ring, heard, self.now);
+            stage.advance(t, &mut self.ring, heard);
+        }
+        self.pos = 0;
     }
 }
 
-/// The transforms and what they work in, shared by the lanes.
+/// The transforms of one stage and what they work in, shared by the lanes.
 struct Transform {
     forward: Arc<dyn Fft<f32>>,
     inverse: Arc<dyn Fft<f32>>,
-    work: Vec<Complex32>,
     scratch: Vec<Complex32>,
 }
 
 impl Transform {
-    fn new() -> Self {
-        let mut planner = FftPlanner::<f32>::new();
-        let forward = planner.plan_fft_forward(FFT);
-        let inverse = planner.plan_fft_inverse(FFT);
+    /// For partitions of `size` samples.
+    fn new(planner: &mut FftPlanner<f32>, size: usize) -> Self {
+        let forward = planner.plan_fft_forward(2 * size);
+        let inverse = planner.plan_fft_inverse(2 * size);
         let scratch = forward.get_inplace_scratch_len().max(inverse.get_inplace_scratch_len());
-        Self { forward, inverse, work: vec![Complex32::default(); FFT], scratch: vec![Complex32::default(); scratch] }
+        Self { forward, inverse, scratch: vec![Complex32::default(); scratch] }
     }
+}
 
-    /// The spectrum of `block` (up to [`FFT`] samples, the rest silence) in `self.work`.
-    fn spectrum(&mut self, block: &[f32]) {
-        self.work.iter_mut().for_each(|v| *v = Complex32::default());
-        for (w, x) in self.work.iter_mut().zip(block) {
-            w.re = *x;
+/// `a` and `b` multiplied sample by sample and summed, eight sums side by side.
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sums = [0.0_f32; 8];
+    let ((a8, a_rest), (b8, b_rest)) = (a.as_chunks::<8>(), b.as_chunks::<8>());
+    for (x, h) in a8.iter().zip(b8) {
+        for ((sum, x), h) in sums.iter_mut().zip(x).zip(h) {
+            *sum += x * h;
         }
-        self.forward.process_with_scratch(&mut self.work, &mut self.scratch);
     }
+    sums.iter().sum::<f32>() + a_rest.iter().zip(b_rest).map(|(x, h)| x * h).sum::<f32>()
 }
 
 pub struct ConvolutionReverb {
@@ -122,7 +270,8 @@ pub struct ConvolutionReverb {
     /// The response's length at the session's rate, as it is played.
     frames: usize,
     lanes: Vec<Lane>,
-    transform: Transform,
+    /// One for each of [`STAGES`].
+    transforms: Vec<Transform>,
     mix: Smoother,
     gain: Smoother,
     ramp: [(f32, f32); RAMP],
@@ -136,6 +285,7 @@ impl Default for ConvolutionReverb {
 
 impl ConvolutionReverb {
     pub fn new() -> Self {
+        let mut planner = FftPlanner::<f32>::new();
         let mut r = Self {
             p: Params::new(&PARAMS),
             sr: 48_000.0,
@@ -144,7 +294,7 @@ impl ConvolutionReverb {
             impulse_sr: 48_000.0,
             frames: 0,
             lanes: Vec::new(),
-            transform: Transform::new(),
+            transforms: STAGES.iter().map(|(size, ..)| Transform::new(&mut planner, *size)).collect(),
             mix: Smoother::new(0.0),
             gain: Smoother::new(1.0),
             ramp: [(0.0, 0.0); RAMP],
@@ -164,10 +314,18 @@ impl ConvolutionReverb {
         (self.p.v(1) * 0.001 * self.sr) as usize
     }
 
-    /// How many of `parts` partitions Length lets through.
-    fn active(&self, parts: usize) -> usize {
-        let wanted = (self.frames as f32 * self.p.v(2) / 100.0) as usize;
-        wanted.saturating_sub(BLOCK).div_ceil(BLOCK).min(parts)
+    /// How much of the response Length lets through, in samples: `usize::MAX` for all of it.
+    fn heard(&self) -> usize {
+        if self.p.v(2) >= 100.0 { usize::MAX } else { (self.frames as f32 * self.p.v(2) / 100.0) as usize }
+    }
+
+    /// Where the response as it is played ends: the end of the last partition that sounds. The
+    /// head always sounds.
+    fn played(&self) -> usize {
+        let heard = self.heard();
+        let stages = self.lanes.first().map_or(&[][..], |l| l.stages.as_slice());
+        let ends = stages.iter().flat_map(|s| (0..s.parts()).filter(move |j| s.level(*j, heard) > 0.0).map(move |j| s.end(j)));
+        self.frames.min(ends.max().unwrap_or(0).max(BLOCK))
     }
 
     /// The response at the session's rate, at most [`MAX_IMPULSE_SECONDS`] long, scaled so that the
@@ -203,20 +361,13 @@ impl ConvolutionReverb {
                 _ => taps.get(c % taps.len()).cloned().unwrap_or_default(),
             };
             let head: Vec<f32> = (0..BLOCK).rev().map(|k| tap(&response, k)).collect();
-            let rest = response.get(BLOCK..).unwrap_or_default();
-            let mut kernel = Vec::with_capacity(rest.len().div_ceil(BLOCK) * BINS);
-            for part in rest.chunks(BLOCK) {
-                self.transform.spectrum(part);
-                kernel.extend(self.transform.work.iter().take(BINS).map(|v| *v / FFT as f32));
-            }
-            let spectra = vec![Complex32::default(); kernel.len()];
+            let stages = self.transforms.iter_mut().enumerate().filter_map(|(i, t)| stage(&response, i, c, t)).collect();
             lanes.push(Lane {
                 head,
-                kernel,
                 history: vec![0.0; 2 * BLOCK],
-                window: vec![0.0; FFT],
-                spectra,
-                tail: vec![0.0; BLOCK],
+                block: vec![0.0; BLOCK],
+                stages,
+                ring: vec![0.0; RING],
                 pre: vec![0.0; pre],
                 ..Lane::default()
             });
@@ -229,40 +380,40 @@ fn tap(response: &[f32], k: usize) -> f32 {
     response.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0)
 }
 
-/// The block is full: keep its spectrum and work out what the partitions give for the next block.
-/// `active` partitions are heard, the last of them fading when `fade`.
-fn turn(lane: &mut Lane, t: &mut Transform, active: usize, fade: bool) {
-    let parts = lane.parts();
-    if parts > 0 {
-        t.spectrum(&lane.window);
-        lane.newest = (lane.newest + 1) % parts;
-        let at = lane.newest * BINS;
-        if let Some(slot) = lane.spectra.get_mut(at..at + BINS) {
-            slot.copy_from_slice(t.work.get(..BINS).unwrap_or_default());
+/// Stage `index` of `response` for channel `lane`, or `None` when the response ends before it begins. Allocates and
+/// transforms.
+fn stage(response: &[f32], index: usize, lane: usize, t: &mut Transform) -> Option<Stage> {
+    let (size, start, first) = *STAGES.get(index)?;
+    let phase = (first + lane * (size / 4)) % size / BLOCK * BLOCK;
+    let end = STAGES.get(index + 1).map_or(usize::MAX, |next| next.1).min(response.len());
+    let covered = response.get(start..end).filter(|part| !part.is_empty())?;
+    let mut work = vec![Complex32::default(); 2 * size];
+    let mut kernel = Vec::with_capacity(covered.len().div_ceil(size) * (size + 1));
+    for part in covered.chunks(size) {
+        work.iter_mut().for_each(|v| *v = Complex32::default());
+        for (w, k) in work.iter_mut().zip(part) {
+            w.re = if k.is_finite() { *k } else { 0.0 };
         }
-        t.work.iter_mut().for_each(|v| *v = Complex32::default());
-        for p in 0..active.min(parts) {
-            let level = if fade { ((active - p) as f32 / FADE_PARTS as f32).min(1.0) } else { 1.0 };
-            let input = ((lane.newest + parts - p) % parts) * BINS;
-            let (Some(x), Some(h)) = (lane.spectra.get(input..input + BINS), lane.kernel.get(p * BINS..(p + 1) * BINS)) else { continue };
-            for ((acc, x), h) in t.work.iter_mut().zip(x).zip(h) {
-                *acc += *x * *h * level;
-            }
-        }
-        // The other half of a real signal's spectrum mirrors the half that was kept.
-        for k in 1..BLOCK {
-            let mirrored = t.work.get(k).copied().unwrap_or_default().conj();
-            if let Some(v) = t.work.get_mut(FFT - k) {
-                *v = mirrored;
-            }
-        }
-        t.inverse.process_with_scratch(&mut t.work, &mut t.scratch);
-        for (out, v) in lane.tail.iter_mut().zip(t.work.iter().skip(BLOCK)) {
-            *out = v.re;
-        }
+        t.forward.process_with_scratch(&mut work, &mut t.scratch);
+        kernel.extend(work.iter().take(size + 1).map(|v| *v / (2 * size) as f32));
     }
-    lane.window.copy_within(BLOCK.., 0);
-    lane.pos = 0;
+    work.iter_mut().for_each(|v| *v = Complex32::default());
+    let spectra = vec![Complex32::default(); kernel.len()];
+    Some(Stage {
+        size,
+        start,
+        phase,
+        kernel,
+        spectra,
+        newest: 0,
+        window: vec![0.0; 2 * size],
+        fill: phase,
+        acc: work,
+        pending: false,
+        done: 0,
+        ticks: 0,
+        due: 0,
+    })
 }
 
 impl Plugin for ConvolutionReverb {
@@ -315,9 +466,7 @@ impl Plugin for ConvolutionReverb {
         }
         let frames = frames_in(io, frames, ch);
         let delay = self.pre_delay();
-        let parts = self.lanes.first().map_or(0, Lane::parts);
-        let active = self.active(parts);
-        let fade = active < parts;
+        let heard = self.heard();
         let mut done = 0;
         while done < frames {
             let n = (frames - done).min(RAMP);
@@ -336,14 +485,17 @@ impl Plugin for ConvolutionReverb {
                     }
                     lane.at = (lane.at + 1) % BLOCK;
                     let recent = lane.history.get(lane.at..lane.at + BLOCK).unwrap_or_default();
-                    let direct: f32 = recent.iter().zip(&lane.head).map(|(x, h)| x * h).sum();
-                    let wet = direct + lane.tail.get(lane.pos).copied().unwrap_or(0.0);
-                    if let Some(slot) = lane.window.get_mut(BLOCK + lane.pos) {
+                    let mut wet = dot(recent, &lane.head);
+                    if let Some(due) = lane.ring.get_mut(lane.now % RING) {
+                        wet += std::mem::take(due);
+                    }
+                    lane.now += 1;
+                    if let Some(slot) = lane.block.get_mut(lane.pos) {
                         *slot = dry;
                     }
                     lane.pos += 1;
                     if lane.pos == BLOCK {
-                        turn(lane, &mut self.transform, active, fade);
+                        lane.tick(&mut self.transforms, heard);
                     }
                     let len = lane.pre.len().max(1);
                     if let Some(slot) = lane.pre.get_mut(lane.pre_at) {
@@ -359,8 +511,7 @@ impl Plugin for ConvolutionReverb {
     }
 
     fn tail_samples(&self) -> usize {
-        let parts = self.lanes.first().map_or(0, Lane::parts);
-        if self.lanes.is_empty() { 0 } else { self.pre_delay() + self.frames.min(BLOCK + self.active(parts) * BLOCK) }
+        if self.lanes.is_empty() { 0 } else { self.pre_delay() + self.played() }
     }
 }
 
@@ -419,8 +570,8 @@ mod tests {
     #[test]
     fn a_single_click_at_any_place_in_the_response_delays_the_track_by_that_much_and_no_more() {
         let x = noise(1, 6000);
-        // In the directly convolved head, on its edge, in the first partition, on later edges and beyond.
-        for delay in [0, 1, 511, 512, 513, 1023, 1024, 1536, 3000] {
+        // In the directly convolved head, on its edge, in the first partitions, on later edges and beyond.
+        for delay in [0, 1, 63, 64, 65, 127, 128, 511, 512, 513, 1023, 1024, 1025, 1536, 3000] {
             let mut h = vec![0.0; delay + 1];
             h[delay] = 0.5;
             let mut r = reverb(vec![h], 48_000.0, 1);
@@ -528,5 +679,65 @@ mod tests {
         r.load_impulse(Some(&SampleBuffer { sample_rate: 8000.0, channels: vec![vec![0.01; 8000 * 40]] }));
         r.prepare(8000.0, 512, 1);
         assert_eq!(r.tail_samples(), 8000 * MAX_IMPULSE_SECONDS as usize);
+    }
+
+    /// A response of a few taps scattered over `len` samples, and what it does to `x`.
+    fn sparse(seed: u32, len: usize, taps: &[usize]) -> Vec<f32> {
+        let mut rng = Rng::new(seed);
+        let mut h = vec![0.0; len];
+        for at in taps {
+            h[*at] = rng.bipolar();
+        }
+        h
+    }
+
+    fn slow_sparse(x: &[f32], h: &[f32]) -> Vec<f32> {
+        let taps: Vec<(usize, f64)> = h.iter().enumerate().filter(|(_, v)| **v != 0.0).map(|(k, v)| (k, f64::from(*v))).collect();
+        (0..x.len()).map(|n| taps.iter().filter(|(k, _)| *k <= n).map(|(k, v)| v * f64::from(x[n - k])).sum::<f64>() as f32).collect()
+    }
+
+    #[test]
+    fn a_long_response_is_the_same_convolution_through_every_stage_and_on_their_edges() {
+        // On both sides of where each stage begins, on partition edges within them, and deep in the last.
+        let taps =
+            [0, 63, 64, 300, 1023, 1024, 4000, 8191, 8192, 8193, 12_287, 12_288, 32_767, 32_768, 32_769, 49_151, 49_152, 49_153, 65_536, 140_000];
+        let h = sparse(20, 150_000, &taps);
+        let x = noise(21, 200_000);
+        let want = slow_sparse(&x, &scaled(&h));
+        for block in [64, 512, 777, 4096] {
+            let mut r = reverb(vec![h.clone()], 48_000.0, 1);
+            assert_eq!(r.tail_samples(), 150_000);
+            close(&run(&mut r, std::slice::from_ref(&x), block).remove(0), &want, 2e-3);
+        }
+    }
+
+    #[test]
+    fn reset_in_the_middle_of_a_long_response_leaves_nothing_of_what_came_before() {
+        let h = sparse(22, 120_000, &[0, 600, 9000, 30_000, 70_000, 110_000]);
+        let x = noise(23, 130_000);
+        let mut fresh = reverb(vec![h.clone()], 48_000.0, 1);
+        let want = run(&mut fresh, std::slice::from_ref(&x), 512).remove(0);
+        // Stop where the long stages have blocks in hand, then start again.
+        let mut r = reverb(vec![h], 48_000.0, 1);
+        let _ = run(&mut r, &[noise(24, 77_777)], 512);
+        r.reset();
+        assert_eq!(run(&mut r, std::slice::from_ref(&x), 512).remove(0), want);
+    }
+
+    #[test]
+    fn length_cuts_a_long_response_in_its_long_partitions_too() {
+        // Steady noise for 4 s; at 50 % nothing sounds after the partition the cut falls in.
+        let h = noise(25, 192_000);
+        let mut r = reverb(vec![h], 48_000.0, 1);
+        r.set_param("length", 50.0);
+        let played = r.tail_samples();
+        assert!((96_000..=96_000 + 16_384).contains(&played), "{played}");
+        let mut x = vec![0.0; 192_000];
+        x[0] = 1.0;
+        let y = run(&mut r, &[x], 512).remove(0);
+        let rms = |s: &[f32]| (s.iter().map(|v| v * v).sum::<f32>() / s.len() as f32).sqrt();
+        assert!(rms(&y[60_000..90_000]) > 1e-4, "the part that is kept sounds");
+        // Nothing but the rounding of the transforms, 160 dB and more below the response.
+        assert!(rms(&y[played..]) < 1e-8, "the part that is cut does not: {}", rms(&y[played..]));
     }
 }
