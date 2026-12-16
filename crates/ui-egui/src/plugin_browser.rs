@@ -176,9 +176,10 @@ pub struct PluginBrowser {
     /// The name typed for a preset being saved or renamed (and the preset being renamed).
     preset_name: String,
     renaming: Option<String>,
-    /// The last read ran under an agent's roots, which can leave preset folders out of reach: the first read after the
-    /// roots change (leaving them, or entering them) reads again, so the list shows what the caller in force may see.
-    scoped: bool,
+    /// The read roots the last read ran under (`None` with no roots in force), which decide which preset folders were in
+    /// reach: the first read under other roots (leaving them, entering them, or another set) reads again, so the list
+    /// shows what the caller in force may see.
+    read_roots: Option<Vec<std::path::PathBuf>>,
 }
 
 /// A slot the browser inserts into.
@@ -296,9 +297,15 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     if app.plugin_browser.reads == 0 || app.engine.plugin_changes() != app.plugin_browser.changes_read {
         app.plugin_browser.stale = true;
     }
-    // Read under other roots than now (an agent's, or none): the preset names it found may not be the ones in reach.
-    let confined = soundcraft_engine::file_access::current().is_some();
-    if app.plugin_browser.scoped != confined {
+    // Read under other read roots than now (an agent's, another agent's, or none): the preset names it found may not be
+    // the ones in reach.
+    let roots = soundcraft_engine::file_access::current();
+    let same_roots = match (&app.plugin_browser.read_roots, &roots) {
+        (None, None) => true,
+        (Some(was), Some(now)) => now.read_folders().eq(was.iter().map(std::path::PathBuf::as_path)),
+        _ => false,
+    };
+    if !same_roots {
         app.plugin_browser.stale = true;
     }
     if !app.plugin_browser.stale {
@@ -306,7 +313,7 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     }
     let messages_before = app.engine.messages_total();
     app.plugin_browser.stale = false;
-    app.plugin_browser.scoped = confined;
+    app.plugin_browser.read_roots = roots.map(|r| r.read_folders().map(std::path::Path::to_path_buf).collect());
     app.plugin_browser.reads += 1;
     let mut plugins: Vec<Plugin> = Vec::new();
     for hidden in [false, true] {
@@ -1160,6 +1167,34 @@ mod tests {
         let reads = app.plugin_browser.lists_read();
         super::refresh(&mut app);
         assert_eq!(app.plugin_browser.lists_read(), reads, "then idle");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two agents' roots aren't one scope: after a read under roots that leave the presets folder out, the first read
+    /// under other roots that hold it lists the user's presets, then stays idle while those roots stay.
+    #[test]
+    fn a_second_agents_roots_list_the_presets_they_reach() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let base = std::env::temp_dir().join(format!("sc-browser-two-roots-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (presets, elsewhere) = (base.join("presets"), base.join("agent"));
+        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let folder = presets.join(crate::preset_folder_name(effect));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(folder.join("Hall.json"), b"{\"params\": {}}").unwrap();
+        let first = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
+        let second = AutomationRoots::new(&[presets.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(presets.clone());
+        confine(Some(&first), || super::refresh(&mut app));
+        assert!(app.plugin_browser.presets.get(effect).is_none(), "the first agent's roots leave the presets out");
+        confine(Some(&second), || super::refresh(&mut app));
+        let shown = app.plugin_browser.presets.get(effect).cloned().unwrap_or_default();
+        assert!(shown.iter().any(|n| n == "Hall"), "the second agent's roots reach the preset: {shown:?}");
+        let reads = app.plugin_browser.lists_read();
+        confine(Some(&second), || super::refresh(&mut app));
+        assert_eq!(app.plugin_browser.lists_read(), reads, "then idle under the same roots");
         let _ = std::fs::remove_dir_all(&base);
     }
 
