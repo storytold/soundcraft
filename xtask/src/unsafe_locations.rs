@@ -77,10 +77,12 @@ fn attribute_changes_unsafe_lint(attr: &Attribute) -> bool {
 }
 
 fn allowed_item_location(file: &str, item: &ItemLocation, direct: bool) -> bool {
-    let in_ffi_tree = ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs", "crates/au-host/src/ffi.rs"]
+    let in_ffi_file = ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs", "crates/au-host/src/ffi.rs"].iter().any(|root| file == *root);
+    let in_clap_or_vst3_ffi_tree = ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs"]
         .iter()
         .any(|root| file == *root || root.strip_suffix(".rs").is_some_and(|dir| file.starts_with(&format!("{dir}/"))));
-    in_ffi_tree
+    in_ffi_file
+        || in_clap_or_vst3_ffi_tree
         || (direct
             && item.depth == 0
             && (item.kind != "mod" || item.external_module && !item.redirected_module)
@@ -372,5 +374,13 @@ mod tests {
         let source = "#[cfg_attr(unix, expect(unsafe_code))] fn unexpected() {}\n#[warn(unsafe_code)] fn also_unexpected() {}";
         let problems = check_source("crates/clap-host/src/isolated.rs", source);
         assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn rejects_audio_unit_ffi_subdirectory_but_allows_clap_ffi_tree() {
+        let au = check_source("crates/au-host/src/ffi/nested.rs", "#[allow(unsafe_code)] fn helper() {}");
+        let clap = check_source("crates/clap-host/src/ffi/nested.rs", "#[allow(unsafe_code)] fn helper() {}");
+        assert_eq!(au.len(), 1);
+        assert!(clap.is_empty());
     }
 }
