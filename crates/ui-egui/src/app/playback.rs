@@ -439,6 +439,7 @@ impl SoundApp {
         for r in reqs {
             match r {
                 TransportRequest::ResetSession => {
+                    self.wave_editor = None;
                     if let Some(p) = &self.player {
                         p.stop();
                         p.set_recording(false);

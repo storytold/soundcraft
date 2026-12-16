@@ -44,6 +44,7 @@ pub mod theme;
 pub mod toolbar;
 pub mod updates_ui;
 pub mod video_track;
+mod wave_editor;
 pub mod waveform;
 pub mod widgets;
 
@@ -488,6 +489,7 @@ pub struct SoundApp {
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,
     pub extra: extra_windows::ExtraState,
+    pub(crate) wave_editor: Option<wave_editor::Editor>,
     pub palette: palette::PaletteState,
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.

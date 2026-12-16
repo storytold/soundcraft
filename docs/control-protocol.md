@@ -82,6 +82,36 @@ Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.tex
   `"samples:48000"`.
 - Ranges: `start` + `end` (or `start` + `length`); omitted = the current edit selection.
 
+## Waveform Editor
+
+Double-click an audio clip with the Grabber or choose **Clip > Waveform Editor**.
+Drag on the waveform to select time or draw a rectangle on the spectrogram to
+select time and frequency. The sample and frequency fields also accept typed
+values. Use **Full band** to return to time edits. **Play in mix** uses the
+session transport, including its loop and roll settings.
+
+- `window.waveform_editor` opens a clip by numeric `clip` id, or the selected
+  audio clip. Pass `{"value":false}` to close it.
+- `clip.waveform_edit` works without a window. Supply `clip`, `operation` and
+  two integer sample offsets from the **clip start**. The first sample is
+  included and the end is excluded. Use `gain` with `db`, `reverse`, `silence`,
+  `fade_in`, `fade_out` or `trim`. Trim keeps the selected interval in its
+  original timeline position. Use `band` with `db`, `low_hz` and `high_hz` to
+  change only a frequency band. The 2048-point transform softens the mask by
+  one bin and blends the change over up to 2 ms at the time edges.
+- The display reads pre-fader source samples before clip gain or fades, with
+  the louder channel in each frequency bin. It accepts unstretched mono and
+  stereo clips with at most 16,777,216 samples total. Select a shorter clip
+  or consolidate stretched audio first. Sample edits create new session media
+  and keep other clips and the original file intact. Each edit is undoable.
+
+For example, attenuate a tone near 1 kHz by 12 dB between 1 s and 2 s of
+clip 3 at 48 kHz.
+
+```json
+{"id":1,"method":"engine.execute","params":{"command":"clip.waveform_edit","params":{"clip":3,"operation":"band","start":48000,"end":96000,"low_hz":900,"high_hz":1100,"db":-12}}}
+```
+
 ## Examples
 
 ```sh

@@ -1,0 +1,193 @@
+//! Edits in clip-relative samples before mixer processing. The clip keeps its id,
+//! gain envelope and fades. A sample edit creates private media for this clip.
+use super::{CommandSpec, bad, clip_id, has_selection};
+use crate::{Engine, Result, cmd};
+use craft_audio::AudioBuffer;
+use serde_json::{Value, json};
+use soundcraft_model::{ClipContent, ClipId, FileFormat, Session};
+
+const EDIT: &str = "clip.waveform_edit";
+const MAX_SAMPLES: usize = 1 << 24;
+
+pub fn specs() -> Vec<CommandSpec> {
+    vec![cmd!(
+        "clip.waveform_edit",
+        "Edit Waveform",
+        [],
+        None,
+        "{clip, start, end, operation: gain|silence|reverse|fade_in|fade_out|trim|band, db?, low_hz?, high_hz?} — clip-relative sample range [start, end). Band and gain require db (-96..24). Band requires both frequency limits.",
+        has_selection,
+        edit
+    )]
+}
+
+/// Read only this clip, excluding other clips even when they overlap.
+pub fn samples(s: &Session, id: ClipId) -> Result<Vec<Vec<f32>>> {
+    let (_, c) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Select one audio clip"))?;
+    let ClipContent::Audio { source, offset } = c.content else { return Err(bad(EDIT, "Select one audio clip")) };
+    if c.stretch != 1.0 {
+        return Err(bad(EDIT, "Consolidate stretched audio before editing its samples"));
+    }
+    let audio = s.pool.get(source).ok_or_else(|| bad(EDIT, "The clip audio is offline"))?;
+    let n = usize::try_from(c.length).unwrap_or_default();
+    let channels = soundcraft_mix::streamed(audio).map_or_else(|| audio.buffer.channels.len(), |st| st.channels());
+    if n == 0 || !(1..=2).contains(&channels) || n > MAX_SAMPLES / channels {
+        return Err(bad(EDIT, "Choose a shorter mono or stereo clip (up to 16,777,216 samples across channels)"));
+    }
+    let at = usize::try_from(offset).map_err(|_| bad(EDIT, "Invalid clip offset"))?;
+    if at.saturating_add(n) > soundcraft_mix::source_frames(audio) || audio.buffer.sample_rate != s.sample_rate.hz() {
+        return Err(bad(EDIT, "The clip does not match the available audio"));
+    }
+    let data = soundcraft_mix::source_span(audio, at, n).map_err(|msg| bad(EDIT, msg))?;
+    if data.len() != channels || data.iter().any(|ch| ch.len() != n || ch.iter().any(|v| !v.is_finite())) {
+        return Err(bad(EDIT, "Incomplete or invalid clip audio"));
+    }
+    Ok(data)
+}
+
+fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
+    let id = clip_id(p, EDIT)?;
+    let s = e.session();
+    let (_, clip) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Select one audio clip"))?;
+    if e.transport.recording || crate::edit::locked(clip) || !clip.is_audio() {
+        return Err(bad(EDIT, "Stop recording and select an unlocked audio clip"));
+    }
+    let pos = |key: &str| p[key].as_i64().ok_or_else(|| bad(EDIT, format!("Missing sample position {key}")));
+    let (a, b) = (pos("start")?, pos("end")?);
+    if a < 0 || a >= b || b > clip.length {
+        return Err(bad(EDIT, "Select a nonempty interval inside the clip"));
+    }
+    let op = p["operation"].as_str().unwrap_or_default();
+    if op == "trim" {
+        let start = clip.start.checked_add(a).ok_or_else(|| bad(EDIT, "Invalid trim start"))?;
+        let end = clip.start.checked_add(b).ok_or_else(|| bad(EDIT, "Invalid trim end"))?;
+        let c = e.session_mut().find_clip_mut(id).ok_or_else(|| bad(EDIT, "Clip unavailable"))?;
+        c.trim_end_to(end);
+        c.trim_start_to(start);
+        return Ok(json!({"clip":id.0,"frames":b-a}));
+    }
+    let rate = s.sample_rate.hz();
+    let number = |key: &str| p[key].as_f64().map(|v| v as f32).filter(|v| v.is_finite()).ok_or_else(|| bad(EDIT, format!("Invalid {key}")));
+    let gain = if matches!(op, "gain" | "band") {
+        let db = number("db")?;
+        if !(-96.0..=24.0).contains(&db) {
+            return Err(bad(EDIT, "Gain must be between -96 and +24 dB"));
+        }
+        soundcraft_dsp::db_to_gain(db)
+    } else {
+        1.0
+    };
+    let band = if op == "band" {
+        let (lo, hi) = (number("low_hz")?, number("high_hz")?);
+        if lo < 0.0 || lo >= hi || hi > rate as f32 * 0.5 {
+            return Err(bad(EDIT, "Invalid frequency interval"));
+        }
+        Some((lo, hi))
+    } else {
+        None
+    };
+    let mut channels = samples(s, id)?;
+    let range = a as usize..b as usize;
+    for ch in &mut channels {
+        if let Some(hz) = band {
+            soundcraft_dsp::spectral_edit::band_gain(ch, range.clone(), rate, hz, gain);
+            continue;
+        }
+        let x = &mut ch[range.clone()];
+        match op {
+            "gain" => x.iter_mut().for_each(|v| *v *= gain),
+            "silence" => x.fill(0.0),
+            "reverse" => x.reverse(),
+            "fade_in" | "fade_out" => {
+                let last = x.len() - 1;
+                for (i, v) in x.iter_mut().enumerate() {
+                    let step = if op == "fade_in" { i } else { last - i };
+                    *v *= step as f32 / last.max(1) as f32;
+                }
+            }
+            _ => return Err(bad(EDIT, "Unknown waveform operation")),
+        }
+    }
+    if channels.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(bad(EDIT, "Non-finite audio after edit"));
+    }
+    let name = format!("{}-edit", clip.name);
+    let s = e.session_mut();
+    let source = crate::io::add_source(s, &name, AudioBuffer { sample_rate: rate, channels }, None, FileFormat::Wav);
+    let c = s.find_clip_mut(id).ok_or_else(|| bad(EDIT, "Clip unavailable"))?;
+    c.content = ClipContent::Audio { source, offset: 0 };
+    Ok(json!({"clip":id.0,"source":source.0,"frames":b-a}))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    fn fixture() -> (Engine, ClipId, ClipId) {
+        let mut s = Session::default();
+        let rate = s.sample_rate.hz();
+        let source = crate::io::add_source(
+            &mut s,
+            "pair",
+            AudioBuffer { sample_rate: rate, channels: vec![vec![0.9, 0.1, 0.2, 0.3, 0.4]; 2] },
+            None,
+            FileFormat::Wav,
+        );
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let (a, b) = (s.new_clip_id(), s.new_clip_id());
+        crate::edit::place_clip(&mut s, t, Clip::audio(a, "first", source, 1, 100, 4));
+        crate::edit::place_clip(&mut s, t, Clip::audio(b, "other", source, 1, 200, 4));
+        (Engine::new(s), a, b)
+    }
+    #[test]
+    fn waveform_edits_keep_shared_audio_and_undo() {
+        let (mut e, a, b) = fixture();
+        let before = samples(e.session(), a).unwrap();
+        e.execute(EDIT, &json!({"clip":a.0,"start":1,"end":3,"operation":"reverse"})).unwrap();
+        assert_eq!(samples(e.session(), a).unwrap(), vec![vec![0.1, 0.3, 0.2, 0.4]; 2]);
+        assert_eq!(samples(e.session(), b).unwrap(), before);
+        assert!(e.undo());
+        assert_eq!(samples(e.session(), a).unwrap(), before);
+        assert!(e.redo());
+        e.execute(EDIT, &json!({"clip":a.0,"start":1,"end":3,"operation":"trim"})).unwrap();
+        assert_eq!(samples(e.session(), a).unwrap(), vec![vec![0.3, 0.2]; 2]);
+    }
+    #[test]
+    fn waveform_level_edits_respect_the_interval_on_both_channels() {
+        let (mut e, a, _) = fixture();
+        for (op, expected) in [
+            ("silence", [0.1, 0.0, 0.0, 0.0]),
+            ("fade_in", [0.1, 0.0, 0.15, 0.4]),
+            ("fade_out", [0.1, 0.2, 0.15, 0.0]),
+            ("gain", [0.1, 0.1, 0.15, 0.2]),
+        ] {
+            e.execute(EDIT, &json!({"clip":a.0,"start":1,"end":4,"operation":op,"db":-6.0206})).unwrap();
+            let edited = samples(e.session(), a).unwrap();
+            assert_eq!(edited.len(), 2);
+            for channel in edited {
+                for (value, target) in channel.iter().zip(expected) {
+                    assert!((value - target).abs() < 1e-5, "{op}");
+                }
+            }
+            assert!(e.undo());
+        }
+    }
+
+    #[test]
+    fn invalid_waveform_edits_are_atomic() {
+        let (mut e, a, _) = fixture();
+        for params in [
+            json!({"end":5,"operation":"silence"}),
+            json!({"end":2,"operation":"band","low_hz":8,"high_hz":4,"db":-6}),
+            json!({"end":3,"operation":"gain","db":99}),
+        ] {
+            let mut p = params;
+            p["clip"] = json!(a.0);
+            p["start"] = json!(0);
+            assert!(e.execute(EDIT, &p).is_err());
+        }
+        e.session_mut().find_clip_mut(a).unwrap().edit_locked = true;
+        assert!(e.execute(EDIT, &json!({"clip":a.0,"start":0,"end":1,"operation":"silence"})).is_err());
+        assert!(!e.can_undo());
+    }
+}
