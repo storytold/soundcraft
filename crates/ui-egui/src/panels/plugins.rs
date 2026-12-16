@@ -208,7 +208,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             match value_field(ui, label_text, p, x) {
                                 Entry::Value(entered) => {
                                     ui.data_mut(|d| d.remove::<String>(refusal_id));
-                                    if (entered - v).abs() > f32::EPSILON {
+                                    // Any different value typed applies, however close: a typed value is exact.
+                                    if entered != v {
                                         x = entered;
                                         fence = true;
                                         app.engine.end_merge();
@@ -220,13 +221,15 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 Entry::None => {}
                             }
                         }
-                        if (x - v).abs() > f32::EPSILON && instrument {
+                        // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
+                        let moved = fence || (x - v).abs() > f32::EPSILON;
+                        if moved && instrument {
                             let _ = app.engine.execute_merged(
                                 "mix.instrument_param",
                                 &json!({"track": tid.0, "param": p.id, "value": x}),
                                 &format!("instrument_param:{}:{}", tid.0, p.id),
                             );
-                        } else if (x - v).abs() > f32::EPSILON {
+                        } else if moved {
                             let _ = app.engine.execute_merged(
                                 "mix.insert_param",
                                 &json!({"track": tid.0, "slot": slot, "param": p.id, "value": x}),
