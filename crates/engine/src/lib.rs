@@ -547,6 +547,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_armed_input_monitoring(&cur);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -561,6 +562,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_armed_input_monitoring(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -611,6 +613,16 @@ impl Engine {
         }
         for track in &mut Arc::make_mut(&mut self.doc).tracks {
             (track.mixer.record_arm, track.mixer.input_monitor) = state(track.id);
+        }
+    }
+
+    /// Undo and Redo keep Options > Monitor Input on Record-Enabled Tracks as it is now: it
+    /// decides whether armed tracks feed live input to the outputs, so a restored snapshot must
+    /// not switch it back on after it was turned off (nor off after it was turned on).
+    fn keep_armed_input_monitoring(&mut self, from: &Session) {
+        let now = from.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT);
+        if self.doc.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT) != now {
+            Arc::make_mut(&mut self.doc).edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, now);
         }
     }
 
