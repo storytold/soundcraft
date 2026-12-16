@@ -366,6 +366,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(d);
     }
 
+    /// A sample's file edited outside SoundCraft after a session loaded it, to other audio of the
+    /// same length, no longer speaks for the audio that session plays: neither when the preset is
+    /// saved nor when it is loaded at another rate.
+    #[test]
+    fn an_edited_sample_file_does_not_stand_in_for_the_loaded_audio() {
+        let d = dir("preset-edited");
+        let wav = d.join("tone.wav");
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let at = |rate: u32| {
+            let mut e = Engine::default();
+            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            let t = e.session().tracks.last().unwrap().id;
+            e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            let fresh = e.session().tracks.last().unwrap().id;
+            (e, t, fresh)
+        };
+        let sample = |e: &Engine, t: TrackId| e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample);
+        // Saved after the edit: the preset names the 440 Hz take, the file now holds a 220 Hz one.
+        tone_wav(&wav, 440.0, 44_100, 0.5, 1);
+        let (mut a, t, _) = at(48_000);
+        tone_wav(&wav, 220.0, 44_100, 0.5, 1);
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let (mut b, _, fresh) = at(44_100);
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
+        assert_eq!(sample(&b, fresh), None, "the edited file's audio doesn't stand in for the saved take: {r}");
+        // Loaded after the edit: the session plays the 220 Hz take, the file holds the 440 Hz one again.
+        tone_wav(&wav, 440.0, 44_100, 0.5, 1);
+        let (mut a, t, _) = at(48_000);
+        a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        tone_wav(&wav, 220.0, 44_100, 0.5, 1);
+        let (mut c, _, fresh) = at(44_100);
+        tone_wav(&wav, 440.0, 44_100, 0.5, 1);
+        let r = c.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
+        assert_eq!(sample(&c, fresh), None, "the session's audio isn't the saved take, whatever its file now holds: {r}");
+        assert!(r["missing_samples"].as_array().is_some_and(|m| !m.is_empty()), "{r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
     #[test]
     fn loads_dropped_bytes_as_one_undo_step() {
         let d = dir("bytes");

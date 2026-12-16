@@ -429,8 +429,10 @@ fn find_audio(s: &soundcraft_model::Session, want: &str, frames: usize, channels
 
 /// A fingerprint of the audio in source `id`'s file, decoded at the file's own rate and not
 /// resampled, so the same file gives the same one in a session at any rate; with that audio's
-/// length in frames and its rate. None where the file can't be read or decoded, or doesn't hold
-/// the audio the session plays from it (another channel count or length).
+/// length in frames and its rate. None where the file can't be read or decoded, or no longer holds
+/// the audio the session plays from it: the file may have been edited outside SoundCraft since the
+/// session loaded it, so it counts only while it still decodes, at the session's rate, to exactly
+/// the samples in the pool.
 fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
     let s = e.session();
     let src = s.sources.iter().find(|x| x.id == id)?;
@@ -443,9 +445,22 @@ fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(Strin
     let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
     let (_, buf) = craft_audio::decode(&bytes, ext.as_deref()).ok()?;
     let frames = buf.frames() as u64;
-    let fits =
-        buf.num_channels() == audio.buffer.channels.len() && same_length(frames, buf.sample_rate, audio.buffer.frames() as u64, s.sample_rate.hz());
-    fits.then(|| (audio_fingerprint(&buf.channels, buf.sample_rate), frames, buf.sample_rate))
+    let (played, at) = (&audio.buffer.channels, s.sample_rate.hz());
+    if buf.channels.len() != played.len() || !same_length(frames, buf.sample_rate, audio.buffer.frames() as u64, at) {
+        return None;
+    }
+    // Converted to the session's rate the way loading it was (`io::at_rate`, `io::add_source`).
+    let still = if buf.sample_rate != at && buf.sample_rate > 0 {
+        same_samples(&soundcraft_dsp::offline::resample(&buf.channels, buf.sample_rate, at), played)
+    } else {
+        same_samples(&buf.channels, played)
+    };
+    still.then(|| (audio_fingerprint(&buf.channels, buf.sample_rate), frames, buf.sample_rate))
+}
+
+/// Whether `a` and `b` hold the same samples, bit for bit.
+fn same_samples(a: &[Vec<f32>], b: &[Vec<f32>]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| x.len() == y.len() && x.iter().zip(y).all(|(p, q)| p.to_bits() == q.to_bits()))
 }
 
 /// Whether `frames` at `rate` last as long as `at` frames at `at_rate`, to within the two frames
