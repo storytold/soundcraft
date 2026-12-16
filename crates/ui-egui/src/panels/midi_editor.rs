@@ -99,27 +99,34 @@ pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
         app.midi.clear_note_interaction();
         return;
     };
-    if old == new {
-        return;
-    }
-    // A gesture started on the old note layout. A selected note can keep its identity only
-    // if its exact value identifies a single note in both snapshots.
-    app.midi.drag = None;
-    app.midi.band = None;
-    if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
-        app.midi.selected.clear();
-        return;
-    }
-    app.midi.selected.retain_mut(|index| {
-        let Some(note) = old.get(*index) else { return false };
-        if unique_note_index(old, note) != Some(*index) {
-            return false;
+    app.midi.notes_changed(old, new);
+}
+
+impl MidiEditorState {
+    /// The edited clip's notes went from `old` to `new` without the piano roll's knowledge.
+    /// A gesture started on the old note layout is dropped, and a selected note keeps its
+    /// identity only if its exact value identifies a single note in both lists.
+    pub(crate) fn notes_changed(&mut self, old: &[Note], new: &[Note]) {
+        if old == new {
+            return;
         }
-        let Some(current) = unique_note_index(new, note) else { return false };
-        *index = current;
-        true
-    });
-    app.midi.selected.sort_unstable();
+        self.drag = None;
+        self.band = None;
+        if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
+            self.selected.clear();
+            return;
+        }
+        self.selected.retain_mut(|index| {
+            let Some(note) = old.get(*index) else { return false };
+            if unique_note_index(old, note) != Some(*index) {
+                return false;
+            }
+            let Some(current) = unique_note_index(new, note) else { return false };
+            *index = current;
+            true
+        });
+        self.selected.sort_unstable();
+    }
 }
 
 fn clip_notes(session: &Session, id: ClipId) -> Option<&[Note]> {
