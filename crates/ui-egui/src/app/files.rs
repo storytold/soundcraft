@@ -147,7 +147,7 @@ impl SoundApp {
                 };
                 if keep_plan {
                     let kept = crate::localized_format!(
-                        "A take recorded into a Media Folder that isn't connected stays on disk: reconnect that folder, then recover “{name}” again to place it.",
+                        "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
                         name = left.name
                     );
                     status = format!("{status} {kept}");
