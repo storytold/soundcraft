@@ -255,7 +255,7 @@ impl Drop for StreamThreshold {
     }
 }
 
-fn stream_file(p: &Path, rate: u32) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
+pub(super) fn stream_file(p: &Path, rate: u32) -> std::result::Result<Option<Arc<SourceAudio>>, String> {
     if cfg!(target_arch = "wasm32") {
         return Ok(None);
     }

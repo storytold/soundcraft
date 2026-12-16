@@ -149,6 +149,8 @@ pub(crate) struct AudioState {
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
     recording: bool,
+    /// The range the recording punches into ([`crate::Player::set_punch`]).
+    punch: Option<Range>,
     midi: Option<Arc<midi::MidiFeed>>,
     /// Live MIDI events of this callback not played yet: frames (session rate) until each is due.
     midi_pending: Vec<(i64, LiveMidi)>,
@@ -256,6 +258,7 @@ impl AudioState {
             device_rate,
             input: None,
             recording: false,
+            punch: None,
             midi: None,
             midi_pending: Vec::with_capacity(MIDI_EVENTS),
             midi_delay: 0,
@@ -305,6 +308,8 @@ impl AudioState {
                 }
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
+                    // A new pass, or none: the last pass's punch range no longer applies.
+                    self.punch = None;
                     // Rounds a pass that ends here owes the take (rendered, not heard yet), and
                     // how far its take reached, are still settled by the capture that ends it
                     // (`fill` kept them). A pass begun while the transport runs may have written
@@ -327,6 +332,7 @@ impl AudioState {
                         self.midi_ended = Some(self.midi_ended.map_or(pass, |p| p.max(pass)));
                     }
                 }
+                Cmd::Punch(p) => self.punch = p,
                 Cmd::Session(s, instances) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
@@ -718,6 +724,7 @@ impl AudioState {
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        self.mix.punch = self.punch;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
         self.send_garbage();
         self.pending_len = n;
