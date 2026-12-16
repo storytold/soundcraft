@@ -27,15 +27,7 @@ fn receive(input: &[Vec<f32>], mut source: impl Read) -> io::Result<Parts> {
     let mut buf = vec![0u8; 65536];
     let mut parts = std::array::from_fn(|_| vec![vec![0.; input[0].len()]; input.len()]);
     for ch in parts.iter_mut().flatten() {
-        for block in ch.chunks_mut(buf.len() / 4) {
-            source.read_exact(&mut buf[..block.len() * 4])?;
-            for (sample, bytes) in block.iter_mut().zip(buf.as_chunks::<4>().0) {
-                *sample = f32::from_le_bytes(*bytes);
-                if !sample.is_finite() {
-                    return Err(io::ErrorKind::InvalidData.into());
-                }
-            }
-        }
+        read_samples(&mut source, std::slice::from_mut(ch))?;
     }
     if source.read(&mut buf[..1])? != 0 {
         return Err(io::ErrorKind::InvalidData.into());
@@ -43,7 +35,7 @@ fn receive(input: &[Vec<f32>], mut source: impl Read) -> io::Result<Parts> {
     Ok(parts)
 }
 
-fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
+fn worker() -> Result<Command> {
     let unavailable = || fail("Install the local Hybrid Demucs environment first (docs/neural-stems.md)");
     let root = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" })
         .map(std::path::PathBuf::from)
@@ -60,8 +52,12 @@ fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(0x08000000);
     }
-    let mut child = cmd
-        .current_dir(dir)
+    cmd.current_dir(dir);
+    Ok(cmd)
+}
+fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
+    let unavailable = || fail("Hybrid Demucs unavailable");
+    let mut child = worker()?
         .args(["-I", "-B", "-c", include_str!("demucs.py")])
         .arg(input.len().to_string())
         .arg(input[0].len().to_string())
@@ -132,6 +128,95 @@ pub(crate) fn separate(data: &AudioBuffer, cancel: impl Fn() -> bool) -> Result<
         return Err(fail("Invalid separated signal"));
     }
     Ok(parts)
+}
+
+fn read_samples(source: &mut impl Read, channels: &mut [Vec<f32>]) -> io::Result<()> {
+    let mut buf = vec![0u8; 65536];
+    for ch in channels {
+        for block in ch.chunks_mut(buf.len() / 4) {
+            source.read_exact(&mut buf[..block.len() * 4])?;
+            for (sample, bytes) in block.iter_mut().zip(buf.as_chunks::<4>().0) {
+                *sample = f32::from_le_bytes(*bytes);
+                if !sample.is_finite() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+        }
+    }
+    Ok(())
+}
+pub(crate) fn render(
+    data: &AudioBuffer,
+    p: &serde_json::Value,
+    script: &str,
+    cancel: impl Fn() -> bool,
+) -> Result<(serde_json::Value, Vec<Vec<f32>>)> {
+    let input = &data.channels;
+    let config = serde_json::to_vec(p).map_err(|_| fail("Invalid settings"))?;
+    if config.len() > 8 * 1024 * 1024 {
+        return Err(fail("Settings too large"));
+    }
+    let mut cmd = worker()?;
+    let code = format!("{}\n{}\nrun()\n", include_str!("processor.py"), script);
+    cmd.args(["-I", "-B", "-c", &code]).arg(input.len().to_string()).arg(input[0].len().to_string()).arg(data.sample_rate.to_string());
+    let mut child =
+        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| fail("Cannot start the local processor"))?;
+    let mut sink = child.stdin.take().ok_or_else(|| fail("Missing input pipe"))?;
+    let mut source = child.stdout.take().ok_or_else(|| fail("Missing output pipe"))?;
+    std::thread::scope(|scope| {
+        let (hold, pipe) = std::sync::mpsc::channel();
+        let task = std::thread::Builder::new()
+            .spawn_scoped(scope, move || -> Result<_> {
+                let broken = || fail("Processor stopped. Check docs/audio-tools.md and model installation.");
+                sink.write_all(&(config.len() as u32).to_le_bytes())
+                    .and_then(|_| sink.write_all(&config))
+                    .and_then(|_| send(input, &mut sink))
+                    .map_err(|_| broken())?;
+                hold.send(sink).map_err(|_| broken())?;
+                let mut header = [0; 8];
+                source.read_exact(&mut header).map_err(|_| broken())?;
+                let [a, b, c, d, e, f, g, h] = header;
+                let (a, b) = ([a, b, c, d], [e, f, g, h]);
+                let bytes = u32::from_le_bytes(a) as usize;
+                let frames = u32::from_le_bytes(b) as usize;
+                if bytes > 8 * 1024 * 1024 || frames > 16777216 / input.len() {
+                    return Err(fail("Invalid processor response"));
+                }
+                let mut buf = vec![0; bytes];
+                source.read_exact(&mut buf).map_err(|_| broken())?;
+                let report: serde_json::Value = serde_json::from_slice(&buf).map_err(|_| broken())?;
+                if let Some(error) = report["error"].as_str() {
+                    return Err(fail(error));
+                }
+                if frames == 0 {
+                    return Err(fail("Empty result"));
+                }
+                let mut out = vec![vec![0f32; frames]; input.len()];
+                read_samples(&mut source, &mut out).map_err(|_| broken())?;
+                Ok((report, out))
+            })
+            .map_err(|_| fail("Cannot start processor thread"))?;
+        let now = std::time::Instant::now();
+        while !task.is_finished() {
+            if cancel() || now.elapsed() > Duration::from_secs(3600) {
+                drop(pipe);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(fail("Processing cancelled"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let result = task.join().map_err(|_| fail("Processor interrupted"))?;
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        let status = child.wait();
+        let output = result?;
+        if !status.is_ok_and(|s| s.success()) {
+            return Err(fail("Processing failed"));
+        }
+        Ok(output)
+    })
 }
 
 #[cfg(test)]

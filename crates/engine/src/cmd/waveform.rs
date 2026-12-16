@@ -12,6 +12,7 @@ mod diagnostics;
 pub mod files;
 pub mod rack;
 pub mod stems;
+pub mod suite;
 pub mod unmix;
 pub mod voice;
 const EDIT: &str = "clip.waveform_edit";
@@ -19,6 +20,16 @@ const MAX_SAMPLES: usize = 1 << 24;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(
+            "clip.wave_process",
+            "Process audio selection",
+            [],
+            None,
+            "{clip,page?,start,end,tool,...} Local processing on all channels",
+            has_selection,
+            suite::commit
+        ),
+        cmd!(noundo "clip.wave_analyze","Analyze audio selection",[],None,"{clip,page?,start,end,tool,...} Return processor report",has_selection,suite::analyze),
         cmd!(noundo "clip.wave_scan","Scan waveform",[],None,"{clip,page?,start?,end?}",has_selection,diagnostics::scan),
         cmd!(noundo "file.wave_batch","Batch quality and WAV export",[],None,"{clips,target_lufs,rack?,dir?} Omit dir for analysis only",has_selection,batch::batch),
         cmd!("clip.wave_stems", "Separate into four tracks", [], None, "{clip,page?,start?,end?,backend?: dsp|demucs}", has_selection, stems::split),
@@ -179,6 +190,7 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
         return apply(e, p);
     }
     let mut temporary = Engine::new(files::page(e.session(), id, page)?);
+    temporary.wave_render = e.wave_render.take();
     temporary.wave_copy = e.wave_copy.clone();
     let mut local = p.clone();
     local["page"] = json!(0);
@@ -242,7 +254,9 @@ fn apply(e: &mut Engine, p: &Value) -> Result<Value> {
         .map(|v| v.start.saturating_sub(clip.start))
         .min()
         .unwrap_or(i64::MAX);
-    if matches!(op, "extract" | "restore") {
+    if op == "prepared" {
+        suite::replace(e, &mut channels, range)?;
+    } else if matches!(op, "extract" | "restore") {
         unmix::separate(s, p, &mut channels, range, channel)?;
     } else if op == "remix" {
         let target = p["frames"].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(EDIT, "Missing remix duration"))?;

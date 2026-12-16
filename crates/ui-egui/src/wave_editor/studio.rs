@@ -10,6 +10,7 @@ pub(super) struct Studio {
     pub unmix: super::unmix::Unmix,
     pub job: Option<super::stems::Job>,
     pub neural: bool,
+    pub lab: super::lab::Lab,
     repair: usize,
 }
 
@@ -33,6 +34,7 @@ impl Editor {
                 if !allow {
                     ui.label(text("Stop recording and select a time range on the waveform."));
                 }
+                self.poll_lab(ui, app);
                 ui.add_enabled_ui(allow, |ui| {
                     ui.collapsing(text("Effect rack"), |ui| self.rack_panel(ui, app));
                     ui.collapsing(text("Speech and ducking"), |ui| self.voice_panel(ui, app));
@@ -40,6 +42,7 @@ impl Editor {
                     ui.collapsing(text("Learned separation and remix"), |ui| self.unmix_panel(ui, app));
                     ui.collapsing(text("Automatic separation"), |ui| self.stems_panel(ui, app));
                     ui.collapsing(text("Beat grid"), |ui| self.rhythm_panel(ui, app.engine.session().sample_rate.hz()));
+                    ui.collapsing(text("Studio Voice"), |ui| self.studio_voice(ui, app));
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
                 if !self.message.is_empty() {
