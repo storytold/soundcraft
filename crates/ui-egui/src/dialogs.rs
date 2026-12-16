@@ -67,6 +67,45 @@ pub enum Dialog {
     SaveChanges { then: (String, Value) },
 }
 
+impl Dialog {
+    /// A floating window: it can be moved, stays open after its actions, and leaves the keyboard
+    /// shortcuts working (Strip Silence). Every other dialog is modal and centred.
+    pub fn floats(&self) -> bool {
+        matches!(self, Dialog::StripSilence { .. })
+    }
+}
+
+/// Whether an Enter this pass is the floating window's, judged after the other panels' widgets
+/// handled it: no control outside the window had the focus, the focus has not moved since the
+/// shortcuts ran except into the window, and no click this pass landed outside it. A click into
+/// another panel's text field with an Enter in the same pass gives the field the focus and takes
+/// it back again (Enter ends the edit), so only the click shows whose Enter it was. When in doubt
+/// the window does nothing: its default action removes audio.
+/// Whether the keyboard focus is on one of the floating dialog's own controls.
+fn focus_in_floating_window(app: &SoundApp, ctx: &egui::Context) -> bool {
+    let Some(layer) = app.dialogs.floating_layer else { return false };
+    ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer)
+}
+
+fn floating_window_owns_enter(app: &SoundApp, ctx: &egui::Context) -> bool {
+    let Some(layer) = app.dialogs.floating_layer else { return false };
+    if app.dialogs.focus_elsewhere {
+        return false;
+    }
+    let focused = ctx.memory(|m| m.focused());
+    let in_window = focus_in_floating_window(app, ctx);
+    if !in_window && focused != app.dialogs.focus_before {
+        return false;
+    }
+    // A press or a release: the press of a click may have been taken by the widget it landed on
+    // by now, and its release still says where the click ended.
+    let clicked_at: Vec<egui::Pos2> = ctx.input(|i| {
+        let events = i.events.iter().filter_map(|e| if let egui::Event::PointerButton { pos, .. } = e { Some(*pos) } else { None });
+        events.chain(i.pointer.any_pressed().then(|| i.pointer.press_origin()).flatten()).collect()
+    });
+    clicked_at.into_iter().all(|pos| ctx.layer_id_at(pos) == Some(layer))
+}
+
 /// The Clip Looping dialog's choice of how far a clip is looped.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LoopBy {
@@ -95,6 +134,16 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// The layer of the floating window drawn last frame, so the shortcuts can tell its own
+    /// controls from the rest of the app's.
+    pub(crate) floating_layer: Option<egui::LayerId>,
+    /// Set by the shortcuts, before any widget runs, when a control outside the floating window
+    /// has the focus: an Enter this pass is that control's (a panel's text field gives the focus
+    /// up on Enter and leaves the key), never the window's default action.
+    pub(crate) focus_elsewhere: bool,
+    /// The focused widget when the shortcuts ran, before any widget handled this pass's input, so
+    /// the floating window can tell whether the focus moved since.
+    pub(crate) focus_before: Option<egui::Id>,
     /// The setup form open on the app's dialog host, while `open` is one.
     hosted: Option<setup_forms::Hosted>,
 }
@@ -588,6 +637,23 @@ fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
     }
 }
 
+fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bool) {
+    if !floating {
+        return;
+    }
+    // The floating window stays open with its button focused, so a held Enter (or Space) would
+    // press that button again on every repeat and rerun its scan. Only a fresh press counts.
+    ctx.input_mut(|i| {
+        i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, repeat: true, .. }))
+    });
+    // A fresh Enter or Space it cannot claim (a click this pass landed outside it) must not reach
+    // its own focused button either: egui takes the key as a click on that button before the
+    // outside press clears its focus. Keys aimed at other windows' controls are left alone.
+    if focus_in_floating_window(app, ctx) && !floating_window_owns_enter(app, ctx) {
+        ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Key { key: egui::Key::Enter | egui::Key::Space, pressed: true, .. })));
+    }
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -650,7 +716,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     // button only when no widget has the keyboard focus or a text field has it. A held Enter's repeats do not press it.
     let fresh_enter =
         |i: &egui::InputState| i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }));
-    let enter = !first_frame && ctx.input(fresh_enter) && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused());
+    let enter = !first_frame
+        && ctx.input(fresh_enter)
+        && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused())
+        && (!d.floats() || floating_window_owns_enter(app, ctx));
     let esc = crate::framework::escape_pressed(ctx);
     // The one-value and setup forms are craft-ui's shared parameter dialog, which takes its own Enter and Escape; the
     // setup forms run on the app's dialog host.
@@ -664,13 +733,17 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         }
     }
     let mut hidden = false;
-    egui::Window::new(egui::RichText::new(crate::localization::text(&title)).font(bold(13.0)))
+    let window = egui::Window::new(egui::RichText::new(crate::localization::text(&title)).font(bold(13.0)))
         .id(egui::Id::unique(&title))
         .collapsible(false)
-        .resizable(false)
-        .anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
-        .hidden_when(shared, &mut hidden)
-        .show(ctx, |ui| {
+        .resizable(false);
+    let window = if d.floats() {
+        window.pivot(Align2::CENTER_CENTER).default_pos(ctx.content_rect().center() + vec2(0.0, -80.0))
+    } else {
+        window.anchor(Align2::CENTER_CENTER, vec2(0.0, -80.0))
+    };
+    filter_floating_dialog_keys(app, ctx, d.floats());
+    let shown = window.hidden_when(shared, &mut hidden).show(ctx, |ui| {
             // Escape owns the whole frame: no focused button or other control may act first.
             if esc {
                 return;
@@ -883,6 +956,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 }
             }
         });
+    app.dialogs.floating_layer = shown.filter(|_| d.floats()).map(|r| r.response.layer_id);
     // Strip Silence keeps the values it shows, however it closes: Escape, Cancel or one of its actions.
     match &d {
         Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms } => {
@@ -940,7 +1014,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = false;
+        keep = d.floats();
         if cmd == "file.import_audio" {
             // Decoded in the background so a long file doesn't freeze the app (#597).
             crate::import::start(app, params);
@@ -1490,6 +1564,74 @@ mod tests {
         assert_eq!(covered(&separate), covered(&before), "Separate keeps all the audio");
         assert!(!strip.is_empty() && !extract.is_empty());
         assert_eq!(covered(&strip) + covered(&extract), covered(&before), "Strip and Extract keep opposite parts");
+    }
+
+    /// Opens Strip Silence over the demo's Kick, selected end to end.
+    fn strip_silence_dialog() -> (egui::Context, SoundApp, TrackId) {
+        let ctx = egui::Context::default();
+        crate::fonts::install(&ctx, true);
+        let mut e = soundcraft_engine::demo::demo_engine();
+        let kick = e.session().track_by_name("Kick").unwrap().id;
+        let end = e.session().content_end();
+        e.execute("edit.select", &json!({"tracks": [kick.0], "start": 0, "end": end})).unwrap();
+        let mut app = SoundApp::new(e, None, crate::Services::default());
+        assert!(app.dialogs.open_for_command(&app.engine, "edit.strip_silence"));
+        for _ in 0..3 {
+            dialog_frame(&ctx, &mut app, vec![]);
+        }
+        (ctx, app, kick)
+    }
+
+    fn strip_silence_open(app: &SoundApp) -> bool {
+        matches!(app.dialogs.open, Some(Dialog::StripSilence { .. }))
+    }
+
+    /// Strip Silence stays open after its action, ready for the next selection, until Escape (#1381).
+    #[test]
+    fn strip_silence_stays_open_after_its_action() {
+        let (ctx, mut app, kick) = strip_silence_dialog();
+        let clips = |app: &SoundApp| app.engine.session().track(kick).unwrap().clips().iter().map(|c| (c.start, c.end())).collect::<Vec<_>>();
+        let before = clips(&app);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+        assert_ne!(clips(&app), before, "Enter presses Strip");
+        assert!(strip_silence_open(&app), "the window stays open after Strip");
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
+        assert!(app.dialogs.open.is_none(), "Escape still closes it");
+    }
+
+    /// The zoom keys keep working while Strip Silence is open (#1380).
+    #[test]
+    fn zoom_keys_work_while_strip_silence_is_open() {
+        let (ctx, mut app, _) = strip_silence_dialog();
+        let spp = |app: &SoundApp| app.engine.session().edit.zoom.samples_per_px;
+        let before = spp(&app);
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::T, egui::Modifiers::NONE)]);
+        let zoomed_in = spp(&app);
+        assert!(zoomed_in < before, "T zooms in: {before} -> {zoomed_in}");
+        dialog_frame(&ctx, &mut app, vec![key(egui::Key::R, egui::Modifiers::NONE)]);
+        assert!(spp(&app) > zoomed_in, "R zooms out");
+        assert!(strip_silence_open(&app));
+    }
+
+    /// Strip Silence's title bar drags the window (#1378).
+    #[test]
+    fn strip_silence_window_can_be_moved() {
+        let (ctx, mut app, _) = strip_silence_dialog();
+        let rect = |ctx: &egui::Context| ctx.memory(|m| m.areas().top_layer_id(egui::Order::Middle).and_then(|l| m.area_rect(l.id))).unwrap();
+        let start = rect(&ctx);
+        let grab = start.left_top() + vec2(start.width() / 2.0, 10.0);
+        let drop = grab + vec2(-200.0, 150.0);
+        let button =
+            |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+        dialog_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(grab)]);
+        dialog_frame(&ctx, &mut app, vec![button(grab, true)]);
+        dialog_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(grab + vec2(-100.0, 75.0))]);
+        dialog_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(drop)]);
+        dialog_frame(&ctx, &mut app, vec![button(drop, false)]);
+        dialog_frame(&ctx, &mut app, vec![]);
+        let moved = rect(&ctx).left_top() - start.left_top();
+        assert!((moved - vec2(-200.0, 150.0)).length() < 1.0, "the window moved by {moved:?}");
+        assert!(strip_silence_open(&app));
     }
 
     #[test]
