@@ -690,6 +690,26 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
         }
+        // A pre-fader send keeps sending when its track is soloed out, so another track's
+        // send would put its signal into this stem through a shared return. Clearing the
+        // slots (rather than muting them) cannot be undone by a send-mute lane. An aux or
+        // folder the solo leaves sounding (fed by the stem's track, or Solo Safe) is the
+        // stem's own effects chain and keeps its sends; one the solo mutes is cleared too,
+        // as it can make sound of its own.
+        let cleared: Vec<TrackId> = solo
+            .tracks
+            .iter()
+            .filter(|t| t.id != id)
+            .filter(|t| match t.kind {
+                TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi => true,
+                TrackKind::Aux | TrackKind::Folder => soundcraft_mix::solo_mutes(&solo, t),
+                _ => false,
+            })
+            .map(|t| t.id)
+            .collect();
+        for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
+            t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
+        }
         let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
         Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
         out.push(path.to_string_lossy().into_owned());
