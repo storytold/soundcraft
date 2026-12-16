@@ -14,6 +14,7 @@ use std::ops::Range;
 use soundcraft_engine::cmd::waveform::files::{self, PAGE};
 mod batch;
 mod rack;
+mod rhythm;
 mod stems;
 mod studio;
 mod tools;
@@ -32,6 +33,7 @@ pub(crate) struct Editor {
     tools: Tools,
     clip: ClipId,
     key: (SourceId, i64, i64),
+    rhythm: rhythm::Rhythm,
     audio: Vec<Vec<f32>>,
     selection: Range<usize>,
     view: Range<usize>,
@@ -132,6 +134,7 @@ impl Editor {
             path: String::new(),
             tools: Tools::default(),
             key,
+            rhythm: Default::default(),
             audio,
             selection: 0..n,
             view: 0..n,
@@ -626,6 +629,18 @@ impl Editor {
             paint.text(pos2(right + 7.0, y.min(rect.bottom() - 8.0)), Align2::LEFT_CENTER, format!("{f:.0} Hz"), regular(11.0), t.text);
         }
         let (top, bottom) = self.band.map_or((area.top(), area.bottom()), |(lo, hi)| (freq_y(hi), freq_y(lo)));
+        if let Some(g) = &self.rhythm.grid {
+            for (i, &sample) in g.beats.iter().enumerate() {
+                if view.contains(&sample) {
+                    let bar = g.meter.is_some_and(|(first, m)| i % m == first);
+                    paint.vline(
+                        time_x(sample),
+                        area.y_range(),
+                        if bar { Stroke::new(2., Color32::from_rgb(90, 240, 200)) } else { Stroke::new(1., Color32::from_white_alpha(100)) },
+                    );
+                }
+            }
+        }
         let x1 = time_x(self.selection.start).max(left);
         let x2 = time_x(self.selection.end).min(right);
         if self.tools.mode != Mode::Rectangle {

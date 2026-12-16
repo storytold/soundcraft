@@ -38,6 +38,7 @@ impl Editor {
                     ui.collapsing(text("Batch and quality"), |ui| self.batch_panel(ui, app));
                     ui.collapsing(text("Learned separation and remix"), |ui| self.unmix_panel(ui, app));
                     ui.collapsing(text("Automatic separation"), |ui| self.stems_panel(ui, app));
+                    ui.collapsing(text("Beat grid"), |ui| self.rhythm_panel(ui, app.engine.session().sample_rate.hz()));
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
                 if !self.message.is_empty() {
