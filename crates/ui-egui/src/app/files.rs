@@ -13,9 +13,6 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
-        // A rename or memory-location form it closed stays on the dialog host until the next pass: close it now, so a
-        // form opened for a reused id before that pass starts afresh rather than taking the old session's draft.
-        crate::dialogs::setup_forms::close_stale(self);
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();

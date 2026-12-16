@@ -152,6 +152,9 @@ pub struct Dialogs {
     /// The open dialog was set again in the place of the hosted form while that form was still open, so the form stays
     /// as it is and an answer a host client gives it before the next pass is for the form still shown.
     in_place: bool,
+    /// How many times the open session was replaced: a rename form is for its track or clips in one session, so the
+    /// same ids in the next one open a form of their own rather than the old one with its draft.
+    sessions: u64,
 }
 
 impl Dialogs {
@@ -200,6 +203,7 @@ impl Dialogs {
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
     /// session can reuse those ids for other objects.
     pub(crate) fn session_replaced(&mut self) {
+        self.sessions = self.sessions.wrapping_add(1);
         if matches!(
             self.open,
             Some(
@@ -275,7 +279,7 @@ impl Dialogs {
     /// Opens `d` in place of any open dialog. Its first frame clears the keyboard focus and ignores Enter, as for a
     /// dialog opened when none was open.
     pub(crate) fn set(&mut self, d: Dialog) {
-        self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d);
+        self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d, self.sessions);
         self.open = Some(d);
         self.shown = false;
     }
