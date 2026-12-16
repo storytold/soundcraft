@@ -1,7 +1,7 @@
 # 0002. Unsafe code
 
 - **Status:** Proposed
-- **Date:** 2026-12-14 (revised 2026-12-15 after review, twice)
+- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, and on 2026-12-16)
 - **Cites:** [0001](0001-decision-records.md)
 
 ## Context
@@ -24,7 +24,7 @@ C-compatible object model:
 
 None of these can be called from safe Rust.
 
-### Facts today (upstream `main` at 25ef71af)
+### Facts today (upstream `main` at a68624b1)
 
 - The workspace sets `unsafe_code = "forbid"` in `[workspace.lints.rust]`. Every workspace
   crate and app inherits it with `[lints] workspace = true`, except the three plugin-host crates.
@@ -43,10 +43,14 @@ None of these can be called from safe Rust.
   them. They implement the plugin side of each ABI, are built only by tests and are never shipped.
 - No other workspace crate contains `unsafe` code.
 - Nothing checks where `#[allow(unsafe_code)]` appears inside an excepted crate: `deny` can be
-  overridden by an `allow` on any module, and no lint, structural rule or shared house rule
-  looks for it.
-- Every `unsafe { }` block in the three crates has a `// SAFETY:` comment just above it (a
-  text search found none without), but no lint requires one.
+  overridden by an `allow` or `expect` on any module or function (or lowered by a `warn`), and
+  no lint, structural rule or shared house rule looks for it.
+- In the three crates' `src` trees, all 366 `unsafe { }` blocks and all 12 `unsafe impl`s have
+  a `// SAFETY:` comment above them. The 9 `unsafe { }` blocks in the three test helpers in
+  `crates/vst3-host/tests/common/mod.rs` have none. No lint requires one. (Counted by a text
+  search for the `unsafe` keyword followed by `{`, with comments and string literals ignored,
+  each hit checked for a `SAFETY` comment on the lines above it; the fixture plugins are not
+  counted.)
 - CLAP and VST3 types come from binding crates (`clap-sys`, `vst3`). The Audio Unit host
   declares ten `#[repr(C)]` structs of its own in `crates/au-host/src/ffi.rs`. The unit test
   `struct_layouts_match_the_c_headers` checks the size of eight of them and five field offsets
@@ -88,12 +92,15 @@ questions.
 2. **Exceptions follow architectural responsibility.** A crate may use `unsafe` only if its job
    is to sit on a foreign interface that safe Rust cannot reach, and only for that job.
    Convenience, speed or avoiding a dependency is not a reason. Each exception is listed below
-   and changed only by amending this record.
+   and changed only by amending this record. An amendment that adds one names the module and
+   function, gives its interface contract (decision 4), and says why safe Rust does not meet
+   the need there.
 3. **Permitted locations.** An excepted crate sets `unsafe_code = "deny"`, keeps the workspace
    clippy lints, and allows `unsafe` only in the modules and named functions the table below
-   lists for it, test helpers included, and only for the operations listed. An `allow` anywhere
-   else, even inside an excepted crate and even if the number of exceptions stays the same,
-   breaks this record.
+   lists for it, test helpers included, and only for the operations listed. Any lint-level
+   override of `unsafe_code` anywhere else (`allow`, `expect`, `warn`, an inner `#![...]`
+   attribute, a `cfg_attr` that produces one, or a `[lints]` setting), even inside an excepted
+   crate and even if the number of exceptions stays the same, breaks this record.
 4. **Interface contract.** Each exception documents, in its crate (for example in the `ffi`
    module's documentation):
    - the safety invariants the crate relies on;
@@ -146,11 +153,14 @@ Enforced today:
 
 Required by this record (tooling may follow in later PRs, each citing this record):
 
-- **Location check.** A check that every `#[allow(unsafe_code)]` and every crate that does not
-  inherit the workspace `unsafe_code` setting is at a location listed above, test code included.
-  It has negative controls, each of which must make the check fail: an `allow` on an unlisted
-  function in a file that has listed ones (for example a new function in `src/isolated.rs`), an
-  `allow` on an unlisted module, and a crate that overrides the setting without a listing.
+- **Location check.** A check that every lint-level override of `unsafe_code` (`allow`,
+  `expect`, `warn`, inner `#![...]` attributes, overrides produced by `cfg_attr`, and `[lints]`
+  settings in a `Cargo.toml`) and every crate that does not inherit the workspace `unsafe_code`
+  setting is at a location listed above, test code included. It has negative controls, each of
+  which must make the check fail: an `allow` on an unlisted function in a file that has listed
+  ones (for example a new function in `src/isolated.rs`), an `allow` on an unlisted module, an
+  `expect(unsafe_code)` on an unlisted function, a `cfg_attr` that produces an unlisted
+  override, and a crate that overrides the setting without a listing.
 - **`// SAFETY:` comments.** `clippy::undocumented_unsafe_blocks = "deny"` in the three crates.
 - **Layouts.** Compile-time size, alignment and field-offset assertions for the Audio Unit
   structs, replacing or extending the macOS test.
@@ -170,8 +180,11 @@ Required by this record (tooling may follow in later PRs, each citing this recor
 Known gaps against this record. Each has an issue, linked here:
 
 - No crate has an interface contract yet ([#2564](https://github.com/storytold/soundcraft/issues/2564)).
-- No location check exists ([#2565](https://github.com/storytold/soundcraft/issues/2565)).
-- `clippy::undocumented_unsafe_blocks` is not enabled ([#2566](https://github.com/storytold/soundcraft/issues/2566)).
+- No location check exists, for `allow` or for any other override of `unsafe_code`
+  ([#2565](https://github.com/storytold/soundcraft/issues/2565)).
+- `clippy::undocumented_unsafe_blocks` is not enabled, and the 9 `unsafe` blocks in the three
+  test helpers in `crates/vst3-host/tests/common/mod.rs` have no `// SAFETY:` comment
+  ([#2566](https://github.com/storytold/soundcraft/issues/2566)).
 - Audio Unit layout checks are test-time, macOS-only, and cover sizes and some offsets, not
   alignment or every field ([#2567](https://github.com/storytold/soundcraft/issues/2567)).
 - The `Cargo.toml` comments in `clap-host` and `vst3-host` describe the allowed locations

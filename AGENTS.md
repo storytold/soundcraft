@@ -83,7 +83,7 @@ Layers, checked by `cargo xtask layers`; nothing below L6 depends on egui, efram
 - Parity: `crates/engine/catalog/menus.txt` lists the reference menu leaves; `cargo xtask parity` writes `docs/parity-checklist.md`; a test enforces a floor that only rises.
 - Headless column ([RFC-0052](https://github.com/storytold/craft-contrib/blob/main/rfcs/0052-headless-reach.md)): the parity report marks a leaf `headless: yes` only when the engine registry implements it (what `soundcraft-cli` and the MCP server load); the UI layer's `parity_with` extras never count. Other leaves take their `no`/`partial` value and `reach:` (`window`, `os`, `engine-gap`) from `HEADLESS` in `crates/engine/src/catalog.rs`, or read `unknown`. When a command lands, drop or narrow its mark; `headless_marks_are_current` fails on one that only hides a `yes`.
 - Progress docs: `ROADMAP.md`, `docs/gaps.md`, `docs/roadmap.md`, `docs/target-app-parity.md` and the per-area `docs/*-parity.md`. Releases: `docs/releasing.md` (push to `release`; `cargo xtask version [set X.Y.Z]`). Control protocol: `docs/control-protocol.md`.
-- Before implementation, consult `docs/decisions/README.md` and read the accepted decisions applicable to your work. Follow the decision process described there.
+- Decision records: `docs/decisions/README.md` indexes them. All are Proposed and none is binding yet; read the ones that apply to your work for context.
 
 ### Checks
 For the crates you changed: `cargo fmt`, `cargo clippy -p <crate> --all-targets`, `cargo test -p <crate>`. Repository-wide steps when they apply: `cargo xtask assets`, `cargo xtask layers`, `cargo xtask wasm`, `cargo xtask parity`. `cargo xtask ci` runs them together.

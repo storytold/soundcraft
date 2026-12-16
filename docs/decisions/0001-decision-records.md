@@ -1,7 +1,9 @@
 # 0001. Decision records
 
 - **Status:** Proposed
-- **Date:** 2026-12-14 (revised 2026-12-15 after review, twice)
+- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, and on 2026-12-16)
+- **Sponsor:** _to be named: a SoundCraft maintainer with merge rights (see decision 13)_
+- **Scope:** storytold/soundcraft only
 
 ## Context
 
@@ -11,8 +13,10 @@ design and a wrong design is found only after it is built. Roadmap issue #2497 p
 designing first: short records, an adversarial review of each, explicit acceptance, and PRs
 that cite the record they implement.
 
-Cross-app rules belong in craft-contrib RFCs. This record covers decisions that concern
-SoundCraft only.
+**Scope.** This record, and every record it governs, is about how SoundCraft makes and
+documents its own decisions. It binds storytold/soundcraft and no other repository. Cross-app
+rules belong in craft-contrib RFCs. If other Craft repositories want to adopt this process
+later, that is a separate craft-contrib RFC, with SoundCraft as the pilot.
 
 ## Constraints
 
@@ -60,7 +64,15 @@ SoundCraft only.
    (title, status, scope and relative link). Adding, accepting, amending or superseding a record
    updates that index in the same PR. `AGENTS.md` holds a single instruction pointing agents to
    the README, because its contents take up an agent's context in every task; accepting,
-   amending or superseding a record does not ordinarily change `AGENTS.md`.
+   amending or superseding a record does not ordinarily change `AGENTS.md`. Until this record is
+   accepted the pointer is non-binding (decision 13).
+13. **Adoption.** The process is adopted explicitly, not by merging this file. A SoundCraft
+   maintainer with merge rights sponsors this record, is named in its header, and opens its
+   first seven-day objection window by taking its PR out of draft. Until this record is
+   accepted, no record is binding and the `AGENTS.md` pointer says so. The PR that accepts it
+   changes, together, this record's status, the index in the README, and the `AGENTS.md`
+   pointer (to: consult the README, read the accepted records that apply, and follow the
+   process).
 
 ## Alternatives considered
 
@@ -86,8 +98,9 @@ SoundCraft only.
 
 ## Open questions
 
-- **Who accepts.** FredApps and skylartaylor have merge rights and have been asked. Until one
-  of them agrees, no record can be accepted.
+- **Sponsor.** This record needs a SoundCraft maintainer with merge rights to sponsor it
+  (decision 13). FredApps and skylartaylor have merge rights. Until a sponsor is named, the
+  objection window has not opened and no record can be accepted.
 - **Next records.** Proposed numbering, not yet written:
   - **0003. Alpha gate: session interchange.** Whether and how the alpha gate in
     `docs/roadmap.md` and the G-03 blocker in `docs/gaps.md` should change.
