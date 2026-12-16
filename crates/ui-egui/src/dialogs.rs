@@ -1017,7 +1017,8 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
     pressed && !canceled
 }
 
-/// Set once a dialog's name field has taken the focus; a dialog's first frame clears it.
+/// Whether a dialog's name field still takes the focus: absent as the dialog opens (a dialog's first frame clears it),
+/// `false` after an Enter in the field, `true` once it has nothing more to take.
 fn name_field_focused_id() -> egui::Id {
     egui::Id::unique("dialog_name_field_focused")
 }
@@ -1028,18 +1029,22 @@ fn name_field_focused_id() -> egui::Id {
 fn name_field(ui: &mut egui::Ui, name: &mut String) {
     let mut out = egui::TextEdit::singleline(name).show(ui);
     let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
+    let state = ui.ctx().data(|d| d.get_temp::<bool>(name_field_focused_id()));
     // Not in a pass with an Enter in its input: a single-line field gives the focus up on Enter, and the Enter that
     // opened the dialog can still be in its first frame's input.
-    let focused = ui.ctx().data(|d| d.get_temp::<bool>(name_field_focused_id())).unwrap_or(false);
-    if !focused && !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+    if state != Some(true) && !ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         ui.ctx().data_mut(|d| d.insert_temp(name_field_focused_id(), true));
-        out.response.request_focus();
-        let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
-        out.state.cursor.set_char_range(Some(all));
-        out.state.store(ui.ctx(), out.response.id);
+        // After an Enter, only while no widget has the focus: a Tab or Shift+Tab in the Enter's frame moved it on.
+        if state.is_none() || ui.memory(|m| m.focused().is_none()) {
+            out.response.request_focus();
+            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
+            out.state.cursor.set_char_range(Some(all));
+            out.state.store(ui.ctx(), out.response.id);
+        }
     }
     // Enter in the field gives the focus up. When OK isn't ready the dialog stays open, so the field takes the focus
-    // back next frame and typing goes on in it; a dialog that closes isn't drawn again. A Tab or a click away is kept.
+    // back next frame and typing goes on in it; a dialog that closes isn't drawn again. A Tab or a click away is kept,
+    // also with an Enter in the same frame.
     if out.response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
         ui.ctx().data_mut(|d| d.insert_temp(name_field_focused_id(), false));
     }
@@ -1690,6 +1695,23 @@ mod tests {
         h.key_press(egui::Key::Tab);
         h.run_steps(3);
         assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "Tab after the Enter moves on and stays moved");
+    }
+
+    /// A Tab or Shift+Tab in the same frame as an Enter in Name keeps its move: Name doesn't take the focus back.
+    #[test]
+    fn a_tab_with_an_enter_in_the_same_frame_keeps_its_move() {
+        use egui_kittest::kittest::Queryable;
+        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
+        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
+            let mut h = name_dialog();
+            let input = egui::accesskit::Role::TextInput;
+            assert!(h.get_by_role_and_label(input, "Name").is_focused(), "the dialog opens in Name");
+            // Both in one frame: the harness runs a frame per queued event, so they go straight into the next frame's input.
+            h.input_mut().events.extend([key(egui::Key::Tab, modifiers), key(egui::Key::Enter, egui::Modifiers::NONE)]);
+            h.run_steps(3);
+            assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "the Tab ({modifiers:?}) moved on and stayed moved");
+            assert_eq!(h.state().submitted, None, "OK is not ready on the unchanged name");
+        }
     }
 
     /// A question whose OK takes the focus as it opens, as Delete Track's does, ignores a held Enter's repeats, but an
