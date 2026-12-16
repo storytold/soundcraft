@@ -217,8 +217,11 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let length = i64_or(p, "length_ticks", grid_ticks(s)).max(1);
     let at_insertion = p.get("start_ticks").is_none();
     let start = if at_insertion {
-        let at = s.tempo.samples_to_ticks(s.edit.selection.start, sr) - base;
-        if !(0..len_ticks).contains(&at) {
+        // Check the sample position first: rounding to ticks can pull a point just outside an
+        // off-grid clip edge onto the clip's first or last tick.
+        let insertion = s.edit.selection.start;
+        let at = s.tempo.samples_to_ticks(insertion, sr) - base;
+        if !(clip_start..clip_end).contains(&insertion) || !(0..len_ticks).contains(&at) {
             return Err(bad(CMD, "the insertion point is outside the clip: place it inside the clip, or pass start_ticks"));
         }
         at
@@ -494,6 +497,24 @@ mod tests {
             assert!(e.execute("midi.audition", &p).is_err(), "{p} should be refused");
         }
         assert!(e.transport_requests.is_empty());
+    }
+
+    #[test]
+    fn an_insertion_point_just_before_an_off_grid_clip_writes_nothing() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Guitar"));
+        // A clip that starts between two ticks.
+        let r = e.execute("midi.new_clip", &json!({"track": t.0, "start": 48_010, "length": 96_000})).unwrap();
+        let (clip, start) = (r["clip"].as_u64().unwrap(), r["start"].as_i64().unwrap());
+        let s = e.session();
+        let tick = |at| s.tempo.samples_to_ticks(at, s.sample_rate);
+        // A point before the clip that rounds to the clip's first tick.
+        let before = (start - 100..start).find(|at| tick(*at) == tick(start)).expect("a point before the clip on its first tick");
+        e.execute("transport.locate", &json!({"at": before})).unwrap();
+        assert!(e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).is_err(), "the insertion point is before the clip");
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(0));
+        e.execute("transport.locate", &json!({"at": start})).unwrap();
+        assert!(e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).is_ok(), "the clip's own start is inside it");
     }
 
     #[test]

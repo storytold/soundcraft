@@ -128,3 +128,32 @@ fn a_narrow_panel_scrolls_the_focused_fret_into_view() {
     assert!(focused_fret(&h).ends_with("fret 24"), "End goes to the last fret: {}", focused_fret(&h));
     assert!(r.min.x >= 0.0 && r.max.x <= width, "and the neck scrolls it into view: {r:?}");
 }
+
+#[test]
+fn a_written_fret_keeps_the_piano_rolls_selection_on_the_same_note() {
+    let (mut h, clip) = harness();
+    let later = fret_pitch(4, 2).unwrap();
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": fret_pitch(5, 0).unwrap(), "start_ticks": 480})).unwrap();
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": later, "start_ticks": 960})).unwrap();
+    // The piano roll opens the clip and selects the later note.
+    h.state_mut().run("midi.editor_view", json!({"view": "piano_roll"})).unwrap();
+    h.run_steps(3);
+    assert_eq!(h.state().midi.clip, Some(soundcraft_model::ClipId(clip)));
+    h.state_mut().midi.selected = vec![1];
+    h.state_mut().run("midi.editor_view", json!({"view": "fretboard"})).unwrap();
+    h.run_steps(3);
+    // A fret written at the clip start goes in before both notes.
+    fret_button(&h, 6, 3).click();
+    h.run_steps(3);
+    assert_eq!(pitches(&h, clip).len(), 3);
+    let selected = h.state().midi.selected.clone();
+    assert_eq!(selected.len(), 1, "the selection survives the write: {selected:?}");
+    assert_eq!(pitches(&h, clip)[selected[0]], later, "and still names the note that was selected");
+    // A write refused for an insertion point past the clip leaves the selection alone.
+    h.state_mut().run("transport.locate", json!({"at": 10_000_000})).unwrap();
+    h.run_steps(2);
+    fret_button(&h, 6, 3).click();
+    h.run_steps(3);
+    assert_eq!(pitches(&h, clip).len(), 3, "nothing was written");
+    assert_eq!(h.state().midi.selected, selected);
+}

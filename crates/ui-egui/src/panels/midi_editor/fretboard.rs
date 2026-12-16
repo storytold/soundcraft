@@ -306,9 +306,18 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
 
 /// Write the note `at` plays into `cid` at the insertion point, remember the string it was written
 /// on so the neck marks it there, and say what happened.
+///
+/// The new note can shift the piano roll's note indices, so its selection is carried over to the
+/// notes it named before the write.
 fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) {
+    let before = super::clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
     let words = match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
         Ok(v) => {
+            if let Some((old, new)) = before.as_deref().zip(super::clip_notes(app.engine.session(), cid))
+                && app.midi.clip == Some(cid)
+            {
+                app.midi.notes_changed(old, new);
+            }
             if let Some(start) = v["start_ticks"].as_i64() {
                 app.midi.fingering.insert((cid.0, start, at.pitch()), at.string);
             }
