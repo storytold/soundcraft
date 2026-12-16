@@ -343,8 +343,8 @@ fn a_template_of_spaces_leaves_the_rate_and_demo_rows_enabled() {
     tab_to(&mut h, "Template");
     type_over(&mut h, "   ");
     h.run_steps(2);
-    for label in ["Sample Rate", "Start from the demo session"] {
-        let row = h.query_by(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with(label))).expect("the row");
+    for (role, label) in [(Role::ComboBox, "Sample Rate"), (Role::CheckBox, "Start from the demo session")] {
+        let row = h.query_by(|n| n.role() == role && n.label().is_some_and(|l| l.starts_with(label))).expect("the row");
         assert!(!row.accesskit_node().is_disabled(), "{label} stays enabled: Create reads spaces as no template");
     }
 }
