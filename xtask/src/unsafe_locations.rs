@@ -211,6 +211,28 @@ fn token_stream_has_unsafe_override(tokens: proc_macro2::TokenStream) -> bool {
     false
 }
 
+fn token_stream_has_include_macro(tokens: proc_macro2::TokenStream) -> bool {
+    let trees: Vec<_> = tokens.into_iter().collect();
+    for (index, tree) in trees.iter().enumerate() {
+        if matches!(tree, TokenTree::Ident(ident) if ident == "include")
+            && matches!(trees.get(index + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!')
+            && matches!(trees.get(index + 2), Some(TokenTree::Group(_)))
+        {
+            return true;
+        }
+        if let TokenTree::Group(group) = tree
+            && token_stream_has_include_macro(group.stream())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn has_local_unsafe_deny(file: &str) -> bool {
+    ALLOWED_CRATE_OVERRIDES.iter().any(|(manifest, _)| manifest.strip_suffix("Cargo.toml").is_some_and(|root| file.starts_with(root)))
+}
+
 fn allowed_item_location(file: &str, item: &ItemLocation, direct: bool) -> bool {
     allowed_ffi_location(file)
         || (direct
@@ -328,6 +350,11 @@ impl<'ast> Visit<'ast> for LocationVisitor {
     }
 
     fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if has_local_unsafe_deny(&self.file)
+            && (mac.path.segments.last().is_some_and(|segment| segment.ident == "include") || token_stream_has_include_macro(mac.tokens.clone()))
+        {
+            self.problems.push(format!("{}: include! is not allowed in a crate with local unsafe_code exceptions", self.file));
+        }
         if token_stream_has_unsafe_override(mac.tokens.clone()) && !allowed_ffi_location(&self.file) {
             self.problems.push(format!("{}: unsafe_code lint override in macro token stream has no reviewed location", self.file));
         }
@@ -671,6 +698,40 @@ mod tests {
         assert_eq!(problems.len(), 2);
         assert!(problems[0].contains("macro token stream"));
         assert!(check_source("crates/clap-host/src/ffi.rs", source).is_empty());
+    }
+
+    #[test]
+    fn rejects_included_source_inputs_only_in_crates_with_local_unsafe_exceptions() {
+        for file in [
+            "crates/au-host/src/lib.rs",
+            "crates/au-host/src/ffi.rs",
+            "crates/clap-host/src/isolated.rs",
+            "crates/clap-host/src/ffi.rs",
+            "crates/vst3-host/src/isolated.rs",
+            "crates/vst3-host/src/ffi.rs",
+        ] {
+            let problems = check_source(file, "include!(\"generated.inc\");");
+            assert_eq!(problems.len(), 1, "{file}: {problems:?}");
+            assert!(problems[0].contains("include!"));
+        }
+
+        let ui_generated = check_source("crates/ui-egui/src/credits.rs", "include!(concat!(env!(\"OUT_DIR\"), \"/credits.rs\"));");
+        assert!(ui_generated.is_empty(), "{ui_generated:?}");
+
+        let non_source_inputs =
+            check_source("crates/clap-host/src/isolated.rs", "plain_macro!(); include_str!(\"text.txt\"); include_bytes!(\"image.bin\");");
+        assert!(non_source_inputs.is_empty(), "{non_source_inputs:?}");
+    }
+
+    #[test]
+    fn rejects_include_macro_tokens_in_macro_definitions_without_reading_payloads() {
+        let source = "macro_rules! generated_source { () => { include!(\"generated.inc\") }; }";
+        let problems = check_source("crates/clap-host/src/isolated.rs", source);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("include!"));
+
+        let benign = check_source("crates/clap-host/src/isolated.rs", "macro_rules! ordinary { () => { plain_macro!() }; }");
+        assert!(benign.is_empty(), "{benign:?}");
     }
 
     #[test]
