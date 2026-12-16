@@ -67,6 +67,8 @@ fn kind_for(note: u8) -> Option<Kind> {
 /// Inharmonic partials (Hz) for the metallic cymbal/hat oscillator bank.
 const METAL: [f32; 6] = [263.0, 400.0, 421.0, 474.0, 587.0, 845.0];
 const VOICES: usize = 24;
+// `active_voices` holds one bit per voice slot.
+const _: () = assert!(VOICES <= u32::BITS as usize);
 const OFF: f32 = 1.0e-4;
 
 #[derive(Debug, Clone, Copy)]
