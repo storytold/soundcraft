@@ -451,6 +451,7 @@ pub struct SoundApp {
     /// records from it even if the track is switched to another device meanwhile.
     midi_take_inputs: Vec<(TrackId, soundcraft_model::Route)>,
     /// The loop the transport is playing round, when it was started with one.
+    live_rack: Option<(serde_json::Value, soundcraft_model::Session)>,
     play_loop: Option<Range>,
     /// Input this take lost to a slow disk, as last reported (ms).
     lost_shown: u64,

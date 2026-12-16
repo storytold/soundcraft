@@ -61,6 +61,29 @@ pub(super) fn apply(channels: &mut [Vec<f32>], range: std::ops::Range<usize>, ch
     }
     Ok(())
 }
+/// Update only the isolated monitor track. Its sample storage is shared
+/// across snapshots, so moving a slider never renders the selection again.
+pub fn live(session: &mut soundcraft_model::Session, value: &Value) -> Result<()> {
+    let slots = parse(value)?;
+    let [track] = session.tracks.as_mut_slice() else { return Err(bad(EDIT, "Expected a single preview track")) };
+    let inserts = &mut track.mixer.inserts;
+    if slots.len() > inserts.len() {
+        return Err(bad(EDIT, format!("Live preview supports up to {} inserts", inserts.len())));
+    }
+    inserts.fill(None);
+    for (dest, slot) in inserts.iter_mut().zip(slots) {
+        let mut insert = soundcraft_model::Insert::new(&slot.id);
+        insert.bypass = slot.bypass;
+        if let Some(info) = soundcraft_dsp::plugin_info(&slot.id) {
+            for p in info.params {
+                insert.params.insert(p.id.to_string(), slot.params.get(p.id).copied().unwrap_or(p.default));
+            }
+        }
+        *dest = Some(insert);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

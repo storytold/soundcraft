@@ -53,6 +53,7 @@ impl SoundApp {
             midi_take: Vec::new(),
             midi_take_lost: 0,
             midi_take_inputs: Vec::new(),
+            live_rack: None,
             play_loop: None,
             lost_shown: 0,
             take_plan: None,
@@ -266,6 +267,9 @@ impl SoundApp {
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         if self.engine.revision != self.last_rev {
+            if self.live_rack.is_some() {
+                self.stop_play();
+            }
             self.last_rev = self.engine.revision;
             if let Some(p) = &self.player {
                 p.update_session(self.engine.session_arc());

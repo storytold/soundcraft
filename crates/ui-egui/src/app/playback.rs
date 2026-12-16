@@ -30,6 +30,7 @@ impl SoundApp {
     }
 
     fn start_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.live_rack = None;
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc());
             // One round for both places: a second call would replace the first one's cues.
@@ -58,6 +59,7 @@ impl SoundApp {
         if self.engine.transport.recording {
             return Err(crate::localization::text("Stop recording first").to_owned());
         }
+        self.live_rack = None;
         if let Some(player) = &self.player {
             player.update_session(std::sync::Arc::new(session));
             player.play(range.start, Some(range.end), Some(range));
@@ -71,6 +73,7 @@ impl SoundApp {
     }
 
     pub(crate) fn stop_play(&mut self) {
+        self.live_rack = None;
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
             p.set_speed(1.0);

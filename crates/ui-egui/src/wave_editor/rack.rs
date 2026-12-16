@@ -10,6 +10,40 @@ pub(super) struct Rack {
 }
 
 impl Editor {
+    fn live_controls(&mut self, ui: &mut Ui, app: &mut SoundApp, changed: bool, p: &Value) {
+        if app.live_rack.is_some() {
+            if ui.button(text("Stop live preview")).clicked() || self.studio.rack.slots.is_empty() {
+                app.stop_play();
+            } else if changed && let Some((_, session)) = &mut app.live_rack {
+                match rack::live(session, &p["rack"]) {
+                    Ok(()) => {
+                        if let Some(player) = &app.player {
+                            player.update_session(std::sync::Arc::new(session.clone()));
+                        }
+                    }
+                    Err(e) => {
+                        self.message = e.to_string();
+                        app.stop_play();
+                    }
+                }
+            }
+        } else if ui.add_enabled(!self.studio.rack.slots.is_empty(), egui::Button::new(text("Live preview"))).clicked() {
+            self.studio.rack.follow = false;
+            self.studio.rack.dirty = false;
+            self.message = self.start_live(app, p).err().unwrap_or_default();
+        }
+    }
+    fn start_live(&self, app: &mut SoundApp, p: &Value) -> Result<(), String> {
+        let (mut session, range) = soundcraft_engine::cmd::waveform::monitor(app.engine.session(), p, "before").map_err(|e| e.to_string())?;
+        if !soundcraft_playback::loops(range) {
+            return Err(text("Select a longer loop").to_string());
+        }
+        rack::live(&mut session, &p["rack"]).map_err(|e| e.to_string())?;
+        app.monitor_wave(session.clone(), range)?;
+        app.live_rack = Some((self.params("rack"), session));
+        Ok(())
+    }
+
     pub(super) fn rack_panel(&mut self, ui: &mut Ui, app: &mut SoundApp) {
         let rack = &mut self.studio.rack;
         let old = rack.slots.clone();
@@ -70,7 +104,10 @@ impl Editor {
                 }
             }
         });
-        ui.checkbox(&mut rack.follow, text("Refresh preview on change"));
+        let changed = old != rack.slots;
+        if app.live_rack.is_none() {
+            ui.checkbox(&mut rack.follow, text("Refresh preview on change"));
+        }
         rack.dirty = rack.follow && (rack.dirty || old != rack.slots);
         let refresh = rack.dirty && !ui.input(|i| i.pointer.primary_down());
         if refresh {
@@ -79,6 +116,7 @@ impl Editor {
         let slots = json!(rack.slots);
         let mut p = self.params("rack");
         p["rack"] = slots;
+        self.live_controls(ui, app, changed, &p);
         if refresh && !self.studio.rack.slots.is_empty() {
             self.listen(app, &p, "after");
         }

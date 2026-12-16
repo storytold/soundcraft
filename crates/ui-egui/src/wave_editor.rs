@@ -81,6 +81,17 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    show_editor(app, ctx);
+    if let Some((p, _)) = &app.live_rack
+        && !app
+            .wave_editor
+            .as_ref()
+            .is_some_and(|ed| ed.studio.visible && ed.params("rack") == *p && ed.band.is_none() && ed.tools.mode == Mode::Rectangle)
+    {
+        app.stop_play();
+    }
+}
+fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(mut ed) = app.wave_editor.take() else { return };
     let Some(current) = key(app, ed.clip) else { return };
     if current != ed.key {

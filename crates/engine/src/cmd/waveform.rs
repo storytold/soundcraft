@@ -338,6 +338,22 @@ mod tests {
         assert_eq!(e.session().tracks.len(), 1);
     }
     #[test]
+    fn waveform_live_inserts_follow_bypass_without_editing() {
+        let (e, a, _) = fixture();
+        let before = samples(e.session(), a).unwrap();
+        let (mut preview, r) = monitor(e.session(), &json!({"clip":a.0,"start":0,"end":4}), "before").unwrap();
+        let render = |s: &Session| soundcraft_mix::render_range(s, r, 64)[0].clone();
+        let dry = render(&preview);
+        assert!(dry.iter().any(|v| v.abs() > 0.01));
+        rack::live(&mut preview, &json!([{"id":"invert"}])).unwrap();
+        for (x, y) in render(&preview).iter().zip(&dry) {
+            assert!((x + y).abs() < 1e-5);
+        }
+        rack::live(&mut preview, &json!([{"id":"invert","bypass":true}])).unwrap();
+        assert_eq!(dry, render(&preview));
+        assert_eq!(before, samples(e.session(), a).unwrap());
+    }
+    #[test]
     fn waveform_edits_keep_shared_audio_and_undo() {
         let (mut e, a, b) = fixture();
         let before = samples(e.session(), a).unwrap();

@@ -351,6 +351,11 @@ fn short_device_callbacks_render_short_mix_blocks() {
 }
 
 fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec<f32>>) -> AudioState {
+    let (st, tx, _, _) = live_output(format, channels);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    st
+}
+fn live_output(format: soundcraft_model::ChannelFormat, channels: Vec<Vec<f32>>) -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<Shared>, Session) {
     use soundcraft_model::{Clip, SourceAudio, SourceId, TrackKind};
     let mut s = Session::default();
     s.edit.click = false;
@@ -368,9 +373,26 @@ fn audio_output_state(format: soundcraft_model::ChannelFormat, channels: Vec<Vec
         output_latency: Default::default(),
     });
     let (tx, rx) = channel();
-    let st = AudioState::new(rx, shared, Arc::new(s), 48_000.0, channel().0);
-    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
-    st
+    let st = AudioState::new(rx, shared.clone(), Arc::new(s.clone()), 48_000.0, channel().0);
+    (st, tx, shared, s)
+}
+
+#[test]
+fn waveform_live_loop_updates_inserts_without_seeking() {
+    use soundcraft_model::{ChannelFormat, Insert};
+    let (mut st, tx, shared, mut s) = live_output(ChannelFormat::Stereo, vec![vec![0.25; 4096]; 2]);
+    tx.send(Cmd::Play { from: 0, end: Some(4096), looped: Some(Range::new(0, 4096)) }).unwrap();
+    let mut out = vec![0f32; 1024];
+    for i in 1..=10 {
+        let mut fx = Insert::new("invert");
+        fx.bypass = i % 2 == 0;
+        s.tracks[0].mixer.inserts[0] = Some(fx);
+        tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+        st.fill(&mut out, 2);
+        assert_eq!(shared.position.load(Ordering::Relaxed) % 4096, (512 * i) % 4096);
+        assert!(out[1000] * if i % 2 == 0 { 1. } else { -1. } > 0.1, "block {i} sample {}", out[1000]);
+    }
+    assert!(shared.playing.load(Ordering::Relaxed));
 }
 
 #[test]
