@@ -637,14 +637,7 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
 /// destination (a bad slot, the slot it is already in) takes none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
-        "mix.insert_transfer" => {
-            let from = track_slot(e, p, id, INSERT_SLOTS).ok();
-            let to_t = from.and_then(|(t, _)| track_param(e, id, p, "to_track").ok().map(|to| to.unwrap_or(t)));
-            match (from, to_t, slot_of(p, "to_slot", INSERT_SLOTS)) {
-                (Some(src), Some(to_t), Some(to)) if src != (to_t, to) && super::flag_param(p, id, "copy").is_ok() => vec![src],
-                _ => Vec::new(),
-            }
-        }
+        "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, _, _)| vec![src]).unwrap_or_default(),
         "mix.insert_move" => {
             match (tracks_required(e, id, p).ok().and_then(|t| t.first().copied()), slot_of(p, "from", INSERT_SLOTS), slot_of(p, "to", INSERT_SLOTS))
             {
@@ -678,7 +671,10 @@ fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
 /// slot, so they go with the insert, and the replaced plugin's lanes go with it. The destination's
 /// state is replaced on purpose, so its live instance takes the stored one even when the plugin
 /// there once held the same bytes.
-fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
+/// Every refusal of `mix.insert_transfer`, checked before anything changes: its source and
+/// destination slots and whether it copies. [`plugin_slots_moved`] names a source only when this
+/// passes, so a host never reads a plugin's state for a transfer the command would refuse.
+fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (TrackId, usize), bool)> {
     const CMD: &str = "mix.insert_transfer";
     let (t, from) = track_slot(e, p, CMD, INSERT_SLOTS)?;
     let to_t = track_param(e, CMD, p, "to_track")?.unwrap_or(t);
@@ -687,6 +683,19 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     if (t, from) == (to_t, to) {
         return Err(bad(CMD, "the insert is already in that slot"));
     }
+    let s = e.session();
+    let ins = s.track(t).ok_or_else(|| bad(CMD, "no track"))?.mixer.inserts.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
+    let to_kind = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?.kind;
+    // An instrument insert plays the MIDI of a MIDI track; anywhere else it would get none.
+    if super::clap::plugin_info(&ins.plugin).is_some_and(|i| i.is_instrument) && to_kind != TrackKind::Midi {
+        return Err(bad(CMD, "an instrument plugin can only go on a MIDI track"));
+    }
+    Ok(((t, from), (to_t, to), copy))
+}
+
+fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.insert_transfer";
+    let ((t, from), (to_t, to), copy) = insert_transfer_checked(e, p)?;
     let (from8, to8) = (u8::try_from(from).map_err(|_| bad(CMD, "slot"))?, u8::try_from(to).map_err(|_| bad(CMD, "slot"))?);
     let is_slot = |l: &AutomationLane, k: u8| matches!(&l.param, AutoParam::Plugin { slot, .. } if *slot == k);
     let s = e.session();
@@ -701,11 +710,6 @@ fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
     // Whether the plugin moved in has a parameter (a hosted plugin's are known only while it runs).
     let info = super::clap::plugin_info(&ins.plugin);
     let new_has = |param: &str| info.is_some_and(|i| i.param(param).is_some());
-    let to_kind = s.track(to_t).map(|tr| tr.kind);
-    // An instrument insert plays the MIDI of a MIDI track; anywhere else it would get none.
-    if super::clap::plugin_info(&ins.plugin).is_some_and(|i| i.is_instrument) && to_kind != Some(TrackKind::Midi) {
-        return Err(bad(CMD, "an instrument plugin can only go on a MIDI track"));
-    }
     let s = e.session_mut();
     if !copy && let Some(tr) = s.track_mut(t) {
         if let Some(sl) = tr.mixer.inserts.get_mut(from) {
