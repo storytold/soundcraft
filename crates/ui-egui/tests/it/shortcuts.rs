@@ -218,6 +218,7 @@ fn held_r_keeps_the_selection_end_centred_with_a_fractional_timeline_width() {
     app.run("edit.select", json!({"start": start, "end": end})).unwrap();
     app.run("view.zoom_set", json!({"samples_per_px": 10.0})).unwrap();
     press(&ctx, &mut app, Key::ArrowRight, Modifiers::NONE);
+    let before_zoom = app.engine.session().edit.zoom.samples_per_px;
     let (before, middle) = x_and_middle(&app, end);
     assert!((before - middle).abs() < 1.0);
     assert!(x_and_middle(&app, start).0 < app.edit_layout.timeline[0]);
@@ -230,7 +231,9 @@ fn held_r_keeps_the_selection_end_centred_with_a_fractional_timeline_width() {
     }
     ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| shortcuts::handle(&mut app, ui.ctx())).textures_delta.clear();
 
-    assert_eq!(app.engine.session().edit.zoom.samples_per_px, 160.0);
+    // The press and its three repeats each zoom out one step.
+    let steps = 4;
+    assert_eq!(app.engine.session().edit.zoom.samples_per_px, before_zoom * 2.0_f64.powi(steps));
     let (after, middle) = x_and_middle(&app, end);
     assert!((after - middle).abs() < 1.0, "selection end at {after}, midpoint at {middle}");
 }
