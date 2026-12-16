@@ -228,6 +228,35 @@ fn a_state_stored_again_unchanged_still_reaches_the_player() {
     assert_eq!(after.1, Some(after.0), "and the player has it");
 }
 
+/// FredApps' case on #2517: the plugin a drop would replace can't give its live state now (a fake
+/// state reader stands in for one that fails). Undo could bring it back only with the settings it
+/// last stored, so neither a move nor a copy onto it runs: both slots and the history stay as they
+/// were, and the status line says why.
+#[test]
+fn a_drop_onto_a_plugin_whose_state_cant_be_read_is_refused() {
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "mono"})).unwrap();
+    e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Gtr", "slot": "b", "plugin": "compressor", "params": {"threshold": -10.0}})).unwrap();
+    let gtr = e.session().track_by_name("Gtr").unwrap().id;
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    player.set_state_reader(gtr, 1, Box::new(|| None::<Vec<u8>>));
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    let slots = |app: &SoundApp| {
+        let at = |name: &str, k: usize| app.engine.session().track_by_name(name).and_then(|t| t.mixer.inserts[k].clone());
+        (at("Vox", 0), at("Gtr", 1))
+    };
+    let (before, history) = (slots(&app), app.engine.undo_history());
+    for copy in [false, true] {
+        let r = app.run("mix.insert_transfer", json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": copy}));
+        assert!(r.is_err(), "copy: {copy}");
+        assert_eq!(slots(&app), before, "copy: {copy}");
+        assert_eq!(app.engine.undo_history(), history, "copy: {copy}");
+        assert!(app.ui.status.contains("current settings"), "{}", app.ui.status);
+    }
+}
+
 /// An instrument plugin on a MIDI track's insert goes on no audio track: the drop changes nothing
 /// and says why under the slot (the Mix window has no status line), announced as an alert.
 #[test]

@@ -23,7 +23,8 @@ impl SoundApp {
         if moves_plugins {
             // A moved plugin takes its stored parameters and state with it: store the edits made in
             // its editor that the next poll would have stored, then its state. A plugin whose
-            // state can't be read now would carry older settings, so it isn't moved.
+            // state can't be read now would carry older settings, so it isn't moved; nor is one
+            // dropped on it, as Undo would bring it back with those older settings.
             self.editor_poll_due = true;
             self.apply_editor_edits();
             let failed = self.capture_plugin_states_checked();
