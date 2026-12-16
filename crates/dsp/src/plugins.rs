@@ -65,7 +65,7 @@ pub(crate) fn instantiate(id: &str) -> Option<Box<dyn Plugin>> {
         "channel_strip" => Box::new(strip::ChannelStrip::new()),
         "room_reverb" => Box::new(reverb::Reverb::room()),
         "plate_reverb" => Box::new(reverb::Reverb::plate()),
-        "convolution_reverb" => Box::new(convolution::ConvolutionReverb::new()),
+        "ir_reverb" => Box::new(convolution::ConvolutionReverb::new()),
         "mod_delay" => Box::new(modulation::ModDelay::new()),
         "auto_pan" => Box::new(auto_pan::AutoPan::new()),
         "chorus" => Box::new(modulation::ModFx::chorus()),

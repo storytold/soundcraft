@@ -208,7 +208,7 @@ impl SampleSource for PoolSample {
     }
 }
 
-/// Hands an insert that plays an impulse response (the Convolution Reverb) the audio of its
+/// Hands an insert that plays an impulse response (the IR Reverb) the audio of its
 /// insert's source when it changed: a new response, a cleared one, or a new instance. The plugin
 /// works the response out here, so this belongs to [`MixEngine::sync`](crate::MixEngine::sync),
 /// which may allocate, and never to a render. Missing media plays no reverb.

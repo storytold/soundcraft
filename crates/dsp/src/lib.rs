@@ -243,7 +243,7 @@ pub trait Plugin: Send {
     fn set_sample(&mut self, _sample: Option<Arc<dyn SampleSource>>) -> bool {
         false
     }
-    /// Effects that play an impulse response (the Convolution Reverb): the recorded response to
+    /// Effects that play an impulse response (the IR Reverb): the recorded response to
     /// play, `None` to play none. `false` when the plugin plays no impulse response. Allocates and
     /// transforms the response, so it is for the thread that makes and prepares plugins, never for
     /// steady-state audio processing. The response is copied: the caller's stays its own.

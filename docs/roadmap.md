@@ -1,6 +1,6 @@
 # SoundCraft roadmap: milestones and what's next
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-15 · **Change:** trivial (Convolution Reverb: 29 built-in processors; previously trivial: the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-15 · **Change:** trivial (IR Reverb: 29 built-in processors; previously trivial: the UI feel pass names Phases 0–2 of the shared craft-libs UI layer as its first part; previously trivial: M15: Spanish catalog complete; previously trivial: M15: French and Spanish catalogs, partial; previously minor: M6: long takes continue in a new file (#888); previously minor: MIDI input landed, the gate row needs checking on macOS and Windows; strict external-WAV AAF import; previously trivial: 28 built-in processors with the Frequency Shifter; G-05 estimate after Linux/X11 plugin editors; M15: partial pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Forward-looking plan. Status and numbers: [`../ROADMAP.md`](../ROADMAP.md) and
 [`target-app-parity.md`](target-app-parity.md); the ranked work list: [`gaps.md`](gaps.md).
@@ -88,7 +88,7 @@ There is no `cargo xtask scorecard` in this repo; the measured number is `cargo 
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-15 | trivial | 29 built-in processors with the Convolution Reverb (#1118) |
+| 2026-12-15 | trivial | 29 built-in processors with the IR Reverb (#1118) |
 | 2026-12-08 | trivial | UI feel pass (G-19 half): Phases 0–2 of the shared craft-libs UI layer are its first part. Estimates unchanged |
 | 2026-11-27 | trivial | M15: Spanish catalog complete (UI strings and engine errors, native-speaker review). Estimates unchanged |
 | 2026-11-24 | trivial | M15: French and Spanish catalogs (partial, ≈ 62 %) on the `localization` layer (#143). Estimates unchanged |

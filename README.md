@@ -122,7 +122,7 @@ where things are.
 - **Automation:** volume, pan, mute, send and every plugin parameter; Write, Touch, Latch and
   Trim passes recorded live from the faders; thin, glide, coalesce and convert to clip gain.
 - **Plugins:** 7-band and 1-band EQ, compressor/limiter, expander/gate, de-esser, maximizer,
-  channel strip, room and plate reverbs, a convolution reverb (plays an impulse response from an
+  channel strip, room and plate reverbs, an IR reverb (convolution with an impulse response from an
   audio file), mod delay, auto pan, chorus, flanger, phaser, ring modulator, frequency shifter,
   saturator, lo-fi, rectifier, subharmonic, pitch shifter, time shift, gain, trim, invert, DC
   removal, signal generator, dither, a subtractive synth, a drum synth and a sampler (plays any

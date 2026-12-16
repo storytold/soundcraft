@@ -137,8 +137,8 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     refused(&mut srv, "mix.sampler_load", json!({"track": "Pads", "path": s(f.outside.join("secret.wav"))}), "outside the read root");
     // The open session is exactly as it was: nothing was imported or opened.
     assert_eq!(inspect(&mut srv), before);
-    // The Convolution Reverb's response is a file read like the others.
-    ok(&mut srv, "mix.insert", json!({"track": "Pads", "slot": 0, "plugin": "convolution_reverb"}));
+    // The IR Reverb's response is a file read like the others.
+    ok(&mut srv, "mix.insert", json!({"track": "Pads", "slot": 0, "plugin": "ir_reverb"}));
     let with_reverb = inspect(&mut srv);
     refused(&mut srv, "mix.impulse_load", json!({"track": "Pads", "slot": 0, "path": s(f.outside.join("secret.wav"))}), "outside the read root");
     assert_eq!(inspect(&mut srv), with_reverb);

@@ -186,23 +186,7 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     if looping {
         p.rect_filled(Rect::from_x_y_ranges(x_of(ls)..=x_of(le), r.y_range()), 0.0, t.accent.gamma_multiply(0.18));
     }
-    // One min/max column per point, a lane per channel (two at most).
-    let lanes = audio.peaks.len().clamp(1, 2);
-    let lane_h = r.height() / lanes as f32;
-    let cols = r.width().max(1.0) as usize;
-    let wave = t.text.gamma_multiply(0.8);
-    for (c, peaks) in audio.peaks.iter().take(lanes).enumerate() {
-        let mid = r.min.y + lane_h * (c as f32 + 0.5);
-        let half = lane_h * 0.45;
-        let samples = audio.channel(c).unwrap_or_default();
-        for i in 0..cols {
-            let a = frames.saturating_mul(i) / cols;
-            let b = (frames.saturating_mul(i + 1) / cols).max(a + 1);
-            let (lo, hi) = peaks.minmax(samples, a, b);
-            let x = r.min.x + i as f32 + 0.5;
-            p.line_segment([pos2(x, mid - hi.clamp(-1.0, 1.0) * half), pos2(x, mid - lo.clamp(-1.0, 1.0) * half)], Stroke::new(1.0, wave));
-        }
-    }
+    waveform(&p, r, &audio, frames, t.text.gamma_multiply(0.8));
     // Markers: S (sample start), L and E (loop start and end, when looping).
     let shown: Vec<(&str, f32, Color32, &str)> = MARKERS
         .iter()
@@ -257,6 +241,26 @@ pub fn sample_strip(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, ins: &Insert)
     }
     if resp.drag_stopped() {
         ui.ctx().data_mut(|d| d.remove::<Option<String>>(grab_id));
+    }
+}
+
+/// The first `frames` frames of `audio` drawn across `r`: one min/max column per point, a lane per
+/// channel (two at most).
+pub(crate) fn waveform(p: &egui::Painter, r: Rect, audio: &soundcraft_model::SourceAudio, frames: usize, ink: Color32) {
+    let lanes = audio.peaks.len().clamp(1, 2);
+    let lane_h = r.height() / lanes as f32;
+    let cols = r.width().max(1.0) as usize;
+    for (c, peaks) in audio.peaks.iter().take(lanes).enumerate() {
+        let mid = r.min.y + lane_h * (c as f32 + 0.5);
+        let half = lane_h * 0.45;
+        let samples = audio.channel(c).unwrap_or_default();
+        for i in 0..cols {
+            let a = frames.saturating_mul(i) / cols;
+            let b = (frames.saturating_mul(i + 1) / cols).max(a + 1);
+            let (lo, hi) = peaks.minmax(samples, a, b);
+            let x = r.min.x + i as f32 + 0.5;
+            p.line_segment([pos2(x, mid - hi.clamp(-1.0, 1.0) * half), pos2(x, mid - lo.clamp(-1.0, 1.0) * half)], Stroke::new(1.0, ink));
+        }
     }
 }
 
