@@ -85,6 +85,37 @@ fn setting_a_step_twice_does_not_stack_notes() {
 }
 
 #[test]
+fn a_step_with_extra_notes_of_one_pitch_keeps_the_first_and_sets_its_velocity() {
+    let (mut e, clip) = fixture();
+    e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 50})).unwrap();
+    for ticks in [2 * SIXTEENTH + 20, 2 * SIXTEENTH + 10] {
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": ticks, "velocity": 70})).unwrap();
+    }
+    assert_eq!(notes(&mut e, clip).len(), 3);
+    let r = e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 90})).unwrap();
+    assert_eq!((&r["added"], &r["removed"], &r["updated"]), (&json!(0), &json!(2), &json!(1)));
+    let n = notes(&mut e, clip);
+    assert_eq!(
+        (n.len(), &n[0]["start"], &n[0]["velocity"]),
+        (1, &json!(2 * SIXTEENTH), &json!(90)),
+        "the earliest note stays, with the new velocity"
+    );
+}
+
+#[test]
+fn the_grid_read_shows_the_earliest_note_of_a_step_even_if_the_notes_are_unsorted() {
+    let (mut e, clip) = fixture();
+    let make = |start: i64, velocity: u8| soundcraft_midi::Note { pitch: 60, velocity, release_velocity: 64, channel: 0, start, length: 10 };
+    let id = soundcraft_model::ClipId(clip);
+    if let Some(soundcraft_model::ClipContent::Midi { sequence }) = e.session_mut().find_clip_mut(id).map(|c| &mut c.content) {
+        // Later note first, as a loader or a plugin may leave them.
+        sequence.notes = vec![make(SIXTEENTH + 30, 40), make(SIXTEENTH + 5, 80)];
+    }
+    let g = e.execute("midi.step_grid", &json!({"clip": clip})).unwrap();
+    assert_eq!(g["rows"][0]["steps"], json!([{"step": 1, "velocity": 80}]));
+}
+
+#[test]
 fn an_existing_step_keeps_its_note_unless_a_velocity_is_given() {
     let (mut e, clip) = fixture();
     e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 50})).unwrap();

@@ -117,16 +117,20 @@ fn step_grid(e: &mut Engine, p: &Value) -> Result<Value> {
     let l = layout(e, CMD, p, id)?;
     let seq = seq_ref(e, id, CMD)?;
     // One entry per (pitch, step): a step holds at most one note in the grid, the earliest.
-    let mut rows: BTreeMap<u8, BTreeMap<i64, u8>> = BTreeMap::new();
+    // The notes may be unsorted (a loader or a hand edit), so the earliest start decides, as in `step_set`.
+    let mut rows: BTreeMap<u8, BTreeMap<i64, (i64, u8)>> = BTreeMap::new();
     for n in &seq.notes {
         let step = n.start / l.len;
         if n.start >= 0 && step < l.steps {
-            rows.entry(n.pitch).or_default().entry(step).or_insert(n.velocity);
+            let held = rows.entry(n.pitch).or_default().entry(step).or_insert((n.start, n.velocity));
+            if n.start < held.0 {
+                *held = (n.start, n.velocity);
+            }
         }
     }
     let rows: Vec<Value> = rows
         .into_iter()
-        .map(|(pitch, steps)| json!({"pitch": pitch, "steps": steps.into_iter().map(|(step, velocity)| json!({"step": step, "velocity": velocity})).collect::<Vec<_>>()}))
+        .map(|(pitch, steps)| json!({"pitch": pitch, "steps": steps.into_iter().map(|(step, (_, velocity))| json!({"step": step, "velocity": velocity})).collect::<Vec<_>>()}))
         .collect();
     Ok(json!({"clip": id, "grid": l.label, "steps": l.steps, "rows": rows}))
 }

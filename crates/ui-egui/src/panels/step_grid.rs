@@ -142,12 +142,20 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
     rows.sort_unstable();
     rows.dedup();
     let pages = (steps + PAGE - 1) / PAGE;
-    let mut cursor = ctx
-        .data(|d| d.get_temp::<Cursor>(cursor_key))
-        .filter(|c| rows.contains(&c.pitch) && c.step < steps)
-        .unwrap_or(Cursor { pitch: rows[0], step: 0 });
+    let saved = ctx.data(|d| d.get_temp::<Cursor>(cursor_key));
+    let mut cursor = saved.filter(|c| rows.contains(&c.pitch) && c.step < steps).unwrap_or(Cursor { pitch: rows[0], step: 0 });
     let mut page = ctx.data(|d| d.get_temp::<i64>(page_key)).unwrap_or(0).clamp(0, pages - 1);
     let mut want: Option<Id> = ctx.data(|d| d.get_temp::<Option<Id>>(want_key)).flatten();
+    // The cursor cell went away (its row lost its last note, or the clip got shorter): keep the nearest cell,
+    // and keep focus on the grid if it was on the old one, or the page would have no tab stop.
+    if let Some(old) = saved.filter(|c| *c != cursor) {
+        cursor = Cursor { pitch: rows.iter().copied().min_by_key(|p| p.abs_diff(old.pitch)).unwrap_or(rows[0]), step: old.step.min(steps - 1) };
+        page = cursor.step / PAGE;
+        let old_id = cell_id(old.pitch, old.step);
+        if want == Some(old_id) || ctx.memory(|m| m.focused()) == Some(old_id) {
+            want = Some(cell_id(cursor.pitch, cursor.step));
+        }
+    }
     if first {
         want = Some(cell_id(cursor.pitch, cursor.step));
         page = cursor.step / PAGE;
@@ -180,16 +188,14 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
             want = Some(cell_id(cursor.pitch, cursor.step));
         }
     }
+    // No repaint request here: while it plays the app already repaints at the meter rate (#207).
     let now = playing_step(app, clip, steps);
-    if now.is_some() {
-        ctx.request_repaint();
-    }
 
     let first_step = page * PAGE;
     let count = (steps - first_step).min(PAGE);
     let x_of = |i: i64| MARGIN + NAME_WIDTH + i as f32 * (CELL + GAP) + (i / 4) as f32 * BEAT_GAP;
     let width = x_of(PAGE) + MARGIN;
-    // Step numbers stay put while the rows scroll. The playing step carries a triangle as well as a colour.
+    // Step numbers stay put while the rows scroll. The playing step is bold and carries a triangle in the playhead colour.
     let (header, _) = ui.allocate_exact_size(vec2(width, CELL), Sense::hover());
     for i in 0..count {
         let n = first_step + i;
@@ -200,7 +206,7 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
             Align2::CENTER_CENTER,
             (n + 1).to_string(),
             if playing { bold(11.0) } else { regular(11.0) },
-            if playing { t.playhead } else { t.text },
+            t.text,
         );
         if playing {
             let p = pos2(x, header.min.y + CELL - 2.0);
@@ -267,9 +273,14 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
         .small(),
     );
 
-    if inside_focus {
+    // egui lets go of a focused widget on Escape before this code runs, so a button looks unfocused on that frame:
+    // focus that was in the window last frame and is nowhere now counts too.
+    let had_key = Id::unique("step_grid_had_focus");
+    let had = ctx.data(|d| d.get_temp::<bool>(had_key)).unwrap_or(false);
+    if inside_focus || (had && ctx.memory(|m| m.focused()).is_none()) {
         close = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
     }
+    ctx.data_mut(|d| d.insert_temp(had_key, inside_focus));
     let on_cell = ring.is_some();
     let mut mv = None;
     if on_cell {
@@ -297,7 +308,7 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
         let pressed = |keys: &[Key]| {
             ui.input(|i| {
                 i.events.iter().any(
-                    |e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if keys.contains(key) && !modifiers.command && !modifiers.alt),
+                    |e| matches!(e, Event::Key { key, pressed: true, modifiers, .. } if keys.contains(key) && !modifiers.command && !modifiers.ctrl && !modifiers.alt),
                 )
             })
         };
@@ -395,6 +406,7 @@ mod tests {
                 ("on step edge on the window", t.text, t.panel_bg2, 3.0),
                 ("velocity bar on the on step", t.mode_on_text, t.mode_on, 3.0),
                 ("focus ring on the window", t.accent, t.panel_bg2, 3.0),
+                ("playing step number on the window", t.text, t.panel_bg2, 4.5),
                 ("playing step mark on the window", t.playhead, t.panel_bg2, 3.0),
             ];
             for (what, fg, bg, min) in pairs {

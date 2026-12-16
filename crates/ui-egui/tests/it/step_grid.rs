@@ -141,8 +141,44 @@ fn a_button_that_turns_off_hands_its_focus_to_the_cell() {
 }
 
 #[test]
+fn a_row_that_vanishes_on_another_page_leaves_a_cell_to_focus() {
+    let mut h = harness_with(288_000, true);
+    h.get_by_role_and_label(Role::Button, "Next steps").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Space);
+    assert!(h.query_by_label("Steps 17–32 of 48").is_some());
+    // High Tom (D2) is not in the default kit: clicking its step turns it on and then off again, and its row goes.
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().engine.execute("midi.step_set", &json!({"clip": clip.0, "pitch": 50, "step": 19, "on": true})).unwrap();
+    h.run_steps(3);
+    fn cell<'a>(h: &'a Harness<'_, SoundApp>) -> Option<egui_kittest::Node<'a>> {
+        h.query_all_by_role(Role::Cell).find(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with("(D2), step 20")))
+    }
+    cell(&h).expect("the extra row is shown").click();
+    h.run_steps(4);
+    assert!(cell(&h).is_none(), "the row is gone with its last note");
+    assert!(focused_label(&h).is_some(), "a cell keeps the keyboard focus");
+    assert!(h.query_by_label("Steps 17–32 of 48").is_some(), "the page stays");
+}
+
+#[test]
+fn switching_to_a_shorter_clip_leaves_a_cell_to_focus() {
+    let mut h = harness_with(288_000, true);
+    h.get_by_role_and_label(Role::Button, "Next steps").focus();
+    h.run_steps(2);
+    press(&mut h, Key::Space);
+    press(&mut h, Key::Space);
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 33")), "the last page hands focus to the cell");
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    h.state_mut().engine.execute("edit.trim_clip", &json!({"clip": clip.0, "end": 192_000})).unwrap();
+    h.run_steps(4);
+    assert!(h.query_by_label("Steps 17–32 of 32").is_some(), "the page follows the clip");
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 32")), "the cursor moves to the last step");
+}
+
+#[test]
 fn escape_closes_from_a_button_and_gives_focus_back_to_where_it_was() {
-    let mut h = harness_with(96_000, false);
+    let mut h = harness_with(192_000, false);
     // Focus a control of the main window, then open the Step Sequencer.
     let label = h.query_all_by_role(Role::Button).find_map(|n| n.accesskit_node().label()).expect("the main window has a button");
     h.get_all_by_role_and_label(Role::Button, &label).next().unwrap().focus();
@@ -152,6 +188,7 @@ fn escape_closes_from_a_button_and_gives_focus_back_to_where_it_was() {
     assert!(h.state().ui.show_step_grid);
     h.get_by_role_and_label(Role::Button, "Next steps").focus();
     h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Button, "Next steps").is_focused(), "Escape starts from the button, not a cell");
     press(&mut h, Key::Escape);
     assert!(!h.state().ui.show_step_grid);
     assert!(h.query_all_by_role(Role::Cell).next().is_none(), "no cells are left behind");
