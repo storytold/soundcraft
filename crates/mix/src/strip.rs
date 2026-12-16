@@ -574,9 +574,9 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             monitor_input(t, strip, live, frames);
         }
         TrackKind::Audio if live.monitor_only => {}
-        // Inside the punch an armed track plays its input, or nothing (no input, or no device to
-        // give it): never the take it replaces.
-        // With the option off, an armed track keeps playing its clips through the punch; its input is only captured (#42).
+        // With Options > Monitor Input on Record-Enabled Tracks on, inside the punch an armed track
+        // plays its input, or nothing (no input, or no device to give it): never the take it replaces.
+        // With the option off it falls through to its clips, take included; its input is only captured (#42).
         TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) && crate::monitors_armed_input(s) => {
             render_audio_clips(s, t, strip, blk);
             if let ArmedInput::Punch { from, to } = live.armed_input {

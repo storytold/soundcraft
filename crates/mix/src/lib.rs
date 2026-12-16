@@ -171,9 +171,10 @@ pub struct MixEngine {
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
     /// record-armed tracks do too only with Options > Monitor Input on Record-Enabled Tracks.
     pub recording: bool,
-    /// Recording into this range (a punch with pre/post-roll): record-armed tracks hear their
-    /// input inside it, to the sample, and play their clips before and after. `None`: they hear
-    /// their input for the whole recording.
+    /// Recording into this range (a punch with pre/post-roll). With Options > Monitor Input on
+    /// Record-Enabled Tracks on, record-armed tracks hear their input inside it, to the sample, and
+    /// play their clips before and after; `None`: they hear their input for the whole recording.
+    /// With the option off, they play their clips throughout and their input is only captured.
     pub punch: Option<Range>,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.
