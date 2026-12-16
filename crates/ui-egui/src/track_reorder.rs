@@ -17,10 +17,13 @@ struct TrackDrag {
     view: View,
     viewport_id: ViewportId,
     document: u64,
+    /// Whether the window had focus when the drag began. Scripted gestures never have it.
+    focused: bool,
 }
 
 pub(crate) fn begin(app: &SoundApp, response: &Response, track: TrackId, view: View) {
-    response.dnd_set_drag_payload(TrackDrag { track, view, viewport_id: response.ctx.viewport_id(), document: app.doc_epoch });
+    let focused = response.ctx.input(|i| i.focused);
+    response.dnd_set_drag_payload(TrackDrag { track, view, viewport_id: response.ctx.viewport_id(), document: app.doc_epoch, focused });
 }
 
 /// The view owns the drag after its source row scrolls away. Use the same gap for the
@@ -40,7 +43,8 @@ pub(crate) fn update(
     }
     let (focused, held, released, dt) =
         ctx.input(|i| (i.focused, i.pointer.primary_down(), i.pointer.button_released(PointerButton::Primary), i.stable_dt));
-    if drag.document != app.doc_epoch || !focused || (!held && !released) {
+    // Losing focus during the gesture cancels it; a drag that began unfocused (scripted input) is not cancelled.
+    if drag.document != app.doc_epoch || (drag.focused && !focused) || (!held && !released) {
         DragAndDrop::clear_payload(ctx);
         return None;
     }
@@ -123,6 +127,7 @@ mod tests {
                 Event::PointerMoved(drop),
                 Event::PointerButton { pos: drop, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
             ],
+            focused: false,
             ..Default::default()
         };
         let edit = Rect::from_min_max(pos2(0.0, 0.0), pos2(160.0, 65.0));
@@ -138,7 +143,13 @@ mod tests {
             assert_eq!(ui.ctx().viewport_id(), ViewportId::ROOT);
             DragAndDrop::set_payload(
                 ui.ctx(),
-                TrackDrag { track: source, view: View::Tracks(MainWindow::Mix), viewport_id: ViewportId::ROOT, document: app.doc_epoch },
+                TrackDrag {
+                    track: source,
+                    view: View::Tracks(MainWindow::Mix),
+                    viewport_id: ViewportId::ROOT,
+                    document: app.doc_epoch,
+                    focused: false,
+                },
             );
         })
         .textures_delta
@@ -184,6 +195,7 @@ mod tests {
                 Event::PointerMoved(at),
                 Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
             ],
+            focused: false,
             ..Default::default()
         };
         let pane = Rect::from_min_max(pos2(0.0, 60.0), pos2(160.0, 62.0));
@@ -191,7 +203,10 @@ mod tests {
         let view = View::Tracks(MainWindow::Mix);
 
         ctx.run_ui(input(true), |ui| {
-            DragAndDrop::set_payload(ui.ctx(), TrackDrag { track: before[0], view, viewport_id: ViewportId::ROOT, document: app.doc_epoch });
+            DragAndDrop::set_payload(
+                ui.ctx(),
+                TrackDrag { track: before[0], view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false },
+            );
         })
         .textures_delta
         .clear();
