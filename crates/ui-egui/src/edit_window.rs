@@ -210,6 +210,12 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
             track_row(app, &mut child, TrackId(id), row, tl, &cols, &grid);
         }
     }
+    // Each row's border crosses the gutter below it after the lines above were drawn, so the
+    // gutters get them again; the lanes keep theirs under the clips.
+    let gutters = ui.painter().with_clip_rect(tl);
+    for (_, r) in &app.edit_layout.rows {
+        app.edit_layout.marker_lines.draw(&gutters, Rect::from_min_max(pos2(tl.min.x, r[3]), pos2(tl.max.x, r[3] + 1.0)));
+    }
     // Keep one consistent grid snapshot during this pass, then refresh after a row edits it.
     if app.engine.revision != grid_revision {
         ui.ctx().request_repaint();

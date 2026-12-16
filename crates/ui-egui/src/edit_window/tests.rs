@@ -3150,6 +3150,24 @@ fn marker_lines_show_over_folder_lanes_and_gutters_but_go_under_clips() {
     assert!(across_body.iter().all(|(i, _, _)| *i < body_i), "clip A covers every marker line behind it: {lines:?}, body at {body_i}");
     assert!(lines.iter().any(|(_, y0, y1)| *y0 >= folder_row.min.y && *y1 <= folder_row.max.y + 0.5), "the folder lane shows the line: {lines:?}");
     assert!(lines.iter().any(|(_, y0, y1)| *y0 <= top.max.y && *y1 >= folder_row.min.y), "the line runs through the gutter between them: {lines:?}");
+    // The top row's border, painted across the gutter below it.
+    let gutter_y = top.max.y + 0.5;
+    let border = Tokens::current().border;
+    let border_i = h
+        .output()
+        .shapes
+        .iter()
+        .rposition(|c| match &c.shape {
+            Shape::LineSegment { points: [p, q], stroke } => {
+                stroke.color == border && (p.y - gutter_y).abs() < 0.1 && (q.y - gutter_y).abs() < 0.1 && p.x.min(q.x) < x && p.x.max(q.x) > x
+            }
+            _ => false,
+        })
+        .expect("the top row's border crosses the gutter");
+    assert!(
+        lines.iter().any(|(i, y0, y1)| *i > border_i && *y0 <= gutter_y && *y1 >= gutter_y),
+        "the line is painted over the row border in the gutter: {lines:?}, border at {border_i}"
+    );
 }
 
 #[test]
