@@ -1,0 +1,112 @@
+use super::{ClipId, EDIT, Engine, MAX_SAMPLES, Result, Session, Value, bad, clip_id, json, samples};
+use craft_audio::AudioBuffer;
+
+pub const PAGE: usize = MAX_SAMPLES / 2;
+
+/// A temporary view of a long clip. Only a successful edit installs these splits.
+pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
+    let (track, c) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
+    let n = usize::try_from(c.length).unwrap_or_default();
+    let a = index.checked_mul(PAGE).filter(|a| *a < n).ok_or_else(|| bad(EDIT, "Invalid page"))?;
+    let b = (a + PAGE).min(n);
+    let mut out = s.clone();
+    if a == 0 && b == n {
+        return Ok(out);
+    }
+    if !c.is_audio() || c.stretch != 1.0 {
+        return Err(bad(EDIT, "Expected unstretched audio"));
+    }
+    let time = crate::edit::TimeCtx { tempo: &s.tempo, sr: s.sample_rate };
+    let mut center = c.clone();
+    let mut pieces = Vec::new();
+    if a > 0 {
+        let (mut left, mut right) =
+            crate::edit::split_clip(c, c.start.saturating_add(a as i64), out.new_clip_id(), time).ok_or_else(|| bad(EDIT, "Invalid page start"))?;
+        std::mem::swap(&mut left.id, &mut right.id);
+        pieces.push(left);
+        center = right;
+    }
+    if b < n {
+        let (mid, right) = crate::edit::split_clip(&center, c.start.saturating_add(b as i64), out.new_clip_id(), time)
+            .ok_or_else(|| bad(EDIT, "Invalid page end"))?;
+        pieces.push(right);
+        center = mid;
+    }
+    let pl = out.track_mut(track).and_then(|t| t.playlist_mut()).ok_or_else(|| bad(EDIT, "No playlist"))?;
+    pl.clips.retain(|v| v.id != id);
+    pl.clips.extend(pieces);
+    pl.clips.push(center);
+    pl.sort();
+    Ok(out)
+}
+
+pub(super) fn interval(s: &Session, p: &Value) -> Result<AudioBuffer> {
+    let id = clip_id(p, EDIT)?;
+    let view = page(s, id, page_number(p)?)?;
+    let mut channels = samples(&view, id)?;
+    let a = p["start"].as_u64().unwrap_or_default() as usize;
+    let b = p["end"].as_u64().map_or(channels[0].len(), |v| v as usize);
+    if a >= b || b > channels[0].len() {
+        return Err(bad(EDIT, "Invalid selection"));
+    }
+    for ch in &mut channels {
+        ch.truncate(b);
+        ch.drain(..a);
+    }
+    Ok(AudioBuffer { sample_rate: s.sample_rate.hz(), channels })
+}
+pub(super) fn page_number(p: &Value) -> Result<usize> {
+    match p.get("page") {
+        None => Ok(0),
+        Some(v) => v.as_u64().and_then(|n| usize::try_from(n).ok()).ok_or_else(|| bad(EDIT, "Invalid page")),
+    }
+}
+pub(super) fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
+    let data = interval(e.session(), p)?;
+    let frames = data.channels[0].len();
+    e.wave_copy = Some(std::sync::Arc::new(data));
+    Ok(json!({"frames":frames}))
+}
+
+pub(super) fn save(e: &mut Engine, p: &Value) -> Result<Value> {
+    let data = interval(e.session(), p)?;
+    let path = p["path"].as_str().ok_or_else(|| bad(EDIT, "Specify a new WAV path"))?;
+    write_new(std::path::Path::new(path), &data)?;
+    Ok(json!({"path":path,"frames":data.channels[0].len()}))
+}
+
+pub(super) fn write_new(path: &std::path::Path, data: &AudioBuffer) -> Result<()> {
+    if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
+        return Err(bad(EDIT, "Use a .wav extension"));
+    }
+    crate::io::save_new_wave(path, data)
+}
+
+pub(super) fn splice(e: &mut Engine, p: &Value, op: &str, channels: &mut [Vec<f32>], range: std::ops::Range<usize>) -> Result<()> {
+    let n = channels[0].len();
+    if op == "paste" {
+        let copy = e
+            .wave_copy
+            .as_ref()
+            .filter(|v| v.sample_rate == e.session().sample_rate.hz() && v.channels.len() == channels.len())
+            .ok_or_else(|| bad(EDIT, "Copy audio with matching channels and sample rate first"))?;
+        let new_len = n - range.len() + copy.channels[0].len();
+        if new_len > PAGE {
+            return Err(bad(EDIT, "Paste exceeds the page size"));
+        }
+        for (ch, src) in channels.iter_mut().zip(&copy.channels) {
+            ch.splice(range.clone(), src.iter().copied());
+        }
+    } else {
+        if range.len() == n {
+            return Err(bad(EDIT, "Keep at least one sample"));
+        }
+        if op == "cut" {
+            copy(e, p)?;
+        }
+        for ch in channels {
+            ch.drain(range.clone());
+        }
+    }
+    Ok(())
+}

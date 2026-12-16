@@ -7,19 +7,24 @@ use serde_json::{Value, json};
 use soundcraft_dsp::spectral_edit::{self, Change, Shape};
 use soundcraft_model::{ClipContent, ClipId, FileFormat, Session};
 
+pub mod files;
 const EDIT: &str = "clip.waveform_edit";
 const MAX_SAMPLES: usize = 1 << 24;
 
 pub fn specs() -> Vec<CommandSpec> {
-    vec![cmd!(
-        "clip.waveform_edit",
-        "Edit Waveform",
-        [],
-        None,
-        "{clip, start, end, operation: gain|silence|reverse|fade_in|fade_out|trim|band|repair, db?, low_hz?, high_hz?, points?, brush_ms?, brush_hz?, strength?} — clip-relative sample range [start, end). Band and gain require db (-96..24). Band and repair use frequency limits or [sample, Hz] points. Repair strength 0..1.",
-        has_selection,
-        edit
-    )]
+    vec![
+        cmd!(noundo "clip.wave_copy","Copy samples",[],None,"{clip,page?,start,end}",has_selection,files::copy),
+        cmd!(noundo "file.wave_save","Save selection as WAV",[],None,"{clip,page?,start,end,path} Create a new WAV only",has_selection,files::save),
+        cmd!(
+            "clip.waveform_edit",
+            "Edit Waveform",
+            [],
+            None,
+            "{clip, start, end, operation: gain|silence|reverse|fade_in|fade_out|trim|band|repair, db?, low_hz?, high_hz?, points?, brush_ms?, brush_hz?, strength?} — clip-relative sample range [start, end). Band and gain require db (-96..24). Band and repair use frequency limits or [sample, Hz] points. Repair strength 0..1.",
+            has_selection,
+            edit
+        ),
+    ]
 }
 
 /// Read only this clip, excluding other clips even when they overlap.
@@ -103,6 +108,8 @@ fn selected_channel(p: &Value, count: usize) -> Result<Option<usize>> {
 pub fn monitor(s: &Session, p: &Value, mode: &str) -> Result<(Session, soundcraft_time::Range)> {
     use soundcraft_model::{ChannelFormat, Clip, TrackKind};
     let id = clip_id(p, EDIT)?;
+    let view = files::page(s, id, files::page_number(p)?)?;
+    let s = &view;
     let (_, clip) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
     let pos = |key: &str| p[key].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(EDIT, "Invalid preview range"));
     let range = pos("start")?..pos("end")?;
@@ -125,7 +132,7 @@ pub fn monitor(s: &Session, p: &Value, mode: &str) -> Result<(Session, soundcraf
         }
         "after" | "difference" => {
             let mut scratch = Engine::new(s.clone());
-            edit(&mut scratch, p)?;
+            apply(&mut scratch, p)?;
             let processed = samples(scratch.session(), id)?;
             if processed[0].len() != data[0].len() {
                 return Err(bad(EDIT, "Preview requires a length-preserving edit"));
@@ -154,6 +161,25 @@ pub fn monitor(s: &Session, p: &Value, mode: &str) -> Result<(Session, soundcraf
 }
 
 fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
+    if e.transport.recording {
+        return Err(bad(EDIT, "Stop recording first"));
+    }
+    let id = clip_id(p, EDIT)?;
+    let page = files::page_number(p)?;
+    if e.session().find_clip(id).is_some_and(|(_, c)| c.length <= files::PAGE as i64) && page == 0 {
+        return apply(e, p);
+    }
+    let mut temporary = Engine::new(files::page(e.session(), id, page)?);
+    temporary.wave_copy = e.wave_copy.clone();
+    let mut local = p.clone();
+    local["page"] = json!(0);
+    let result = apply(&mut temporary, &local)?;
+    *e.session_mut() = temporary.session().clone();
+    e.wave_copy = temporary.wave_copy;
+    Ok(result)
+}
+
+fn apply(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, EDIT)?;
     let s = e.session();
     let (_, clip) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Select one audio clip"))?;
@@ -196,36 +222,59 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let mut channels = samples(s, id)?;
     let channel = selected_channel(p, channels.len())?;
-    for (index, ch) in channels.iter_mut().enumerate() {
-        if channel.is_some_and(|c| c != index) {
-            continue;
-        }
-        if let Some((area, change)) = &spectral {
-            spectral_edit::process(ch, range.clone(), rate, area, *change).map_err(|msg| bad(EDIT, msg))?;
-            continue;
-        }
-        let x = &mut ch[range.clone()];
-        match op {
-            "gain" => x.iter_mut().for_each(|v| *v *= gain),
-            "silence" => x.fill(0.0),
-            "reverse" => x.reverse(),
-            "fade_in" | "fade_out" => {
-                let last = x.len() - 1;
-                for (i, v) in x.iter_mut().enumerate() {
-                    let step = if op == "fade_in" { i } else { last - i };
-                    *v *= step as f32 / last.max(1) as f32;
-                }
+    let name = format!("{}-edit", clip.name);
+    let previous = clip.length;
+    let (track, _) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
+    let room = s
+        .track(track)
+        .into_iter()
+        .flat_map(|t| t.clips())
+        .filter(|v| v.id != id && v.start >= clip.start)
+        .map(|v| v.start.saturating_sub(clip.start))
+        .min()
+        .unwrap_or(i64::MAX);
+    if matches!(op, "cut" | "delete" | "paste") {
+        files::splice(e, p, op, &mut channels, range.clone())?;
+    } else {
+        for (index, ch) in channels.iter_mut().enumerate() {
+            if channel.is_some_and(|c| c != index) {
+                continue;
             }
-            _ => return Err(bad(EDIT, "Unknown waveform operation")),
+            if let Some((area, change)) = &spectral {
+                spectral_edit::process(ch, range.clone(), rate, area, *change).map_err(|msg| bad(EDIT, msg))?;
+                continue;
+            }
+            let x = &mut ch[range.clone()];
+            match op {
+                "gain" => x.iter_mut().for_each(|v| *v *= gain),
+                "silence" => x.fill(0.0),
+                "reverse" => x.reverse(),
+                "fade_in" | "fade_out" => {
+                    let last = x.len() - 1;
+                    for (i, v) in x.iter_mut().enumerate() {
+                        let step = if op == "fade_in" { i } else { last - i };
+                        *v *= step as f32 / last.max(1) as f32;
+                    }
+                }
+                _ => return Err(bad(EDIT, "Unknown waveform operation")),
+            }
         }
+    }
+    let len = channels[0].len() as i64;
+    if len > previous && len > room {
+        return Err(bad(EDIT, "Not enough space before the next clip"));
     }
     if channels.iter().flatten().any(|x| !x.is_finite()) {
         return Err(bad(EDIT, "Non-finite audio after edit"));
     }
-    let name = format!("{}-edit", clip.name);
+
     let s = e.session_mut();
     let source = crate::io::add_source(s, &name, AudioBuffer { sample_rate: rate, channels }, None, FileFormat::Wav);
     let c = s.find_clip_mut(id).ok_or_else(|| bad(EDIT, "Clip unavailable"))?;
+    if len < previous {
+        c.trim_end_to(c.start.saturating_add(len));
+    }
+    c.length = len;
     c.content = ClipContent::Audio { source, offset: 0 };
     Ok(json!({"clip":id.0,"source":source.0,"frames":b-a}))
 }
@@ -300,6 +349,29 @@ mod tests {
         assert_eq!(result[1], vec![0.1, 0.0, 0.0, 0.4]);
     }
 
+    #[test]
+    fn waveform_clipboard_replaces_the_selection_and_undo_restores_length() {
+        let (mut e, id, _) = fixture();
+        let p = json!({"clip":id.0,"start":1,"end":3,"operation":"cut"});
+        e.execute(EDIT, &p).unwrap();
+        assert_eq!(samples(e.session(), id).unwrap()[0], vec![0.1, 0.4]);
+        e.execute(EDIT, &json!({"clip":id.0,"start":1,"end":2,"operation":"paste"})).unwrap();
+        assert_eq!(samples(e.session(), id).unwrap()[0], vec![0.1, 0.2, 0.3]);
+        assert!(e.undo());
+        assert_eq!(samples(e.session(), id).unwrap()[0].len(), 2);
+    }
+
+    #[test]
+    fn waveform_pages_preserve_the_original_until_commit() {
+        let (mut e, id, _) = fixture();
+        e.session_mut().find_clip_mut(id).unwrap().length = files::PAGE as i64 + 123;
+        let view = files::page(e.session(), id, 1).unwrap();
+        let (_, part) = view.find_clip(id).unwrap();
+        assert_eq!(part.length, 123);
+        assert_eq!(part.start, files::PAGE as i64 + 100);
+        assert_eq!(e.session().find_clip(id).unwrap().1.length, files::PAGE as i64 + 123);
+        assert!(files::page(e.session(), id, 2).is_err());
+    }
     #[test]
     fn invalid_waveform_edits_are_atomic() {
         let (mut e, a, _) = fixture();

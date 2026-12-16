@@ -11,6 +11,7 @@ use soundcraft_dsp::spectral_edit::{Analysis, SIZE};
 use soundcraft_model::{ClipContent, ClipId, SourceId};
 use std::ops::Range;
 
+use soundcraft_engine::cmd::waveform::files::{self, PAGE};
 mod tools;
 use tools::{Mode, Tools};
 
@@ -19,6 +20,8 @@ const HEIGHT: usize = 288;
 const FLOOR: f32 = -96.0;
 
 pub(crate) struct Editor {
+    page: usize,
+    path: String,
     tools: Tools,
     clip: ClipId,
     key: (SourceId, i64, i64),
@@ -72,7 +75,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(mut ed) = app.wave_editor.take() else { return };
     let Some(current) = key(app, ed.clip) else { return };
     if current != ed.key {
-        match Editor::new(app, ed.clip) {
+        match Editor::at_page(app, ed.clip, if current.2 == ed.key.2 { ed.page } else { 0 }) {
             Ok(mut fresh) => {
                 if current.2 == ed.key.2 {
                     fresh.selection = ed.selection;
@@ -80,6 +83,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     fresh.band = ed.band;
                     fresh.tools = ed.tools;
                 }
+                fresh.path = ed.path;
                 fresh.db = ed.db;
                 ed = fresh;
             }
@@ -104,11 +108,17 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 
 impl Editor {
     fn new(app: &SoundApp, clip: ClipId) -> Result<Self, String> {
+        Self::at_page(app, clip, 0)
+    }
+    fn at_page(app: &SoundApp, clip: ClipId, page: usize) -> Result<Self, String> {
         let key = key(app, clip).ok_or_else(|| text("Select one audio clip").to_owned())?;
-        let audio = soundcraft_engine::cmd::waveform::samples(app.engine.session(), clip).map_err(|e| e.to_string())?;
-        let n = key.2 as usize;
+        let view = files::page(app.engine.session(), clip, page).map_err(|e| e.to_string())?;
+        let audio = soundcraft_engine::cmd::waveform::samples(&view, clip).map_err(|e| e.to_string())?;
+        let n = audio[0].len();
         Ok(Self {
             clip,
+            page,
+            path: String::new(),
             tools: Tools::default(),
             key,
             audio,
@@ -126,7 +136,7 @@ impl Editor {
     }
 
     fn set_view(&mut self, view: Range<usize>) {
-        if !view.is_empty() && view != self.view && view.end <= self.key.2 as usize {
+        if !view.is_empty() && view != self.view && view.end <= self.audio[0].len() {
             self.view = view;
             self.spectrum = None;
             self.column = 0;
@@ -135,7 +145,7 @@ impl Editor {
     }
 
     fn zoom(&mut self, factor: f32, pivot: f32) {
-        let n = self.key.2 as usize;
+        let n = self.audio[0].len();
         let width = ((self.view.len() as f32 * factor).round() as usize).max(16).min(n);
         let x = self.view.start as f32 + (self.view.len() as f32 - width as f32) * pivot;
         let start = (x.round() as usize).min(n - width);
@@ -146,8 +156,12 @@ impl Editor {
         let s = app.engine.session_arc();
         let Some((track, c)) = s.find_clip(self.clip) else { return };
         let rate = s.sample_rate.hz() as f32;
-        let n = self.key.2 as usize;
+        let n = self.audio[0].len();
         let busy = app.engine.transport.recording;
+        if self.file_controls(ui, app) {
+            return;
+        }
+        let base = c.start.saturating_add((self.page * PAGE) as i64);
         ui.horizontal_wrapped(|ui| {
             ui.strong(&c.name);
             ui.weak(format!("{} Hz  /  {} ch  /  {:.3} s", rate, self.audio.len(), n as f32 / rate));
@@ -157,8 +171,8 @@ impl Editor {
                 if playing {
                     app.stop_play();
                 } else {
-                    let start = c.start.saturating_add(self.selection.start as i64);
-                    let end = c.start.saturating_add(self.selection.end as i64);
+                    let start = base.saturating_add(self.selection.start as i64);
+                    let end = base.saturating_add(self.selection.end as i64);
                     match app.run("edit.select", json!({"tracks":[track.0],"start":start,"end":end})) {
                         Ok(_) => app.play_from_selection(),
                         Err(e) => self.message = e,
@@ -202,7 +216,7 @@ impl Editor {
         }
         self.toolbar(ui, rate);
         let h = (ui.available_height() - 133.0).max(200.0);
-        self.plot(ui, rate, app.position().saturating_sub(c.start), h, app.synthetic_pointer_active);
+        self.plot(ui, rate, app.position().saturating_sub(base), h, app.synthetic_pointer_active);
         let shaped = self.tools.mode != Mode::Rectangle;
         let brush = self.tools.mode == Mode::Brush;
         if shaped {
@@ -275,7 +289,8 @@ impl Editor {
             });
         });
         if let Some(operation) = op {
-            let mut p = json!({"clip":self.clip.0,"start":self.selection.start,"end":self.selection.end,"operation":operation,"db":self.db});
+            let mut p =
+                json!({"clip":self.clip.0,"page":self.page,"start":self.selection.start,"end":self.selection.end,"operation":operation,"db":self.db});
             if let Some((lo, hi)) = self.band {
                 p["low_hz"] = json!(lo);
                 p["high_hz"] = json!(hi);
@@ -294,6 +309,63 @@ impl Editor {
             "Drag on the waveform for time or on the spectrum for time and frequency. Scroll to zoom."
         };
         ui.small(if self.message.is_empty() { text(note) } else { &self.message });
+    }
+
+    fn file_controls(&mut self, ui: &mut Ui, app: &mut SoundApp) -> bool {
+        let mut switch = None;
+        let s = app.engine.session_arc();
+        let pages = (self.key.2 as usize).div_ceil(PAGE);
+        if pages > 1 {
+            ui.horizontal_wrapped(|ui| {
+                if ui.add_enabled(self.page > 0, egui::Button::new(text("Previous page"))).clicked() {
+                    switch = Some((self.clip, self.page - 1));
+                }
+                ui.label(crate::localized_format!("Page {} of {}", self.page + 1, pages));
+                if ui.add_enabled(self.page + 1 < pages, egui::Button::new(text("Next page"))).clicked() {
+                    switch = Some((self.clip, self.page + 1));
+                }
+                ui.weak(text("Editing splits out the current page. Times are page-relative."));
+            });
+        }
+        ui.collapsing(text("Files and clipboard"),|ui|{
+            egui::ScrollArea::horizontal().id_salt("wave-tabs").show(ui,|ui|{
+                ui.horizontal(|ui|{
+                    for c in s.tracks.iter().flat_map(|t|t.clips()).filter(|c|c.is_audio()){
+                        if ui.selectable_label(self.clip==c.id,format!("{} #{}",c.name,c.id.0)).clicked(){switch=Some((c.id,0));}
+                    }
+                });
+            });
+            ui.horizontal_wrapped(|ui|{
+                let r=ui.label(text("File path"));
+                ui.text_edit_singleline(&mut self.path).labelled_by(r.id);
+                if ui.button(text("Import file")).clicked(){
+                    match app.run("file.import_audio",json!({"path":self.path})){
+                        Ok(v)=>if let Some(id)=v["imported"][0]["clip"].as_u64(){switch=Some((ClipId(id),0));},
+                        Err(e)=>self.message=e,
+                    }
+                }
+                ui.add_enabled_ui(self.band.is_none() && self.tools.mode==Mode::Rectangle && !app.engine.transport.recording,|ui|{
+                    ui.horizontal_wrapped(|ui|{
+                        for (action,label) in [("file.wave_save","Save selection as WAV"),("clip.wave_copy","Copy samples"),("cut","Cut samples"),("delete","Delete samples"),("paste","Replace with paste")]{
+                            if ui.button(text(label)).clicked(){
+                                let id=if action.contains('.') {action}else{"clip.waveform_edit"};
+                                let p=json!({"clip":self.clip.0,"start":self.selection.start,"page":self.page,"end":self.selection.end,"operation":action,"path":self.path});
+                                self.message=match app.run(id,p){Ok(_)=>text("Done").to_owned(),Err(e)=>e};
+                            }
+                        }
+                    });
+                });
+            });
+        });
+        if let Some((id, page)) = switch {
+            match Self::at_page(app, id, page) {
+                Ok(fresh) => *self = fresh,
+                Err(msg) => self.message = msg,
+            }
+            ui.ctx().request_repaint();
+            return true;
+        }
+        false
     }
 
     fn monitor_controls(&mut self, ui: &mut Ui, app: &mut SoundApp, ready: bool, spectral: bool, brush: bool) {
@@ -316,7 +388,7 @@ impl Editor {
             };
             for (mode, label) in [("before", "A - Original"), ("after", "B - Processed"), ("difference", "Difference"), ("solo", "Solo spectrum")] {
                 if ui.add_enabled(ready && (mode != "solo" || spectral), egui::Button::new(text(label))).clicked() {
-                    let mut p = json!({"clip":self.clip.0,"start":self.selection.start,"end":self.selection.end,"operation":op,"db":self.db});
+                    let mut p = json!({"clip":self.clip.0,"page":self.page,"start":self.selection.start,"end":self.selection.end,"operation":op,"db":self.db});
                     if let Some((lo, hi)) = self.band {
                         p["low_hz"] = json!(lo);
                         p["high_hz"] = json!(hi);

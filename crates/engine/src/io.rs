@@ -11,6 +11,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Write a new waveform export, refusing to replace any existing file.
+pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<()> {
+    use std::io::Write;
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let bytes = craft_audio::encode(data, &EncodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| EngineError::Io(e.to_string()))
+}
+
 mod bundle;
 mod import;
 #[cfg(any(unix, windows))]

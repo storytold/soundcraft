@@ -225,6 +225,7 @@ pub struct Engine {
     redo: Vec<HistoryEntry>,
     pub history_limit: usize,
     pub clipboard: Clipboard,
+    pub(crate) wave_copy: Option<std::sync::Arc<craft_audio::AudioBuffer>>,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
     /// Document revision at the last stopped bar step that kept its Edit range.
@@ -349,6 +350,7 @@ impl Engine {
             redo: Vec::new(),
             history_limit: 200,
             clipboard: Clipboard::default(),
+            wave_copy: None,
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
             stopped_bar_step_revision: None,
