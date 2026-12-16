@@ -442,11 +442,21 @@ fn unfinished_takes(
     Some((plan, takes))
 }
 
+/// How long a test's Media Folder is away while recovery looks for the next part of a take.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Outage {
+    /// Away for every look, and back before placement.
+    Throughout,
+    /// Away for the first look for the part only, and back before `previous` is looked for.
+    FirstLook,
+}
+
 #[cfg(test)]
 thread_local! {
-    /// A test's Media Folder and where to move it while recovery looks for the next part of a
-    /// take, once: as a drive that goes away for that moment and is back before placement.
-    static AWAY_FOR_NEXT_PART: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+    /// A test's Media Folder, where to move it while recovery looks for the next part of a take,
+    /// and for how long, once: as a drive that goes away for that moment.
+    static AWAY_FOR_NEXT_PART: std::cell::RefCell<Option<(PathBuf, PathBuf, Outage)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether the take whose file before it is `previous` goes on in `part`. In a Media Folder
@@ -454,29 +464,37 @@ thread_local! {
 /// isn't either, or the folder can't be looked in, the folder isn't available, which is an error.
 fn next_part(part: &Path, previous: &Path, managed: bool) -> std::io::Result<bool> {
     #[cfg(test)]
-    if let Some((folder, away)) = AWAY_FOR_NEXT_PART.take() {
+    if let Some((folder, away, outage)) = AWAY_FOR_NEXT_PART.take() {
+        let back = || std::fs::rename(&away, &folder).expect("the test moves its Media Folder back");
         std::fs::rename(&folder, &away).expect("the test moves its Media Folder away");
-        let found = find_next_part(part, previous, managed);
-        std::fs::rename(&away, &folder).expect("the test moves its Media Folder back");
-        return found;
+        return match outage {
+            Outage::Throughout => {
+                let found = find_next_part(part, previous, managed, || {});
+                back();
+                found
+            }
+            Outage::FirstLook => find_next_part(part, previous, managed, back),
+        };
     }
-    find_next_part(part, previous, managed)
+    find_next_part(part, previous, managed, || {})
 }
 
-/// [`next_part`].
-fn find_next_part(part: &Path, previous: &Path, managed: bool) -> std::io::Result<bool> {
+/// [`next_part`]. `between` runs after the first look for `part` (a test brings a folder back).
+fn find_next_part(part: &Path, previous: &Path, managed: bool, between: impl FnOnce()) -> std::io::Result<bool> {
     let found = take_file(part).0.try_exists();
+    between();
     if !managed {
         return Ok(found.unwrap_or(false));
     }
     if found? {
         return Ok(true);
     }
-    if take_file(previous).0.try_exists()? {
-        Ok(false)
-    } else {
-        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "its Media Folder isn't available"))
+    if !take_file(previous).0.try_exists()? {
+        return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "its Media Folder isn't available"));
     }
+    // The folder may have come back between the two looks, so the take ends only if the part is
+    // still not there once `previous` has been seen.
+    take_file(part).0.try_exists()
 }
 
 /// The plan of the recording that never finished in `left`.
@@ -1019,8 +1037,31 @@ mod tests {
     /// that take, which really ends, gives up the plan.
     #[test]
     fn a_media_folder_away_while_looking_for_a_later_part_keeps_the_plan() {
+        let (first, retried, clips, missing, keep_plan) = recover_with_media_folder_away(Outage::Throughout);
+        assert!(keep_plan, "the rest of the take is recovered later");
+        assert!(missing.len() == 1 && missing[0].contains("isn't available"), "{missing:?}");
+        assert_eq!(clips(&first), [(120, 1_200)]);
+        assert_eq!(clips(&retried.unwrap()), [(120, 1_200), (1_320, 400)], "each part once, where it was recorded");
+    }
+
+    /// A Media Folder that is away only for the first look for a take's second part, and back when
+    /// recovery sees the first part, still gives the whole take: the part is looked for again.
+    #[test]
+    fn a_media_folder_back_between_the_looks_for_a_later_part_gives_the_whole_take() {
+        let (first, retried, clips, missing, keep_plan) = recover_with_media_folder_away(Outage::FirstLook);
+        assert!(retried.is_none());
+        assert!(missing.is_empty() && !keep_plan, "{missing:?}");
+        assert_eq!(clips(&first), [(120, 1_200), (1_320, 400)], "each part once, where it was recorded");
+    }
+
+    type Clips = Box<dyn Fn(&Engine) -> Vec<(i64, i64)>>;
+
+    /// Recovers a two-part take in a Media Folder that is away (`outage`) while the second part is
+    /// looked for: the engine recovered into, one recovered into again from the same plan if the
+    /// first kept it (with the files checked), the clips of an engine, and what the first reported.
+    fn recover_with_media_folder_away(outage: Outage) -> (Engine, Option<Engine>, Clips, Vec<String>, bool) {
         use crate::io::Take;
-        let dir = folder("autosave-managed-part-away");
+        let dir = folder(&format!("autosave-managed-part-away-{outage:?}"));
         let _gone = Gone(dir.clone());
         let (media, away, root) = (dir.join("Stage"), dir.join("Unmounted"), dir.join("Autosave"));
         std::fs::create_dir_all(&media).unwrap();
@@ -1043,27 +1084,28 @@ mod tests {
         w.write(e.session_arc(), None, Some(plan));
         drop(w);
         let left = leftovers(&root).remove(0);
-        let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+        let clips: Clips =
+            Box::new(move |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>());
 
         let mut first = engine();
-        AWAY_FOR_NEXT_PART.set(Some((media.clone(), away.clone())));
+        AWAY_FOR_NEXT_PART.set(Some((media.clone(), away.clone(), outage)));
         let recovered = recover_with_status(&mut first, &left);
         AWAY_FOR_NEXT_PART.set(None);
         let (missing, keep_plan) = recovered.unwrap();
-        assert!(keep_plan, "the rest of the take is recovered later");
-        assert!(missing.len() == 1 && missing[0].contains("isn't available"), "{missing:?}");
-        assert_eq!(clips(&first), [(120, 1_200)]);
         assert!(media.is_dir() && !away.exists());
 
-        let mut retried = engine();
-        assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), false), "the take ends after its second part");
-        assert_eq!(clips(&retried), [(120, 1_200), (1_320, 400)], "each part once, where it was recorded");
-        let s = retried.session();
+        let retried = keep_plan.then(|| {
+            let mut retried = engine();
+            assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), false), "the take ends after its second part");
+            retried
+        });
+        let s = retried.as_ref().unwrap_or(&first).session();
         let heard: Vec<f32> = s.sources.iter().flat_map(|src| s.pool.get(src.id).unwrap().buffer.channels[0].clone()).collect();
-        assert_eq!(heard, audio);
+        assert_eq!(heard, audio, "the whole take, once");
         let files: Vec<String> = std::fs::read_dir(&media).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
         let waves: Vec<&String> = files.iter().filter(|f| f.ends_with(".wav")).collect();
         assert!(waves.len() == 2 && waves.iter().all(|f| !f.starts_with('.')), "one published file per part: {files:?}");
+        (first, retried, clips, missing, keep_plan)
     }
 
     /// A take's parts after an empty one, or one that isn't a take, are not recovered: the take

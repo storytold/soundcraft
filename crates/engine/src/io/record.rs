@@ -246,7 +246,9 @@ fn add_recording_in(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf
             });
             let in_place = link.is_some() || !take_file(&path).1;
             let name = take_name(&path);
-            let path = link.as_ref().map_or(path, |l| PathBuf::from(&l.path));
+            // Without a link, the file as it is now: a capture recovery finds already published
+            // is under its published name, not the capture's.
+            let path = link.as_ref().map_or_else(|| take_file(&path).0, |l| PathBuf::from(&l.path));
             let read = if every_file_placed { read_take_file(&path, hz, stream && in_place) } else { measure_take_file(&path, hz) };
             // Where the files after an unreadable one go depends on its length: the take ends there.
             match read {
