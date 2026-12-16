@@ -1435,6 +1435,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{} object track(s)" => "{} 个对象轨道",
         "{} pan {}" => "{} 声像 {}",
         "{} samples" => "{} 个采样",
+        "{} track name" => "{} 轨道名称",
         "{} volume" => "{} 音量",
         "{} · {} Hz · {} ch" => "{} · {} Hz · {} 声道",
         "{} · {} Hz · {} ch · {}" => "{} · {} Hz · {} 声道 · {}",

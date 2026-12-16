@@ -23,6 +23,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         }
         "Video in Separate Window" => "Vídeo em janela separada",
         "{name} clip preview" => "{name}, prévia dos clipes",
+        "{} track name" => "{}, nome da faixa",
         "+ Marker" => "+ Marcador",
         "+ Selection" => "+ Seleção",
         "+" => "+",

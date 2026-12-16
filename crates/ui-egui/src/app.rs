@@ -83,6 +83,7 @@ impl SoundApp {
             preferences: preferences::PreferencesState::default(),
             focus_mix: false,
             video_window: video_window::SeparateState::default(),
+            pending_send_pre_fader: HashMap::new(),
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
             synthetic: Vec::new(),
@@ -251,7 +252,13 @@ impl SoundApp {
                 self.gesture = None;
             }
             // Keep a running automation pass merged until playback stops.
-            if !self.wants_keyboard && self.touched.is_empty() && self.touched_sends.is_empty() {
+            if !self.wants_keyboard
+                && self.touched.is_empty()
+                && self.touched_sends.is_empty()
+                // A gesture in the separate Mix window has a pointer of its own; once that window
+                // is gone, nothing else will end its merge.
+                && !(self.ui.mix_separate && crate::mix_window::gesture_holds_merge(&self.engine))
+            {
                 self.engine.end_merge();
             }
         }
@@ -307,7 +314,16 @@ impl SoundApp {
     /// (shortcuts, clicks on menus and dialogs) stay inside the agent's folders.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         let roots = self.agent_input_roots.clone();
-        soundcraft_engine::file_access::confine(roots.as_ref(), || self.ui_pass(ui));
+        soundcraft_engine::file_access::confine(roots.as_ref(), || {
+            self.ui_pass(ui);
+            // After every insert slot is drawn: the mouse bypass gesture's path and release. A
+            // cancelled synthetic press's events are not read: like `ui_pass`, wait for the next
+            // input hook to cancel it, so its release is not taken for a click.
+            if !self.cancel_synthetic_pointer {
+                let _language = crate::localization::enter(self.ui.language);
+                crate::mix_window::finish_bypass_gesture(self, &ui.ctx().clone());
+            }
+        });
         self.release_agent_input();
     }
 
@@ -418,6 +434,7 @@ impl SoundApp {
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
+        mix_window::announce_send_pre_fader_changes(self, &ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
