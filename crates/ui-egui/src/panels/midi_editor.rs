@@ -4,7 +4,8 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Color32, CursorIcon, Rect, Sense, Shape, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_model::{ClipContent, ClipId, Tool};
+use soundcraft_midi::Note;
+use soundcraft_model::{ClipContent, ClipId, Session, Tool};
 use soundcraft_time::TICKS_PER_QUARTER;
 
 const KEY_W: f32 = 48.0;
@@ -26,11 +27,19 @@ impl MidiEditorState {
     /// any gesture in progress are dropped when the clip changes.
     fn switch_clip(&mut self, id: ClipId) {
         if self.clip != Some(id) {
-            self.selected.clear();
-            self.drag = None;
-            self.band = None;
+            self.clear_note_interaction();
         }
         self.clip = Some(id);
+    }
+
+    fn clear_note_interaction(&mut self) {
+        self.selected.clear();
+        self.drag = None;
+        self.band = None;
+    }
+
+    pub(crate) fn has_note_interaction(&self) -> bool {
+        self.clip.is_some() && (!self.selected.is_empty() || self.drag.is_some() || self.band.is_some())
     }
 }
 
@@ -70,6 +79,55 @@ pub fn target_clip(app: &SoundApp) -> Option<ClipId> {
         .find(|c| c.range().contains(at) || c.range().overlaps(&s.edit.selection))
         .or_else(|| s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id) && t.kind.is_midi()).flat_map(|t| t.clips().iter()).next())
         .map(|c| c.id)
+}
+
+/// The history snapshots own note values but do not carry the editor's selection.
+pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
+    let Some(id) = app.midi.clip else { return };
+    let Some((old, new)) = clip_notes(before, id).zip(clip_notes(app.engine.session(), id)).filter(|_| target_clip(app) == Some(id)) else {
+        app.midi.clear_note_interaction();
+        return;
+    };
+    if old == new {
+        return;
+    }
+    // A gesture started on the old note layout. A selected note can keep its identity only
+    // if its exact value identifies a single note in both snapshots.
+    app.midi.drag = None;
+    app.midi.band = None;
+    if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
+        app.midi.selected.clear();
+        return;
+    }
+    app.midi.selected.retain_mut(|index| {
+        let Some(note) = old.get(*index) else { return false };
+        if unique_note_index(old, note) != Some(*index) {
+            return false;
+        }
+        let Some(current) = unique_note_index(new, note) else { return false };
+        *index = current;
+        true
+    });
+    app.midi.selected.sort_unstable();
+}
+
+fn clip_notes(session: &Session, id: ClipId) -> Option<&[Note]> {
+    let (_, clip) = session.find_clip(id)?;
+    let ClipContent::Midi { sequence } = &clip.content else { return None };
+    Some(&sequence.notes)
+}
+
+fn unique_note_index(notes: &[Note], note: &Note) -> Option<usize> {
+    // Sequences are sorted by start and pitch. Compare the complete notes within that range.
+    let key = note_position(note);
+    let first = notes.partition_point(|n| note_position(n) < key);
+    let mut matches = notes.iter().enumerate().skip(first).take_while(|(_, n)| note_position(n) == key).filter(|(_, n)| *n == note);
+    let (index, _) = matches.next()?;
+    matches.next().is_none().then_some(index)
+}
+
+fn note_position(note: &Note) -> (i64, u8) {
+    (note.start, note.pitch)
 }
 
 fn is_black(p: i32) -> bool {
