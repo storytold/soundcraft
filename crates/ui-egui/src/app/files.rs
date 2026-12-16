@@ -152,10 +152,10 @@ impl SoundApp {
                     );
                     status = format!("{status} {kept}");
                 }
-                // The session file was saved since this autosave, so the recovery has no file of
-                // its own and saving it can't replace that newer work.
+                // The session file may have been saved since this autosave, so the recovery has no
+                // file of its own and saving it can't replace that newer work.
                 if left.origin.is_some() && self.engine.path.is_none() {
-                    let elsewhere = crate::localization::text("Its session was saved since, so save this recovery as a new session.");
+                    let elsewhere = crate::localization::text("Its session file may have changed since, so save this recovery as a new session.");
                     status = format!("{status} {elsewhere}");
                 }
                 self.ui.status = status;

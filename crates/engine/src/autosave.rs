@@ -14,6 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 
 const SESSION: &str = "session.scraft";
 const ORIGIN: &str = "origin";
+/// The length of the session file `ORIGIN` names, as it was when the folder was written.
+const ORIGIN_LEN: &str = "origin-length";
 const LOCK: &str = "lock";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
@@ -263,6 +265,8 @@ impl Autosave {
             }
         }
         self.next = next;
+        let origin_len = origin.and_then(|o| std::fs::metadata(o).ok()).map(|m| m.len().to_string()).unwrap_or_default();
+        write_atomically(&self.dir.join(ORIGIN_LEN), origin_len.as_bytes())?;
         write_atomically(&self.dir.join(ORIGIN), origin.unwrap_or_default().as_bytes())?;
         write_atomically(&self.dir.join(SESSION), text.as_bytes())?;
         for (_, name) in std::mem::replace(&mut self.copies, copies).into_values() {
@@ -370,7 +374,8 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     let unfinished = unfinished_takes(e, left, &s, &mut missing, &mut keep_plan);
     // A session file saved since this autosave (one kept to place a take again) holds newer work:
     // the recovery gets no file, so saving it asks where instead of replacing that work.
-    let origin = left.origin.clone().filter(|o| !saved_since(Path::new(o), left.saved));
+    let origin_len = std::fs::read_to_string(left.dir.join(ORIGIN_LEN)).ok().and_then(|l| l.trim().parse().ok());
+    let origin = left.origin.clone().filter(|o| !saved_since(Path::new(o), left.saved, origin_len));
     if let Some(home) = origin.as_deref().and_then(|o| Path::new(o).parent()) {
         for src in s.sources.iter_mut().filter(|src| !src.unsaved && !crate::io::linked(src)) {
             if let Ok(rel) = Path::new(&src.path).strip_prefix(home) {
@@ -393,9 +398,13 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
     Ok((missing, keep_plan))
 }
 
-/// `file` was modified after `time`.
-fn saved_since(file: &Path, time: SystemTime) -> bool {
-    std::fs::metadata(file).and_then(|m| m.modified()).is_ok_and(|m| m > time)
+/// `file` may hold work newer than an autosave written at `time`, when it was `len` bytes long:
+/// unless it is strictly older than the autosave and still that long. A tie counts as newer, as
+/// coarse filesystem timestamps can give a later save the autosave's own; so does a file whose
+/// time can't be read, so the recovery never takes a file it can't tell is older.
+fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
+    let Ok(meta) = std::fs::metadata(file) else { return true };
+    !meta.modified().is_ok_and(|m| m < time) || len.is_some_and(|l| l != meta.len())
 }
 
 /// The takes of the recording `left` holds the plan of, repaired, minus those already in `s`.
@@ -766,6 +775,35 @@ mod tests {
         recover(&mut again, &left).unwrap();
         assert_eq!(again.path, None);
         assert_eq!(levels(&again), [0.5, -0.25], "with all its audio");
+    }
+
+    /// A save the filesystem stamps with the autosave's own time (coarse timestamps), or one that
+    /// changed the file's length, still counts as saved since: Save asks where.
+    #[test]
+    fn a_recovery_of_a_session_saved_in_the_autosaves_tick_gets_no_file() {
+        let dir = Gone(folder("autosave-saved-same-tick"));
+        let path = dir.0.join("Song/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        record(&mut e, -0.25);
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("Autosave")).remove(0);
+        let set_time = |t: SystemTime| std::fs::File::options().write(true).open(&path).unwrap().set_modified(t).unwrap();
+
+        set_time(left.saved);
+        let mut tie = Engine::default();
+        recover(&mut tie, &left).unwrap();
+        assert_eq!(tie.path, None, "a save in the autosave's own tick");
+
+        std::fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(b" ").unwrap();
+        set_time(left.saved - Duration::from_secs(1));
+        let mut longer = Engine::default();
+        recover(&mut longer, &left).unwrap();
+        assert_eq!(longer.path, None, "a save that changed the file, stamped before the autosave");
     }
 
     #[test]
