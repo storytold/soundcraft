@@ -643,6 +643,36 @@ fn side_creates_each_missing_instance_once() {
 }
 
 #[test]
+fn side_makes_a_reverb_again_for_each_response_it_is_given() {
+    use soundcraft_model::{ChannelFormat, Insert, SourceAudio, SourceId, TrackKind};
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    for id in [SourceId(1), SourceId(2)] {
+        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![1.0; 8]] };
+        s.pool.insert(id, std::sync::Arc::new(SourceAudio::new(audio)));
+    }
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("ir_reverb"));
+    assert!(side.prepare(&s).is_empty(), "without a response the reverb stays with the engine");
+    let respond = |s: &mut soundcraft_model::Session, id| s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = id;
+    respond(&mut s, Some(SourceId(1)));
+    let made = side.prepare(&s);
+    assert_eq!(made.iter().map(|p| (p.track, p.slot, p.id.as_str())).collect::<Vec<_>>(), vec![(t, 0, "ir_reverb")]);
+    assert!(side.prepare(&s).is_empty(), "the same response is not worked out twice");
+    respond(&mut s, Some(SourceId(2)));
+    assert_eq!(side.prepare(&s).len(), 1);
+    // A response whose audio is not there: a reverb with none, which passes the track.
+    respond(&mut s, Some(SourceId(3)));
+    assert_eq!(side.prepare(&s).len(), 1);
+    assert!(side.prepare(&s).is_empty());
+    respond(&mut s, Some(SourceId(2)));
+    assert_eq!(side.prepare(&s).len(), 1, "given a response again, it is made again");
+    respond(&mut s, None);
+    assert!(side.prepare(&s).is_empty());
+    assert!(side.shadow.is_empty(), "cleared, the reverb is the engine's again");
+}
+
+#[test]
 fn replaced_sessions_are_freed_on_the_ui_thread() {
     let shared = Arc::new(Shared {
         position: AtomicI64::new(0),
