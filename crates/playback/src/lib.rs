@@ -555,6 +555,13 @@ impl Player {
         self.side().add_editor((track, slot), editor);
     }
 
+    /// Gives a slot this state reader in place of its instance's own, for tests driving a fake one
+    /// (a plugin that can't give its state now, say). Main thread only.
+    #[doc(hidden)]
+    pub fn set_state_reader(&self, track: TrackId, slot: usize, reader: Box<dyn PluginStateReader>) {
+        self.side().states.insert((track, slot), reader);
+    }
+
     /// Opens the plugin's own editor window. Main thread only.
     pub fn open_editor(&self, track: TrackId, slot: usize) -> Result<(), String> {
         self.side().open_editor((track, slot))
