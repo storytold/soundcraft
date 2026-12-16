@@ -104,3 +104,23 @@ fn a_rename_set_in_the_place_of_another_opens_with_its_own_name() {
     let names = track_names(&h);
     assert!(names.contains(&"Snare 2".to_owned()) && names.contains(&"Kick".to_owned()), "only Snare is renamed: {names:?}");
 }
+
+#[test]
+fn a_rename_opened_right_after_the_session_is_replaced_starts_from_the_new_name() {
+    let mut h = rename_track("Kick");
+    h.event(Event::Text("Typed".into()));
+    h.run_steps(2);
+    let app = h.state_mut();
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    // Replaced and opened again in one go, before the next pass: the new session's Kick has the old one's id.
+    app.run("session.new", json!({"template": "demo"})).unwrap();
+    assert_eq!(app.engine.session().track_by_name("Kick").map(|t| t.id), Some(kick), "the new session reuses the id");
+    app.dialogs.open_rename_track(kick, "Kick");
+    h.run_steps(4);
+    assert!(
+        matches!(&h.state().dialogs.open, Some(Dialog::RenameTrack { id, name }) if *id == kick && name == "Kick"),
+        "the old session's draft is not carried into the new form"
+    );
+    press(&mut h, Key::Enter);
+    assert!(track_names(&h).contains(&"Kick".to_owned()), "OK keeps the new session's name: {:?}", track_names(&h));
+}

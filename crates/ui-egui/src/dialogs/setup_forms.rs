@@ -306,7 +306,7 @@ fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
 }
 
 /// Closes the hosted setup form once the open dialog is no longer a setup form: it closed, or another took its place.
-pub(super) fn close_stale(app: &mut SoundApp) {
+pub(crate) fn close_stale(app: &mut SoundApp) {
     if app.dialogs.open.as_ref().is_some_and(handles) {
         return;
     }
