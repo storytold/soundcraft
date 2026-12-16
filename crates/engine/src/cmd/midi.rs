@@ -110,6 +110,15 @@ pub fn fret_pitch(string: u8, fret: u8) -> Option<u8> {
     (fret <= MAX_FRET).then(|| open + fret)
 }
 
+/// A pitch's name in scientific pitch notation, the one guitarists use: middle C (60) is C4, so a
+/// guitar's open strings read E2 A2 D3 G3 B3 E4. The piano roll keeps the app's own naming, where
+/// middle C is C3 ([`soundcraft_midi::note_name`]).
+pub fn scientific_note_name(pitch: u8) -> String {
+    const CLASSES: [&str; 12] = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"];
+    let class = CLASSES.get(usize::from(pitch % 12)).copied().unwrap_or("?");
+    format!("{class}{}", i32::from(pitch / 12) - 1)
+}
+
 /// The grid step in ticks, from the session's grid value (a sixteenth for a non-musical grid).
 fn grid_ticks(s: &Session) -> i64 {
     match s.edit.grid {
@@ -158,7 +167,7 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let velocity = i64_or(p, "velocity", 100);
     let added = note_add(e, &json!({"clip": id.0, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": velocity}))?;
-    let mut reply = json!({"index": added["index"], "notes": added["notes"], "pitch": pitch, "name": soundcraft_midi::note_name(pitch), "start_ticks": start, "length_ticks": length});
+    let mut reply = json!({"index": added["index"], "notes": added["notes"], "pitch": pitch, "name": scientific_note_name(pitch), "start_ticks": start, "length_ticks": length});
     if at_insertion {
         let s = e.session_mut();
         let next = s.tempo.tick_to_samples(base.saturating_add(start).saturating_add(length), sr);
@@ -331,6 +340,7 @@ mod tests {
         let mut e = Engine::default();
         let clip = guitar_clip(&mut e);
         let open = e.execute("midi.fret_write", &json!({"clip": clip, "string": 2, "fret": 0})).unwrap();
+        assert_eq!(open["name"], "B3", "the reply names the note as guitarists do, middle C being C4");
         let fifth = e.execute("midi.fret_write", &json!({"clip": clip, "string": 2, "fret": 5})).unwrap();
         let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].clone();
         let (a, b) = (&notes[0], &notes[1]);

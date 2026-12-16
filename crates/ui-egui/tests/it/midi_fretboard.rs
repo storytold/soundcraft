@@ -1,6 +1,7 @@
 //! The MIDI Editor's Fretboard view writes the note a fret plays into the clip at the insertion
 //! point. By keyboard, the arrows move egui's focus across strings and frets and Enter writes the
-//! focused fret, which is announced; a click on a fret writes it too.
+//! focused fret, which is announced; a click on a fret writes it too. Notes already in the clip are
+//! marked on the neck, and a narrow panel scrolls the neck to the focused fret.
 use egui::accesskit::{Live, Role};
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{
@@ -14,20 +15,23 @@ use soundcraft_ui_egui::{Services, SoundApp};
 /// The demo with an empty MIDI clip on Keys at the session start, the insertion point at its
 /// start, and the editor on the Fretboard view.
 fn harness() -> (Harness<'static, SoundApp>, u64) {
+    harness_sized(1600.0)
+}
+
+fn harness_sized(width: f32) -> (Harness<'static, SoundApp>, u64) {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.ui.show_midi_editor = true;
     let clip = app.run("midi.new_clip", json!({"track": "Keys", "start": 0, "length": 192_000})).unwrap()["clip"].as_u64().unwrap();
     app.run("edit.select", json!({"clips": [clip]})).unwrap();
     app.run("transport.locate", json!({"at": 0})).unwrap();
     app.run("midi.editor_view", json!({"view": "fretboard"})).unwrap();
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            app.logic(&ui.ctx().clone());
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     (h, clip)
 }
@@ -55,9 +59,9 @@ fn focused_fret(h: &Harness<'_, SoundApp>) -> String {
 
 fn fret_button<'a>(h: &'a Harness<'_, SoundApp>, string: u8, fret: u8) -> egui_kittest::Node<'a> {
     let tag = format!("string {string} ");
-    let at = format!("fret {fret}");
+    let (end, more) = (format!("fret {fret}"), format!("fret {fret},"));
     h.query_all_by_role(Role::Button)
-        .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains(&tag) && l.ends_with(&at)))
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains(&tag) && (l.ends_with(&end) || l.contains(&more))))
         .unwrap_or_else(|| panic!("no button for string {string}, fret {fret}"))
 }
 
@@ -89,4 +93,38 @@ fn a_click_on_a_fret_writes_its_note() {
     fret_button(&h, 6, 3).click();
     h.run_steps(3);
     assert_eq!(pitches(&h, clip), [fret_pitch(6, 3).unwrap()]);
+}
+
+#[test]
+fn written_notes_are_named_on_the_frets_that_play_them() {
+    let (mut h, clip) = harness();
+    assert!(!fret_button(&h, 2, 2).accesskit_node().label().unwrap_or_default().contains("written"));
+    h.state_mut().run("midi.fret_write", json!({"clip": clip, "string": 2, "fret": 2})).unwrap();
+    // A note added some other way shows at the lowest fret that plays it: E3 is string 4, fret 2.
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": fret_pitch(4, 2).unwrap(), "start_ticks": 1920})).unwrap();
+    h.run_steps(3);
+    let label = |h: &Harness<'_, SoundApp>, s, f| fret_button(h, s, f).accesskit_node().label().unwrap_or_default();
+    assert!(label(&h, 4, 2).contains("written"), "{}", label(&h, 4, 2));
+    assert!(!label(&h, 5, 7).contains("written"), "the same pitch elsewhere on the neck isn't marked: {}", label(&h, 5, 7));
+    assert!(!label(&h, 1, 0).contains("written"), "nor is a fret with no note");
+    // Both notes are in the clip, but only the first sits just before the insertion point.
+    let first = label(&h, 2, 2);
+    assert!(first.contains("written") && first.contains("near the insertion point"), "{first}");
+    assert!(!label(&h, 4, 2).contains("near"), "the later note isn't near the insertion point: {}", label(&h, 4, 2));
+    let keyboard = h.query_all_by_role(Role::Label).filter_map(|n| n.accesskit_node().label()).find(|l| l.starts_with("Keyboard"));
+    assert!(keyboard.as_deref().is_some_and(|k| k.contains("written") && k.contains("E3")), "the keyboard names the written notes: {keyboard:?}");
+}
+
+#[test]
+fn a_narrow_panel_scrolls_the_focused_fret_into_view() {
+    let width = 1000.0;
+    let (mut h, _) = harness_sized(width);
+    assert!(fret_button(&h, 1, 24).rect().min.x > width, "the high frets start out of view");
+    fret_button(&h, 1, 0).focus();
+    h.run_steps(2);
+    press(&mut h, Key::End);
+    h.run_steps(4);
+    let r = fret_button(&h, 1, 24).rect();
+    assert!(focused_fret(&h).ends_with("fret 24"), "End goes to the last fret: {}", focused_fret(&h));
+    assert!(r.min.x >= 0.0 && r.max.x <= width, "and the neck scrolls it into view: {r:?}");
 }

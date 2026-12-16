@@ -1,38 +1,53 @@
 //! The MIDI Editor's Fretboard view: a guitar neck in standard tuning, where clicking a string at a
 //! fret (or moving to it with the arrows and pressing Enter) writes that note into the clip at the
 //! insertion point through `midi.fret_write`, and a keyboard under the neck that lights the same
-//! pitch, so a guitarist sees which piano key each fret is.
+//! pitch, so a guitarist sees which piano key each fret is. The notes already in the clip are
+//! marked on the neck and on the keyboard.
+//!
+//! Notes are named the way guitarists name them, in scientific pitch (middle C is C4), here and in
+//! `midi.fret_write`'s reply; the piano roll keeps the app's own naming (middle C is C3).
 //!
 //! Keyboard model: the neck is one stop in the Tab order, the cell under the cursor; the arrow keys
-//! move the cursor across strings and frets (Home and End go to the open string and the last fret
-//! shown) and move egui's focus with it, so screen readers and magnifiers follow. Enter or Space
-//! writes the note, and what was written is announced through the editor's live region.
+//! move the cursor across strings and frets (Home and End go to the open string and the last fret)
+//! and move egui's focus with it, so screen readers and magnifiers follow, and the neck scrolls the
+//! focused fret into view when the panel is too narrow for all of it. Enter or Space writes the
+//! note, and what was written is announced through the editor's live region.
 
 use super::announce;
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
-use egui::{Align2, Id, Key, Modifiers, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
+use egui::{Align2, Id, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::cmd::{STANDARD_TUNING, fret_pitch};
+use soundcraft_engine::cmd::{MAX_FRET, STANDARD_TUNING, fret_pitch, scientific_note_name};
+use soundcraft_midi::Note;
 use soundcraft_model::ClipId;
+use soundcraft_time::TICKS_PER_QUARTER;
+use std::collections::{BTreeMap, HashMap};
 
 /// The width of the column of open-string names left of the neck.
 const LABEL_W: f32 = 44.0;
 /// The space between strings, which is also each fret cell's height (a 24-point target).
 const STRING_GAP: f32 = 24.0;
-/// The highest fret drawn.
-pub(super) const SHOWN_FRETS: u8 = 15;
+/// The highest fret drawn: every fret `midi.fret_write` takes.
+const SHOWN_FRETS: u8 = MAX_FRET;
+/// The narrowest a fret gets (the highest one) before the neck scrolls instead.
+const MIN_FRET_W: f32 = 28.0;
+/// The open strings' column, left of the nut, as a share of the first fret's width.
+const OPEN_SHARE: f32 = 0.8;
 /// The row of fret numbers under the neck.
 const FRET_NUMBERS_H: f32 = 16.0;
+/// Room under the neck for the scroll bar.
+const SCROLL_BAR_H: f32 = 10.0;
 /// The keyboard under the neck.
 const KEYS_H: f32 = 52.0;
 /// The space between the parts of the view.
 const GAP: f32 = 8.0;
-/// The frets marked with an inlay dot; the twelfth gets two.
-const INLAYS: [u8; 6] = [3, 5, 7, 9, 12, 15];
+/// The frets marked with an inlay dot; the twelfth and twenty-fourth get two.
+const INLAYS: [u8; 9] = [3, 5, 7, 9, 12, 15, 17, 19, 21];
+const DOUBLE_INLAYS: [u8; 2] = [12, 24];
 
 /// Where the Fretboard view's cursor is: a string (0 is string 1, the high E) and a fret.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct FretCursor {
     pub string: usize,
     pub fret: u8,
@@ -64,48 +79,128 @@ impl FretCursor {
     }
 }
 
-/// A fret's name, as its tooltip shows and a screen reader reads it: the note, then the string and fret.
-fn fret_name(at: FretCursor) -> String {
-    let open = STANDARD_TUNING.get(at.string).copied().map(soundcraft_midi::note_name).unwrap_or_default();
-    crate::localized_format!(
+/// Where a note of `pitch` shows on the neck: on `string` when the note was written there (and it
+/// can play it), otherwise at the lowest fret that plays it. `None` when no fret plays it.
+fn position_of(pitch: u8, string: Option<usize>) -> Option<FretCursor> {
+    let on = |string: usize| {
+        let open = *STANDARD_TUNING.get(string)?;
+        let fret = pitch.checked_sub(open).filter(|f| *f <= SHOWN_FRETS)?;
+        Some(FretCursor { string, fret })
+    };
+    string.and_then(on).or_else(|| (0..STANDARD_TUNING.len()).filter_map(on).min_by_key(|at| at.fret))
+}
+
+/// How a written note shows: near the insertion point (sounding there, or started within the bar
+/// before it) or elsewhere in the clip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Written {
+    Elsewhere,
+    Near,
+}
+
+/// Whether `n` is near the insertion point `at` (in the clip's ticks).
+fn near(n: &Note, at: i64) -> bool {
+    let end = n.start.saturating_add(n.length);
+    (n.start <= at && at < end) || (n.start < at && n.start >= at.saturating_sub(TICKS_PER_QUARTER * 4))
+}
+
+/// The clip's notes as the neck and keyboard show them: each fret with a written note, and each
+/// pitch, with whether any of their notes is near the insertion point.
+struct Marks {
+    frets: BTreeMap<FretCursor, Written>,
+    pitches: BTreeMap<u8, Written>,
+}
+
+fn marks(notes: &[Note], at: i64, clip: ClipId, fingering: &HashMap<(u64, i64, u8), usize>) -> Marks {
+    let mut m = Marks { frets: BTreeMap::new(), pitches: BTreeMap::new() };
+    for n in notes {
+        let w = if near(n, at) { Written::Near } else { Written::Elsewhere };
+        let e = m.pitches.entry(n.pitch).or_insert(w);
+        *e = (*e).max(w);
+        if let Some(pos) = position_of(n.pitch, fingering.get(&(clip.0, n.start, n.pitch)).copied()) {
+            let e = m.frets.entry(pos).or_insert(w);
+            *e = (*e).max(w);
+        }
+    }
+    m
+}
+
+/// A fret's name, as its tooltip shows and a screen reader reads it: the note, then the string and
+/// fret, and whether a note is written there.
+fn fret_name(at: FretCursor, written: Option<Written>) -> String {
+    let open = STANDARD_TUNING.get(at.string).copied().map(scientific_note_name).unwrap_or_default();
+    let name = crate::localized_format!(
         "{note} · string {string} ({open}), fret {fret}",
-        note = soundcraft_midi::note_name(at.pitch()),
+        note = scientific_note_name(at.pitch()),
         string = at.string_number(),
         open = open,
         fret = at.fret
-    )
+    );
+    match written {
+        None => name,
+        Some(Written::Elsewhere) => crate::localized_format!("{fret}, written", fret = name),
+        Some(Written::Near) => crate::localized_format!("{fret}, written near the insertion point", fret = name),
+    }
 }
 
-fn cell_id(ui: &Ui, at: FretCursor) -> Id {
-    ui.scope_id().with(("midi_fret", at.string, at.fret))
+fn cell_id(base: Id, at: FretCursor) -> Id {
+    base.with((at.string, at.fret))
 }
 
-/// The neck's geometry inside `body`.
+/// The neck's geometry. Frets narrow towards the body as on a guitar, more gently, so the highest
+/// stays a usable target; when even that doesn't fit, the neck is wider than the panel and scrolls.
 struct Neck {
+    /// The whole neck, open column included, in the scrolled content's coordinates.
     rect: Rect,
-    column: f32,
+    /// The left edge of each column: `edges[0]` is the open strings', `edges[f]` the fret wire
+    /// before fret `f`, and the last one the neck's end.
+    edges: Vec<f32>,
+}
+
+/// Fret `fret`'s width as a share of the first fret's.
+fn fret_share(fret: u8) -> f32 {
+    2f32.powf(-f32::from(fret.saturating_sub(1)) / 24.0)
 }
 
 impl Neck {
-    fn new(body: Rect) -> Self {
-        let rect = Rect::from_min_size(
-            pos2(body.min.x + LABEL_W, body.min.y + GAP),
-            vec2((body.width() - LABEL_W - 2.0 * GAP).max(1.0), STRING_GAP * STRING_COUNT),
-        );
-        Neck { rect, column: rect.width() / f32::from(SHOWN_FRETS + 1) }
+    /// The width the neck wants to fill `available` points, at least wide enough for its highest
+    /// fret to keep [`MIN_FRET_W`].
+    fn width_for(available: f32) -> f32 {
+        let shares = OPEN_SHARE + (1..=SHOWN_FRETS).map(fret_share).sum::<f32>();
+        available.max(MIN_FRET_W / fret_share(SHOWN_FRETS) * shares)
+    }
+
+    fn new(min: Pos2, width: f32) -> Self {
+        let shares = OPEN_SHARE + (1..=SHOWN_FRETS).map(fret_share).sum::<f32>();
+        let first = width / shares;
+        let mut edges = Vec::with_capacity(usize::from(SHOWN_FRETS) + 2);
+        let mut x = min.x;
+        edges.push(x);
+        x += first * OPEN_SHARE;
+        for fret in 1..=SHOWN_FRETS {
+            edges.push(x);
+            x += first * fret_share(fret);
+        }
+        edges.push(x);
+        Neck { rect: Rect::from_min_size(min, vec2(width, STRING_GAP * STRING_COUNT)), edges }
     }
 
     fn string_y(&self, string: usize) -> f32 {
         self.rect.min.y + (string as f32 + 0.5) * STRING_GAP
     }
 
-    /// The left edge of fret `fret`'s column; column 0, left of the nut, holds the open strings.
-    fn column_x(&self, fret: u8) -> f32 {
-        self.rect.min.x + f32::from(fret) * self.column
+    fn column(&self, fret: u8) -> (f32, f32) {
+        let i = usize::from(fret);
+        (self.edges.get(i).copied().unwrap_or(self.rect.min.x), self.edges.get(i + 1).copied().unwrap_or(self.rect.max.x))
     }
 
     fn cell(&self, at: FretCursor) -> Rect {
-        Rect::from_min_size(pos2(self.column_x(at.fret), self.string_y(at.string) - STRING_GAP / 2.0), vec2(self.column, STRING_GAP))
+        let (l, r) = self.column(at.fret);
+        Rect::from_min_max(pos2(l, self.string_y(at.string) - STRING_GAP / 2.0), pos2(r, self.string_y(at.string) + STRING_GAP / 2.0))
+    }
+
+    fn centre(&self, at: FretCursor) -> Pos2 {
+        self.cell(at).center()
     }
 }
 
@@ -113,52 +208,74 @@ impl Neck {
 const STRING_COUNT: f32 = STANDARD_TUNING.len() as f32;
 
 /// Draw the Fretboard view in `body` and write a fret into `cid` when one is clicked or chosen by keyboard.
-pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId) {
-    let neck = Neck::new(body);
-    keyboard(app, ui);
-    draw_neck(ui, &neck);
+pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, notes: &[Note], at: i64) {
+    let t = Tokens::current();
+    let base = ui.scope_id().with("midi_fretboard");
+    keyboard(app, ui, base);
+    let marks = marks(notes, at, cid, &app.midi.fingering);
     let cursor = app.midi.fret;
+    let view = Rect::from_min_size(
+        pos2(body.min.x + LABEL_W, body.min.y + GAP),
+        vec2((body.width() - LABEL_W - 2.0 * GAP).max(1.0), STRING_GAP * STRING_COUNT + FRET_NUMBERS_H + SCROLL_BAR_H),
+    );
+    // The open strings' names stay put while the neck scrolls.
+    for (string, open) in STANDARD_TUNING.iter().enumerate() {
+        let y = view.min.y + (string as f32 + 0.5) * STRING_GAP;
+        ui.painter().text(pos2(view.min.x - 8.0, y), Align2::RIGHT_CENTER, scientific_note_name(*open), bold(11.0), t.text);
+    }
     let mut hovered = None;
     let mut chosen = None;
-    for string in 0..STANDARD_TUNING.len() {
-        for fret in 0..=SHOWN_FRETS {
-            let at = FretCursor { string, fret };
-            // Only the cursor's cell is in the Tab order; the arrows reach the others.
-            let sense = if at == cursor { Sense::click() } else { Sense::CLICK };
-            let id = cell_id(ui, at);
-            let name = fret_name(at);
-            let resp = ui.interact(neck.cell(at), id, sense);
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-            if resp.has_focus() {
-                // The arrows move the cursor here, not egui's focus between widgets.
-                let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
-                ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
-            }
-            if resp.hovered() {
-                hovered = Some(at);
-            }
-            if resp.on_hover_text(name).clicked() {
-                chosen = Some(at);
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view).layout(egui::Layout::left_to_right(egui::Align::Min)));
+    egui::ScrollArea::horizontal().id_salt(base.with("scroll")).auto_shrink([false, true]).show(&mut child, |ui| {
+        let width = Neck::width_for(view.width());
+        let (content, _) = ui.allocate_exact_size(vec2(width, STRING_GAP * STRING_COUNT + FRET_NUMBERS_H), Sense::hover());
+        let neck = Neck::new(content.min, width);
+        draw_neck(ui.painter(), &neck);
+        for (pos, written) in &marks.frets {
+            draw_written(ui.painter(), &neck, *pos, *written);
+        }
+        for string in 0..STANDARD_TUNING.len() {
+            for fret in 0..=SHOWN_FRETS {
+                let at = FretCursor { string, fret };
+                // Only the cursor's cell is in the Tab order; the arrows reach the others.
+                let sense = if at == cursor { Sense::click() } else { Sense::CLICK };
+                let id = cell_id(base, at);
+                let name = fret_name(at, marks.frets.get(&at).copied());
+                let resp = ui.interact(neck.cell(at), id, sense);
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
+                if resp.has_focus() {
+                    // The arrows move the cursor here, not egui's focus between widgets.
+                    let filter = egui::EventFilter { horizontal_arrows: true, vertical_arrows: true, ..Default::default() };
+                    ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+                }
+                if resp.gained_focus() {
+                    resp.scroll_to_me(None);
+                }
+                if resp.hovered() {
+                    hovered = Some(at);
+                }
+                if resp.on_hover_text(name).clicked() {
+                    chosen = Some(at);
+                }
             }
         }
-    }
-    draw_markers(ui, &neck, cursor, hovered);
+        draw_pointer_marks(ui, &neck, cursor, hovered, ui.memory(|m| m.has_focus(cell_id(base, cursor))));
+    });
     let shown = hovered.unwrap_or(cursor);
-    let keys_top = neck.rect.max.y + FRET_NUMBERS_H + GAP;
-    let keys = Rect::from_min_size(pos2(neck.rect.min.x, keys_top), vec2(neck.rect.width(), KEYS_H));
-    draw_keyboard(ui, keys, shown.pitch());
-    status_line(app, ui, pos2(neck.rect.min.x, keys.max.y + GAP), shown);
+    let keys = Rect::from_min_size(pos2(view.min.x, view.max.y + GAP), vec2(view.width(), KEYS_H));
+    draw_keyboard(ui, keys, shown.pitch(), &marks.pitches);
+    status_line(app, ui, pos2(view.min.x, keys.max.y + GAP), shown, marks.frets.get(&shown).copied());
     if let Some(at) = chosen {
         app.midi.fret = at;
-        ui.memory_mut(|m| m.request_focus(cell_id(ui, at)));
+        ui.memory_mut(|m| m.request_focus(cell_id(base, at)));
         write(app, cid, at);
     }
 }
 
 /// Arrow keys, Home and End on the focused cursor cell move the cursor and the focus with it.
-fn keyboard(app: &mut SoundApp, ui: &mut Ui) {
+fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
     let cursor = app.midi.fret;
-    if !ui.memory(|m| m.has_focus(cell_id(ui, cursor))) {
+    if !ui.memory(|m| m.has_focus(cell_id(base, cursor))) {
         return;
     }
     let keys = [Key::ArrowUp, Key::ArrowDown, Key::ArrowLeft, Key::ArrowRight, Key::Home, Key::End];
@@ -167,71 +284,114 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui) {
         && next != cursor
     {
         app.midi.fret = next;
-        ui.memory_mut(|m| m.request_focus(cell_id(ui, next)));
+        ui.memory_mut(|m| m.request_focus(cell_id(base, next)));
     }
 }
 
-/// Write the note `at` plays into `cid` at the insertion point, and say what happened.
+/// Write the note `at` plays into `cid` at the insertion point, remember the string it was written
+/// on so the neck marks it there, and say what happened.
+///
+/// The note is not heard: there is no way yet to send a single note to a track's instrument from
+/// the editor (the piano roll can't audition either).
 fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) {
     let words = match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
-        Ok(_) => crate::localized_format!("Wrote {fret}", fret = fret_name(at)),
+        Ok(v) => {
+            if let Some(start) = v["start_ticks"].as_i64() {
+                app.midi.fingering.insert((cid.0, start, at.pitch()), at.string);
+            }
+            crate::localized_format!("Wrote {fret}", fret = fret_name(at, None))
+        }
         Err(e) => e,
     };
     announce(app, words);
 }
 
-/// The board, nut, fret wires, inlays, strings, open-string names and fret numbers.
-fn draw_neck(ui: &Ui, neck: &Neck) {
+/// The wood, nut, fret wires, inlays, strings and fret numbers.
+fn draw_neck(p: &Painter, neck: &Neck) {
     let t = Tokens::current();
-    let p = ui.painter();
-    let nut = neck.column_x(1);
+    let (nut, _) = neck.column(1);
     let board = Rect::from_min_max(pos2(nut, neck.rect.min.y), neck.rect.max);
-    p.rect(board, 2.0, t.toolbar_group, Stroke::new(1.0, t.border_light), StrokeKind::Inside);
-    for fret in 2..=SHOWN_FRETS + 1 {
-        let x = neck.column_x(fret);
-        p.line_segment([pos2(x, board.min.y), pos2(x, board.max.y)], Stroke::new(1.5, t.ruler_tick));
-    }
-    p.line_segment([pos2(nut, board.min.y), pos2(nut, board.max.y)], Stroke::new(4.0, t.text));
+    p.rect_filled(board, 2.0, t.fretboard);
     let mid = neck.rect.center().y;
-    for fret in INLAYS {
-        let x = neck.column_x(fret) + neck.column / 2.0;
-        let dots: &[f32] = if fret == 12 { &[mid - STRING_GAP, mid + STRING_GAP] } else { &[mid] };
+    for fret in INLAYS.iter().chain(DOUBLE_INLAYS.iter()).copied().filter(|f| *f <= SHOWN_FRETS) {
+        let (l, r) = neck.column(fret);
+        let x = (l + r) / 2.0;
+        let dots: &[f32] = if DOUBLE_INLAYS.contains(&fret) { &[mid - STRING_GAP, mid + STRING_GAP] } else { &[mid] };
         for y in dots {
-            p.circle_filled(pos2(x, *y), 4.0, t.border_light);
+            p.circle_filled(pos2(x, *y), 4.5, t.fret_inlay);
         }
     }
-    for (string, open) in STANDARD_TUNING.iter().enumerate() {
+    // Fret wires: a bright crown with a darker edge on the body side, so they read as metal.
+    for fret in 2..=SHOWN_FRETS + 1 {
+        let x = neck.edges.get(usize::from(fret)).copied().unwrap_or(neck.rect.max.x);
+        p.line_segment([pos2(x + 1.5, board.min.y), pos2(x + 1.5, board.max.y)], Stroke::new(1.0, t.fret_note.gamma_multiply(0.6)));
+        p.line_segment([pos2(x, board.min.y), pos2(x, board.max.y)], Stroke::new(2.5, t.fret_wire));
+    }
+    // The nut, in bone.
+    p.rect_filled(Rect::from_min_max(pos2(nut - 3.0, board.min.y), pos2(nut + 2.0, board.max.y)), 1.0, t.fret_inlay);
+    for string in 0..STANDARD_TUNING.len() {
         let y = neck.string_y(string);
-        // Lower strings are drawn thicker, as they are on a guitar.
-        let width = 1.0 + string as f32 * 0.3;
-        p.line_segment([pos2(neck.rect.min.x, y), pos2(neck.rect.max.x, y)], Stroke::new(width, t.text_dim));
-        p.text(pos2(neck.rect.min.x - 8.0, y), Align2::RIGHT_CENTER, soundcraft_midi::note_name(*open), bold(11.0), t.text);
+        // From the thin high E (string 1) to the thick low E (string 6), as on a guitar.
+        let width = 1.0 + string as f32 * 0.45;
+        // Left of the nut the strings lie on the panel, so they take the panel's text colour there.
+        p.line_segment([pos2(neck.rect.min.x, y), pos2(nut, y)], Stroke::new(width, t.text_dim));
+        p.line_segment([pos2(nut, y), pos2(neck.rect.max.x, y)], Stroke::new(width, t.fret_string));
     }
     for fret in 0..=SHOWN_FRETS {
-        let x = neck.column_x(fret) + neck.column / 2.0;
-        p.text(pos2(x, neck.rect.max.y + FRET_NUMBERS_H / 2.0), Align2::CENTER_CENTER, fret.to_string(), regular(10.0), t.text_dim);
+        let (l, r) = neck.column(fret);
+        p.text(pos2((l + r) / 2.0, neck.rect.max.y + FRET_NUMBERS_H / 2.0), Align2::CENTER_CENTER, fret.to_string(), regular(10.0), t.text_dim);
     }
 }
 
-/// The cursor as a filled dot with its note, the hovered fret as a ring, and the focus ring.
-fn draw_markers(ui: &Ui, neck: &Neck, cursor: FretCursor, hovered: Option<FretCursor>) {
+/// A two-tone ring around a marker, so it stands out on the wood in either theme.
+fn ringed(p: &Painter, shape: Rect, round: f32) {
+    let t = Tokens::current();
+    p.rect_stroke(shape, round, Stroke::new(1.5, t.fret_note), StrokeKind::Outside);
+    p.rect_stroke(shape.expand(1.5), round + 1.5, Stroke::new(1.5, t.fret_string), StrokeKind::Outside);
+}
+
+/// A note written in the clip: a square (the cursor and hover marks are round), filled and named
+/// when it is near the insertion point, an outline elsewhere.
+fn draw_written(p: &Painter, neck: &Neck, at: FretCursor, written: Written) {
+    let t = Tokens::current();
+    let side = STRING_GAP - 6.0;
+    let r = Rect::from_center_size(neck.centre(at), vec2(side, side));
+    match written {
+        Written::Near => {
+            p.rect_filled(r, 3.0, t.fret_note);
+            ringed(p, r, 3.0);
+            p.text(r.center(), Align2::CENTER_CENTER, scientific_note_name(at.pitch()), bold(8.5), t.fret_note_text);
+        }
+        Written::Elsewhere => {
+            p.rect_stroke(r, 3.0, Stroke::new(3.0, t.fret_note), StrokeKind::Inside);
+            p.rect_stroke(r.shrink(3.0), 1.5, Stroke::new(1.5, t.fret_string), StrokeKind::Inside);
+            p.rect_stroke(r, 3.0, Stroke::new(1.5, t.fret_string), StrokeKind::Outside);
+        }
+    }
+}
+
+/// The cursor as a filled dot with its note, the hovered fret as a ring with its note, and the
+/// focus ring.
+fn draw_pointer_marks(ui: &Ui, neck: &Neck, cursor: FretCursor, hovered: Option<FretCursor>, focused: bool) {
     let t = Tokens::current();
     let p = ui.painter();
-    let radius = STRING_GAP / 2.0 - 2.0;
-    let centre = |at: FretCursor| pos2(neck.column_x(at.fret) + neck.column / 2.0, neck.string_y(at.string));
+    let radius = STRING_GAP / 2.0 - 4.0;
     if let Some(at) = hovered.filter(|h| *h != cursor) {
-        p.circle(centre(at), radius, t.panel_bg, Stroke::new(1.5, t.text));
-        p.text(centre(at), Align2::CENTER_CENTER, soundcraft_midi::note_name(at.pitch()), regular(9.0), t.text);
+        let c = neck.centre(at);
+        p.circle_stroke(c, radius, Stroke::new(2.0, t.fret_cursor));
+        p.circle_stroke(c, radius + 2.0, Stroke::new(1.5, t.fret_note));
     }
-    p.circle(centre(cursor), radius, t.mode_on, Stroke::new(1.0, t.border));
-    p.text(centre(cursor), Align2::CENTER_CENTER, soundcraft_midi::note_name(cursor.pitch()), bold(9.0), t.mode_on_text);
-    if ui.memory(|m| m.has_focus(cell_id(ui, cursor))) {
+    let c = neck.centre(cursor);
+    p.circle_filled(c, radius, t.fret_cursor);
+    p.circle_stroke(c, radius, Stroke::new(1.5, t.fret_note));
+    p.text(c, Align2::CENTER_CENTER, scientific_note_name(cursor.pitch()), bold(8.5), t.fret_cursor_text);
+    if focused {
         crate::widgets::focus_ring(p, neck.cell(cursor));
     }
 }
 
 /// The pitches the keyboard shows: whole octaves from the C at or below the lowest open string to
-/// the B at or above the highest shown fret.
+/// the B at or above the highest fret.
 fn keyboard_range() -> (u8, u8) {
     let lowest = STANDARD_TUNING.iter().copied().min().unwrap_or(40);
     let highest = STANDARD_TUNING.iter().copied().max().unwrap_or(64).saturating_add(SHOWN_FRETS).min(127);
@@ -242,24 +402,41 @@ fn is_black(pitch: u8) -> bool {
     matches!(pitch % 12, 1 | 3 | 6 | 8 | 10)
 }
 
-/// The keyboard under the neck, with `lit` marked and named. Every C is named too, so the octaves
-/// can be counted. The strip is published as one label naming the lit key.
-fn draw_keyboard(ui: &mut Ui, keys: Rect, lit: u8) {
+/// The keyboard under the neck: `lit` filled and named, every C named so the octaves can be
+/// counted, and a square on each key with a written note (filled when it is near the insertion
+/// point), as on the neck. The strip is published as one label naming the lit key and the written ones.
+fn draw_keyboard(ui: &mut Ui, keys: Rect, lit: u8, written: &BTreeMap<u8, Written>) {
     let t = Tokens::current();
     let (lo, hi) = keyboard_range();
     let whites = (lo..=hi).filter(|p| !is_black(*p)).count().max(1);
     let w = keys.width() / whites as f32;
     let p = ui.painter();
+    let mark = |r: Rect, pitch: u8, on_black: bool| {
+        let Some(state) = written.get(&pitch) else { return };
+        let side = (w * 0.45).min(10.0);
+        let at = pos2(r.center().x, if on_black { r.max.y - side } else { r.max.y - 22.0 });
+        let sq = Rect::from_center_size(at, vec2(side, side));
+        let colour = if on_black { t.fret_inlay } else { t.fret_note };
+        match state {
+            Written::Near => p.rect_filled(sq, 2.0, colour),
+            Written::Elsewhere => p.rect_stroke(sq.shrink(1.0), 1.0, Stroke::new(1.5, colour), StrokeKind::Inside),
+        };
+    };
     let mut x = keys.min.x;
     let mut white_left = Vec::with_capacity(whites);
     for pitch in (lo..=hi).filter(|p| !is_black(*p)) {
         let r = Rect::from_min_size(pos2(x, keys.min.y), vec2(w - 1.0, keys.height()));
         let on = pitch == lit;
-        p.rect(r, 2.0, if on { t.mode_on } else { t.name_field }, Stroke::new(1.0, t.border), StrokeKind::Inside);
-        if on || pitch % 12 == 0 {
-            let colour = if on { t.mode_on_text } else { t.text_dark };
-            p.text(pos2(r.center().x, r.max.y - 8.0), Align2::CENTER_CENTER, soundcraft_midi::note_name(pitch), regular(9.0), colour);
+        p.rect(r, 2.0, if on { t.fret_cursor } else { t.name_field }, Stroke::new(1.0, t.border), StrokeKind::Inside);
+        if on {
+            // A ring as well as the colour, so the lit key is not told by colour alone.
+            p.rect_stroke(r.shrink(2.0), 1.0, Stroke::new(1.5, t.fret_cursor_text), StrokeKind::Inside);
         }
+        if on || pitch % 12 == 0 {
+            let colour = if on { t.fret_cursor_text } else { t.text_dark };
+            p.text(pos2(r.center().x, r.max.y - 8.0), Align2::CENTER_CENTER, scientific_note_name(pitch), regular(9.0), colour);
+        }
+        mark(r, pitch, false);
         white_left.push((pitch, x));
         x += w;
     }
@@ -268,25 +445,34 @@ fn draw_keyboard(ui: &mut Ui, keys: Rect, lit: u8) {
         let Some((_, left)) = white_left.iter().find(|(white, _)| *white == pitch + 1) else { continue };
         let r = Rect::from_min_size(pos2(left - w * 0.3, keys.min.y), vec2(w * 0.6, keys.height() * 0.6));
         let on = pitch == lit;
-        p.rect(r, 2.0, if on { t.mode_on } else { t.text_dark }, Stroke::new(1.0, t.border), StrokeKind::Inside);
+        p.rect(r, 2.0, if on { t.fret_cursor } else { t.text_dark }, Stroke::new(1.0, t.border), StrokeKind::Inside);
         if on {
-            // A ring as well as the colour, so the lit black key is not told by colour alone.
-            p.rect_stroke(r.shrink(2.0), 1.0, Stroke::new(1.5, t.mode_on_text), StrokeKind::Inside);
+            p.rect_stroke(r.shrink(2.0), 1.0, Stroke::new(1.5, t.fret_cursor_text), StrokeKind::Inside);
         }
+        mark(r, pitch, !on);
     }
-    let name = crate::localized_format!("Keyboard: {note}", note = soundcraft_midi::note_name(lit));
-    let resp = ui.interact(keys, ui.scope_id().with("midi_fret_keyboard"), Sense::hover());
-    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &name));
+    let names: Vec<String> = written.keys().map(|p| scientific_note_name(*p)).collect();
+    let name = if names.is_empty() {
+        crate::localized_format!("Keyboard: {note}", note = scientific_note_name(lit))
+    } else {
+        crate::localized_format!("Keyboard: {note}; written: {notes}", note = scientific_note_name(lit), notes = names.join(", "))
+    };
+    let id = ui.scope_id().with("midi_fret_keyboard");
+    ui.interact(keys, id, Sense::hover());
+    ui.ctx().accesskit_node_builder(id, |node| {
+        node.set_role(egui::accesskit::Role::Label);
+        node.set_label(name.as_str());
+    });
 }
 
 /// The line under the keyboard: the fret shown, where it writes, and the keys.
-fn status_line(app: &SoundApp, ui: &Ui, at: egui::Pos2, shown: FretCursor) {
+fn status_line(app: &SoundApp, ui: &Ui, at: Pos2, shown: FretCursor, written: Option<Written>) {
     let t = Tokens::current();
     let s = app.engine.session();
     let bb = s.tempo.bar_beat_at(s.edit.selection.start, s.sample_rate);
     let words = crate::localized_format!(
         "{fret} · writes at {bar}|{beat}|{tick} · arrows: move · Enter: write",
-        fret = fret_name(shown),
+        fret = fret_name(shown, written),
         bar = bb.bar,
         beat = bb.beat,
         tick = format!("{:03}", bb.tick)
@@ -308,5 +494,26 @@ mod tests {
             }
         }
         assert_eq!((lo % 12, hi % 12), (0, 11), "whole octaves, from C to B");
+    }
+
+    #[test]
+    fn a_narrow_panel_scrolls_rather_than_squeezing_the_high_frets() {
+        let wide = Neck::new(Pos2::ZERO, Neck::width_for(4000.0));
+        let narrow = Neck::new(Pos2::ZERO, Neck::width_for(300.0));
+        assert!(narrow.rect.width() > 300.0, "the neck outgrows a narrow panel");
+        let (l, r) = narrow.column(SHOWN_FRETS);
+        assert!(r - l >= MIN_FRET_W - 0.01, "the highest fret keeps a usable width: {}", r - l);
+        let (l1, r1) = wide.column(1);
+        let (l2, r2) = wide.column(SHOWN_FRETS);
+        assert!(r1 - l1 > r2 - l2, "frets narrow towards the body");
+    }
+
+    #[test]
+    fn a_note_shows_where_it_was_written_or_else_at_its_lowest_fret() {
+        let e3 = FretCursor { string: 3, fret: 2 }.pitch();
+        assert_eq!(position_of(e3, Some(4)), Some(FretCursor { string: 4, fret: 7 }), "the string it was written on");
+        assert_eq!(position_of(e3, None), Some(FretCursor { string: 3, fret: 2 }), "the lowest fret that plays it");
+        assert_eq!(position_of(e3, Some(0)), Some(FretCursor { string: 3, fret: 2 }), "a string that can't play it is ignored");
+        assert_eq!(position_of(20, None), None, "below the low E there is no fret");
     }
 }

@@ -28,6 +28,9 @@ pub struct MidiEditorState {
     pub announcement: Option<(u64, String)>,
     /// Where the Fretboard view's cursor is.
     pub(crate) fret: fretboard::FretCursor,
+    /// The string each note written from the Fretboard view went on, by clip, start tick and
+    /// pitch, so the neck marks it there rather than at the lowest fret that plays it.
+    pub(crate) fingering: std::collections::HashMap<(u64, i64, u8), usize>,
 }
 
 impl MidiEditorState {
@@ -291,7 +294,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
             t.text_dim,
         );
         midi_toolbar(app, ui, header, cid, grid_ticks);
-        fretboard::show(app, ui, Rect::from_min_max(pos2(full.min.x, header.max.y), full.max), cid);
+        let at = {
+            let s = app.engine.session();
+            s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate) - s.tempo.samples_to_ticks(clip.start, s.sample_rate)
+        };
+        fretboard::show(app, ui, Rect::from_min_max(pos2(full.min.x, header.max.y), full.max), cid, &sequence.notes, at);
         return;
     }
     ui.painter().text(
