@@ -358,7 +358,7 @@ const SWITCH_BUTTON: egui::Vec2 = vec2(22.0, 18.0);
 fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
     match view {
         MidiEditorView::PianoRoll => ("piano_keys", crate::localization::text("Piano roll")),
-        MidiEditorView::StepGrid => ("drum", crate::localization::text("Step grid (not available yet)")),
+        MidiEditorView::StepGrid => ("drum", crate::localization::text("Step Sequencer (not available yet)")),
         MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard (not available yet)")),
     }
 }
