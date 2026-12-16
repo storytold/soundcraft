@@ -20,6 +20,7 @@ mod rhythm;
 mod stems;
 mod studio;
 mod tools;
+mod tune;
 mod unmix;
 mod voice;
 mod word_cuts;

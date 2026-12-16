@@ -64,5 +64,12 @@ class AudioTests(unittest.TestCase):
             assert m["order"].startswith("1 ") and m["order"].endswith(" 4")
 
 
+    def test_pitch(self):
+        x = np.sin(np.arange(SR)*2*np.pi*220/SR)[None]*.3
+        y,m = render("tune", x, offsets={"0": 12}, correction=0)
+        assert len(m["notes"]) and x.shape == y.shape
+        assert abs(np.argmax(abs(np.fft.rfft(y[0])))-440)<4
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -31,3 +31,7 @@ Install openai-whisper==20250625 with the same interpreter. Put [Whisper tiny](h
 ## Music arranger
 
 Tool arrange uses the detected beat grid, defaulting to groups of four if meter is uncertain. The automatic path preserves the first and last bars, estimates repeated high-energy sections and minimizes jumps in pitch class, tempo and energy. These section labels are hints. Set seconds, choose variant 0 to 9, optionally protect vocals using the model, preview and adjust bar numbers. Time stretching fits the final duration. Manual order overrides automatic choices.
+
+## Pitch graph
+
+Install pyworld==0.3.5 in the same environment. Select 0.1 to 45 seconds of monophonic audio. Detect notes, adjust the root and scale and re-detect to see new targets. Drag notes vertically or use numbered semitone offsets. Preview renders WORLD synthesis with adjustable vibrato, formant shift and dry blend. Stereo uses one shared pitch estimate.

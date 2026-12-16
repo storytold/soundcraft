@@ -54,6 +54,7 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
         Some("studio_voice") => include_str!("studio_voice.py"),
         Some("word_cuts") => include_str!("word_cuts.py"),
         Some("arrange") => concat!(include_str!("studio_voice.py"), "\n", include_str!("arrange.py")),
+        Some("tune") => include_str!("tune.py"),
         _ => return Err(bad(EDIT, "Unknown audio tool")),
     };
     if p["tool"] == "arrange" {
