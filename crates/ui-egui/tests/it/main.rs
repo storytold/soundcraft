@@ -39,6 +39,7 @@ mod midi_front_visibility;
 mod midi_inputs;
 mod midi_panel;
 mod midi_quantize;
+mod midi_view_switch;
 mod mix_comments;
 mod mix_folders;
 mod mix_narrow_headers;
