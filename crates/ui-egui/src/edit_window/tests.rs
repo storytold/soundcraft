@@ -3173,9 +3173,15 @@ fn the_folder_icon_outline_and_focus_rings_read_on_any_track_colour_in_both_them
         let colours =
             [[255, 255, 255], [255, 255, 0], [0, 0, 255], [255, 0, 0], [0, 255, 0], [64, 132, 196]].map(|[r, g, b]| Color32::from_rgb(r, g, b));
         for bg in greys.chain(colours).chain([t.panel_bg2, t.header_selected, t.accent]) {
-            for (what, ink) in [("outline", super::header::outline_on(bg, &t)), ("focus ring", super::header::focus_ring_on(bg, &t))] {
-                let ratio = super::header::contrast(ink, bg);
-                assert!(ratio >= 3.0, "{name}: the {what} {ink:?} is only {ratio:.2}:1 on {bg:?}");
+            let outline = super::header::outline_on(bg, &t);
+            let ratio = super::header::contrast(outline, bg);
+            assert!(ratio >= 3.0, "{name}: the outline {outline:?} is only {ratio:.2}:1 on {bg:?}");
+            // A folder button's ring crosses the header and the lighter tab painted on it.
+            let tab = crate::widgets::shade(bg, super::tracks::FOLDER_TAB_LIGHTEN);
+            let ring = super::header::focus_ring_on(&[bg, tab], &t);
+            for under in [bg, tab] {
+                let ratio = super::header::contrast(ring, under);
+                assert!(ratio >= 3.0, "{name}: the focus ring {ring:?} is only {ratio:.2}:1 on {under:?} (header {bg:?})");
             }
         }
     }

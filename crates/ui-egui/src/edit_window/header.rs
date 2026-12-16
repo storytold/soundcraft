@@ -1,5 +1,7 @@
 use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
-use super::tracks::{click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu};
+use super::tracks::{
+    FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
+};
 use super::{
     Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui,
     bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
@@ -115,7 +117,7 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     let name = crate::localized_format!("{} for {}", options, track.name);
     rresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
     if rresp.has_focus() {
-        ui.painter().circle_stroke(round.center(), 6.0, Stroke::new(1.5, focus_ring_on(strip, &Tokens::current())));
+        ui.painter().circle_stroke(round.center(), 6.0, Stroke::new(1.5, focus_ring_on(&[strip], &Tokens::current())));
     }
     // It opens a menu, and reports whether the menu is open: the popup closes itself on Escape,
     // an outside click or a choice, and the next frame reads it shut.
@@ -517,7 +519,9 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, head_b
     // out on the folder colour rather than on the header.
     folder_icon(ui.painter(), r.center(), open, fill, outline_on(head_bg, &t), outline_on(fill, &t));
     if resp.has_focus() {
-        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.5, focus_ring_on(head_bg, &t)), StrokeKind::Inside);
+        // The button sits on the folder's tab, a shade lighter than the header, and may reach the body.
+        let tab = shade(head_bg, FOLDER_TAB_LIGHTEN);
+        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.5, focus_ring_on(&[head_bg, tab], &t)), StrokeKind::Inside);
     }
     if resp.on_hover_text(what).clicked() {
         let _ = app.run("track.folder_toggle", json!({"track": track.id.0, "open": !open}));
@@ -531,10 +535,15 @@ pub(super) fn outline_on(bg: Color32, t: &Tokens) -> Color32 {
     [t.text, t.text_dark, t.panel_bg2].into_iter().max_by(|a, b| contrast(*a, bg).total_cmp(&contrast(*b, bg))).unwrap_or(t.text)
 }
 
-/// The focus ring's colour on `bg`: the accent where it reaches 3:1 there, otherwise the outline
-/// colour, so a track coloured like the accent doesn't hide the ring.
-pub(super) fn focus_ring_on(bg: Color32, t: &Tokens) -> Color32 {
-    if contrast(t.accent, bg) >= 3.0 { t.accent } else { outline_on(bg, t) }
+/// The focus ring's colour where it crosses each of `bgs`: the accent where it reaches 3:1 on all of
+/// them, otherwise the outline colour that stands out most on the least contrasting one, so a track
+/// coloured like the accent doesn't hide the ring.
+pub(super) fn focus_ring_on(bgs: &[Color32], t: &Tokens) -> Color32 {
+    let least = |c: Color32| bgs.iter().map(|bg| contrast(c, *bg)).fold(f32::INFINITY, f32::min);
+    if least(t.accent) >= 3.0 {
+        return t.accent;
+    }
+    [t.text, t.text_dark, t.panel_bg2].into_iter().max_by(|a, b| least(*a).total_cmp(&least(*b))).unwrap_or(t.text)
 }
 
 /// WCAG relative luminance of an opaque colour (0 = black, 1 = white).
