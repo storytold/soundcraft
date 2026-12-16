@@ -129,8 +129,23 @@ mod window;
 /// close button only hides it (`WM_DELETE_WINDOW`); the editor link notices in `idle`, detaches
 /// the view, then destroys the window. Our connection's events are read whenever a window's
 /// visibility is asked, which the UI does every frame while an editor is open.
-#[cfg(all(unix, not(target_os = "macos")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 #[path = "ffi/window/x11.rs"]
+mod window;
+
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/x11.rs"]
+mod x11;
+
+/// The Wayland host window (Linux, VST3 3.8): an xdg toplevel on our own connection to the
+/// compositor, under whose surface the plugin view puts its editor as a subsurface.
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/wayland.rs"]
+mod wayland;
+
+/// Linux: a Wayland window for views that support one while a compositor runs, else X11.
+#[cfg(target_os = "linux")]
+#[path = "ffi/window/linux.rs"]
 mod window;
 
 /// Other platforms: no editor windows yet (opening reports "unsupported").

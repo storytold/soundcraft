@@ -34,6 +34,14 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 x11rb = "0.13"
 libc = "0.2"
 
+# The Wayland editor host window on Linux (VST3 3.8 `kPlatformTypeWaylandSurfaceID`): an xdg
+# toplevel on our own connection, which plugins draw on through `IWaylandHost`, and its keys.
+[target.'cfg(target_os = "linux")'.dependencies]
+wayland-client = "0.31"
+wayland-backend = { version = "0.3", features = ["client_system"] }
+wayland-protocols = { version = "0.32", features = ["client", "unstable"] }
+xkbcommon-dl = "0.4"
+
 [[test]]
 name = "editor_main_thread"
 harness = false
