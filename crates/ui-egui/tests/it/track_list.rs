@@ -300,7 +300,7 @@ impl Rig {
             self.shapes.iter().any(|c| match &c.shape {
                 Shape::LineSegment { points: [a, b], stroke } => {
                     stroke.color == accent
-                        && stroke.width == 2.0
+                        && stroke.width == soundcraft_ui_egui::DROP_MARKER_WIDTH
                         && b.x - a.x > 100.0
                         && (a.x - view.min.x).abs() < 2.0
                         && view.y_range().contains(a.y)

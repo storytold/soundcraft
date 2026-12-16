@@ -3,6 +3,9 @@ use egui::{Context, DragAndDrop, LayerId, Order, PointerButton, Rect, Response, 
 use serde_json::json;
 use soundcraft_model::TrackId;
 
+/// Stroke width of the line that marks the drop gap.
+pub const DROP_MARKER_WIDTH: f32 = 2.0;
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum View {
     Tracks(MainWindow),
@@ -81,7 +84,7 @@ pub(crate) fn update(
     ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
     ctx.layer_painter(LayerId::new(Order::Foreground, egui::Id::unique("track_reorder_marker")))
         .with_clip_rect(viewport)
-        .line_segment([pos2(viewport.min.x, line), pos2(viewport.max.x, line)], Stroke::new(2.0, Tokens::current().accent));
+        .line_segment([pos2(viewport.min.x, line), pos2(viewport.max.x, line)], Stroke::new(DROP_MARKER_WIDTH, Tokens::current().accent));
 
     let edge = 24.0_f32.min(viewport.height() * 0.25);
     let up = ((viewport.min.y + edge - p.y) / edge).clamp(0.0, 1.0);
