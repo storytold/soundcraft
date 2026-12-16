@@ -71,5 +71,12 @@ class AudioTests(unittest.TestCase):
         assert abs(np.argmax(abs(np.fft.rfft(y[0])))-440)<4
 
 
+    def test_roles(self):
+        x = np.random.default_rng(7).normal(size=(2,SR))*.15
+        a, _ = render("essential", x, role="Ambience", amount=1.)
+        b, _ = render("essential", x, role="Dialogue", amount=1.)
+        assert np.std(a)<np.std(b) and a.shape==x.shape
+
+
 if __name__ == "__main__":
     unittest.main()

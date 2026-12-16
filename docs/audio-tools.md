@@ -35,3 +35,7 @@ Tool arrange uses the detected beat grid, defaulting to groups of four if meter 
 ## Pitch graph
 
 Install pyworld==0.3.5 in the same environment. Select 0.1 to 45 seconds of monophonic audio. Detect notes, adjust the root and scale and re-detect to see new targets. Drag notes vertically or use numbered semitone offsets. Preview renders WORLD synthesis with adjustable vibrato, formant shift and dry blend. Stereo uses one shared pitch estimate.
+
+## Essential audio
+
+Tool essential accepts role Auto, Dialogue, Podcast, Music, Effects, Ambience or Vocals. Automatic suggestions estimate foreground voice with Hybrid Demucs on up to twelve seconds and use levels and gaps to choose a role. Confirm the suggestion or select a role manually. The adjustable preset changes tone, level and stereo width. Related tools have their own preview and apply controls.
