@@ -27,3 +27,7 @@ From the repository root run `& $python tests/audio_tools.py -v` for the optiona
 ## Transcript editor
 
 Install openai-whisper==20250625 with the same interpreter. Put [Whisper tiny](https://openaipublic.azureedge.net/main/whisper/models/65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9/tiny.pt) in the environment root as tiny.pt. The worker verifies its digest. Select speech and transcribe. Speaker estimates cluster utterances by spectral shape and may confuse similar voices. Review timed word checkboxes, preview cuts, then save captions to a new path before applying. Captions are relative to the selection, with one cue per word. Transcripts are temporary. The word_cuts tool also accepts timed words with text, start and end in seconds and an optional cut flag.
+
+## Music arranger
+
+Tool arrange uses the detected beat grid, defaulting to groups of four if meter is uncertain. The automatic path preserves the first and last bars, estimates repeated high-energy sections and minimizes jumps in pitch class, tempo and energy. These section labels are hints. Set seconds, choose variant 0 to 9, optionally protect vocals using the model, preview and adjust bar numbers. Time stretching fits the final duration. Manual order overrides automatic choices.

@@ -56,5 +56,13 @@ class AudioTests(unittest.TestCase):
         assert abs(m["words"][1]["start"]-.5)<1e-6
 
 
+    def test_arrange(self):
+        x = np.sin(np.arange(SR*8)*440*2*np.pi/SR)[None]
+        for target in [4,12]:
+            y, m = render("arrange", x, bars=list(range(0,SR*8+1,SR*2)), seconds=target)
+            assert y.shape[1]==SR*target
+            assert m["order"].startswith("1 ") and m["order"].endswith(" 4")
+
+
 if __name__ == "__main__":
     unittest.main()

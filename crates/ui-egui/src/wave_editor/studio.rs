@@ -44,6 +44,7 @@ impl Editor {
                     ui.collapsing(text("Beat grid"), |ui| self.rhythm_panel(ui, app.engine.session().sample_rate.hz()));
                     ui.collapsing(text("Studio Voice"), |ui| self.studio_voice(ui, app));
                     ui.collapsing(text("Transcript editor"), |ui| self.word_cuts(ui, app));
+                    ui.collapsing(text("Music arranger"), |ui| self.arrange(ui, app));
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
                 if !self.message.is_empty() {

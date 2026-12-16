@@ -26,6 +26,7 @@ pub(super) enum Action {
 #[derive(Default)]
 pub(super) struct Lab {
     job: Option<Job>,
+    pub order: String,
     pub subtitle_path: String,
     pub config: Value,
     pub reports: Value,

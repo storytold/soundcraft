@@ -53,8 +53,32 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
     let script = match p["tool"].as_str() {
         Some("studio_voice") => include_str!("studio_voice.py"),
         Some("word_cuts") => include_str!("word_cuts.py"),
+        Some("arrange") => concat!(include_str!("studio_voice.py"), "\n", include_str!("arrange.py")),
         _ => return Err(bad(EDIT, "Unknown audio tool")),
     };
+    if p["tool"] == "arrange" {
+        let refs: Vec<_> = input.channels.iter().map(Vec::as_slice).collect();
+        let grid = soundcraft_dsp::spectral_edit::beats::detect(&refs, input.sample_rate)
+            .ok_or_else(|| bad(EDIT, "Select several bars with a clear pulse"))?;
+        let (first, m) = grid.meter.unwrap_or((0, 4));
+        let mut bars: Vec<_> = grid.beats.iter().skip(first).step_by(m).copied().collect();
+        let end = input.channels[0].len();
+        if let Some(&last) = bars.last() {
+            let step = grid.beats.windows(2).last().map_or(0, |p| p[1] - p[0]);
+            if (end - last).abs_diff(m * step) < step / 4 {
+                bars.push(end);
+            }
+        }
+        let mut config = p.clone();
+        config["bars"] = json!(bars);
+        let (report, audio) = crate::io::neural::render(input, &config, script, cancel)?;
+        let n = report["target"]
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= super::MAX_SAMPLES as u64 / input.channels.len() as u64)
+            .ok_or_else(|| bad(EDIT, "Invalid arrangement length"))?;
+        let ratio = n as f64 / audio[0].len() as f64;
+        return Ok((report, soundcraft_dsp::offline::time_stretch(&audio, ratio, input.sample_rate as f32)));
+    }
     crate::io::neural::render(input, p, script, cancel)
 }
 
