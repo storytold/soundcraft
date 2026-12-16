@@ -432,7 +432,8 @@ fn scan_source_file(root: &Path, path: &Path, scanned_files: &HashSet<PathBuf>, 
         problems: Vec::new(),
     };
     visitor.visit_file(&parsed);
-    visitor.problems.extend(explicit_module_source_problems(path, &relative_path, &visitor.explicit_module_sources, scanned_files));
+    let module_source_problems = explicit_module_source_problems(path, &visitor.file, &visitor.explicit_module_sources, scanned_files);
+    visitor.problems.extend(module_source_problems);
     problems.extend(visitor.problems);
     Ok(())
 }
