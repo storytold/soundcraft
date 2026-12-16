@@ -152,9 +152,10 @@ pub struct Dialogs {
     /// The open dialog was set again in the place of the hosted form while that form was still open, so the form stays
     /// as it is and an answer a host client gives it before the next pass is for the form still shown.
     in_place: bool,
-    /// How many times the open session was replaced: a rename form is for its track or clips in one session, so the
-    /// same ids in the next one open a form of their own rather than the old one with its draft.
-    sessions: u64,
+    /// How many times the open session was replaced or its history moved (Undo/Redo), each of which can give a track's or
+    /// clip's id to another one: a rename form is for its track or clips as they were, so the same ids afterwards open a
+    /// form of their own rather than the old one with its draft, and an answer the old form had is not applied to them.
+    ids_epoch: u64,
 }
 
 impl Dialogs {
@@ -203,7 +204,7 @@ impl Dialogs {
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
     /// session can reuse those ids for other objects.
     pub(crate) fn session_replaced(&mut self) {
-        self.sessions = self.sessions.wrapping_add(1);
+        self.ids_epoch = self.ids_epoch.wrapping_add(1);
         if matches!(
             self.open,
             Some(
@@ -268,10 +269,13 @@ impl Dialogs {
         true
     }
 
-    /// Undo or Redo ran. They roll the session's id counter back, so a track made afterwards can take the id of one
-    /// an open Delete Track question names: close the question rather than let it delete the wrong track.
+    /// Undo or Redo ran. They roll the session's id counter back, so a track or clip made afterwards can take the id of
+    /// one an open Delete Track question or rename form names: close it rather than let it delete or rename the wrong
+    /// one, and drop an OK a host client gave the rename form before this pass, which would otherwise still be applied.
     pub(crate) fn history_moved(&mut self) {
-        if matches!(self.open, Some(Dialog::DeleteTracks { .. })) {
+        self.ids_epoch = self.ids_epoch.wrapping_add(1);
+        if matches!(self.open, Some(Dialog::DeleteTracks { .. } | Dialog::RenameTrack { .. } | Dialog::RenameClip { .. } | Dialog::AutoRename { .. }))
+        {
             self.open = None;
         }
     }
@@ -279,7 +283,7 @@ impl Dialogs {
     /// Opens `d` in place of any open dialog. Its first frame clears the keyboard focus and ignores Enter, as for a
     /// dialog opened when none was open.
     pub(crate) fn set(&mut self, d: Dialog) {
-        self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d, self.sessions);
+        self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d, self.ids_epoch);
         self.open = Some(d);
         self.shown = false;
     }

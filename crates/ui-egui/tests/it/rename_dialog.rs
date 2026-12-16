@@ -124,3 +124,27 @@ fn a_rename_opened_right_after_the_session_is_replaced_starts_from_the_new_name(
     press(&mut h, Key::Enter);
     assert!(track_names(&h).contains(&"Kick".to_owned()), "OK keeps the new session's name: {:?}", track_names(&h));
 }
+
+#[test]
+fn an_ok_queued_before_undo_does_not_rename_the_track_that_takes_the_id() {
+    let mut h = rename_track("Kick");
+    let app = h.state_mut();
+    app.run("track.new", json!({"name": "Voice"})).unwrap();
+    let voice = app.engine.session().track_by_name("Voice").unwrap().id;
+    app.dialogs.open_rename_track(voice, "Voice");
+    h.run_steps(4);
+    let open = h.state().framework_dialogs.open_dialogs();
+    let id = open.iter().find(|d| d.key.as_deref() == Some("track.rename")).expect("Rename Track is on the dialog host").id;
+    let ctx = h.ctx.clone();
+    // A host client types a name and presses OK; before the next pass, Undo takes Voice away and a new track gets its id.
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "name", json!("Renamed")).unwrap();
+    h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
+    let app = h.state_mut();
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("track.new", json!({"name": "Other"})).unwrap();
+    assert_eq!(app.engine.session().track_by_name("Other").map(|t| t.id), Some(voice), "the new track reuses the id");
+    h.run_steps(4);
+    let names = track_names(&h);
+    assert!(names.contains(&"Other".to_owned()) && !names.contains(&"Renamed".to_owned()), "the queued OK renames nothing: {names:?}");
+    assert_eq!(h.state().dialogs.open_name(), None, "Undo closed the rename form");
+}

@@ -21,21 +21,21 @@ pub(crate) type Closed = std::sync::Arc<std::sync::atomic::AtomicBool>;
 
 /// Whether `d`, set as the open dialog, is the form `hosted` while that form is still open on the host: it then stays
 /// as it is ([`show`]), and an answer given to it before the next pass is for it.
-pub(super) fn stays_open(hosted: Option<Hosted>, closed: &Closed, d: &Dialog, sessions: u64) -> bool {
-    hosted.is_some_and(|Hosted(_, key, n)| handles(d) && command(d) == key && instance(d, sessions) == n)
+pub(super) fn stays_open(hosted: Option<Hosted>, closed: &Closed, d: &Dialog, ids_epoch: u64) -> bool {
+    hosted.is_some_and(|Hosted(_, key, n)| handles(d) && command(d) == key && instance(d, ids_epoch) == n)
         && !closed.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Which of its command's dialogs `d` is: each memory-location dialog is its own (a new location, or an edit of one), a
-/// rename form is the one for its track or clips in the session open when it opened (`sessions`, which counts the
-/// session's replacements: a new session can reuse the ids), and a setup form is the one of its command.
-fn instance(d: &Dialog, sessions: u64) -> u64 {
+/// rename form is the one for its track or clips as they were when it opened (`ids_epoch`, which counts the session's
+/// replacements and Undo/Redo steps: either can reuse the ids), and a setup form is the one of its command.
+fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
     match d {
         Dialog::MemoryLocation(l) => l.serial(),
         d if rename_forms::handles(d) => {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
-            (rename_forms::instance(d), sessions).hash(&mut h);
+            (rename_forms::instance(d), ids_epoch).hash(&mut h);
             h.finish()
         }
         _ => 0,
@@ -169,14 +169,14 @@ fn action(d: &Dialog) -> Option<(String, Value)> {
 }
 
 /// The hosted form for `d`, titled `title`.
-fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, closed: Closed, sessions: u64) -> HostedParamDialog {
+fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, closed: Closed, ids_epoch: u64) -> HostedParamDialog {
     let key = command(d);
     let title = crate::localization::text(title).to_owned();
     let params = params(d);
     // SoundCraft's own words, so the footer follows its interface language rather than craft-ui's catalog.
     let ok = crate::localization::text(ok_word(d)).to_owned();
     let cancel = crate::localization::text("Cancel").to_owned();
-    let (held, n) = (matches!(d, Dialog::MemoryLocation(_)), instance(d, sessions));
+    let (held, n) = (matches!(d, Dialog::MemoryLocation(_)), instance(d, ids_epoch));
     // Auto Rename shows the first clip's name under its rows, as the values give it.
     let example = matches!(d, Dialog::AutoRename { .. });
     let verdict = if let Dialog::MemoryLocation(l) = d { Some(l.verdict()) } else { None };
@@ -221,12 +221,12 @@ fn hosted(ctx: &egui::Context, d: &Dialog, title: &str, closed: Closed, sessions
 /// One pass of the setup form `d`, titled `title`: opens it on the host when it is not open there yet, and copies the
 /// host's fields into `d`. The host's OK or Cancel is applied by [`finish`], in the same pass, once the host has run.
 pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, title: &str) -> Outcome {
-    let (key, sessions) = (command(d), app.dialogs.sessions);
+    let (key, ids_epoch) = (command(d), app.dialogs.ids_epoch);
     let open = app.dialogs.hosted.filter(|h| app.framework_dialogs.get_by_id::<HostedParamDialog>(h.0).is_some());
     match open {
         // Already open, opened again from a menu or set in its own place: it stays as it is, with its edits. Opening it
         // anew would replace it under the same host id, which a close of the old one would then cancel.
-        Some(Hosted(id, open_key, n)) if open_key == key && n == instance(d, sessions) => {
+        Some(Hosted(id, open_key, n)) if open_key == key && n == instance(d, ids_epoch) => {
             if let Some(form) = app.framework_dialogs.get_by_id::<HostedParamDialog>(id)
                 && !matches!(d, Dialog::MemoryLocation(_))
             {
@@ -239,8 +239,8 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
                 app.framework_dialogs.close_by_id(old);
             }
             app.dialogs.hosted_closed = Closed::default();
-            let form = hosted(ctx, d, title, app.dialogs.hosted_closed.clone(), sessions);
-            app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(form), key, instance(d, sessions)));
+            let form = hosted(ctx, d, title, app.dialogs.hosted_closed.clone(), ids_epoch);
+            app.dialogs.hosted = Some(Hosted(app.framework_dialogs.open(form), key, instance(d, ids_epoch)));
         }
     }
     if let (Dialog::MemoryLocation(l), Some(Hosted(id, ..))) = (d, app.dialogs.hosted)
@@ -259,8 +259,8 @@ pub(crate) fn finish(app: &mut SoundApp) {
     let Some(Hosted(id, key, n)) = app.dialogs.hosted else { return };
     // The answer is for the form that was shown: a form set in its place since (another one, or the same one opened
     // again) is not drawn yet, keeps its `Dialog`, and opens its own form in this pass.
-    let sessions = app.dialogs.sessions;
-    let answered = |d: &Dialog| handles(d) && command(d) == key && instance(d, sessions) == n;
+    let ids_epoch = app.dialogs.ids_epoch;
+    let answered = |d: &Dialog| handles(d) && command(d) == key && instance(d, ids_epoch) == n;
     if let Some(ok) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id).and_then(HostedParamDialog::take_ok) {
         if app.dialogs.open.as_ref().is_some_and(answered) {
             answer_held(app, id, &ok.fields);
