@@ -333,8 +333,17 @@ fn holding_past_each_track_view_edge_scrolls_and_drops_once() {
             let drop = pos2(grab.x, y);
             r.press(grab, true);
             r.frame(vec![Event::PointerMoved(drop)]);
-            for _ in 0..70 {
+            // Hold until the visible rows stop changing, which is when the view has reached its end; the
+            // cap only stops a view that never settles.
+            let (mut last, mut still) = (before.iter().map(|row| row.0).collect::<Vec<_>>(), 0);
+            for _ in 0..600 {
                 r.frame(vec![]);
+                let rows = r.visible_rows(surface).1.iter().map(|row| row.0).collect::<Vec<_>>();
+                still = if rows == last { still + 1 } else { 0 };
+                last = rows;
+                if still >= 30 {
+                    break;
+                }
             }
 
             let (view, after_scroll) = r.visible_rows(surface);

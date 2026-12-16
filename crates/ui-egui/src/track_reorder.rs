@@ -42,9 +42,6 @@ pub(crate) fn update(
         return None;
     }
     let p = ctx.pointer_latest_pos()?;
-    if viewport.height() <= 2.0 {
-        return None;
-    }
 
     let y = p.y.clamp(viewport.min.y, viewport.max.y);
     let mut marker = viewport.min.y;
@@ -73,6 +70,10 @@ pub(crate) fn update(
         if to != from && !stays_in_list {
             let _ = app.run("track.move", json!({"track": drag.track.0, "to": to}));
         }
+        return None;
+    }
+    // A pane this short has no room for a marker or an edge zone, but a release above still drops.
+    if viewport.height() <= 2.0 {
         return None;
     }
 
@@ -161,6 +162,43 @@ mod tests {
         assert!(app.engine.undo());
         assert_eq!(order(&app), before);
         assert_eq!(app.engine.undo_history().len(), undo_before);
+        Ok(())
+    }
+
+    #[test]
+    fn release_over_a_pane_too_short_for_a_marker_still_drops() -> soundcraft_engine::Result<()> {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 4}))?;
+        let mut app = SoundApp::new(engine, None, crate::Services::default());
+        let order = |app: &SoundApp| app.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
+        let before = order(&app);
+        let ctx = Context::default();
+        crate::framework::install_headless(&ctx);
+        let at = pos2(50.0, 100.0);
+        let input = |pressed| RawInput {
+            screen_rect: Some(Rect::from_min_max(pos2(0.0, 0.0), pos2(400.0, 150.0))),
+            events: vec![
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE },
+            ],
+            ..Default::default()
+        };
+        let pane = Rect::from_min_max(pos2(0.0, 60.0), pos2(160.0, 62.0));
+        let rows = || before.iter().copied().enumerate().map(|(index, id)| (id, index as f32 * 20.0, index as f32 * 20.0 + 16.0));
+        let view = View::Tracks(MainWindow::Mix);
+
+        ctx.run_ui(input(true), |ui| {
+            DragAndDrop::set_payload(ui.ctx(), TrackDrag { track: before[0], view, viewport_id: ViewportId::ROOT, document: app.doc_epoch });
+        })
+        .textures_delta
+        .clear();
+        ctx.run_ui(input(false), |ui| {
+            assert_eq!(update(&mut app, ui.ctx(), view, pane, rows(), (0.0, 0.0)), None);
+        })
+        .textures_delta
+        .clear();
+
+        assert_ne!(order(&app), before, "the release moved no track");
         Ok(())
     }
 }
