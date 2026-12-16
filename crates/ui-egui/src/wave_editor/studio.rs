@@ -6,6 +6,7 @@ pub(super) struct Studio {
     pub scan: Value,
     pub rack: super::rack::Rack,
     pub voice: super::voice::Voice,
+    pub batch: super::batch::Batch,
     repair: usize,
 }
 
@@ -31,6 +32,7 @@ impl Editor {
                 ui.add_enabled_ui(allow, |ui| {
                     ui.collapsing(text("Effect rack"), |ui| self.rack_panel(ui, app));
                     ui.collapsing(text("Speech and ducking"), |ui| self.voice_panel(ui, app));
+                    ui.collapsing(text("Batch and quality"), |ui| self.batch_panel(ui, app));
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
                 if !self.message.is_empty() {

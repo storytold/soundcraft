@@ -7,6 +7,7 @@ use serde_json::{Value, json};
 use soundcraft_dsp::spectral_edit::{self, Change, Shape};
 use soundcraft_model::{ClipContent, ClipId, FileFormat, Session};
 
+pub mod batch;
 mod diagnostics;
 pub mod files;
 pub mod rack;
@@ -17,6 +18,7 @@ const MAX_SAMPLES: usize = 1 << 24;
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "clip.wave_scan","Scan waveform",[],None,"{clip,page?,start?,end?}",has_selection,diagnostics::scan),
+        cmd!(noundo "file.wave_batch","Batch quality and WAV export",[],None,"{clips,target_lufs,rack?,dir?} Omit dir for analysis only",has_selection,batch::batch),
         cmd!(noundo "clip.wave_copy","Copy samples",[],None,"{clip,page?,start,end}",has_selection,files::copy),
         cmd!(noundo "file.wave_save","Save selection as WAV",[],None,"{clip,page?,start,end,path} Create a new WAV only",has_selection,files::save),
         cmd!(

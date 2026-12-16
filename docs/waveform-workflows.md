@@ -18,3 +18,7 @@ In Audio tools > Effect rack add, bypass, reorder or remove up to twelve built-i
 ### Level dialogue and duck music from a dialogue clip
 
 Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable target and soft peak control) and duck (dialogue is the ID of an overlapping clip). The detector uses raw samples before mixer processing. Set threshold, release_ms and depth in dB. The result is a rendered edit with undo, not an automation lane. The detector follows level, so loud background sounds can trigger it too.
+
+### Batch process audio clips with quality checks and safe WAV export
+
+Batch and quality checks whole mono/stereo clips up to one page each. Choose clips, target LUFS and optionally the current rack. Check quality does not write files. Export WAV batch creates new files in an existing folder and reports per-clip errors. The queue handles one clip per UI pass and can be stopped between items. file.wave_batch accepts clips, target_lufs (-36 to -8), optional rack and optional dir. Positive gain is limited to 24 dB with a -1 dBTP ceiling. Stats are calculated before encoding. Clips below the loudness gate or too short for a reading report null.
