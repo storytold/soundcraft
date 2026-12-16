@@ -171,6 +171,35 @@ fn a_copied_instrument_wins_over_the_live_one_it_replaces() {
     assert_eq!(stored(&app, bass), Some(a));
 }
 
+/// FredApps' case on #2519: the instrument a transfer would replace can't give its live state now
+/// (a fake state reader stands in for one that fails). Undo could bring it back only with the
+/// settings it last stored, so neither a move nor a copy onto it runs: both instruments and the
+/// history stay as they were, and the status line says why.
+#[test]
+fn a_transfer_onto_an_instrument_whose_state_cant_be_read_is_refused() {
+    let mut e = soundcraft_engine::Engine::default();
+    for name in ["Keys", "Bass"] {
+        e.execute("track.new", &json!({"count": 1, "name": name, "kind": "instrument"})).unwrap();
+    }
+    let (keys, bass) = (e.session().track_by_name("Keys").unwrap().id, e.session().track_by_name("Bass").unwrap().id);
+    e.execute("mix.instrument", &json!({"track": keys.0, "plugin": "drum_synth"})).unwrap();
+    let player = soundcraft_playback::Player::with_generations(e.session_arc(), e.state_generations(), &Default::default());
+    player.set_state_reader(bass, soundcraft_mix::INSTRUMENT_SLOT, Box::new(|| None::<Vec<u8>>));
+    let mut app = SoundApp::new(e, Some(player), Services::default());
+    let state = |app: &SoundApp| {
+        let on = |t: TrackId| app.engine.session().track(t).and_then(|t| t.instrument.clone());
+        (on(keys), on(bass), app.engine.undo_history())
+    };
+    let before = state(&app);
+    assert!(before.1.is_some(), "Bass has an instrument to replace");
+    for copy in [false, true] {
+        let r = app.run("mix.instrument_transfer", json!({"track": keys.0, "to_track": bass.0, "copy": copy}));
+        assert!(r.is_err(), "copy: {copy}");
+        assert_eq!(state(&app), before, "copy: {copy}");
+        assert!(app.ui.status.contains("current settings"), "{}", app.ui.status);
+    }
+}
+
 /// An instrument whose plugin isn't known on this system (a hosted one whose host isn't built
 /// here) can still be moved from its menu.
 #[test]
