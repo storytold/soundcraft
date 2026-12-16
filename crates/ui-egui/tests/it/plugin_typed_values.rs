@@ -145,6 +145,26 @@ fn a_drag_on_a_slider_is_one_undo_step() {
 }
 
 #[test]
+fn a_scrub_on_a_value_field_is_one_undo_step() {
+    let (mut h, kick) = kick_eq();
+    let from = h.get_by_role_and_label(Role::SpinButton, "Input").rect().center();
+    let steps = undo_steps(&h);
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    for i in 1..=6 {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    let to = from + vec2(36.0, 0.0);
+    h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_ne!(value(&h, kick, "input_gain"), 6.0, "the scrub did not move Input");
+    assert_eq!(undo_steps(&h), steps + 1, "a scrub on the value field is not one undo step");
+}
+
+#[test]
 fn blank_text_is_refused_and_said_so() {
     let (mut h, kick) = kick_eq();
     let steps = undo_steps(&h);

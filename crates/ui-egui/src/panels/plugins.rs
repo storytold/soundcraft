@@ -215,6 +215,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                         app.engine.end_merge();
                                     }
                                 }
+                                // A scrub of the field's body is a drag: its frames merge into one undo step.
+                                Entry::Scrubbed(scrubbed) => {
+                                    ui.data_mut(|d| d.remove::<String>(refusal_id));
+                                    x = scrubbed;
+                                }
                                 Entry::Refused(said) => {
                                     ui.data_mut(|d| d.insert_temp(refusal_id, said));
                                 }
@@ -311,8 +316,10 @@ pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) ->
 enum Entry {
     /// Nothing was entered.
     None,
-    /// A value was entered, held to the parameter's range.
+    /// A value was entered (typed, or stepped by an arrow or the wheel), held to the parameter's range.
     Value(f32),
+    /// A frame of a drag on the field's body, which merges with the drag's other frames.
+    Scrubbed(f32),
     /// The entry was refused (blank, or text that is no value); the text says so.
     Refused(String),
 }
@@ -358,7 +365,18 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -
     if out.edit.rejected {
         return refused(ui, name);
     }
-    out.edit.events.landed().map_or(Entry::None, |v| Entry::Value(p.clamp(*v as f32)))
+    let events = &out.edit.events;
+    let Some(v) = events.landed() else { return Entry::None };
+    let v = p.clamp(*v as f32);
+    // A typed value or a step arrives as one `Set`, or as a gesture that begins and ends in one pass. A scrub runs
+    // over several passes: its updates, and the commit or cancel that ends it, are frames of one drag.
+    let updated = events.iter().any(|e| matches!(e, craft_behavior::EditEvent::Update { .. }));
+    let entered = match events.ended() {
+        Some(craft_behavior::EditEvent::Set { .. }) => true,
+        Some(_) => events.began() && !updated,
+        None => false,
+    };
+    if entered { Entry::Value(v) } else { Entry::Scrubbed(v) }
 }
 
 /// Says that the entry in `name`'s field was refused, through the live region.
