@@ -6,3 +6,7 @@ Use Keep area between freehand strokes to combine up to nine polygons. A plays t
 ### Edit long clips in sections, switch clips and save waveform selections
 
 Files and clipboard lists session audio clips as tabs. Import a path, copy, cut, delete or replace a time selection, or save it to a new WAV without overwriting existing files. clip.wave_copy and file.wave_save take clip, start, end and optional zero-based page (8,388,608 frames). For large clips, browsing is read-only. Editing separates the current page on the timeline in the same undo step. Time values are page-relative. Structural edits affect both channels and leave later clips in place. This is a session workflow, not an external file overwrite editor.
+
+### Find and repair clicks, clipping and mains hum in waveform selections
+
+Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns per-channel peak, RMS, mains amplitudes over up to four seconds, transient and clipping counts and up to 64 sample offsets. Preview before applying. Operations declick, declip, hum50 and hum60 target isolated spikes, short flat peaks and steady mains tones with three overtones. Sustained distortion and drifting hum need other tools. Mains removal needs at least 100 ms.

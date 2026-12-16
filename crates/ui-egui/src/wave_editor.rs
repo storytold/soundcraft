@@ -12,6 +12,7 @@ use soundcraft_model::{ClipContent, ClipId, SourceId};
 use std::ops::Range;
 
 use soundcraft_engine::cmd::waveform::files::{self, PAGE};
+mod studio;
 mod tools;
 use tools::{Mode, Tools};
 
@@ -20,6 +21,7 @@ const HEIGHT: usize = 288;
 const FLOOR: f32 = -96.0;
 
 pub(crate) struct Editor {
+    studio: studio::Studio,
     page: usize,
     path: String,
     tools: Tools,
@@ -84,6 +86,8 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     fresh.tools = ed.tools;
                 }
                 fresh.path = ed.path;
+                fresh.studio = ed.studio;
+                fresh.studio.scan = Value::Null;
                 fresh.db = ed.db;
                 ed = fresh;
             }
@@ -102,6 +106,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(true)
         .show(ctx, |ui| ed.draw(ui, app));
     if visible {
+        ed.studio_window(app, ctx);
         app.wave_editor = Some(ed);
     }
 }
@@ -117,6 +122,7 @@ impl Editor {
         let n = audio[0].len();
         Ok(Self {
             clip,
+            studio: studio::Studio::default(),
             page,
             path: String::new(),
             tools: Tools::default(),
@@ -163,6 +169,7 @@ impl Editor {
         }
         let base = c.start.saturating_add((self.page * PAGE) as i64);
         ui.horizontal_wrapped(|ui| {
+            ui.toggle_value(&mut self.studio.visible, text("Audio tools"));
             ui.strong(&c.name);
             ui.weak(format!("{} Hz  /  {} ch  /  {:.3} s", rate, self.audio.len(), n as f32 / rate));
             ui.separator();

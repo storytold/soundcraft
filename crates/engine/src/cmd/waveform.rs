@@ -7,12 +7,14 @@ use serde_json::{Value, json};
 use soundcraft_dsp::spectral_edit::{self, Change, Shape};
 use soundcraft_model::{ClipContent, ClipId, FileFormat, Session};
 
+mod diagnostics;
 pub mod files;
 const EDIT: &str = "clip.waveform_edit";
 const MAX_SAMPLES: usize = 1 << 24;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
+        cmd!(noundo "clip.wave_scan","Scan waveform",[],None,"{clip,page?,start?,end?}",has_selection,diagnostics::scan),
         cmd!(noundo "clip.wave_copy","Copy samples",[],None,"{clip,page?,start,end}",has_selection,files::copy),
         cmd!(noundo "file.wave_save","Save selection as WAV",[],None,"{clip,page?,start,end,path} Create a new WAV only",has_selection,files::save),
         cmd!(
@@ -246,6 +248,14 @@ fn apply(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             let x = &mut ch[range.clone()];
             match op {
+                "declick" => diagnostics::declick(x),
+                "declip" => diagnostics::declip(x),
+                "hum50" | "hum60" => {
+                    if x.len() < rate as usize / 10 {
+                        return Err(bad(EDIT, "Select at least 100 ms"));
+                    }
+                    diagnostics::dehum(x, rate, if op == "hum50" { 50.0 } else { 60.0 });
+                }
                 "gain" => x.iter_mut().for_each(|v| *v *= gain),
                 "silence" => x.fill(0.0),
                 "reverse" => x.reverse(),
