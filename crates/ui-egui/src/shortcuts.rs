@@ -118,7 +118,16 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
             ctx.data_mut(|d| d.remove_temp::<(Option<egui::Id>, f64)>(pending));
         }
         if arrived && target != focused {
-            ctx.input_mut(|i| i.events.retain(|e| !matches!(e, egui::Event::Paste(_))));
+            // Emptied in place rather than removed, so every later event keeps its position:
+            // `scripted` and the shortcut handler name scripted presses by index. A field ignores
+            // an empty paste.
+            ctx.input_mut(|i| {
+                for e in &mut i.events {
+                    if let egui::Event::Paste(text) = e {
+                        text.clear();
+                    }
+                }
+            });
         }
     }
     // The same test `handle` uses: a focused session view leaves the chord to the clip commands.
@@ -974,6 +983,35 @@ mod tests {
         drop(pass);
         assert_eq!(a, "onethree");
         assert_eq!(b, "", "the pastes asked for in the other field");
+    }
+
+    #[test]
+    fn a_dropped_paste_leaves_a_later_scripted_chord_a_key() {
+        let ctx = egui::Context::default();
+        let (mut a, mut b) = (String::new(), String::from("tempo"));
+        let mut pass = |events: Vec<egui::Event>, scripted: &[usize], click: Option<char>| {
+            let mut out = ctx.run_ui(egui::RawInput { events, ..Default::default() }, |ui| {
+                clipboard_keys(ui.ctx(), scripted);
+                let ra = ui.add(egui::TextEdit::singleline(&mut a));
+                let rb = ui.add(egui::TextEdit::singleline(&mut b));
+                match click {
+                    Some('a') => ra.request_focus(),
+                    Some('b') => rb.request_focus(),
+                    _ => {}
+                }
+            });
+            out.textures_delta.clear();
+        };
+        pass(Vec::new(), &[], Some('a'));
+        pass(Vec::new(), &[], Some('a'));
+        // Ctrl+V in `a`, then the keyboard moves to `b`, where everything gets selected.
+        pass(vec![press(Key::V, PC_CTRL)], &[], Some('b'));
+        pass(vec![press(Key::A, PC_CTRL)], &[], None);
+        // The text for `a` arrives together with a scripted Ctrl+X behind it.
+        pass(vec![egui::Event::Paste("one".into()), press(Key::X, PC_CTRL)], &[1], None);
+        drop(pass);
+        assert_eq!(a, "", "the paste was for a field that lost the keyboard");
+        assert_eq!(b, "tempo", "the scripted Ctrl+X stayed a key and cut nothing");
     }
 
     #[test]
