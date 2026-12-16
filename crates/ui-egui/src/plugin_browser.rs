@@ -176,6 +176,9 @@ pub struct PluginBrowser {
     /// The name typed for a preset being saved or renamed (and the preset being renamed).
     preset_name: String,
     renaming: Option<String>,
+    /// The last read ran under an agent's roots, which can leave preset folders out of reach: the first read after the
+    /// roots change (leaving them, or entering them) reads again, so the list shows what the caller in force may see.
+    scoped: bool,
 }
 
 /// A slot the browser inserts into.
@@ -293,11 +296,17 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     if app.plugin_browser.reads == 0 || app.engine.plugin_changes() != app.plugin_browser.changes_read {
         app.plugin_browser.stale = true;
     }
+    // Read under other roots than now (an agent's, or none): the preset names it found may not be the ones in reach.
+    let confined = soundcraft_engine::file_access::current().is_some();
+    if app.plugin_browser.scoped != confined {
+        app.plugin_browser.stale = true;
+    }
     if !app.plugin_browser.stale {
         return;
     }
     let messages_before = app.engine.messages_total();
     app.plugin_browser.stale = false;
+    app.plugin_browser.scoped = confined;
     app.plugin_browser.reads += 1;
     let mut plugins: Vec<Plugin> = Vec::new();
     for hidden in [false, true] {
@@ -1126,6 +1135,33 @@ fn save_current(app: &mut SoundApp, p: &Plugin, name: &str) -> Result<String, St
 mod tests {
     use crate::theme::Tokens;
     use serde_json::json;
+
+    /// A first read under an agent's roots that leave the presets folder out isn't what the desktop keeps: the first
+    /// read outside them lists the user's presets again, then stays idle.
+    #[test]
+    fn presets_hidden_by_an_agents_roots_come_back_on_the_desktop() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let base = std::env::temp_dir().join(format!("sc-browser-scoped-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (presets, elsewhere) = (base.join("presets"), base.join("agent"));
+        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let folder = presets.join(crate::preset_folder_name(effect));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(folder.join("Hall.json"), b"{\"params\": {}}").unwrap();
+        let roots = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(presets.clone());
+        confine(Some(&roots), || super::refresh(&mut app));
+        assert!(app.plugin_browser.presets.get(effect).is_none(), "the agent's roots leave the presets out");
+        super::refresh(&mut app);
+        let shown = app.plugin_browser.presets.get(effect).cloned().unwrap_or_default();
+        assert!(shown.iter().any(|n| n == "Hall"), "the desktop lists the preset again: {shown:?}");
+        let reads = app.plugin_browser.lists_read();
+        super::refresh(&mut app);
+        assert_eq!(app.plugin_browser.lists_read(), reads, "then idle");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// An insert whose Recent list couldn't be saved says so beside the result.
     #[test]
