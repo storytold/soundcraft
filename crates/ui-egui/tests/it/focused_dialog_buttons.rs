@@ -446,3 +446,34 @@ fn browse_refuses_a_template_name_that_is_not_unicode() {
         "the live region says why"
     );
 }
+
+/// After a template fails, Create keeps the focus with the form; an Enter still held from that press repeats into it
+/// and must not submit again, even once the template is there. A fresh Enter does.
+#[test]
+fn a_held_enter_does_not_create_again_after_a_template_fails() {
+    let dir = std::env::temp_dir().join(format!("sc-ui-template-held-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("Later.scraft");
+    let template = path.to_string_lossy().into_owned();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.dialogs.open = Some(Dialog::NewSession { name: "Song C".into(), sample_rate: 48_000, demo: false, template: template.clone() });
+    let mut h = harness(app);
+    h.get_by_role_and_label(Role::Button, "Create").focus();
+    h.run_steps(2);
+    h.event(enter_key(false));
+    h.run_steps(2);
+    assert!(template_error(&h).is_some(), "the missing template is refused: {:?}", h.state().dialogs.open);
+    // The template turns up while Enter is still held.
+    std::fs::create_dir_all(&dir).unwrap();
+    h.state_mut().run("session.save_template", json!({"path": template})).unwrap();
+    h.event(enter_key(true));
+    h.run_steps(2);
+    assert!(h.state().dialogs.open.is_some(), "a repeated Enter leaves the form open");
+    assert_ne!(h.state().engine.session().name, "Song C", "a repeated Enter makes no session");
+    h.event(enter_up());
+    h.run_steps(1);
+    h.event(enter_key(false));
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().name, "Song C", "a fresh Enter on Create makes it");
+    let _ = std::fs::remove_dir_all(&dir);
+}

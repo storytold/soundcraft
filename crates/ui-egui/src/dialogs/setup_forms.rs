@@ -266,6 +266,16 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
 /// that pressed it (a control client that sent Enter reads the applied values in its next query), and again before the
 /// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
 /// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
+/// Makes Create available again on a form whose command turned it down in an earlier pass, once the host has drawn it
+/// held. Runs right after the host.
+pub(crate) fn release_turned_down(app: &mut SoundApp) {
+    if let Some(id) = app.dialogs.turned_down.take()
+        && let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id)
+    {
+        form.withdraw_ok();
+    }
+}
+
 pub(crate) fn finish(app: &mut SoundApp) {
     let Some(Hosted(id, key)) = app.dialogs.hosted else { return };
     if held_create(app, id) {
@@ -329,8 +339,11 @@ fn held_create(app: &mut SoundApp, id: DialogId) -> bool {
                 };
                 form.set_field(ERROR, FieldValue::Text(e.clone()));
                 form.set_field(ERROR_FOR, FieldValue::Text(template));
-                form.withdraw_ok();
             }
+            // Create stays held, and so unavailable, until the host has drawn the form again (`release_turned_down`): enabled
+            // again in the pass that pressed it, it would keep the focus, and the auto-repeats of the Enter that pressed
+            // it would press it again.
+            app.dialogs.turned_down = Some(id);
             app.dialogs.open = Some(d);
             app.ui.status = e;
         }
