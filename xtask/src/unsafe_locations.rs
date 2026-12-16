@@ -67,13 +67,12 @@ fn collect_path_overrides(meta: &Meta, paths: &mut Vec<Option<String>>) {
             _ => None,
         };
         paths.push(value);
-    } else if meta.path().segments.last().is_some_and(|segment| segment.ident == "cfg_attr") {
-        if let Meta::List(list) = meta {
-            if let Ok(items) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
-                for item in items.iter().skip(1) {
-                    collect_path_overrides(item, paths);
-                }
-            }
+    } else if meta.path().segments.last().is_some_and(|segment| segment.ident == "cfg_attr")
+        && let Meta::List(list) = meta
+        && let Ok(items) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated)
+    {
+        for item in items.iter().skip(1) {
+            collect_path_overrides(item, paths);
         }
     }
 }
@@ -196,17 +195,17 @@ fn token_stream_has_unsafe_override(tokens: proc_macro2::TokenStream) -> bool {
         if matches!(tree, TokenTree::Punct(punct) if punct.as_char() == '#') {
             let group_index =
                 if matches!(trees.get(index + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!') { index + 2 } else { index + 1 };
-            if let Some(TokenTree::Group(group)) = trees.get(group_index) {
-                if group.delimiter() == Delimiter::Bracket && syn::parse2::<Meta>(group.stream()).is_ok_and(|meta| lint_level_mentions_unsafe(&meta))
-                {
-                    return true;
-                }
-            }
-        }
-        if let TokenTree::Group(group) = tree {
-            if token_stream_has_unsafe_override(group.stream()) {
+            if let Some(TokenTree::Group(group)) = trees.get(group_index)
+                && group.delimiter() == Delimiter::Bracket
+                && syn::parse2::<Meta>(group.stream()).is_ok_and(|meta| lint_level_mentions_unsafe(&meta))
+            {
                 return true;
             }
+        }
+        if let TokenTree::Group(group) = tree
+            && token_stream_has_unsafe_override(group.stream())
+        {
+            return true;
         }
     }
     false
