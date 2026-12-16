@@ -643,7 +643,7 @@ fn section_mag(s: &Coeffs, c1: f64, s1: f64, c2: f64, s2: f64) -> f64 {
     let ni = s.b1 * s1 + s.b2 * s2;
     let dr = 1.0 + s.a1 * c1 + s.a2 * c2;
     let di = s.a1 * s1 + s.a2 * s2;
-    ((nr * nr + ni * ni) / (dr * dr + di * di).max(1.0e-20)).sqrt()
+    ((nr * nr + ni * ni) / den_or_floor(dr * dr + di * di)).sqrt()
 }
 
 fn first_order_mag(b0: f64, b1: f64, a1: f64, c1: f64, s1: f64) -> f64 {
@@ -651,7 +651,14 @@ fn first_order_mag(b0: f64, b1: f64, a1: f64, c1: f64, s1: f64) -> f64 {
     let ni = b1 * s1;
     let dr = 1.0 + a1 * c1;
     let di = a1 * s1;
-    ((nr * nr + ni * ni) / (dr * dr + di * di).max(1.0e-20)).sqrt()
+    ((nr * nr + ni * ni) / den_or_floor(dr * dr + di * di)).sqrt()
+}
+
+/// A squared denominator magnitude as it is, unless it is zero, NaN or too small to divide by.
+/// A narrow, low bell at 768 kHz has a valid one below 1e-20 at its centre, so that floor would
+/// misread its gain there.
+fn den_or_floor(den: f64) -> f64 {
+    if den >= f64::MIN_POSITIVE { den } else { 1.0e-20 }
 }
 
 /// |H| in dB of a cascade (`n_sec` second-order sections, an optional first-order one) at
@@ -1452,6 +1459,19 @@ mod tests {
             let w = 2.0 * PI * f / fs;
             let off = (magnitude_db(&d, w) - analog(f)).abs();
             assert!(off < 1.0, "{f} Hz: {off:.2} dB off the analog bell");
+        }
+    }
+
+    /// A narrow bell low down reads its gain at its centre at the fastest rates too, where its
+    /// squared denominator there is far below 1e-20 (the curve, auto gain and the matched check use it).
+    #[test]
+    fn a_narrow_low_bell_reads_its_gain_at_high_rates() {
+        for fs in [768_000.0, 1_536_000.0] {
+            for db in [12.0, 30.0] {
+                let d = design_filter(TYPE_BELL, 2, 10.0, db, 40.0, fs);
+                let got = magnitude_db(&d, 2.0 * PI * 10.0 / fs);
+                assert!((got - db).abs() < 0.1, "{fs} Hz, {db} dB bell at 10 Hz, Q 40: reads {got:.2} dB at its centre");
+            }
         }
     }
 
