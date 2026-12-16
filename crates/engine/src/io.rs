@@ -1141,19 +1141,23 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
     // A copy already there is reused under the spelling it has on disk, which the session then
     // records, so the folder still opens on a volume that tells names apart by case. The listing
     // gives that spelling: every entry that is one of the take's names, its case ignored, is
-    // compared, in name order. On a volume that ignores case these are the very files that block
-    // the names below, so a file passed over for reuse never blocks its name unseen. Case is
-    // folded one character at a time, so a letter folds the same alone in the stem as inside the
-    // file name (a whole-string lowercase turns a capital sigma that ends the stem into a final
-    // sigma, but not one followed by ".wav").
+    // compared, in name order, and so is every other entry the system finds under one of those
+    // names (by file identity, not by spelling: a volume that ignores Unicode normalization finds
+    // a composed name under its decomposed spelling, which no string comparison here would see).
+    // On a volume that ignores case or normalization these are the very files that block the
+    // names below, so a file passed over for reuse never blocks its name unseen. Case is folded
+    // one character at a time, so a letter folds the same alone in the stem as inside the file
+    // name (a whole-string lowercase turns a capital sigma that ends the stem into a final sigma,
+    // but not one followed by ".wav").
     let fold = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<String>();
     let lower = fold(stem);
     match list_folder(dir) {
         Some(entries) => {
             let mut found: Vec<(u32, String)> = entries
-                .filter_map(|entry| {
-                    let file = entry.ok()?.file_name().into_string().ok()?;
-                    Some((take_number(&fold(&file), &lower)?, file))
+                .into_iter()
+                .filter_map(|file| {
+                    let k = take_number(&fold(&file), &lower).or_else(|| found_under(dir, &file, &fold, &name))?;
+                    Some((k, file))
                 })
                 .collect();
             found.sort_unstable();
@@ -1208,12 +1212,66 @@ fn take_number(file: &str, stem: &str) -> Option<u32> {
     (k > 0 && k < 10_000 && digits == format!("{k:02}")).then_some(k)
 }
 
+/// Which of a take's names `file`, a listed entry of `dir` whose spelling is none of them, is
+/// found under by the system: the number its ending gives, `k`, or 0, when `name(k)` is a regular
+/// file (not a link) and the very file `file` is. Only names that exist are opened, and a file
+/// only where it is as long as that name's.
+#[cfg(not(target_arch = "wasm32"))]
+fn found_under(dir: &Path, file: &str, fold: &dyn Fn(&str) -> String, name: &dyn Fn(u32) -> String) -> Option<u32> {
+    let lower = fold(file);
+    let base = lower.strip_suffix(".wav")?;
+    let numbered = base.rsplit_once('_').and_then(|(_, digits)| {
+        let k: u32 = digits.parse().ok()?;
+        (k > 0 && k < 10_000 && digits == format!("{k:02}")).then_some(k)
+    });
+    let path = dir.join(file);
+    let len = std::fs::symlink_metadata(&path).ok().filter(|m| m.file_type().is_file())?.len();
+    numbered.into_iter().chain([0]).find(|&k| {
+        let generated = dir.join(name(k));
+        std::fs::symlink_metadata(&generated).is_ok_and(|m| m.file_type().is_file() && m.len() == len) && one_file(&generated, &path)
+    })
+}
+
+/// Whether two paths that may be read open one file, as the system identifies it.
+#[cfg(any(unix, windows))]
+fn one_file(a: &Path, b: &Path) -> bool {
+    let handle = |p: &Path| open_read(p).ok().and_then(|f| same_file::Handle::from_file(f).ok());
+    matches!((handle(a), handle(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+fn one_file(_: &Path, _: &Path) -> bool {
+    false
+}
+
 #[cfg(test)]
 thread_local! {
     /// New files [`store_streamed`] has made on this thread.
     static STREAMED_OUTPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// Whether [`store_streamed`] on this thread treats every folder as one it may not list.
     static UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Names [`store_streamed`] on this thread leaves out of a folder's listing.
+    static UNLISTED_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While held, saves on this thread list folders without `name`, as a volume that ignores Unicode
+/// normalization lists a file under its spelling on disk only, though another spelling finds it.
+#[cfg(test)]
+pub(crate) struct ListedWithout;
+
+#[cfg(test)]
+impl ListedWithout {
+    pub(crate) fn set(name: &str) -> ListedWithout {
+        UNLISTED_NAMES.with(|n| n.borrow_mut().push(name.to_string()));
+        ListedWithout
+    }
+}
+
+#[cfg(test)]
+impl Drop for ListedWithout {
+    fn drop(&mut self) {
+        UNLISTED_NAMES.with(|n| n.borrow_mut().clear());
+    }
 }
 
 /// While held, saves on this thread look for a take's files as in a folder that may not be listed,
@@ -1236,15 +1294,18 @@ impl Drop for Unlisted {
     }
 }
 
-/// The entries of `dir`, where the read roots and the system allow it to be listed.
+/// The names of the entries of `dir` (those spelt in Unicode), where the read roots and the system allow it to be listed.
 #[cfg(not(target_arch = "wasm32"))]
-fn list_folder(dir: &Path) -> Option<std::fs::ReadDir> {
+fn list_folder(dir: &Path) -> Option<Vec<String>> {
     #[cfg(test)]
     if UNLISTED.with(std::cell::Cell::get) {
         return None;
     }
     crate::file_access::check_read(dir).ok()?;
-    std::fs::read_dir(dir).ok()
+    let names = std::fs::read_dir(dir).ok()?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+    #[cfg(test)]
+    let names = names.filter(|n| !UNLISTED_NAMES.with(|u| u.borrow().contains(n)));
+    Some(names.collect())
 }
 
 /// New files the saves on this thread have made for takes played from disk.

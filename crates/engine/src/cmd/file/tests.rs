@@ -959,6 +959,56 @@ fn a_copy_of_a_long_import_named_in_another_case_is_reused() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// On a volume that ignores Unicode normalization (as macOS volumes do), a copy of the take whose
+/// name is spelt decomposed on disk is the file the composed name finds, though the listing gives
+/// only the decomposed spelling, which matches no name of the take as a string. It is reused, by
+/// file identity, rather than passed over as a name in use. Here the composed name is a hard link
+/// to the decomposed file left out of the listing, which is what such a volume shows; where the
+/// volume itself ignores normalization the link is that same file already.
+#[test]
+fn a_copy_of_a_long_import_spelt_decomposed_on_disk_is_reused() {
+    let dir = fresh_dir("import-copy-nfd");
+    let flac = tone_flac(&dir, "Caf\u{e9}.flac");
+    let _limit = crate::io::ImportLimit::set(10_000);
+    let mut e = Engine::default();
+    let large = crate::io::LargeImport::for_session(&e, Some(&dir.join("unsaved"))).unwrap();
+    let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
+    e.offer_import(d);
+    e.execute("file.import_audio", &json!({"path": flac})).unwrap();
+    let copy = dir.join("Copy");
+    let path = copy.join("Song.scraft").to_string_lossy().into_owned();
+    assert_eq!(crate::io::save_session_copy(&e, &path).unwrap(), 1);
+    let media = copy.join("Audio Files");
+    let saved = std::fs::read_dir(&media).unwrap().next().unwrap().unwrap().file_name().into_string().unwrap();
+    assert!(saved.contains('\u{e9}'), "the take keeps its composed name: {saved}");
+    let decomposed = saved.replace('\u{e9}', "e\u{301}");
+    std::fs::rename(media.join(&saved), media.join(&decomposed)).unwrap();
+    match std::fs::hard_link(media.join(&decomposed), media.join(&saved)) {
+        Ok(()) => {}
+        // The volume finds the composed name under the decomposed spelling already.
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(err) => {
+            eprintln!("skipped: this volume can't make the hard link: {err}");
+            drop((_limit, e));
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+    let files = files_in(&media);
+    let opened = crate::io::streamed_outputs();
+    let hidden = crate::io::ListedWithout::set(&saved);
+    let written = crate::io::save_session_copy(&e, &path);
+    drop(hidden);
+    assert_eq!(written.unwrap(), 0, "the copy spelt decomposed is reused");
+    assert_eq!(crate::io::streamed_outputs(), opened, "no new file is made");
+    assert_eq!(files_in(&media), files);
+    let mut r = Engine::default();
+    assert_eq!(crate::io::open_session(&mut r, &path).unwrap(), Vec::<String>::new());
+    assert_eq!(r.session().sources[0].path, format!("Audio Files/{decomposed}"), "recorded as spelt on disk");
+    drop((_limit, e, r));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// A take whose name lowercases differently alone than inside a file name (a capital sigma ends
 /// a word on its own but not before ".wav") is still found again by a repeated save.
 #[test]
