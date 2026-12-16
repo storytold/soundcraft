@@ -394,7 +394,8 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
 /// A take that filled its first file goes on in the next ones ([`take_part`]): all of them are
 /// taken, in order, up to the first that holds nothing. A take file the plan names that isn't a
 /// take SoundCraft recorded, in a folder it records into (for `e`, in its Media Folders), is left
-/// untouched and added to `skipped`, and ends its take there.
+/// untouched and added to `skipped`, and ends its take there. So does a Media Folder that isn't
+/// available while its take's next part is looked for ([`next_part`]), which keeps the plan.
 fn unfinished_takes(
     e: &Engine,
     left: &Leftover,
@@ -408,26 +409,74 @@ fn unfinished_takes(
     let (folders, media) = (take_folders(left), media_folders(e));
     let mut takes = Vec::new();
     for t in &plan.takes {
-        let parts = (2..).map(|n| take_part(&t.path, n)).take_while(|p| take_file(p).0.exists());
-        for path in std::iter::once(t.path.clone()).chain(parts) {
+        let mut path = t.path.clone();
+        for n in 2.. {
             let (file, in_media) = take_file(&path);
-            if std::fs::canonicalize(&file).is_ok_and(|p| known.contains(&p)) {
-                continue;
+            if !std::fs::canonicalize(&file).is_ok_and(|p| known.contains(&p)) {
+                let folders = if in_media { &media } else { &folders };
+                match repair_take(&path, &file, folders, t.channels, plan.rate) {
+                    Ok(frames) if frames > 0 => takes.push((t.track, path.clone())),
+                    Ok(_) => break,
+                    Err(err) => {
+                        *keep_plan |= in_media;
+                        log::warn!("recovery skipped the take {}: {err}", path.display());
+                        skipped.push(format!("{}: {err}", path.display()));
+                        break;
+                    }
+                }
             }
-            let folders = if in_media { &media } else { &folders };
-            match repair_take(&path, &file, folders, t.channels, plan.rate) {
-                Ok(frames) if frames > 0 => takes.push((t.track, path)),
-                Ok(_) => break,
+            let next = take_part(&t.path, n);
+            match next_part(&next, &path, in_media) {
+                Ok(true) => path = next,
+                Ok(false) => break,
+                // The rest of a take in a Media Folder that went away is recovered again from the plan.
                 Err(err) => {
-                    *keep_plan |= in_media;
-                    log::warn!("recovery skipped the take {}: {err}", path.display());
-                    skipped.push(format!("{}: {err}", path.display()));
+                    *keep_plan = true;
+                    log::warn!("recovery skipped the take {}: {err}", next.display());
+                    skipped.push(format!("{}: {err}", next.display()));
                     break;
                 }
             }
         }
     }
     Some((plan, takes))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// A test's Media Folder and where to move it while recovery looks for the next part of a
+    /// take, once: as a drive that goes away for that moment and is back before placement.
+    static AWAY_FOR_NEXT_PART: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+}
+
+/// Whether the take whose file before it is `previous` goes on in `part`. In a Media Folder
+/// (`managed`), the take ends where a part isn't found only while `previous` still is: when it
+/// isn't either, or the folder can't be looked in, the folder isn't available, which is an error.
+fn next_part(part: &Path, previous: &Path, managed: bool) -> std::io::Result<bool> {
+    #[cfg(test)]
+    if let Some((folder, away)) = AWAY_FOR_NEXT_PART.take() {
+        std::fs::rename(&folder, &away).expect("the test moves its Media Folder away");
+        let found = find_next_part(part, previous, managed);
+        std::fs::rename(&away, &folder).expect("the test moves its Media Folder back");
+        return found;
+    }
+    find_next_part(part, previous, managed)
+}
+
+/// [`next_part`].
+fn find_next_part(part: &Path, previous: &Path, managed: bool) -> std::io::Result<bool> {
+    let found = take_file(part).0.try_exists();
+    if !managed {
+        return Ok(found.unwrap_or(false));
+    }
+    if found? {
+        return Ok(true);
+    }
+    if take_file(previous).0.try_exists()? {
+        Ok(false)
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "its Media Folder isn't available"))
+    }
 }
 
 /// The plan of the recording that never finished in `left`.
@@ -962,6 +1011,59 @@ mod tests {
         let s = retried.session();
         assert_eq!(s.sources.len(), 1);
         assert_eq!(s.pool.get(s.sources[0].id).unwrap().buffer.channels[0], audio);
+    }
+
+    /// A Media Folder that is away while recovery looks for a take's second part, and back by
+    /// placement, isn't the end of the take: the plan is kept and the part reported. Recovering
+    /// again, with the first part already placed in its Media Folder, places each part once, and
+    /// that take, which really ends, gives up the plan.
+    #[test]
+    fn a_media_folder_away_while_looking_for_a_later_part_keeps_the_plan() {
+        use crate::io::Take;
+        let dir = folder("autosave-managed-part-away");
+        let _gone = Gone(dir.clone());
+        let (media, away, root) = (dir.join("Stage"), dir.join("Unmounted"), dir.join("Autosave"));
+        std::fs::create_dir_all(&media).unwrap();
+        let engine = || {
+            let mut e = Engine::default();
+            e.execute("media.configure", &json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            e
+        };
+        let mut e = engine();
+        let track =
+            soundcraft_model::TrackId(e.execute("track.new", &json!({"name": "Vox", "format": "mono"})).unwrap()["tracks"][0].as_u64().unwrap());
+        let take = crate::io::take_into(&media, Path::new("Vox_01.wav"));
+        let audio: Vec<f32> = (0..1_600).map(|i| i as f32 / 1_600.0).collect();
+        for (path, part) in [(take.clone(), &audio[..1_200]), (take_part(&take, 2), &audio[1_200..])] {
+            let header = crate::io::take_header(&path, 48_000, 1, part.len() as u64).unwrap();
+            std::fs::write(&path, [header, part.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
+        }
+        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take, channels: 1 }] };
+        let w = Autosaver::new(root.clone());
+        w.write(e.session_arc(), None, Some(plan));
+        drop(w);
+        let left = leftovers(&root).remove(0);
+        let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
+
+        let mut first = engine();
+        AWAY_FOR_NEXT_PART.set(Some((media.clone(), away.clone())));
+        let recovered = recover_with_status(&mut first, &left);
+        AWAY_FOR_NEXT_PART.set(None);
+        let (missing, keep_plan) = recovered.unwrap();
+        assert!(keep_plan, "the rest of the take is recovered later");
+        assert!(missing.len() == 1 && missing[0].contains("isn't available"), "{missing:?}");
+        assert_eq!(clips(&first), [(120, 1_200)]);
+        assert!(media.is_dir() && !away.exists());
+
+        let mut retried = engine();
+        assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), false), "the take ends after its second part");
+        assert_eq!(clips(&retried), [(120, 1_200), (1_320, 400)], "each part once, where it was recorded");
+        let s = retried.session();
+        let heard: Vec<f32> = s.sources.iter().flat_map(|src| s.pool.get(src.id).unwrap().buffer.channels[0].clone()).collect();
+        assert_eq!(heard, audio);
+        let files: Vec<String> = std::fs::read_dir(&media).unwrap().flatten().map(|f| f.file_name().to_string_lossy().into_owned()).collect();
+        let waves: Vec<&String> = files.iter().filter(|f| f.ends_with(".wav")).collect();
+        assert!(waves.len() == 2 && waves.iter().all(|f| !f.starts_with('.')), "one published file per part: {files:?}");
     }
 
     /// A take's parts after an empty one, or one that isn't a take, are not recovered: the take
