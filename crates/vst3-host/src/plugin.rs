@@ -50,8 +50,8 @@ struct Curve {
     xs: Vec<f64>,
     /// `1.0`, or `-1.0` when the samples were negated.
     sign: f64,
-    /// Fritsch–Carlson slopes at each sample; empty when two samples are equal (a curve with a
-    /// flat is interpolated linearly).
+    /// Fritsch–Carlson slopes at each sample; empty when two samples are equal or a slope is not
+    /// finite (such a curve is interpolated linearly).
     slopes: Vec<f64>,
 }
 
@@ -61,6 +61,10 @@ impl Curve {
         let sign = if samples[last] >= samples[0] { 1.0 } else { -1.0 };
         let xs: Vec<f64> = samples.iter().map(|p| sign * p).collect();
         let slopes = if last >= 2 && xs.windows(2).all(|w| w[1] > w[0]) { Self::slopes(&xs, last as f64) } else { Vec::new() };
+        // Extreme but finite samples can still overflow a slope (its denominator underflows), and
+        // an infinite slope turns the cubic into NaN at a knot; such a curve is interpolated
+        // linearly instead.
+        let slopes = if slopes.iter().all(|d| d.is_finite()) { slopes } else { Vec::new() };
         Curve { xs, sign, slopes }
     }
 
@@ -754,6 +758,22 @@ mod tests {
             let n = curve.normalized(v).unwrap();
             assert!(n >= prev - 1e-9, "not monotone at {v}");
             prev = n;
+        }
+    }
+
+    /// A curve so steep that a Fritsch–Carlson slope overflows still inverts every knot: the
+    /// value at the knot is not lost to a NaN.
+    #[test]
+    fn param_curve_with_an_overflowing_slope_still_inverts() {
+        // plain = (2n - 1)^91: the samples beside n = 0.5 differ by about 4e-165, so the slope
+        // there divides by an underflowed zero.
+        let steep: Vec<f64> = (0..CURVE_SAMPLES).map(|i| (2.0 * i as f64 / (CURVE_SAMPLES - 1) as f64 - 1.0).powi(91)).collect();
+        let curve = Curve::new(&steep);
+        let mid = curve.normalized(0.0).expect("the knot at plain 0 inverts");
+        assert!(mid.is_finite() && (mid - 0.5).abs() < 1e-9, "got {mid}");
+        for (i, &p) in steep.iter().enumerate() {
+            let n = curve.normalized(p).expect("every knot inverts");
+            assert!(n.is_finite() && (0.0..=1.0).contains(&n), "knot {i}: got {n}");
         }
     }
 
