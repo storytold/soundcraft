@@ -110,7 +110,11 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   what did not carry over. Disk-backed audio is read in spans. Encoding needs one complete
   mono channel at a time. Both modes preserve whole unstretched sources, including handles.
   Even a short edit can reach the 134,217,728-frame limit (about 46.6 minutes at 48 kHz,
-  23.3 at 96 kHz or 11.7 at 192 kHz). Split longer recordings before export.
+  23.3 at 96 kHz or 11.7 at 192 kHz). Time-stretched clips are rendered from only the part they
+  play, so the limit applies to that part. Splitting a clip does not shorten its source: both
+  pieces still use the whole recording. Use shorter recordings, or consolidate the clip first;
+  that renders the selected audio to a new file, so it loses its handles and its link to the
+  original recording.
   Embedded PCM is limited to 512 MiB on desktop and 64 MiB in the browser to allow for writer
   copies. This is not a limit on total memory. Choose an existing destination folder in either mode.
   Checked by reading the files back with craft-aaf. Third-party DAW verification remains open.

@@ -294,6 +294,26 @@ fn what_aaf_cannot_place_or_name_is_refused() {
 }
 
 #[test]
+fn the_aaf_time_limit_applies_to_where_clips_and_markers_end() {
+    let dir = scratch("reach");
+    let day = 24 * 3_600 * RATE;
+    let mut e = engine(ChannelFormat::Mono, &[(2 * day, 1_000, 0)]);
+    // Two days in is within reach by itself.
+    export(&mut e, &dir.join("near.aaf"), json!({}));
+    // Each gap is about two days, but the second clip ends four days in.
+    let late = Clip::audio(ClipId(e.session_mut().alloc()), "late", e.session().sources[0].id, 0, 4 * day, 1_000);
+    clips_of(&mut e).push(late);
+    let far = e.execute("file.export_aaf", &json!({"path": dir.join("far.aaf")}));
+    assert!(far.is_err(), "{far:?}");
+    clips_of(&mut e).pop();
+    // A selection whose start and length each fit, but whose end does not.
+    e.execute("markers.add", &json!({"name": "Long", "kind": "selection", "start": 2 * day, "end": 4 * day})).unwrap();
+    let long = e.execute("file.export_aaf", &json!({"path": dir.join("long.aaf")}));
+    assert!(long.is_err(), "{long:?}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn inactive_tracks_are_left_out_and_muted_tracks_named() {
     let dir = scratch("inactive");
     let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
@@ -359,16 +379,37 @@ fn a_stretched_mono_clip_on_a_stereo_track_is_rendered_once() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Adds a second clip whose disk recording fails to read once `folder` holds more than `after`
+/// entries, so an export fails partway through writing its audio files.
+fn fail_second_source(e: &mut Engine, dir: &std::path::Path, folder: PathBuf, after: usize) {
+    let s = e.session_mut();
+    let id = SourceId(s.alloc());
+    let mut second = s.sources[0].clone();
+    second.id = id;
+    second.name = "missing".into();
+    second.path = "missing.wav".into();
+    s.sources.push(second);
+    let clip = Clip::audio(ClipId(s.alloc()), "missing", id, 0, 2000, 1000);
+    clips_of(e).push(clip);
+    let stream = soundcraft_mix::open_streamed_mono(&dir.join("missing.wav"), RATE as u32, FRAMES as u64, move |_, len| {
+        if std::fs::read_dir(&folder).is_ok_and(|d| d.count() > after) { Err("recording unavailable".into()) } else { Ok(vec![0.5; len]) }
+    })
+    .unwrap();
+    e.session_mut().pool.insert(id, stream);
+}
+
 #[test]
 fn a_failed_export_takes_its_new_audio_folder_away() {
     let dir = scratch("failed");
     let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
-    // A folder where the AAF should go: the audio is written, then writing the AAF fails.
+    // Fail only after the export has created its folder and written the first WAV into it.
+    let folder = dir.join("x Audio Files");
+    fail_second_source(&mut e, &dir, folder.clone(), 0);
     let path = dir.join("x.aaf");
-    std::fs::create_dir(&path).unwrap();
-    let failed = e.execute("file.export_aaf", &json!({"path": path, "replace": true}));
-    assert!(failed.is_err(), "{failed:?}");
-    assert!(!dir.join("x Audio Files").exists());
+    let err = e.execute("file.export_aaf", &json!({"path": path, "audio": "files"})).unwrap_err();
+    assert!(err.to_string().contains("recording unavailable"), "{err}");
+    assert!(!folder.exists());
+    assert!(!path.exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -424,21 +465,7 @@ fn a_failed_stream_read_rolls_back_the_export() {
     std::fs::create_dir(&folder).unwrap();
     let sentinel = folder.join("keep.wav");
     std::fs::write(&sentinel, b"existing audio").unwrap();
-    let s = e.session_mut();
-    let id = SourceId(s.alloc());
-    let mut second = s.sources[0].clone();
-    second.id = id;
-    second.name = "missing".into();
-    second.path = "missing.wav".into();
-    s.sources.push(second);
-    let clip = Clip::audio(ClipId(s.alloc()), "missing", id, 0, 2000, 1000);
-    clips_of(&mut e).push(clip);
-    let during = folder.clone();
-    let stream = soundcraft_mix::open_streamed_mono(&dir.join("missing.wav"), RATE as u32, FRAMES as u64, move |_, len| {
-        if std::fs::read_dir(&during).unwrap().count() > 1 { Err("recording unavailable".into()) } else { Ok(vec![0.5; len]) }
-    })
-    .unwrap();
-    e.session_mut().pool.insert(id, stream);
+    fail_second_source(&mut e, &dir, folder.clone(), 1);
     let target = dir.join("old.aaf");
     std::fs::write(&target, b"keep").unwrap();
     let err = e.execute("file.export_aaf", &json!({"path":target,"audio":"files","replace":true})).unwrap_err();

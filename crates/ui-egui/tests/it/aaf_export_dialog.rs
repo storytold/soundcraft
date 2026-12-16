@@ -56,7 +56,7 @@ fn enter_never_replaces_an_existing_file_and_replace_does() {
     std::fs::write(&path, b"older file").unwrap();
     let mut h = harness(&path, false);
     h.get_by_label(
-        "Both modes use full recordings, even for short edits. Per channel, allow about 46 min at 48 kHz, 23 min at 96 kHz or 11 min at 192 kHz.",
+        "Both modes use full recordings, even for short edits; time-stretched clips use only their edited part. Per channel, allow about 46 min at 48 kHz, 23 min at 96 kHz or 11 min at 192 kHz.",
     );
     assert!(h.query_by_role_and_label(Role::Button, "Export").is_none(), "an existing file is offered as Replace");
     h.key_press(egui::Key::Enter);

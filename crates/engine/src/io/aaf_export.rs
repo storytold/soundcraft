@@ -104,7 +104,9 @@ fn samples(session: &Session, media: &Media) -> Result<Vec<f32>> {
     }
 }
 
-/// Frames of one media item, known without rendering it.
+/// Frames of one media item, known without rendering it. A time-stretched clip is rendered from
+/// only the part of its recording it plays, so its rendered length is what the encoder holds and
+/// what the channel limit applies to; the length of the whole recording does not matter there.
 fn frames(session: &Session, media: &Media) -> usize {
     match media {
         Media::Stretched { frames, .. } => *frames,
@@ -176,7 +178,7 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
     }
     if export.media.iter().any(|media| frames(session, media) > MAX_CHANNEL_FRAMES) {
         return Err(bad(
-            "an audio channel is too long to encode in memory. Both modes use the full recording, even for a short edit. Split the recording before exporting",
+            "an audio channel is too long to encode in memory. Both modes use the full recording, even for a short edit, so splitting a clip does not help. Consolidate the clip, or use a shorter recording",
         ));
     }
     let mut written = Written::default();

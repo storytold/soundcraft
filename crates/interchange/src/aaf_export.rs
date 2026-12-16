@@ -127,6 +127,12 @@ impl<'a> Builder<'a> {
         ticks
     }
 
+    /// Flags an absolute timeline position past the writer's limit, also when each gap and
+    /// length written to reach it fits on its own.
+    fn reach(&self, at: i64) {
+        let _ = self.ticks(at);
+    }
+
     /// The recording's original time stamp (BWF time reference, samples since midnight) as
     /// timecode frames, or `None` for a file without one.
     fn start_tc(&mut self, source: SourceId, name: &str) -> Option<i64> {
@@ -325,6 +331,7 @@ impl<'a> Builder<'a> {
             let gain = self.gain(p);
             items.push(CItem::Clip(CClip { len: self.ticks(p.length), source, start: self.ticks(offset), gain, name: p.clip.name.clone() }));
             cursor = p.end();
+            self.reach(cursor);
             if p.fade_out > 0 && !rest.peek().is_some_and(|next| p.crossfades_into(next)) {
                 items.push(transition(self, p.fade_out, p.fade_out, p.clip.fade_out));
                 filler = p.fade_out;
@@ -415,6 +422,7 @@ impl<'a> Builder<'a> {
             if [m.start.max(0), duration].iter().any(|&t| (i128::from(t) * i128::from(num)) % frame != 0) {
                 self.notes.add("Markers were rounded to the nearest timecode frame", &m.name);
             }
+            self.reach(m.start.max(0).saturating_add(duration));
             markers.push(CMarker {
                 start: self.ticks(m.start.max(0)),
                 duration: self.ticks(duration),
