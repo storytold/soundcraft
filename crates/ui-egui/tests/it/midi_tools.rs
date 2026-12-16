@@ -251,7 +251,7 @@ fn in_a_narrow_editor_the_toolbar_stays_clear_of_the_tool_palette() {
 }
 
 #[test]
-fn at_its_narrowest_the_editor_keeps_every_toolbar_button_whole_and_clickable() {
+fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable() {
     // The editor at the narrowest the dock lets it be (420 px wide), drawn on its own.
     const WIDTH: f32 = 420.0;
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -273,23 +273,53 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_button_whole_and_clickable() 
         app,
     );
     h.run_steps(4);
-    let palette_end = h.get_by_role_and_label(Role::RadioButton, "Erase").rect().max.x;
     let editor = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 320.0));
-    for name in ["Legato", "Vel −10", "Vel +10", "Quantize"] {
-        let r = h.get_by_role_and_label(Role::Button, name).rect();
-        assert!(editor.contains_rect(r), "{name} lies inside the editor: {r:?}");
-        let beside_palette = r.min.y < h.get_by_role_and_label(Role::RadioButton, "Erase").rect().max.y;
-        assert!(!beside_palette || r.min.x > palette_end, "{name} doesn't overlap the tool palette: {r:?}");
-        let before = app_notes(h.state(), clip);
-        let at = r.center();
+    let palette = h.get_by_role_and_label(Role::RadioButton, "Erase").rect();
+    let grid = h
+        .query_all_by_role(Role::Button)
+        .filter_map(|n| n.accesskit_node().label())
+        .find(|l| l.starts_with("Grid: "))
+        .expect("the Grid menu is there");
+    // Each control, and what a click on it shows: the notes changing, or its menu opening.
+    let controls: [(&str, Option<&str>); 6] = [
+        ("Actions", Some("Legato")),
+        (grid.as_str(), Some("Triplet")),
+        ("Vel −10", None),
+        ("Vel +10", None),
+        ("Quantize", None),
+        ("Quantize options", Some("Quantize at 50% strength")),
+    ];
+    let real_click = |h: &mut Harness<'_, SoundApp>, at: Pos2| {
         h.event(Event::PointerMoved(at));
         h.run_steps(1);
         h.event(button(at, true));
         h.run_steps(1);
         h.event(button(at, false));
         h.run_steps(2);
-        assert_ne!(app_notes(h.state(), clip), before, "a click on {name} runs it");
+    };
+    for (name, opens) in controls {
+        let r = h.get_by_role_and_label(Role::Button, name).rect();
+        assert!(editor.contains_rect(r), "{name} lies inside the editor: {r:?}");
+        let beside_palette = r.min.y < palette.max.y;
+        assert!(!beside_palette || r.min.x > palette.max.x, "{name} doesn't overlap the tool palette: {r:?}");
+        let before = app_notes(h.state(), clip);
+        real_click(&mut h, r.center());
+        match opens {
+            None => assert_ne!(app_notes(h.state(), clip), before, "a click on {name} runs it"),
+            Some(item) => {
+                assert!(h.query_by_label(item).is_some(), "a click on {name} opens its menu");
+                press(&mut h, Key::Escape);
+                assert!(h.query_by_label(item).is_none(), "and Escape closes it");
+            }
+        }
     }
+    // An item of the Actions menu runs from there too.
+    let actions = h.get_by_role_and_label(Role::Button, "Actions").rect();
+    real_click(&mut h, actions.center());
+    let legato = h.get_by_label("Legato").rect();
+    let before = app_notes(h.state(), clip);
+    real_click(&mut h, legato.center());
+    assert_ne!(app_notes(h.state(), clip), before, "Legato from the Actions menu runs");
 }
 
 fn app_notes(app: &SoundApp, clip: u64) -> serde_json::Value {
