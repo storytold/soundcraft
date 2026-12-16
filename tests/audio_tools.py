@@ -84,5 +84,13 @@ class AudioTests(unittest.TestCase):
         assert np.allclose(y[0],y[1]) and len(m["profile"])==3
 
 
+    def test_six(self):
+        x = np.sin(np.arange(SR)*2*np.pi*90/SR)[None]*.2
+        y,m = render("stems_plus", x, six=True)
+        parts = y.reshape(6,1,SR)
+        assert np.allclose(parts.sum(axis=0),x,atol=1e-6)
+        assert np.std(parts[2]) > np.std(parts[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -7,10 +7,15 @@ pub struct Prepared {
     source: Arc<Session>,
     params: Value,
     start: i64,
-    parts: [Vec<Vec<f32>>; 4],
+    parts: Vec<Vec<Vec<f32>>>,
+    device: String,
 }
 
 pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
+    #[cfg(any(windows, unix))]
+    if params["backend"] == "extended" {
+        return extended(source, params, cancel, |_| {});
+    }
     let data = files::interval(&source, &params)?;
     let (_, clip) = source.find_clip(clip_id(&params, ID)?).ok_or_else(|| bad(ID, "Missing clip"))?;
     let offset = files::page_number(&params)? * files::PAGE + params["start"].as_u64().unwrap_or_default() as usize;
@@ -22,7 +27,7 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
         Some(Some("demucs")) => crate::io::neural::separate(&data, cancel)?,
         _ => return Err(bad(ID, "Unavailable separation backend")),
     };
-    Ok(Prepared { source, params, start, parts })
+    Ok(Prepared { source, params, start, parts: Vec::from(parts), device: "cpu".into() })
 }
 impl Prepared {
     pub fn install(self, e: &mut Engine) -> Result<Value> {
@@ -48,7 +53,7 @@ pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
     let start = prepared.start;
     let s = e.session_mut();
     let mut ids = Vec::new();
-    for (name, channels) in ["Vocals", "Drums", "Bass", "Other"].into_iter().zip(prepared.parts) {
+    for (name, channels) in ["Vocals", "Drums", "Bass", "Other", "Guitar", "Piano"].into_iter().zip(prepared.parts) {
         let format = if channels.len() == 1 { ChannelFormat::Mono } else { ChannelFormat::Stereo };
         let len = channels[0].len() as i64;
         let rate = s.sample_rate.hz();
@@ -62,5 +67,119 @@ pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
         crate::edit::place_clip(s, tid, Clip::audio(id, name, src, 0, start, len));
         ids.push(json!({"name":name,"track":tid.0,"clip":id.0}));
     }
-    Ok(json!({"stems":ids,"start":start}))
+    Ok(json!({"stems":ids,"start":start,"device":prepared.device}))
+}
+#[cfg(any(windows, unix))]
+fn environment() -> Option<std::path::PathBuf> {
+    let root = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" }).map(std::path::PathBuf::from).filter(|p| p.is_absolute())?;
+    Some(root.join(if cfg!(windows) { "SoundCraft/demucs" } else { ".local/share/soundcraft/demucs" }))
+}
+pub fn models() -> [bool; 3] {
+    #[cfg(any(windows, unix))]
+    if let Some(dir) = environment() {
+        return ["hdemucs.pt", "six.th", "tiny.pt"].map(|n| crate::io::file_found(dir.join(n)));
+    }
+    [false; 3]
+}
+#[cfg(windows)]
+pub fn install_pack(pack: &str) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    let err = || bad(ID, "Setup failed. Check Python 3.12, storage and network, or see docs/audio-tools.md");
+    let dir = environment().ok_or_else(err)?;
+    if !matches!(pack, "base" | "speech" | "six") {
+        return Err(err());
+    }
+    let py = dir.ancestors().nth(2).ok_or_else(err)?.join("Programs/Python/Python312/python.exe");
+    if !crate::io::file_found(&py) {
+        return Err(err());
+    }
+    crate::file_access::check_write(&dir).map_err(crate::EngineError::Io)?;
+    let status = std::process::Command::new(py)
+        .creation_flags(0x08000000)
+        .args(["-I", "-B", "-c", include_str!("install_pack.py")])
+        .arg(dir)
+        .arg(pack)
+        .status()
+        .map_err(|_| err())?;
+    if !status.success() {
+        return Err(err());
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, unix))]
+pub fn extended(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool, progress: impl Fn(usize)) -> Result<Prepared> {
+    let (_, clip) = source.find_clip(clip_id(&params, ID)?).ok_or_else(|| bad(ID, "Missing clip"))?;
+    let soundcraft_model::ClipContent::Audio { source: src, offset } = clip.content else { return Err(bad(ID, "Audio required")) };
+    let media = source.pool.get(src).ok_or_else(|| bad(ID, "Offline media"))?;
+    let rate = source.sample_rate.hz();
+    let channels = soundcraft_mix::streamed(media).map_or_else(|| media.buffer.channels.len(), |st| st.channels());
+    let whole = params["whole"] == true;
+    let page = files::page_number(&params)?.checked_mul(files::PAGE).ok_or_else(|| bad(ID, "Page overflow"))?;
+    let length = usize::try_from(clip.length).unwrap_or_default();
+    let frame = |k: &str, default: usize| params[k].as_u64().map_or(default, |n| page.saturating_add(n as usize));
+    let (a, b) = if whole { (0, length) } else { (frame("start", page), frame("end", length)) };
+    let n = if params["six"] == true { 6 } else { 4 };
+    if clip.stretch != 1.
+        || !(1..=2).contains(&channels)
+        || media.buffer.sample_rate != rate
+        || !(8000..=192000).contains(&rate)
+        || b > length
+        || a >= b
+        || b - a > 268435456 / (n * channels)
+    {
+        return Err(bad(ID, "Use original-speed mono or stereo within the 1 GiB stem budget"));
+    }
+    let origin = usize::try_from(offset).ok().and_then(|v| v.checked_add(a)).ok_or_else(|| bad(ID, "Invalid offset"))?;
+    let start = clip.start.checked_add(a as i64).ok_or_else(|| bad(ID, "Invalid position"))?;
+    let mut parts = vec![vec![Vec::<f32>::new(); channels]; n];
+    let mut device = String::new();
+    let margin = rate as usize / 2;
+    let chunk = (rate as usize * 24).min(16777216 / (channels * n) - 2 * margin);
+    let mut pos = 0;
+    while pos < b - a {
+        if cancel() {
+            return Err(bad(ID, "Cancelled"));
+        }
+        let from = pos.saturating_sub(margin);
+        let end = (pos + chunk).min(b - a);
+        let until = (end + margin).min(b - a);
+        let frames = until - from;
+        let offset = origin.checked_add(from).ok_or_else(|| bad(ID, "Offset overflow"))?;
+        let audio = soundcraft_mix::source_span(media, offset, frames).map_err(|e| bad(ID, e))?;
+        if audio.len() != channels || audio.iter().any(|c| c.len() != frames || c.iter().any(|x| !x.is_finite())) {
+            return Err(bad(ID, "Invalid input"));
+        }
+        let input = AudioBuffer { sample_rate: rate, channels: audio };
+        let (info, output) = crate::io::neural::render(&input, &params, include_str!("stems_plus.py"), &cancel)?;
+        device = info["device"].as_str().unwrap_or_default().into();
+        if output.iter().any(|c| c.len() != n * frames) {
+            return Err(bad(ID, "Invalid stem length"));
+        }
+        for (i, dest) in parts.iter_mut().enumerate() {
+            for (ch, src) in dest.iter_mut().zip(&output) {
+                let data = &src[i * frames..(i + 1) * frames];
+                let overlap = (pos - from).min(margin);
+                for (j, &sample) in data[..overlap].iter().enumerate() {
+                    let w = j as f32 / overlap as f32;
+                    ch[from + j] = ch[from + j] * (1. - w) + sample * w;
+                }
+                ch.extend_from_slice(&data[pos - from..end - from]);
+            }
+        }
+        pos = end;
+        progress(100 * pos / (b - a));
+    }
+    Ok(Prepared { source, params, start, parts, device })
+}
+impl Prepared {
+    pub fn karaoke(&self, path: &std::path::Path) -> Result<()> {
+        let mut mix = self.parts[1].clone();
+        for part in self.parts.iter().skip(2) {
+            for (a, b) in mix.iter_mut().flatten().zip(part.iter().flatten()) {
+                *a += b;
+            }
+        }
+        files::write_new(path, &AudioBuffer { channels: mix, sample_rate: self.source.sample_rate.hz() })
+    }
 }

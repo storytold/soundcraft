@@ -10,6 +10,8 @@ pub(super) struct Studio {
     pub unmix: super::unmix::Unmix,
     pub job: Option<super::stems::Job>,
     pub neural: bool,
+    #[cfg(any(windows, unix))]
+    pub manager: super::manager::Manager,
     pub lab: super::lab::Lab,
     repair: usize,
 }
@@ -35,7 +37,11 @@ impl Editor {
                     ui.label(text("Stop recording and select a time range on the waveform."));
                 }
                 self.poll_lab(ui, app);
+                #[cfg(any(windows, unix))]
+                self.poll_manager(ui, app);
                 ui.add_enabled_ui(allow, |ui| {
+                    #[cfg(any(windows, unix))]
+                    ui.collapsing(text("Stem manager"), |ui| self.manager(ui, app));
                     ui.collapsing(text("Effect rack"), |ui| self.rack_panel(ui, app));
                     ui.collapsing(text("Speech and ducking"), |ui| self.voice_panel(ui, app));
                     ui.collapsing(text("Batch and quality"), |ui| self.batch_panel(ui, app));

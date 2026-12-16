@@ -33,7 +33,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "clip.wave_analyze","Analyze audio selection",[],None,"{clip,page?,start,end,tool,...} Return processor report",has_selection,suite::analyze),
         cmd!(noundo "clip.wave_scan","Scan waveform",[],None,"{clip,page?,start?,end?}",has_selection,diagnostics::scan),
         cmd!(noundo "file.wave_batch","Batch quality and WAV export",[],None,"{clips,target_lufs,rack?,dir?} Omit dir for analysis only",has_selection,batch::batch),
-        cmd!("clip.wave_stems", "Separate into four tracks", [], None, "{clip,page?,start?,end?,backend?: dsp|demucs}", has_selection, stems::split),
+        cmd!(
+            "clip.wave_stems",
+            "Separate into four tracks",
+            [],
+            None,
+            "{clip,page?,start?,end?,backend?: dsp|demucs|extended,whole?,six?,gpu?}",
+            has_selection,
+            stems::split
+        ),
         cmd!(noundo "clip.wave_copy","Copy samples",[],None,"{clip,page?,start,end}",has_selection,files::copy),
         cmd!(noundo "file.wave_save","Save selection as WAV",[],None,"{clip,page?,start,end,path} Create a new WAV only",has_selection,files::save),
         cmd!(

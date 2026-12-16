@@ -16,6 +16,8 @@ mod arrange;
 mod batch;
 mod essential;
 mod lab;
+#[cfg(any(windows, unix))]
+mod manager;
 mod master;
 mod rack;
 mod rhythm;

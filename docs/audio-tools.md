@@ -43,3 +43,30 @@ Tool essential accepts role Auto, Dialogue, Podcast, Music, Effects, Ambience or
 ## Mastering assistant
 
 Tool master provides adjustable loudness and true-peak targets, linked three-band compression, width, reference tone matching (reference clip ID, first page) and crest / loudness reports. Presets are starting points. Preview shows the rendered meter readings. Export and verify WAV writes a new file, decodes it and reports its measured LUFS and true peak. The ceiling has priority over loudness.
+
+## Stem manager
+
+On Windows with a per-user Python 3.12 install, open Local model setup and choose
+Install for the base environment first. This explicitly runs pip in a dedicated
+environment and fetches the weights. Check setup runs the installer again and
+verifies the existing model digest. No packages or weights ship with SoundCraft.
+Review the terms for TorchAudio, OpenAI Whisper and Meta Demucs before installing.
+
+- HDemucs and processors install CPU PyTorch, TorchAudio, NumPy, SciPy, WORLD
+  and a 335 MB model. Allow several GB of storage.
+- Whisper tiny installs openai-whisper 20250625 and its 76 MB multilingual weights.
+- Guitar and piano installs demucs 4.0.1 and the experimental six-source
+  [checkpoint](https://dl.fbaipublicfiles.com/demucs/hybrid_transformer/5c90dfd2-34c22ccb.th).
+  The serialized checkpoint is loaded only after verification of the full digest.
+  Piano quality depends on the material. Prefer CUDA requires a compatible
+  GPU build of torch and torchaudio installed separately. Otherwise CPU runs.
+
+Use Whole song to go beyond the editor page. Processing reads overlapping source
+windows, then creates aligned muted tracks. Stem PCM is limited to 1 GiB per clip.
+Queue complete clips processes each in order, one undo per successful clip.
+Progress and time estimates update at segment boundaries. Cancelling leaves completed
+clips and any completed exports in place. Optional karaoke WAV export sums all
+non-vocal sources in an existing folder. Use a fresh folder to avoid name collisions.
+
+For one clip, clip.wave_stems accepts backend extended, whole, six and gpu.
+The returned device reports the actual inference backend.
