@@ -17,23 +17,38 @@ impl Drop for Job {
 }
 impl Editor {
     pub(super) fn stems_panel(&mut self, ui: &mut Ui, app: &mut SoundApp) {
-        ui.label(text(
-            "Estimates vocals, drums, bass and other from all channels. Centred instruments may leak into vocals. New tracks start muted.",
-        ));
+        ui.add_enabled_ui(self.studio.job.is_none(), |ui| {
+            #[cfg(any(windows, unix))]
+            ui.checkbox(&mut self.studio.neural, text("AI separation (Hybrid Demucs)"));
+            if self.studio.neural {
+                ui.label(text("Local CPU model. Setup instructions in docs/neural-stems.md. All four tracks start muted."));
+            } else {
+                ui.label(text(
+                    "Estimates vocals, drums, bass and other from all channels. Centred instruments may leak into vocals. New tracks start muted.",
+                ));
+            }
+        });
         if self.studio.job.is_some() {
             if ui.button(text("Cancel separation")).clicked() {
                 self.studio.job = None;
             }
         } else if ui.button(text("Separate into four tracks")).clicked() {
             let source = app.engine.session_arc();
-            let p = self.params("stems");
+            let mut p = self.params("stems");
+            if self.studio.neural {
+                p["backend"] = "demucs".into();
+            }
             let (tx, result) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = cancel.clone();
             match std::thread::Builder::new().spawn(move || {
                 let _ = tx.send(prepare(source, p, || flag.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
             }) {
-                Ok(_) => self.studio.job = Some(Job { cancel, result }),
+                Ok(_) => {
+                    self.message.clear();
+                    self.studio.job = Some(Job { cancel, result });
+                    ui.ctx().request_repaint();
+                }
                 Err(e) => self.message = e.to_string(),
             }
         }

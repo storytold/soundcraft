@@ -9,6 +9,7 @@ pub(super) struct Studio {
     pub batch: super::batch::Batch,
     pub unmix: super::unmix::Unmix,
     pub job: Option<super::stems::Job>,
+    pub neural: bool,
     repair: usize,
 }
 

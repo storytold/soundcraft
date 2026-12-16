@@ -26,6 +26,8 @@ mod import;
 pub mod managed;
 mod midi;
 mod midi_take;
+#[cfg(any(windows, unix))]
+pub(crate) mod neural;
 mod record;
 mod render;
 mod session;

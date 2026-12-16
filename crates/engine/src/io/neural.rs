@@ -1,0 +1,155 @@
+//! Optional local Hybrid Demucs backend. Neither executable nor code can be
+//! supplied by a project or by a command parameter. No audio files are created.
+use super::{AudioBuffer, EngineError, Result};
+use std::io::{self, Read, Write};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+type Parts = [Vec<Vec<f32>>; 4];
+const RATE: u32 = 44100;
+fn fail(s: &str) -> EngineError {
+    EngineError::Io(s.to_owned())
+}
+
+fn send(input: &[Vec<f32>], sink: &mut impl Write) -> io::Result<()> {
+    let mut buf = vec![0u8; 65536];
+    for ch in input {
+        for block in ch.chunks(buf.len() / 4) {
+            for (bytes, sample) in buf.as_chunks_mut::<4>().0.iter_mut().zip(block) {
+                bytes.copy_from_slice(&sample.to_le_bytes());
+            }
+            sink.write_all(&buf[..4 * block.len()])?;
+        }
+    }
+    sink.flush()
+}
+fn receive(input: &[Vec<f32>], mut source: impl Read) -> io::Result<Parts> {
+    let mut buf = vec![0u8; 65536];
+    let mut parts = std::array::from_fn(|_| vec![vec![0.; input[0].len()]; input.len()]);
+    for ch in parts.iter_mut().flatten() {
+        for block in ch.chunks_mut(buf.len() / 4) {
+            source.read_exact(&mut buf[..block.len() * 4])?;
+            for (sample, bytes) in block.iter_mut().zip(buf.as_chunks::<4>().0) {
+                *sample = f32::from_le_bytes(*bytes);
+                if !sample.is_finite() {
+                    return Err(io::ErrorKind::InvalidData.into());
+                }
+            }
+        }
+    }
+    if source.read(&mut buf[..1])? != 0 {
+        return Err(io::ErrorKind::InvalidData.into());
+    }
+    Ok(parts)
+}
+
+fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
+    let unavailable = || fail("Install the local Hybrid Demucs environment first (docs/neural-stems.md)");
+    let root = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" })
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .ok_or_else(unavailable)?;
+    let dir = root.join(if cfg!(windows) { "SoundCraft/demucs" } else { ".local/share/soundcraft/demucs" });
+    let python = dir.join(if cfg!(windows) { "Scripts/python.exe" } else { "bin/python" });
+    if !super::file_found(&python) || !super::file_found(dir.join("hdemucs.pt")) {
+        return Err(unavailable());
+    }
+    let mut cmd = Command::new(python);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    let mut child = cmd
+        .current_dir(dir)
+        .args(["-I", "-B", "-c", include_str!("demucs.py")])
+        .arg(input.len().to_string())
+        .arg(input[0].len().to_string())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| unavailable())?;
+    let mut sink = child.stdin.take().ok_or_else(unavailable)?;
+    let source = child.stdout.take().ok_or_else(unavailable)?;
+    let failure = || fail("Hybrid Demucs failed. Check the model checksum, runtime and available memory.");
+    std::thread::scope(|scope| {
+        let (hold, pipe) = std::sync::mpsc::channel();
+        let task = std::thread::Builder::new()
+            .spawn_scoped(scope, move || {
+                send(input, &mut sink)?;
+                hold.send(sink).map_err(|_| io::ErrorKind::BrokenPipe)?;
+                receive(input, source)
+            })
+            .map_err(|_| failure())?;
+        let now = std::time::Instant::now();
+        while !task.is_finished() {
+            if cancel() || now.elapsed() > Duration::from_secs(3600) {
+                drop(pipe);
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(fail("Hybrid Demucs cancelled or timed out"));
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        let result = task.join().map_err(|_| failure())?;
+        if result.is_err() {
+            let _ = child.kill();
+        }
+        if !child.wait().is_ok_and(|s| s.success()) {
+            return Err(failure());
+        }
+        result.map_err(|_| failure())
+    })
+}
+
+pub(crate) fn separate(data: &AudioBuffer, cancel: impl Fn() -> bool) -> Result<Parts> {
+    use soundcraft_dsp::offline::resample;
+    let frames = data.channels[0].len();
+    if data.sample_rate < 8000 || frames as u64 * RATE as u64 > (1u64 << 23) * data.sample_rate as u64 || frames < 2 {
+        return Err(fail("Select a shorter interval (at most 190 seconds) with at least two samples at 8 kHz or higher"));
+    }
+    let input = resample(&data.channels, data.sample_rate, RATE);
+    if input[0].is_empty() || cancel() {
+        return Err(fail("Empty or cancelled selection"));
+    }
+    let mut parts = infer(&input, cancel)?;
+    for part in &mut parts {
+        *part = resample(part, RATE, data.sample_rate);
+        for ch in part {
+            ch.resize(frames, 0.);
+        }
+    }
+    // Preserve the sum even through sample-rate conversion. Assign the model
+    // residual to accompaniment, keeping the three isolated estimates intact.
+    for (c, ch) in data.channels.iter().enumerate() {
+        for (i, &sample) in ch.iter().enumerate() {
+            let residual = sample - parts.iter().map(|p| p[c][i]).sum::<f32>();
+            parts[3][c][i] += residual;
+        }
+    }
+    if !parts.iter().flatten().flatten().all(|v| v.is_finite()) {
+        return Err(fail("Invalid separated signal"));
+    }
+    Ok(parts)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn waveform_neural_protocol_checks_shape_order_and_finiteness() {
+        let x = vec![vec![0.25], vec![-0.5]];
+        let mut sent = Vec::new();
+        let mut bytes: Vec<_> = (0..8).flat_map(|i| (i as f32).to_le_bytes()).collect();
+        send(&x, &mut sent).unwrap();
+        let parts = receive(&x, &bytes[..]).unwrap();
+        assert_eq!(sent, [0.25f32.to_le_bytes(), (-0.5f32).to_le_bytes()].concat());
+        assert_eq!(parts[2][1], vec![5.]);
+        assert!(receive(&x, &bytes[..31]).is_err());
+        bytes.extend([0]);
+        assert!(receive(&x, &bytes[..]).is_err());
+        bytes[..4].copy_from_slice(&f32::NAN.to_le_bytes());
+        assert!(receive(&x, &bytes[..32]).is_err());
+    }
+}
