@@ -4,6 +4,7 @@ use super::{CommandSpec, bad, clip_id, has_selection};
 use crate::{Engine, Result, cmd};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
+use soundcraft_dsp::spectral_edit::{self, Change, Shape};
 use soundcraft_model::{ClipContent, ClipId, FileFormat, Session};
 
 const EDIT: &str = "clip.waveform_edit";
@@ -15,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Edit Waveform",
         [],
         None,
-        "{clip, start, end, operation: gain|silence|reverse|fade_in|fade_out|trim|band, db?, low_hz?, high_hz?} — clip-relative sample range [start, end). Band and gain require db (-96..24). Band requires both frequency limits.",
+        "{clip, start, end, operation: gain|silence|reverse|fade_in|fade_out|trim|band|repair, db?, low_hz?, high_hz?, points?, brush_ms?, brush_hz?, strength?} — clip-relative sample range [start, end). Band and gain require db (-96..24). Band and repair use frequency limits or [sample, Hz] points. Repair strength 0..1.",
         has_selection,
         edit
     )]
@@ -43,6 +44,38 @@ pub fn samples(s: &Session, id: ClipId) -> Result<Vec<Vec<f32>>> {
         return Err(bad(EDIT, "Incomplete or invalid clip audio"));
     }
     Ok(data)
+}
+
+fn shape(p: &Value, range: std::ops::Range<usize>, rate: u32) -> Result<Shape> {
+    let nyquist = rate as f32 * 0.5;
+    let Some(path) = p.get("points") else {
+        let (lo, hi) = (p["low_hz"].as_f64().unwrap_or(-1.0) as f32, p["high_hz"].as_f64().unwrap_or(-1.0) as f32);
+        if lo < 0.0 || lo >= hi || hi > nyquist || p.get("brush_hz").is_some() || p.get("brush_ms").is_some() {
+            return Err(bad(EDIT, "Invalid frequency interval"));
+        }
+        return Ok(Shape::Band(lo, hi));
+    };
+    let path = path.as_array().filter(|v| (1..=1024).contains(&v.len())).ok_or_else(|| bad(EDIT, "Supply 1 to 1024 spectral points"))?;
+    let mut points = Vec::with_capacity(path.len());
+    for pair in path {
+        let (x, y): (usize, f32) = serde_json::from_value(pair.clone()).map_err(|_| bad(EDIT, "Expected [sample, Hz]"))?;
+        if x < range.start || x > range.end || !(0.0..=nyquist).contains(&y) {
+            return Err(bad(EDIT, "Point outside spectral range"));
+        }
+        points.push((x, y));
+    }
+    if p.get("brush_hz").is_some() || p.get("brush_ms").is_some() {
+        let hz = p["brush_hz"].as_f64().unwrap_or_default() as f32;
+        let ms = p["brush_ms"].as_f64().unwrap_or_default() as f32;
+        if !(1.0..=nyquist).contains(&hz) || !(1.0..=500.0).contains(&ms) || p["operation"] != "repair" {
+            return Err(bad(EDIT, "Repair brush requires positive radii in milliseconds and Hz"));
+        }
+        return Ok(Shape::Brush { points, hz, samples: (ms * rate as f32 / 1000.0).round() as usize });
+    }
+    if points.len() < 3 {
+        return Err(bad(EDIT, "A lasso needs at least three points"));
+    }
+    Ok(Shape::Lasso(points))
 }
 
 fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -77,20 +110,19 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         1.0
     };
-    let band = if op == "band" {
-        let (lo, hi) = (number("low_hz")?, number("high_hz")?);
-        if lo < 0.0 || lo >= hi || hi > rate as f32 * 0.5 {
-            return Err(bad(EDIT, "Invalid frequency interval"));
-        }
-        Some((lo, hi))
+    let range = a as usize..b as usize;
+    let spectral = if matches!(op, "band" | "repair") {
+        let area = shape(p, range.clone(), rate)?;
+        let change =
+            if op == "repair" { Change::Repair(if p.get("strength").is_some() { number("strength")? } else { 1.0 }) } else { Change::Gain(gain) };
+        Some((area, change))
     } else {
         None
     };
     let mut channels = samples(s, id)?;
-    let range = a as usize..b as usize;
     for ch in &mut channels {
-        if let Some(hz) = band {
-            soundcraft_dsp::spectral_edit::band_gain(ch, range.clone(), rate, hz, gain);
+        if let Some((area, change)) = &spectral {
+            spectral_edit::process(ch, range.clone(), rate, area, *change).map_err(|msg| bad(EDIT, msg))?;
             continue;
         }
         let x = &mut ch[range.clone()];
@@ -177,6 +209,9 @@ mod tests {
     fn invalid_waveform_edits_are_atomic() {
         let (mut e, a, _) = fixture();
         for params in [
+            json!({"end":3,"operation":"repair","points":[[2,300]],"brush_hz":100,"brush_ms":20}),
+            json!({"end":3,"operation":"band","points":[[0,100],[2,200],[5,100]],"db":-6}),
+            json!({"end":3,"operation":"band","points":[[0,100]],"db":-6}),
             json!({"end":5,"operation":"silence"}),
             json!({"end":2,"operation":"band","low_hz":8,"high_hz":4,"db":-6}),
             json!({"end":3,"operation":"gain","db":99}),

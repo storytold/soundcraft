@@ -11,11 +11,15 @@ use soundcraft_dsp::spectral_edit::{Analysis, SIZE};
 use soundcraft_model::{ClipContent, ClipId, SourceId};
 use std::ops::Range;
 
+mod tools;
+use tools::{Mode, Tools};
+
 const WIDTH: usize = 1024;
 const HEIGHT: usize = 288;
 const FLOOR: f32 = -96.0;
 
 pub(crate) struct Editor {
+    tools: Tools,
     clip: ClipId,
     key: (SourceId, i64, i64),
     audio: Vec<Vec<f32>>,
@@ -74,6 +78,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     fresh.selection = ed.selection;
                     fresh.view = ed.view;
                     fresh.band = ed.band;
+                    fresh.tools = ed.tools;
                 }
                 fresh.db = ed.db;
                 ed = fresh;
@@ -104,6 +109,7 @@ impl Editor {
         let n = key.2 as usize;
         Ok(Self {
             clip,
+            tools: Tools::default(),
             key,
             audio,
             selection: 0..n,
@@ -194,41 +200,65 @@ impl Editor {
                 }
             });
         }
+        self.toolbar(ui, rate);
         let h = (ui.available_height() - 103.0).max(200.0);
         self.plot(ui, rate, app.position().saturating_sub(c.start), h, app.synthetic_pointer_active);
-        ui.horizontal_wrapped(|ui| {
-            let label = ui.label(text("Start sample"));
-            ui.add(egui::DragValue::new(&mut self.selection.start).range(0..=self.selection.end - 1)).labelled_by(label.id);
-            let label = ui.label(text("End sample"));
-            ui.add(egui::DragValue::new(&mut self.selection.end).range(self.selection.start + 1..=n)).labelled_by(label.id);
-            ui.weak(format!("{:.4} – {:.4} s", self.selection.start as f64 / rate as f64, self.selection.end as f64 / rate as f64));
-            if ui.button(text("Select all")).clicked() {
-                self.selection = 0..n;
-                self.band = None;
-            }
-            if self.band.is_none() && ui.button(text("Select frequency band")).clicked() {
-                self.band = Some((0.0, rate * 0.5));
-            }
-            if let Some((lo, hi)) = &mut self.band {
-                let low = ui.label(text("Low"));
-                ui.add(egui::DragValue::new(lo).range(0.0..=(*hi - 1.0).max(0.0)).suffix(" Hz")).labelled_by(low.id);
-                let high = ui.label(text("High"));
-                ui.add(egui::DragValue::new(hi).range((*lo + 1.0)..=rate * 0.5).suffix(" Hz")).labelled_by(high.id);
-                if ui.button(text("Full band")).clicked() {
+        let shaped = self.tools.mode != Mode::Rectangle;
+        let brush = self.tools.mode == Mode::Brush;
+        if shaped {
+            self.path_fields(ui, rate);
+            self.path_bounds(rate);
+        } else {
+            ui.horizontal_wrapped(|ui| {
+                let label = ui.label(text("Start sample"));
+                ui.add(egui::DragValue::new(&mut self.selection.start).range(0..=self.selection.end - 1)).labelled_by(label.id);
+                let label = ui.label(text("End sample"));
+                ui.add(egui::DragValue::new(&mut self.selection.end).range(self.selection.start + 1..=n)).labelled_by(label.id);
+                ui.weak(format!("{:.4} – {:.4} s", self.selection.start as f64 / rate as f64, self.selection.end as f64 / rate as f64));
+                if ui.button(text("Select all")).clicked() {
+                    self.selection = 0..n;
                     self.band = None;
                 }
-            }
-        });
+                if self.band.is_none() && ui.button(text("Select frequency band")).clicked() {
+                    self.band = Some((0.0, rate * 0.5));
+                }
+                if let Some((lo, hi)) = &mut self.band {
+                    let low = ui.label(text("Low"));
+                    ui.add(egui::DragValue::new(lo).range(0.0..=(*hi - 1.0).max(0.0)).suffix(" Hz")).labelled_by(low.id);
+                    let high = ui.label(text("High"));
+                    ui.add(egui::DragValue::new(hi).range((*lo + 1.0)..=rate * 0.5).suffix(" Hz")).labelled_by(high.id);
+                    if ui.button(text("Full band")).clicked() {
+                        self.band = None;
+                    }
+                }
+            });
+        }
         ui.separator();
         let mut op = None;
-        ui.add_enabled_ui(!busy && !soundcraft_engine::edit::locked(c), |ui| {
+        let ready = match self.tools.mode {
+            Mode::Rectangle => true,
+            Mode::Lasso => self.tools.points.len() >= 3,
+            Mode::Brush => !self.tools.points.is_empty(),
+        };
+        ui.add_enabled_ui(ready && !busy && !soundcraft_engine::edit::locked(c), |ui| {
             ui.horizontal_wrapped(|ui| {
+                if shaped || self.band.is_some() {
+                    let r = ui.label(text("Repair strength"));
+                    ui.add(egui::DragValue::new(&mut self.tools.strength).range(1.0..=100.0).suffix(" %")).labelled_by(r.id);
+                    if ui.button(text("Repair selection")).clicked() {
+                        op = Some("repair");
+                    }
+                    ui.separator();
+                }
+                if brush {
+                    return;
+                }
                 let label = ui.label(text("Gain"));
                 ui.add(egui::DragValue::new(&mut self.db).speed(0.25).range(-96.0..=24.0).suffix(" dB")).labelled_by(label.id);
-                if ui.button(text(if self.band.is_some() { "Apply band gain" } else { "Apply gain" })).clicked() {
-                    op = Some(if self.band.is_some() { "band" } else { "gain" });
+                if ui.button(text(if shaped || self.band.is_some() { "Apply band gain" } else { "Apply gain" })).clicked() {
+                    op = Some(if shaped || self.band.is_some() { "band" } else { "gain" });
                 }
-                if self.band.is_none() {
+                if !shaped && self.band.is_none() {
                     for (id, name) in [
                         ("silence", "Silence"),
                         ("fade_in", "Fade In"),
@@ -249,11 +279,16 @@ impl Editor {
                 p["low_hz"] = json!(lo);
                 p["high_hz"] = json!(hi);
             }
+            self.tools.params(&mut p);
             self.message = app.run("clip.waveform_edit", p).err().unwrap_or_default();
             ui.ctx().request_repaint();
         }
         let note = if busy || soundcraft_engine::edit::locked(c) {
             "Stop recording and unlock the clip to edit"
+        } else if brush {
+            "Paint over the noise, then choose Repair selection. Leave clean audio before or after the stroke."
+        } else if shaped {
+            "Trace a closed area in the spectrum or add at least three points. Apply gain or repair the selection."
         } else {
             "Drag on the waveform for time or on the spectrum for time and frequency. Scroll to zoom."
         };
@@ -326,6 +361,22 @@ impl Editor {
         let down = down || scripted_drag;
         if pressed {
             self.anchor = point.filter(|p| res.contains_pointer() && res.rect.contains(*p));
+        }
+        if self.tools.mode != Mode::Rectangle {
+            if pressed && self.anchor.is_some_and(|p| spec.contains(p)) {
+                self.tools.points.clear();
+                self.message.clear();
+            }
+            if self.anchor.is_some_and(|p| spec.contains(p))
+                && (down || released)
+                && let Some(pt) = point
+            {
+                self.tools.push((sample(pt.x), frequency(pt.y)));
+            }
+            if !down {
+                self.anchor = None;
+            }
+            return;
         }
         let end = self.view.end;
         if let (Some(origin), Some(pt)) = (self.anchor, point)
@@ -448,7 +499,9 @@ impl Editor {
         let (top, bottom) = self.band.map_or((area.top(), area.bottom()), |(lo, hi)| (freq_y(hi), freq_y(lo)));
         let x1 = time_x(self.selection.start).max(left);
         let x2 = time_x(self.selection.end).min(right);
-        if x1 < x2 {
+        if self.tools.mode != Mode::Rectangle {
+            self.tools.paint(&paint, spec, rate, sample, time_x, freq_y);
+        } else if x1 < x2 {
             let r = Rect::from_min_max(pos2(x1, top), pos2(x2, bottom));
             paint.rect_filled(r, 0.0, Color32::from_white_alpha(22));
             paint.rect_stroke(r, 0.0, Stroke::new(1.25, light), egui::StrokeKind::Inside);
@@ -521,6 +574,25 @@ mod tests {
         h.get_by_label("Undo").click();
         h.run_steps(3);
         assert_eq!(key(h.state(), id).unwrap(), initial);
+        for (mode, action) in [("Freehand selection", "Apply band gain"), ("Repair brush", "Repair selection")] {
+            h.get_by_label(mode).click();
+            h.run_steps(3);
+            h.hover_at(from);
+            h.drag_at(from);
+            h.hover_at(from + vec2(80.0, -22.0));
+            h.hover_at(to);
+            h.hover_at(to - vec2(100.0, 0.0));
+            h.drop_at(from);
+            h.run_steps(7);
+            let ed = h.state().wave_editor.as_ref().unwrap();
+            assert!(ed.tools.points.len() >= 4);
+            h.get_by_label(action).click();
+            h.run_steps(3);
+            assert_ne!(key(h.state(), id).unwrap(), initial, "{mode}: {}", h.state().wave_editor.as_ref().unwrap().message);
+            h.get_by_label("Undo").click();
+            h.run_steps(3);
+            assert_eq!(key(h.state(), id).unwrap(), initial);
+        }
         h.state_mut().run("window.hide_floating", json!({})).unwrap();
         assert!(h.state().wave_editor.is_none());
     }

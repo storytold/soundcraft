@@ -47,29 +47,172 @@ impl Analysis {
     }
 }
 
-/// Apply a frequency mask in the selected sample interval only. Read context on
-/// both sides before writing and feather the difference at the time boundaries.
+/// Clip-relative sample offsets and frequencies in Hz. Lasso edges are
+/// straight in the editor's square-root frequency scale.
+pub enum Shape {
+    Band(f32, f32),
+    Lasso(Vec<(usize, f32)>),
+    Brush { points: Vec<(usize, f32)>, samples: usize, hz: f32 },
+}
+
+impl Shape {
+    /// Disjoint vertical spans at a sample, shared by preview and processing.
+    pub fn spans(&self, x: usize) -> Vec<(f32, f32)> {
+        let mut spans = Vec::new();
+        match self {
+            Self::Band(lo, hi) => spans.push((*lo, *hi)),
+            Self::Lasso(points) => {
+                let mut hits = Vec::new();
+                for (&a, &b) in points.iter().zip(points.iter().cycle().skip(1)) {
+                    if (a.0 <= x) != (b.0 <= x) {
+                        hits.push(edge(a, b, x));
+                    }
+                }
+                hits.sort_unstable_by(f32::total_cmp);
+                for pair in hits.as_chunks::<2>().0 {
+                    if pair[0] < pair[1] {
+                        spans.push((pair[0], pair[1]));
+                    }
+                }
+            }
+            Self::Brush { points, samples, hz } => {
+                // Sweep a rectangular tip along each segment, including a single dab.
+                for (&a, &b) in points.iter().zip(points.iter().skip(1).chain(points.last())) {
+                    let lo = x.saturating_sub(*samples).max(a.0.min(b.0));
+                    let hi = x.saturating_add(*samples).min(a.0.max(b.0));
+                    if lo > hi {
+                        continue;
+                    }
+                    let (u, v) = if a.0 == b.0 { (a.1, b.1) } else { (edge(a, b, lo), edge(a, b, hi)) };
+                    spans.push(((u.min(v) - hz).max(0.0), u.max(v) + hz));
+                }
+                spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                spans.dedup_by(|next, last| {
+                    if next.0 > last.1 {
+                        return false;
+                    }
+                    last.1 = last.1.max(next.1);
+                    true
+                });
+            }
+        }
+        spans
+    }
+}
+
+fn edge(a: (usize, f32), b: (usize, f32), x: usize) -> f32 {
+    let t = (x as f64 - a.0 as f64) / (b.0 as f64 - a.0 as f64);
+    (a.1.sqrt() + (b.1.sqrt() - a.1.sqrt()) * t as f32).powi(2)
+}
+
+#[derive(Clone, Copy)]
+pub enum Change {
+    Gain(f32),
+    Repair(f32),
+}
+
+struct Reference {
+    bins: Vec<Complex32>,
+    center: usize,
+}
+
+impl Reference {
+    fn new(analysis: &mut Analysis, input: &[f32], center: usize) -> Self {
+        analysis.frame(input, center);
+        Self { bins: analysis.bins.clone(), center }
+    }
+
+    fn predict(&self, k: usize, at: usize) -> Complex32 {
+        // Advance the Hann side lobes with their peak to preserve phase coherence.
+        let mut peak = k;
+        for i in k.saturating_sub(1)..=(k + 1).min(SIZE - 1) {
+            if k != 0 && k != HOP && self.bins[i].norm_sqr() > self.bins[peak].norm_sqr() {
+                peak = i;
+            }
+        }
+        let phase = std::f32::consts::TAU * (((at + SIZE - self.center % SIZE) % SIZE * peak) % SIZE) as f32 / SIZE as f32;
+        self.bins[k] * Complex32::from_polar(1.0, phase)
+    }
+}
+
+/// Interpolate the surrounding spectral envelope, retaining local phase.
+/// A missing partial uses the phase of the nearer reference advanced to this frame.
+fn replacement(refs: &[Reference], k: usize, at: usize, old: Complex32) -> Complex32 {
+    let left = &refs[0];
+    let mut near = left;
+    let mut level = left.bins[k].norm();
+    if let Some(right) = refs.get(1) {
+        let t = at.saturating_sub(left.center) as f32 / (right.center - left.center) as f32;
+        level += (right.bins[k].norm() - level) * t;
+        if t > 0.5 {
+            near = right;
+        }
+    }
+    let mag = old.norm();
+    if mag > (level * 1e-4).max(1e-6) { old * (level / mag) } else { near.predict(k, at) }
+}
+
 pub fn band_gain(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, hz: (f32, f32), gain: f32) {
-    if range.is_empty() || range.end > input.len() || rate == 0 || !gain.is_finite() || gain == 1.0 {
-        return;
+    let _ = process(input, range, rate, &Shape::Band(hz.0, hz.1), Change::Gain(gain));
+}
+
+/// Process only the selected interval. No writes occur on validation failure.
+pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shape: &Shape, change: Change) -> Result<(), &'static str> {
+    if range.is_empty() || range.end > input.len() || rate == 0 {
+        return Err("Invalid spectral range");
     }
     let bin = rate as f32 / SIZE as f32;
-    let weights: Vec<f32> = (0..SIZE)
-        .map(|k| {
-            let f = k.min(SIZE - k) as f32 * bin;
-            let outside = (hz.0 - f).max(f - hz.1).max(0.0);
-            (gain - 1.0) * (1.0 - outside / bin).max(0.0)
-        })
-        .collect();
     let mut analysis = Analysis::default();
+    let mut refs = Vec::new();
+    match change {
+        Change::Repair(strength) => {
+            if !(0.0..=1.0).contains(&strength) {
+                return Err("Invalid repair strength");
+            }
+            if range.start >= SIZE {
+                refs.push(Reference::new(&mut analysis, input, range.start - HOP));
+            }
+            if input.len() - range.end >= SIZE {
+                refs.push(Reference::new(&mut analysis, input, range.end + HOP));
+            }
+            if refs.is_empty() {
+                return Err("Leave at least 2048 unselected samples before or after the repair");
+            }
+        }
+        Change::Gain(g) if !g.is_finite() => return Err("Invalid spectral gain"),
+        _ => {}
+    }
+    let mut covered = false;
     let inv = FftPlanner::new().plan_fft_inverse(SIZE);
     let mut scratch = vec![Complex32::default(); inv.get_inplace_scratch_len()];
     let mut diff = vec![0.0; range.len()];
     let ramp = (rate as usize / 500).max(1).min(range.len().div_ceil(2));
     for center in (range.start / HOP * HOP..range.end.saturating_add(HOP)).step_by(HOP) {
         analysis.frame(input, center);
-        for (b, w) in analysis.bins.iter_mut().zip(&weights) {
-            *b *= *w;
+        let at = center.clamp(range.start, range.end - 1);
+        let mut mask = [0.0_f32; HOP + 1];
+        for (lo, hi) in shape.spans(at) {
+            let first = (lo / bin).floor() as usize;
+            let last = ((hi / bin).ceil() as usize).min(HOP);
+            if first > last {
+                continue;
+            }
+            for (j, m) in mask[first..=last].iter_mut().enumerate() {
+                let f = (first + j) as f32 * bin;
+                *m = m.max(1.0 - (lo - f).max(f - hi).max(0.0) / bin);
+            }
+            covered = true;
+        }
+        for (k, b) in analysis.bins.iter_mut().enumerate() {
+            let w = mask[k.min(SIZE - k)];
+            if w <= 0.0 {
+                *b = Complex32::default();
+                continue;
+            }
+            *b = match change {
+                Change::Gain(g) => *b * ((g - 1.0) * w),
+                Change::Repair(strength) => (replacement(&refs, k, center, *b) - *b) * (w * strength),
+            };
         }
         inv.process_with_scratch(&mut analysis.bins, &mut scratch);
         for (i, b) in analysis.bins.iter().enumerate() {
@@ -78,10 +221,14 @@ pub fn band_gain(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, hz
             }
         }
     }
+    if !covered {
+        return Err("Draw a wider spectral selection");
+    }
     let n = range.len();
     for (i, (sample, d)) in input[range].iter_mut().zip(diff).enumerate() {
         *sample += d * ((i + 1).min(n - i) as f32 / ramp as f32).min(1.0);
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -102,5 +249,28 @@ mod tests {
         let edited = a.magnitudes(&[x], SIZE * 3);
         assert!((edited[44] - 0.05).abs() < 0.001);
         assert!((edited[201] - 0.5).abs() < 0.001);
+    }
+
+    #[test]
+    fn lasso_follows_a_diagonal_and_respects_concavities() {
+        let lasso = Shape::Lasso(vec![(0, 100.0), (100, 900.0), (100, 1600.0), (0, 400.0)]);
+        assert_eq!(lasso.spans(50), vec![(400.0, 900.0)]);
+        let c = Shape::Lasso(vec![(0, 0.0), (9, 0.0), (9, 4.0), (3, 4.0), (3, 16.0), (9, 16.0), (9, 25.0), (0, 25.0)]);
+        assert_eq!(c.spans(5), vec![(0.0, 4.0), (16.0, 25.0)]);
+    }
+
+    #[test]
+    fn brush_rebuilds_a_missing_partial_and_removes_a_burst() {
+        let sine = |k: usize, i: usize| (std::f32::consts::TAU * ((i * k) % SIZE) as f32 / SIZE as f32).sin();
+        let range = SIZE * 2..SIZE * 6;
+        let mut x: Vec<_> =
+            (0..SIZE * 8).map(|i| 0.2 * sine(220, i) + if range.contains(&i) { 0.6 * sine(48, i) } else { 0.3 * sine(40, i) }).collect();
+        let old = x.clone();
+        let brush = Shape::Brush { points: vec![(SIZE * 4, 1030.0)], samples: SIZE * 2, hz: 220.0 };
+        process(&mut x, range.clone(), 48000, &brush, Change::Repair(1.0)).unwrap();
+        assert_eq!(old[..range.start], x[..range.start]);
+        assert_eq!(old[range.end..], x[range.end..]);
+        let p = Analysis::default().magnitudes(&[x], SIZE * 4);
+        assert!(p[48] < 0.001 && (p[40] - 0.3).abs() < 0.001 && (p[220] - 0.2).abs() < 0.001, "{} {} {}", p[48], p[40], p[220]);
     }
 }

@@ -112,6 +112,34 @@ clip 3 at 48 kHz.
 {"id":1,"method":"engine.execute","params":{"command":"clip.waveform_edit","params":{"clip":3,"operation":"band","start":48000,"end":96000,"low_hz":900,"high_hz":1100,"db":-12}}}
 ```
 
+### Freehand selection and repair
+
+Choose **Freehand selection** to trace an area on the spectrogram. The last
+point connects back to the first. Apply band gain or repair the marked area.
+With **Repair brush**, adjust the time and frequency radii of the rectangular
+tip, then dab or drag. Each new stroke replaces the preview. To draw without a
+pointer, enter a sample and frequency and choose **Add point** repeatedly.
+Choose **Repair selection** to commit one undoable edit.
+
+For `clip.waveform_edit`, supply `points` as up to 1024 pairs of clip-relative
+sample and Hz within the edit range instead of frequency limits. A polygon
+needs at least three points. Edges follow the square-root frequency axis.
+For a brush, include both radii (`brush_ms` from 1 to 500 and `brush_hz` from
+1 to Nyquist). One point makes a dab. The interval must include the intended
+tip extent, as processing stops at the interval boundaries.
+
+Operation `repair` accepts a rectangle, polygon or brush. Optional `strength`
+is a linear mix from 0 to 1 (default 1). The reference comes from the 2048
+samples immediately before and after the entire interval, or one side if only
+one is available. Leave clean audio on at least one side. The editor estimates
+spectral levels between these references and retains local phase where
+available. It works best on short disturbances against a steady background.
+Details below the FFT resolution can smear or be missed.
+
+```json
+{"id":2,"method":"engine.execute","params":{"command":"clip.waveform_edit","params":{"clip":3,"operation":"repair","start":46080,"end":97920,"points":[[48000,1000],[96000,1100]],"brush_ms":40,"brush_hz":200,"strength":0.9}}}
+```
+
 ## Examples
 
 ```sh
