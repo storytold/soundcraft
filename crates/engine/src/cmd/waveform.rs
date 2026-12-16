@@ -11,6 +11,7 @@ pub mod batch;
 mod diagnostics;
 pub mod files;
 pub mod rack;
+pub mod stems;
 pub mod unmix;
 pub mod voice;
 const EDIT: &str = "clip.waveform_edit";
@@ -20,6 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(noundo "clip.wave_scan","Scan waveform",[],None,"{clip,page?,start?,end?}",has_selection,diagnostics::scan),
         cmd!(noundo "file.wave_batch","Batch quality and WAV export",[],None,"{clips,target_lufs,rack?,dir?} Omit dir for analysis only",has_selection,batch::batch),
+        cmd!("clip.wave_stems", "Separate into four tracks", [], None, "{clip,page?,start?,end?}", has_selection, stems::split),
         cmd!(noundo "clip.wave_copy","Copy samples",[],None,"{clip,page?,start,end}",has_selection,files::copy),
         cmd!(noundo "file.wave_save","Save selection as WAV",[],None,"{clip,page?,start,end,path} Create a new WAV only",has_selection,files::save),
         cmd!(
@@ -322,6 +324,18 @@ mod tests {
         crate::edit::place_clip(&mut s, t, Clip::audio(a, "first", source, 1, 100, 4));
         crate::edit::place_clip(&mut s, t, Clip::audio(b, "other", source, 1, 200, 4));
         (Engine::new(s), a, b)
+    }
+    #[test]
+    fn waveform_stems_align_undo_and_reject_stale_jobs() {
+        let (mut e, a, _) = fixture();
+        let p = json!({"clip":a.0,"start":1,"end":4});
+        let job = stems::prepare(e.session_arc(), p.clone(), || false).unwrap();
+        let v = e.execute("clip.wave_stems", &p).unwrap();
+        assert_eq!(v["start"], 101);
+        assert_eq!(v["stems"].as_array().unwrap().len(), 4);
+        assert!(job.install(&mut e).is_err());
+        assert!(e.undo());
+        assert_eq!(e.session().tracks.len(), 1);
     }
     #[test]
     fn waveform_edits_keep_shared_audio_and_undo() {

@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 pub const SIZE: usize = 2048;
 pub mod profile;
+pub mod stems;
 const HOP: usize = SIZE / 2;
 
 pub struct Analysis {

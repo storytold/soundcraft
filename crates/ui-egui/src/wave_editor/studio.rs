@@ -8,11 +8,13 @@ pub(super) struct Studio {
     pub voice: super::voice::Voice,
     pub batch: super::batch::Batch,
     pub unmix: super::unmix::Unmix,
+    pub job: Option<super::stems::Job>,
     repair: usize,
 }
 
 impl Editor {
     pub(super) fn studio_window(&mut self, app: &mut SoundApp, ctx: &egui::Context) {
+        self.poll_stems(ctx, app);
         let mut visible = self.studio.visible;
         if !visible {
             return;
@@ -35,6 +37,7 @@ impl Editor {
                     ui.collapsing(text("Speech and ducking"), |ui| self.voice_panel(ui, app));
                     ui.collapsing(text("Batch and quality"), |ui| self.batch_panel(ui, app));
                     ui.collapsing(text("Learned separation and remix"), |ui| self.unmix_panel(ui, app));
+                    ui.collapsing(text("Automatic separation"), |ui| self.stems_panel(ui, app));
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
                 if !self.message.is_empty() {

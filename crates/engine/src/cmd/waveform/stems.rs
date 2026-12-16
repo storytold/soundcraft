@@ -1,0 +1,61 @@
+use super::{AudioBuffer, Engine, FileFormat, Result, Session, Value, bad, clip_id, files, json};
+use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+use std::sync::Arc;
+const ID: &str = "clip.wave_stems";
+
+pub struct Prepared {
+    source: Arc<Session>,
+    params: Value,
+    start: i64,
+    parts: [Vec<Vec<f32>>; 4],
+}
+
+pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
+    let data = files::interval(&source, &params)?;
+    let (_, clip) = source.find_clip(clip_id(&params, ID)?).ok_or_else(|| bad(ID, "Missing clip"))?;
+    let offset = files::page_number(&params)? * files::PAGE + params["start"].as_u64().unwrap_or_default() as usize;
+    let start = clip.start.checked_add(offset as i64).ok_or_else(|| bad(ID, "Invalid position"))?;
+    let parts = soundcraft_dsp::spectral_edit::stems::separate(&data.channels, data.sample_rate, cancel)
+        .ok_or_else(|| bad(ID, "Separation cancelled or invalid mono/stereo audio"))?;
+    Ok(Prepared { source, params, start, parts })
+}
+impl Prepared {
+    pub fn install(self, e: &mut Engine) -> Result<Value> {
+        let p = self.params.clone();
+        if !Arc::ptr_eq(&self.source, &e.session_arc()) || e.transport.recording {
+            return Err(bad(ID, "Session changed during separation"));
+        }
+        e.prepared_stems = Some(self);
+        let result = e.execute(ID, &p);
+        e.prepared_stems = None;
+        result
+    }
+}
+
+pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
+    if e.transport.recording {
+        return Err(bad(ID, "Stop recording first"));
+    }
+    let prepared = match e.prepared_stems.take() {
+        Some(job) => job,
+        None => prepare(e.session_arc(), p.clone(), || false)?,
+    };
+    let start = prepared.start;
+    let s = e.session_mut();
+    let mut ids = Vec::new();
+    for (name, channels) in ["Vocals", "Drums", "Bass", "Other"].into_iter().zip(prepared.parts) {
+        let format = if channels.len() == 1 { ChannelFormat::Mono } else { ChannelFormat::Stereo };
+        let len = channels[0].len() as i64;
+        let rate = s.sample_rate.hz();
+        let src = crate::io::add_source(s, name, AudioBuffer { sample_rate: rate, channels }, None, FileFormat::Wav);
+        let tid = s.add_track(TrackKind::Audio, format, None);
+        if let Some(t) = s.track_mut(tid) {
+            t.name = name.into();
+            t.mixer.mute = true;
+        }
+        let id = s.new_clip_id();
+        crate::edit::place_clip(s, tid, Clip::audio(id, name, src, 0, start, len));
+        ids.push(json!({"name":name,"track":tid.0,"clip":id.0}));
+    }
+    Ok(json!({"stems":ids,"start":start}))
+}

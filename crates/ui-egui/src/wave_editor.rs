@@ -14,6 +14,7 @@ use std::ops::Range;
 use soundcraft_engine::cmd::waveform::files::{self, PAGE};
 mod batch;
 mod rack;
+mod stems;
 mod studio;
 mod tools;
 mod unmix;
