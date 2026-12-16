@@ -27,8 +27,9 @@ pub fn specs() -> Vec<CommandSpec> {
     ]
 }
 
-/// How the MIDI Editor shows the clip it edits. Only the piano roll exists so far; the step grid
-/// and the fretboard are named so the editor's view switch can show them as not available yet.
+/// How the MIDI Editor shows the clip it edits. Only the piano roll exists so far; the Step
+/// Sequencer (#2394, whose `midi.step_grid` and `midi.step_set` commands it will host) and the
+/// fretboard are named so the editor's view switch can show them as not available yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiEditorView {
     PianoRoll,
@@ -79,7 +80,11 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let view = MidiEditorView::from_id(id).ok_or_else(|| bad("midi.editor_view", "unknown view; use piano_roll, step_grid or fretboard"))?;
     if !view.available() {
-        return Err(bad("midi.editor_view", format!("the {} view is not available yet", id.replace('_', " "))));
+        let name = match view {
+            MidiEditorView::StepGrid => "Step Sequencer",
+            _ => "fretboard",
+        };
+        return Err(bad("midi.editor_view", format!("the {name} view is not available yet")));
     }
     if MidiEditorView::current(e.session()) != view {
         e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));

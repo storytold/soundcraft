@@ -1,4 +1,4 @@
-//! The MIDI Editor's header holds a view switch: Piano roll, Step grid and Fretboard as radio
+//! The MIDI Editor's header holds a view switch: Piano roll, Step Sequencer and Fretboard as radio
 //! buttons. Only the piano roll exists yet, so the other two say so in their names and report
 //! disabled, and choosing one by keyboard leaves the editor on the piano roll.
 use egui::accesskit::{Live, Role, Toggled};
@@ -27,7 +27,7 @@ fn harness() -> Harness<'static, SoundApp> {
 }
 
 const PIANO: &str = "Piano roll";
-const STEPS: &str = "Step grid (not available yet)";
+const STEPS: &str = "Step Sequencer (not available yet)";
 const FRETS: &str = "Fretboard (not available yet)";
 
 fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
