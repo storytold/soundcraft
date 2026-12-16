@@ -241,6 +241,7 @@ mod tests {
                 assert!(FIRED.load(Ordering::Relaxed) > 0, "service() did not dispatch WM_TIMER");
                 // SAFETY: `GetUpdateRect` accepts any window; false means the paint was flushed.
                 assert_eq!(unsafe { GetUpdateRect(h, std::ptr::null_mut(), 0) }, 0, "the timer's paint is still pending");
+                // SAFETY: `SetTimer` created timer 1 for this still-live window on this thread.
                 unsafe { KillTimer(h, 1) };
                 window.close();
             })

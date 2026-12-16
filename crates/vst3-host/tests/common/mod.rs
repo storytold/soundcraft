@@ -59,8 +59,13 @@ fn fixture_library() -> PathBuf {
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
 pub fn set_fixture_activation_mode(fail_next_activate: bool, forget_gain: bool) {
     type SetMode = unsafe extern "C" fn(bool, bool);
+    // SAFETY: `fixture_library()` resolves to this repository's test-built fixture binary.
     let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    // SAFETY: The fixture exports this NUL-terminated symbol with the declared ABI and signature;
+    // `lib` remains alive while the borrowed symbol is called below.
     let set: libloading::Symbol<SetMode> = unsafe { lib.get(b"fixture_set_activation_mode\0") }.expect("fixture_set_activation_mode symbol");
+    // SAFETY: This symbol has the fixture's `(bool, bool)` C signature and both arguments are
+    // plain values.
     unsafe { set(fail_next_activate, forget_gain) };
 }
 
@@ -69,8 +74,13 @@ pub fn set_fixture_activation_mode(fail_next_activate: bool, forget_gain: bool) 
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
 pub fn set_fixture_echo_memory(enabled: bool) {
     type SetEcho = unsafe extern "C" fn(bool);
+    // SAFETY: `fixture_library()` resolves to this repository's test-built fixture binary.
     let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    // SAFETY: The fixture exports this NUL-terminated symbol with the declared ABI and signature;
+    // `lib` remains alive while the borrowed symbol is called below.
     let set: libloading::Symbol<SetEcho> = unsafe { lib.get(b"fixture_set_echo_memory\0") }.expect("fixture_set_echo_memory symbol");
+    // SAFETY: This symbol has the fixture's `(bool)` C signature and the argument is a plain
+    // value.
     unsafe { set(enabled) };
 }
 
@@ -79,9 +89,14 @@ pub fn set_fixture_echo_memory(enabled: bool) {
 #[allow(unsafe_code, dead_code)] // test-only symbol lookup in the fixture; not every test binary uses it
 pub fn take_fixture_calls() -> Vec<String> {
     type TakeLog = unsafe extern "C" fn(*mut u8, usize) -> usize;
+    // SAFETY: `fixture_library()` resolves to this repository's test-built fixture binary.
     let lib = unsafe { libloading::Library::new(fixture_library()) }.expect("open fixture library");
+    // SAFETY: The fixture exports this NUL-terminated symbol with the declared ABI and signature;
+    // `lib` remains alive while the borrowed symbol is called below.
     let take: libloading::Symbol<TakeLog> = unsafe { lib.get(b"fixture_take_call_log\0") }.expect("fixture_take_call_log symbol");
     let mut buf = vec![0u8; 4096];
+    // SAFETY: `buf` is writable for `buf.len()` bytes, and the fixture writes at most the supplied
+    // capacity before returning the number of bytes written.
     let n = unsafe { take(buf.as_mut_ptr(), buf.len()) };
     let text = String::from_utf8(buf[..n].to_vec()).expect("utf8");
     if text.is_empty() { Vec::new() } else { text.split(',').map(str::to_owned).collect() }
