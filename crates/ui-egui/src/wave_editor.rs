@@ -201,7 +201,7 @@ impl Editor {
             });
         }
         self.toolbar(ui, rate);
-        let h = (ui.available_height() - 103.0).max(200.0);
+        let h = (ui.available_height() - 133.0).max(200.0);
         self.plot(ui, rate, app.position().saturating_sub(c.start), h, app.synthetic_pointer_active);
         let shaped = self.tools.mode != Mode::Rectangle;
         let brush = self.tools.mode == Mode::Brush;
@@ -240,6 +240,7 @@ impl Editor {
             Mode::Lasso => self.tools.points.len() >= 3,
             Mode::Brush => !self.tools.points.is_empty(),
         };
+        self.monitor_controls(ui, app, ready && !busy, shaped || self.band.is_some(), brush);
         ui.add_enabled_ui(ready && !busy && !soundcraft_engine::edit::locked(c), |ui| {
             ui.horizontal_wrapped(|ui| {
                 if shaped || self.band.is_some() {
@@ -293,6 +294,46 @@ impl Editor {
             "Drag on the waveform for time or on the spectrum for time and frequency. Scroll to zoom."
         };
         ui.small(if self.message.is_empty() { text(note) } else { &self.message });
+    }
+
+    fn monitor_controls(&mut self, ui: &mut Ui, app: &mut SoundApp, ready: bool, spectral: bool, brush: bool) {
+        ui.horizontal_wrapped(|ui| {
+            if self.audio.len() == 2 {
+                for (id, label) in [("both", "Both channels"), ("left", "Left"), ("right", "Right")] {
+                    ui.selectable_value(&mut self.tools.channel, id, text(label));
+                }
+                ui.separator();
+            }
+            if spectral && !brush {
+                ui.checkbox(&mut self.tools.repair_preview, text("Preview repair"));
+            }
+            let op = if brush || (spectral && self.tools.repair_preview) {
+                "repair"
+            } else if spectral {
+                "band"
+            } else {
+                "gain"
+            };
+            for (mode, label) in [("before", "A - Original"), ("after", "B - Processed"), ("difference", "Difference"), ("solo", "Solo spectrum")] {
+                if ui.add_enabled(ready && (mode != "solo" || spectral), egui::Button::new(text(label))).clicked() {
+                    let mut p = json!({"clip":self.clip.0,"start":self.selection.start,"end":self.selection.end,"operation":op,"db":self.db});
+                    if let Some((lo, hi)) = self.band {
+                        p["low_hz"] = json!(lo);
+                        p["high_hz"] = json!(hi);
+                    }
+                    self.tools.params(&mut p);
+                    self.listen(app, &p, mode);
+                }
+            }
+        });
+    }
+
+    fn listen(&mut self, app: &mut SoundApp, p: &Value, mode: &str) {
+        self.message = soundcraft_engine::cmd::waveform::monitor(app.engine.session(), p, mode)
+            .map_err(|e| e.to_string())
+            .and_then(|(session, r)| app.monitor_wave(session, r))
+            .err()
+            .unwrap_or_default();
     }
 
     // Build the texture in strips, keeping work per frame independent of the clip duration.

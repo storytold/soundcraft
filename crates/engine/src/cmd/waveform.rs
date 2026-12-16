@@ -46,6 +46,17 @@ pub fn samples(s: &Session, id: ClipId) -> Result<Vec<Vec<f32>>> {
     Ok(data)
 }
 
+fn selection_shape(p: &Value, range: std::ops::Range<usize>, rate: u32) -> Result<Shape> {
+    let main = shape(p, range.clone(), rate)?;
+    let Some(more) = p.get("additional") else { return Ok(main) };
+    let paths = more.as_array().filter(|v| v.len() <= 8).ok_or_else(|| bad(EDIT, "At most eight additional selections"))?;
+    let mut shapes = vec![main];
+    for points in paths {
+        shapes.push(shape(&json!({"points":points}), range.clone(), rate)?);
+    }
+    Ok(Shape::Union(shapes))
+}
+
 fn shape(p: &Value, range: std::ops::Range<usize>, rate: u32) -> Result<Shape> {
     let nyquist = rate as f32 * 0.5;
     let Some(path) = p.get("points") else {
@@ -76,6 +87,70 @@ fn shape(p: &Value, range: std::ops::Range<usize>, rate: u32) -> Result<Shape> {
         return Err(bad(EDIT, "A lasso needs at least three points"));
     }
     Ok(Shape::Lasso(points))
+}
+
+fn selected_channel(p: &Value, count: usize) -> Result<Option<usize>> {
+    match p["channel"].as_str() {
+        None if p.get("channel").is_none() => Ok(None),
+        Some("both") => Ok(None),
+        Some("left") => Ok(Some(0)),
+        Some("right") if count == 2 => Ok(Some(1)),
+        _ => Err(bad(EDIT, "Unavailable channel")),
+    }
+}
+
+/// Render the selected interval in isolation. Preview uses the same edit path as commit.
+pub fn monitor(s: &Session, p: &Value, mode: &str) -> Result<(Session, soundcraft_time::Range)> {
+    use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+    let id = clip_id(p, EDIT)?;
+    let (_, clip) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
+    let pos = |key: &str| p[key].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(EDIT, "Invalid preview range"));
+    let range = pos("start")?..pos("end")?;
+    let mut data = samples(s, id)?;
+    if range.is_empty() || range.end > data[0].len() {
+        return Err(bad(EDIT, "Invalid preview range"));
+    }
+    let selected = selected_channel(p, data.len())?;
+    match mode {
+        "before" => {}
+        "solo" => {
+            let area = selection_shape(p, range.clone(), s.sample_rate.hz())?;
+            for ch in &mut data {
+                let dry = ch[range.clone()].to_vec();
+                spectral_edit::process(ch, range.clone(), s.sample_rate.hz(), &area, Change::Gain(0.0)).map_err(|m| bad(EDIT, m))?;
+                for (x, y) in ch[range.clone()].iter_mut().zip(dry) {
+                    *x = y - *x;
+                }
+            }
+        }
+        "after" | "difference" => {
+            let mut scratch = Engine::new(s.clone());
+            edit(&mut scratch, p)?;
+            let processed = samples(scratch.session(), id)?;
+            if processed[0].len() != data[0].len() {
+                return Err(bad(EDIT, "Preview requires a length-preserving edit"));
+            }
+            if mode == "after" {
+                data = processed;
+            } else {
+                for (x, y) in data.iter_mut().flatten().zip(processed.into_iter().flatten()) {
+                    *x -= y;
+                }
+            }
+        }
+        _ => return Err(bad(EDIT, "Invalid preview mode")),
+    }
+    let channels: Vec<_> =
+        data.into_iter().enumerate().filter(|(i, _)| selected.is_none_or(|c| c == *i)).map(|(_, ch)| ch[range.clone()].to_vec()).collect();
+    let mut out = Session { sample_rate: s.sample_rate, ..Session::default() };
+    let format = if channels.len() == 1 { ChannelFormat::Mono } else { ChannelFormat::Stereo };
+    let src = crate::io::add_source(&mut out, "Preview", AudioBuffer { sample_rate: s.sample_rate.hz(), channels }, None, FileFormat::Wav);
+    let track = out.add_track(TrackKind::Audio, format, None);
+    let start = clip.start.saturating_add(range.start as i64);
+    let len = range.len() as i64;
+    let new_id = out.new_clip_id();
+    crate::edit::place_clip(&mut out, track, Clip::audio(new_id, "Preview", src, 0, start, len));
+    Ok((out, soundcraft_time::Range::new(start, start.saturating_add(len))))
 }
 
 fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -112,7 +187,7 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let range = a as usize..b as usize;
     let spectral = if matches!(op, "band" | "repair") {
-        let area = shape(p, range.clone(), rate)?;
+        let area = selection_shape(p, range.clone(), rate)?;
         let change =
             if op == "repair" { Change::Repair(if p.get("strength").is_some() { number("strength")? } else { 1.0 }) } else { Change::Gain(gain) };
         Some((area, change))
@@ -120,7 +195,11 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
         None
     };
     let mut channels = samples(s, id)?;
-    for ch in &mut channels {
+    let channel = selected_channel(p, channels.len())?;
+    for (index, ch) in channels.iter_mut().enumerate() {
+        if channel.is_some_and(|c| c != index) {
+            continue;
+        }
         if let Some((area, change)) = &spectral {
             spectral_edit::process(ch, range.clone(), rate, area, *change).map_err(|msg| bad(EDIT, msg))?;
             continue;
@@ -203,6 +282,22 @@ mod tests {
             }
             assert!(e.undo());
         }
+    }
+
+    #[test]
+    fn monitor_and_channel_edits_do_not_leak() {
+        let (mut e, id, _) = fixture();
+        let p = json!({"clip":id.0,"start":1,"end":3,"operation":"silence","channel":"right"});
+        let before = samples(e.session(), id).unwrap();
+        let (out, r) = monitor(e.session(), &p, "difference").unwrap();
+        let clip = out.tracks.iter().flat_map(|t| t.clips()).next().unwrap();
+        assert_eq!(samples(&out, clip.id).unwrap(), vec![vec![0.2, 0.3]]);
+        assert_eq!(r.start, 101);
+        assert!(!e.can_undo());
+        e.execute(EDIT, &p).unwrap();
+        let result = samples(e.session(), id).unwrap();
+        assert_eq!(result[0], before[0]);
+        assert_eq!(result[1], vec![0.1, 0.0, 0.0, 0.4]);
     }
 
     #[test]

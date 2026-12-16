@@ -54,6 +54,22 @@ impl SoundApp {
         self.edit_layout.last_follow_to = None;
     }
 
+    pub(crate) fn monitor_wave(&mut self, session: soundcraft_model::Session, range: Range) -> Result<(), String> {
+        if self.engine.transport.recording {
+            return Err(crate::localization::text("Stop recording first").to_owned());
+        }
+        if let Some(player) = &self.player {
+            player.update_session(std::sync::Arc::new(session));
+            player.play(range.start, Some(range.end), Some(range));
+        } else {
+            self.sim = Some((range.start, Some(range.end), Some(range)));
+        }
+        self.play_loop = Some(range);
+        self.engine.transport.playing = true;
+        self.engine.transport.position = range.start;
+        Ok(())
+    }
+
     pub(crate) fn stop_play(&mut self) {
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.

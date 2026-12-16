@@ -51,6 +51,7 @@ impl Analysis {
 /// straight in the editor's square-root frequency scale.
 pub enum Shape {
     Band(f32, f32),
+    Union(Vec<Shape>),
     Lasso(Vec<(usize, f32)>),
     Brush { points: Vec<(usize, f32)>, samples: usize, hz: f32 },
 }
@@ -60,6 +61,7 @@ impl Shape {
     pub fn spans(&self, x: usize) -> Vec<(f32, f32)> {
         let mut spans = Vec::new();
         match self {
+            Self::Union(areas) => return areas.iter().flat_map(|area| area.spans(x)).collect(),
             Self::Band(lo, hi) => spans.push((*lo, *hi)),
             Self::Lasso(points) => {
                 let mut hits = Vec::new();

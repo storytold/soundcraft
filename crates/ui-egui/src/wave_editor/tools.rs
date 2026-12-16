@@ -12,6 +12,9 @@ pub(super) enum Mode {
 
 pub(super) struct Tools {
     pub mode: Mode,
+    pub channel: &'static str,
+    pub repair_preview: bool,
+    pub more: Vec<Vec<(usize, f32)>>,
     pub points: Vec<(usize, f32)>,
     ms: f32,
     hz: f32,
@@ -21,7 +24,17 @@ pub(super) struct Tools {
 
 impl Default for Tools {
     fn default() -> Self {
-        Self { mode: Mode::Rectangle, points: Vec::new(), ms: 40.0, hz: 200.0, strength: 100.0, cursor: (0, 1000.0) }
+        Self {
+            channel: "both",
+            repair_preview: false,
+            more: Vec::new(),
+            mode: Mode::Rectangle,
+            points: Vec::new(),
+            ms: 40.0,
+            hz: 200.0,
+            strength: 100.0,
+            cursor: (0, 1000.0),
+        }
     }
 }
 
@@ -37,6 +50,10 @@ impl Tools {
         self.points.push(point);
     }
     pub fn params(&self, p: &mut serde_json::Value) {
+        p["channel"] = json!(self.channel);
+        if !self.more.is_empty() {
+            p["additional"] = json!(self.more);
+        }
         p["strength"] = json!(self.strength / 100.0);
         if !self.points.is_empty() {
             p["points"] = json!(self.points);
@@ -61,7 +78,7 @@ impl Tools {
         let shape = if self.mode == Mode::Brush {
             Shape::Brush { points: self.points.clone(), samples: self.radius(rate), hz: self.hz }
         } else {
-            Shape::Lasso(self.points.clone())
+            Shape::Union(self.more.iter().chain(std::iter::once(&self.points)).cloned().map(Shape::Lasso).collect())
         };
         let paint = paint.with_clip_rect(paint.clip_rect().intersect(spec));
         let color = Color32::from_rgb(255, 230, 149);
@@ -107,6 +124,7 @@ impl Editor {
     }
 
     fn clear_path(&mut self) {
+        self.tools.more.clear();
         self.tools.points.clear();
         self.band = None;
         self.selection = 0..self.audio[0].len();
@@ -126,6 +144,11 @@ impl Editor {
             if ui.button(text("Remove last point")).clicked() {
                 self.tools.points.pop();
             }
+            if self.tools.mode == Mode::Lasso
+                && ui.add_enabled(self.tools.points.len() >= 3 && self.tools.more.len() < 8, egui::Button::new(text("Keep area"))).clicked()
+            {
+                self.tools.more.push(std::mem::take(&mut self.tools.points));
+            }
             if ui.button(text("Clear selection")).clicked() {
                 self.clear_path();
             }
@@ -138,7 +161,7 @@ impl Editor {
         let r = self.tools.radius(rate);
         let mut start = n;
         let mut end = 0;
-        for &(i, _) in &self.tools.points {
+        for &(i, _) in self.tools.more.iter().flatten().chain(&self.tools.points) {
             start = start.min(i.saturating_sub(r));
             end = end.max((i + r).min(n));
         }
