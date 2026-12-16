@@ -102,7 +102,7 @@ const ERR_FORMAT_NOT_SUPPORTED: i32 = -10868;
 
 /// How asking the unit to clear a bus's channel layout went.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Cleared {
+pub(crate) enum ClearOutcome {
     /// The unit cleared it.
     Cleared,
     /// The unit has no layout property on the bus (`kAudioUnitErr_InvalidProperty`).
@@ -112,13 +112,13 @@ pub(crate) enum Cleared {
     Kept(i32),
 }
 
-impl Cleared {
+impl ClearOutcome {
     /// What the unit's answer to a clear (`AudioUnitSetProperty` with no value) means.
-    pub(crate) fn from_status(st: i32) -> Cleared {
+    pub(crate) fn from_status(st: i32) -> ClearOutcome {
         match st {
-            0 => Cleared::Cleared,
-            ERR_INVALID_PROPERTY => Cleared::NotTaken,
-            st => Cleared::Kept(st),
+            0 => ClearOutcome::Cleared,
+            ERR_INVALID_PROPERTY => ClearOutcome::NotTaken,
+            st => ClearOutcome::Kept(st),
         }
     }
 }
@@ -130,7 +130,7 @@ impl Cleared {
 /// clear the unit accepted may still leave one (a unit can set its own for the new format), and
 /// a read-only one is never cleared. `Err` is a layout that doesn't fit, with the clear's refusal
 /// when there was one, or a read that failed, so the format isn't used under a stale layout.
-pub(crate) fn settle(channels: usize, cleared: Cleared, set: bool, read: impl FnOnce() -> Result<BusLayout, i32>) -> Result<(), i32> {
+pub(crate) fn settle(channels: usize, cleared: ClearOutcome, set: bool, read: impl FnOnce() -> Result<BusLayout, i32>) -> Result<(), i32> {
     if set {
         return Ok(());
     }
@@ -138,8 +138,8 @@ pub(crate) fn settle(channels: usize, cleared: Cleared, set: bool, read: impl Fn
         BusLayout::NotTaken | BusLayout::Empty => Ok(()),
         BusLayout::Layout { channels: n, .. } if n as usize == channels => Ok(()),
         BusLayout::Layout { .. } => Err(match cleared {
-            Cleared::Kept(st) => st,
-            Cleared::Cleared | Cleared::NotTaken => ERR_FORMAT_NOT_SUPPORTED,
+            ClearOutcome::Kept(st) => st,
+            ClearOutcome::Cleared | ClearOutcome::NotTaken => ERR_FORMAT_NOT_SUPPORTED,
         }),
     }
 }
@@ -191,16 +191,16 @@ mod tests {
     #[test]
     fn a_format_is_kept_only_under_a_layout_that_fits_it() {
         let stereo = || Ok(BusLayout::Layout { tag: TAG_STEREO, channels: 2 });
-        let read_only = Cleared::from_status(ERR_PROPERTY_NOT_WRITABLE);
-        assert_eq!(read_only, Cleared::Kept(ERR_PROPERTY_NOT_WRITABLE), "a read-only layout is not cleared");
-        assert_eq!(Cleared::from_status(ERR_INVALID_PROPERTY), Cleared::NotTaken);
+        let read_only = ClearOutcome::from_status(ERR_PROPERTY_NOT_WRITABLE);
+        assert_eq!(read_only, ClearOutcome::Kept(ERR_PROPERTY_NOT_WRITABLE), "a read-only layout is not cleared");
+        assert_eq!(ClearOutcome::from_status(ERR_INVALID_PROPERTY), ClearOutcome::NotTaken);
         assert_eq!(settle(4, read_only, false, stereo), Err(ERR_PROPERTY_NOT_WRITABLE), "the read-only stereo layout stays");
-        assert!(settle(4, Cleared::Cleared, false, stereo).is_err(), "a clear that left stereo in place");
-        assert_eq!(settle(4, Cleared::Cleared, false, || Ok(BusLayout::Empty)), Ok(()));
-        assert_eq!(settle(4, Cleared::NotTaken, false, || Ok(BusLayout::NotTaken)), Ok(()));
+        assert!(settle(4, ClearOutcome::Cleared, false, stereo).is_err(), "a clear that left stereo in place");
+        assert_eq!(settle(4, ClearOutcome::Cleared, false, || Ok(BusLayout::Empty)), Ok(()));
+        assert_eq!(settle(4, ClearOutcome::NotTaken, false, || Ok(BusLayout::NotTaken)), Ok(()));
         assert_eq!(settle(4, read_only, false, || Ok(BusLayout::Layout { tag: TAG_USE_DESCRIPTIONS, channels: 4 })), Ok(()));
         assert_eq!(settle(2, read_only, false, stereo), Ok(()), "a read-only layout that fits");
-        assert_eq!(settle(4, Cleared::Cleared, false, || Err(-10851)), Err(-10851), "a failed read is not an absent layout");
+        assert_eq!(settle(4, ClearOutcome::Cleared, false, || Err(-10851)), Err(-10851), "a failed read is not an absent layout");
         let unread = || -> Result<BusLayout, i32> { panic!("our layout was just set") };
         assert_eq!(settle(2, read_only, true, unread), Ok(()));
     }

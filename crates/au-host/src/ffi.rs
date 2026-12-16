@@ -6,7 +6,7 @@
 //! host callbacks read are leaked `Box`es freed only after the unit is disposed, and output buffers
 //! are re-pointed before each render.
 
-use crate::channel_layout::{self, AudioChannelLayout, BusLayout, Cleared, TAG_LAYOUT_SIZE};
+use crate::channel_layout::{self, AudioChannelLayout, BusLayout, ClearOutcome, TAG_LAYOUT_SIZE};
 use soundcraft_dsp::Transport;
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr;
@@ -654,7 +654,7 @@ impl Instance {
             }
             // A layout from an earlier try or configure would not match a wider format.
             let cleared_o = self.clear_channel_layout(SCOPE_OUTPUT);
-            let cleared_i = if self.has_input { self.clear_channel_layout(SCOPE_INPUT) } else { Cleared::NotTaken };
+            let cleared_i = if self.has_input { self.clear_channel_layout(SCOPE_INPUT) } else { ClearOutcome::NotTaken };
             let o = self.format(SCOPE_OUTPUT, sample_rate, ch);
             let i = if self.has_input { self.format(SCOPE_INPUT, sample_rate, ch) } else { 0 };
             if o != 0 || i != 0 {
@@ -719,18 +719,18 @@ impl Instance {
     /// the channel count. A null value of size 0 is how a property is cleared. A unit with no
     /// layout property says so; a read-only layout, or one the bus requires, is kept, which
     /// [`Self::settle_channel_layout`] then checks against the format.
-    fn clear_channel_layout(&self, scope: u32) -> Cleared {
+    fn clear_channel_layout(&self, scope: u32) -> ClearOutcome {
         // SAFETY: a null pointer with size 0 asks the unit to clear the property; it reads nothing.
         let st = unsafe { AudioUnitSetProperty(self.unit, PROP_AUDIO_CHANNEL_LAYOUT, scope, 0, ptr::null(), 0) };
         Self::log_layout_refusal("clear", scope, st);
-        Cleared::from_status(st)
+        ClearOutcome::from_status(st)
     }
 
     /// Gives the bus the layout for `channels` channels, after the format, and makes sure no
     /// layout that doesn't fit them is left ([`channel_layout::settle`]): `cleared` is how
     /// clearing the bus went. When the unit didn't take our layout, the one it reports now must
     /// be absent or have `channels` channels, or the format isn't used.
-    fn settle_channel_layout(&self, scope: u32, channels: usize, cleared: Cleared) -> Result<(), OSStatus> {
+    fn settle_channel_layout(&self, scope: u32, channels: usize, cleared: ClearOutcome) -> Result<(), OSStatus> {
         let set = self.set_channel_layout(scope, channels);
         channel_layout::settle(channels, cleared, set, || self.channel_layout(scope))
     }
