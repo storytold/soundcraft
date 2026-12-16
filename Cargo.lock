@@ -8805,6 +8805,8 @@ name = "xtask"
 version = "0.21.0"
 dependencies = [
  "serde_json",
+ "syn 2.0.119",
+ "toml",
 ]
 
 [[package]]
