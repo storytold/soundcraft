@@ -315,6 +315,15 @@ fn open_with_zoom_toggle_off(s: &mut Session) {
     }
 }
 
+/// Options > Monitor Input on Record-Enabled Tracks always starts off: a saved "on" is ignored,
+/// so opening a session made elsewhere never feeds armed inputs back to the speakers (#42). It
+/// stays a session flag the audio code reads, and can be turned on again once the session is open.
+fn open_with_armed_input_monitoring_off(s: &mut Session) {
+    if s.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT) {
+        s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, false);
+    }
+}
+
 impl Default for Engine {
     fn default() -> Self {
         let mut s = Session::default();
@@ -335,6 +344,7 @@ impl Engine {
         install_panic_hook();
         no_input::upgrade_legacy_inputs(&mut session);
         open_with_zoom_toggle_off(&mut session);
+        open_with_armed_input_monitoring_off(&mut session);
         let doc = Arc::new(session);
         Engine {
             #[cfg(any(unix, windows))]
@@ -474,6 +484,7 @@ impl Engine {
     pub fn replace_session(&mut self, mut s: Session) {
         no_input::upgrade_legacy_inputs(&mut s);
         open_with_zoom_toggle_off(&mut s);
+        open_with_armed_input_monitoring_off(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.stopped_bar_step_revision = None;
         self.transport_requests.clear();

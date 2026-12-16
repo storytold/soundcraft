@@ -148,6 +148,10 @@ pub(crate) struct AudioState {
     read: f64,
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
+    /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
+    /// holds may be older than the device period, so the first callback that reads it again keeps
+    /// only the newest input ([`record::InputRing::keep_latest`]).
+    input_unread: bool,
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
@@ -257,6 +261,7 @@ impl AudioState {
             read: 0.0,
             device_rate,
             input: None,
+            input_unread: false,
             recording: false,
             punch: None,
             midi: None,
@@ -839,6 +844,14 @@ impl AudioState {
             if let Some(ring) = &self.input {
                 ring.clear();
             }
+            self.input_unread = true;
+        } else if self.input_unread {
+            // Reading it again: the input device may have refilled it after the last clear, or
+            // that clear was skipped while the device held the lock. Keep only this callback's
+            // worth of the newest input, so monitoring starts fresh; try again next time if the
+            // device holds the lock now.
+            let session_rate = self.session.sample_rate.hz();
+            self.input_unread = !self.input.as_ref().is_none_or(|ring| ring.keep_latest(callback_frames, session_rate));
         }
         let monitoring = midi_live || audio_monitoring;
         if !self.playing && !monitoring {

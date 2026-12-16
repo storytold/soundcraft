@@ -818,6 +818,21 @@ impl InputRing {
         }
     }
 
+    /// Drop all but the newest input for `frames` frames at `session_rate` (rounded up to whole
+    /// input frames), so monitoring that starts again begins with fresh input. Works in place, no
+    /// allocation. False, changing nothing, if the input callback holds the lock.
+    pub fn keep_latest(&self, frames: usize, session_rate: u32) -> bool {
+        let Ok(mut s) = self.state.try_lock() else { return false };
+        let ch = self.channels.load(Ordering::Relaxed).max(1);
+        let step = if self.rate == 0 || session_rate == 0 { 1.0 } else { f64::from(self.rate) / f64::from(session_rate) };
+        let keep = ((frames as f64 * step).ceil() as usize).saturating_mul(ch);
+        let excess = s.data.len().saturating_sub(keep);
+        // Whole frames only, so the channels stay in step.
+        s.data.drain(..excess - excess % ch);
+        s.phase = 0.0;
+        true
+    }
+
     /// Fill `out` (planar, at `session_rate`) with up to `frames` frames, converting from the
     /// input rate. Missing frames are silence.
     pub fn pop_into(&self, out: &mut [Vec<f32>], frames: usize, session_rate: u32) {

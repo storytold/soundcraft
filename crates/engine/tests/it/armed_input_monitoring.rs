@@ -1,6 +1,6 @@
 //! Options > Monitor Input on Record-Enabled Tracks, reached headless through its command.
 use serde_json::json;
-use soundcraft_engine::Engine;
+use soundcraft_engine::{Engine, io};
 use soundcraft_mix::MixEngine;
 use soundcraft_model::{ChannelFormat, Route, TrackKind};
 
@@ -49,4 +49,31 @@ fn undo_and_redo_of_another_edit_leave_the_option_as_it_is() {
     e.execute("options.monitor_record_enabled_input", &json!({"value": false})).unwrap();
     assert!(e.redo());
     assert!(stopped_block(&e).abs() < 1e-6, "redo does not turn the option back on");
+}
+
+/// A session saved with the option on opens with it off, so opening a session made elsewhere never
+/// feeds armed inputs to the speakers; it can still be turned on once the session is open.
+#[test]
+fn a_session_saved_with_the_option_on_opens_with_it_off() {
+    let mut e = Engine::default();
+    let t = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let track = e.session_mut().track_mut(t).unwrap();
+    track.mixer.record_arm = true;
+    track.mixer.input = Route::Hardware("In 1".into());
+    e.execute("options.monitor_record_enabled_input", &json!({"value": true})).unwrap();
+    assert!(stopped_block(&e) > 0.1, "on before saving");
+    let path = std::env::temp_dir().join(format!("soundcraft-armed-input-option-{}.scraft", std::process::id()));
+    io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+    let saved = std::fs::read_to_string(&path).unwrap();
+    assert!(saved.contains(soundcraft_mix::MONITOR_ARMED_INPUT), "the file says the option is on");
+    let mut reopened = Engine::default();
+    io::open_session(&mut reopened, &path).unwrap();
+    std::fs::remove_file(&path).unwrap();
+    // Record-enable is not kept in the file: arm the reopened track again.
+    let track = reopened.session_mut().track_mut(t).unwrap();
+    track.mixer.record_arm = true;
+    track.mixer.input = Route::Hardware("In 1".into());
+    assert!(stopped_block(&reopened).abs() < 1e-6, "a saved \"on\" is ignored when the session opens");
+    reopened.execute("options.monitor_record_enabled_input", &json!({"value": true})).unwrap();
+    assert!(stopped_block(&reopened) > 0.1, "it can still be turned on after opening");
 }

@@ -895,6 +895,40 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
     assert!(out.iter().all(|x| x.abs() < 0.2), "and only the fresh input, not the 0.5 rendered before");
 }
 
+/// Input the device queued while nothing read it (after the last clear while stopped, or past a
+/// clear skipped because the device held the lock) is dropped when monitoring turns on: only the
+/// newest callback's worth is heard, not the older input in front of it.
+#[test]
+fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(t).unwrap().mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    let ring = record::InputRing::new(1, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    let mut out = vec![0.0f32; 2048 * 2];
+    st.fill(&mut out, 2);
+    assert!(out.iter().all(|x| x.abs() < 1e-6), "unmonitored: silence");
+    // The device goes on queuing input after that callback's clear: older input, then the newest.
+    ring.push(&[0.5; 8192]);
+    ring.push(&[0.1; 2048]);
+    let mut on = (*st.session).clone();
+    on.track_mut(t).unwrap().mixer.input_monitor = true;
+    tx.send(Cmd::Session(Arc::new(on), Vec::new())).unwrap();
+    st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| x.abs() > 0.05), "monitored: the input is heard");
+    assert!(out.iter().all(|x| x.abs() < 0.2), "only the newest input, not the 0.5 queued before it");
+}
+
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.
 fn keyboard_session() -> (AudioState, std::sync::mpsc::Sender<Cmd>, Arc<midi::MidiFeed>, soundcraft_model::Session, TrackId) {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};

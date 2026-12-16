@@ -257,8 +257,8 @@ pub(crate) enum ArmedInput {
     Clips,
     /// Recording with no punch range: their input for the whole block.
     Input,
-    /// A punch range covers frames `from..to` of the block: their input there, their clips
-    /// around it. The clips (and their clip effects) are rendered across the whole block, so a
+    /// A punch range covers frames `from..to` of the block: their input there (silence with
+    /// Options > Monitor Input on Record-Enabled Tracks off), their clips around it. The clips (and their clip effects) are rendered across the whole block, so a
     /// clip that spans the punch comes back at the punch-out with its effects up to date.
     Punch { from: usize, to: usize },
 }
@@ -312,6 +312,13 @@ fn monitor_input_span(t: &Track, strip: &mut Strip, live: &LiveInput<'_>, from: 
         for (i, d) in dst.iter_mut().enumerate().take(to).skip(from) {
             *d = src.get(i).copied().unwrap_or(0.0);
         }
+    }
+}
+
+/// Silence frames `from..to` of the strip's block, in place: no allocation.
+fn silence_span(strip: &mut Strip, from: usize, to: usize) {
+    for dst in strip.buf.iter_mut() {
+        dst.iter_mut().take(to).skip(from).for_each(|d| *d = 0.0);
     }
 }
 
@@ -574,13 +581,18 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             monitor_input(t, strip, live, frames);
         }
         TrackKind::Audio if live.monitor_only => {}
-        // With Options > Monitor Input on Record-Enabled Tracks on, inside the punch an armed track
-        // plays its input, or nothing (no input, or no device to give it): never the take it replaces.
-        // With the option off it falls through to its clips, take included; its input is only captured (#42).
-        TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) && crate::monitors_armed_input(s) => {
+        // Inside the punch an armed track never plays the take it replaces. With Options > Monitor
+        // Input on Record-Enabled Tracks on it plays its input there, or nothing (no input, or no
+        // device to give it); with the option off, nothing: its input is only captured (#42). Its
+        // clips play before and after the punch either way.
+        TrackKind::Audio if t.mixer.record_arm && matches!(live.armed_input, ArmedInput::Punch { .. }) => {
             render_audio_clips(s, t, strip, blk);
             if let ArmedInput::Punch { from, to } = live.armed_input {
-                monitor_input_span(t, strip, live, from, to);
+                if crate::monitors_armed_input(s) {
+                    monitor_input_span(t, strip, live, from, to);
+                } else {
+                    silence_span(strip, from, to);
+                }
             }
         }
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped

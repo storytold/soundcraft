@@ -1340,10 +1340,11 @@ fn a_punch_switches_to_the_input_at_its_samples() {
     }
 }
 
-/// With Options > Monitor Input on Record-Enabled Tracks off (the default), an armed track keeps
-/// playing its clip through the punch: the input is captured, not heard (#42).
+/// With Options > Monitor Input on Record-Enabled Tracks off (the default), an armed track is
+/// silent inside the punch (neither the take it replaces nor its input, which is only captured)
+/// and plays its clip in the pre- and post-roll (#42).
 #[test]
-fn a_punch_with_the_option_off_keeps_playing_the_clip() {
+fn a_punch_with_the_option_off_is_silent_inside_and_plays_the_clip_around_it() {
     let (mut s, t) = session_with_dc(0.5, 4800);
     s.edit.click = false;
     s.track_mut(t).unwrap().mixer.input = Route::Hardware("In 1".into());
@@ -1359,7 +1360,11 @@ fn a_punch_with_the_option_off_keeps_playing_the_clip() {
         eng.render(&s, b * 512, 512, &mut out);
         for (i, x) in out[0].iter().enumerate() {
             let at = b * 512 + i as i64;
-            assert!((x - clip).abs() < 1e-3, "sample {at} (punch {}): {x}, want the clip's {clip}", punch.contains(at));
+            if punch.contains(at) {
+                assert!(x.abs() < 1e-6, "sample {at}, inside the punch: {x}, want silence");
+            } else {
+                assert!((x - clip).abs() < 1e-3, "sample {at}, outside the punch: {x}, want the clip's {clip}");
+            }
         }
     }
 }
