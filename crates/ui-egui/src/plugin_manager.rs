@@ -190,9 +190,10 @@ pub struct PluginManager {
     read_warned: bool,
     /// The control that had the keyboard last frame, to scroll a newly focused one into view.
     last_focus: Option<egui::Id>,
-    /// The last read ran under an agent's roots, which can keep the settings file out of reach: the first frame
-    /// outside them reads again, so the window doesn't keep what the agent was shown.
-    scoped: bool,
+    /// The read roots the last read ran under (`None` with no roots in force), which decide whether the settings file
+    /// was in reach: the first frame under other roots (leaving them, entering them, or another set) reads again, so
+    /// the window shows what the caller in force may see and doesn't keep what another was shown.
+    read_roots: Option<Vec<std::path::PathBuf>>,
 }
 
 impl PluginManager {
@@ -328,8 +329,15 @@ fn refresh(app: &mut SoundApp) {
         app.plugin_manager.recount |= !app.plugin_manager.stale;
         app.plugin_manager.stale = true;
     }
-    let confined = soundcraft_engine::file_access::current().is_some();
-    if app.plugin_manager.scoped && !confined {
+    // Read under other read roots than now (an agent's, another agent's, or none): the marks and settings it found may
+    // not be the ones in reach.
+    let roots = soundcraft_engine::file_access::current();
+    let same_roots = match (&app.plugin_manager.read_roots, &roots) {
+        (None, None) => true,
+        (Some(was), Some(now)) => now.read_folders().eq(was.iter().map(std::path::PathBuf::as_path)),
+        _ => false,
+    };
+    if !same_roots {
         app.plugin_manager.stale = true;
     }
     // Read at least once: a window restored from the saved layout was never opened.
@@ -338,7 +346,7 @@ fn refresh(app: &mut SoundApp) {
         return;
     }
     app.plugin_manager.stale = false;
-    app.plugin_manager.scoped = confined;
+    app.plugin_manager.read_roots = roots.map(|r| r.read_folders().map(std::path::Path::to_path_buf).collect());
     app.plugin_manager.reads += 1;
     let messages_before = app.engine.messages_total();
     if let Ok(v) = run_noted(app, "plugins.list", json!({"all": true})) {
@@ -804,6 +812,34 @@ mod tests {
         super::refresh(&mut app);
         assert_eq!(app.plugin_manager.reads, again, "then idle");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Entering an agent's roots, or moving to another agent's, reads again: a hidden mark read from the settings file
+    /// outside the roots isn't shown under roots that leave the file out, and roots that reach it show it again.
+    #[test]
+    fn other_roots_read_the_list_again() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let base = std::env::temp_dir().join(format!("sc-manager-two-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (settings, elsewhere) = (base.join("settings"), base.join("agent"));
+        std::fs::create_dir_all(&settings).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(settings.join(soundcraft_engine::plugin_catalog::PREFS_FILE), r#"{"hidden": ["compressor"]}"#).unwrap();
+        let away = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
+        let reaching = AutomationRoots::new(&[settings.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.engine.set_settings_dir(&settings);
+        let hidden = |app: &crate::SoundApp| app.plugin_manager.rows.iter().any(|r| r.id == "compressor" && r.hidden);
+        super::refresh(&mut app);
+        assert!(hidden(&app), "read outside any roots");
+        confine(Some(&away), || super::refresh(&mut app));
+        assert!(!hidden(&app), "roots that leave the settings file out don't show its marks");
+        confine(Some(&reaching), || super::refresh(&mut app));
+        assert!(hidden(&app), "another agent's roots that reach the file show them");
+        let reads = app.plugin_manager.reads;
+        confine(Some(&reaching), || super::refresh(&mut app));
+        assert_eq!(app.plugin_manager.reads, reads, "then idle under the same roots");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// A plugin this window still shows as new sorts with the new ones after a reread reports it scanned.
