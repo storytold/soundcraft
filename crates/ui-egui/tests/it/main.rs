@@ -35,6 +35,7 @@ mod media_catalog;
 mod menu_search;
 mod midi_double_click;
 mod midi_editor_keys;
+mod midi_fretboard;
 mod midi_front_visibility;
 mod midi_inputs;
 mod midi_panel;

@@ -1,4 +1,6 @@
-//! The MIDI Editor: a piano roll with a velocity lane, docked under the Edit window.
+//! The MIDI Editor: a piano roll with a velocity lane, or a fretboard, docked under the Edit window.
+
+mod fretboard;
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
@@ -24,6 +26,8 @@ pub struct MidiEditorState {
     /// What the editor last said through its live region (see [`live_region`]), and how many
     /// times it has spoken, which gives each announcement a node of its own.
     pub announcement: Option<(u64, String)>,
+    /// Where the Fretboard view's cursor is.
+    pub(crate) fret: fretboard::FretCursor,
 }
 
 impl MidiEditorState {
@@ -273,6 +277,23 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let Some((track, clip)) = app.engine.session().find_clip(cid).map(|(t, c)| (t, c.clone())) else { return };
     let ClipContent::Midi { sequence } = &clip.content else { return };
     let track_color = app.engine.session().track(track).map_or([120, 120, 200], |t| t.color);
+    let grid_ticks = grid_ticks_of(app);
+    if MidiEditorView::current(app.engine.session()) == MidiEditorView::Fretboard {
+        ui.painter().text(
+            pos2(info_x, header.center().y),
+            Align2::LEFT_CENTER,
+            crate::localized_format!(
+                "{name} · {notes} notes · click a fret, or use the arrows and Enter, to write it at the insertion point",
+                name = clip.name,
+                notes = sequence.notes.len()
+            ),
+            regular(11.0),
+            t.text_dim,
+        );
+        midi_toolbar(app, ui, header, cid, grid_ticks);
+        fretboard::show(app, ui, Rect::from_min_max(pos2(full.min.x, header.max.y), full.max), cid);
+        return;
+    }
     ui.painter().text(
         pos2(info_x, header.center().y),
         Align2::LEFT_CENTER,
@@ -285,7 +306,6 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         regular(11.0),
         t.text_dim,
     );
-    let grid_ticks = grid_ticks_of(app);
     midi_toolbar(app, ui, header, cid, grid_ticks);
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
@@ -329,7 +349,7 @@ fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
     match view {
         MidiEditorView::PianoRoll => ("piano_keys", crate::localization::text("Piano roll")),
         MidiEditorView::StepGrid => ("drum", crate::localization::text("Step Sequencer (not available yet)")),
-        MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard (not available yet)")),
+        MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard")),
     }
 }
 

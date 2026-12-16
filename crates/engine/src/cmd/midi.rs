@@ -23,13 +23,22 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("midi.note_edit", "Edit Note", [], None, "{clip, index, pitch?, start_ticks?, length_ticks?, velocity?}", always, note_edit),
         cmd!("midi.note_delete", "Delete Notes", [], None, "{clip, indices: [n]}", always, note_delete),
         cmd!("midi.notes_move", "Move Notes", [], None, "{clip, indices: [n], ticks?: 0, semitones?: 0}", always, notes_move),
+        cmd!(
+            "midi.fret_write",
+            "Write Fret Note",
+            [],
+            None,
+            "{clip, string: 1-6 (1 = high E, standard tuning), fret: 0-24, start_ticks? (default: the insertion point, which then moves on by the length), length_ticks? (default: the grid), velocity?: 100}",
+            always,
+            fret_write
+        ),
         cmd!(noundo "midi.editor_view", "MIDI Editor View", [], None, "{view?: piano_roll|step_grid|fretboard} (without view: the current one)", always, editor_view),
     ]
 }
 
-/// How the MIDI Editor shows the clip it edits. Only the piano roll exists so far; the Step
-/// Sequencer (#2394, whose `midi.step_grid` and `midi.step_set` commands it will host) and the
-/// fretboard are named so the editor's view switch can show them as not available yet.
+/// How the MIDI Editor shows the clip it edits: the piano roll or the fretboard. The Step
+/// Sequencer (#2394, whose `midi.step_grid` and `midi.step_set` commands it will host) is named so
+/// the editor's view switch can show it as not available yet.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MidiEditorView {
     PianoRoll,
@@ -55,7 +64,7 @@ impl MidiEditorView {
 
     /// Whether the editor can show this view yet.
     pub fn available(self) -> bool {
-        self == MidiEditorView::PianoRoll
+        self != MidiEditorView::StepGrid
     }
 
     /// The view the MIDI Editor shows in `s`. A saved value naming a view that is not available
@@ -80,16 +89,85 @@ fn editor_view(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let view = MidiEditorView::from_id(id).ok_or_else(|| bad("midi.editor_view", "unknown view; use piano_roll, step_grid or fretboard"))?;
     if !view.available() {
-        let name = match view {
-            MidiEditorView::StepGrid => "Step Sequencer",
-            _ => "fretboard",
-        };
-        return Err(bad("midi.editor_view", format!("the {name} view is not available yet")));
+        return Err(bad("midi.editor_view", "the Step Sequencer view is not available yet"));
     }
     if MidiEditorView::current(e.session()) != view {
         e.session_mut().edit.values.insert(VIEW_KEY.to_string(), f64::from(view as u8));
     }
     Ok(json!({"view": view.id()}))
+}
+
+/// The open strings of a six-string guitar in standard tuning, as MIDI pitches, from string 1 (the
+/// high E) to string 6 (the low E).
+pub const STANDARD_TUNING: [u8; 6] = [64, 59, 55, 50, 45, 40];
+
+/// The highest fret `midi.fret_write` takes.
+pub const MAX_FRET: u8 = 24;
+
+/// The pitch of `fret` on `string` (1 = high E) in standard tuning, or `None` off the neck.
+pub fn fret_pitch(string: u8, fret: u8) -> Option<u8> {
+    let open = STANDARD_TUNING.get(usize::from(string).checked_sub(1)?)?;
+    (fret <= MAX_FRET).then(|| open + fret)
+}
+
+/// The grid step in ticks, from the session's grid value (a sixteenth for a non-musical grid).
+fn grid_ticks(s: &Session) -> i64 {
+    match s.edit.grid {
+        soundcraft_time::GridValue::Note { value, dotted, triplet } => {
+            let mut g = value.ticks();
+            if dotted {
+                g = g * 3 / 2;
+            }
+            if triplet {
+                g = g * 2 / 3;
+            }
+            g.max(1)
+        }
+        _ => TICKS_PER_QUARTER / 4,
+    }
+}
+
+/// Write the note a fret plays into a MIDI clip. Without `start_ticks` the note goes at the
+/// insertion point, which must be inside the clip, and the insertion point then moves on by the
+/// note's length, so successive frets write a line of notes.
+fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "midi.fret_write";
+    let id = clip_id(p, CMD)?;
+    let string = p.get("string").and_then(Value::as_u64).ok_or_else(|| bad(CMD, "`string` required: 1 (high E) to 6 (low E)"))?;
+    let fret = p.get("fret").and_then(Value::as_u64).ok_or_else(|| bad(CMD, "`fret` required: 0 to 24"))?;
+    let pitch = u8::try_from(string)
+        .ok()
+        .zip(u8::try_from(fret).ok())
+        .and_then(|(s, f)| fret_pitch(s, f))
+        .ok_or_else(|| bad(CMD, "no such fret: strings are 1 (high E) to 6 (low E), frets 0 to 24"))?;
+    let s = e.session();
+    let Some((_, clip)) = s.find_clip(id) else { return Err(bad(CMD, "no such clip")) };
+    let (sr, clip_start, clip_end) = (s.sample_rate, clip.start, clip.end());
+    let base = s.tempo.samples_to_ticks(clip_start, sr);
+    let len_ticks = s.tempo.samples_to_ticks(clip_end, sr) - base;
+    let length = i64_or(p, "length_ticks", grid_ticks(s)).max(1);
+    let at_insertion = p.get("start_ticks").is_none();
+    let start = if at_insertion {
+        let at = s.tempo.samples_to_ticks(s.edit.selection.start, sr) - base;
+        if !(0..len_ticks).contains(&at) {
+            return Err(bad(CMD, "the insertion point is outside the clip: place it inside the clip, or pass start_ticks"));
+        }
+        at
+    } else {
+        i64_or(p, "start_ticks", 0).max(0)
+    };
+    let velocity = i64_or(p, "velocity", 100);
+    let added = note_add(e, &json!({"clip": id.0, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": velocity}))?;
+    let mut reply = json!({"index": added["index"], "notes": added["notes"], "pitch": pitch, "name": soundcraft_midi::note_name(pitch), "start_ticks": start, "length_ticks": length});
+    if at_insertion {
+        let s = e.session_mut();
+        let next = s.tempo.tick_to_samples(base.saturating_add(start).saturating_add(length), sr);
+        s.edit.playhead = next;
+        s.edit.selection = soundcraft_time::Range::point(next);
+        e.transport_requests.push(crate::TransportRequest::Locate(next));
+        reply["next"] = json!(next);
+    }
+    Ok(reply)
 }
 
 fn seq_mut<'a>(e: &'a mut Engine, id: ClipId, cmd: &str) -> Result<&'a mut Sequence> {
@@ -226,12 +304,66 @@ mod tests {
     fn editor_view_keeps_the_piano_roll_and_refuses_views_not_built_yet() {
         let mut e = Engine::default();
         assert_eq!(e.execute("midi.editor_view", &json!({"view": "piano_roll"})).unwrap()["view"], "piano_roll");
-        for view in [json!("step_grid"), json!("fretboard"), json!("score"), json!(1), Value::Null] {
+        for view in [json!("step_grid"), json!("score"), json!(1), Value::Null] {
             let before = e.session().edit.values.clone();
             assert!(e.execute("midi.editor_view", &json!({"view": view})).is_err(), "{view} should be refused");
             assert_eq!(e.session().edit.values, before, "a refused {view} changed the settings");
             assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "piano_roll");
         }
+    }
+
+    #[test]
+    fn the_fretboard_view_can_be_chosen_and_kept() {
+        let mut e = Engine::default();
+        assert_eq!(e.execute("midi.editor_view", &json!({"view": "fretboard"})).unwrap()["view"], "fretboard");
+        assert_eq!(e.execute("midi.editor_view", &json!({})).unwrap()["view"], "fretboard");
+        assert_eq!(MidiEditorView::current(e.session()), MidiEditorView::Fretboard);
+    }
+
+    /// A one-bar MIDI clip at the start of a new instrument track, with the insertion point at 0.
+    fn guitar_clip(e: &mut Engine) -> u64 {
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Guitar"));
+        e.execute("midi.new_clip", &json!({"track": t.0, "start": 0})).unwrap()["clip"].as_u64().unwrap()
+    }
+
+    #[test]
+    fn a_fret_writes_its_pitch_at_the_insertion_point_and_moves_on() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        let open = e.execute("midi.fret_write", &json!({"clip": clip, "string": 2, "fret": 0})).unwrap();
+        let fifth = e.execute("midi.fret_write", &json!({"clip": clip, "string": 2, "fret": 5})).unwrap();
+        let notes = e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].clone();
+        let (a, b) = (&notes[0], &notes[1]);
+        assert!(b["pitch"].as_i64() > a["pitch"].as_i64(), "a higher fret plays a higher note: {notes}");
+        assert_eq!(b["pitch"].as_i64().unwrap() - a["pitch"].as_i64().unwrap(), 5, "each fret is a semitone");
+        assert!(b["start"].as_i64() > a["start"].as_i64(), "the second fret is written after the first: {notes}");
+        assert_eq!(a["start"].as_i64().unwrap() + a["length"].as_i64().unwrap(), b["start"].as_i64().unwrap(), "with no gap");
+        assert!(fifth["next"].as_i64() > open["next"].as_i64(), "the insertion point moves on each time");
+        // The open B string sounds lower than the open high E and higher than the open G.
+        assert!(fret_pitch(1, 0) > fret_pitch(2, 0) && fret_pitch(2, 0) > fret_pitch(3, 0));
+        // Writing two notes is two undo steps, and undoing one takes back its insertion point too.
+        let before = e.session().edit.selection;
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert!(e.session().edit.selection.start < before.start);
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_fret_off_the_neck_or_outside_the_clip_writes_nothing() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        for bad in [json!({"string": 0, "fret": 0}), json!({"string": 7, "fret": 0}), json!({"string": 1, "fret": 99}), json!({"string": 1})] {
+            let mut p = bad.clone();
+            p["clip"] = json!(clip);
+            assert!(e.execute("midi.fret_write", &p).is_err(), "{bad} should be refused");
+        }
+        e.execute("transport.locate", &json!({"at": 10_000_000})).unwrap();
+        assert!(e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).is_err(), "the insertion point is past the clip");
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(0));
+        // An explicit start writes there and leaves the insertion point alone.
+        let at = e.session().edit.selection;
+        e.execute("midi.fret_write", &json!({"clip": clip, "string": 6, "fret": 3, "start_ticks": 240})).unwrap();
+        assert_eq!(e.session().edit.selection, at);
     }
 
     #[test]
