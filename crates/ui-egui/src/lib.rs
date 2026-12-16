@@ -33,6 +33,7 @@ pub mod localization;
 pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
+mod name_fit;
 pub mod os_window;
 pub mod palette;
 pub mod panels;

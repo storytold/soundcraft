@@ -758,6 +758,46 @@ fn a_quick_drag_from_a_clip_edge_trims_it() {
 }
 
 #[test]
+fn trim_tool_keeps_the_selected_clip_and_range_together() {
+    for left in [true, false] {
+        let mut h = smart_demo();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 20.0 && xe < tl.max.x - 20.0 && xe - xs > 100.0);
+        let app = h.state_mut();
+        app.run("options.link_timeline_edit", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"clips": [clip.id]})).unwrap();
+        app.run("edit.tool", json!({"tool": "trim"})).unwrap();
+        let s = app.engine.session();
+        let edge = if left { clip.start } else { clip.end() };
+        let direction = if left { 1.0 } else { -1.0 };
+        let press = pos2(x_of(s, tl, edge) + 2.0 * direction, lane.min.y + lane.height() * 0.75);
+        assert_eq!(s.edit.selection, clip.range());
+        assert_eq!(s.edit.timeline_selection, clip.range());
+        quick_drag(&mut h, press, press + vec2(40.0 * direction, 0.0));
+
+        let s = h.state().engine.session();
+        let after = s.find_clip(clip.id).unwrap().1;
+        if left {
+            assert!(after.start > clip.start);
+            assert_eq!(after.end(), clip.end());
+        } else {
+            assert_eq!(after.start, clip.start);
+            assert!(after.end() < clip.end());
+        }
+        assert_eq!(s.edit.selection, after.range());
+        assert_eq!(s.edit.timeline_selection, after.range());
+        assert_eq!(s.edit.selected_clips, [clip.id]);
+
+        assert!(h.state_mut().engine.undo());
+        let restored = h.state().engine.session();
+        assert_eq!(restored.find_clip(clip.id).unwrap().1.range(), clip.range());
+        assert_eq!(restored.edit.selection, clip.range());
+        assert_eq!(restored.edit.timeline_selection, clip.range());
+        assert_eq!(restored.edit.selected_clips, [clip.id]);
+    }
+}
+
+#[test]
 fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     let mut h = smart_demo();
     let tl = timeline(&h);
@@ -768,6 +808,67 @@ fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     quick_drag(&mut h, grab, grab + vec2(40.0, 0.0));
     let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
     assert_eq!(after.start - clip.start, by, "the clip trails the pointer");
+}
+
+/// Where a clip drag or trim gesture would put the edge it moves, and whether that lands on the grid.
+fn gesture_edge(h: &Harness<SoundApp>, clip: &Clip) -> (Samples, bool) {
+    let s = h.state().engine.session();
+    let at = match &h.state().gesture {
+        Some(Gesture::MoveClips(drag)) => clip.start + drag.delta,
+        Some(Gesture::TrimStart { to, .. } | Gesture::TrimEnd { to, .. }) => *to,
+        g => panic!("unexpected gesture {g:?}"),
+    };
+    (at, s.snap_to_grid_excluding(at, &[clip.id]) == at)
+}
+
+/// #2036, #2037: holding Command during a clip move or trim swaps free placement and grid snapping until it is released.
+#[test]
+fn holding_command_mid_drag_swaps_grid_and_slip_until_released() {
+    for (mode, trim) in [("slip", false), ("grid", false), ("slip", true), ("grid", true)] {
+        let mut h = smart_demo();
+        h.state_mut().engine.execute("edit.mode", &json!({"mode": mode})).unwrap();
+        h.state_mut().engine.execute("edit.tool", &json!({"tool": if trim { "trim" } else { "grabber" }})).unwrap();
+        h.step();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xe - xs > 160.0 && xs > tl.min.x + 60.0 && xe < tl.max.x - 200.0);
+        let s = h.state().engine.session();
+        let grab =
+            pos2(if trim { x_of(s, tl, clip.end()) - 4.0 } else { (x_of(s, tl, clip.start) + x_of(s, tl, clip.end())) / 2.0 }, lane.center().y);
+        let grid = mode == "grid";
+        // A trim shortens the clip, so its file never stops the edge.
+        let dir = if trim { -1.0 } else { 1.0 };
+        start_drag(&mut h, grab);
+        // Try a few offsets so a free position that happens to sit on a grid line can't pass for snapping.
+        let mut off_grid = false;
+        for dx in [37.0, 53.0, 71.0, 89.0] {
+            h.hover_at(grab + vec2(dir * dx, 0.0));
+            h.step();
+            let (_, on) = gesture_edge(&h, &clip);
+            assert!(!grid || on, "{mode} trim={trim}: no snap without Command");
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+            h.step();
+            let (_, held) = gesture_edge(&h, &clip);
+            assert!(grid || held, "{mode} trim={trim}: holding Command did not snap to the grid");
+            h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+            h.step();
+            let (_, released) = gesture_edge(&h, &clip);
+            assert_eq!(released, on, "{mode} trim={trim}: releasing Command did not return to the edit mode");
+            if grid && !held || !grid && !on {
+                off_grid = true;
+            }
+        }
+        assert!(off_grid, "{mode} trim={trim}: free placement never left the grid");
+        // The edit lands where the gesture showed it while Command is held at release.
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::COMMAND));
+        h.step();
+        let (want, _) = gesture_edge(&h, &clip);
+        h.drop_at(grab + vec2(dir * 89.0, 0.0));
+        h.step();
+        h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+        h.step();
+        let after = h.state().engine.session().find_clip(clip.id).unwrap().1.clone();
+        assert_eq!(if trim { after.end() } else { after.start }, want, "{mode} trim={trim}: the edit did not land where it was shown");
+    }
 }
 
 fn grouped_grabber() -> (Harness<'static, SoundApp>, [ClipId; 6], u64) {
@@ -2796,13 +2897,14 @@ fn alt_click_on_a_marker_deletes_it() {
 }
 
 #[test]
-fn short_track_name_is_centered_and_long_name_is_left_aligned() {
+fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     let mut h = harness(2);
     let s = h.state().engine.session_arc();
     let first = s.tracks[0].id.0;
     let second = s.tracks[1].id.0;
+    let long = "A Very Long Track Name That Exceeds Header Width";
     h.state_mut().run("track.rename", json!({"track": first, "name": "Vocal"})).unwrap();
-    h.state_mut().run("track.rename", json!({"track": second, "name": "A Very Long Track Name That Exceeds Header Width"})).unwrap();
+    h.state_mut().run("track.rename", json!({"track": second, "name": long})).unwrap();
     h.step();
 
     let r0 = row(&h, 0);
@@ -2812,15 +2914,19 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
         Shape::Text(t) if t.galley.text() == "Vocal" && s.clip_rect.intersects(r0) => Some((t.pos, t.galley.size())),
         _ => None,
     });
+    // The long name's plate is its clip rect: the one text in the second header clipped to less than it.
     let long_text = h.output().shapes.iter().find_map(|s| match &s.shape {
-        Shape::Text(t) if t.galley.text() == "A Very Long Track Name That Exceeds Header Width" && s.clip_rect.intersects(r1) => Some(t.pos),
+        Shape::Text(t) if t.galley.text().starts_with("AV") && s.clip_rect.intersects(r1) => Some((t, s.clip_rect)),
         _ => None,
     });
 
     let (first_pos, first_size) = first_text.expect("short track name should be rendered in edit header");
-    let long_pos = long_text.expect("long track name should be rendered in edit header");
+    let (long_text, plate) = long_text.expect("long track name should be rendered shortened in edit header");
 
-    assert_eq!(long_pos.x, r1.min.x + 17.5);
+    assert!(long_text.galley.text().len() < long.len(), "{:?} is shortened", long_text.galley.text());
+    assert!(plate.contains_rect(long_text.visual_bounding_rect()), "{:?} fits its plate", long_text.galley.text());
+    let long_center_x = long_text.visual_bounding_rect().center().x;
+    assert!((long_center_x - plate.center().x).abs() <= 1.0, "shortened name should be centered (center was at {long_center_x})");
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }

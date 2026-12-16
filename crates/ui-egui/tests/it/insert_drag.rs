@@ -267,6 +267,31 @@ fn a_secondary_button_drag_moves_nothing() {
     assert_eq!((insert(&h, "Vox", 0), insert(&h, "Gtr", 1)), (a, b));
 }
 
+/// With Cmd/Ctrl held a drag over slots is the bypass gesture's (#2233): it picks up no insert,
+/// and its release moves and copies nothing, whatever it bypasses.
+#[test]
+fn a_cmd_drag_moves_no_insert() {
+    let mut h = mix();
+    let plugin = |h: &Harness<'_, SoundApp>, t, k| insert(h, t, k).map(|i| (i.plugin, i.params));
+    let (a, b) = (plugin(&h, "Vox", 0), plugin(&h, "Gtr", 1));
+    let (from, to) = (slot(&h, 'A', "Vox"), slot(&h, 'B', "Gtr"));
+    let button = |pos, pressed| Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: Modifiers::COMMAND };
+    h.event(Event::ModifiersChanged(Modifiers::COMMAND));
+    h.hover_at(from.center());
+    h.step();
+    h.event(button(from.center(), true));
+    h.step();
+    for k in 1..=4 {
+        h.hover_at(from.center().lerp(to.center(), k as f32 / 4.0));
+        h.step();
+        assert!(!DragAndDrop::has_payload_of_type::<InsertDrag>(&h.ctx), "no insert is picked up");
+    }
+    h.event(button(to.center(), false));
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.run_steps(2);
+    assert_eq!((plugin(&h, "Vox", 0), plugin(&h, "Gtr", 1)), (a, b), "each plugin stays in its slot");
+}
+
 /// The slot a drag picked an insert up from holds something else by the drop (an Undo made
 /// mid-drag): nothing moves, and the drop says why.
 #[test]
