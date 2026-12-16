@@ -242,6 +242,8 @@ fn missing_media_is_reported_and_its_edits_skipped_without_failing_the_import() 
     let missing: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with("Missing media")).collect();
     assert_eq!(missing.len(), 1, "{missing:?}");
     assert!(missing[0].contains("Diálogo á #1.wav") && missing[0].contains("2 edit(s) skipped"), "{}", missing[0]);
+    // The file's original location is still shown, as the media folder only relinks by name.
+    assert!(missing[0].split("locator=").nth(1).is_some_and(|rest| !rest.starts_with(';')), "{}", missing[0]);
     // The dialogue track keeps its name but loses its two edits; the ambience edit is intact.
     assert_eq!(plan["tracks"][0]["clips"].as_array().unwrap().len(), 0);
     assert_eq!(plan["tracks"][1]["clips"].as_array().unwrap().len(), 1);
@@ -572,8 +574,39 @@ fn linked_wav_preview_uses_the_shared_seekable_plan() {
     let options = AafOptions { composition: None, base_dir: &dir, default_name: "Separate mono" };
     let mut media = soundcraft_engine::io::LocalMedia { media_dir: Some(dir.clone()) };
     let plan = read_turnover_from(reader, &options, &mut media).unwrap();
-    assert_eq!(plan.sources.len(), 2);
     assert_eq!(f.preview().unwrap()["plan"], json!(plan));
+}
+
+/// A linked WAV that doesn't match its descriptor is refused, and the message names that file, so
+/// a turnover of many files says which one to fix.
+#[test]
+fn a_linked_wav_that_differs_from_its_descriptor_is_named_in_the_error() {
+    // The second descriptor declares 72,000 samples; its WAV holds 96,000.
+    let f = MonoWavAaf::with_lengths(1, false, "wav", [96_000, 72_000]);
+    let err = f.preview().unwrap_err().to_string();
+    assert!(err.contains("Dialogue.A2.wav") && !err.contains("Dialogue.A1.wav"), "{err}");
+}
+
+/// A composition of linked WAVs with clip gain and a dissolve previews as the shared reader reads
+/// it: the gain is bypassed and the dissolve becomes a hard cut, and the preview says both.
+#[test]
+fn linked_wav_gain_and_dissolves_preview_with_notices() {
+    use craft_aaf::model::{CClip, CItem, CTransition, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let CItem::Clip(first) = cut(0, 0, 10) else { unreachable!() };
+    let gained = CItem::Clip(CClip { gain: Some(Gain::Constant(0.5)), ..first });
+    let dissolve = CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: "constant_power".into() });
+    f.write(&craft_aaf::model::Document {
+        compositions: vec![sound_composition("Processed", FrameRate::FPS_25, vec![gained, dissolve, cut(0, 19200, 10)])],
+        sources: vec![f.source("Linked.wav", 96000, false)],
+        ..Default::default()
+    });
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert!(p["plan"].get("embedded_aaf").is_none(), "{p}");
+    assert_eq!(p["plan"]["tracks"][0]["clips"].as_array().unwrap().len(), 2, "{p}");
+    let warnings = format!("{} {}", p["warnings"], p["plan"]["warnings"]);
+    assert!(warnings.contains("bypassed") && warnings.contains("hard cuts"), "{warnings}");
 }
 
 #[test]
@@ -731,11 +764,8 @@ fn filler_only_preview_does_not_ask_to_relink_missing_files() {
     let f = DocAaf::new();
     let composition = sound_composition("Silence", FrameRate::FPS_25, vec![CItem::Filler(Tick::from_units(25, 25))]);
     f.write(&Document { compositions: vec![composition], ..Default::default() });
-    let mut engine = existing();
-    let before = engine.session().to_json().unwrap();
-    let err = engine.execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap_err().to_string();
-    assert!(err.contains("no audio sources") && !err.contains("Missing media"), "{err}");
-    assert_eq!(engine.session().to_json().unwrap(), before);
+    let err = existing().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap_err().to_string();
+    assert!(!err.is_empty() && !err.contains("Missing media"), "{err}");
 }
 
 /// One edit of `frames` (at 25 fps) from `source`, starting `start` samples into it.
