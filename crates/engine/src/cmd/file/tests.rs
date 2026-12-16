@@ -520,3 +520,41 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     assert!(!info(&opened), "opening a session turned its Clip Gain Info back on");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Issue #550: a damaged FLAC still imports at its full length (craft-audio fills the lost frames
+/// with silence), and the result says so instead of passing the silence off as audio: read by the
+/// command, decoded by the app's worker thread first, or linked.
+#[test]
+fn import_of_a_damaged_flac_keeps_its_length_and_warns() {
+    let dir = std::env::temp_dir().join(format!("sc-import-damaged-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("take.flac").to_string_lossy().into_owned();
+    let mut buf = AudioBuffer::new(48_000, 1, 48_000);
+    for (i, s) in buf.channels[0].iter_mut().enumerate() {
+        *s = (i as f32 * 0.05).sin() * 0.25;
+    }
+    let intact = craft_audio::encode(&buf, &EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+    let mut damaged = intact.clone();
+    damaged[intact.len() / 2] ^= 0xFF;
+
+    for (bytes, warns) in [(&intact, false), (&damaged, true)] {
+        std::fs::write(&path, bytes).unwrap();
+        let mut e = Engine::default();
+        let read = e.execute("file.import_audio", &json!({"path": path})).unwrap();
+        e.offer_import(crate::io::decode_import(&path, e.session().sample_rate.hz()).unwrap());
+        let offered = e.execute("file.import_audio", &json!({"path": path})).unwrap();
+        let mut results = vec![("read", read), ("offered", offered)];
+        if cfg!(any(unix, windows)) {
+            results.push(("linked", e.execute("file.import_audio", &json!({"path": path, "link": true})).unwrap()));
+        }
+        for (how, r) in results {
+            let file = &r["imported"][0];
+            assert_eq!(file["frames"], 48_000, "{how}: {r}");
+            let warning = file["warning"].as_str();
+            assert_eq!(warning.is_some(), warns, "{how}: {r}");
+            assert!(warning.is_none_or(|w| w.contains("take.flac") && w.contains("damaged")), "{how}: {r}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

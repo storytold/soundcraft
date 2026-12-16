@@ -313,6 +313,8 @@ pub(crate) struct Loaded {
     pub digest: [u8; 32],
     /// The file's format and its time stamp at the session's rate.
     pub metadata: (FileFormat, u64),
+    /// The places where its audio was lost ([`craft_audio::AudioInfo::damaged`]).
+    pub damaged: u64,
 }
 
 /// AAF preflight, in f32 samples. Short mono recordings are decoded in full.
@@ -359,7 +361,7 @@ fn load_open(
     let bytes = Arc::new(verified);
     let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
-    let (audio, metadata) = match identity {
+    let (audio, metadata, damaged) = match identity {
         Some(MediaIdentity::Mxf { file_package_umid, mxf_track_id, .. }) => {
             let file = mxf::open(&bytes).map_err(|e| fail(&e))?;
             let track = file
@@ -384,13 +386,13 @@ fn load_open(
                     file.read_pcm(&bytes, 0, start, len).map_err(|e| e.to_string())?.pop().ok_or_else(|| "missing mono audio".to_string())
                 })
                 .map_err(|e| fail(&e))?;
-                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0) });
+                return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0), damaged: 0 });
             }
             if frames == 0 || frames.saturating_mul(usize::try_from(sound.channels).unwrap_or(usize::MAX)) > MAX_IMPORT_SAMPLES {
                 return Err(fail(&"file is empty or too large to load"));
             }
             let channels = file.read_pcm(&bytes, 0, 0, frames).map_err(|e| fail(&e))?;
-            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0))
+            (craft_audio::AudioBuffer { sample_rate, channels }, (FileFormat::Mxf, 0), 0)
         }
         Some(MediaIdentity::BroadcastWave(_)) | None => {
             let ext = path.extension().and_then(std::ffi::OsStr::to_str).map(str::to_ascii_lowercase);
@@ -414,7 +416,7 @@ fn load_open(
                 let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec)
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
-                return Ok(Loaded { audio, digest, metadata });
+                return Ok(Loaded { audio, digest, metadata, damaged: 0 });
             }
             let mut audio = craft_audio::AudioBuffer { sample_rate: info.sample_rate, channels: vec![Vec::new(); usize::from(info.channels)] };
             while let Some(block) = dec.next_block().map_err(|e| fail(&e))? {
@@ -427,14 +429,14 @@ fn load_open(
                     out.extend(samples);
                 }
             }
-            (audio, metadata)
+            (audio, metadata, dec.info().damaged)
         }
     };
     let audio = at_rate(audio, rate, MAX_IMPORT_SAMPLES).map_err(|e| fail(&e.message("too large to load")))?;
     if audio.frames() == 0 {
         return Err(fail(&"no audio"));
     }
-    Ok(Loaded { audio: Arc::new(SourceAudio::new(audio)), digest, metadata })
+    Ok(Loaded { audio: Arc::new(SourceAudio::new(audio)), digest, metadata, damaged })
 }
 
 /// [`load`] for a source of a session at `rate`: the recording must be as long and wide as the

@@ -195,15 +195,25 @@ fn linking(params: &Value) -> bool {
     params.get("link").and_then(Value::as_bool) == Some(true)
 }
 
-/// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
+/// Runs `file.import_audio` on this thread; the status line shows a failure, or what the import
+/// warns of (a damaged file). True when there is neither, so the caller can say it succeeded.
 fn run_now(app: &mut SoundApp, params: Value) -> bool {
-    match app.run("file.import_audio", params) {
-        Ok(_) => true,
-        Err(e) => {
-            app.ui.status = e;
-            false
-        }
+    let problem = match app.run("file.import_audio", params) {
+        Ok(done) => warnings(&done),
+        Err(e) => Some(e),
+    };
+    let clean = problem.is_none();
+    if let Some(problem) = problem {
+        app.ui.status = problem;
     }
+    clean
+}
+
+/// The warnings of the files a `file.import_audio` result lists.
+fn warnings(done: &Value) -> Option<String> {
+    let files = done.get("imported").and_then(Value::as_array)?;
+    let found: Vec<&str> = files.iter().filter_map(|f| f.get("warning").and_then(Value::as_str)).collect();
+    (!found.is_empty()).then(|| found.join("; "))
 }
 
 /// A small, non-blocking note while files import: the rest of the app stays usable.
@@ -291,6 +301,28 @@ mod tests {
         assert!(app.ui.status.starts_with("Imported bg.wav"), "{}", app.ui.status);
         app.run("edit.undo", json!({})).unwrap();
         assert!(app.engine.session().tracks.is_empty());
+    }
+
+    /// Issue #550: the status line keeps the warning that a file is damaged instead of reporting a
+    /// plain import, and an intact file gets no warning.
+    #[test]
+    fn a_damaged_file_warns_on_the_status_line_and_an_intact_one_does_not() {
+        let ctx = egui::Context::default();
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let path = tone_wav("take.flac");
+        let buf = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap().1;
+        let mut bytes = craft_audio::encode(&buf, &craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Flac)).unwrap();
+        std::fs::write(&path, &bytes).unwrap();
+        start(&mut app, json!({"path": path}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.ui.status, "Imported take.flac");
+        let mid = bytes.len() / 2;
+        bytes[mid] ^= 0xFF;
+        std::fs::write(&path, &bytes).unwrap();
+        start(&mut app, json!({"path": path}));
+        settle(&mut app, &ctx);
+        assert_eq!(app.engine.session().tracks.len(), 2, "what can be read is still imported");
+        assert!(app.ui.status.contains("take.flac") && app.ui.status.contains("damaged"), "{}", app.ui.status);
     }
 
     #[test]

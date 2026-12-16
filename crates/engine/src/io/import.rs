@@ -127,6 +127,8 @@ pub struct DecodedImport {
     pub(crate) rate: u32,
     /// The file's format and its time stamp at `rate`.
     metadata: (FileFormat, u64),
+    /// The places where the file's audio was lost ([`craft_audio::AudioInfo::damaged`]).
+    damaged: u64,
     audio: Arc<SourceAudio>,
     /// How to link the file instead of copying its audio into the session ([`decode_link`]).
     pub(crate) link: Option<Link>,
@@ -165,7 +167,7 @@ pub fn decode_import(path: &str, rate: u32) -> Result<DecodedImport> {
     let bytes = read_file(path)?;
     let name = Path::new(path).file_name().and_then(OsStr::to_str).unwrap_or("Audio");
     let (info, audio) = decode_import_bytes(name, &bytes, rate)?;
-    Ok(DecodedImport { key: file_key(Path::new(path)), rate, metadata: metadata(&info, rate), audio, link: None })
+    Ok(DecodedImport { key: file_key(Path::new(path)), rate, metadata: metadata(&info, rate), damaged: info.damaged, audio, link: None })
 }
 
 /// [`decode_import`], for a file the session is to play from where it is. One in a Media Folder
@@ -184,6 +186,7 @@ pub fn decode_link(path: &str, rate: u32, folders: &super::managed::Settings) ->
         key: file_key(&full),
         rate,
         metadata: loaded.metadata,
+        damaged: loaded.damaged,
         audio: loaded.audio,
         link: Some(Link { path: stored, identity, digest: loaded.digest }),
     })
@@ -207,13 +210,24 @@ fn decode_import_bytes(name: &str, bytes: &[u8], rate: u32) -> Result<(craft_aud
 pub fn import_audio_bytes(e: &mut Engine, name: &str, bytes: &[u8], path: Option<&str>, target: Option<TrackId>, at: Samples) -> Result<Value> {
     let (info, audio) = decode_import_bytes(name, bytes, e.session().sample_rate.hz())?;
     let metadata = metadata(&info, e.session().sample_rate.hz());
-    place_import(e, name, metadata, audio, path, target, at)
+    Ok(note_damage(place_import(e, name, metadata, audio, path, target, at)?, name, info.damaged))
+}
+
+/// The result of an import, with a `warning` when the file's audio has damage: what was lost is
+/// silence, or missing from the end, and must not pass for the file's audio (#550).
+fn note_damage(mut placed: Value, name: &str, damaged: u64) -> Value {
+    if damaged > 0 {
+        let warning = format!("{name}: damaged in {damaged} place(s), the lost audio is silent or missing");
+        log::warn!("{warning}");
+        placed["warning"] = json!(warning);
+    }
+    placed
 }
 
 /// Place audio from [`decode_import`] (made for this session's rate) as `import_audio_bytes` does.
 pub(crate) fn place_decoded(e: &mut Engine, name: &str, d: DecodedImport, path: Option<&str>, target: Option<TrackId>, at: Samples) -> Result<Value> {
     let Some(link) = d.link else {
-        return place_import(e, name, d.metadata, d.audio, path, target, at);
+        return Ok(note_damage(place_import(e, name, d.metadata, d.audio, path, target, at)?, name, d.damaged));
     };
     let placed = place_import(e, name, d.metadata, d.audio, Some(&link.path), target, at)?;
     if let Some(src) = e.session_mut().sources.last_mut() {
@@ -223,7 +237,7 @@ pub(crate) fn place_decoded(e: &mut Engine, name: &str, d: DecodedImport, path: 
         src.media_identity = link.identity;
         src.reference.digest = Some(link.digest);
     }
-    Ok(placed)
+    Ok(note_damage(placed, name, d.damaged))
 }
 
 fn place_import(

@@ -193,9 +193,11 @@ impl WebShell {
             // Imports are edits: one undo step each, like the import commands.
             Purpose::Audio => {
                 let before = e.session_arc();
-                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|_| {
+                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|placed| {
                     e.push_undo(localization::text("Import Audio"), before);
-                    localized_format!("Imported {name}", name = name)
+                    // A damaged file's warning says it was not imported whole.
+                    let warning = placed.get("warning").and_then(serde_json::Value::as_str);
+                    warning.map_or_else(|| localized_format!("Imported {name}", name = name), str::to_string)
                 })
             }
             Purpose::Midi => {
