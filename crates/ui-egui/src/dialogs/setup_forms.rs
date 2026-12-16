@@ -236,7 +236,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
         // Another setup form took its place: close that one (its own host id), and open this one.
         _ => {
             if let Some(Hosted(old, ..)) = app.dialogs.hosted.take() {
-                app.framework_dialogs.close_by_id(old);
+                retire(app, old);
             }
             app.dialogs.hosted_closed = Closed::default();
             let form = hosted(ctx, d, title, app.dialogs.hosted_closed.clone(), ids_epoch);
@@ -256,6 +256,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
 /// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
 /// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
 pub(crate) fn finish(app: &mut SoundApp) {
+    drop_retired(app);
     let Some(Hosted(id, key, n)) = app.dialogs.hosted else { return };
     // The answer is for the form that was shown: a form set in its place since (another one, or the same one opened
     // again) is not drawn yet, keeps its `Dialog`, and opens its own form in this pass.
@@ -305,7 +306,7 @@ fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
     };
     app.dialogs.open = None;
     app.dialogs.hosted = None;
-    app.framework_dialogs.close_by_id(id);
+    retire(app, id);
     if let Some((cmd, params)) = command
         && let Err(e) = super::run_then(app, &cmd, params)
     {
@@ -319,6 +320,31 @@ pub(super) fn close_stale(app: &mut SoundApp) {
         return;
     }
     if let Some(Hosted(id, ..)) = app.dialogs.hosted.take() {
-        app.framework_dialogs.close_by_id(id);
+        retire(app, id);
     }
+}
+
+/// Closes the hosted form `id` without reading its answer: Undo, another form set in its place, or an OK applied here.
+/// Each rename form and memory-location dialog is its own instance on the host, which keeps a result per instance until
+/// it is taken, so the answer it already has is dropped now, and the cancel its close leaves is dropped once the host
+/// has run ([`drop_retired`]).
+fn retire(app: &mut SoundApp, id: DialogId) {
+    let host = &mut app.framework_dialogs;
+    match host.open_serial_by_id::<HostedParamDialog>(id) {
+        Some(serial) => {
+            app.dialogs.retired.push(serial);
+            host.close_by_id(id);
+        }
+        None => {
+            let _ = host.take_by_id::<HostedParamDialog>(id);
+        }
+    }
+}
+
+/// Drops the results the host stored for the forms [`retire`] closed: each is kept until its close lands.
+fn drop_retired(app: &mut SoundApp) {
+    let host = &mut app.framework_dialogs;
+    app.dialogs.retired.retain(|&serial| {
+        host.take_by_open_serial::<HostedParamDialog>(serial).is_none() && host.get_by_open_serial::<HostedParamDialog>(serial).is_some()
+    });
 }

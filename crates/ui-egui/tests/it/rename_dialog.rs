@@ -148,3 +148,16 @@ fn an_ok_queued_before_undo_does_not_rename_the_track_that_takes_the_id() {
     assert!(names.contains(&"Other".to_owned()) && !names.contains(&"Renamed".to_owned()), "the queued OK renames nothing: {names:?}");
     assert_eq!(h.state().dialogs.open_name(), None, "Undo closed the rename form");
 }
+
+#[test]
+fn a_rename_form_undo_closes_leaves_no_answer_on_the_dialog_host() {
+    use craft_ui::patterns::form_dialogs::HostedParamDialog;
+    let mut h = rename_track("Kick");
+    h.state_mut().run("track.new", json!({"name": "Voice"})).unwrap();
+    h.run_steps(2);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), None, "Undo closed the rename form");
+    // Each Undo opens the next rename form as an instance of its own, so a cancel left behind would stay for good.
+    assert!(h.state_mut().framework_dialogs.take_keyed::<HostedParamDialog>().is_none(), "the closed form's answer is still held");
+}

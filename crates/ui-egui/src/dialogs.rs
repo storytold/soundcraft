@@ -149,6 +149,9 @@ pub struct Dialogs {
     hosted: Option<setup_forms::Hosted>,
     /// Set once the hosted form closes on the host (a client's OK or Cancel), which can be before the app's next pass.
     hosted_closed: setup_forms::Closed,
+    /// The host openings of setup forms closed here without their answer read, until the host has run their close and
+    /// the result it stored is dropped.
+    retired: Vec<u64>,
     /// The open dialog was set again in the place of the hosted form while that form was still open, so the form stays
     /// as it is and an answer a host client gives it before the next pass is for the form still shown.
     in_place: bool,
