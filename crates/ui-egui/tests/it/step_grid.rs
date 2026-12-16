@@ -1,4 +1,4 @@
-//! The Step Grid window (#2394): it edits a MIDI clip only through `midi.step_set`, and works by keyboard.
+//! The Step Sequencer window (#2394): it edits a MIDI clip only through `midi.step_set`, and works by keyboard.
 use egui::accesskit::{Role, Toggled};
 use egui::{Key, vec2};
 use egui_kittest::{
@@ -12,7 +12,7 @@ const KICK: &str = "Bass Drum 1 (C1)";
 const SNARE: &str = "Acoustic Snare (D1)";
 const CLAP: &str = "Hand Clap (D#1)";
 
-/// A MIDI clip selected, the Step Grid open. At 120 bpm 96 000 samples are one bar (16 steps).
+/// A MIDI clip selected, the Step Sequencer open. At 120 bpm 96 000 samples are one bar (16 steps).
 fn harness_with(length: i64, open: bool) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     let r = app.engine.execute("track.new", &json!({"kind": "instrument", "name": "Drums", "instrument": "drum_synth"})).unwrap();
@@ -59,7 +59,7 @@ fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
 #[test]
 fn the_window_opens_from_the_event_menu_and_takes_focus_in_the_grid() {
     let extra = menus::ui_aliases();
-    assert_eq!(menus::command_for_path("Event > Step Grid", &extra).as_deref(), Some("window.step_grid"));
+    assert_eq!(menus::command_for_path("Event > Step Sequencer", &extra).as_deref(), Some("window.step_grid"));
     let h = harness();
     assert!(h.state().ui.show_step_grid);
     assert_eq!(focused_label(&h), Some(format!("{KICK}, step 1")), "focus starts on the first step of the first row");
@@ -143,7 +143,7 @@ fn a_button_that_turns_off_hands_its_focus_to_the_cell() {
 #[test]
 fn escape_closes_from_a_button_and_gives_focus_back_to_where_it_was() {
     let mut h = harness_with(96_000, false);
-    // Focus a control of the main window, then open the Step Grid.
+    // Focus a control of the main window, then open the Step Sequencer.
     let label = h.query_all_by_role(Role::Button).find_map(|n| n.accesskit_node().label()).expect("the main window has a button");
     h.get_all_by_role_and_label(Role::Button, &label).next().unwrap().focus();
     h.run_steps(2);

@@ -21,7 +21,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             step_set
         ),
-        cmd!(query "midi.step_grid", "Read Step Grid", [], None, "{clip, grid?: as midi.step_set} → {clip, grid, steps: total step count, rows: [{pitch, steps: [{step, velocity}]}]} (only steps that hold a note, so the size follows the note count)", always, step_grid),
+        cmd!(query "midi.step_grid", "Read Steps", [], None, "{clip, grid?: as midi.step_set} → {clip, grid, steps: total step count, rows: [{pitch, steps: [{step, velocity}]}]} (only steps that hold a note, so the size follows the note count)", always, step_grid),
     ]
 }
 

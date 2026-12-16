@@ -1,4 +1,4 @@
-//! Step Grid: rows of pitches by 16 steps per page for the target MIDI clip. Every edit goes through
+//! Step Sequencer: rows of pitches by 16 steps per page for the target MIDI clip. Every edit goes through
 //! `midi.step_set`; the grid is read with `midi.step_grid` (again only when the document changes).
 //! Keyboard follows the WAI-ARIA grid pattern with one tab stop: arrows, Home/End and
 //! PageUp/PageDown move focus, Space or Enter toggles a step.
@@ -105,8 +105,8 @@ pub(super) fn step_grid(app: &mut SoundApp, ctx: &egui::Context) {
         ctx.data_mut(|d| d.insert_temp(return_id, before));
     }
     let mut close = false;
-    egui::Window::new(crate::localization::text("Step Grid"))
-        .id(Id::unique("Step Grid"))
+    egui::Window::new(crate::localization::text("Step Sequencer"))
+        .id(Id::unique("Step Sequencer"))
         .open(&mut open)
         .default_size(vec2(NAME_WIDTH + 16.0 * (CELL + GAP) + 3.0 * BEAT_GAP + 40.0, 380.0))
         .show(ctx, |ui| close = body(app, ui, first));
