@@ -758,6 +758,46 @@ fn a_quick_drag_from_a_clip_edge_trims_it() {
 }
 
 #[test]
+fn trim_tool_keeps_the_selected_clip_and_range_together() {
+    for left in [true, false] {
+        let mut h = smart_demo();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 20.0 && xe < tl.max.x - 20.0 && xe - xs > 100.0);
+        let app = h.state_mut();
+        app.run("options.link_timeline_edit", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"clips": [clip.id]})).unwrap();
+        app.run("edit.tool", json!({"tool": "trim"})).unwrap();
+        let s = app.engine.session();
+        let edge = if left { clip.start } else { clip.end() };
+        let direction = if left { 1.0 } else { -1.0 };
+        let press = pos2(x_of(s, tl, edge) + 2.0 * direction, lane.min.y + lane.height() * 0.75);
+        assert_eq!(s.edit.selection, clip.range());
+        assert_eq!(s.edit.timeline_selection, clip.range());
+        quick_drag(&mut h, press, press + vec2(40.0 * direction, 0.0));
+
+        let s = h.state().engine.session();
+        let after = s.find_clip(clip.id).unwrap().1;
+        if left {
+            assert!(after.start > clip.start);
+            assert_eq!(after.end(), clip.end());
+        } else {
+            assert_eq!(after.start, clip.start);
+            assert!(after.end() < clip.end());
+        }
+        assert_eq!(s.edit.selection, after.range());
+        assert_eq!(s.edit.timeline_selection, after.range());
+        assert_eq!(s.edit.selected_clips, [clip.id]);
+
+        assert!(h.state_mut().engine.undo());
+        let restored = h.state().engine.session();
+        assert_eq!(restored.find_clip(clip.id).unwrap().1.range(), clip.range());
+        assert_eq!(restored.edit.selection, clip.range());
+        assert_eq!(restored.edit.timeline_selection, clip.range());
+        assert_eq!(restored.edit.selected_clips, [clip.id]);
+    }
+}
+
+#[test]
 fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     let mut h = smart_demo();
     let tl = timeline(&h);
@@ -2857,13 +2897,14 @@ fn alt_click_on_a_marker_deletes_it() {
 }
 
 #[test]
-fn short_track_name_is_centered_and_long_name_is_left_aligned() {
+fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     let mut h = harness(2);
     let s = h.state().engine.session_arc();
     let first = s.tracks[0].id.0;
     let second = s.tracks[1].id.0;
+    let long = "A Very Long Track Name That Exceeds Header Width";
     h.state_mut().run("track.rename", json!({"track": first, "name": "Vocal"})).unwrap();
-    h.state_mut().run("track.rename", json!({"track": second, "name": "A Very Long Track Name That Exceeds Header Width"})).unwrap();
+    h.state_mut().run("track.rename", json!({"track": second, "name": long})).unwrap();
     h.step();
 
     let r0 = row(&h, 0);
@@ -2873,15 +2914,19 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
         Shape::Text(t) if t.galley.text() == "Vocal" && s.clip_rect.intersects(r0) => Some((t.pos, t.galley.size())),
         _ => None,
     });
+    // The long name's plate is its clip rect: the one text in the second header clipped to less than it.
     let long_text = h.output().shapes.iter().find_map(|s| match &s.shape {
-        Shape::Text(t) if t.galley.text() == "A Very Long Track Name That Exceeds Header Width" && s.clip_rect.intersects(r1) => Some(t.pos),
+        Shape::Text(t) if t.galley.text().starts_with("AV") && s.clip_rect.intersects(r1) => Some((t, s.clip_rect)),
         _ => None,
     });
 
     let (first_pos, first_size) = first_text.expect("short track name should be rendered in edit header");
-    let long_pos = long_text.expect("long track name should be rendered in edit header");
+    let (long_text, plate) = long_text.expect("long track name should be rendered shortened in edit header");
 
-    assert_eq!(long_pos.x, r1.min.x + 17.5);
+    assert!(long_text.galley.text().len() < long.len(), "{:?} is shortened", long_text.galley.text());
+    assert!(plate.contains_rect(long_text.visual_bounding_rect()), "{:?} fits its plate", long_text.galley.text());
+    let long_center_x = long_text.visual_bounding_rect().center().x;
+    assert!((long_center_x - plate.center().x).abs() <= 1.0, "shortened name should be centered (center was at {long_center_x})");
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
