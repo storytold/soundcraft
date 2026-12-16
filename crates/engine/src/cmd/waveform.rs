@@ -9,6 +9,7 @@ use soundcraft_model::{ClipContent, ClipId, FileFormat, Session};
 
 mod diagnostics;
 pub mod files;
+pub mod rack;
 const EDIT: &str = "clip.waveform_edit";
 const MAX_SAMPLES: usize = 1 << 24;
 
@@ -235,7 +236,9 @@ fn apply(e: &mut Engine, p: &Value) -> Result<Value> {
         .map(|v| v.start.saturating_sub(clip.start))
         .min()
         .unwrap_or(i64::MAX);
-    if matches!(op, "cut" | "delete" | "paste") {
+    if op == "rack" {
+        rack::apply(&mut channels, range, channel, rate, p)?;
+    } else if matches!(op, "cut" | "delete" | "paste") {
         files::splice(e, p, op, &mut channels, range.clone())?;
     } else {
         for (index, ch) in channels.iter_mut().enumerate() {

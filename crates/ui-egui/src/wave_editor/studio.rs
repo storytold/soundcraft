@@ -4,6 +4,7 @@ use super::{Editor, Mode, SoundApp, Ui, Value, json, text};
 pub(super) struct Studio {
     pub visible: bool,
     pub scan: Value,
+    pub rack: super::rack::Rack,
     repair: usize,
 }
 
@@ -27,6 +28,7 @@ impl Editor {
                     ui.label(text("Stop recording and select a time range on the waveform."));
                 }
                 ui.add_enabled_ui(allow, |ui| {
+                    ui.collapsing(text("Effect rack"), |ui| self.rack_panel(ui, app));
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
                 if !self.message.is_empty() {
@@ -36,11 +38,11 @@ impl Editor {
         self.studio.visible = visible;
     }
 
-    fn params(&self, op: &str) -> Value {
+    pub(super) fn params(&self, op: &str) -> Value {
         json!({"clip":self.clip.0,"start":self.selection.start,"end":self.selection.end,"operation":op,"page":self.page,"channel":self.tools.channel})
     }
 
-    fn actions(&mut self, ui: &mut Ui, app: &mut SoundApp, p: &Value) {
+    pub(super) fn actions(&mut self, ui: &mut Ui, app: &mut SoundApp, p: &Value) {
         ui.horizontal_wrapped(|ui| {
             for (mode, label) in [("before", "Original"), ("after", "Preview"), ("difference", "Hear difference")] {
                 if ui.button(text(label)).clicked() {

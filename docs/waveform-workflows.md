@@ -10,3 +10,7 @@ Files and clipboard lists session audio clips as tabs. Import a path, copy, cut,
 ### Find and repair clicks, clipping and mains hum in waveform selections
 
 Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns per-channel peak, RMS, mains amplitudes over up to four seconds, transient and clipping counts and up to 64 sample offsets. Preview before applying. Operations declick, declip, hum50 and hum60 target isolated spikes, short flat peaks and steady mains tones with three overtones. Sustained distortion and drifting hum need other tools. Mains removal needs at least 100 ms.
+
+### Preview and apply ordered waveform effect racks with presets
+
+In Audio tools > Effect rack add, bypass, reorder or remove up to twelve built-in offline effects. Preview or enable Refresh preview on change to render the selected interval again. This is a synchronous render, so long selections may pause the UI. Capture preset exposes editable JSON to copy and reuse. Presets are not persisted across sessions automatically. Operation rack accepts a rack array of objects with id, bypass and params. No tails are appended beyond the selection.

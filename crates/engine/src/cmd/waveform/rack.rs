@@ -1,0 +1,77 @@
+use super::{EDIT, Result, Value, bad};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Default)]
+#[serde(deny_unknown_fields)]
+pub struct Slot {
+    pub id: String,
+    #[serde(default)]
+    pub bypass: bool,
+    #[serde(default)]
+    pub params: BTreeMap<String, f32>,
+}
+
+pub fn allowed(info: &soundcraft_dsp::PluginInfo) -> bool {
+    info.audiosuite && !info.is_instrument && !soundcraft_dsp::is_generator(info.id)
+}
+
+pub fn parse(v: &Value) -> Result<Vec<Slot>> {
+    if !v.as_array().is_some_and(|a| (1..=12).contains(&a.len())) {
+        return Err(bad(EDIT, "Choose one to twelve effects"));
+    }
+    let slots: Vec<Slot> = serde_json::from_value(v.clone()).map_err(|e| bad(EDIT, e.to_string()))?;
+    for slot in &slots {
+        let info = soundcraft_dsp::plugin_info(&slot.id).filter(|i| allowed(i)).ok_or_else(|| bad(EDIT, "Unsupported rack effect"))?;
+        for (k, v) in &slot.params {
+            if !info.param(k).is_some_and(|p| (p.min..=p.max).contains(v)) {
+                return Err(bad(EDIT, format!("Invalid parameter {k}")));
+            }
+        }
+    }
+    Ok(slots)
+}
+
+pub(super) fn run(audio: &mut [Vec<f32>], rate: u32, slots: &[Slot]) -> Result<()> {
+    for slot in slots.iter().filter(|s| !s.bypass) {
+        let mut pl = soundcraft_dsp::create(&slot.id).ok_or_else(|| bad(EDIT, "Effect unavailable"))?;
+        pl.prepare(rate as f32, 1024, audio.len());
+        for (k, &v) in &slot.params {
+            pl.set_param(k, v);
+        }
+        soundcraft_dsp::offline::apply_plugin(audio, pl.as_mut(), rate as f32);
+        if audio.iter().flatten().any(|v| !v.is_finite()) {
+            return Err(bad(EDIT, "Invalid effect output"));
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn apply(channels: &mut [Vec<f32>], range: std::ops::Range<usize>, channel: Option<usize>, rate: u32, p: &Value) -> Result<()> {
+    let slots = parse(&p["rack"])?;
+    let mut audio: Vec<_> = channels.iter().map(|ch| ch[range.clone()].to_vec()).collect();
+    run(&mut audio, rate, &slots)?;
+    for (i, (dst, src)) in channels.iter_mut().zip(audio).enumerate() {
+        if channel.is_none_or(|c| c == i) {
+            if src.len() != range.len() {
+                return Err(bad(EDIT, "Rack changed duration"));
+            }
+            dst[range.clone()].copy_from_slice(&src);
+        }
+    }
+    Ok(())
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn waveform_rack_honors_bypass_range_and_channel() {
+        let mut data = vec![vec![0.4; 10]; 2];
+        apply(&mut data, 2..8, Some(0), 48000, &json!({"rack":[{"id":"invert"},{"id":"invert","bypass":true}]})).unwrap();
+        assert_eq!(data[0][3], -0.4);
+        assert_eq!(data[0][1], 0.4);
+        assert_eq!(data[1][3], 0.4);
+        assert!(parse(&json!([{"id":"gain","params":{"gain":90}}])).is_err());
+    }
+}

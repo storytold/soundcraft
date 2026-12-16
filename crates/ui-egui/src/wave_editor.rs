@@ -12,6 +12,7 @@ use soundcraft_model::{ClipContent, ClipId, SourceId};
 use std::ops::Range;
 
 use soundcraft_engine::cmd::waveform::files::{self, PAGE};
+mod rack;
 mod studio;
 mod tools;
 use tools::{Mode, Tools};
