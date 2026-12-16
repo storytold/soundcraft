@@ -15,6 +15,7 @@ use soundcraft_engine::cmd::waveform::files::{self, PAGE};
 mod rack;
 mod studio;
 mod tools;
+mod voice;
 use tools::{Mode, Tools};
 
 const WIDTH: usize = 1024;

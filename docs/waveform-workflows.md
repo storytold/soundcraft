@@ -14,3 +14,7 @@ Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns
 ### Preview and apply ordered waveform effect racks with presets
 
 In Audio tools > Effect rack add, bypass, reorder or remove up to twelve built-in offline effects. Preview or enable Refresh preview on change to render the selected interval again. This is a synchronous render, so long selections may pause the UI. Capture preset exposes editable JSON to copy and reuse. Presets are not persisted across sessions automatically. Operation rack accepts a rack array of objects with id, bypass and params. No tails are appended beyond the selection.
+
+### Level dialogue and duck music from a dialogue clip
+
+Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable target and soft peak control) and duck (dialogue is the ID of an overlapping clip). The detector uses raw samples before mixer processing. Set threshold, release_ms and depth in dB. The result is a rendered edit with undo, not an automation lane. The detector follows level, so loud background sounds can trigger it too.
