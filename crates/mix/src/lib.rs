@@ -375,11 +375,21 @@ impl MixEngine {
                 cx.retire(st.instrument.take());
             }
         }
+        let lfe_hz = lfe_lowpass_hz(s);
         for t in &s.tracks {
             let ch = strip_channels(t, main_ch);
             let strip = self.strips.entry(t.id).or_insert_with(Strip::new);
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 strip.buf = vec![vec![0.0; mb]; ch];
+            }
+            // An inactive track is left out of every block, so nothing settles its LFE feeds:
+            // they forget here what they filtered, and none of it rings on when it is active
+            // again. The feeds' buffers are sized here too, not in the first block that
+            // filters.
+            if t.inactive {
+                strip.lfe.reset();
+            } else if lfe_hz > 0.0 {
+                strip.lfe.prepare(t.mixer.sends.len(), mb);
             }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();

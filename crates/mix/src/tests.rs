@@ -2815,6 +2815,29 @@ fn the_lfe_low_pass_forgets_what_it_filtered_while_it_was_off() {
     assert!(block(1_024) > 1e-4, "the running filter rings out");
 }
 
+/// A track made inactive is left out of its blocks; active again, its LFE feed starts clean.
+#[test]
+fn the_lfe_low_pass_forgets_what_it_filtered_before_the_track_was_inactive() {
+    let (mut s, t) = surround_session_with_sine(60.0, 1_024);
+    s.track_mut(t).unwrap().mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let mut inactive = s.clone();
+    inactive.track_mut(t).unwrap().inactive = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    // The feed's buffer is sized when the engine takes the session in, before any block.
+    eng.sync(&s);
+    assert_eq!(eng.strips[&t].lfe.out.buf.first().map(Vec::len), Some(512));
+    let mut block = |s: &Session, pos: i64| {
+        let mut out = vec![vec![0.0f32; 512]; 6];
+        eng.render(s, pos, 512, &mut out);
+        out[3].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    assert!(block(&s, 0) > 0.1, "the tone reaches the LFE");
+    // Inactive for the clip's last block, and active again after the clip has ended.
+    assert_eq!(block(&inactive, 512), 0.0);
+    assert_eq!(block(&s, 1_024), 0.0, "no tail of the first block");
+}
+
 /// Mute automation silences the filtered LFE feed with the rest of the track, to the sample,
 /// on the output and on a send.
 #[test]
