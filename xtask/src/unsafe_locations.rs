@@ -156,17 +156,20 @@ fn configured_platform(attrs: &[Attribute]) -> Option<&'static str> {
     })
 }
 
-fn unsafe_block_call_path(expr: &syn::Expr) -> Option<String> {
+fn unsafe_block_expression(expr: &syn::Expr) -> Option<&syn::Expr> {
     let syn::Expr::Unsafe(unsafe_expr) = expr else { return None };
     if unsafe_expr.block.stmts.len() != 1 {
         return None;
     }
-    let syn::Stmt::Expr(syn::Expr::Call(call), None) = &unsafe_expr.block.stmts[0] else { return None };
-    let syn::Expr::Path(path) = call.func.as_ref() else { return None };
-    if path.qself.is_some() {
-        return None;
-    }
-    Some(path.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::"))
+    let syn::Stmt::Expr(expression, None) = &unsafe_expr.block.stmts[0] else { return None };
+    Some(expression)
+}
+
+fn unsafe_block_matches_call(expr: &syn::Expr, expected: &str) -> bool {
+    let Some(actual) = unsafe_block_expression(expr) else { return false };
+    let Ok(syn::Expr::Call(expected)) = syn::parse_str::<syn::Expr>(expected) else { return false };
+    let syn::Expr::Call(actual) = actual else { return false };
+    actual.attrs == expected.attrs && actual.func == expected.func && actual.args.iter().eq(expected.args.iter())
 }
 
 fn approved_statement_override(file: &str, item: &ItemLocation, local: &syn::Local) -> bool {
@@ -175,14 +178,16 @@ fn approved_statement_override(file: &str, item: &ItemLocation, local: &syn::Loc
     }
     let syn::Pat::Ident(pattern) = &local.pat else { return false };
     let Some(initializer) = &local.init else { return false };
-    let Some(call_path) = unsafe_block_call_path(&initializer.expr) else { return false };
     let binding = pattern.ident.to_string();
-    matches!(
-        (item.name.as_str(), item.platform, binding.as_str(), call_path.as_str()),
-        ("wait_readable", Some("unix"), "n", "libc::poll")
-            | ("wait_readable", Some("windows"), "ok", "windows_sys::Win32::System::Pipes::PeekNamedPipe")
-            | ("reaped", Some("unix"), "r", "libc::waitpid")
-    )
+    let expected = match (item.name.as_str(), item.platform, binding.as_str()) {
+        ("wait_readable", Some("unix"), "n") => "libc::poll(&mut p, 1, ms)",
+        ("wait_readable", Some("windows"), "ok") => {
+            "windows_sys::Win32::System::Pipes::PeekNamedPipe(out.as_raw_handle(), std::ptr::null_mut(), 0, std::ptr::null_mut(), &mut avail, std::ptr::null_mut())"
+        }
+        ("reaped", Some("unix"), "r") => "libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG)",
+        _ => return false,
+    };
+    unsafe_block_matches_call(&initializer.expr, expected)
 }
 
 fn token_stream_has_unsafe_override(tokens: proc_macro2::TokenStream) -> bool {
@@ -618,6 +623,13 @@ mod tests {
     fn rejects_an_extra_operation_in_the_approved_unsafe_block() {
         let source =
             "#[cfg(unix)] fn wait_readable() { #[allow(unsafe_code)] let n = unsafe { libc::poll(&mut p, 1, ms); libc::write(fd, buf, len) }; }";
+        let problems = check_source("crates/clap-host/src/isolated.rs", source);
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn rejects_a_nested_unsafe_operation_inside_an_approved_call_argument() {
+        let source = "#[cfg(unix)] fn wait_readable() { #[allow(unsafe_code)] let n = unsafe { libc::poll({ unsafe { libc::write(fd, buf, len) }; &mut p }, 1, ms) }; }";
         let problems = check_source("crates/clap-host/src/isolated.rs", source);
         assert_eq!(problems.len(), 1);
     }
