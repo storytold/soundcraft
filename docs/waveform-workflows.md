@@ -22,3 +22,7 @@ Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable tar
 ### Batch process audio clips with quality checks and safe WAV export
 
 Batch and quality checks whole mono/stereo clips up to one page each. Choose clips, target LUFS and optionally the current rack. Check quality does not write files. Export WAV batch creates new files in an existing folder and reports per-clip errors. The queue handles one clip per UI pass and can be stopped between items. file.wave_batch accepts clips, target_lufs (-36 to -8), optional rack and optional dir. Positive gain is limited to 24 dB with a -1 dBTP ceiling. Stats are calculated before encoding. Clips below the loudness gate or too short for a reading report null.
+
+### Learn a local noise mask, separate center audio and fit music to duration
+
+Mark at least 2048 samples of isolated noise or speech, choose Use selection as reference, then select the mixture. Operations extract and restore accept reference {clip, page, start, end} and amount (0 to 1). A small local spherical k-means model learns spectral templates from the reference at apply time. It separates matching and residual components. Shared frequencies can bleed. This is experimental reference-guided separation, not a pretrained four-stem model. Operation remix takes frames for the new selection duration and searches one matching splice with a 40 ms crossfade. It supports cuts or repeats below twice the length with room for the transition, without beat tracking.

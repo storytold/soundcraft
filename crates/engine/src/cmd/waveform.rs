@@ -11,6 +11,7 @@ pub mod batch;
 mod diagnostics;
 pub mod files;
 pub mod rack;
+pub mod unmix;
 pub mod voice;
 const EDIT: &str = "clip.waveform_edit";
 const MAX_SAMPLES: usize = 1 << 24;
@@ -239,7 +240,12 @@ fn apply(e: &mut Engine, p: &Value) -> Result<Value> {
         .map(|v| v.start.saturating_sub(clip.start))
         .min()
         .unwrap_or(i64::MAX);
-    if matches!(op, "duck" | "level_voice") {
+    if matches!(op, "extract" | "restore") {
+        unmix::separate(s, p, &mut channels, range, channel)?;
+    } else if op == "remix" {
+        let target = p["frames"].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(EDIT, "Missing remix duration"))?;
+        unmix::fit(&mut channels, range, target, rate)?;
+    } else if matches!(op, "duck" | "level_voice") {
         voice::process(s, id, p, &mut channels, range, channel)?;
     } else if op == "rack" {
         rack::apply(&mut channels, range, channel, rate, p)?;

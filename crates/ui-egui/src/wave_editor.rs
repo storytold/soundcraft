@@ -16,6 +16,7 @@ mod batch;
 mod rack;
 mod studio;
 mod tools;
+mod unmix;
 mod voice;
 use tools::{Mode, Tools};
 
@@ -369,7 +370,11 @@ impl Editor {
         });
         if let Some((id, page)) = switch {
             match Self::at_page(app, id, page) {
-                Ok(fresh) => *self = fresh,
+                Ok(mut fresh) => {
+                    fresh.studio = std::mem::take(&mut self.studio);
+                    fresh.studio.scan = Value::Null;
+                    *self = fresh;
+                }
                 Err(msg) => self.message = msg,
             }
             ui.ctx().request_repaint();

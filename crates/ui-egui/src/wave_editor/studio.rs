@@ -7,6 +7,7 @@ pub(super) struct Studio {
     pub rack: super::rack::Rack,
     pub voice: super::voice::Voice,
     pub batch: super::batch::Batch,
+    pub unmix: super::unmix::Unmix,
     repair: usize,
 }
 
@@ -33,6 +34,7 @@ impl Editor {
                     ui.collapsing(text("Effect rack"), |ui| self.rack_panel(ui, app));
                     ui.collapsing(text("Speech and ducking"), |ui| self.voice_panel(ui, app));
                     ui.collapsing(text("Batch and quality"), |ui| self.batch_panel(ui, app));
+                    ui.collapsing(text("Learned separation and remix"), |ui| self.unmix_panel(ui, app));
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
                 if !self.message.is_empty() {

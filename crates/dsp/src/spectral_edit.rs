@@ -5,6 +5,7 @@ use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 use std::sync::Arc;
 
 pub const SIZE: usize = 2048;
+pub mod profile;
 const HOP: usize = SIZE / 2;
 
 pub struct Analysis {
