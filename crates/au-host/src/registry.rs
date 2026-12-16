@@ -221,7 +221,7 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
         }
     }
     // Instantiate once to learn the parameters.
-    instantiate_raw(id).ok().map(|(_, info, _)| info)
+    crate::metadata_or_warn(id, instantiate_raw(id)).map(|(_, info, _)| info)
 }
 
 #[cfg(test)]
