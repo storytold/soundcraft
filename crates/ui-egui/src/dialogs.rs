@@ -643,6 +643,37 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
     }
 }
 
+/// The title bar text of dialog `d`.
+fn dialog_title(d: &Dialog) -> &str {
+    match d {
+        Dialog::NewTracks(_) => "New Tracks",
+        Dialog::NewSession { .. } => "New Session",
+        Dialog::Bounce { .. } => "Bounce Mix",
+        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
+        Dialog::RenameTrack { .. } => "Rename Track",
+        Dialog::RenameClip { .. } => "Rename Clip",
+        Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
+        Dialog::MemoryLocation(_) => "Edit Memory Location",
+        Dialog::ClearClips { .. } => "Clear",
+        Dialog::Unloop { .. } => "Unloop",
+        Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
+        Dialog::DeleteTracks { .. } => "Delete Tracks",
+        Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
+        Dialog::TempoChange { .. } => "Tempo Change (BPM)",
+        Dialog::Spot(_) => "Spot",
+        Dialog::Fades { .. } => "Fades",
+        Dialog::StripSilence { .. } => "Strip Silence",
+        Dialog::StripSilenceRename { .. } | Dialog::AutoRename { .. } => "Rename Selected Clips",
+        Dialog::Group { id: None, .. } => "Create Group",
+        Dialog::Group { id: Some(_), .. } => "Modify Group",
+        Dialog::Session { .. } => "Session Setup",
+        Dialog::Loop { .. } => "Clip Looping",
+        Dialog::ScoreSetup { .. } => "Score Setup",
+        Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
+        Dialog::SaveChanges { .. } => "Unsaved Changes",
+    }
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -674,34 +705,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut rename_from: Option<[f64; 4]> = None;
     let mut renamed: Option<StripNames> = None;
     let strip_names = app.dialogs.strip_names.clone();
-    let title = match &d {
-        Dialog::NewTracks(_) => "New Tracks",
-        Dialog::NewSession { .. } => "New Session",
-        Dialog::Bounce { .. } => "Bounce Mix",
-        Dialog::AafExport(_) | Dialog::AafExported(_) => "Export AAF",
-        Dialog::RenameTrack { .. } => "Rename Track",
-        Dialog::RenameClip { .. } => "Rename Clip",
-        Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
-        Dialog::MemoryLocation(_) => "Edit Memory Location",
-        Dialog::ClearClips { .. } => "Clear",
-        Dialog::Unloop { .. } => "Unloop",
-        Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
-        Dialog::DeleteTracks { .. } => "Delete Tracks",
-        Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
-        Dialog::TempoChange { .. } => "Tempo Change (BPM)",
-        Dialog::Spot(_) => "Spot",
-        Dialog::Fades { .. } => "Fades",
-        Dialog::StripSilence { .. } => "Strip Silence",
-        Dialog::StripSilenceRename { .. } | Dialog::AutoRename { .. } => "Rename Selected Clips",
-        Dialog::Group { id: None, .. } => "Create Group",
-        Dialog::Group { id: Some(_), .. } => "Modify Group",
-        Dialog::Session { .. } => "Session Setup",
-        Dialog::Loop { .. } => "Clip Looping",
-        Dialog::ScoreSetup { .. } => "Score Setup",
-        Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
-        Dialog::SaveChanges { .. } => "Unsaved Changes",
-    }
-    .to_string();
+    let title = dialog_title(&d).to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
     // button only when no widget has the keyboard focus or a text field has it. A held Enter's repeats do not press it.
     let fresh_enter =
