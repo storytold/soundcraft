@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::{cargo_bin, root};
+use proc_macro2::{Delimiter, TokenTree};
 use serde_json::Value;
 use syn::punctuated::Punctuated;
 use syn::visit::Visit;
@@ -19,11 +20,7 @@ const ALLOWED_CRATE_OVERRIDES: &[(&str, &str)] =
 const ALLOWED_ITEM_OVERRIDES: &[(&str, &str, &str)] = &[
     ("crates/au-host/src/lib.rs", "mod", "ffi"),
     ("crates/clap-host/src/lib.rs", "mod", "ffi"),
-    ("crates/clap-host/src/isolated.rs", "fn", "wait_readable"),
-    ("crates/clap-host/src/isolated.rs", "fn", "reaped"),
     ("crates/vst3-host/src/lib.rs", "mod", "ffi"),
-    ("crates/vst3-host/src/isolated.rs", "fn", "wait_readable"),
-    ("crates/vst3-host/src/isolated.rs", "fn", "reaped"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_activation_mode"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "set_fixture_echo_memory"),
     ("crates/vst3-host/tests/common/mod.rs", "fn", "take_fixture_calls"),
@@ -37,6 +34,7 @@ struct ItemLocation {
     depth: usize,
     external_module: bool,
     redirected_module: bool,
+    platform: Option<&'static str>,
 }
 
 fn contains_path_override(meta: &Meta) -> bool {
@@ -54,6 +52,66 @@ fn contains_path_override(meta: &Meta) -> bool {
 
 fn module_is_redirected(attrs: &[Attribute]) -> bool {
     attrs.iter().any(|attr| contains_path_override(&attr.meta))
+}
+
+fn collect_path_overrides(meta: &Meta, paths: &mut Vec<Option<String>>) {
+    if meta.path().segments.last().is_some_and(|segment| segment.ident == "path") {
+        let value = match meta {
+            Meta::NameValue(value) => match &value.value {
+                syn::Expr::Lit(expression) => match &expression.lit {
+                    syn::Lit::Str(path) => Some(path.value()),
+                    _ => None,
+                },
+                _ => None,
+            },
+            _ => None,
+        };
+        paths.push(value);
+    } else if meta.path().segments.last().is_some_and(|segment| segment.ident == "cfg_attr") {
+        if let Meta::List(list) = meta {
+            if let Ok(items) = list.parse_args_with(Punctuated::<Meta, Token![,]>::parse_terminated) {
+                for item in items.iter().skip(1) {
+                    collect_path_overrides(item, paths);
+                }
+            }
+        }
+    }
+}
+
+fn module_path_values(attrs: &[Attribute]) -> Vec<Option<String>> {
+    let mut paths = Vec::new();
+    for attr in attrs {
+        collect_path_overrides(&attr.meta, &mut paths);
+    }
+    paths
+}
+
+fn ffi_path_stays_in_scope(file: &str, path: &str) -> bool {
+    if path.contains('\\') || path.contains(':') || path.starts_with('/') || path.split('/').any(str::is_empty) {
+        return false;
+    }
+    let ffi_root = if file.starts_with("crates/clap-host/src/ffi") {
+        "crates/clap-host/src/ffi"
+    } else if file.starts_with("crates/vst3-host/src/ffi") {
+        "crates/vst3-host/src/ffi"
+    } else {
+        return false;
+    };
+    let Some(parent) = file.rsplit_once('/') else { return false };
+    let mut resolved: Vec<String> = parent.0.split('/').map(str::to_owned).collect();
+    for component in path.split('/') {
+        match component {
+            "." => {}
+            ".." => {
+                if resolved.pop().is_none() {
+                    return false;
+                }
+            }
+            other => resolved.push(other.to_owned()),
+        }
+    }
+    let resolved = resolved.join("/");
+    resolved.starts_with(&format!("{ffi_root}/"))
 }
 
 fn lint_level_mentions_unsafe(meta: &Meta) -> bool {
@@ -77,13 +135,80 @@ fn attribute_changes_unsafe_lint(attr: &Attribute) -> bool {
     lint_level_mentions_unsafe(&attr.meta)
 }
 
+fn allowed_ffi_file_scope(file: &str) -> bool {
+    ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs", "crates/au-host/src/ffi.rs"].contains(&file)
+}
+
+fn allowed_ffi_location(file: &str) -> bool {
+    allowed_ffi_file_scope(file) || ["crates/clap-host/src/ffi", "crates/vst3-host/src/ffi"].iter().any(|root| file.starts_with(&format!("{root}/")))
+}
+
+fn configured_platform(attrs: &[Attribute]) -> Option<&'static str> {
+    attrs.iter().find_map(|attr| {
+        if !attr.path().is_ident("cfg") {
+            return None;
+        }
+        match attr.parse_args::<Meta>().ok()? {
+            Meta::Path(path) if path.is_ident("unix") => Some("unix"),
+            Meta::Path(path) if path.is_ident("windows") => Some("windows"),
+            _ => None,
+        }
+    })
+}
+
+fn unsafe_block_call_path(expr: &syn::Expr) -> Option<String> {
+    let syn::Expr::Unsafe(unsafe_expr) = expr else { return None };
+    if unsafe_expr.block.stmts.len() != 1 {
+        return None;
+    }
+    let syn::Stmt::Expr(syn::Expr::Call(call), None) = &unsafe_expr.block.stmts[0] else { return None };
+    let syn::Expr::Path(path) = call.func.as_ref() else { return None };
+    if path.qself.is_some() {
+        return None;
+    }
+    Some(path.path.segments.iter().map(|segment| segment.ident.to_string()).collect::<Vec<_>>().join("::"))
+}
+
+fn approved_statement_override(file: &str, item: &ItemLocation, local: &syn::Local) -> bool {
+    if item.depth != 0 || item.kind != "fn" || !matches!(file, "crates/clap-host/src/isolated.rs" | "crates/vst3-host/src/isolated.rs") {
+        return false;
+    }
+    let syn::Pat::Ident(pattern) = &local.pat else { return false };
+    let Some(initializer) = &local.init else { return false };
+    let Some(call_path) = unsafe_block_call_path(&initializer.expr) else { return false };
+    let binding = pattern.ident.to_string();
+    matches!(
+        (item.name.as_str(), item.platform, binding.as_str(), call_path.as_str()),
+        ("wait_readable", Some("unix"), "n", "libc::poll")
+            | ("wait_readable", Some("windows"), "ok", "windows_sys::Win32::System::Pipes::PeekNamedPipe")
+            | ("reaped", Some("unix"), "r", "libc::waitpid")
+    )
+}
+
+fn token_stream_has_unsafe_override(tokens: proc_macro2::TokenStream) -> bool {
+    let trees: Vec<_> = tokens.into_iter().collect();
+    for (index, tree) in trees.iter().enumerate() {
+        if matches!(tree, TokenTree::Punct(punct) if punct.as_char() == '#') {
+            let group_index =
+                if matches!(trees.get(index + 1), Some(TokenTree::Punct(punct)) if punct.as_char() == '!') { index + 2 } else { index + 1 };
+            if let Some(TokenTree::Group(group)) = trees.get(group_index) {
+                if group.delimiter() == Delimiter::Bracket && syn::parse2::<Meta>(group.stream()).is_ok_and(|meta| lint_level_mentions_unsafe(&meta))
+                {
+                    return true;
+                }
+            }
+        }
+        if let TokenTree::Group(group) = tree {
+            if token_stream_has_unsafe_override(group.stream()) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 fn allowed_item_location(file: &str, item: &ItemLocation, direct: bool) -> bool {
-    let in_ffi_file = ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs", "crates/au-host/src/ffi.rs"].contains(&file);
-    let in_clap_or_vst3_ffi_tree = ["crates/clap-host/src/ffi.rs", "crates/vst3-host/src/ffi.rs"]
-        .iter()
-        .any(|root| file == *root || root.strip_suffix(".rs").is_some_and(|dir| file.starts_with(&format!("{dir}/"))));
-    in_ffi_file
-        || in_clap_or_vst3_ffi_tree
+    allowed_ffi_location(file)
         || (direct
             && item.depth == 0
             && (item.kind != "mod" || item.external_module && !item.redirected_module)
@@ -94,6 +219,7 @@ struct LocationVisitor {
     file: String,
     current_item: Option<ItemLocation>,
     direct_item_attributes: HashSet<usize>,
+    approved_statement_attributes: HashSet<usize>,
     item_depth: usize,
     problems: Vec<String>,
 }
@@ -128,21 +254,36 @@ impl<'ast> Visit<'ast> for LocationVisitor {
                     depth: self.item_depth,
                     external_module: false,
                     redirected_module: false,
+                    platform: configured_platform(&function.attrs),
                 },
                 |visitor| syn::visit::visit_item_fn(visitor, function),
             ),
-            Item::Mod(module) => self.visit_item_with_location(
-                &module.attrs,
-                ItemLocation {
-                    path: self.file.clone(),
-                    kind: "mod",
-                    name: module.ident.to_string(),
-                    depth: self.item_depth,
-                    external_module: module.content.is_none(),
-                    redirected_module: module_is_redirected(&module.attrs),
-                },
-                |visitor| syn::visit::visit_item_mod(visitor, module),
-            ),
+            Item::Mod(module) => {
+                let file = self.file.clone();
+                let paths = module_path_values(&module.attrs);
+                self.visit_item_with_location(
+                    &module.attrs,
+                    ItemLocation {
+                        path: self.file.clone(),
+                        kind: "mod",
+                        name: module.ident.to_string(),
+                        depth: self.item_depth,
+                        external_module: module.content.is_none(),
+                        redirected_module: module_is_redirected(&module.attrs),
+                        platform: None,
+                    },
+                    |visitor| {
+                        if allowed_ffi_location(&file) {
+                            for path in paths {
+                                if !path.as_deref().is_some_and(|path| ffi_path_stays_in_scope(&file, path)) {
+                                    visitor.problems.push(format!("{}: module path escapes the reviewed FFI scope", visitor.file));
+                                }
+                            }
+                        }
+                        syn::visit::visit_item_mod(visitor, module)
+                    },
+                );
+            }
             _ => {
                 self.item_depth += 1;
                 syn::visit::visit_item(self, item);
@@ -156,12 +297,31 @@ impl<'ast> Visit<'ast> for LocationVisitor {
             return;
         }
         let direct = self.direct_item_attributes.contains(&(attr as *const Attribute as usize));
-        let allowed = self.current_item.as_ref().is_some_and(|item| allowed_item_location(&self.file, item, direct));
+        let statement = self.approved_statement_attributes.contains(&(attr as *const Attribute as usize));
+        let allowed = statement
+            || self.current_item.as_ref().map_or_else(|| allowed_ffi_location(&self.file), |item| allowed_item_location(&self.file, item, direct));
         if !allowed {
             let location =
                 self.current_item.as_ref().map_or_else(|| "crate or non-item scope".to_string(), |item| format!("{} {}", item.kind, item.name));
             self.problems.push(format!("{}: unsafe_code lint override at unlisted {location}", self.file));
         }
+    }
+
+    fn visit_local(&mut self, local: &'ast syn::Local) {
+        let approved = self.current_item.as_ref().is_some_and(|item| approved_statement_override(&self.file, item, local));
+        let pointers: Vec<usize> = if approved { local.attrs.iter().map(|attr| attr as *const Attribute as usize).collect() } else { Vec::new() };
+        self.approved_statement_attributes.extend(pointers.iter().copied());
+        syn::visit::visit_local(self, local);
+        for pointer in pointers {
+            self.approved_statement_attributes.remove(&pointer);
+        }
+    }
+
+    fn visit_macro(&mut self, mac: &'ast syn::Macro) {
+        if token_stream_has_unsafe_override(mac.tokens.clone()) && !allowed_ffi_location(&self.file) {
+            self.problems.push(format!("{}: unsafe_code lint override in macro token stream has no reviewed location", self.file));
+        }
+        syn::visit::visit_macro(self, mac);
     }
 }
 
@@ -234,8 +394,14 @@ fn scan_source_file(root: &Path, path: &Path, problems: &mut Vec<String>) -> Res
     let relative_path = relative(root, path)?;
     let source = fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let parsed = syn::parse_file(&source).map_err(|e| format!("{relative_path}: {e}"))?;
-    let mut visitor =
-        LocationVisitor { file: relative_path, current_item: None, direct_item_attributes: HashSet::new(), item_depth: 0, problems: Vec::new() };
+    let mut visitor = LocationVisitor {
+        file: relative_path,
+        current_item: None,
+        direct_item_attributes: HashSet::new(),
+        approved_statement_attributes: HashSet::new(),
+        item_depth: 0,
+        problems: Vec::new(),
+    };
     visitor.visit_file(&parsed);
     problems.extend(visitor.problems);
     Ok(())
@@ -301,8 +467,14 @@ pub fn check() -> Result<(), String> {
 #[cfg(test)]
 fn check_source(path: &str, source: &str) -> Vec<String> {
     let Ok(parsed) = syn::parse_file(source) else { return vec![format!("{path}: invalid Rust source")] };
-    let mut visitor =
-        LocationVisitor { file: path.into(), current_item: None, direct_item_attributes: HashSet::new(), item_depth: 0, problems: Vec::new() };
+    let mut visitor = LocationVisitor {
+        file: path.into(),
+        current_item: None,
+        direct_item_attributes: HashSet::new(),
+        approved_statement_attributes: HashSet::new(),
+        item_depth: 0,
+        problems: Vec::new(),
+    };
     visitor.visit_file(&parsed);
     visitor.problems
 }
@@ -312,11 +484,12 @@ mod tests {
     use super::{check_package_manifest, check_source};
 
     #[test]
-    fn allows_only_the_listed_function_when_file_has_multiple_functions() {
+    fn rejects_function_wide_allow_even_on_a_listed_statement_function() {
         let source = "#[allow(unsafe_code)] fn wait_readable() {}\n#[allow(unsafe_code)] fn added_function() {}";
         let problems = check_source("crates/clap-host/src/isolated.rs", source);
-        assert_eq!(problems.len(), 1);
-        assert!(problems[0].contains("added_function"));
+        assert_eq!(problems.len(), 2);
+        assert!(problems.iter().any(|problem| problem.contains("wait_readable")));
+        assert!(problems.iter().any(|problem| problem.contains("added_function")));
     }
 
     #[test]
@@ -350,6 +523,19 @@ mod tests {
     }
 
     #[test]
+    fn rejects_ffi_path_redirects_outside_the_reviewed_tree() {
+        let source = "#[path = \"ffi/window/host.rs\"] mod host; #[path = \"../isolated.rs\"] mod escaped;";
+        let root = check_source("crates/vst3-host/src/ffi.rs", source);
+        let nested = check_source("crates/vst3-host/src/ffi/window/mod.rs", "#[path = \"../../isolated.rs\"] mod escaped;");
+        let nested_sibling = check_source("crates/vst3-host/src/ffi/window/mod.rs", "#[path = \"../helpers.rs\"] mod helpers;");
+        let au = check_source("crates/au-host/src/ffi.rs", "#[path = \"ffi/helper.rs\"] mod helper;");
+        assert_eq!(root.len(), 1);
+        assert_eq!(nested.len(), 1);
+        assert!(nested_sibling.is_empty());
+        assert_eq!(au.len(), 1);
+    }
+
+    #[test]
     fn rejects_a_local_crate_override_without_a_table_entry() {
         let mut problems = Vec::new();
         check_package_manifest("crates/engine/Cargo.toml", "[package]\nname='soundcraft-engine'\n[lints.rust]\nunsafe_code='deny'\n", &mut problems)
@@ -376,6 +562,64 @@ mod tests {
         let source = "#[cfg_attr(unix, expect(unsafe_code))] fn unexpected() {}\n#[warn(unsafe_code)] fn also_unexpected() {}";
         let problems = check_source("crates/clap-host/src/isolated.rs", source);
         assert_eq!(problems.len(), 2);
+    }
+
+    #[test]
+    fn accepts_the_six_existing_statement_exceptions_from_main() {
+        let clap = check_source("crates/clap-host/src/isolated.rs", include_str!("../../crates/clap-host/src/isolated.rs"));
+        let vst3 = check_source("crates/vst3-host/src/isolated.rs", include_str!("../../crates/vst3-host/src/isolated.rs"));
+        assert!(clap.is_empty(), "{clap:?}");
+        assert!(vst3.is_empty(), "{vst3:?}");
+    }
+
+    #[test]
+    fn rejects_an_unlisted_sibling_statement_in_an_allowed_function() {
+        let source = "#[cfg(unix)] fn wait_readable() { #[allow(unsafe_code)] let n = unsafe { libc::poll(&mut p, 1, ms) }; #[allow(unsafe_code)] let extra = unsafe { libc::write(fd, buf, len) }; }";
+        let problems = check_source("crates/clap-host/src/isolated.rs", source);
+        assert_eq!(problems.len(), 1);
+        assert!(problems[0].contains("wait_readable"));
+    }
+
+    #[test]
+    fn recognizes_macro_token_attributes_without_scanning_literal_text() {
+        let source = r##"
+            macro_rules! unlisted {
+                () => { #[allow(unsafe_code)] fn added() {} };
+            }
+            macro_rules! inner_unlisted {
+                () => { #![allow(unsafe_code)] const ADDED: () = (); };
+            }
+            macro_rules! documentation {
+                () => { "#[allow(unsafe_code)]" };
+            }
+        "##;
+        let problems = check_source("crates/clap-host/src/isolated.rs", source);
+        assert_eq!(problems.len(), 2);
+        assert!(problems[0].contains("macro token stream"));
+        assert!(check_source("crates/clap-host/src/ffi.rs", source).is_empty());
+    }
+
+    #[test]
+    fn applies_ffi_file_scope_to_inner_and_top_level_impl_attributes_only_in_allowed_files() {
+        let allowed = check_source("crates/clap-host/src/ffi.rs", "#![allow(unsafe_code)]\n#[allow(unsafe_code)] impl Host {} ");
+        let rejected = check_source("crates/clap-host/src/lib.rs", "#![allow(unsafe_code)]\n#[allow(unsafe_code)] impl Host {} ");
+        assert!(allowed.is_empty());
+        assert_eq!(rejected.len(), 2);
+    }
+
+    #[test]
+    fn rejects_an_unlisted_operation_in_the_approved_statement_context() {
+        let source = "#[cfg(unix)] fn wait_readable() { #[allow(unsafe_code)] let n = unsafe { libc::write(fd, buf, len) }; }";
+        let problems = check_source("crates/clap-host/src/isolated.rs", source);
+        assert_eq!(problems.len(), 1);
+    }
+
+    #[test]
+    fn rejects_an_extra_operation_in_the_approved_unsafe_block() {
+        let source =
+            "#[cfg(unix)] fn wait_readable() { #[allow(unsafe_code)] let n = unsafe { libc::poll(&mut p, 1, ms); libc::write(fd, buf, len) }; }";
+        let problems = check_source("crates/clap-host/src/isolated.rs", source);
+        assert_eq!(problems.len(), 1);
     }
 
     #[test]

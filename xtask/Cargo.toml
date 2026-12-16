@@ -6,6 +6,7 @@ license.workspace = true
 publish = false
 
 [dependencies]
+proc-macro2 = "1.0.107"
 serde_json.workspace = true
 syn = { version = "2.0.119", features = ["full", "visit"] }
 toml = "1.1.8"
