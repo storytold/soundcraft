@@ -57,7 +57,7 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
 // can extend either handle, even after a save and reload.
 pub(super) fn map_warp(s: &mut Session, id: ClipId, piece: &soundcraft_model::Clip, render_length: i64) -> Result<()> {
     let Some(map) = super::super::clip::WarpMap::read(s, id, render_length)? else { return Ok(()) };
-    let (off, len) = map.span(piece)?;
+    let (off, len) = map.mapped_span(piece, true)?;
     let source = piece.source().ok_or_else(|| bad(EDIT, "Missing rendered source"))?;
     for (part, val) in [
         ("src", map.source.0 as f64),
@@ -126,6 +126,9 @@ pub(super) fn save(e: &mut Engine, p: &Value) -> Result<Value> {
     let data = interval(e.session(), p)?;
     let path = p["path"].as_str().ok_or_else(|| bad(EDIT, "Specify a new WAV path"))?;
     write_new(std::path::Path::new(path), &data)?;
+    if cfg!(target_arch = "wasm32") {
+        return Ok(json!({"download_requested":true,"frames":data.channels[0].len()}));
+    }
     Ok(json!({"path":path,"frames":data.channels[0].len()}))
 }
 

@@ -34,7 +34,11 @@ fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -
             crate::io::sanitize_name(&clip.name)
         ));
         files::write_new(&path, &data)?;
-        result["path"] = json!(path.to_string_lossy());
+        if cfg!(target_arch = "wasm32") {
+            result["download_requested"] = json!(true);
+        } else {
+            result["path"] = json!(path.to_string_lossy());
+        }
     }
     Ok(result)
 }
