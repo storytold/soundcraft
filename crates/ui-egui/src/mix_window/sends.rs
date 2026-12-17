@@ -970,6 +970,8 @@ mod tests {
                 let post_route = route.map(|_| h.get_by_label(route_label).accesskit_node().description().unwrap().to_owned());
                 if let Some(post_route) = &post_route {
                     assert!(post_route.starts_with("Click to change or remove the send"));
+                    assert!(post_route.contains("drag to move it"), "the route says it can be dragged: {post_route}");
+                    assert!(post_route.contains("drag to copy it"), "the route says how to copy it: {post_route}");
                 }
 
                 h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": true})).unwrap();
