@@ -318,18 +318,38 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         drawn.push(c);
     }
     let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane };
-    // The range remains visible in empty space. Clips paint their own selection
-    // using their assigned colours, over this background.
+    // Paint the range only in gaps. A translucent clip must not inherit a blue
+    // selection background beneath its own colour.
     let sel = s.edit.selection;
     if selected && !sel.is_empty() {
         let x0 = x_of(&s, tl, sel.start).max(lane.min.x);
         let x1 = x_of(&s, tl, sel.end).min(lane.max.x);
         if x1 > x0 {
-            painter.rect_filled(Rect::from_min_max(pos2(x0, lane.min.y), pos2(x1, lane.max.y)), 0.0, t.selection);
+            let mut occupied: Vec<_> = drawn
+                .iter()
+                .map(|c| {
+                    let start = x_of(&s, tl, c.start);
+                    (start, x_of(&s, tl, c.end()).max(start + 1.0))
+                })
+                .collect();
+            occupied.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut cursor = x0;
+            let gap = |from, to| painter.rect_filled(Rect::from_min_max(pos2(from, lane.min.y), pos2(to, lane.max.y)), 0.0, t.selection);
+            for (start, end) in occupied {
+                if start > cursor {
+                    gap(cursor, start.min(x1));
+                }
+                cursor = cursor.max(end);
+                if cursor >= x1 {
+                    break;
+                }
+            }
+            if cursor < x1 {
+                gap(cursor, x1);
+            }
         }
     }
     for clip in &drawn {
-        draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
         draw_clip_selection(&lane_clips, clip, cut_of(clip), auto_view.is_some());
     }
     draw_live_take(app, &painter, &s, track, tl, lane);

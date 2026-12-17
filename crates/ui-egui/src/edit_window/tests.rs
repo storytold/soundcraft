@@ -308,7 +308,7 @@ fn selected_clips_keep_their_colours_under_a_time_range() {
     let (a, b, c, d, e, f, from, to) = (at(60.0), at(200.0), at(250.0), at(390.0), at(440.0), at(550.0), at(130.0), at(650.0));
     let s = h.state_mut().engine.session_mut();
     let track = s.tracks[0].id;
-    for (start, end, color, muted) in [(a, b, [220, 50, 40], false), (c, d, [40, 190, 80], false), (e, f, [80, 90, 210], true)] {
+    for (start, end, color, muted) in [(a, b, [220, 50, 40], false), (c, d, [255, 255, 0], false), (e, f, [80, 90, 210], true)] {
         let id = s.new_clip_id();
         let mut clip = if start == a {
             let mut clip = Clip::audio(id, "Colour test", soundcraft_model::SourceId(0), 0, start, end - start);
@@ -334,17 +334,17 @@ fn selected_clips_keep_their_colours_under_a_time_range() {
             .any(|c| matches!(&c.shape, Shape::Rect(r) if r.fill == color && r.rect.contains(point) && c.clip_rect.contains(point)))
     };
     let red = [220, 50, 40];
-    let green = [40, 190, 80];
+    let yellow = [255, 255, 0];
     let blue = [80, 90, 210];
     let (red_normal, _, _) = clip_colors(red, false);
     let (red_selected, _, _) = clip_colors(red, true);
-    let (green_selected, _, _) = clip_colors(green, true);
+    let (yellow_selected, _, _) = clip_colors(yellow, true);
     let (blue_selected, _, _) = clip_colors(blue, true);
     assert_ne!(red_normal, red_selected);
     assert!(painted(p(90.0), red_normal), "outside the range retains the normal red");
     assert!(!painted(p(90.0), red_selected), "partial recolouring must not escape the range");
     assert!(painted(p(170.0), red_selected), "inside the range uses selected red");
-    assert!(painted(p(320.0), green_selected), "the contained clip uses selected green");
+    assert!(painted(p(320.0), yellow_selected), "the contained clip uses selected yellow");
     assert!(painted(p(500.0), blue_selected.gamma_multiply(0.45)), "muted clips retain their dimming");
     assert!(painted(p(600.0), Tokens::current().selection), "the empty part of the range remains visible");
     assert!(!texts(&h, "Colour test").is_empty(), "clip names remain painted");
@@ -356,6 +356,40 @@ fn selected_clips_keep_their_colours_under_a_time_range() {
             < u16::from(normal_wave.r()) + u16::from(normal_wave.g()) + u16::from(normal_wave.b()),
         "selection darkens the waveform"
     );
+
+    // Transparent clips must receive one body fill, with no blue range behind
+    // them, whether the selection covers part or all of the clip.
+    h.state_mut().engine.session_mut().edit.flags.insert("view.clip.transparency".into());
+    h.run_steps(2);
+    let painted = |point, color| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|c| matches!(&c.shape, Shape::Rect(r) if r.fill == color && r.rect.contains(point) && c.clip_rect.contains(point)))
+    };
+    let red_partial = red_selected.gamma_multiply(0.55);
+    let yellow_full = yellow_selected.gamma_multiply(0.55);
+    assert!(painted(p(170.0), red_partial));
+    assert!(!painted(p(170.0), red_normal.gamma_multiply(0.55)), "the normal fill must not be underneath the selected fill");
+    assert!(!painted(p(170.0), Tokens::current().selection), "the range must not tint the clip through its transparency");
+    assert!(painted(p(320.0), yellow_full));
+    assert!(painted(p(600.0), Tokens::current().selection), "the empty range remains visible");
+    let yellow_name_reads = texts(&h, "Colour test").into_iter().any(|(at, ink, clip, index)| {
+        let sample = pos2(at.x + 1.0, at.y + 2.0);
+        at.x >= tl.min.x + 250.0
+            && at.x < tl.min.x + 390.0
+            && clip.contains(sample)
+            && opaque_under(&h, sample, index).is_some_and(|(_, backing)| backing == PILL_BG && contrast(ink, backing) >= 4.5)
+    });
+    assert!(yellow_name_reads, "the actual name backing and ink retain contrast over the selected clips");
+}
+
+#[test]
+fn clip_name_pill_contrasts_with_white_on_any_background() {
+    // An opaque backing gives the same actual contrast over bright yellow,
+    // transparency and video thumbnails.
+    assert_eq!(PILL_BG.a(), 255);
+    assert!(contrast(Color32::WHITE, PILL_BG) >= 4.5);
 }
 
 #[test]

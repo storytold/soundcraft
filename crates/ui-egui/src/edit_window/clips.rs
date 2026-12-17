@@ -382,8 +382,8 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     draw_clip_with_selection(cl, clip, cut, dim, false);
 }
 
-/// Draw the part of a clip inside a time selection with the same colours as an
-/// individually selected clip. The painter clip keeps its content and labels aligned.
+/// Paint disjoint portions of a clip so transparent fills and labels are never
+/// composited twice. Whole-clip and non-overlapping selections use one draw.
 pub(super) fn draw_clip_selection(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
     let s = cl.s;
     let sel = s.edit.selection;
@@ -391,15 +391,22 @@ pub(super) fn draw_clip_selection(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, 
         || sel.is_empty()
         || s.edit.selected_clips.contains(&clip.id)
         || (sel.start <= clip.start && sel.end >= clip.end())
+        || sel.end <= clip.start
+        || sel.start >= clip.end()
     {
+        draw_clip(cl, clip, cut, dim);
         return;
     }
     let r = clip_rect(s, cl.tl, cl.lane, clip);
-    let selected = Rect::from_min_max(pos2(x_of(s, cl.tl, sel.start), r.min.y), pos2(x_of(s, cl.tl, sel.end), r.max.y));
-    let visible = r.intersect(selected).intersect(cl.painter.clip_rect());
-    if visible.is_positive() {
-        let painter = cl.painter.with_clip_rect(visible);
-        draw_clip_with_selection(&ClipLane { painter: &painter, ..*cl }, clip, cut, dim, true);
+    let bounds = cl.painter.clip_rect();
+    let left = x_of(s, cl.tl, sel.start).clamp(r.min.x, r.max.x);
+    let right = x_of(s, cl.tl, sel.end).clamp(r.min.x, r.max.x);
+    for (from, to, selected) in [(bounds.min.x, left, false), (left, right, true), (right, bounds.max.x, false)] {
+        let visible = Rect::from_min_max(pos2(from, bounds.min.y), pos2(to, bounds.max.y)).intersect(bounds);
+        if visible.is_positive() {
+            let painter = cl.painter.with_clip_rect(visible);
+            draw_clip_with_selection(&ClipLane { painter: &painter, ..*cl }, clip, cut, dim, selected);
+        }
     }
 }
 
@@ -704,8 +711,8 @@ pub(super) const PILL_HEIGHT: f32 = 14.0;
 pub(super) const PILL_PAD: f32 = 3.0;
 /// The narrowest name pill worth drawing: its padding plus about one letter.
 pub(super) const PILL_MIN_WIDTH: f32 = 12.0;
-/// Half-transparent black behind white text, readable on the light and the dark clip bodies alike.
-pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(125);
+/// Opaque backing keeps white labels readable over any clip or video thumbnail.
+pub(super) const PILL_BG: Color32 = Color32::from_rgb(32, 32, 36);
 
 /// Width of the name pill: the text plus its padding, capped to the `room` the clip leaves it (the text is then
 /// cut cleanly at the pill's edge, with no ellipsis). `None` when there is no room for anything useful.
