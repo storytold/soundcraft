@@ -358,6 +358,23 @@ pub fn check_read_canonical(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check_canonical(path.as_ref(), Access::Read))
 }
 
+/// Whether a single file `name` can name no file on this system: on Windows a device name
+/// (`CON.wav`), a name ending in a period or space, which Win32 trims, or a name holding a
+/// character Windows file names can't (`< > : " / \ | ? *` or a control character), such as a
+/// Mac's `Take 1?.wav`. Never elsewhere, where those are ordinary names.
+pub fn names_no_file(name: &std::ffi::OsStr) -> bool {
+    let text = name.to_string_lossy();
+    let unheld = |c: char| u32::from(c) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+    cfg!(windows) && (is_device_name(&text) || has_trimmed_name(Path::new(name)) || text.chars().any(unheld))
+}
+
+/// Whether `error`, from [`check_read`] or [`check_write`], says the path couldn't be looked up
+/// (a name the system refuses, a missing drive) or is a link that leads nowhere, rather than that
+/// it lies outside the roots: for a file named in a document, it names no file there.
+pub fn is_unresolvable(error: &str) -> bool {
+    ["automation path rejected: cannot resolve ", "automation path rejected: a link that leads nowhere: "].iter().any(|p| error.starts_with(p))
+}
+
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Write))

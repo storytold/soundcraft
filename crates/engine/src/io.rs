@@ -1377,7 +1377,7 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
-    let mut media = LocalMedia { media_dir: Some(media_dir), aaf_dir: Some(base.clone()) };
+    let mut media = LocalMedia { media_dir: Some(media_dir) };
     let mut bytes = Vec::new();
     std::io::Read::read_to_end(&mut std::io::Read::take(file, 512 * 1024 * 1024), &mut bytes).map_err(|e| EngineError::Io(e.to_string()))?;
     let plan = match read_turnover(&bytes, &options, &mut media) {
@@ -1400,44 +1400,45 @@ pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&st
 pub struct LocalMedia {
     /// Canonical relink folder. `None` keeps the locator's own path.
     pub media_dir: Option<PathBuf>,
-    /// The folder of the AAF being read, as it was opened. A relative locator is joined onto it, so
-    /// one on that folder's share or volume names no other host and isn't refused for its prefix.
-    pub aaf_dir: Option<PathBuf>,
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
     fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
         use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
-        // Text from the AAF file: one naming another computer or a device is refused from the
-        // text alone, before anything below looks it up. On the AAF's own share (a relative
-        // locator joined onto an AAF on a mapped drive) it names no other host.
-        fn first(p: &Path) -> Option<std::path::Component<'_>> {
-            p.components().next().filter(|c| matches!(c, std::path::Component::Prefix(_)))
-        }
-        let on_the_aafs_own = self.aaf_dir.as_deref().and_then(first).is_some_and(|prefix| first(locator) == Some(prefix));
-        if !on_the_aafs_own {
-            crate::file_access::refuse_network_and_device(locator)
-                .map_err(|_| MediaError::Invalid(format!("Locator names a file on another computer or a device: {}", locator.display())))?;
-        }
         let (path, relinked_from) = match &self.media_dir {
+            // The locator itself is read: one naming another computer or a device (text from the
+            // AAF file) is refused from its text alone, before anything looks it up.
             None => {
+                crate::file_access::refuse_network_and_device(locator)
+                    .map_err(|_| MediaError::Invalid(format!("Locator names a file on another computer or a device: {}", locator.display())))?;
                 crate::file_access::check_read(locator).map_err(MediaError::Invalid)?;
                 (lenient_canonical(locator), None)
             }
-            // Only the locator's file name is used: the locator itself is never looked up.
+            // Only the locator's file name is used, whatever computer it names.
             Some(dir) => {
-                let name = locator.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
+                let name =
+                    locator_file_name(locator).ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
                 let chosen = dir.join(name);
-                // Checked before its links are followed below; `dir` is a real path (on a mapped
-                // drive, the share).
-                crate::file_access::check_read_canonical(&chosen).map_err(MediaError::Invalid)?;
+                // A Windows device name such as `CON.wav`, a name the system can't look up or a link
+                // that leads nowhere names no file in the folder: missing, like any other. Any other
+                // refusal by the roots keeps its reason. Both come before links are followed below;
+                // `dir` is a real path (on a mapped drive, the share).
+                if crate::file_access::names_no_file(name) {
+                    return Err(MediaError::Missing(chosen.display().to_string()));
+                }
+                if let Err(why) = crate::file_access::check_read_canonical(&chosen) {
+                    return Err(if crate::file_access::is_unresolvable(&why) {
+                        MediaError::Missing(chosen.display().to_string())
+                    } else {
+                        MediaError::Invalid(why)
+                    });
+                }
                 let resolved = lenient_canonical(&chosen);
                 if resolved.parent() != Some(dir.as_path()) {
                     return Err(MediaError::Invalid(format!("Relink escapes media directory: {}", chosen.display())));
                 }
-                // Compared as text: looking the locator up is what this avoids.
-                let from = (resolved != locator).then(|| locator.display().to_string());
+                let from = (!locator_names(locator, &chosen, &resolved)).then(|| locator.display().to_string());
                 (resolved, from)
             }
         };
@@ -1449,6 +1450,65 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
         let file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
         let info = wav_info(std::io::BufReader::new(file)).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
         Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels: info.channels, frames: info.frames, sample_rate: info.sample_rate })
+    }
+}
+
+/// The last name in an AAF locator, split at both `/` and `\` on every platform: an AAF written on
+/// Windows names `\\server\share\take.wav`, a relative `Audio\take.wav` or `file:///C:/me/take.wav`
+/// (read as `/C:/me/take.wav`), and the backslashed ones are one name with no separator elsewhere.
+/// `None` for a locator ending in no name.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
+    let last = locator.to_str().map_or(locator, |text| Path::new(text.rsplit(['/', '\\']).next().unwrap_or(text)));
+    last.file_name()
+}
+
+/// Whether an AAF `locator` names `found`, the file taken from the media folder as `chosen`, so
+/// the import isn't reported as a relink. A locator that is `chosen` or `found` as written is
+/// compared as text (an AAF on a share joins its relative locators onto its `\\?\UNC\` folder).
+/// Otherwise only a locator on this computer's disks that the roots allow is looked up; one
+/// naming another computer, a device or a place outside the roots counts as moved.
+#[cfg(not(target_arch = "wasm32"))]
+fn locator_names(locator: &Path, chosen: &Path, found: &Path) -> bool {
+    if locator == chosen || locator == found {
+        return true;
+    }
+    // On Windows `file:///C:/me/a.wav` gives `/C:/me/a.wav`: the drive path it stands for.
+    let text = locator.to_string_lossy();
+    let drive = text.as_bytes();
+    let locator = if cfg!(windows) && drive.len() > 3 && drive[0] == b'/' && drive[1].is_ascii_alphabetic() && drive[2] == b':' && drive[3] == b'/' {
+        PathBuf::from(&text[1..])
+    } else {
+        locator.to_path_buf()
+    };
+    crate::file_access::refuse_network_and_device(&locator).is_ok()
+        && crate::file_access::check_read(&locator).is_ok()
+        && lenient_canonical(&locator) == found
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod locator_tests {
+    use super::*;
+
+    /// A locator that is the media-folder file as written names it, with no lookup: a relative
+    /// locator of an AAF on a share is joined onto its `\\?\UNC\` folder, whose prefix would
+    /// otherwise count it as moved.
+    #[test]
+    fn a_locator_that_is_the_chosen_file_is_not_a_relink() {
+        let chosen = Path::new(r"\\?\UNC\server\share\media\a.wav");
+        assert!(locator_names(chosen, chosen, Path::new("/elsewhere/a.wav")));
+        let found = Path::new(r"\\?\UNC\server\share\real\a.wav");
+        assert!(locator_names(found, chosen, found));
+        let other = Path::new(r"\\?\UNC\server\share\other\a.wav");
+        assert!(!locator_names(other, chosen, found));
+    }
+
+    #[test]
+    fn locator_names_split_at_both_separators() {
+        assert_eq!(locator_file_name(Path::new(r"\\server\share\take.wav")), Some(std::ffi::OsStr::new("take.wav")));
+        assert_eq!(locator_file_name(Path::new("/base/Audio/take.wav")), Some(std::ffi::OsStr::new("take.wav")));
+        assert_eq!(locator_file_name(Path::new(r"/base/Audio\take.wav")), Some(std::ffi::OsStr::new("take.wav")));
+        assert_eq!(locator_file_name(Path::new(r"/base/Audio\..")), None);
     }
 }
 
