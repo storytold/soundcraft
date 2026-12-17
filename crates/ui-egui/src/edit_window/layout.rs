@@ -134,8 +134,9 @@ pub(super) const FOLDER_GUTTER: f32 = 7.0;
 
 /// The gutters of `rows` (the tracks the Edit window shows, top to bottom): the one above the
 /// first row, then the one below each row. A gutter is [`FOLDER_GUTTER`] where the next row is a
-/// folder or lies outside a folder the row is in (the row itself, when it is a folder), above a
-/// first row that is or sits in a folder, and below a last row that does; [`GUTTER`] between
+/// folder, sits in a folder the row is not in (a folder whose own row is hidden), or lies outside
+/// a folder the row is in (the row itself, when it is a folder), above a first row that is or sits
+/// in a folder, and below a last row that does; [`GUTTER`] between
 /// other rows, below a last row outside folders, and nothing above a first row outside folders.
 /// Each boundary gets one gutter, so a folder ending right where another starts doesn't double
 /// the gap.
@@ -162,8 +163,9 @@ pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
         let gutter = match after {
             Some(after) => {
                 folders(after, &mut next);
-                // Above a folder the gutter is wide whatever the row leaves.
-                let wide = after.is_folder() || this.iter().any(|f| !next.contains(f));
+                // Above a folder the gutter is wide whatever the row leaves, and so is one where the rows enter or
+                // leave a folder, so a folder whose own row is hidden still gets a wide gutter on both sides.
+                let wide = after.is_folder() || this.iter().any(|f| !next.contains(f)) || next.iter().any(|f| !this.contains(f));
                 std::mem::swap(&mut this, &mut next);
                 if wide { FOLDER_GUTTER } else { GUTTER }
             }

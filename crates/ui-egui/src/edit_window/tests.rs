@@ -3102,6 +3102,21 @@ fn folders_get_wider_gutters_above_and_below_that_do_not_double_up() {
 }
 
 #[test]
+fn the_members_of_a_hidden_folder_get_wide_gutters_on_both_sides() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let e = &mut h.state_mut().engine;
+    let folder = e.execute("track.move_to_new_folder", &json!({"tracks": [ids[1].0]})).unwrap()["folder"].clone();
+    e.execute("track.hide", &json!({"tracks": [folder], "hidden": true})).unwrap();
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), ids, "the folder's own row is hidden, its member still shows");
+    let below = |i: usize| row(&h, i + 1).min.y - row(&h, i).max.y;
+    let plain = below(2);
+    assert!(below(0) > plain, "above the hidden folder's member: {} vs {plain}", below(0));
+    assert_eq!(below(0), below(1), "the gutter above the member matches the one below it");
+}
+
+#[test]
 fn a_folder_at_the_top_or_bottom_still_gets_its_wide_gutters() {
     let mut h = harness(3);
     let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
@@ -3214,6 +3229,29 @@ fn zoom_toggle_from_the_menu_fits_folders_inside_the_track_area() {
     // Sized to the track area, not a default height: fitted heights are whole points, so each row may give up to a point.
     let slack = rows.len() as f32 + 1.0;
     assert!(last.max.y >= tl.max.y - slack, "and the fitted rows fill it: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_before_the_edit_window_is_laid_out_uses_the_engines_default_size() {
+    // Starting on another window, the Edit window has no track area yet: the menu item must not fit to a zero size.
+    let selected = || {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 3})).unwrap();
+        let s = engine.session_mut();
+        s.edit.selected_tracks = s.tracks.iter().map(|t| t.id).collect();
+        engine
+    };
+    // The fitted heights and the zoom the fit set.
+    let fit = |e: &soundcraft_engine::Engine| {
+        let s = e.session();
+        (s.tracks.iter().map(|t| e.shown_height(t).points()).collect::<Vec<_>>(), s.edit.zoom.samples_per_px)
+    };
+    let mut direct = selected();
+    direct.execute("view.zoom_toggle", &json!({})).unwrap();
+    let mut app = SoundApp::new(selected(), None, crate::Services::default());
+    crate::menus::invoke_menu(&mut app, "view.zoom_toggle", "View > Zoom Toggle");
+    assert!(app.engine.session().edit.zoom_toggle.is_some(), "the menu turned Zoom Toggle on");
+    assert_eq!(fit(&app.engine), fit(&direct), "the menu fits the tracks as the engine does with no size given");
 }
 
 #[test]

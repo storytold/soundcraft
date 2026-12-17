@@ -98,14 +98,18 @@ pub fn zoom_toggle(app: &mut SoundApp) {
 }
 
 /// Zoom Toggle sized to the track area on screen, whatever modifiers are held (the menu item). The track area is
-/// placed from the session as it is now, so rulers or columns a command changed since the last frame count.
+/// placed from the session as it is now, so rulers or columns a command changed since the last frame count. Before
+/// the Edit window has ever been laid out there is no track area to size to, so the engine's default size applies.
 pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
     let l = &app.edit_layout;
-    let [x0, y0, x1, y1] = if l.body == [0.0; 4] {
-        l.timeline
-    } else {
+    let [x0, y0, x1, y1] = if l.body != [0.0; 4] {
         let tl = super::track_area(app.engine.session(), rect(l.body));
         [tl.min.x, tl.min.y, tl.max.x, tl.max.y]
+    } else if l.timeline != [0.0; 4] {
+        l.timeline
+    } else {
+        let _ = app.run("view.zoom_toggle", json!({}));
+        return;
     };
     let _ = app.run("view.zoom_toggle", json!({"width_px": x1 - x0, "height_px": y1 - y0}));
 }
@@ -115,7 +119,9 @@ pub fn zoom_toggle_to_track_area(app: &mut SoundApp) {
 /// gutters, rows left out of the selection with their gutters, and the alternate playlist lanes
 /// of selected tracks in Playlists view, and their marker lanes) comes out of a supplied
 /// `height_px` first, so every caller of [`SoundApp::run`] (shortcut, toolbar, menu, control
-/// channel) gets the selection inside the height it asked for.
+/// channel) gets the selection inside the height it asked for, as long as that height leaves each
+/// selected track at least the engine's smallest fitted height: below that the engine still fits
+/// each track at its minimum, and the selection runs past the height asked for.
 pub(crate) fn leave_room_for_gutters(e: &soundcraft_engine::Engine, params: &mut serde_json::Value) {
     let Some(height) = params.get("height_px").and_then(serde_json::Value::as_f64) else { return };
     let s = e.session();
