@@ -631,8 +631,9 @@ mod tests {
 
     #[test]
     fn builtin_theme_resolves_to_todays_tokens() {
-        // The one place exact values are right (AGENTS.md rule 28): the claim under test is that moving the source to
-        // craft-theme left the look unchanged. `Tokens::DARK` / `Tokens::LIGHT` hold today's values; every pinned field
+        // This departs from AGENTS.md rule 28 (assert relations, not exact values) on purpose: the claim under test is
+        // that moving the source to craft-theme left the look unchanged, which is a "did not change" relation between
+        // the resolved palette and today's. `Tokens::DARK` / `Tokens::LIGHT` hold today's values; every pinned field
         // must come back from resolution exactly as pinned, in both modes.
         let theme = builtin_theme();
         assert_eq!(resolve_tokens(&theme, Mode::Dark), Tokens::DARK);
