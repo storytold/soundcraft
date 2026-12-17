@@ -1,7 +1,7 @@
 
 ### Monitor spectral selections, compare edits and target individual channels
 
-Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
+Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair in brush mode or with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
 
 ### Edit long clips in sections, switch clips and save waveform selections
 
@@ -10,3 +10,7 @@ Files and clipboard lists session audio clips as tabs. Import a path, copy, cut,
 ### Find and repair clicks, clipping and mains hum in waveform selections
 
 Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns per-channel peak, RMS, mains amplitudes over up to four seconds, transient and clipping counts and up to 64 sample offsets. Preview before applying. Operations declick, declip, hum50 and hum60 target isolated spikes, short flat peaks and steady mains tones with three overtones. Sustained distortion and drifting hum need other tools. Mains removal needs at least 100 ms.
+
+Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit that would split a fade is refused.
+
+Scan positions are offsets from the beginning of the scanned interval.

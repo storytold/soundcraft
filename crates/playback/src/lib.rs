@@ -129,6 +129,7 @@ pub type EditorEdit = (TrackId, usize, String, f32);
 enum Cmd {
     /// A new snapshot plus the third-party instances it needs (created on the UI thread).
     Session(Arc<Session>, Vec<PreparedInstance>),
+    Audition(Arc<Session>, Vec<PreparedInstance>),
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
     Input(Arc<record::InputRing>),
@@ -479,6 +480,11 @@ impl Player {
         if !gone.is_empty() {
             let _ = self.tx.send(Cmd::Forget(gone));
         }
+    }
+
+    /// Send an isolated built-in-only mix without reconciling the project's hosted editors.
+    pub fn audition(&self, s: Arc<Session>) {
+        let _ = self.tx.send(Cmd::Audition(s, Vec::new()));
     }
 
     /// Reads the state of every live third-party plugin, for saving the session.
