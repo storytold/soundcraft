@@ -93,14 +93,16 @@ computer's own disks:
   link whose own text leads to one, is refused before anything opens it (opening a network path
   connects to that computer). Redirection that Windows does without a link showing it isn't
   caught: a drive letter Windows points at a network folder (a mapped drive, or a substituted
-  letter for one) is allowed, and so is any file reached through it, so requests can still read
-  and write on another computer that way.
+  letter for one) is allowed, so requests can still read and write on that network folder. A link
+  on the drive whose text names another computer or another share is still refused.
 
   Where a link can't be judged from its text, the check refuses rather than follows it: a link
-  whose target can't be read or leads nowhere, more than 40 links in a row, a link to a name
-  Windows trims (one ending in a dot or a space, which a `\\?\` spelling can hold), and a folder
-  the app isn't allowed to look into. A request naming such a path fails, and media an imported
-  document names that way isn't read (it's reported missing or refused).
+  whose target can't be read, more than 40 links in a row, a link to a name Windows trims (one
+  ending in a dot or a space, which a `\\?\` spelling can hold), and a folder the app isn't
+  allowed to look into. A request naming such a path fails. A link whose text reads fine but whose
+  target doesn't exist isn't refused by the check; reading through it then fails as file not
+  found. Media an imported document names through a refused link isn't read through that link,
+  though the import may still find a file of the same name in the media folder you chose.
 
   On macOS, Linux and FreeBSD paths aren't checked at all: a network mount is an ordinary folder
   there.

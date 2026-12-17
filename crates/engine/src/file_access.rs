@@ -135,9 +135,10 @@ impl AutomationRoots {
     /// it up (looking it up would contact that host). What a request on the person's own control
     /// channel (`--control`) runs under: unconfined. It judges how a path is written, not where the
     /// file lives: redirection Windows does without a link showing it, such as a drive letter
-    /// mapped to a network folder, still reaches another computer. A link the walk can't judge
-    /// from its text (an unreadable or dangling target, a name Windows trims, a folder it can't look
-    /// into) is refused rather than followed.
+    /// mapped to a network folder, still reaches that folder (though not, through a link, another
+    /// share). A link the walk can't judge from its text (an unreadable target, too many links, a
+    /// name Windows trims, a folder it can't look into) is refused rather than followed; a link
+    /// whose target doesn't exist passes, and the read then fails as file not found.
     pub fn local() -> Arc<Self> {
         Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new(), local: true })
     }
