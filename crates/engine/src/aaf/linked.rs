@@ -38,11 +38,11 @@ pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<S
     if !matches!(&media.file_reference, Some(MediaIdentity::Mxf { file_package_umid, .. }) if *file_package_umid != [0; 32]) || media.channels != 1 {
         return Err(bad(format!("{}: not a mono MXF recording", media.name)));
     }
-    let named = Path::new(&media.path);
-    // A name on another computer or a device isn't looked up in the catalog (that would contact
-    // the host the AAF names): its file name is looked for in `media_dir` instead.
-    let plain =
-        named.is_absolute() && !named.components().any(|c| c == Component::ParentDir) && crate::file_access::refuse_network_and_device(named).is_ok();
+    let named = crate::io::local_spelling(Path::new(&media.path));
+    let named = named.as_ref();
+    // A name on another computer or a device, or one reached through a link to one, isn't looked
+    // up in the catalog (that would contact the host): its file name is looked for in `media_dir`.
+    let plain = named.is_absolute() && !named.components().any(|c| c == Component::ParentDir) && crate::io::may_look_up(named);
     let path = if plain && engine.media_catalog.holds(named) {
         named.to_owned()
     } else {
@@ -123,5 +123,36 @@ mod tests {
         let got = hint(&Engine::default(), &media, &dir);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(got.unwrap(), std::path::absolute(&dir).unwrap().join("Dialogue.mxf").to_str().unwrap());
+    }
+
+    /// On Windows an MXF locator reached through a folder link to another computer isn't looked up
+    /// in the Media Folders (that would contact the share, a TEST-NET address): its file name is
+    /// looked for in the media folder.
+    #[cfg(windows)]
+    #[test]
+    fn an_mxf_locator_through_a_link_to_a_share_is_not_looked_up() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("sc-mxf-share-link-{}", std::process::id()));
+        let media_dir = dir.join("media");
+        std::fs::create_dir_all(&media_dir).unwrap();
+        let link = dir.join("remote");
+        if let Err(e) = std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s\media", &link) {
+            eprintln!("skipped: cannot make a folder link: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut e = Engine::default();
+        e.execute("media.configure", &serde_json::json!({"enabled": true, "folders": [media_dir]})).unwrap();
+        let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
+        let path = link.join("take.mxf").to_str().unwrap().to_owned();
+        let media =
+            Media { file_reference: Some(identity), key: "k".into(), name: "Dialogue".into(), path, channels: 1, frames: 0, sample_rate: 48_000 };
+        let started = std::time::Instant::now();
+        let got = hint(&e, &media, &media_dir);
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.unwrap(), std::path::absolute(&media_dir).unwrap().join("take.mxf").to_str().unwrap());
+        assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
     }
 }
