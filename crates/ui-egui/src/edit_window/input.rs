@@ -381,7 +381,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                     ids.push(c.id.0);
                     let _ = app.run("edit.select", json!({"clips": ids}));
                     if s.edit.edit_mode == EditMode::Spot && c.is_audio() && !mods.shift && c_gain_free {
-                        let key = resp.id.with("audio_spot");
+                        let key = resp.id.with(("audio_spot", app.doc_epoch));
                         if resp.double_clicked() {
                             ui.ctx().data_mut(|d| d.remove::<(f64, u64)>(key));
                         } else {
@@ -459,10 +459,12 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
     let resp = lane_menu_and_drops(app, ui, track, lane, tl);
-    let key = resp.id.with("audio_spot");
+    let key = resp.id.with(("audio_spot", app.doc_epoch));
     if let Some((deadline, id)) = ui.ctx().data(|d| d.get_temp::<(f64, u64)>(key)) {
         let now = ui.input(|s| s.time);
-        if now >= deadline {
+        if app.dialogs.open.is_some() || resp.dragged() || ui.input(|s| s.pointer.any_pressed()) {
+            ui.ctx().data_mut(|d| d.remove::<(f64, u64)>(key));
+        } else if now >= deadline {
             ui.ctx().data_mut(|d| d.remove::<(f64, u64)>(key));
             let session = app.engine.session();
             if session.edit.edit_mode == EditMode::Spot
