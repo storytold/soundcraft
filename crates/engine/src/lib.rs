@@ -20,9 +20,10 @@ pub mod inspect;
 pub mod io;
 pub mod no_input;
 pub mod score;
+mod undo_options;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, EditState, Session, TrackId, ZoomState};
+use soundcraft_model::{Clip, Session, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -202,8 +203,8 @@ struct HistoryEntry {
     doc: Arc<Session>,
     /// The settings just before and just after the step, so Undo and Redo can tell which Options
     /// the step itself changed from ones changed later.
-    before: EditState,
-    after: EditState,
+    before: undo_options::Options,
+    after: undo_options::Options,
 }
 
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
@@ -440,63 +441,12 @@ impl Engine {
     /// The `options.*` commands make no undo step, so Undo and Redo keep each Options setting as
     /// it is now, unless the step itself changed it (Create Click Track turns Click on) and it is
     /// still as the step left it: then it moves with the step. The step goes from `from` to `to`.
-    fn keep_options(&mut self, now: &Session, to: &EditState, from: &EditState) {
-        fn pick<'a, T: PartialEq>(to: &'a T, from: &T, now: &'a T) -> &'a T {
-            if to != from && now == from { to } else { now }
+    fn keep_options(&mut self, now: &Session, to: &undo_options::Options, from: &undo_options::Options) {
+        let want = to.across(from, &undo_options::Options::of(&now.edit));
+        // Copy only when some setting has to change, so shared snapshots stay shared.
+        if undo_options::Options::of(&self.doc.edit) != want {
+            want.apply(&mut Arc::make_mut(&mut self.doc).edit);
         }
-        // The flags of the `options.*` toggles in `cmd/setup_more.rs`.
-        const FLAGS: [&str; 10] = [
-            "options.destructive_punch",
-            "options.transport_online",
-            "options.dynamic_transport",
-            "options.marker_target_follows_first_selected_track",
-            "options.midi_thru",
-            "options.auto_spot_clips",
-            "options.edit_tool_mode_keyboard_lock",
-            "options.calibration_mode",
-            "options.midi_live_mode",
-            "options.low_latency_monitoring",
-        ];
-        macro_rules! keep {
-            ($($field:ident),*) => {
-                let (ed, now) = (&self.doc.edit, &now.edit);
-                // Copy only when some setting has to change, so shared snapshots stay shared.
-                if $(pick(&to.$field, &from.$field, &now.$field) != &ed.$field)||*
-                    || FLAGS.iter().any(|f| *pick(&to.flag(f), &from.flag(f), &now.flag(f)) != ed.flag(f))
-                {
-                    let ed = &mut Arc::make_mut(&mut self.doc).edit;
-                    $(ed.$field.clone_from(pick(&to.$field, &from.$field, &now.$field));)*
-                    for f in FLAGS {
-                        ed.set_flag(f, *pick(&to.flag(f), &from.flag(f), &now.flag(f)));
-                    }
-                }
-            };
-        }
-        keep!(
-            loop_record,
-            quickpunch,
-            pre_post_roll,
-            loop_playback,
-            link_timeline_edit,
-            link_track_edit,
-            insertion_follows_playback,
-            tab_to_transient,
-            mirrored_midi,
-            automation_follows_edit,
-            markers_follow_edit,
-            layered_editing,
-            click,
-            countoff,
-            midi_merge,
-            pre_fader_metering,
-            delay_compensation,
-            record_mode,
-            scrolling,
-            solo_mode,
-            keyboard_focus,
-            pre_roll,
-            post_roll
-        );
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track
@@ -523,8 +473,8 @@ impl Engine {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
-        let (before_edit, after) = (before.edit.clone(), self.doc.edit.clone());
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, before: before_edit, after });
+        let (from, to) = (undo_options::Options::of(&before.edit), undo_options::Options::of(&self.doc.edit));
+        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, before: from, after: to });
         self.redo.clear();
         if self.undo.len() > self.history_limit {
             let excess = self.undo.len() - self.history_limit;
@@ -625,11 +575,11 @@ impl Engine {
         let r = r?;
         if continuing && self.undo.len() == before_len + 1 && before_len > 0 {
             // Drop the step just pushed; the earlier one still holds the pre-gesture document and
-            // now ends where this one does.
+            // takes in the settings this tick changed.
             if let Some(step) = self.undo.pop()
                 && let Some(first) = self.undo.last_mut()
             {
-                first.after = step.after;
+                first.after.fold(&step.before, &step.after);
             }
         }
         self.merge_key = Some(key);
@@ -820,6 +770,26 @@ mod merge_tests {
         e.hold_merge(None);
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -6.0}), "fader").unwrap();
         assert_eq!(e.undo_history().len(), 2);
+    }
+
+    /// Undo of a gesture takes back the settings its ticks changed, not ones set between ticks.
+    #[test]
+    fn undoing_a_gesture_moves_only_the_settings_its_ticks_changed() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.hold_merge(Some("pass"));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -1.0}), "fader").unwrap();
+        e.execute_merged("options.loop_playback", &json!({"value": true}), "loop").unwrap();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        e.execute_merged("track.create_click", &json!({}), "click").unwrap();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        e.hold_merge(None);
+        assert_eq!(e.undo_history().len(), 1);
+        e.undo();
+        let s = e.session();
+        assert_eq!(s.track(t).unwrap().mixer.volume_db, 0.0);
+        assert!(s.edit.loop_playback, "set between ticks: stays");
+        assert!(!s.edit.click, "changed by a tick: goes back");
     }
 
     #[test]
