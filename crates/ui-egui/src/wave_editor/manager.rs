@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 struct Active {
+    output: Option<std::path::PathBuf>,
     flag: Arc<AtomicBool>,
     percent: Arc<AtomicUsize>,
     started: std::time::Instant,
@@ -30,6 +31,9 @@ pub(super) struct Manager {
     installed: Option<[bool; 3]>,
 }
 impl Manager {
+    pub(super) fn running(&self) -> bool {
+        self.active.is_some() || self.setup.is_some() || !self.queue.is_empty()
+    }
     fn setup_ui(&mut self, ui: &mut Ui, msg: &mut String) {
         let installed = *self.installed.get_or_insert_with(stems::models);
         ui.label(text("Local models. Setup downloads packages and weights. Allow several GB. See docs/audio-tools.md."));
@@ -68,6 +72,10 @@ impl Manager {
 }
 impl Editor {
     pub(super) fn manager(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        if soundcraft_engine::file_access::current().is_some() {
+            ui.label(text("Start model setup or separation locally"));
+            return;
+        }
         let base = self.params("stems");
         let m = &mut self.studio.manager;
         ui.collapsing(text("Local model setup"), |ui| m.setup_ui(ui, &mut self.message));
@@ -104,6 +112,7 @@ impl Editor {
             params["clip"] = json!(id);
             params["six"] = json!(m.six);
             params["gpu"] = json!(m.gpu);
+            params["output_folder"] = json!(m.folder);
             params["whole"] = json!(m.whole);
             m.queue.push_back(params);
             ui.ctx().request_repaint();
@@ -149,7 +158,7 @@ impl Editor {
                     return;
                 }
                 Err(_) => Err(text("Processor interrupted").to_string()),
-                Ok(result) => result.and_then(|data| data.install(&mut app.engine).map_err(|e| e.to_string())),
+                Ok(result) => result.and_then(|data| data.install_with_export(&mut app.engine, active.output.as_deref()).map_err(|e| e.to_string())),
             };
             match result {
                 Err(e) => {
@@ -171,20 +180,16 @@ impl Editor {
             let cancel = flag.clone();
             let percent = Arc::new(AtomicUsize::new(0));
             let progress = percent.clone();
-            let folder = m.folder.clone();
+            let folder = p["output_folder"].as_str().unwrap_or_default().to_string();
             let (tx, result) = mpsc::channel();
+            let id = p["clip"].as_u64().unwrap_or_default();
+            let output = (!folder.trim().is_empty()).then(|| std::path::Path::new(&folder).join(format!("karaoke-{id}.wav")));
             match std::thread::Builder::new().spawn(move || {
-                let id = p["clip"].as_u64().unwrap_or_default();
-                let res = stems::extended(source, p, || cancel.load(Ordering::Relaxed), |v| progress.store(v, Ordering::Relaxed)).and_then(|job| {
-                    if !folder.trim().is_empty() && !cancel.load(Ordering::Relaxed) {
-                        job.karaoke(&std::path::Path::new(&folder).join(format!("karaoke-{id}.wav")))?;
-                    }
-                    Ok(job)
-                });
+                let res = stems::extended(source, p, || cancel.load(Ordering::Relaxed), |v| progress.store(v, Ordering::Relaxed));
                 let _ = tx.send(res.map_err(|e| e.to_string()));
             }) {
                 Ok(_) => {
-                    m.active = Some(Active { flag, percent, started: std::time::Instant::now(), result });
+                    m.active = Some(Active { output, flag, percent, started: std::time::Instant::now(), result });
                     ui.ctx().request_repaint();
                 }
                 Err(e) => {

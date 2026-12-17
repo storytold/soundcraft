@@ -11,14 +11,14 @@ pub(super) struct Rack {
 
 impl Editor {
     fn live_controls(&mut self, ui: &mut Ui, app: &mut SoundApp, changed: bool, p: &Value) {
-        if app.live_rack.is_some() {
+        if app.live_rack.as_ref().is_some_and(|(key, _)| key["operation"] == "rack") {
             if ui.button(text("Stop live preview")).clicked() || self.studio.rack.slots.is_empty() {
                 app.stop_play();
             } else if changed && let Some((_, session)) = &mut app.live_rack {
                 match rack::live(session, &p["rack"]) {
                     Ok(()) => {
                         if let Some(player) = &app.player {
-                            player.update_session(std::sync::Arc::new(session.clone()));
+                            player.audition(std::sync::Arc::new(session.clone()));
                         }
                     }
                     Err(e) => {
@@ -34,7 +34,15 @@ impl Editor {
         }
     }
     fn start_live(&self, app: &mut SoundApp, p: &Value) -> Result<(), String> {
-        let (mut session, range) = soundcraft_engine::cmd::waveform::monitor(app.engine.session(), p, "before").map_err(|e| e.to_string())?;
+        let mut both = p.clone();
+        both["channel"] = json!("both");
+        let (mut session, range) = soundcraft_engine::cmd::waveform::monitor(app.engine.session(), &both, "before").map_err(|e| e.to_string())?;
+        if let Some(side @ ("left" | "right")) = p["channel"].as_str() {
+            if side == "right" && self.audio.len() < 2 {
+                return Err(text("Unavailable channel").to_string());
+            }
+            session.edit.values.insert("wave_monitor_channel".into(), if side == "left" { 0. } else { 1. });
+        }
         if !soundcraft_playback::loops(range) {
             return Err(text("Select a longer loop").to_string());
         }
@@ -93,13 +101,20 @@ impl Editor {
             }
         }
         ui.collapsing(text("Preset JSON"), |ui| {
-            ui.text_edit_multiline(&mut rack.saved);
+            let label = ui.label(text("Preset JSON"));
+            ui.text_edit_multiline(&mut rack.saved).labelled_by(label.id);
             if ui.button(text("Capture preset")).clicked() {
                 rack.saved = json!(rack.slots).to_string();
             }
             if ui.button(text("Load preset")).clicked() {
-                match serde_json::from_str::<Value>(&rack.saved).map_err(|e| e.to_string()).and_then(|v| rack::parse(&v).map_err(|e| e.to_string())) {
-                    Ok(slots) => rack.slots = slots,
+                match serde_json::from_str::<Value>(&rack.saved)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| if v == json!([]) { Ok(Vec::new()) } else { rack::parse(&v).map_err(|e| e.to_string()) })
+                {
+                    Ok(slots) => {
+                        rack.slots = slots;
+                        self.message.clear();
+                    }
                     Err(e) => self.message = e,
                 }
             }
@@ -109,7 +124,7 @@ impl Editor {
             ui.checkbox(&mut rack.follow, text("Refresh preview on change"));
         }
         rack.dirty = rack.follow && (rack.dirty || old != rack.slots);
-        let refresh = rack.dirty && !ui.input(|i| i.pointer.primary_down());
+        let refresh = app.live_rack.is_none() && rack.dirty && !ui.input(|i| i.pointer.primary_down());
         if refresh {
             rack.dirty = false;
         }
@@ -117,6 +132,9 @@ impl Editor {
         let mut p = self.params("rack");
         p["rack"] = slots;
         self.live_controls(ui, app, changed, &p);
+        if refresh && self.studio.rack.slots.is_empty() && app.wave_origin.is_some() {
+            app.stop_play();
+        }
         if refresh && !self.studio.rack.slots.is_empty() {
             self.listen(app, &p, "after");
         }

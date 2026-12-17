@@ -31,10 +31,17 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
 }
 impl Prepared {
     pub fn install(self, e: &mut Engine) -> Result<Value> {
+        self.install_with_export(e, None)
+    }
+    pub fn install_with_export(self, e: &mut Engine, output: Option<&std::path::Path>) -> Result<Value> {
         let p = self.params.clone();
         if !Arc::ptr_eq(&self.source, &e.session_arc()) || e.transport.recording {
             return Err(bad(ID, "Session changed during separation"));
         }
+        if let Some(path) = output {
+            self.karaoke(path)?;
+        }
+
         e.prepared_stems = Some(self);
         let result = e.execute(ID, &p);
         e.prepared_stems = None;

@@ -1,7 +1,7 @@
 
 ### Monitor spectral selections, compare edits and target individual channels
 
-Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
+Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair in brush mode or with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
 
 ### Edit long clips in sections, switch clips and save waveform selections
 
@@ -17,7 +17,7 @@ In Audio tools > Effect rack add, bypass, reorder or remove up to twelve built-i
 
 ### Level dialogue and duck music from a dialogue clip
 
-Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable target and soft peak control) and duck (dialogue is the ID of an overlapping clip). The detector uses raw samples before mixer processing. Set threshold, release_ms and depth in dB. The result is a rendered edit with undo, not an automation lane. The detector follows level, so loud background sounds can trigger it too.
+Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable target and soft peak control) and duck (dialogue is the ID of an overlapping clip). The detector uses raw samples before mixer processing. Set threshold, target and depth in dB and release_ms in milliseconds. The result is a rendered edit with undo, not an automation lane. The detector follows level, so loud background sounds can trigger it too.
 
 ### Batch process audio clips with quality checks and safe WAV export
 
@@ -26,3 +26,11 @@ Batch and quality checks whole mono/stereo clips up to one page each. Choose cli
 ### Learn a local noise mask, separate center audio and fit music to duration
 
 Mark at least 2048 samples of isolated noise or speech, choose Use selection as reference, then select the mixture. Operations extract and restore accept reference {clip, page, start, end} and amount (0 to 1). A small local spherical k-means model learns spectral templates from the reference at apply time. It separates matching and residual components. Shared frequencies can bleed. This is experimental reference-guided separation, not a pretrained four-stem model. Operation remix takes frames for the new selection duration and searches one matching splice with a 40 ms crossfade. It supports cuts or repeats below twice the length with room for the transition, without beat tracking.
+
+Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit that would split a fade is refused.
+
+Scan positions are offsets from the beginning of the scanned interval.
+
+The release_ms parameter is measured in milliseconds.
+
+Live rack playback preserves the input layout through all effects and isolates a selected channel at the output.

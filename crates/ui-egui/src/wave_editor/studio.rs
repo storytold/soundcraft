@@ -16,15 +16,35 @@ pub(super) struct Studio {
     repair: usize,
 }
 
+impl Studio {
+    fn manager_running(&self) -> bool {
+        #[cfg(any(windows, unix))]
+        {
+            self.manager.running()
+        }
+        #[cfg(not(any(windows, unix)))]
+        {
+            false
+        }
+    }
+}
 impl Editor {
     pub(super) fn studio_window(&mut self, app: &mut SoundApp, ctx: &egui::Context) {
         self.poll_stems(ctx, app);
         let mut visible = self.studio.visible;
         if !visible {
+            if self.studio.lab.running() || self.studio.manager_running() {
+                egui::Window::new(text("Audio processing")).collapsible(false).resizable(false).show(ctx, |ui| {
+                    self.poll_lab(ui, app);
+                    #[cfg(any(windows, unix))]
+                    self.poll_manager(ui, app);
+                });
+            }
             return;
         }
         egui::Window::new(text("Audio tools"))
             .id(egui::Id::unique("wave-studio"))
+            .collapsible(false)
             .open(&mut visible)
             .default_pos(egui::pos2(960.0, 65.0))
             .default_width(380.0)

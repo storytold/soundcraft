@@ -1,4 +1,4 @@
-use super::{ClipId, EDIT, Engine, MAX_SAMPLES, Result, Session, Value, bad, clip_id, json, samples};
+use super::{ClipId, EDIT, Engine, MAX_SAMPLES, Result, Session, Value, bad, clip_id, json};
 use craft_audio::AudioBuffer;
 
 pub const PAGE: usize = MAX_SAMPLES / 2;
@@ -32,6 +32,14 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
         pieces.push(right);
         center = mid;
     }
+    let prefix = format!("clip_fx.{}.", id.0);
+    for piece in &pieces {
+        for (k, v) in &s.edit.values {
+            if let Some(name) = k.strip_prefix(&prefix) {
+                out.edit.values.insert(format!("clip_fx.{}.{name}", piece.id.0), *v);
+            }
+        }
+    }
     let pl = out.track_mut(track).and_then(|t| t.playlist_mut()).ok_or_else(|| bad(EDIT, "No playlist"))?;
     pl.clips.retain(|v| v.id != id);
     pl.clips.extend(pieces);
@@ -42,16 +50,32 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
 
 pub(super) fn interval(s: &Session, p: &Value) -> Result<AudioBuffer> {
     let id = clip_id(p, EDIT)?;
-    let view = page(s, id, page_number(p)?)?;
-    let mut channels = samples(&view, id)?;
-    let a = p["start"].as_u64().unwrap_or_default() as usize;
-    let b = p["end"].as_u64().map_or(channels[0].len(), |v| v as usize);
-    if a >= b || b > channels[0].len() {
+    let (_, c) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
+    let soundcraft_model::ClipContent::Audio { source, offset } = c.content else {
+        return Err(bad(EDIT, "Expected audio"));
+    };
+    if c.stretch != 1.0 {
+        return Err(bad(EDIT, "Consolidate stretched audio first"));
+    }
+    let audio = s.pool.get(source).ok_or_else(|| bad(EDIT, "Offline audio"))?;
+    let base = page_number(p)?.checked_mul(PAGE).filter(|a| *a < c.length as usize).ok_or_else(|| bad(EDIT, "Invalid page"))?;
+    let n = PAGE.min(c.length as usize - base);
+    let pos = |key: &str, default: usize| match p.get(key) {
+        None => Ok(default),
+        Some(x) => x.as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(EDIT, "Invalid endpoint")),
+    };
+    let (a, b) = (pos("start", 0)?, pos("end", n)?);
+    if a >= b || b > n || audio.buffer.sample_rate != s.sample_rate.hz() {
         return Err(bad(EDIT, "Invalid selection"));
     }
-    for ch in &mut channels {
-        ch.truncate(b);
-        ch.drain(..a);
+    let at = usize::try_from(offset)
+        .ok()
+        .and_then(|v| v.checked_add(base + a))
+        .filter(|v| v.saturating_add(b - a) <= soundcraft_mix::source_frames(audio))
+        .ok_or_else(|| bad(EDIT, "Invalid offset"))?;
+    let channels = soundcraft_mix::source_span(audio, at, b - a).map_err(|m| bad(EDIT, m))?;
+    if !(1..=2).contains(&channels.len()) || channels.iter().any(|c| c.len() != b - a || c.iter().any(|x| !x.is_finite())) {
+        return Err(bad(EDIT, "Invalid source audio"));
     }
     Ok(AudioBuffer { sample_rate: s.sample_rate.hz(), channels })
 }

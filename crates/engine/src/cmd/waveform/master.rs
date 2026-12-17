@@ -10,7 +10,10 @@ fn measure(audio: &[Vec<f32>], rate: u32) -> (f32, f32, Vec<f32>) {
         m.process(&block, end - a);
         history.push(m.momentary_lufs());
     }
-    (m.integrated_lufs(), m.true_peak_db(), history)
+    let loudness = m.integrated_lufs();
+    // Drain the 12-tap true-peak FIR without extending the loudness measurement.
+    m.process(&vec![vec![0.; 12]; audio.len()], 12);
+    (loudness, m.true_peak_db(), history)
 }
 pub(super) fn level(audio: &mut [Vec<f32>], rate: u32, p: &Value, report: &mut Value) -> Result<()> {
     let target = p["lufs"].as_f64().unwrap_or(-14.) as f32;
@@ -55,6 +58,12 @@ impl super::suite::Render {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waveform_master_flushes_the_final_peak() {
+        let mut x = vec![0.; 96000];
+        x[95998..].fill(1.);
+        assert!(measure(&[x], 48000).1 > 1.);
+    }
     #[test]
     fn waveform_master_ceiling_has_priority() {
         let mut x = vec![vec![0.003; 96000]];
