@@ -414,7 +414,7 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
     let response =
-        if catalog::is_placeholder(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
+        if not_available_yet(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
     if response.clicked()
         && let Some(id) = id
     {
@@ -430,7 +430,7 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
-    let enabled = if app.ui.show_preferences || catalog::is_placeholder(path) {
+    let enabled = if app.ui.show_preferences || not_available_yet(path) {
         false
     } else {
         match id {
@@ -471,6 +471,12 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.pre_fader_metering") => e.pre_fader_metering,
+        Some("options.solo_mode") => match path.rsplit(" > ").next().unwrap_or("") {
+            l if l.starts_with("SIP") => !unavailable_solo_mode(path),
+            l if l.starts_with("X-OR") => e.solo_mode.contains("xor"),
+            "Latch" => !e.solo_mode.contains("xor"),
+            _ => false,
+        },
         Some("view.ruler") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.rulers.iter().any(|x| x == r)),
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
@@ -522,6 +528,16 @@ fn mix_section_id(label: &str) -> &'static str {
     }
 }
 
+/// Solo Mode leaves for modes the mixer doesn't have (`options.solo_mode` refuses them): never enabled.
+fn unavailable_solo_mode(path: &str) -> bool {
+    path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| ["AFL", "PFL", "Momentary"].iter().any(|m| leaf.starts_with(m)))
+}
+
+/// Disabled leaves that say "Not available yet." on hover: placeholders and the missing solo modes.
+fn not_available_yet(path: &str) -> bool {
+    catalog::is_placeholder(path) || unavailable_solo_mode(path)
+}
+
 /// Parameters implied by the menu item a command was reached through.
 fn params_for(path: &str, id: &str) -> Value {
     let leaf = path.rsplit(" > ").next().unwrap_or("");
@@ -531,9 +547,15 @@ fn params_for(path: &str, id: &str) -> Value {
         "options.scrolling" => {
             json!({"mode": match leaf { "No Scrolling" => "none", "After Playback" => "after_playback", "Continuous" => "continuous", "Center Playhead" => "center", _ => "page" }})
         }
-        "options.solo_mode" => {
-            json!({"mode": if leaf.starts_with("AFL") { "afl" } else if leaf.starts_with("PFL") { "pfl" } else { "sip" }, "xor": leaf.starts_with("X-OR")})
-        }
+        // Each Solo Mode leaf sets only its own choice: the mode, or Latch / X-OR.
+        "options.solo_mode" => match leaf {
+            l if l.starts_with("X-OR") => json!({"xor": true}),
+            "Latch" => json!({"xor": false}),
+            l if l.starts_with("AFL") => json!({"mode": "afl"}),
+            l if l.starts_with("PFL") => json!({"mode": "pfl"}),
+            "Momentary" => json!({"mode": "momentary"}),
+            _ => json!({"mode": "sip"}),
+        },
         "clip.rating" => json!({"rating": leaf.parse::<u8>().unwrap_or(0)}),
         "track.change_width" => json!({"format": leaf}),
         "view.mix_section" => json!({"section": mix_section_id(leaf)}),
@@ -984,6 +1006,32 @@ pub fn parity() -> Value {
 mod tests {
     use super::*;
     use crate::{Services, SoundApp};
+
+    /// Options › Solo Mode ticks the solo mode and the latch choice in effect, and picking one of
+    /// them leaves the other alone. AFL, PFL and Momentary aren't available, so they are disabled.
+    #[test]
+    fn solo_mode_menu_ticks_the_choices_in_effect_and_keeps_them_apart() {
+        const SIP: &str = "Options > Solo Mode > SIP (Solo In Place)";
+        const XOR: &str = "Options > Solo Mode > X-OR (Cancels Previous Solo)";
+        const LATCH: &str = "Options > Solo Mode > Latch";
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let state = |app: &SoundApp, path: &str| item_state(app, path, Some("options.solo_mode"));
+        let ticked = |app: &SoundApp| [SIP, XOR, LATCH].map(|p| state(app, p).1);
+        assert_eq!(ticked(&app), [true, false, true], "a new session: SIP and Latch");
+        invoke_menu(&mut app, "options.solo_mode", XOR);
+        assert_eq!(ticked(&app), [true, true, false]);
+        invoke_menu(&mut app, "options.solo_mode", SIP);
+        assert_eq!(ticked(&app), [true, true, false], "picking SIP keeps X-OR");
+        invoke_menu(&mut app, "options.solo_mode", LATCH);
+        assert_eq!(ticked(&app), [true, false, true]);
+        for path in
+            ["Options > Solo Mode > AFL (After Fader Listen)", "Options > Solo Mode > PFL (Pre Fader Listen)", "Options > Solo Mode > Momentary"]
+        {
+            assert_eq!(state(&app, path), (false, false), "{path}: disabled, never ticked");
+            assert!(not_available_yet(path), "{path}: hovering says it isn't available yet");
+        }
+        assert!(!not_available_yet(SIP) && !not_available_yet(XOR) && !not_available_yet(LATCH));
+    }
 
     /// Preferences menu entries follow transport safety and the modal window locks every menu.
     #[test]
