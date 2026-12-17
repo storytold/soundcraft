@@ -252,7 +252,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
         c.trim_end_to(end);
         c.trim_start_to(start);
         let piece = c.clone();
-        files::map_warp(e.session_mut(), id, &piece, render_length);
+        files::map_warp(e.session_mut(), id, &piece, render_length)?;
         return Ok(json!({"clip":id.0,"frames":b-a}));
     }
     let rate = s.sample_rate.hz();
@@ -364,7 +364,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     }
     c.length = len;
     c.content = ClipContent::Audio { source, offset: 0 };
-    for part in ["src", "off", "len"] {
+    for part in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len"] {
         s.edit.values.remove(&format!("elastic.{}.{part}", id.0));
     }
     s.edit.values.insert(format!("wave_private.{}", source.0), 1.);
@@ -467,7 +467,16 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
     }
 }
 
-pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) {
+pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Result<()> {
+    // Preflight the entire selection before registering even the first source.
+    let rate = e.session().sample_rate.hz();
+    for clip in cb.tracks.iter().flatten() {
+        if let Some(media) = clip.source().and_then(|id| cb.retained_audio.get(&id))
+            && media.1.buffer.sample_rate != rate
+        {
+            return Err(bad("edit.paste", "Clipboard audio uses a different sample rate. Convert it before pasting."));
+        }
+    }
     let mut remap = std::collections::BTreeMap::new();
     for (old, media) in std::mem::take(&mut cb.retained_audio) {
         if !cb.tracks.iter().flatten().any(|c| matches!(c.content,ClipContent::Audio{source,..} if source==old)) {
@@ -491,6 +500,7 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) {
             *source = *id;
         }
     }
+    Ok(())
 }
 
 pub(crate) fn collect_private(e: &mut Engine) {
@@ -510,10 +520,12 @@ fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
             && !s.room_tone.is_some_and(|r| r.source == old)
             && !s.edit.values.iter().any(|(k, v)| {
                 *v == old.0 as f64
+                    && k.starts_with("elastic.")
+                    && k.ends_with(".src")
                     && k.strip_prefix("elastic.")
                         .and_then(|k| k.strip_suffix(".src"))
                         .and_then(|id| id.parse().ok())
-                        .is_some_and(|id| s.find_clip(ClipId(id)).is_some())
+                        .is_none_or(|id| s.all_clips().any(|clip| clip.id == ClipId(id)))
             })
             && !e.clipboard.tracks.iter().flatten().any(|c| matches!(c.content, ClipContent::Audio{source,..} if source==old))
         {
@@ -643,7 +655,7 @@ mod tests {
         assert!(e.session().pool.get(source).is_none());
         assert!(next <= source.0);
         let mut cb = e.clipboard.clone();
-        adopt_clipboard(&mut e, &mut cb);
+        adopt_clipboard(&mut e, &mut cb).unwrap();
         assert!(e.session().pool.get(source).is_some());
         e.clipboard = crate::Clipboard::default();
         collect_private(&mut e);
