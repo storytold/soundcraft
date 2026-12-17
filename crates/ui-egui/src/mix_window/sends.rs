@@ -938,6 +938,10 @@ mod tests {
                 let post_description = h.get_by_label(level_label).accesskit_node().description().unwrap().to_owned();
                 assert!(post_description.contains("Click for the send fader"));
                 assert!(!post_description.starts_with("Pre-fader"));
+                let post_route = route.map(|_| h.get_by_label(route_label).accesskit_node().description().unwrap().to_owned());
+                if let Some(post_route) = &post_route {
+                    assert!(post_route.starts_with("Click to change or remove the send"));
+                }
 
                 h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": true})).unwrap();
                 h.run_steps(3);
@@ -957,13 +961,11 @@ mod tests {
                 assert_eq!(h.get_by_label(level_label).rect(), level);
                 let expected = format!("Pre-fader\n{post_description}");
                 assert_eq!(h.get_by_label(level_label).accesskit_node().description().as_deref(), Some(expected.as_str()));
-                if let Some(route) = route {
+                if let (Some(route), Some(post_route)) = (route, &post_route) {
                     assert_eq!(h.get_by_label(route_label).rect(), route);
                     assert!(pre_mark.max.x <= level.min.x);
-                    assert_eq!(
-                        h.get_by_label(route_label).accesskit_node().description().as_deref(),
-                        Some("Pre-fader\nClick to change or remove the send")
-                    );
+                    let expected = format!("Pre-fader\n{post_route}");
+                    assert_eq!(h.get_by_label(route_label).accesskit_node().description().as_deref(), Some(expected.as_str()));
                 }
 
                 h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "mute": true})).unwrap();
