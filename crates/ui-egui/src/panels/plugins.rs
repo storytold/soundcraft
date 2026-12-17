@@ -144,9 +144,23 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 eq_curve(ui, info.id, &ins);
             }
             // The window's last refused entry, above the list so it shows wherever the list is
-            // scrolled to, until a typed value applies.
+            // scrolled to, until a value applies (typed, stepped or dragged). It belongs to this window
+            // while it stays open on this plugin: one left from a closed window, or from the plugin
+            // that was in the slot before, is dropped.
             let refusal_id = egui::Id::unique(("plugin_refused", tid.0, slot));
-            if let Some(said) = ui.data(|d| d.get_temp::<String>(refusal_id)) {
+            let pass = ui.ctx().cumulative_pass_nr();
+            let refusal = ui.data_mut(|d| match d.get_temp::<Refusal>(refusal_id) {
+                Some((seen, plugin, said)) if seen + 1 >= pass && plugin == ins.plugin => {
+                    d.insert_temp(refusal_id, (pass, plugin, said.clone()));
+                    Some(said)
+                }
+                Some(_) => {
+                    d.remove::<Refusal>(refusal_id);
+                    None
+                }
+                None => None,
+            });
+            if let Some(said) = refusal {
                 // In the theme's text colour, which reads in every theme; the words say it is a refusal.
                 ui.label(egui::RichText::new(said).color(Tokens::current().text).strong());
             }
@@ -207,7 +221,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         if typed {
                             match value_field(ui, label_text, p, x) {
                                 Entry::Value(entered) => {
-                                    ui.data_mut(|d| d.remove::<String>(refusal_id));
+                                    ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
                                     // Any different value typed applies, however close: a typed value is exact.
                                     if entered != v {
                                         x = entered;
@@ -217,11 +231,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 }
                                 // A scrub of the field's body is a drag: its frames merge into one undo step.
                                 Entry::Scrubbed(scrubbed) => {
-                                    ui.data_mut(|d| d.remove::<String>(refusal_id));
+                                    ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
                                     x = scrubbed;
                                 }
                                 Entry::Refused(said) => {
-                                    ui.data_mut(|d| d.insert_temp(refusal_id, said));
+                                    ui.data_mut(|d| d.insert_temp::<Refusal>(refusal_id, (pass, ins.plugin.clone(), said)));
                                 }
                                 Entry::None => {}
                             }
@@ -312,6 +326,10 @@ pub(crate) fn plugin_window_has_keyboard(app: &SoundApp, ctx: &egui::Context) ->
     app.ui.plugin_windows.iter().any(|&at| layer.id == crate::plugin_windows::window_id(at))
 }
 
+/// A plugin window's last refused entry: the pass it was last shown in, the plugin it was refused
+/// by, and the words.
+type Refusal = (u64, String, String);
+
 /// What a [`value_field`] did this pass.
 enum Entry {
     /// Nothing was entered.
@@ -342,10 +360,14 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -
         _ => (None, 2, 2),
     };
     let reader = craft_ui::runtime::env::Env::of(ui).units().reader(None);
+    // The field writes the region's decimal mark ("-6,5 dB"), so it reads that mark back too.
+    let decimal = reader.decimal_separator();
     let parse = p.clone();
-    let codec = craft_behavior::NumberCodec::new(reader, most).at_least(least).parse_with(move |text| parse.parse(text).map(f64::from));
-    // An arrow press moves the value by a round step near a hundredth of the range.
-    let step = 10f64.powf((f64::from(p.max - p.min) / 100.0).log10().floor());
+    let codec =
+        craft_behavior::NumberCodec::new(reader, most).at_least(least).parse_with(move |text| parse.parse_with_decimal(text, decimal).map(f64::from));
+    // An arrow press moves the value by a round step near a hundredth of the range, and never by
+    // less than the last place the field shows, so every press shows.
+    let step = 10f64.powf((f64::from(p.max - p.min) / 100.0).log10().floor()).max(10f64.powi(-(most as i32)));
     let mut field = craft_ui::text::NumberField::named(name.to_string(), Bind::given(f64::from(x)))
         .codec(codec)
         .range(f64::from(p.min)..=f64::from(p.max))
@@ -359,7 +381,14 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -
     }
     let out = field.show(ui);
     if out.edit.escaped {
-        return Entry::None;
+        // Escape over typed text leaves the value as it was. Escape during a scrub puts back the value
+        // from before it, as the scrub's last frame, so the scrub's step ends where it began.
+        return match out.edit.events.ended() {
+            Some(craft_behavior::EditEvent::Cancel { before: Some(craft_behavior::Mixed::Same(before)), .. }) => {
+                Entry::Scrubbed(p.clamp(*before as f32))
+            }
+            _ => Entry::None,
+        };
     }
     // The value is a plain number, which blank text is not, so the field refuses blank text too.
     if out.edit.rejected {

@@ -39,6 +39,25 @@ fn every_formatted_value_reads_back_near_itself() {
     }
 }
 
+/// In a decimal-comma region the value field writes "-6,5 dB"; that text, and every value the
+/// field writes there, reads back the same as with a point.
+#[test]
+fn a_decimal_comma_reads_back_like_a_point() {
+    let db = param(Unit::Db);
+    assert_eq!(db.parse_with_decimal("-6,5", ','), Some(-6.5));
+    assert_eq!(db.parse_with_decimal("-6,5 dB", ','), Some(-6.5));
+    assert_eq!(param(Unit::Hz).parse_with_decimal("2,5 kHz", ','), Some(2500.0));
+    for info in plugins() {
+        for p in info.params.iter().filter(|p| !matches!(p.unit, Unit::Toggle | Unit::Choice)) {
+            for t in [0.0, 0.13, 0.5, 0.77, 1.0] {
+                let text = p.format(p.from_normalized(t));
+                let comma = text.replace('.', ",");
+                assert_eq!(p.parse_with_decimal(&comma, ','), p.parse(&text), "{}.{}: {comma:?}", info.id, p.id);
+            }
+        }
+    }
+}
+
 #[test]
 fn a_k_after_a_frequency_is_thousands() {
     let hz = param(Unit::Hz);

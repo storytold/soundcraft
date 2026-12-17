@@ -151,8 +151,15 @@ impl ParamInfo {
     /// unit or none ("-6 dB", "-6", "2.5 kHz", "2.5k", "120 ms", "50%", "4:1"), seconds and
     /// milliseconds for each other, "-inf" for the bottom of a decibel range, and a choice's label or
     /// On/Off. The value is not held to the range; [`clamp`](Self::clamp) does that. Text that is no
-    /// number, or names a unit that doesn't fit, is `None`.
+    /// number, names a unit that doesn't fit, or is a number too large for an `f32` ("1e40 Hz") is
+    /// `None`.
     pub fn parse(&self, text: &str) -> Option<f32> {
+        self.parse_with_decimal(text, '.')
+    }
+
+    /// Like [`parse`](Self::parse), with `decimal` read as the decimal mark as well as '.', so a field
+    /// that writes "-6,5 dB" in a decimal-comma region reads that text back.
+    pub fn parse_with_decimal(&self, text: &str, decimal: char) -> Option<f32> {
         let text = text.trim().to_lowercase();
         match self.unit {
             Unit::Choice => {
@@ -166,6 +173,7 @@ impl ParamInfo {
             Unit::Db if text.strip_suffix("db").unwrap_or(&text).trim_end() == "-inf" => return Some(self.min),
             _ => {}
         }
+        let text = if decimal == '.' { text } else { text.replace(decimal, ".") };
         let end = text.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e'))).unwrap_or(text.len());
         let (number, unit) = text.split_at(end);
         if number.is_empty() || !number.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')) {

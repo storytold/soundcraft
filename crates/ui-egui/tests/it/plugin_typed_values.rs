@@ -165,6 +165,47 @@ fn a_scrub_on_a_value_field_is_one_undo_step() {
 }
 
 #[test]
+fn escape_during_a_scrub_puts_the_value_back() {
+    let (mut h, kick) = kick_eq();
+    let from = h.get_by_role_and_label(Role::SpinButton, "Input").rect().center();
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    for i in 1..=6 {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    assert_ne!(value(&h, kick, "input_gain"), 6.0, "the scrub did not move Input");
+    key(&mut h, Key::Escape);
+    let to = from + vec2(36.0, 0.0);
+    h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert_eq!(value(&h, kick, "input_gain"), 6.0, "Escape kept the scrubbed value");
+}
+
+/// A parameter shown in whole numbers (semitones) moves by a whole one per arrow press, so each
+/// press shows in the field.
+#[test]
+fn an_arrow_press_moves_a_whole_number_readout() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.run("mix.insert", json!({"track": kick.0, "slot": 2, "plugin": "pitch_shifter"})).unwrap();
+    app.engine.end_merge();
+    app.ui.plugin_windows = vec![(kick, 2)];
+    let mut h = harness(app);
+    let semitones = |h: &Harness<'_, SoundApp>| {
+        h.state().engine.session().track(kick).unwrap().mixer.inserts[2].as_ref().unwrap().params.get("semitones").copied()
+    };
+    let before = semitones(&h).unwrap_or(0.0);
+    h.get_by_role_and_label(Role::SpinButton, "Semitones").focus();
+    h.run_steps(2);
+    key(&mut h, Key::ArrowUp);
+    let after = semitones(&h).unwrap_or(0.0);
+    assert!(after - before >= 0.5, "one Up press moved Semitones from {before} to {after}, which the readout doesn't show");
+}
+
+#[test]
 fn blank_text_is_refused_and_said_so() {
     let (mut h, kick) = kick_eq();
     let steps = undo_steps(&h);
@@ -184,6 +225,19 @@ fn refused_text_is_said_so_in_the_window_until_a_value_applies() {
     type_into(&mut h, "Input", "-3", Key::Enter);
     h.run_steps(2);
     assert!(!said_refused(&h, kick), "the refusal stayed after a value applied");
+}
+
+#[test]
+fn a_refusal_goes_with_its_window() {
+    let (mut h, kick) = kick_eq();
+    type_into(&mut h, "Input", "loud", Key::Enter);
+    h.run_steps(2);
+    assert!(said_refused(&h, kick), "the window did not say the text was refused");
+    h.state_mut().close_plugin_window((kick, 0));
+    h.run_steps(2);
+    h.state_mut().ui.plugin_windows = vec![(kick, 0)];
+    h.run_steps(4);
+    assert!(!said_refused(&h, kick), "a reopened window still showed the refusal from before it closed");
 }
 
 #[test]
@@ -209,11 +263,9 @@ fn whole_number_parameters_take_no_fraction() {
     let keys = app.engine.session().track_by_name("Keys").unwrap().id;
     app.run("mix.instrument", json!({"track": keys.0, "plugin": "sampler"})).unwrap();
     app.ui.plugin_windows = vec![(keys, soundcraft_mix::INSTRUMENT_SLOT)];
-    let mut h = harness(app);
+    let h = harness(app);
     for label in ["Root Note", "Lowest Key", "Highest Key", "Lowest Velocity", "Highest Velocity"] {
-        if h.query_by_role_and_label(Role::SpinButton, label).is_some() {
-            type_into(&mut h, label, "60.5", Key::Enter);
-        }
+        assert!(h.query_by_role_and_label(Role::SpinButton, label).is_none(), "{label} has a value field that takes a fraction");
         let id = soundcraft_dsp::plugin_info("sampler").unwrap().params.iter().find(|p| p.name == label).unwrap().id;
         let ins = h.state().engine.session().track(keys).unwrap().instrument.clone().unwrap();
         let v = ins.params.get(id).copied().unwrap_or(0.0);
