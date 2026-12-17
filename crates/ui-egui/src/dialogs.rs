@@ -782,10 +782,14 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                             .small()
                             .color(Tokens::current().text_dim),
                     );
-                    if buttons(ui, "Bounce", enter) {
-                        let p = bounce_path(path, *format);
+                    let p = bounce_path(path, *format);
+                    let replace = !cfg!(target_arch = "wasm32") && std::fs::symlink_metadata(&p).is_ok();
+                    if replace {
+                        ui.label(crate::localized_format!("“{}” already exists. Do you want to replace it?", p.file_name().unwrap_or_default().to_string_lossy()));
+                    }
+                    if buttons(ui, if replace { "Replace" } else { "Bounce" }, enter && !replace) {
                         bounce_params = Some(
-                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f"}),
+                            json!({"path": p.to_string_lossy(), "format": format.extension(), "bit_depth": bit_depth, "normalize": normalize, "dither": *dither && bit_depth.as_str() != "32f", "replace": replace}),
                         );
                     }
                 }

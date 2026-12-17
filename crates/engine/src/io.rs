@@ -362,7 +362,8 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
 pub struct Bounce {
     session: Arc<Session>,
     path: PathBuf,
-    part: PathBuf,
+    replace: bool,
+    write_roots: Option<Arc<crate::file_access::AutomationRoots>>,
     range: Range,
     bus: Option<BusId>,
     fold: Option<ChannelFormat>,
@@ -417,10 +418,20 @@ impl Bounce {
             return Err(EngineError::BadParams("file.bounce_mix".into(), "bounces are limited to 4 hours".into()));
         }
         let (fmt, channels, fold) = bounce_layout(&s, bus, fold_stereo);
-        let name = path.file_name().map_or_else(|| "bounce".into(), |n| n.to_string_lossy().into_owned());
-        let part = path.with_file_name(format!("{name}.part"));
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
-        crate::file_access::check_write(&part).map_err(EngineError::Io)?;
+        let path = if cfg!(target_arch = "wasm32") {
+            path.to_path_buf()
+        } else {
+            std::path::absolute(path).map_err(|err| EngineError::Io(err.to_string()))?
+        };
+        if !cfg!(target_arch = "wasm32") {
+            let base = s.folder.as_deref().unwrap_or(Path::new("."));
+            for media in s.sources.iter().map(|src| src.path.as_str()).chain(s.videos.iter().map(|video| video.path.as_str())) {
+                if !media.is_empty() && same_bounce_destination(&path, &base.join(media)) {
+                    return Err(EngineError::BadParams("file.bounce_mix".into(), "choose a destination not used by session media".into()));
+                }
+            }
+        }
         // A WAV bounce says where it starts on the session's timecode, as other DAWs' bounces do,
         // so post and broadcast tools can place it (only WAV has a `bext` chunk to say it in).
         let mut opts = opts.clone();
@@ -429,21 +440,19 @@ impl Bounce {
         let wide = u16::try_from(channels).unwrap_or(u16::MAX);
         let opts = &opts.with_layout(craft_audio::ChannelLayout::from_mask_and_channels(fmt.channel_mask(), wide));
         let enc = (|| -> std::result::Result<_, craft_audio::AudioError> {
-            let enc = craft_audio::FileEncoder::new(Out::create(&part)?, opts, s.sample_rate.hz(), wide)?;
+            let enc = craft_audio::FileEncoder::new(Out::create(&path)?, opts, s.sample_rate.hz(), wide)?;
             enc.check_room(u64::try_from(r.len()).unwrap_or(0))?;
             Ok(enc)
         })()
-        .map_err(|err| {
-            let _ = std::fs::remove_file(&part);
-            EngineError::Io(format!("{}: {err}", path.display()))
-        })?;
+        .map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
         let reads = soundcraft_mix::read_failures_by_source(&s);
         let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
         Ok(Bounce {
             session: s,
-            path: path.to_path_buf(),
-            part,
+            path,
+            replace: false,
+            write_roots: crate::file_access::current(),
             range: r,
             bus,
             fold,
@@ -549,9 +558,21 @@ impl Bounce {
         }
     }
 
+    /// Allow replacement only when the caller explicitly confirmed it.
+    pub fn with_replace(mut self, replace: bool) -> Self {
+        self.replace = replace;
+        self
+    }
+
     fn finish(&mut self) -> Result<Bounced> {
         let bytes = match self.enc.take() {
-            Some(enc) => enc.finish().map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?.complete(&self.part, &self.path)?,
+            Some(enc) => {
+                crate::file_access::check_write(&self.path).map_err(EngineError::Io)?;
+                crate::file_access::confine(self.write_roots.as_ref(), || {
+                    crate::file_access::check_write(&self.path).map_err(EngineError::Io)?;
+                    enc.finish().map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?.complete(&self.path, self.replace)
+                })?
+            }
             None => 0,
         };
         Ok(Bounced {
@@ -563,46 +584,66 @@ impl Bounce {
     }
 }
 
-impl Drop for Bounce {
-    /// Removes the part file unless the bounce completed (which renamed it).
-    fn drop(&mut self) {
-        drop(self.enc.take());
-        let _ = std::fs::remove_file(&self.part);
-    }
+// Compare the existing target, or its parent and leaf when the leaf is missing.
+fn same_bounce_destination(a: &Path, b: &Path) -> bool {
+    same_path(a, b) || (a.file_name() == b.file_name() && a.parent().zip(b.parent()).is_some_and(|(a, b)| same_path(a, b)))
 }
 
-/// Where a bounce is written: its part file, or memory in the browser, which has no file system.
+/// A native bounce owns an exclusive temporary file and its private directory. Neither a
+/// failed constructor nor cancellation unlinks a predictable path in the destination folder.
 enum Out {
-    File(std::io::BufWriter<std::fs::File>),
+    #[cfg(any(unix, windows))]
+    File(std::io::BufWriter<tempfile::NamedTempFile>, tempfile::TempDir),
+    #[cfg(not(any(unix, windows)))]
     Memory(std::io::Cursor<Vec<u8>>),
 }
 
 impl Out {
-    fn create(part: &Path) -> std::io::Result<Out> {
-        if cfg!(target_arch = "wasm32") {
-            return Ok(Out::Memory(std::io::Cursor::new(Vec::new())));
+    fn create(path: &Path) -> std::io::Result<Out> {
+        #[cfg(any(unix, windows))]
+        {
+            let parent = path.parent().unwrap_or(Path::new("."));
+            let dir = tempfile::Builder::new().prefix(".soundcraft-bounce-").tempdir_in(parent)?;
+            let file = tempfile::NamedTempFile::new_in(dir.path())?;
+            crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
+            Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, file), dir))
         }
-        Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, create_new(part)?)))
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = path;
+            Ok(Out::Memory(std::io::Cursor::new(Vec::new())))
+        }
     }
 
-    /// Puts the finished file at `path` and returns its size: the part file is synced and renamed
-    /// over it; in the browser the bytes are delivered ([`write_file`]).
-    fn complete(self, part: &Path, path: &Path) -> Result<u64> {
-        match self {
-            Out::File(out) => {
-                let mut len = 0;
-                let synced = out.into_inner().map_err(std::io::IntoInnerError::into_error).and_then(|f| {
-                    f.sync_all()?;
-                    len = f.metadata()?.len();
-                    Ok(())
-                });
-                replace_with(part, path, synced).map(|()| len)
-            }
-            Out::Memory(m) => {
-                let bytes = m.into_inner();
-                write_file(&path.to_string_lossy(), &bytes)?;
-                Ok(bytes.len() as u64)
-            }
+    fn complete(self, path: &Path, replace: bool) -> Result<u64> {
+        #[cfg(any(unix, windows))]
+        let result = match self {
+            #[cfg(any(unix, windows))]
+            Out::File(out, _dir) => (|| -> std::io::Result<u64> {
+                let file = out.into_inner().map_err(|err| err.into_error())?;
+                crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
+                file.as_file().sync_all()?;
+                let len = file.as_file().metadata()?.len();
+                if replace {
+                    file.persist(path)?;
+                } else {
+                    file.persist_noclobber(path)?;
+                }
+                sync_dir(path.parent().unwrap_or(Path::new(".")));
+                Ok(len)
+            })(),
+        };
+        #[cfg(any(unix, windows))]
+        {
+            result.map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+        }
+        #[cfg(not(any(unix, windows)))]
+        {
+            let _ = replace;
+            let Out::Memory(m) = self;
+            let bytes = m.into_inner();
+            write_file(&path.to_string_lossy(), &bytes)?;
+            Ok(bytes.len() as u64)
         }
     }
 }
@@ -610,7 +651,9 @@ impl Out {
 impl std::io::Write for Out {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         match self {
-            Out::File(f) => f.write(buf),
+            #[cfg(any(unix, windows))]
+            Out::File(f, _) => f.write(buf),
+            #[cfg(not(any(unix, windows)))]
             Out::Memory(m) => {
                 // A long bounce may not fit in the browser's memory: fail instead of aborting.
                 let end = usize::try_from(m.position()).unwrap_or(usize::MAX).saturating_add(buf.len());
@@ -623,7 +666,8 @@ impl std::io::Write for Out {
 
     fn flush(&mut self) -> std::io::Result<()> {
         match self {
-            Out::File(f) => f.flush(),
+            #[cfg(any(unix, windows))]
+            Out::File(f, _) => f.flush(),
             Out::Memory(_) => Ok(()),
         }
     }
@@ -632,7 +676,9 @@ impl std::io::Write for Out {
 impl std::io::Seek for Out {
     fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
         match self {
-            Out::File(f) => f.seek(pos),
+            #[cfg(any(unix, windows))]
+            Out::File(f, _) => f.seek(pos),
+            #[cfg(not(any(unix, windows)))]
             Out::Memory(m) => m.seek(pos),
         }
     }
