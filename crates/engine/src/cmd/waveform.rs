@@ -125,6 +125,10 @@ pub fn monitor(s: &Session, p: &Value, mode: &str) -> Result<(Session, soundcraf
         }
         "after" | "difference" => {
             let mut scratch = Engine::new(s.clone());
+            if let Some(c) = scratch.session_mut().find_clip_mut(id) {
+                c.time_locked = false;
+                c.edit_locked = false;
+            }
             edit(&mut scratch, p)?;
             let processed = samples(scratch.session(), id)?;
             if processed[0].len() != data[0].len() {
@@ -224,12 +228,39 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let name = format!("{}-edit", clip.name);
     let s = e.session_mut();
+    let old = s.find_clip(id).and_then(|(_, c)| match c.content {
+        ClipContent::Audio { source, .. } => Some(source),
+        _ => None,
+    });
     let source = crate::io::add_source(s, &name, AudioBuffer { sample_rate: rate, channels }, None, FileFormat::Wav);
     let c = s.find_clip_mut(id).ok_or_else(|| bad(EDIT, "Clip unavailable"))?;
     c.content = ClipContent::Audio { source, offset: 0 };
+    for part in ["src", "off", "len"] {
+        s.edit.values.remove(&format!("elastic.{}.{part}", id.0));
+    }
+    s.edit.values.insert(format!("wave_private.{}", source.0), 1.);
+    retire_private(e, old);
     Ok(json!({"clip":id.0,"source":source.0,"frames":b-a}))
 }
 
+fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
+    let s = e.session();
+    if let Some(old) = old {
+        let marker = format!("wave_private.{}", old.0);
+        if s.edit.values.contains_key(&marker)
+            && s.clips_using(old).next().is_none()
+            && !s.room_tone.is_some_and(|r| r.source == old)
+            && !s.edit.values.iter().any(|(k, v)| k.starts_with("elastic.") && k.ends_with(".src") && *v == old.0 as f64)
+            && !e.clipboard.tracks.iter().flatten().any(|c| matches!(c.content, ClipContent::Audio{source,..} if source==old))
+        {
+            let s = e.session_mut();
+            s.edit.values.remove(&marker);
+            s.edit.selected_sources.retain(|f| *f != old);
+            s.sources.retain(|f| f.id != old);
+            s.pool.remove(old);
+        }
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -249,6 +280,20 @@ mod tests {
         crate::edit::place_clip(&mut s, t, Clip::audio(a, "first", source, 1, 100, 4));
         crate::edit::place_clip(&mut s, t, Clip::audio(b, "other", source, 1, 200, 4));
         (Engine::new(s), a, b)
+    }
+    #[test]
+    fn waveform_private_sources_and_warp_keys_follow_commit() {
+        let (mut e, id, _) = fixture();
+        let k = format!("elastic.{}.src", id.0);
+        e.session_mut().edit.values.insert(k.clone(), 1.);
+        let count = e.session().sources.len();
+        for _ in 0..4 {
+            e.execute(EDIT, &json!({"clip":id.0,"start":1,"end":3,"operation":"reverse"})).unwrap();
+            assert_eq!(e.session().sources.len(), count + 1);
+            assert!(!e.session().edit.values.contains_key(&k));
+        }
+        assert!(e.undo());
+        assert_eq!(samples(e.session(), id).unwrap()[0][1], 0.3);
     }
     #[test]
     fn waveform_edits_keep_shared_audio_and_undo() {
