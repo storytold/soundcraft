@@ -6,8 +6,9 @@ fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
     frame_with_modifiers(ctx, app, events, Default::default());
 }
 
-fn frame_with_modifiers(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>, modifiers: egui::Modifiers) {
-    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, modifiers, ..Default::default() };
+fn frame_with_modifiers(ctx: &egui::Context, app: &mut SoundApp, mut events: Vec<Event>, modifiers: egui::Modifiers) {
+    events.insert(0, Event::ModifiersChanged(modifiers));
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
     ctx.run_ui(raw, |ui| {
         app.logic(ui.ctx());
         app.ui(ui);
@@ -97,6 +98,7 @@ fn alt_click(ctx: &egui::Context, app: &mut SoundApp, at: Pos2) {
         let event = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers };
         frame_with_modifiers(ctx, app, vec![event], modifiers);
     }
+    frame_with_modifiers(ctx, app, vec![], egui::Modifiers::NONE);
 }
 
 #[test]
@@ -156,6 +158,7 @@ fn alt_click_resets_only_the_icon_clip_in_one_undo_step() {
     assert!(app.engine.session().find_clip(clip.id).unwrap().1.gain_db > -6.0);
     let event = Event::PointerButton { pos: at - vec2(0.0, 20.0), button: PointerButton::Primary, pressed: false, modifiers };
     frame_with_modifiers(&ctx, &mut app, vec![event], modifiers);
+    frame_with_modifiers(&ctx, &mut app, vec![], egui::Modifiers::NONE);
     app.engine.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(app.engine.session().find_clip(clip.id).unwrap().1.gain_db, -6.0);
 }
