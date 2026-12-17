@@ -601,6 +601,20 @@ fn a_shift_drag_adds_group_members_only_for_the_dragged_rows() {
     assert_eq!(*selected, [ids[0], ids[1], ids[3], ids[4], ids[5]], "the hidden group member came in, or the dragged row's member stayed out");
 }
 
+/// #2638: a Shift-click (no drag) on a track of an active edit group still brings in its group partner.
+#[test]
+fn a_shift_click_adds_the_group_members_of_the_clicked_track() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    h.state_mut().engine.execute("track.group", &json!({"tracks": [ids[2].0, ids[3].0], "name": "Pair"})).unwrap();
+    h.run_steps(2);
+    let (first, grouped) = (lane_point(&h, 0), lane_point(&h, 2) + vec2(200.0, 0.0));
+    click(&mut h, first);
+    click_with(&mut h, grouped, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], ids[2], ids[3]], "the clicked track's group partner stayed out");
+}
+
 /// #2041: a Shift-press inside the selection on another track keeps the whole range; the drag only grows it.
 #[test]
 fn a_shift_press_drag_inside_the_selection_keeps_both_ends() {
