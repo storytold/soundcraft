@@ -28,6 +28,7 @@ pub mod fonts;
 pub mod framework;
 pub mod icons;
 pub mod import;
+pub mod keymap;
 pub mod localization;
 #[cfg(any(unix, windows))]
 pub mod media_catalog;
@@ -105,6 +106,8 @@ pub fn build_version() -> &'static str {
 pub struct UiState {
     /// File › Open Recent, newest first (see `recent`).
     pub recent_sessions: Vec<String>,
+    /// The shortcuts the person changed, by command id (see `keymap`).
+    pub shortcuts: keymap::Rebinds,
     pub docking: docking::Workspace,
     #[serde(default = "docking::mix_default")]
     pub mix_docking: docking::Workspace,
@@ -216,6 +219,7 @@ impl Default for UiState {
     fn default() -> Self {
         UiState {
             recent_sessions: Vec::new(),
+            shortcuts: keymap::Rebinds::default(),
             docking: docking::edit_default(),
             mix_docking: docking::mix_default(),
             docking_version: docking::LAYOUT_VERSION,

@@ -60,6 +60,7 @@ mod plugin_fine_sliders;
 mod plugin_window;
 mod plugin_window_reuse;
 mod pro_tools_keys;
+mod rebind_shortcuts;
 mod record_hint;
 mod rename_dialog;
 mod rtp_window;
