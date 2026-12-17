@@ -175,7 +175,8 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         || c.fade_out.len > c.length
         || !c.fade_out.curvature.is_finite()
         || !(-1.0..=1.0).contains(&c.fade_out.curvature)
-        || c.gain_env.iter().any(|(at, value)| *at < 0 || *at > c.length || !value.is_finite())
+        // Points past the end stay where Separate or an end trim leaves them; a piece drops them.
+        || c.gain_env.iter().any(|(at, value)| *at < 0 || !value.is_finite())
         || c.gain_env.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.0 >= b.0))
     {
         return Err(unsupported("clip has invalid timing or processing"));
@@ -449,7 +450,7 @@ fn lane_plan(lane: &AutomationLane, source: Range, destination: Range, count: us
     })
 }
 
-/// Parameter shape and position text, checked before anything is read from the session.
+/// Parameter shape and position text, and the target count, checked before any clip is read.
 fn check_params(s: &Session, p: &Value, kind: Kind) -> Result<()> {
     if !p.is_object() {
         return Err(cmd::bad(kind.id(), "parameters must be an object"));
@@ -533,10 +534,13 @@ struct Span {
 }
 
 fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
-    if !matches!(track.kind, soundcraft_model::TrackKind::Audio | soundcraft_model::TrackKind::Midi | soundcraft_model::TrackKind::Instrument)
-        || !matches!(track.view.as_str(), "waveform" | "blocks" | "clips" | "notes" | "regions")
-    {
-        return Err(unsupported("only audio/MIDI master-view arrangement selections are supported"));
+    if !matches!(track.kind, soundcraft_model::TrackKind::Audio | soundcraft_model::TrackKind::Midi | soundcraft_model::TrackKind::Instrument) {
+        return Err(unsupported("only audio, MIDI and instrument tracks are supported"));
+    }
+    // Every clip view (waveform, blocks, notes, regions, clip gain, playlists) edits the active
+    // playlist; an automation view would mean editing that lane alone, which this planner doesn't.
+    if soundcraft_model::AutoParam::parse(&track.view).is_some() {
+        return Err(unsupported("tracks shown in an automation view are not supported"));
     }
     if s.edit.tool == soundcraft_model::Tool::Grabber && track.kind.is_midi() {
         return Err(unsupported("MIDI Grabber note selection requires a separate merge policy"));

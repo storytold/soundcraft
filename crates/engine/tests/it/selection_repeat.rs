@@ -778,6 +778,49 @@ fn a_selection_through_a_processed_clip_copies_the_piece_like_copy() {
     assert_eq!(e.undo_history().len(), 1);
 }
 
+/// Clip Gain and Playlists show the track's clips like the waveform does: the edits work there too.
+#[test]
+fn clip_gain_and_playlists_views_take_duplicate_and_repeat() {
+    for view in ["clip_gain", "playlists"] {
+        for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
+            let (mut e, audio, _, _) = fixture(false, true);
+            e.execute("track.view", &json!({"tracks": [audio], "view": view})).unwrap();
+            let before = e.session().track(audio).unwrap().clips().len();
+            e.execute(command, &json!({})).unwrap_or_else(|err| panic!("{command} in {view}: {err}"));
+            assert!(e.session().track(audio).unwrap().clips().len() > before, "{command} in {view} copied nothing");
+        }
+    }
+}
+
+/// Separate leaves the left piece's gain-line points past its new end; both pieces still copy, and
+/// each copy sounds like its piece.
+#[test]
+fn pieces_left_by_separate_on_a_gain_line_still_duplicate() {
+    let mut s = Session::default();
+    let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let ramp: Vec<f32> = (0..4000).map(|n| (n % 251) as f32 / 251.0 - 0.5).collect();
+    let source = io::add_source(&mut s, "ramp", AudioBuffer { sample_rate: 48_000, channels: vec![ramp] }, None, FileFormat::Wav);
+    let id = s.new_clip_id();
+    let mut clip = Clip::audio(id, "lined", source, 0, 0, 1000);
+    clip.gain_env = vec![(0, 0.0), (500, -6.0), (999, -12.0)];
+    s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+    s.edit.selected_tracks = vec![track];
+    let mut e = Engine::new(s);
+    e.execute("edit.separate", &json!({"tracks": [track], "at": 600})).unwrap();
+    let left = e.session().track(track).unwrap().clips().iter().find(|c| c.start == 0).unwrap().clone();
+    assert!(left.gain_env.iter().any(|&(at, _)| at > left.length), "the case under test: points past the left piece's end");
+    for piece in [Range::new(0, 600), Range::new(600, 1000)] {
+        let mut e = Engine::new(e.session().clone());
+        e.session_mut().edit.selection = piece;
+        let original = soundcraft_mix::render_clips(e.session(), track, piece);
+        e.execute("edit.duplicate", &json!({})).unwrap_or_else(|err| panic!("{piece:?}: {err}"));
+        let copied = soundcraft_mix::render_clips(e.session(), track, Range::new(piece.end, piece.end + piece.len()));
+        for (a, b) in original.iter().flatten().zip(copied.iter().flatten()) {
+            assert!((a - b).abs() < 0.0001, "{piece:?}: copy {b} != piece {a}");
+        }
+    }
+}
+
 #[test]
 fn a_piece_that_keeps_a_clip_edge_keeps_that_edge_fade() {
     let (mut e, audio, _, _) = fixture(false, true);

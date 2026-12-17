@@ -1,6 +1,6 @@
 # Selection Duplicate and Repeat
 
-Last reviewed: 2026-12-11. Last updated: 2026-12-11.
+Last reviewed: 2026-12-17. Last updated: 2026-12-17.
 
 `edit.duplicate`, `edit.repeat` and `edit.duplicate_extend` capture an arrangement selection
 once and prepare a bounded immutable plan before changing the document. Each repetition uses
@@ -9,8 +9,9 @@ The clipboard is not used as temporary repeat state.
 
 ## Placement and selection
 
-Targets are audio, MIDI or instrument tracks in supported arrangement views (for MIDI: notes,
-blocks or regions), using their active playlists. Track targets are deduplicated; selected tracks of a kind that
+Targets are audio, MIDI or instrument tracks shown in any clip view (waveform, blocks, notes,
+regions, clip gain or playlists), using their active playlists; a track shown in an automation
+view is refused. Track targets are deduplicated; selected tracks of a kind that
 cannot hold clips, such as folders, auxes and VCAs, are skipped, and the edit is refused when no
 selected track is of a kind that holds clips. An audio, MIDI or instrument track with no clips is
 still a target. Repeat accepts an integer count from 1 through 999; integral JSON floats are accepted,
@@ -24,7 +25,7 @@ Outside material is retained when it can be represented safely.
 In Shuffle, the original selection end is one insertion point. Later material on selected tracks
 moves once by the aggregate inserted duration, up to the first locked barrier. That barrier and
 all later material stay fixed. The complete insertion must fit before the barrier, and an insertion
-point inside a crossfade is refused. A crossing plain-audio clip is split when safe. Unselected
+point inside a crossfade is refused. A crossing clip, audio or MIDI, is split when safe. Unselected
 tracks and alternate playlists are preserved.
 
 Duplicate selects the copied range and its new clip IDs. Duplicate and Extend includes the
@@ -80,7 +81,7 @@ timebase, whatever the main counter shows.
 Musical copies are placed from absolute original tick boundaries. The supported case has one
 constant tempo, exactly round-tripping selection boundaries and equal sample widths at every
 iteration. Fractional-width or variable-tempo mappings are rejected before mutation. MIDI notes
-and controllers must start inside their clip; a note may run past the clip end, which stops it. Note-index
+and controllers can't start before their clip; one past its end stays hidden, as in the original. Note-index
 selection and MIDI Grabber merging require a separate policy.
 
 ## Bounds and verification
@@ -101,6 +102,8 @@ This contribution changes arrangement duplication only. It adds no mix/playback 
 originals store, file-delivery path, repository-wide contributor rule or UI implementation.
 
 ## Revision history
+
+- 2026-12-17: Every clip view is a target (Clip Gain and Playlists were refused); a clip with gain-line points past its end, as Separate leaves them, copies again.
 
 - 2026-12-11 (fifth round): Sample-based event ownership is described for the piece's end only; the start edge follows Copy's tick-rounded trim.
 - 2026-12-11 (fourth round): A piece picks MIDI events by the sample they play at in the source, and a piece that ends at the clip end leaves hidden events behind; skipped tracks are described by kind.
