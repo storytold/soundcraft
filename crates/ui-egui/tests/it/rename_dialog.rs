@@ -52,6 +52,9 @@ fn the_rename_track_name_takes_the_focus_once_so_tab_can_reach_cancel() {
         );
     h.run_steps(3);
     assert!(h.get_by_role_and_label(Role::TextInput, "Name").is_focused(), "the dialog opens in Name");
+    // A new name that OK would apply, so Enter on Cancel can only keep "Kick" if Cancel, not OK, has the focus.
+    h.event(Event::Text("Drums".into()));
+    h.run_steps(1);
 
     for _ in 0..4 {
         if h.get_by_role_and_label(Role::Button, "Cancel").is_focused() {
@@ -65,6 +68,7 @@ fn the_rename_track_name_takes_the_focus_once_so_tab_can_reach_cancel() {
     press(&mut h, Key::Enter);
     assert_eq!(h.state().dialogs.open_name(), None, "Enter on Cancel closes the dialog");
     assert!(h.state().engine.session().track_by_name("Kick").is_some(), "Cancel leaves the name as it was");
+    assert!(h.state().engine.session().track_by_name("Drums").is_none(), "Cancel drops the typed name");
 
     // Opened again, Name takes the focus again with the old name selected, so typing replaces it.
     h.state_mut().dialogs.open_rename_track(kick, "Kick");
