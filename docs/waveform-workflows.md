@@ -11,6 +11,6 @@ Files and clipboard lists session audio clips as tabs. Import a path, copy, cut,
 
 Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns per-channel peak, RMS, mains amplitudes over up to four seconds, transient and clipping counts and up to 64 sample offsets. Preview before applying. Operations declick, declip, hum50 and hum60 target isolated spikes, short flat peaks and steady mains tones with three overtones. Sustained distortion and drifting hum need other tools. Mains removal needs at least 100 ms.
 
-Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit that would split a fade is refused.
+Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit is refused if splitting the clip at a page boundary would cut through a fade.
 
 Scan positions are offsets from the beginning of the scanned interval.

@@ -80,6 +80,7 @@ impl SoundApp {
             ops: ops_windows::OpsState::default(),
             extra: extra_windows::ExtraState::default(),
             wave_editor: None,
+            wave_generation: 0,
             wave_origin: None,
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
