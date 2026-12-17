@@ -203,9 +203,9 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                 ui.label(egui::RichText::new(route_name(app, &send.target)).color(t.counter_text));
                 if let Route::Bus(bus) = send.target
                     && let Some(name) = app.engine.session().bus(bus).map(|b| b.name.clone())
+                    && let Some(popup_id) = popup_id
                 {
                     let button = ui.button(crate::localization::text("Rename bus..."));
-                    let popup_id = popup_id.expect("existing bus has a popup identity");
                     let edit_id = popup_id.with("text");
                     let popup = egui::Popup::new(popup_id, ui.ctx().clone(), egui::PopupAnchor::Position(button.rect.left_bottom()), ui.layer_id())
                         .kind(egui::PopupKind::Menu)
@@ -248,11 +248,10 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                                 && let Some(current) = session.bus(bus).map(|b| b.name.clone())
                                 && !edit.trim().is_empty()
                                 && edit.trim() != current
+                                && app.run("setup.io", json!({"action": "rename_bus", "name": current, "new_name": edit})).is_err()
                             {
-                                if app.run("setup.io", json!({"action": "rename_bus", "name": current, "new_name": edit})).is_err() {
-                                    ui.data_mut(|d| d.insert_temp(edit_id, edit));
-                                    return;
-                                }
+                                ui.data_mut(|d| d.insert_temp(edit_id, edit));
+                                return;
                             }
                             ui.close();
                         }
