@@ -496,6 +496,8 @@ impl Engine {
         self.stopped_bar_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
+        let outgoing = self.session_arc();
+        cmd::waveform::carry_clipboard(self, &outgoing);
         // Preserve the copied identity across A -> B -> A. After switching
         // documents, paste must validate every used audio lane against the target.
         self.clipboard.audio_detached = self.clipboard.tracks.iter().flatten().any(|c| c.is_audio());

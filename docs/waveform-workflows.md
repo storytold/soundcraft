@@ -34,3 +34,12 @@ Scan positions are offsets from the beginning of the scanned interval.
 The release_ms parameter is measured in milliseconds.
 
 Live rack playback preserves the input layout through all effects and isolates a selected channel at the output.
+
+
+### Moving elastic edits between versions
+
+Save a separate project copy before editing a rendered warp in an older version.
+Older versions can change the render without updating its source mapping. When the
+render IDs disagree, Remove Warp refuses to guess. A new trim or warp starts from
+the audible render and keeps the previous source available in the source list.
+Use the pre-downgrade copy to restore the earlier warp and its exact trim handles.

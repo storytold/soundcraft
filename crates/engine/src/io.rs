@@ -21,15 +21,78 @@ pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<()> {
     publish_new(path, &bytes)
 }
 
+// Staging writes use the **directory** grant independently from the final
+// filename. Keep the file open through publication and verify its identity.
+fn check_export_slot(path: &Path, dir: &Path) -> Result<()> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(EngineError::Io(err.to_string())),
+        Ok(_) => Err(EngineError::Io("An export already exists at this destination".into())),
+    }
+}
+
+fn verify_export(file: &std::fs::File, candidate: &Path) -> Result<()> {
+    #[cfg(any(unix, windows))]
+    {
+        let err = |e: std::io::Error| EngineError::Io(e.to_string());
+        if !std::fs::symlink_metadata(candidate).map_err(err)?.is_file()
+            || same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)? != same_file::Handle::from_path(candidate).map_err(err)?
+        {
+            return Err(EngineError::Io("Export file changed during publication".into()));
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = (file, candidate);
+    Ok(())
+}
+
+fn publish_staged(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
+    #[cfg(any(unix, windows))]
+    if let Err(e) = verify_export(file.as_file(), file.path()) {
+        let mut changed = file;
+        changed.disable_cleanup(true);
+        return Err(e);
+    }
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    check_export_slot(path, dir)?;
+    crate::file_access::check_write(file.path()).map_err(EngineError::Io)?;
+    let published = file.persist_noclobber(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    verify_export(&published, path)?;
+    drop(published);
+    Ok(())
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn waveform_publish_checks_the_open_file_and_never_replaces_output() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output.wav");
+    let mut tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    tmp.write_all(b"original").unwrap();
+    std::fs::rename(tmp.path(), dir.path().join("moved")).unwrap();
+    std::fs::write(tmp.path(), b"other").unwrap();
+    let replacement = tmp.path().to_owned();
+    assert!(publish_staged(tmp, &path).is_err());
+    assert_eq!(std::fs::read(replacement).unwrap(), b"other");
+    assert!(!path.exists());
+    publish_new(&path, b"first").unwrap();
+    assert!(publish_new(&path, b"second").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"first");
+}
+
 // Keep failed writes private. Never unlink the public destination by name.
 fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let err = |e: std::io::Error| EngineError::Io(e.to_string());
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    check_export_slot(path, dir)?;
     let mut tmp = tempfile::Builder::new().prefix(".soundcraft-").tempfile_in(dir).map_err(err)?;
     tmp.write_all(bytes).and_then(|_| tmp.as_file().sync_all()).map_err(err)?;
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    tmp.persist_noclobber(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    publish_staged(tmp, path)?;
     #[cfg(unix)]
     if let Err(e) = std::fs::File::open(dir).and_then(|f| f.sync_all()) {
         log::warn!("Export published but directory sync failed: {e}");
