@@ -1062,7 +1062,10 @@ pub fn set_deliver(h: DeliverHook) {
 
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.
 /// Without this, every export on the web failed with «operation not supported on this platform».
-/// Replacing an existing file leaves either the old contents or the new ones (see [`replace`]).
+/// Replacing an existing file leaves either the old contents or the new ones where the file can be
+/// replaced whole (see [`replace`]). Where it can only be written in place (its folder takes no
+/// new file, its owner can't be given, another Unix), a write that fails part-way leaves part of
+/// the new contents, as before #2144.
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         let deliver = DELIVER.get().ok_or_else(|| EngineError::Io("saving files is not available in this build".into()))?;
@@ -1090,7 +1093,8 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         return Err(err(std::io::ErrorKind::PermissionDenied.into()));
     }
     // An existing file is replaced whole, so a write that fails leaves the old one (#2144). A new
-    // file, and one that can only be written where it is, is written in place.
+    // file, and one that can only be written where it is, is written in place: that one is
+    // truncated first, so there a write that fails leaves part of the new contents.
     match replace::replace_existing(&path, bytes).map_err(err)? {
         replace::Outcome::Replaced => Ok(()),
         replace::Outcome::InPlace => write_export_checked(&path, bytes).map_err(err),
@@ -1180,7 +1184,15 @@ fn write_export_checked(path: &Path, mut bytes: &[u8]) -> std::io::Result<()> {
 /// extended attributes on Linux; those and the access-control list on macOS (the old file is
 /// copied onto the temporary one, which is then emptied); the access-control list, attributes and named streams on
 /// Windows (`ReplaceFile`). Where that can't be done (the folder takes no new file, the owner
-/// can't be given, another Unix) the caller writes the file in place, as before this module.
+/// can't be given, there is no room for the copy on macOS, another Unix) the caller writes the
+/// file in place, as before this module, and the guarantee above does not hold.
+///
+/// What is not covered: a file put at the target's path by another program between the last
+/// check and the swap is replaced unseen (no call here renames on condition of what it
+/// replaces); and on Windows the temporary file has the access-control list its folder hands
+/// down until the swap gives it the old file's, so it is opened shared with nobody while it is
+/// written, and for the moment between closing it and the swap it can be read by whoever the
+/// folder lets in.
 mod replace {
 
     use std::fs::File;
@@ -1210,33 +1222,63 @@ mod replace {
         let mut file = match platform::stage(&old, &temp) {
             Ok(Some(file)) => file,
             // No new file can be made here, or it can't be made to match: write in place instead.
-            Ok(None) => return Ok(discard(&temp)),
+            Ok(None) => return in_place(&temp),
             Err(err) if matches!(err.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
-                return Ok(discard(&temp));
+                return in_place(&temp);
             }
-            Err(err) => {
-                discard(&temp);
-                return Err(err);
-            }
+            Err(err) => return Err(failed(err, &temp)),
         };
         let written = write(&mut file).and_then(|()| file.sync_all());
         drop(file);
-        match written.and_then(|()| platform::swap(&old, &temp)) {
+        if let Err(err) = written {
+            return Err(failed(err, &temp));
+        }
+        match platform::swap(&old, &temp) {
             Ok(Outcome::Replaced) => {
                 super::sync_dir(old.path.parent().unwrap_or(Path::new("")));
                 Ok(Outcome::Replaced)
             }
-            Ok(Outcome::InPlace) => Ok(discard(&temp)),
-            Err(err) => {
-                discard(&temp);
-                Err(err)
-            }
+            Ok(Outcome::InPlace) => in_place(&temp),
+            Err(SwapError { error, keep: true }) => Err(error),
+            Err(SwapError { error, keep: false }) => Err(failed(error, &temp)),
         }
     }
 
-    fn discard(temp: &Path) -> Outcome {
-        let _ = std::fs::remove_file(temp);
-        Outcome::InPlace
+    /// Why a swap did not happen, and whether the temporary file is to stay (it is then the only
+    /// copy of the export, and the error names it).
+    pub(super) struct SwapError {
+        error: std::io::Error,
+        keep: bool,
+    }
+
+    impl From<std::io::Error> for SwapError {
+        fn from(error: std::io::Error) -> Self {
+            Self { error, keep: false }
+        }
+    }
+
+    fn discard(temp: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(temp) {
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(err),
+            _ => Ok(()),
+        }
+    }
+
+    /// Nothing was changed and the caller writes in place, unless the temporary file can't be
+    /// taken away: then that is the error, since something was left behind.
+    fn in_place(temp: &Path) -> std::io::Result<Outcome> {
+        let left =
+            |err: std::io::Error| std::io::Error::new(err.kind(), format!("the temporary file {} could not be removed: {err}", temp.display()));
+        discard(temp).map(|()| Outcome::InPlace).map_err(left)
+    }
+
+    /// `error`, which ended the replacement, with the temporary file taken away; when it can't be,
+    /// the error says that it remains.
+    fn failed(error: std::io::Error, temp: &Path) -> std::io::Error {
+        match discard(temp) {
+            Ok(()) => error,
+            Err(left) => std::io::Error::new(error.kind(), format!("{error}; the temporary file {} could not be removed: {left}", temp.display())),
+        }
     }
 
     /// A name in `path`'s folder that nothing else uses or can guess: `.soundcraft-export-<random>.part`.
@@ -1251,7 +1293,7 @@ mod replace {
 
     #[cfg(unix)]
     mod platform {
-        use super::Outcome;
+        use super::{Outcome, SwapError};
         use std::fs::File;
         use std::os::unix::fs::{MetadataExt as _, OpenOptionsExt as _};
         use std::path::{Path, PathBuf};
@@ -1271,10 +1313,17 @@ mod replace {
             if !metadata.is_file() {
                 return Err(std::io::Error::other("not a regular file"));
             }
-            if metadata.nlink() > 1 {
+            // The file itself must be open to writing by this user, as it had to be when exports
+            // were written in place: a folder that takes new files is not leave to replace a file
+            // in it that the user may not write.
+            let opened = std::fs::OpenOptions::new().write(true).open(path)?.metadata()?;
+            if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) || !opened.is_file() {
+                return Err(std::io::Error::other("not a regular file"));
+            }
+            if opened.nlink() > 1 {
                 return Err(super::super::hard_link_export_error());
             }
-            Ok(Some(Existing { path: path.to_path_buf(), metadata }))
+            Ok(Some(Existing { path: path.to_path_buf(), metadata: opened }))
         }
 
         /// A new, empty file at `temp` that carries what `old` carries besides its bytes, open for
@@ -1295,11 +1344,16 @@ mod replace {
         /// copied onto it. Copying onto a file that exists makes the system copy everything the
         /// old file carries (`fcopyfile` with `COPYFILE_ALL`): mode, extended attributes and
         /// access-control list. A copy to a new name would be a clone, which leaves the
-        /// access-control list behind. Then it is emptied.
+        /// access-control list behind. Then it is emptied. The copy needs room for the old file's
+        /// bytes: where there is none, the caller writes in place, which needs none.
         #[cfg(any(target_os = "macos", target_os = "ios"))]
         fn start(old: &Existing, temp: &Path) -> std::io::Result<Option<File>> {
             drop(std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(temp)?);
-            std::fs::copy(&old.path, temp)?;
+            match std::fs::copy(&old.path, temp) {
+                Ok(_) => {}
+                Err(err) if matches!(err.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => return Ok(None),
+                Err(err) => return Err(err),
+            }
             // Not followed if something replaced the copy with a link in the meantime.
             let file = std::fs::OpenOptions::new().write(true).custom_flags(O_NOFOLLOW).open(temp)?;
             file.set_len(0)?;
@@ -1319,10 +1373,12 @@ mod replace {
         }
 
         /// Give `file` every extended attribute of `from` that it does not already have with the same
-        /// value. False when one can't be read or set. A file system without them has none to carry.
+        /// value, and take from it those `from` does not have: an access-control list handed down by
+        /// the folder's default one would let in someone the old file did not. False when one can't
+        /// be read, set or removed. A file system without them has none to carry.
         #[cfg(any(target_os = "linux", target_os = "android"))]
         fn carry_attributes(from: &Path, file: &File) -> bool {
-            use rustix::fs::{XattrFlags, fgetxattr, fsetxattr, getxattr, listxattr};
+            use rustix::fs::{XattrFlags, fgetxattr, flistxattr, fremovexattr, fsetxattr, getxattr, listxattr};
             use rustix::io::Errno;
             // Read into a buffer that grows until the answer fits. Linux holds a value to 64 KiB.
             fn read(mut call: impl FnMut(&mut [u8]) -> rustix::io::Result<usize>) -> rustix::io::Result<Vec<u8>> {
@@ -1343,10 +1399,18 @@ mod replace {
                 Err(Errno::NOTSUP) => return true,
                 Err(_) => return false,
             };
-            names.split(|b| *b == 0).filter(|name| !name.is_empty()).all(|name| {
+            let named = |list: &[u8], name: &[u8]| list.split(|b| *b == 0).any(|n| n == name);
+            let carried = names.split(|b| *b == 0).filter(|name| !name.is_empty()).all(|name| {
                 let Ok(value) = read(|buf| getxattr(from, name, buf)) else { return false };
                 read(|buf| fgetxattr(file, name, buf)).is_ok_and(|have| have == value) || fsetxattr(file, name, &value, XattrFlags::empty()).is_ok()
-            })
+            });
+            let Ok(mine) = read(|buf| flistxattr(file, buf)) else { return false };
+            // A security label is the system's to give: one the old file lacks is left alone.
+            carried
+                && mine
+                    .split(|b| *b == 0)
+                    .filter(|name| !name.is_empty() && !named(&names, name) && !name.starts_with(b"security."))
+                    .all(|name| fremovexattr(file, name).is_ok())
         }
 
         /// Other Unix systems keep access-control lists where this crate can't read them yet.
@@ -1355,11 +1419,13 @@ mod replace {
             Ok(None)
         }
 
-        /// Put `temp` in the old file's place, unless that file changed while the new one was written.
-        pub(super) fn swap(old: &Existing, temp: &Path) -> std::io::Result<Outcome> {
+        /// Put `temp` in the old file's place, unless that file is seen to have changed while the new
+        /// one was written. The check and the rename are two calls: a file put there between them
+        /// is replaced unseen.
+        pub(super) fn swap(old: &Existing, temp: &Path) -> Result<Outcome, SwapError> {
             let now = std::fs::symlink_metadata(&old.path)?;
             if (now.dev(), now.ino(), now.nlink()) != (old.metadata.dev(), old.metadata.ino(), 1) {
-                return Err(std::io::Error::other("the file changed while it was being exported; nothing was replaced"));
+                return Err(std::io::Error::other("the file changed while it was being exported; nothing was replaced").into());
             }
             std::fs::rename(temp, &old.path)?;
             Ok(Outcome::Replaced)
@@ -1368,26 +1434,20 @@ mod replace {
 
     #[cfg(windows)]
     mod platform {
-        use super::Outcome;
+        use super::{Outcome, SwapError};
         use std::fs::File;
         use std::path::{Path, PathBuf};
         use winsafe::{HFILE, co};
 
         /// The file about to be replaced: its path with links followed, in the form Win32 takes at any
-        /// length.
+        /// length, and which file that was (volume and index).
         pub(super) struct Existing {
             pub(super) path: PathBuf,
+            identity: (u32, u64),
         }
 
-        pub(super) fn existing(path: &Path) -> std::io::Result<Option<Existing>> {
-            match std::fs::metadata(path) {
-                Ok(m) if m.is_file() => {}
-                Ok(_) => return Err(std::io::Error::other("not a regular file")),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-                Err(err) => return Err(err),
-            }
-            let path = std::fs::canonicalize(path)?;
-            let name = path.to_str().filter(|p| !p.contains('\0')).ok_or(std::io::ErrorKind::InvalidInput)?;
+        /// Which file is at `name`, a regular one with no second link.
+        fn identity(name: &str) -> std::io::Result<(u32, u64)> {
             let io_error = |err: co::ERROR| std::io::Error::other(err.to_string());
             // Asks for no access to the bytes, so a file another program has open still answers.
             let (file, _) = HFILE::CreateFile(
@@ -1405,26 +1465,76 @@ mod replace {
             if file.GetFileType().map_err(io_error)? != co::FILE_TYPE::DISK {
                 return Err(std::io::Error::other("not a regular file"));
             }
-            match file.GetFileInformationByHandle().map_err(io_error)?.nNumberOfLinks {
-                1 => Ok(Some(Existing { path })),
+            let info = file.GetFileInformationByHandle().map_err(io_error)?;
+            match info.nNumberOfLinks {
+                1 => Ok((info.dwVolumeSerialNumber, info.nFileIndex())),
                 0 => Err(std::io::ErrorKind::Unsupported.into()),
                 _ => Err(super::super::hard_link_export_error()),
             }
         }
 
-        /// A new, empty file. `ReplaceFile` gives it the old file's access-control list, attributes
-        /// and named streams when it takes the old file's place.
-        pub(super) fn stage(_old: &Existing, temp: &Path) -> std::io::Result<Option<File>> {
-            std::fs::OpenOptions::new().write(true).create_new(true).open(temp).map(Some)
+        pub(super) fn existing(path: &Path) -> std::io::Result<Option<Existing>> {
+            match std::fs::metadata(path) {
+                Ok(m) if m.is_file() => {}
+                Ok(_) => return Err(std::io::Error::other("not a regular file")),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+                Err(err) => return Err(err),
+            }
+            let path = std::fs::canonicalize(path)?;
+            let name = path.to_str().filter(|p| !p.contains('\0')).ok_or(std::io::ErrorKind::InvalidInput)?;
+            let identity = identity(name)?;
+            Ok(Some(Existing { path, identity }))
         }
 
+        /// A new, empty file, shared with nobody while it is open: until `ReplaceFile` gives it the
+        /// old file's access-control list (with its attributes and named streams) it has the one
+        /// its folder hands down, which may let in someone the old file does not.
+        pub(super) fn stage(_old: &Existing, temp: &Path) -> std::io::Result<Option<File>> {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            std::fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(temp).map(Some)
+        }
+
+        /// Put `temp` in the old file's place, unless that file is seen to have changed while the new
+        /// one was written (the check and `ReplaceFile` are two calls: a file put there between
+        /// them is replaced unseen).
+        ///
         /// `ReplaceFile` refuses while another program holds the old file open without sharing its
-        /// deletion; both files are then as they were, and the caller writes in place.
-        pub(super) fn swap(old: &Existing, temp: &Path) -> std::io::Result<Outcome> {
+        /// deletion; both files are then as they were, and the caller writes in place. It can also
+        /// fail after it removed the old file (`ERROR_UNABLE_TO_MOVE_REPLACEMENT`), so what is
+        /// done after a failure goes by what is there, not by the error.
+        pub(super) fn swap(old: &Existing, temp: &Path) -> Result<Outcome, SwapError> {
             let (Some(replaced), Some(replacement)) = (old.path.to_str(), temp.to_str()) else { return Ok(Outcome::InPlace) };
-            match winsafe::ReplaceFile(replaced, replacement, None, co::REPLACEFILE::WRITE_THROUGH) {
-                Ok(()) => Ok(Outcome::Replaced),
-                Err(_) => Ok(Outcome::InPlace),
+            let changed = || std::io::Error::other("the file changed while it was being exported; nothing was replaced");
+            if identity(replaced)? != old.identity {
+                return Err(changed().into());
+            }
+            if winsafe::ReplaceFile(replaced, replacement, None, co::REPLACEFILE::WRITE_THROUGH).is_ok() {
+                return Ok(Outcome::Replaced);
+            }
+            match identity(replaced) {
+                Ok(now) if now == old.identity => Ok(Outcome::InPlace),
+                Ok(_) => Err(changed().into()),
+                Err(_) if !matches!(std::fs::symlink_metadata(&old.path), Err(err) if err.kind() == std::io::ErrorKind::NotFound) => {
+                    Err(std::io::Error::other("the file could not be checked after its replacement failed; nothing more was done").into())
+                }
+                // The old file is gone and the new one still has its temporary name: give it the
+                // old one's. It keeps the access-control list its folder handed down.
+                Err(_) => match std::fs::rename(temp, &old.path) {
+                    Ok(()) => {
+                        log::warn!("{}: replaced, but its access-control list, attributes and streams could not be carried over", old.path.display());
+                        Ok(Outcome::Replaced)
+                    }
+                    Err(err) => Err(SwapError {
+                        error: std::io::Error::new(
+                            err.kind(),
+                            format!(
+                                "the old file was removed and the new one could not be given its name ({err}); the export is at {}",
+                                temp.display()
+                            ),
+                        ),
+                        keep: true,
+                    }),
+                },
             }
         }
     }
@@ -1447,7 +1557,7 @@ mod replace {
             Ok(None)
         }
 
-        pub(super) fn swap(_old: &Existing, _temp: &Path) -> std::io::Result<Outcome> {
+        pub(super) fn swap(_old: &Existing, _temp: &Path) -> Result<Outcome, super::SwapError> {
             Ok(Outcome::InPlace)
         }
     }
@@ -1922,8 +2032,8 @@ mod export_replacement_tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
     /// #2144: the write fails part-way (a full disk): the old file is whole and nothing is left
-    /// beside it.
-    #[cfg(any(unix, windows))]
+    /// beside it. Only where exports are staged: elsewhere the writer is never called.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", windows))]
     #[test]
     fn a_failed_export_leaves_the_old_file_as_it_was() {
         use std::io::Write as _;
@@ -1942,6 +2052,62 @@ mod export_replacement_tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// A file its owner may not write (mode 0460: the group may) is not replaced by that owner
+    /// just because the folder takes new files: the export is refused, as it was when exports
+    /// were written in place.
+    #[cfg(unix)]
+    #[test]
+    fn export_refuses_a_file_the_user_may_not_write_though_its_folder_takes_new_files() {
+        let dir = scratch("not-writable");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"old contents").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o460)).unwrap();
+        // Root may write it whatever its mode: there is nothing to refuse.
+        if std::fs::OpenOptions::new().write(true).open(&path).is_ok() {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        let result = write_file(path.to_str().unwrap(), b"new");
+        assert!(result.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old contents");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    /// Linux: a folder's default access-control list is handed down to the temporary file. The
+    /// old file has none, so the file that takes its place has none either. Skipped where the
+    /// scratch folder's file system keeps no access-control lists.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn export_replacement_does_not_take_on_the_folders_default_access_control_list() {
+        use rustix::fs::{XattrFlags, getxattr, setxattr};
+        let dir = scratch("default-acl");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"long old contents").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o660)).unwrap();
+        // Version 2, then (tag, permissions, id): the owner, user 65534 (read and write), the
+        // owning group, the mask and everyone else.
+        let mut acl = 2u32.to_le_bytes().to_vec();
+        for (tag, perm, id) in [(1u16, 7u16, u32::MAX), (2, 6, 65_534), (4, 7, u32::MAX), (0x10, 7, u32::MAX), (0x20, 0, u32::MAX)] {
+            acl.extend_from_slice(&tag.to_le_bytes());
+            acl.extend_from_slice(&perm.to_le_bytes());
+            acl.extend_from_slice(&id.to_le_bytes());
+        }
+        if setxattr(&dir, "system.posix_acl_default", &acl, XattrFlags::empty()).is_err() {
+            let _ = std::fs::remove_dir_all(dir);
+            return;
+        }
+        // The folder does hand it down: a new file gets an access-control list.
+        let probe = dir.join("probe");
+        std::fs::write(&probe, b"").unwrap();
+        let mut buf = [0u8; 256];
+        assert!(getxattr(&probe, "system.posix_acl_access", &mut buf[..]).is_ok(), "the folder's default list reaches new files");
+        std::fs::remove_file(&probe).unwrap();
+        write_file(path.to_str().unwrap(), b"new").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert!(getxattr(&path, "system.posix_acl_access", &mut buf[..]).is_err(), "the old file had no list, and neither has the new one");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o660);
+        let _ = std::fs::remove_dir_all(dir);
     }
     /// The file that takes the old one's place has its owner, group and mode.
     #[cfg(unix)]
