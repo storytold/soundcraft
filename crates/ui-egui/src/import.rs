@@ -197,8 +197,17 @@ fn linking(params: &Value) -> bool {
 
 /// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
 fn run_now(app: &mut SoundApp, params: Value) -> bool {
+    let switch = params["wave_editor_epoch"].as_u64() == Some(app.doc_epoch) && app.wave_editor.is_some();
     match app.run("file.import_audio", params) {
-        Ok(_) => true,
+        Ok(v) => {
+            if switch
+                && let Some(id) = v["imported"][0]["clip"].as_u64()
+                && let Err(msg) = crate::wave_editor::open(app, &serde_json::json!({"clip":id}))
+            {
+                app.ui.status = msg;
+            }
+            true
+        }
         Err(e) => {
             app.ui.status = e;
             false

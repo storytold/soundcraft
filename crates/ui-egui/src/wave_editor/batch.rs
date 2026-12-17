@@ -6,7 +6,7 @@ pub(super) struct Batch {
     dir: String,
     target: f32,
     rack: bool,
-    pending: VecDeque<Value>,
+    pending: VecDeque<(Value, Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>)>,
     rows: Vec<String>,
     revision: u64,
 }
@@ -45,10 +45,10 @@ impl Editor {
                         if write {
                             p["dir"] = json!(batch.dir);
                         }
-                        if batch.rack {
+                        if batch.rack && !self.studio.rack.slots.is_empty() {
                             p["rack"] = json!(self.studio.rack.slots);
                         }
-                        batch.pending.push_back(p);
+                        batch.pending.push_back((p, soundcraft_engine::file_access::current()));
                     }
                 }
             }
@@ -60,9 +60,9 @@ impl Editor {
             }
         }
         if ui.is_enabled()
-            && let Some(p) = batch.pending.pop_front()
+            && let Some((p, roots)) = batch.pending.pop_front()
         {
-            let row = match app.run("file.wave_batch", p) {
+            let row = match soundcraft_engine::file_access::confine(roots.as_ref(), || app.run("file.wave_batch", p)) {
                 Ok(result) => {
                     let r = &result["items"][0];
                     if let Some(err) = r["error"].as_str() {

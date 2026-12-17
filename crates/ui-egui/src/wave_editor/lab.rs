@@ -42,6 +42,12 @@ pub(super) fn check(ui: &mut Ui, p: &mut Value, key: &str, label: &str, default:
     ui.checkbox(&mut v, text(label));
     p[key] = json!(v);
 }
+
+impl Lab {
+    pub(super) fn running(&self) -> bool {
+        self.job.is_some()
+    }
+}
 impl Editor {
     pub(super) fn studio_voice(&mut self, ui: &mut Ui, app: &mut SoundApp) {
         let p = &mut self.studio.lab.config["studio_voice"];
@@ -56,7 +62,9 @@ impl Editor {
     pub(super) fn process_buttons(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str) {
         ui.horizontal_wrapped(|ui| {
             if ui.button(text("Original")).clicked() {
-                self.listen(app, &self.params(tool), "before");
+                let mut original = self.params(tool);
+                original["channel"] = json!("both");
+                self.listen(app, &original, "before");
             }
             if ui.button(text("Preview")).clicked() {
                 self.launch(ui, app, tool, Action::Preview);
@@ -67,6 +75,10 @@ impl Editor {
         });
     }
     pub(super) fn launch(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str, action: Action) {
+        if soundcraft_engine::file_access::current().is_some() {
+            self.message = text("Start offline processing locally").to_string();
+            return;
+        }
         if self.studio.lab.job.is_some() {
             return;
         }
