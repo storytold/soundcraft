@@ -647,6 +647,18 @@ fn relative_locators_of_an_aaf_on_a_mapped_drive_are_found() {
     assert_eq!(plan["sources"].as_array().unwrap().len(), 2, "{warnings:?}");
 }
 
+/// A locator whose name Windows can't hold (a Mac's `Take 1?.wav`) is missing media under roots,
+/// as is any other name that isn't in the media folder, and the rest of the composition previews.
+#[test]
+fn a_locator_with_a_name_windows_cant_hold_is_missing() {
+    let f = AafFolder::new();
+    let roots = file_access::AutomationRoots::new(&[&f.dir], &[]).unwrap();
+    let preview = file_access::confine(roots.as_ref(), || with_locator(&f, "abcdefghijklmnop/Take%201%3F.wav")).unwrap();
+    let warnings: Vec<_> = preview["plan"]["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("Missing media") && w.contains("Take 1?.wav")), "{warnings:?}");
+    assert_eq!(preview["plan"]["sources"].as_array().unwrap().len(), 1, "{warnings:?}");
+}
+
 /// A WAV in the media folder that is a link leading nowhere is missing media under roots, as it
 /// is without them, and the rest of the composition still previews.
 #[cfg(unix)]

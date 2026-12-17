@@ -296,9 +296,13 @@ pub fn refuse_network_and_device(path: &Path) -> Result<(), String> {
 }
 
 /// Whether a single file `name` can name no file on this system: on Windows a device name
-/// (`CON.wav`) or a name ending in a period or space, which Win32 trims. Never elsewhere.
+/// (`CON.wav`), a name ending in a period or space, which Win32 trims, or a name holding a
+/// character Windows file names can't (`< > : " / \ | ? *` or a control character), such as a
+/// Mac's `Take 1?.wav`. Never elsewhere, where those are ordinary names.
 pub fn names_no_file(name: &std::ffi::OsStr) -> bool {
-    cfg!(windows) && (is_device_name(&name.to_string_lossy()) || has_trimmed_name(Path::new(name)))
+    let text = name.to_string_lossy();
+    let unheld = |c: char| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+    cfg!(windows) && (is_device_name(&text) || has_trimmed_name(Path::new(name)) || text.chars().any(unheld))
 }
 
 /// Whether `error`, from [`check_read`] or [`check_write`], says the path couldn't be looked up
