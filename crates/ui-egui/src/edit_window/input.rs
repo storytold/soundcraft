@@ -360,6 +360,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
     let (track, lane, s) = (c.inp.track, c.inp.lane, c.inp.s);
     let (point_hit, curve_handle, hit) = (&c.hits.point_hit, c.hits.curve_handle, &c.hits.hit);
     let (mods, p, at, eff, selector_press) = (c.mods, c.p, c.at, c.eff, c.selector_press);
+    let c_gain_free = c.gain.is_none();
     let command_view = if c.command_point { shown_automation(track) } else { None };
     let auto_view = command_view.as_ref().or(c.inp.auto_view.as_ref());
     // Command-click inserts a point like the Pencil without changing the active tool or its drags.
@@ -379,7 +380,16 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                     let mut ids = if mods.shift { s.edit.selected_clips.iter().map(|x| x.0).collect::<Vec<_>>() } else { Vec::new() };
                     ids.push(c.id.0);
                     let _ = app.run("edit.select", json!({"clips": ids}));
-                    if s.edit.edit_mode == EditMode::Spot {
+                    if s.edit.edit_mode == EditMode::Spot && c.is_audio() && !mods.shift && c_gain_free {
+                        let key = resp.id.with("audio_spot");
+                        if resp.double_clicked() {
+                            ui.ctx().data_mut(|d| d.remove::<(f64, u64)>(key));
+                        } else {
+                            let deadline = ui.input(|s| s.time) + 0.4;
+                            ui.ctx().request_repaint_after(std::time::Duration::from_millis(405));
+                            ui.ctx().data_mut(|d| d.insert_temp(key, (deadline, c.id.0)));
+                        }
+                    } else if s.edit.edit_mode == EditMode::Spot {
                         match Spot::clips(s, vec![c.id], None, 0) {
                             Some(spot) => app.dialogs.set(Dialog::Spot(spot)),
                             None => app.dialogs.open = None,
@@ -430,6 +440,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
         }
     }
     if resp.double_clicked()
+        && c.gain.is_none()
         && curve_handle.is_none()
         && point_hit.is_none()
         && eff != Tool::Pencil
@@ -448,6 +459,22 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
     let resp = lane_menu_and_drops(app, ui, track, lane, tl);
+    let key = resp.id.with("audio_spot");
+    if let Some((deadline, id)) = ui.ctx().data(|d| d.get_temp::<(f64, u64)>(key)) {
+        let now = ui.input(|s| s.time);
+        if now >= deadline {
+            ui.ctx().data_mut(|d| d.remove::<(f64, u64)>(key));
+            let session = app.engine.session();
+            if session.edit.edit_mode == EditMode::Spot
+                && session.edit.selected_clips.as_slice() == [soundcraft_model::ClipId(id)]
+                && let Some(spot) = Spot::clips(session, vec![soundcraft_model::ClipId(id)], None, 0)
+            {
+                app.dialogs.set(Dialog::Spot(spot));
+            }
+        } else {
+            ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(deadline - now));
+        }
+    }
     let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let mods = ui.input(|i| i.modifiers);
@@ -508,6 +535,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         place_insertion(app, ui, &s, track.id, at, mods.shift);
     }
     let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };
+    let outside_gain = gain_icon_at(p).is_none();
     let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, selector_press, command_point, gain };
     match gain.filter(|_| resp.drag_started() && gain_drag.is_none()) {
         Some(h) => gain_line::start_drag(app, &gain_lane, h, origin),
@@ -515,7 +543,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     }
     drag_clip_gain(app, ui, &cx, &resp);
     // A click the gain line uses (adding or deleting a breakpoint) does nothing else.
-    if !(resp.clicked() && !gain_blocked && curve_handle.is_none() && gain_line::click(app, &gain_lane, cx.gain, p, mods)) {
+    if outside_gain && !(resp.clicked() && !gain_blocked && curve_handle.is_none() && gain_line::click(app, &gain_lane, cx.gain, p, mods)) {
         lane_click(app, ui, &cx, &resp);
     }
     let add_hint = if command_point { Some("Click to add an automation point") } else { gain_add.then_some("Click to add a clip gain breakpoint") };

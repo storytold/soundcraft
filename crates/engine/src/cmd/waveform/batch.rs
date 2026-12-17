@@ -5,7 +5,10 @@ use soundcraft_dsp::meter::LoudnessMeter;
 fn measure(data: &craft_audio::AudioBuffer) -> (f32, f32) {
     let mut meter = LoudnessMeter::new(data.sample_rate as f32, data.channels.len());
     meter.process(&data.channels, data.channels[0].len());
-    (meter.integrated_lufs(), meter.true_peak_db())
+    let loudness = meter.integrated_lufs();
+    // Drain the 12-tap true-peak FIR without extending the loudness measurement.
+    meter.process(&vec![vec![0.; 12]; data.channels.len()], 12);
+    (loudness, meter.true_peak_db())
 }
 
 fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -> Result<Value> {
@@ -23,7 +26,7 @@ fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -
         *v *= soundcraft_dsp::db_to_gain(gain);
     }
     let (output, tp) = measure(&data);
-    let mut result = json!({"clip":id.0,"name":clip.name,"input_clipped":clipped,"gain_db":gain,"lufs":if valid{Some(output)}else{None},"true_peak_db":tp,"target_met":valid&&(output-target).abs()<0.5,"peak_ok":tp<=-0.99});
+    let mut result = json!({"clip":id.0,"name":clip.name,"input_clipped":clipped,"gain_db":gain,"lufs":if output>=-70.{Some(output)}else{None},"true_peak_db":tp,"target_met":output>=-70.&&(output-target).abs()<0.5,"peak_ok":tp<=-0.99});
     if let Some(dir) = p.get("dir") {
         let path = std::path::Path::new(dir.as_str().filter(|d| !d.trim().is_empty()).ok_or_else(|| bad(EDIT, "Choose a folder"))?).join(format!(
             "{}-{}.wav",
@@ -58,6 +61,12 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waveform_meter_flushes_trailing_peak() {
+        let mut x = vec![0.; 48000];
+        x[47998..].fill(1.);
+        assert!(measure(&craft_audio::AudioBuffer { sample_rate: 48000, channels: vec![x] }).1 > 1.);
+    }
     #[test]
     fn waveform_meter_distinguishes_silence_from_a_tone() {
         let mut b = craft_audio::AudioBuffer { sample_rate: 48000, channels: vec![vec![0.0; 48000]] };

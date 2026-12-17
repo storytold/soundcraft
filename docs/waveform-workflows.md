@@ -1,7 +1,7 @@
 
 ### Monitor spectral selections, compare edits and target individual channels
 
-Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
+Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair in brush mode or with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
 
 ### Edit long clips in sections, switch clips and save waveform selections
 
@@ -17,8 +17,14 @@ In Audio tools > Effect rack add, bypass, reorder or remove up to twelve built-i
 
 ### Level dialogue and duck music from a dialogue clip
 
-Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable target and soft peak control) and duck (dialogue is the ID of an overlapping clip). The detector uses raw samples before mixer processing. Set threshold, release_ms and depth in dB. The result is a rendered edit with undo, not an automation lane. The detector follows level, so loud background sounds can trigger it too.
+Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable target and soft peak control) and duck (dialogue is the ID of an overlapping clip). The detector uses raw samples before mixer processing. Set threshold, target and depth in dB and release_ms in milliseconds. The result is a rendered edit with undo, not an automation lane. The detector follows level, so loud background sounds can trigger it too.
 
 ### Batch process audio clips with quality checks and safe WAV export
 
 Batch and quality checks whole mono/stereo clips up to one page each. Choose clips, target LUFS and optionally the current rack. Check quality does not write files. Export WAV batch creates new files in an existing folder and reports per-clip errors. The queue handles one clip per UI pass and can be stopped between items. file.wave_batch accepts clips, target_lufs (-36 to -8), optional rack and optional dir. Positive gain is limited to 24 dB with a -1 dBTP ceiling. Stats are calculated before encoding. Clips below the loudness gate or too short for a reading report null.
+
+Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit that would split a fade is refused.
+
+Scan positions are offsets from the beginning of the scanned interval.
+
+The release_ms parameter is measured in milliseconds.
