@@ -1408,23 +1408,39 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
         use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
         let (path, relinked_from) = match &self.media_dir {
             // The locator itself is read: one naming another computer or a device (text from the
-            // AAF file) is refused from its text alone, before anything looks it up.
+            // AAF file) is refused from its text alone, before anything looks it up. One that only
+            // reaches another computer through a link, or names another drive inside its path, isn't
+            // looked up either: missing.
             None => {
-                crate::file_access::refuse_network_and_device(locator)
+                let local = local_spelling(locator);
+                crate::file_access::refuse_network_and_device(&local)
                     .map_err(|_| MediaError::Invalid(format!("Locator names a file on another computer or a device: {}", locator.display())))?;
-                crate::file_access::check_read(locator).map_err(MediaError::Invalid)?;
-                (lenient_canonical(locator), None)
+                if !may_look_up(&local) {
+                    return Err(MediaError::Missing(locator.display().to_string()));
+                }
+                crate::file_access::check_read(&local).map_err(MediaError::Invalid)?;
+                (lenient_canonical(&local), None)
             }
-            // Only the locator's file name is used, whatever computer it names.
+            // Only a file name is used, whatever computer the locator names: that of the file the
+            // locator leads to when it is on this computer and may be looked up (a link beside the
+            // AAF to a recording relinks by the recording's name), otherwise the locator's own.
             Some(dir) => {
-                let name =
-                    locator_name_in(locator, dir).ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
+                let local = local_spelling(locator);
+                let target = (may_look_up(&local) && crate::file_access::check_read(&local).is_ok() && std::fs::symlink_metadata(&local).is_ok())
+                    .then(|| lenient_canonical(&local))
+                    .filter(|target| target.is_file());
+                let name = match target.as_deref().and_then(Path::file_name) {
+                    Some(name) => name,
+                    None => locator_name_in(locator, dir)
+                        .ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?,
+                };
                 let chosen = dir.join(name);
                 // A Windows device name such as `CON.wav`, a name the system can't look up or a link
                 // that leads nowhere names no file in the folder: missing, like any other. Any other
                 // refusal by the roots keeps its reason. Both come before links are followed below;
-                // `dir` is a real path (on a mapped drive, the share).
-                if crate::file_access::names_no_file(name) {
+                // `dir` is a real path (on a mapped drive, the share). So does a file there that is a
+                // link to another computer: it isn't looked up.
+                if crate::file_access::names_no_file(name) || !may_look_up_in(&chosen, &[dir.as_path()]) {
                     return Err(MediaError::Missing(chosen.display().to_string()));
                 }
                 if let Err(why) = crate::file_access::check_read_canonical(&chosen) {
@@ -1456,11 +1472,14 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
 /// The last name in an AAF locator, split at both `/` and `\` on every platform: an AAF written on
 /// Windows names `\\server\share\take.wav`, a relative `Audio\take.wav` or `file:///C:/me/take.wav`
 /// (read as `/C:/me/take.wav`), and the backslashed ones are one name with no separator elsewhere.
-/// `None` for a locator ending in no name.
+/// `None` for a locator ending in no name, `.` or `..`. The name is taken as written, not read as
+/// a path: on Windows `A:take.wav` would read as `take.wav` on drive `A:`, and is a name no file
+/// there has ([`crate::file_access::names_no_file`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
-    let last = locator.to_str().map_or(locator, |text| Path::new(text.rsplit(['/', '\\']).next().unwrap_or(text)));
-    last.file_name()
+    let Some(text) = locator.to_str() else { return locator.file_name() };
+    let last = text.rsplit(['/', '\\']).next().unwrap_or(text);
+    (!matches!(last, "" | "." | "..")).then(|| OsStr::new(last))
 }
 
 /// The name an AAF `locator` gives its file in the folder `dir`. Off Windows a backslash is an
@@ -1470,34 +1489,67 @@ fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
 /// caller checks the chosen file with the roots as before.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn locator_name_in<'a>(locator: &'a Path, dir: &Path) -> Option<&'a std::ffi::OsStr> {
-    let split = locator_file_name(locator);
-    match locator.file_name() {
-        Some(own) if !cfg!(windows) && Some(own) != split && std::fs::symlink_metadata(dir.join(own)).is_ok() => Some(own),
-        _ => split,
-    }
+    let split = locator_file_name(locator)?;
+    // The name after the last `/` as written: a locator ending in `.` or `..` names no file, as
+    // `split` says, even where reading it as a path would drop the `.`.
+    let Some(text) = locator.to_str() else { return Some(split) };
+    let own = OsStr::new(text.rsplit('/').next().unwrap_or(text));
+    if !cfg!(windows) && own != split && std::fs::symlink_metadata(dir.join(own)).is_ok() { Some(own) } else { Some(split) }
+}
+
+/// Whether a component of `path` after its first holds a drive, share or root of its own, such
+/// as `D:remote` on Windows in `C:\missing\D:remote\take.wav`: joining it onto the components
+/// before would replace them, so the path would be read as one on another drive. Never elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_inner_prefix(path: &Path) -> bool {
+    use std::path::Component;
+    path.components().skip(1).any(|c| matches!(c, Component::Normal(n) if !matches!(Path::new(n).components().next(), Some(Component::Normal(_)))))
 }
 
 /// Whether an AAF `locator` names `found`, the file taken from the media folder as `chosen`, so
 /// the import isn't reported as a relink. A locator that is `chosen` or `found` as written is
 /// compared as text (an AAF on a share joins its relative locators onto its `\\?\UNC\` folder).
-/// Otherwise only a locator on this computer's disks that the roots allow is looked up; one
-/// naming another computer, a device or a place outside the roots counts as moved.
+/// Otherwise only a locator on this computer's disks that the roots allow, and none of whose links
+/// leads off them, is looked up; one naming another computer, a device or a place outside the
+/// roots, or reached through a link to one, counts as moved. Its links are judged by their own
+/// text, so deciding this never contacts a share.
 #[cfg(not(target_arch = "wasm32"))]
 fn locator_names(locator: &Path, chosen: &Path, found: &Path) -> bool {
     if locator == chosen || locator == found {
         return true;
     }
-    // On Windows `file:///C:/me/a.wav` gives `/C:/me/a.wav`: the drive path it stands for.
-    let text = locator.to_string_lossy();
-    let drive = text.as_bytes();
-    let locator = if cfg!(windows) && drive.len() > 3 && drive[0] == b'/' && drive[1].is_ascii_alphabetic() && drive[2] == b':' && drive[3] == b'/' {
-        PathBuf::from(&text[1..])
-    } else {
-        locator.to_path_buf()
-    };
-    crate::file_access::refuse_network_and_device(&locator).is_ok()
-        && crate::file_access::check_read(&locator).is_ok()
-        && lenient_canonical(&locator) == found
+    let locator = local_spelling(locator);
+    may_look_up(&locator) && crate::file_access::check_read(&locator).is_ok() && lenient_canonical(&locator) == found
+}
+
+/// `locator` as a path on this computer: on Windows `file:///C:/me/a.wav` gives `/C:/me/a.wav`,
+/// which stands for the drive path `C:/me/a.wav`. Any other locator as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn local_spelling(locator: &Path) -> std::borrow::Cow<'_, Path> {
+    let drive = locator.to_str().filter(|t| {
+        let b = t.as_bytes();
+        cfg!(windows) && b.len() > 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && b[3] == b'/'
+    });
+    drive.map_or(std::borrow::Cow::Borrowed(locator), |text| std::borrow::Cow::Owned(PathBuf::from(&text[1..])))
+}
+
+/// Whether a path taken from a file's contents (in its [`local_spelling`]) may be looked up on
+/// this computer at all: it names no other computer or device as written, no other drive inside
+/// its path ([`has_inner_prefix`]), and none of its links leads off this computer's disks, judged
+/// from each link's own text. Checked before anything follows the path, so a locator never makes
+/// the import contact a share; one that fails is treated as missing or moved, not read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_look_up(path: &Path) -> bool {
+    crate::file_access::refuse_network_and_device(path).is_ok() && !has_inner_prefix(path) && crate::file_access::links_stay_on_disk(path, &[])
+}
+
+/// Whether `file`, a name taken from a file's contents joined onto `folder`, a folder the person
+/// chose (`folders`: its spellings), may be looked up: none of its links leads off this computer's
+/// disks, except to the share or prefix the folder itself stands on. Checked before anything
+/// follows it, like [`may_look_up`]; the folder itself may well be on a share.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_look_up_in(file: &Path, folders: &[&Path]) -> bool {
+    crate::file_access::links_stay_on_disk(file, folders)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1523,14 +1575,184 @@ mod locator_tests {
         assert_eq!(locator_file_name(Path::new("/base/Audio/take.wav")), Some(std::ffi::OsStr::new("take.wav")));
         assert_eq!(locator_file_name(Path::new(r"/base/Audio\take.wav")), Some(std::ffi::OsStr::new("take.wav")));
         assert_eq!(locator_file_name(Path::new(r"/base/Audio\..")), None);
+        // Not a drive prefix: the name as written.
+        assert_eq!(locator_file_name(Path::new("/Audio/A:take.wav")), Some(std::ffi::OsStr::new("A:take.wav")));
+    }
+
+    /// A locator ending in `.` names no file, even where the folder holds the name before it.
+    #[test]
+    fn a_locator_ending_in_a_dot_names_no_file() {
+        let dir = std::env::temp_dir().join(format!("sc-locator-dot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("take.wav"), b"").unwrap();
+        let got = locator_name_in(Path::new("/elsewhere/take.wav/."), &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, None);
+    }
+
+    /// On Windows a path with another drive inside it (`D:remote`) is neither rebuilt onto that
+    /// drive nor looked up: as a locator it is refused, and never names the media-folder file.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_with_a_drive_inside_it_is_not_rebuilt_onto_that_drive() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let inner = Path::new(r"C:\sc-missing-folder\D:remote\take.wav");
+        assert!(has_inner_prefix(inner) && !has_inner_prefix(Path::new(r"C:\sc-missing-folder\remote\take.wav")));
+        assert_eq!(lenient_canonical(inner), inner);
+        let found = Path::new(r"D:\remote\take.wav");
+        assert!(!locator_names(Path::new("/C:/sc-missing-folder/D:remote/take.wav"), found, found));
+        let got = LocalMedia { media_dir: None }.resolve(Path::new("/C:/sc-missing-folder/D:remote/take.wav"));
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+    }
+
+    /// On Windows a `file:///C:/…` locator, read as `/C:/…`, names the local file on drive `C:`
+    /// and is read from there.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_url_locator_with_a_drive_reads_its_local_file() {
+        use soundcraft_interchange::aaf::MediaResolver;
+        let dir = std::env::temp_dir().join(format!("sc-locator-drive-url-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = std::fs::canonicalize(&dir).unwrap().join("take.wav");
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        std::fs::write(&wav, craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()).unwrap();
+        let plain = wav.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/");
+        let got = LocalMedia { media_dir: None }.resolve(Path::new(&format!("/{plain}")));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.map(|m| m.frames).ok(), Some(480));
+    }
+
+    /// On Windows a locator reached through a folder link to another computer is missing when read
+    /// directly, decided from the link's text: the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_through_a_link_to_a_share_is_not_read() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let dir = std::env::temp_dir().join(format!("sc-locator-share-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("remote");
+        if let Err(e) = std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s\media", &link) {
+            eprintln!("skipped: cannot make a folder link: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let started = std::time::Instant::now();
+        let got = LocalMedia { media_dir: None }.resolve(&link.join("a.wav"));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
+    }
+
+    /// A locator that is a link on this computer to a recording relinks by the recording's name, as
+    /// on main: the media folder's file of that name is read, not one named as the link is.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_locator_that_links_to_a_recording_relinks_by_its_name() {
+        use soundcraft_interchange::aaf::MediaResolver;
+        let base = std::env::temp_dir().join(format!("sc-locator-alias-{}", std::process::id()));
+        let media = base.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let wav = |frames: usize| {
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; frames]] };
+            craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()
+        };
+        std::fs::write(media.join("real.wav"), wav(480)).unwrap();
+        let alias = base.join("alias.wav");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(media.join("real.wav"), &alias);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(media.join("real.wav"), &alias);
+        if let Err(e) = linked {
+            eprintln!("skipped: cannot make a file link: {e}");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let real = std::fs::canonicalize(media.join("real.wav")).unwrap();
+        let mut resolver = LocalMedia { media_dir: Some(std::fs::canonicalize(&media).unwrap()) };
+        let only = resolver.resolve(&alias).map(|m| (m.path, m.frames));
+        // An unrelated file named as the link is in the folder too.
+        std::fs::write(media.join("alias.wav"), wav(96)).unwrap();
+        let both = resolver.resolve(&alias).map(|m| (m.path, m.frames));
+        let _ = std::fs::remove_file(&alias);
+        let _ = std::fs::remove_dir_all(&base);
+        for got in [only, both] {
+            assert_eq!(got.ok(), Some((real.display().to_string(), 480)));
+        }
+    }
+
+    /// On Windows a WAV in the media folder that is a link to another computer is missing media,
+    /// decided from the link's text: the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_media_folder_file_linking_to_a_share_is_missing() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let dir = std::env::temp_dir().join(format!("sc-media-file-share-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_file(r"\\203.0.113.5\s\take.wav", dir.join("take.wav")) {
+            eprintln!("skipped: cannot make a file link: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut media = LocalMedia { media_dir: Some(std::fs::canonicalize(&dir).unwrap()) };
+        let started = std::time::Instant::now();
+        let got = media.resolve(Path::new("/elsewhere/take.wav"));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_file(dir.join("take.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
+    }
+
+    /// On Windows a locator whose name holds a colon is missing media, even when the media folder
+    /// holds a file named as the part after the colon.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_name_with_a_colon_is_missing_on_windows() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let dir = std::env::temp_dir().join(format!("sc-locator-colon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("take.wav"), b"").unwrap();
+        let mut media = LocalMedia { media_dir: Some(std::fs::canonicalize(&dir).unwrap()) };
+        let got = media.resolve(Path::new("/Audio/A:take.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+    }
+
+    /// A locator reached through a folder link to another computer counts as moved, decided from
+    /// the link's own text: the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_through_a_link_to_a_share_is_a_relink() {
+        let dir = std::env::temp_dir().join(format!("sc-locator-share-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("remote");
+        if let Err(e) = std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s\media", &link) {
+            eprintln!("skipped: cannot make a folder link: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let found = dir.join("a.wav");
+        let started = std::time::Instant::now();
+        let names = locator_names(&link.join("a.wav"), &found, &found);
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!names);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "looked up the share: {:?}", started.elapsed());
     }
 }
 
 /// `realpath` without requiring the path to exist: the longest existing prefix is canonical
 /// (symlinks resolved) and the remaining components are appended after lexical `.`/`..` handling.
+/// A path with another drive inside it ([`has_inner_prefix`]) is given back as it is, with nothing
+/// looked up: rebuilt, it would name that drive.
 #[cfg(not(target_arch = "wasm32"))]
 fn lenient_canonical(path: &Path) -> PathBuf {
     use std::path::Component;
+    if has_inner_prefix(path) {
+        return path.to_path_buf();
+    }
     let mut lexical = PathBuf::new();
     for c in path.components() {
         match c {
