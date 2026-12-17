@@ -38,7 +38,7 @@ fn scaled(i: usize, len: usize, steps: usize) -> usize {
 fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
     let (_, clip) = app.engine.session().find_clip(id)?;
     let ClipContent::Audio { source, offset } = clip.content else { return None };
-    Some((source, offset, clip.length))
+    (clip.stretch == 1.0).then_some((source, offset, clip.length))
 }
 
 pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
@@ -84,6 +84,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
+    let before = (ed.selection.clone(), ed.band, ed.message.clone());
     let mut visible = true;
     egui::Window::new(text("Waveform Editor"))
         .id(egui::Id::unique("waveform_editor"))
@@ -93,6 +94,17 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(true)
         .show(ctx, |ui| ed.draw(ui, app));
     if visible {
+        if before.2 != ed.message && !ed.message.is_empty() {
+            app.ui.announcement = ed.message.clone();
+            app.ui.announcements += 1;
+        } else if before.0 != ed.selection || before.1 != ed.band {
+            let mut msg = crate::localized_format!("Waveform and spectrogram, samples {} to {}", ed.selection.start, ed.selection.end);
+            if let Some((lo, hi)) = ed.band {
+                msg.push_str(&format!(", {lo:.0} - {hi:.0} Hz"));
+            }
+            app.ui.announcement = msg;
+            app.ui.announcements += 1;
+        }
         app.wave_editor = Some(ed);
     }
 }
@@ -354,6 +366,9 @@ impl Editor {
     fn plot(&mut self, ui: &mut Ui, rate: f32, position: i64, height: f32, scripted_drag: bool) {
         let t = Tokens::current();
         let (rect, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+        if res.drag_started() || res.clicked() {
+            res.request_focus();
+        }
         res.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::Role::Canvas,
