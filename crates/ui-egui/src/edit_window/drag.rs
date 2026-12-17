@@ -85,12 +85,8 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             let row_of = |t: TrackId| rows.iter().position(|(i, _)| *i == t.0);
             if let (Some(a), Some(b)) = (row_of(*track), to_track.and_then(row_of)) {
                 let spanned = a.min(b)..=a.max(b);
-                *tracks = rows
-                    .iter()
-                    .enumerate()
-                    .filter(|(k, (i, _))| spanned.contains(k) || kept.contains(&TrackId(*i)))
-                    .map(|(_, (i, _))| TrackId(*i))
-                    .collect();
+                // Session order, as edit.select stores it; a kept track without a row (hidden) stays selected.
+                *tracks = s.tracks.iter().map(|t| t.id).filter(|t| kept.contains(t) || row_of(*t).is_some_and(|k| spanned.contains(&k))).collect();
             }
         }
         Some(Gesture::MoveClips(drag)) => {
