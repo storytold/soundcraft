@@ -140,6 +140,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 crate::sampler_window::sample_strip(app, ui, tid, &ins);
                 ui.add_space(4.0);
             }
+            if !instrument && ins.plugin == super::impulse_window::REVERB {
+                super::impulse_window::impulse_strip(app, ui, tid, slot, &ins);
+                ui.add_space(4.0);
+            }
             if info.id == "eq_7band" || info.id == "eq_1band" {
                 eq_curve(ui, info.id, &ins);
             }
@@ -220,11 +224,12 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         });
         // Focus moved only if the window's body was drawn; otherwise the next frame tries again.
         let body_drawn = shown.as_ref().is_some_and(|w| w.inner.is_some());
-        if let Some(w) = shown
-            && instrument
-            && ins.plugin == crate::sampler_window::SAMPLER
-        {
-            crate::sampler_window::drop_target(app, ctx, w.response.rect, tid);
+        if let Some(w) = shown {
+            if instrument && ins.plugin == crate::sampler_window::SAMPLER {
+                crate::sampler_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid);
+            } else if !instrument && ins.plugin == super::impulse_window::REVERB {
+                super::impulse_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid, slot);
+            }
         }
         if focus_into && body_drawn {
             app.ui.plugin_window_focus.into = None;

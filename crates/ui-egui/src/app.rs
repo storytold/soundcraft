@@ -99,6 +99,9 @@ impl SoundApp {
             pointer_down: false,
             wants_keyboard: false,
             sample_drop_targets: Vec::new(),
+            impulse_drop_targets: Vec::new(),
+            sample_drop_fronts: Vec::new(),
+            impulse_drop_fronts: Vec::new(),
             pending_drops: Vec::new(),
             host_drops: Vec::new(),
             sample_reads: Vec::new(),
@@ -408,6 +411,9 @@ impl SoundApp {
         let received_synthetic = self.pass_received_synthetic(&ctx);
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
+        self.impulse_drop_targets.clear();
+        self.sample_drop_fronts.clear();
+        self.impulse_drop_fronts.clear();
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
         }

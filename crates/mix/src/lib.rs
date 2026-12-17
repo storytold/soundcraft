@@ -37,6 +37,11 @@
 //!   creates third-party plugins itself, synchronously, restores their stored state before the
 //!   first `process`, and drops retired instances at the end of `sync`.
 //!
+//! A built-in insert that plays an impulse response (the IR Reverb with a response loaded, see
+//! [`made_outside`]) is kept off the audio thread the same way, because working a response out
+//! takes far longer than an audio block: the host makes it with [`create_spec_instance`], which
+//! loads the response, and `sync` adopts it. Offline, `sync` loads the response itself.
+//!
 //! An instance starts from its stored state; the insert's parameter values are then applied on
 //! top before the first block (the session's values are kept in step with the plugin, including
 //! edits made in its own editor, so both agree; the state carries everything else). A host reads
@@ -80,10 +85,13 @@ mod strip;
 mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
-pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
+pub use instances::{
+    INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, create_spec_instance, instance_specs,
+    is_third_party, made_outside,
+};
 pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
 pub use meter::StripMeter;
-use midi::sync_sample;
+use midi::{sync_impulse, sync_sample};
 pub use offline::{
     MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_range, render_track_pre_fader, source_channels,
 };
@@ -392,6 +400,9 @@ impl MixEngine {
                         cx.retire(old);
                     }
                     _ => {}
+                }
+                if let (Some(slot), Some(i)) = (slot.as_mut(), ins) {
+                    sync_impulse(slot, i, s, cx.external);
                 }
             }
             let want = t.instrument.as_ref();

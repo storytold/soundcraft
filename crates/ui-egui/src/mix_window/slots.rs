@@ -33,7 +33,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     if popup.show(|ui| instrument_menu(app, ui, id)).is_some() {
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
     }
-    crate::sampler_window::drop_target(app, ui.ctx(), r, id);
+    crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), r, id);
 }
 
 /// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for
