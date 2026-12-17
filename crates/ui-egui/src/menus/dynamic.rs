@@ -146,25 +146,30 @@ pub(crate) struct MenuScans {
 /// Once per frame: forgets a scan once it stops running (its list cached, or none if it failed,
 /// so the scan entry comes back instead of a retry every refresh), and keeps frames coming while
 /// one runs, so the host's menu sync sees the progress and then the list. Asks the hosts only
-/// while a scan is followed, and copies no plugin list.
+/// while a scan is followed, and copies no plugin list. When one stops, asks for one more frame:
+/// the menu bar syncs on its own interval and may have skipped this one, and an idle window would
+/// otherwise keep the progress row.
 pub(crate) fn follow_scans(app: &mut SoundApp, ctx: &egui::Context) {
     let scans = &mut app.menu_scans;
+    let mut stopped = false;
     if scans.clap && !soundcraft_clap_host::scan_running() {
         scans.clap = false;
+        stopped = true;
     }
     if scans.vst3 && !soundcraft_vst3_host::scan_running() {
         scans.vst3 = false;
+        stopped = true;
     }
-    if scans.clap || scans.vst3 {
+    if scans.clap || scans.vst3 || stopped {
         ctx.request_repaint_after(crate::mix_window::SCAN_REFRESH);
     }
 }
 
 /// The entries a format's submenu shows before its first scan: the scan's progress while one runs
-/// (asking for it then only reports, the scan is already started; `running` checks the host, so
-/// a scan that ended without a list is not started again here), otherwise the entry that starts
-/// it. When the scan would run in this process (`in_process`), a note above that entry says the
-/// window freezes until it ends, as in the in-window menus.
+/// (`progress` only reports; it must not start a scan, so one that ended without a list is not
+/// started again here), otherwise the entry that starts it. When the scan would run in this
+/// process (`in_process`), a note above that entry says the window freezes until it ends, as in
+/// the in-window menus.
 fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>, in_process: bool, label: &str, action: Action) -> Vec<Entry> {
     match running.then(progress).flatten() {
         Some((done, total)) => vec![Entry::disabled(&crate::mix_window::scanning_text(done, total))],
@@ -206,10 +211,7 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
     let clap_scan = before_scan(
         app.menu_scans.clap && soundcraft_clap_host::scan_running(),
-        || match soundcraft_clap_host::scan_in_background() {
-            soundcraft_clap_host::ScanState::Scanning { done, total } => Some((done, total)),
-            soundcraft_clap_host::ScanState::Ready(_) => None,
-        },
+        soundcraft_clap_host::scan_progress,
         soundcraft_clap_host::scans_in_process(),
         text("Scan CLAP"),
         Action::ScanClap,
@@ -219,10 +221,7 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
     let vst3_scan = before_scan(
         app.menu_scans.vst3 && soundcraft_vst3_host::scan_running(),
-        || match soundcraft_vst3_host::scan_in_background() {
-            soundcraft_vst3_host::ScanState::Scanning { done, total } => Some((done, total)),
-            soundcraft_vst3_host::ScanState::Ready(_) => None,
-        },
+        soundcraft_vst3_host::scan_progress,
         soundcraft_vst3_host::scans_in_process(),
         text("Scan VST3"),
         Action::ScanVst3,
@@ -464,12 +463,22 @@ mod tests {
 
     /// A followed scan that is no longer running is forgotten even without a list (a scan that
     /// unwound stores none), so the menu offers the scan again instead of restarting it on every
-    /// refresh.
+    /// refresh. Forgetting it also asks for one more frame: the menu bar syncs on its own
+    /// interval and would otherwise keep the progress row.
     #[test]
     fn a_menu_scan_that_ended_without_a_list_is_no_longer_followed() {
         let mut app = app();
         app.menu_scans = MenuScans { clap: true, vst3: true };
-        follow_scans(&mut app, &egui::Context::default());
+        let ctx = egui::Context::default();
+        // A fresh context already owes a repaint, so `has_requested_repaint` cannot tell ours
+        // apart. The observer sees the request `follow_scans` makes, and only that one.
+        let asked = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = std::sync::Arc::clone(&asked);
+        ctx.set_repaint_observer(move |_| {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        });
+        follow_scans(&mut app, &ctx);
         assert!(!app.menu_scans.clap && !app.menu_scans.vst3, "no scan runs here, so neither is followed");
+        assert!(asked.load(std::sync::atomic::Ordering::Relaxed), "the menu bar gets another frame to drop the progress row");
     }
 }

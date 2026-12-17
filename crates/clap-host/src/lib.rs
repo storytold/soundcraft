@@ -112,6 +112,9 @@ mod api {
     pub fn scans_in_process() -> bool {
         !crate::isolated::enabled()
     }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        registry::scan_progress()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
@@ -150,6 +153,9 @@ mod api {
     }
     pub fn scans_in_process() -> bool {
         false
+    }
+    pub fn scan_progress() -> Option<(usize, usize)> {
+        None
     }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
@@ -208,6 +214,12 @@ pub fn scan_running() -> bool {
 /// loaded. A UI should say so before it starts one, because its window stops drawing meanwhile.
 pub fn scans_in_process() -> bool {
     api::scans_in_process()
+}
+
+/// How far a scan that is already running got, as `(done, total)`. `None` when none is running.
+/// Unlike [`scan_in_background`], this never starts a scan.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    api::scan_progress()
 }
 
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many

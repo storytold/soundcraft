@@ -221,6 +221,13 @@ pub fn scan_running() -> bool {
     r.scanning || r.background
 }
 
+/// How far a scan that is already running got. `None` when none is running, including after one
+/// ended without a list. Never starts a scan: a menu refresh can read this and stay idle.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    let r = lock();
+    (r.scanning || r.background).then(crate::isolated::progress)
+}
+
 /// Clears the background-scan flag when the background scan ends, also if it unwinds.
 struct BackgroundDone;
 
@@ -353,4 +360,44 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
     }
     // Instantiate once to learn the parameters (CLAP exposes them only on an instance).
     instantiate_raw(id).ok().map(|(_, info)| info)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Clears a `background` flag this test set, including when an assertion fails.
+    struct BackgroundGuard;
+    impl Drop for BackgroundGuard {
+        fn drop(&mut self) {
+            lock().background = false;
+        }
+    }
+
+    #[test]
+    fn reading_progress_does_not_start_a_scan_and_reports_one_already_queued() {
+        {
+            let r = lock();
+            if r.scanning || r.background {
+                return;
+            }
+            let had_list = r.scanned.is_some();
+            drop(r);
+            assert!(scan_progress().is_none(), "an idle registry has no progress");
+            let r = lock();
+            assert!(!r.scanning && !r.background);
+            assert_eq!(r.scanned.is_some(), had_list, "reading progress does not scan");
+        }
+        {
+            let mut r = lock();
+            if r.scanning || r.background {
+                return;
+            }
+            r.background = true;
+        }
+        let _guard = BackgroundGuard;
+        crate::isolated::start_progress(3);
+        crate::isolated::step_progress();
+        assert_eq!(scan_progress(), Some((1, 3)));
+    }
 }
