@@ -42,6 +42,7 @@ mod midi_panel;
 mod midi_quantize;
 mod midi_tools;
 mod midi_view_switch;
+mod mix_color_bands;
 mod mix_comments;
 mod mix_folders;
 mod mix_narrow_headers;
