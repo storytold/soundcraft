@@ -79,10 +79,22 @@ settings elsewhere, such as a portable app (`portable.txt` beside it, settings i
 `SoundCraftData`) or one started with another `SOUNDCRAFT_CONFIG_DIR`. Pass the path the app
 printed, with `--token-file` or `SOUNDCRAFT_CONTROL_TOKEN_FILE`; the CLI's error says so.
 
-Requests on this channel may open and save files anywhere your account can, except, on Windows,
-paths on another computer (`\\server\share\...`) and device paths, which are refused from their
-text before anything opens them (opening a network path connects to that computer). To use a
-network folder, map it to a drive letter.
+#### What the token does, and what it doesn't
+
+The token authenticates the local operator channel: only a program that can read your account's
+files can sign in and drive the app. It doesn't confine that channel or keep its files on this
+computer's own disks:
+
+- **No agent folders.** Unlike the agents channel, a signed-in `--control` client may open and save
+  files anywhere your account can (`agent.folders` says `unrestricted: true`). For confined file
+  access, use the agents channel or `soundcraft-cli mcp` with automation roots ([mcp.md](mcp.md)).
+- **A check of how a path is written, not of where it lives.** On Windows, a path written as a path
+  on another computer (`\\server\share\...`, `\\?\UNC\...`), a device path, or a path through a
+  link whose text leads to one, is refused before anything opens it (opening a network path
+  connects to that computer). A drive letter mapped to a network folder is still allowed, and so is
+  a file the app reaches through one, so requests can still read and write on another computer that
+  way. On macOS, Linux and FreeBSD paths aren't checked at all: a network mount is an ordinary
+  folder there.
 
 ## Methods
 

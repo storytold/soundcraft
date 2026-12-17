@@ -46,7 +46,7 @@ pub struct AutomationRoots {
     write: Vec<Root>,
     /// Folders nothing may be written in, even inside a write root ([`AutomationRoots::denying_writes_in`]).
     no_write: Vec<PathBuf>,
-    /// [`AutomationRoots::local`]: no folders compared, only paths off this computer's disks refused.
+    /// [`AutomationRoots::local`]: no folders compared, only paths written as network or device paths refused.
     local: bool,
 }
 
@@ -133,13 +133,14 @@ impl AutomationRoots {
     /// Every path on this computer, read and written alike; on Windows a network, device or
     /// non-disk verbatim path, or a link whose text leads to one, is refused before anything looks
     /// it up (looking it up would contact that host). What a request on the person's own control channel (`--control`)
-    /// runs under: unconfined, but never reaching out to another computer.
+    /// runs under: unconfined. It judges how a path is written, not where the file lives: a drive letter mapped to a
+    /// network folder still reaches that folder.
     pub fn local() -> Arc<Self> {
         Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new(), local: true })
     }
 
     /// Whether these are [`AutomationRoots::local`]: no agent folders, only the person's own
-    /// channel's refusal of other computers.
+    /// channel's refusal of network and device paths by their text.
     pub fn is_local(&self) -> bool {
         self.local
     }
