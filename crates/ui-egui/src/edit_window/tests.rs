@@ -2156,6 +2156,40 @@ fn name_pill_is_as_wide_as_its_text_and_cut_cleanly_on_short_clips() {
     assert_eq!(name_pill_width(100.0, -40.0), Some(2.0 * PILL_PAD));
 }
 
+/// The gain pill, the time label and the FX pill share a clip's bottom row: on a clip with room
+/// for the gain and FX pills but not the whole time label too, the label is cut short before the
+/// FX pill instead of running under it.
+#[test]
+fn the_time_label_is_cut_before_the_fx_pill_beside_the_gain_pill() {
+    use super::clips::bottom_row;
+    let lane = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 80.0));
+    let clip = |w: f32| Rect::from_min_max(pos2(100.0, 1.0), pos2(100.0 + w, 79.0));
+    let gain = Rect::from_min_max(pos2(102.0, 66.0), pos2(152.0, 78.0));
+    let fx = vec2(18.0, 13.0);
+    // About as wide as a timecode label in 9 pt.
+    let time_w = 60.0;
+
+    let row = bottom_row(clip(110.0), lane, Some(gain), Some(fx));
+    let f = row.fx.expect("room for the gain and FX pills");
+    let (x, right) = row.time.expect("room for some of the time label");
+    assert!(x + time_w > f.min.x, "set-up: the whole label would reach the FX pill");
+    assert!(gain.max.x <= f.min.x, "the FX pill keeps off the gain pill");
+    assert!(gain.max.x < x, "the label starts past the gain pill");
+    assert!(right <= f.min.x, "the label is cut before the FX pill ({right} vs {})", f.min.x);
+
+    // With no room left between the two pills, the label is left out.
+    let row = bottom_row(clip(80.0), lane, Some(gain), Some(fx));
+    let f = row.fx.expect("the FX pill still fits");
+    assert!(row.time.is_none_or(|(x, right)| x < right && right <= f.min.x));
+    // Too narrow for the FX pill beside the gain pill: the FX pill goes and the label runs to the clip's end.
+    let row = bottom_row(clip(60.0), lane, Some(gain), Some(fx));
+    assert!(row.fx.is_none());
+    assert!(row.time.is_some_and(|(_, right)| right >= clip(60.0).max.x - 1.0));
+    // No FX on the clip: the label is not cut for one.
+    let wide = bottom_row(clip(110.0), lane, Some(gain), None);
+    assert!(wide.time.is_some_and(|(_, right)| right >= clip(110.0).max.x - 1.0));
+}
+
 #[test]
 fn marks_list_the_rating_and_the_lock() {
     let mut clip = test_clip(1, 0, 100);

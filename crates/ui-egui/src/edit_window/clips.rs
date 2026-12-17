@@ -597,21 +597,21 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     // The gain pill drawn at the clip's bottom-left (see `draw_gain_line`), which the other marks
     // there keep clear of.
     let gain = if dim { None } else { gain_pill(painter, s, tl, lane, clip).map(|(_, _, pill)| pill) };
-    let time_text = clip_time_text(s, clip);
-    if let Some(tt) = time_text
+    // The time label and the FX pill share the bottom row with the gain pill, laid out together.
+    let fx = (s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))))
+        .then(|| painter.layout_no_wrap("FX".to_owned(), bold(9.0), FX_MARK).size() + vec2(2.0 * PILL_PAD, 2.0));
+    let row = bottom_row(r, lane, gain, fx);
+    if let Some(tt) = clip_time_text(s, clip)
         && r.height() > 30.0
+        && let Some((x, right)) = row.time
     {
-        // Past the gain pill when it shows, which sits at the same corner.
-        let x = gain.map_or(r.min.x.max(lane.min.x) + 4.0, |p| p.max.x + 4.0);
-        painter.with_clip_rect(r.intersect(lane)).text(pos2(x, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(9.0), ov);
+        let mut clip_r = r.intersect(lane);
+        clip_r.max.x = clip_r.max.x.min(right);
+        painter.with_clip_rect(clip_r).text(pos2(x, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(9.0), ov);
     }
-    if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
-        // Left out where it would cover the gain pill at the same height, on a narrow clip.
-        let fx_left = r.max.x - 4.0 - (painter.layout_no_wrap("FX".to_owned(), bold(9.0), FX_MARK).size().x + 2.0 * PILL_PAD);
-        if gain.is_none_or(|g| g.max.x + PILL_INSET <= fx_left) {
-            let p = painter.with_clip_rect(painter.clip_rect().intersect(r));
-            text_pill(&p, pos2(r.max.x - 4.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX".to_owned(), bold(9.0), FX_MARK);
-        }
+    if let Some(fx) = row.fx {
+        let p = painter.with_clip_rect(painter.clip_rect().intersect(r));
+        text_pill(&p, fx.right_center(), Align2::RIGHT_CENTER, "FX".to_owned(), bold(9.0), FX_MARK);
     }
     if s.edit.flag("view.clip.overlap_shadows") && on_top != Some(clip.id) {
         // Shade where a later clip covers this one (crossfades and layered edits). Only clips that
@@ -638,6 +638,26 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         // The cut's one line, on top of the waveform so it runs the full height.
         painter.rect_filled(Rect::from_min_size(r.min, vec2(1.0, r.height())), 0.0, CLIP_OUTLINE);
     }
+}
+
+/// The overlays along a clip's bottom, which share one row with the gain pill at its left.
+#[derive(Debug, PartialEq)]
+pub(super) struct BottomRow {
+    /// The time label's left edge and the right edge it is cut at; `None` with no room left for it.
+    pub(super) time: Option<(f32, f32)>,
+    /// The FX pill; `None` when it is not shown or would cover the gain pill on a narrow clip.
+    pub(super) fx: Option<Rect>,
+}
+
+/// Lays out the bottom row of clip `r` in `lane`: the time label goes past the `gain` pill and
+/// is cut short before an FX pill of size `fx` at the right, so no two overlap.
+pub(super) fn bottom_row(r: Rect, lane: Rect, gain: Option<Rect>, fx: Option<egui::Vec2>) -> BottomRow {
+    let fx = fx
+        .map(|size| Align2::RIGHT_CENTER.anchor_size(pos2(r.max.x - 4.0, r.max.y - 7.0), size))
+        .filter(|f| gain.is_none_or(|g| g.max.x + PILL_INSET <= f.min.x));
+    let x = gain.map_or(r.min.x.max(lane.min.x) + 4.0, |p| p.max.x + 4.0);
+    let right = fx.map_or(r.max.x.min(lane.max.x), |f| f.min.x - PILL_INSET);
+    BottomRow { time: (right > x).then_some((x, right)), fx }
 }
 
 /// The clip's start (or original) time label for the overlays, when one is shown.
