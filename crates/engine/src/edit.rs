@@ -728,21 +728,27 @@ fn copy_automation(s: &Session, track: TrackId, range: Range) -> Vec<(AutoParam,
 
 /// Copy clips in Shuffle mode, leaving the originals in place: the copies bound for each track
 /// land together, the earliest on the [`shuffle_slot`] nearest `delta` away (the originals stay,
-/// so they keep their slots), pushing later clips right. With Automation Follows Edit the
-/// automation under each clip is copied with it. Refused, with the reason, where a move would be:
-/// a locked clip or a crossfade leaves no room. Returns the copies' ids.
+/// so they keep their slots), pushing later clips right. A track whose copies would land back on
+/// their own clips gets none, so its originals stay where they are. With Automation Follows Edit
+/// the automation under each clip is copied with it. Refused, with the reason, where a move would
+/// be: a locked clip or a crossfade leaves no room. Returns the copies' ids.
 pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(TrackId, TrackId)]) -> Result<Vec<ClipId>, &'static str> {
     let groups: Vec<(TrackId, Samples, Samples)> =
         shuffle_groups(s, ids, dest).into_iter().map(|(d, first)| (d, first, shuffle_slot(s, d, first.saturating_add(delta), &[]))).collect();
-    let copies: Vec<(TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> =
-        copy_sources(s, ids, dest).into_iter().map(|(t, d, c)| (d, c.clone(), copy_automation(s, t, c.range()))).collect();
+    // Each copy with the track its clip is on and the one it lands on.
+    type Copy = (TrackId, TrackId, Clip, Vec<(AutoParam, AutomationPoint)>);
+    let copies: Vec<Copy> = copy_sources(s, ids, dest).into_iter().map(|(t, d, c)| (t, d, c.clone(), copy_automation(s, t, c.range()))).collect();
     let mut out = Vec::with_capacity(copies.len());
     for (d, first, at) in groups {
-        let block: Vec<&(TrackId, Clip, Vec<(AutoParam, AutomationPoint)>)> = copies.iter().filter(|l| l.0 == d).collect();
-        let len = block.iter().map(|l| l.1.end()).max().unwrap_or(first).saturating_sub(first);
+        let block: Vec<&Copy> = copies.iter().filter(|l| l.1 == d).collect();
+        // Copies landing on their own clips, on their own track, would only push them right.
+        if at == first && block.iter().all(|l| l.0 == d) {
+            continue;
+        }
+        let len = block.iter().map(|l| l.2.end()).max().unwrap_or(first).saturating_sub(first);
         make_room(s, d, at, len)?;
         let mut placed = Vec::with_capacity(block.len());
-        for (_, c, points) in block {
+        for (_, _, c, points) in block {
             let mut c = c.clone();
             c.id = s.new_clip_id();
             c.start = at.saturating_add(c.start.saturating_sub(first));

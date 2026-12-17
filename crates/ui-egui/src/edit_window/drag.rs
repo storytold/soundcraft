@@ -24,6 +24,8 @@ pub struct ClipDrag {
     /// Alt changed in the release frame after the document did, and copying or not would land
     /// the clips somewhere the ghost wasn't drawn: the drop is cancelled.
     stale_turn: bool,
+    /// The timeline position the pointer was last seen at, for a release that reports none.
+    at: Samples,
 }
 
 impl ClipDrag {
@@ -32,7 +34,7 @@ impl ClipDrag {
         let clips = if selected { s.edit.selected_clips.clone() } else { vec![clip] };
         let group_companions = !selected;
         let plan = drag_plan(ctx, s, revision, &clips, group_companions, (from, from), grab_at);
-        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan, plan_rev: revision, copy: false, stale_turn: false }
+        Self { clips, group_companions, grab_at, delta: 0, from, to: from, plan, plan_rev: revision, copy: false, stale_turn: false, at: grab_at }
     }
 }
 
@@ -77,6 +79,7 @@ fn steer_clips(drag: &mut ClipDrag, ctx: &egui::Context, s: &Session, revision: 
     }
     drag.plan = drag_plan(ctx, s, revision, &drag.clips, drag.group_companions, (drag.from, drag.to), drag.grab_at);
     drag.plan_rev = revision;
+    drag.at = at;
     let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
     drag.copy = alt;
     drag.delta = move_delta(&drag.plan, s, drag.from, at - drag.grab_at, flip, alt);
@@ -98,11 +101,12 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
         // drop: where it lands, on which track, and whether it copies. If the document changed
         // since the last frame, the painted plan stands, so the drop commits what was shown or
         // is cancelled, never rebuilt against clips the ghost didn't show. An Alt change then
-        // stands only if copying or not lands the clips where the ghost was drawn.
-        if let (Some(Gesture::MoveClips(drag)), Some(p)) = (&mut app.gesture, p) {
-            let at = sample_at(&s, tl, p.x).max(0);
+        // stands only if copying or not lands the clips where the ghost was drawn. A release with
+        // no pointer position keeps the last one, and still reads Alt.
+        if let Some(Gesture::MoveClips(drag)) = &mut app.gesture {
+            let at = p.map_or(drag.at, |p| sample_at(&s, tl, p.x).max(0));
             if drag.plan_rev == app.engine.revision {
-                steer_clips(drag, ctx, &s, app.engine.revision, track_under(&app.edit_layout.rows, tl, p), at);
+                steer_clips(drag, ctx, &s, app.engine.revision, p.and_then(|p| track_under(&app.edit_layout.rows, tl, p)), at);
             } else {
                 let (alt, flip) = ctx.input(|i| (i.modifiers.alt, i.modifiers.command));
                 if drag.copy != alt {
@@ -446,7 +450,8 @@ pub(super) fn move_lane_preview(app: &SoundApp, s: &Session, track: TrackId, vie
     let mut out = Vec::new();
     for (clip, (_, d, start)) in plan.moving.iter().zip(move_landings(plan, drag.delta, drag.copy)) {
         let (id, from, len) = (clip.id, clip.track, clip.length);
-        if d != track || !Range::new(start, start.saturating_add(len)).overlaps(&view) {
+        // A copy landing on its own clip makes nothing (see `ops::shuffle_copy`), so none is drawn.
+        if d != track || (drag.copy && d == from && start == clip.start) || !Range::new(start, start.saturating_add(len)).overlaps(&view) {
             continue;
         }
         let Some(c) = s.track(from).and_then(|t| t.clips().iter().find(|c| c.id == id)) else { continue };
@@ -499,8 +504,10 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
     // clips, so letting this command run on an invalid plan could move only part of it.
     // Group membership does not matter here: the ghost already showed the resolved IDs.
     let Some(dest) = &plan.dest else {
-        // A track the clips can't land on: say so, as the command would.
-        refuse_drop(app, "The clips can't land there: past the last track, or on a track that can't hold them.");
+        // A track the clips can't land on: say so in the command's own words, so it reads (and
+        // is translated) the same as when the command refuses it.
+        let why = crate::localization::error_text("the clips can't land there: past the last track, or on a track that can't hold them");
+        refuse_drop(app, why);
         return;
     };
     let ids = plan.clips.iter().copied().collect();
@@ -512,7 +519,7 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
         // the drop has to land where the ghost was drawn, or not at all.
         || move_landings(plan, delta, drag.copy) != move_landings(&build_plan(s, &plan.clips, false, (from, to), drag.grab_at), delta, drag.copy)
     {
-        refuse_drop(app, "The drop was cancelled: the clips changed while you dragged them.");
+        refuse_drop(app, crate::localization::text("The drop was cancelled: the clips changed while you dragged them.").to_owned());
         return;
     }
     let spot = Spot::clips(s, grabbed_first(s, &plan.clips, from), (to != from).then_some(to), delta).map(|spot| spot.copying(drag.copy));
@@ -520,8 +527,8 @@ fn drop_clips(app: &mut SoundApp, drag: &ClipDrag) {
 }
 
 /// Ends a clip drop that makes no edit, saying why on the status line and to screen readers.
-fn refuse_drop(app: &mut SoundApp, why: &str) {
-    app.ui.status = crate::localization::text(why).into();
+fn refuse_drop(app: &mut SoundApp, why: String) {
+    app.ui.status = why;
     app.ui.announce_status();
 }
 

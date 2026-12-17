@@ -1479,6 +1479,25 @@ fn a_grid_copy_can_snap_to_its_own_original() {
     assert_eq!(start(&e, copy), end, "the original stays, so its end is still a grid point");
 }
 
+/// Copied together from two tracks in Shuffle, the track whose copy would land back on its own
+/// clip gets none and keeps its clips where they are; the other still gets its copy.
+#[test]
+fn a_shuffle_copy_across_tracks_leaves_a_track_whose_copy_lands_home_alone() {
+    let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
+    let t2 = new_track(&mut e);
+    let s = e.session_mut();
+    let other = [s.new_clip_id(), s.new_clip_id()];
+    s.track_mut(t2).and_then(|t| t.playlist_mut()).unwrap().clips =
+        vec![Clip::audio(other[0], "d", SourceId(8), 0, 0, 1000), Clip::audio(other[1], "e", SourceId(8), 0, 1000, 200)];
+    let (home, away) = (clips(&e, t), clips(&e, t2));
+    // 400 later: the first track's nearest slot is its clip's own start, the second's is 1200.
+    let copies = copied(&mut e, json!({"clips": [ids[0].0, other[1].0], "by": 400, "copy": true}));
+    assert_eq!(clips(&e, t), home, "the track whose copy lands home is left as it was");
+    assert_eq!(copies.len(), 1, "only the other track gets a copy");
+    assert_eq!(start(&e, copies[0]), 1200);
+    assert_eq!(clips(&e, t2).len(), away.len() + 1);
+}
+
 #[test]
 fn a_shuffle_copy_that_snaps_back_to_its_own_slot_makes_nothing() {
     let (mut e, t, ids) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0)]);
