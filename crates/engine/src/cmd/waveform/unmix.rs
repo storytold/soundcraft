@@ -8,7 +8,16 @@ pub(super) fn separate(s: &Session, p: &Value, channels: &mut [Vec<f32>], range:
     for (i, ch) in channels.iter_mut().enumerate() {
         if channel.is_none_or(|c| c == i) {
             let example = if stereo { &source.channels[i..=i] } else { &source.channels[..] };
-            let profile = Profile::learn(example).map_err(|m| bad(EDIT, m))?;
+            let profile = match Profile::learn(example) {
+                Ok(profile) => profile,
+                Err("The reference is silent") if stereo && source.channels[1 - i].iter().any(|x| *x != 0.) => {
+                    if p["operation"] == "extract" {
+                        ch[range.clone()].fill(0.);
+                    }
+                    continue;
+                }
+                Err(m) => return Err(bad(EDIT, m)),
+            };
             profile.extract(&mut ch[range.clone()], p["operation"] == "extract", strength as f32);
         }
     }

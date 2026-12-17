@@ -34,6 +34,20 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
     }
     let prefix = format!("clip_fx.{}.", id.0);
     for piece in &pieces {
+        if s.edit.flag(&format!("clip_fx.bypass.{}", id.0)) {
+            out.edit.set_flag(&format!("clip_fx.bypass.{}", piece.id.0), true);
+        }
+        let value = |part: &str| s.edit.values.get(&format!("elastic.{}.{part}", id.0)).copied();
+        if let (Some(src), Some(off), Some(len)) = (value("src"), value("off"), value("len")) {
+            let map = |x: i64| ((x - c.start) as f64 * len / c.length as f64).round();
+            let start = map(piece.start);
+            let stop = map(piece.end());
+            if stop > start {
+                for (part, val) in [("src", src), ("off", off + start), ("len", stop - start), ("ratio", value("ratio").unwrap_or(1.))] {
+                    out.edit.values.insert(format!("elastic.{}.{part}", piece.id.0), val);
+                }
+            }
+        }
         for (k, v) in &s.edit.values {
             if let Some(name) = k.strip_prefix(&prefix) {
                 out.edit.values.insert(format!("clip_fx.{}.{name}", piece.id.0), *v);
@@ -73,8 +87,12 @@ pub(super) fn interval(s: &Session, p: &Value) -> Result<AudioBuffer> {
         .and_then(|v| v.checked_add(base + a))
         .filter(|v| v.saturating_add(b - a) <= soundcraft_mix::source_frames(audio))
         .ok_or_else(|| bad(EDIT, "Invalid offset"))?;
+    let count = soundcraft_mix::streamed(audio).map_or_else(|| audio.buffer.channels.len(), |st| st.channels());
+    if !(1..=2).contains(&count) {
+        return Err(bad(EDIT, "Expected mono or stereo"));
+    }
     let channels = soundcraft_mix::source_span(audio, at, b - a).map_err(|m| bad(EDIT, m))?;
-    if !(1..=2).contains(&channels.len()) || channels.iter().any(|c| c.len() != b - a || c.iter().any(|x| !x.is_finite())) {
+    if channels.len() != count || channels.iter().any(|c| c.len() != b - a || c.iter().any(|x| !x.is_finite())) {
         return Err(bad(EDIT, "Invalid source audio"));
     }
     Ok(AudioBuffer { sample_rate: s.sample_rate.hz(), channels })
