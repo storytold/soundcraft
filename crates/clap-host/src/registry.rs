@@ -239,22 +239,28 @@ fn read_in_process(bundles: &[PathBuf]) -> Vec<Result<Vec<ClapDescriptor>, ClapE
 /// minutes on a plugin's licence dialog). While it reads, every other scan, rescan or folder change waits
 /// ([`wait_idle`]), so what the caller decided under the lock still holds when it takes the results.
 fn read_files(
-    mut r: MutexGuard<'static, Registry>,
+    r: MutexGuard<'static, Registry>,
     bundles: &[PathBuf],
     cache_use: crate::isolated::CacheUse,
     forced: bool,
 ) -> (MutexGuard<'static, Registry>, Vec<Result<Vec<ClapDescriptor>, ClapError>>) {
+    unlocked(r, forced, || read_files_now(bundles, cache_use))
+}
+
+/// Runs `work` with the registry unlocked and marked as scanning, so every other scan, rescan or folder change waits
+/// for it ([`wait_idle`]) while the registry's other callers go on. `forced`: the scan was a forced one.
+fn unlocked<T>(mut r: MutexGuard<'static, Registry>, forced: bool, work: impl FnOnce() -> T) -> (MutexGuard<'static, Registry>, T) {
     r.scanning = true;
-    // Clears the scan state and wakes waiters if the read unwinds, so the next call scans again instead of waiting
+    // Clears the scan state and wakes waiters if the work unwinds, so the next call scans again instead of waiting
     // for a scan that is gone.
     let mut owner = ScanOwner { finished: false, forced };
     drop(r);
-    let results = read_files_now(bundles, cache_use);
+    let out = work();
     let mut r = lock();
     r.scanning = false;
     owner.finished = true;
     scan_finished().notify_all();
-    (r, results)
+    (r, out)
 }
 
 /// Releases a scan's ownership if it unwinds (a panicking logger, say) before it stored its result.
@@ -296,24 +302,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 /// modified time hasn't changed is not read again (nor is one that failed before and hasn't changed). With `force`
 /// the helpers' cache on disk isn't used for the files read (a rescan).
 fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) -> MutexGuard<'static, Registry> {
-    let r = wait_idle(r);
-    let mut fixed = paths::default_search_paths();
-    fixed.extend(r.extra_dirs.iter().cloned());
-    let mut found = paths::find_bundles(&fixed);
-    // The user's folders, and each file in them, only where this thread may read (an agent's roots, links followed):
-    // one it may not is neither walked nor loaded, and what an earlier scan found there is kept as it was.
-    let dirs: Vec<PathBuf> = r.user_dirs.iter().filter(|d| !fixed.contains(d)).cloned().collect();
-    let (loadable, closed) = user_bundles(&dirs, &may_read);
-    for path in loadable {
-        if !found.contains(&path) {
-            found.push(path);
-        }
-    }
-    let all = found.len();
-    let plan = plan_scan(&r, found, &closed, keep_known, Bundle::is_loaded);
-    // The helpers' cache on disk is replaced only by a scan that reads every file; one that reads some of them keeps
-    // the other files' entries.
-    let whole = closed.is_empty() && plan.todo.len() == all;
+    let (r, plan, whole) = plan_walked(r, keep_known, force, walk);
     let cache_use = match (whole, force) {
         (true, false) => crate::isolated::CacheUse::ReadWrite,
         (true, true) => crate::isolated::CacheUse::WriteOnly,
@@ -326,6 +315,56 @@ fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) ->
     r
 }
 
+/// What a walk of the plugin folders found: each file with its stamp, the places out of reach (see
+/// [`user_bundles`]), and the files whose code is loaded.
+#[derive(Default)]
+struct Walk {
+    found: Vec<(PathBuf, Stamp)>,
+    closed: Vec<PathBuf>,
+    loaded: HashSet<PathBuf>,
+}
+
+/// Walks the standard and added folders (`fixed`) and the user's (`dirs`), and stats every file found. The user's
+/// folders, and each file in them, only where this thread may read (an agent's roots, links followed): one it may not
+/// is neither walked nor loaded, and what an earlier scan found there is kept as it was.
+fn walk(fixed: &[PathBuf], dirs: &[PathBuf]) -> Walk {
+    let mut found = paths::find_bundles(fixed);
+    let mut seen: HashSet<PathBuf> = found.iter().cloned().collect();
+    let (loadable, closed) = user_bundles(dirs, &may_read);
+    found.extend(loadable.into_iter().filter(|p| seen.insert(p.clone())));
+    let loaded = found.iter().filter(|p| Bundle::is_loaded(p)).cloned().collect();
+    let found = found
+        .into_iter()
+        .map(|p| {
+            let s = stamp(&p);
+            (p, s)
+        })
+        .collect();
+    Walk { found, closed, loaded }
+}
+
+/// Plans a scan from a walk of the folders (`walk_with`: [`walk`], or a test's) done with the registry unlocked, as
+/// the reads are, so a large or slow folder never holds up the registry's other callers (the plugin menu asks every
+/// frame). Also says whether the plan reads every file, which alone may replace the helpers' cache on disk.
+fn plan_walked(
+    r: MutexGuard<'static, Registry>,
+    keep_known: bool,
+    force: bool,
+    walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk,
+) -> (MutexGuard<'static, Registry>, ScanPlan, bool) {
+    let r = wait_idle(r);
+    let mut fixed = paths::default_search_paths();
+    fixed.extend(r.extra_dirs.iter().cloned());
+    let dirs: Vec<PathBuf> = r.user_dirs.iter().filter(|d| !fixed.contains(d)).cloned().collect();
+    let (r, w) = unlocked(r, force, || walk_with(&fixed, &dirs));
+    let all = w.found.len();
+    let plan = plan_scan(&r, w.found, &w.closed, keep_known, |p| w.loaded.contains(p));
+    // The helpers' cache on disk is replaced only by a scan that reads every file; one that reads some of them keeps
+    // the other files' entries.
+    let whole = w.closed.is_empty() && plan.todo.len() == all;
+    (r, plan, whole)
+}
+
 /// What a scan does with each file, decided before any is read: what it keeps as it was, and what it reads.
 struct ScanPlan {
     files: HashMap<PathBuf, (Stamp, Vec<ClapDescriptor>)>,
@@ -335,7 +374,7 @@ struct ScanPlan {
 
 /// Plans a scan of the files `found`. What an earlier scan found in a place now out of reach (`closed`) is kept as
 /// it was, unless the same file was found again here.
-fn plan_scan(r: &Registry, found: Vec<PathBuf>, closed: &[PathBuf], keep_known: bool, is_loaded: impl Fn(&Path) -> bool) -> ScanPlan {
+fn plan_scan(r: &Registry, found: Vec<(PathBuf, Stamp)>, closed: &[PathBuf], keep_known: bool, is_loaded: impl Fn(&Path) -> bool) -> ScanPlan {
     let (mut files, mut failures, mut todo) = (HashMap::new(), HashMap::new(), Vec::new());
     let out_of_reach = |p: &Path| closed.iter().any(|d| p.starts_with(d));
     for (path, kept) in r.files.iter().filter(|(p, _)| out_of_reach(p)) {
@@ -344,12 +383,11 @@ fn plan_scan(r: &Registry, found: Vec<PathBuf>, closed: &[PathBuf], keep_known: 
     for (path, kept) in r.failures.iter().filter(|(p, _)| out_of_reach(p)) {
         failures.insert(path.clone(), kept.clone());
     }
-    for path in found {
+    for (path, stamp) in found {
         // Found here by another way in (an allowed folder inside a refused one, a fixed folder): what was kept for it
         // as out of reach gives way to this read.
         files.remove(&path);
         failures.remove(&path);
-        let stamp = stamp(&path);
         if keep_known
             && stamp.0.is_some()
             && let Some((s, ds)) = r.files.get(&path).filter(|(s, _)| *s == stamp)
@@ -417,6 +455,13 @@ fn scan_found(
     load: impl Fn(&Path) -> Result<Vec<ClapDescriptor>, ClapError>,
     is_loaded: impl Fn(&Path) -> bool,
 ) {
+    let found = found
+        .into_iter()
+        .map(|p| {
+            let s = stamp(&p);
+            (p, s)
+        })
+        .collect();
     let plan = plan_scan(r, found, closed, keep_known, &is_loaded);
     let results = plan.todo.iter().map(|(p, _)| load(p)).collect();
     apply_scan(r, plan, results, true, &is_loaded);
@@ -777,6 +822,18 @@ pub fn plugin_info(id: &str) -> Option<&'static PluginInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The folders are walked and their files stat-ed with the registry unlocked, so its other callers (the plugin
+    /// menu asks every frame) don't wait for a slow folder, while another scan does.
+    #[test]
+    fn a_scan_walks_the_folders_with_the_registry_unlocked() {
+        let (r, _, _) = plan_walked(lock(), false, false, |_, _| {
+            let during = registry().try_lock().map(|r| r.scanning);
+            assert!(matches!(during, Ok(true)), "the registry is free during the walk, marked as scanning");
+            Walk::default()
+        });
+        assert!(!r.scanning, "and no longer scanning after it");
+    }
 
     #[test]
     fn reading_a_file_again_lets_its_plugins_start_again() {
