@@ -61,9 +61,13 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     if op == "trim" {
         let start = clip.start.checked_add(a).ok_or_else(|| bad(EDIT, "Invalid trim start"))?;
         let end = clip.start.checked_add(b).ok_or_else(|| bad(EDIT, "Invalid trim end"))?;
+        let mapping = super::clip::WarpMap::read(e.session(), id, clip.length)?;
         let c = e.session_mut().find_clip_mut(id).ok_or_else(|| bad(EDIT, "Clip unavailable"))?;
         c.trim_end_to(end);
         c.trim_start_to(start);
+        if let Some(map) = mapping {
+            map.span(c)?;
+        }
         return Ok(json!({"clip":id.0,"frames":b-a}));
     }
     let rate = s.sample_rate.hz();
@@ -128,8 +132,37 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clip":id.0,"source":source.0,"frames":b-a}))
 }
 
+// A baked render replaces the source under an existing clip ID. Detach
+// its obsolete mapping in the same undo step. Keep the prior original in
+// the source list, even when it came from an earlier waveform edit.
+pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session) {
+    let s = e.session();
+    let mut stale = Vec::new();
+    for (key, src) in &s.edit.values {
+        let Some(id) = key.strip_prefix("elastic.").and_then(|k| k.strip_suffix(".src")).and_then(|n| n.parse().ok()).map(ClipId) else { continue };
+        if before.edit.values.get(key) != Some(src) {
+            continue;
+        }
+        let source = |doc: &Session| doc.find_clip(id).and_then(|(_, c)| c.source());
+        if let (Some(a), Some(b)) = (source(before), source(s))
+            && a != b
+            && s.edit.values.get(&format!("elastic.{}.render", id.0)) != Some(&(b.0 as f64))
+        {
+            stale.push((id, *src as u64));
+        }
+    }
+    for (id, source) in stale {
+        let s = e.session_mut();
+        super::clip::clear_warp(s, id);
+        s.edit.values.remove(&format!("wave_private.{source}"));
+    }
+}
+
 // History swaps the document but leaves the timeline clipboard in place.
 pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
+    if e.clipboard.audio_detached {
+        return;
+    }
     let ids: std::collections::BTreeSet<_> = e
         .clipboard
         .tracks
@@ -141,9 +174,7 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
         })
         .collect();
     for id in ids {
-        if from.edit.values.contains_key(&format!("wave_private.{}", id.0))
-            && let (Some(src), Some(audio)) = (from.source(id), from.pool.get(id))
-        {
+        if let (Some(src), Some(audio)) = (from.source(id), from.pool.get(id)) {
             e.clipboard.retained_audio.entry(id).or_insert_with(|| crate::ClipboardAudio(src.name.clone(), std::sync::Arc::clone(audio)));
         }
     }
@@ -153,6 +184,9 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
     // Preflight the entire selection before registering even the first source.
     let rate = e.session().sample_rate.hz();
     for clip in cb.tracks.iter().flatten() {
+        if cb.audio_detached && clip.source().is_some_and(|id| !cb.retained_audio.contains_key(&id)) {
+            return Err(bad("edit.paste", "Audio belongs to a different session. Copy it again in this session."));
+        }
         if let Some(media) = clip.source().and_then(|id| cb.retained_audio.get(&id))
             && media.1.buffer.sample_rate != rate
         {
@@ -164,8 +198,10 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
         if !cb.tracks.iter().flatten().any(|c| matches!(c.content,ClipContent::Audio{source,..} if source==old)) {
             continue;
         }
-        let id = if e.session().pool.get(old).is_some_and(|audio| std::sync::Arc::ptr_eq(audio, &media.1)) {
-            old
+        let same = |id| e.session().pool.get(id).is_some_and(|audio| std::sync::Arc::ptr_eq(audio, &media.1));
+        let found = if same(old) { Some(old) } else { e.session().sources.iter().map(|s| s.id).find(|id| same(*id)) };
+        let id = if let Some(found) = found {
+            found
         } else {
             let s = e.session_mut();
             let id = crate::io::adopt_wave_audio(s, &media.0, std::sync::Arc::clone(&media.1));
@@ -238,6 +274,24 @@ mod tests {
         crate::edit::place_clip(&mut s, t, Clip::audio(a, "first", source, 1, 100, 4));
         crate::edit::place_clip(&mut s, t, Clip::audio(b, "other", source, 1, 200, 4));
         (Engine::new(s), a, b)
+    }
+    #[test]
+    fn waveform_unused_lanes_do_not_transfer_audio_between_documents() {
+        let (mut e, id, _) = fixture();
+        let c = e.session().find_clip(id).unwrap().1.clone();
+        e.clipboard.tracks = vec![vec![], vec![c]];
+        let original = e.session_arc();
+        carry_clipboard(&mut e, &original);
+        assert!(!e.clipboard.retained_audio.is_empty());
+        e.replace_session(Session::default());
+        let next = e.session().next_id;
+        assert!(super::super::edit::clipboard_for_paste(&mut e, 1).is_ok());
+        assert_eq!(e.clipboard.tracks.len(), 2);
+        assert!(super::super::edit::clipboard_for_paste(&mut e, 2).is_err());
+        assert_eq!(e.session().next_id, next);
+        e.replace_session((*original).clone());
+        assert!(super::super::edit::clipboard_for_paste(&mut e, 2).is_err());
+        assert!(e.clipboard.retained_audio.is_empty());
     }
     #[test]
     fn waveform_clipboard_survives_history_swaps() {
