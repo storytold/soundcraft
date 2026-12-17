@@ -283,6 +283,38 @@ fn an_instrument_slot_reuses_and_closes_its_window() {
     assert!(title(&h, "Keys · Instrument").unwrap().contains("kept"));
 }
 
+#[test]
+fn native_edit_instrument_reuses_the_window_and_focuses_it() {
+    use soundcraft_ui_egui::menus::dynamic::{self, Action};
+
+    let synth = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
+    let mut engine = soundcraft_engine::Engine::default();
+    for name in ["First", "Second", "Kept"] {
+        engine.execute("track.new", &json!({"kind":"instrument", "name":name})).unwrap();
+        engine.execute("mix.instrument", &json!({"track":name, "plugin":synth})).unwrap();
+    }
+    let mut app = SoundApp::new(engine, None, Services::default());
+    let slot = |app: &SoundApp, name: &str| (app.engine.session().track_by_name(name).unwrap().id, soundcraft_mix::INSTRUMENT_SLOT);
+    let (first, second, kept) = (slot(&app, "First"), slot(&app, "Second"), slot(&app, "Kept"));
+    let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+    let editor_open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    player.set_editor(first.0, first.1, Box::new(Editor(editor_open.clone())));
+    app.player = Some(player);
+    app.show_plugin_window(first, false);
+    app.player.as_ref().unwrap().open_editor(first.0, first.1).unwrap();
+    app.show_plugin_window(kept, true);
+    app.run("edit.select", json!({"tracks":["Second"]})).unwrap();
+    // A newly constructed app has document epoch zero.
+    let action = Action::EditInstrument { document: 0, track: second.0 };
+    dynamic::run(&mut app, &action);
+    assert_eq!(app.ui.plugin_windows, [second, kept]);
+    assert_eq!(app.ui.reusable_plugin_window, Some(second));
+    assert_eq!(app.ui.plugin_window_focus.into, Some(second));
+    assert!(!editor_open.load(std::sync::atomic::Ordering::Relaxed), "the replaced editor closes");
+    dynamic::run(&mut app, &action);
+    assert_eq!(app.ui.plugin_windows, [second, kept], "reopening does not duplicate windows");
+}
+
 /// Closing a window by its title bar's close button puts focus back on the insert it came from,
 /// also when it was opened from the insert's menu.
 #[test]

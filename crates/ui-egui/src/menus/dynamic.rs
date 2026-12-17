@@ -118,10 +118,7 @@ pub fn run(app: &mut SoundApp, action: &Action) {
             }
         }
         Action::EditInstrument { track, .. } => {
-            let w = (*track, soundcraft_mix::INSTRUMENT_SLOT);
-            if !app.ui.plugin_windows.contains(&w) {
-                app.ui.plugin_windows.push(w);
-            }
+            app.show_plugin_window((*track, soundcraft_mix::INSTRUMENT_SLOT), false);
         }
         Action::ScanClap => {
             soundcraft_clap_host::scan();
