@@ -292,10 +292,25 @@ impl AudioState {
         }
     }
 
+    fn begin_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.pos = from;
+        self.heard_from = from;
+        self.end = end;
+        self.looped = looped.filter(|r| super::loops(*r));
+        self.midi_wraps = 0;
+        self.midi_reach = Samples::MIN;
+        self.midi_stopped = None;
+        self.playing = true;
+        self.pending_len = 0;
+        self.read = 0.0;
+        self.mix.reset();
+    }
     fn drain(&mut self) {
         let mut changed = false;
+        let mut accepted = None;
         while let Ok(c) = self.rx.try_recv() {
-            let preview = matches!(c, Cmd::Audition(..));
+            let preview = matches!(c, Cmd::Audition(..) | Cmd::StartAudition(..));
+            let start = if let Cmd::StartAudition(_, range, looped, id, _) = &c { Some((*range, *looped, *id)) } else { None };
             match c {
                 Cmd::Input(r) => self.input = Some(r),
                 Cmd::Midi(f) => {
@@ -345,7 +360,7 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Session(s, instances) | Cmd::Audition(s, instances) => {
+                Cmd::Session(s, instances) | Cmd::Audition(s, instances) | Cmd::StartAudition(s, _, _, _, instances) => {
                     // Keep the document mixer and its plugin instances parked during audition.
                     if preview != self.audition {
                         std::mem::swap(&mut self.mix, &mut *self.other_mix);
@@ -372,25 +387,17 @@ impl AudioState {
                         self.read = 0.0;
                     }
                     self.fold = fold_gains(&s);
+                    if let Some((range, looped, id)) = start {
+                        self.begin_play(range.start, Some(range.end), looped);
+                        accepted = Some(id);
+                    }
                     let old = std::mem::replace(&mut self.session, s);
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
-                Cmd::Play { from, end, looped } => {
-                    self.pos = from;
-                    self.heard_from = from;
-                    self.end = end;
-                    self.looped = looped.filter(|r| super::loops(*r));
-                    self.midi_wraps = 0;
-                    self.midi_reach = Samples::MIN;
-                    self.midi_stopped = None;
-                    self.playing = true;
-                    self.pending_len = 0;
-                    self.read = 0.0;
-                    self.mix.reset();
-                }
+                Cmd::Play { from, end, looped } => self.begin_play(from, end, looped),
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
@@ -420,6 +427,9 @@ impl AudioState {
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
+        if let Some(id) = accepted {
+            self.shared.acknowledged.store(id, Ordering::Release);
+        }
     }
 
     fn send_garbage(&mut self) {
