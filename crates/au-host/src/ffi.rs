@@ -1083,10 +1083,12 @@ mod tests {
     }
 
     /// The system's units take the layout or refuse the property; either way they initialize.
-    /// The delay refuses it; the matrix reverb takes it on both buses and follows the format.
-    /// Every read must succeed. A check that can't run, because a unit is missing or refuses a
-    /// format, is printed as unverified, and with `SOUNDCRAFT_AU_REQUIRE_EVIDENCE` set it fails
-    /// the test, so a run on a Mac can show that every check ran.
+    /// The delay refuses it; the matrix reverb takes it on the buses that have the property and
+    /// follows the format there. A bus with no layout property (the reverb's input, on some
+    /// systems) is skipped, and a reverb with the property on neither bus leaves the checks
+    /// unverified. Every read must succeed. A check that can't run, because a unit is missing
+    /// or refuses a format, is printed as unverified, and with `SOUNDCRAFT_AU_REQUIRE_EVIDENCE`
+    /// set it fails the test, so a run on a Mac can show that every check ran.
     #[test]
     fn system_units_configure_with_a_channel_layout() {
         use channel_layout::{BusLayout::*, TAG_MONO, TAG_STEREO};
@@ -1094,6 +1096,19 @@ mod tests {
         let both = |u: &Instance| (u.channel_layout(SCOPE_INPUT), u.channel_layout(SCOPE_OUTPUT));
         let (mono, stereo) = (Ok(Layout { tag: TAG_MONO, channels: 1 }), Ok(Layout { tag: TAG_STEREO, channels: 2 }));
         let mut unverified = Vec::new();
+        // The buses that have a layout property hold `want`; the rest have none. False when no
+        // bus has the property, so nothing was checked.
+        let holds = |u: &Instance, want: Result<BusLayout, i32>, what: &str| {
+            let (input, output) = both(u);
+            let mut checked = false;
+            for (bus, got) in [("input", input), ("output", output)] {
+                if got != Ok(NotTaken) {
+                    assert_eq!(got, want, "the reverb's {bus} bus at {what}");
+                    checked = true;
+                }
+            }
+            checked
+        };
         match unit(b"dely") {
             Some(mut delay) => {
                 assert_eq!(delay.configure(48_000.0, 512, 2), Ok(2), "a refused layout is not an error");
@@ -1107,7 +1122,9 @@ mod tests {
         match unit(b"mrev") {
             Some(mut reverb) => {
                 assert_eq!(reverb.configure(48_000.0, 512, 2), Ok(2));
-                assert_eq!(both(&reverb), (stereo, stereo));
+                if !holds(&reverb, stereo, "stereo") {
+                    unverified.push("the reverb has no layout property on either bus: every layout check on it".to_owned());
+                }
                 match reverb.configure(48_000.0, 512, 4).expect("reconfigures") {
                     4 => {
                         let (input, output) = both(&reverb);
@@ -1119,7 +1136,11 @@ mod tests {
                     ch => unverified.push(format!("the reverb took {ch} channels, not 4: the clearing")),
                 }
                 match reverb.configure(48_000.0, 512, 1).expect("reconfigures") {
-                    1 => assert_eq!(both(&reverb), (mono, mono)),
+                    1 => {
+                        if !holds(&reverb, mono, "mono") {
+                            unverified.push("the reverb has no layout property on either bus at 1 channel: the mono layout".to_owned());
+                        }
+                    }
                     ch => unverified.push(format!("the reverb took {ch} channels, not 1: the mono layout")),
                 }
             }

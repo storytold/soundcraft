@@ -46,8 +46,10 @@ impl AudioChannelLayout {
 pub(crate) enum BusLayout {
     /// The unit has no layout property on the bus (`kAudioUnitErr_InvalidProperty`).
     NotTaken,
-    /// The property is there but holds no layout: size 0, or `kAudioUnitErr_PropertyNotInUse`,
-    /// which is how Apple documents a layout property that is implemented but not set.
+    /// The property is there but holds no layout: size 0, `kAudioUnitErr_PropertyNotInUse`,
+    /// which is how Apple documents a layout property that is implemented but not set, or
+    /// `kAudioUnitErr_InvalidPropertyValue`, which is what units built on Apple's AU base
+    /// classes (AUNewPitch, AUSampler, AUMIDISynth) answer when no layout is set.
     Empty,
     /// A layout: its tag and how many channels it describes.
     Layout { tag: u32, channels: u32 },
@@ -57,6 +59,9 @@ pub(crate) enum BusLayout {
 pub(crate) const ERR_INVALID_PROPERTY: i32 = -10879;
 /// `kAudioUnitErr_PropertyNotInUse`: the bus takes a layout but has none set.
 const ERR_PROPERTY_NOT_IN_USE: i32 = -10850;
+/// `kAudioUnitErr_InvalidPropertyValue`: the bus takes a layout but has none set, as units on
+/// Apple's AU base classes say it, when asked about the property and when it is read.
+const ERR_INVALID_PROPERTY_VALUE: i32 = -10851;
 /// `kAudio_ParamError`, for a reply too short to be a layout.
 const ERR_PARAM: i32 = -50;
 
@@ -79,7 +84,7 @@ impl BusLayout {
     pub(crate) fn read(info: (i32, u32), read: impl FnOnce(&mut [u32]) -> (i32, u32)) -> Result<BusLayout, i32> {
         let size = match info {
             (ERR_INVALID_PROPERTY, _) => return Ok(BusLayout::NotTaken),
-            (0, 0) | (ERR_PROPERTY_NOT_IN_USE, _) => return Ok(BusLayout::Empty),
+            (0, 0) | (ERR_PROPERTY_NOT_IN_USE | ERR_INVALID_PROPERTY_VALUE, _) => return Ok(BusLayout::Empty),
             (0, size) => size as usize,
             (st, _) => return Err(st),
         };
@@ -87,7 +92,7 @@ impl BusLayout {
         let mut buf = vec![0u32; size.max(TAG_LAYOUT_SIZE).div_ceil(4)];
         let reply = read(&mut buf);
         match (reply, buf.as_slice()) {
-            ((0, 0) | (ERR_PROPERTY_NOT_IN_USE, _), _) => Ok(BusLayout::Empty),
+            ((0, 0) | (ERR_PROPERTY_NOT_IN_USE | ERR_INVALID_PROPERTY_VALUE, _), _) => Ok(BusLayout::Empty),
             ((0, got), &[tag, bitmap, descriptions, ..]) if got as usize >= TAG_LAYOUT_SIZE => Ok(BusLayout::from_header(tag, bitmap, descriptions)),
             ((0, _), _) => Err(ERR_PARAM),
             ((st, _), _) => Err(st),
@@ -158,6 +163,9 @@ pub(crate) fn tag_for(channels: usize) -> Option<u32> {
 mod tests {
     use super::*;
 
+    /// `kAudioUnitErr_CannotDoInCurrentContext`: a read that failed, not an answer about the layout.
+    const ERR_CANNOT_DO_NOW: i32 = -10863;
+
     #[test]
     fn layouts_match_the_c_headers() {
         assert_eq!(std::mem::size_of::<AudioChannelDescription>(), 20);
@@ -200,7 +208,11 @@ mod tests {
         assert_eq!(settle(4, ClearOutcome::NotTaken, false, || Ok(BusLayout::NotTaken)), Ok(()));
         assert_eq!(settle(4, read_only, false, || Ok(BusLayout::Layout { tag: TAG_USE_DESCRIPTIONS, channels: 4 })), Ok(()));
         assert_eq!(settle(2, read_only, false, stereo), Ok(()), "a read-only layout that fits");
-        assert_eq!(settle(4, ClearOutcome::Cleared, false, || Err(-10851)), Err(-10851), "a failed read is not an absent layout");
+        assert_eq!(
+            settle(4, ClearOutcome::Cleared, false, || Err(ERR_CANNOT_DO_NOW)),
+            Err(ERR_CANNOT_DO_NOW),
+            "a failed read is not an absent layout"
+        );
         let unread = || -> Result<BusLayout, i32> { panic!("our layout was just set") };
         assert_eq!(settle(2, read_only, true, unread), Ok(()));
     }
@@ -213,7 +225,7 @@ mod tests {
         // Implemented but not set, whether asking about it or reading it says so.
         assert_eq!(BusLayout::read((ERR_PROPERTY_NOT_IN_USE, 0), unread), Ok(BusLayout::Empty));
         assert_eq!(BusLayout::read((0, 12), |_| (ERR_PROPERTY_NOT_IN_USE, 0)), Ok(BusLayout::Empty));
-        assert_eq!(BusLayout::read((-10851, 0), unread), Err(-10851), "asking about it failed");
+        assert_eq!(BusLayout::read((ERR_CANNOT_DO_NOW, 0), unread), Err(ERR_CANNOT_DO_NOW), "asking about it failed");
         // Stereo by two channel descriptions: 52 bytes, more than a tag layout.
         let described = |buf: &mut [u32]| {
             assert!(buf.len() * 4 >= 52, "room for the whole layout");
@@ -221,7 +233,27 @@ mod tests {
             (0, 52)
         };
         assert_eq!(BusLayout::read((0, 52), described), Ok(BusLayout::Layout { tag: TAG_USE_DESCRIPTIONS, channels: 2 }));
-        assert_eq!(BusLayout::read((0, 52), |_| (-10851, 0)), Err(-10851), "reading it failed");
+        assert_eq!(BusLayout::read((0, 52), |_| (ERR_CANNOT_DO_NOW, 0)), Err(ERR_CANNOT_DO_NOW), "reading it failed");
         assert!(BusLayout::read((0, 52), |_| (0, 4)).is_err(), "shorter than a layout's header");
+    }
+
+    /// A unit with no layout on a bus says so in one of several ways, and each is no layout:
+    /// a wider track then gets as many channels as it has, as before layouts were set. AUNewPitch
+    /// answers `kAudioUnitErr_InvalidPropertyValue` until a layout is set; the matrix reverb's
+    /// input bus has no layout property (`kAudioUnitErr_InvalidProperty`). Other failures stay
+    /// failures, so a format is never used under a layout that couldn't be read.
+    #[test]
+    fn no_layout_set_is_not_a_failed_read() {
+        let unread = |_: &mut [u32]| -> (i32, u32) { panic!("nothing to read") };
+        assert_eq!(BusLayout::read((ERR_INVALID_PROPERTY_VALUE, 0), unread), Ok(BusLayout::Empty), "none set, asking about it");
+        assert_eq!(BusLayout::read((0, 12), |_| (ERR_INVALID_PROPERTY_VALUE, 0)), Ok(BusLayout::Empty), "none set, reading it");
+        assert_eq!(BusLayout::read((ERR_INVALID_PROPERTY, 0), unread), Ok(BusLayout::NotTaken), "no layout property on the bus");
+        assert_eq!(BusLayout::read((ERR_CANNOT_DO_NOW, 0), unread), Err(ERR_CANNOT_DO_NOW));
+        assert_eq!(BusLayout::read((0, 12), |_| (ERR_CANNOT_DO_NOW, 0)), Err(ERR_CANNOT_DO_NOW));
+        // Six channels, where SoundCraft sets no layout: the unit's "none set" lets them through.
+        let none_set = || BusLayout::read((ERR_INVALID_PROPERTY_VALUE, 0), unread);
+        assert_eq!(settle(6, ClearOutcome::Cleared, false, none_set), Ok(()));
+        let no_property = || BusLayout::read((ERR_INVALID_PROPERTY, 0), unread);
+        assert_eq!(settle(6, ClearOutcome::NotTaken, false, no_property), Ok(()));
     }
 }
