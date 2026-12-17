@@ -327,9 +327,9 @@ fn fades_shorter_than_a_gain_step_keep_their_length() {
     }
     let out = render_range(&s, Range::new(0, 48_000), 512);
     let g = std::f32::consts::FRAC_1_SQRT_2;
-    for k in 0..=5 {
+    for (k, v) in out[0][..=5].iter().enumerate() {
         let want = k as f32 / 5.0 * g;
-        assert!((out[0][k] - want).abs() < 1e-4, "fade-in sample {k}: {} vs {want}", out[0][k]);
+        assert!((v - want).abs() < 1e-4, "fade-in sample {k}: {v} vs {want}");
     }
     assert!((out[0][6] - g).abs() < 1e-4, "{}", out[0][6]);
     assert!((out[0][47_994] - g).abs() < 1e-4, "{}", out[0][47_994]);
