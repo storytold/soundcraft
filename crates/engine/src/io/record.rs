@@ -99,10 +99,12 @@ pub(crate) fn take_file(path: &Path) -> (PathBuf, bool) {
 }
 
 /// Give a take recorded into a Media Folder its name there, for the session to play it from
-/// there: the link to it and its name in the session. `None` for any other take.
+/// there: the link to it and its name in the session. `None` for any other take. A name a session
+/// couldn't link to is refused before the take gets it, so the capture keeps its own.
 #[cfg(any(unix, windows))]
 fn publish_take(path: &Path) -> Result<Option<Link>, EngineError> {
     let (Some(wave), Some(folder)) = (capture(path), path.parent()) else { return Ok(None) };
+    Link::storable(&wave.path(folder))?;
     let published = wave.publish_capture(folder).map_err(|err| EngineError::Io(err.to_string()))?;
     Link::to_wave(&published).map(Some)
 }
@@ -281,7 +283,9 @@ fn add_recording_in(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf
 struct TakeFile {
     path: PathBuf,
     len: Samples,
-    /// Its audio was resampled or the Media Folder refused publication. Keep it in memory for Save.
+    /// Its audio was resampled or the Media Folder refused publication: it is loaded rather than
+    /// streamed, and its source keeps it in memory for Save. A take with a [`link`](Self::link)
+    /// (published, resampled or not) plays from that file instead ([`Link::attach`]).
     unsaved: bool,
     audio: Option<Arc<SourceAudio>>,
     /// What its source is called.

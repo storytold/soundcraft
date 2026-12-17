@@ -177,9 +177,9 @@ pub(crate) fn preferences(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                     let mut record = media.record_to.as_ref() == Some(folder);
                     let label = crate::localized_format!("Record into {folder}", folder = shown);
-                    let check = ui
-                        .checkbox(&mut record, text("Record"))
-                        .on_hover_text(text("Make new recordings in this folder instead of the session's. Recording waits until it's connected."));
+                    let check = ui.checkbox(&mut record, text("Record")).on_hover_text(text(
+                        "Make new recordings in this folder instead of the session's. While it isn't connected, Record says so and doesn't start.",
+                    ));
                     if named(check, &label).changed() {
                         explicit.record = true;
                         media.record_to = record.then(|| folder.clone());

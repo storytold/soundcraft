@@ -128,7 +128,8 @@ pub struct DecodedImport {
     /// The file's format and its time stamp at `rate`.
     metadata: (FileFormat, u64),
     audio: Arc<SourceAudio>,
-    /// How to link the file instead of copying its audio into the session ([`decode_link`]).
+    /// The file the session plays from instead of holding its audio: the imported file itself
+    /// ([`decode_link`]), or its copy in a Media Folder ([`decode_into`]).
     pub(crate) link: Option<Link>,
     /// The Media Folder its audio is copied to ([`decode_into`]), and the copy, which has no name
     /// there until [`MediaCopy::publish`].
@@ -165,12 +166,19 @@ impl Link {
     /// The file of a recording in a Media Folder.
     #[cfg(any(unix, windows))]
     pub(super) fn to_wave(wave: &craft_media_catalog::PublishedWave) -> Result<Link> {
-        let path = wave.path.to_str().ok_or_else(|| EngineError::Io(format!("{}: its name isn't valid Unicode", wave.path.display())))?;
-        // As for any link ([`decode_link`]): a session must open the same file from the path.
-        if stored_path(path, &wave.path).as_deref() != Ok(wave.path.as_path()) {
+        let path = Self::storable(&wave.path)?;
+        Ok(Link { path: path.to_owned(), identity: Some(soundcraft_model::MediaIdentity::BroadcastWave(wave.umid)), digest: wave.digest })
+    }
+
+    /// `file` as a session stores a link to it, or why a session couldn't open the same file
+    /// from what it stores: as for any link ([`decode_link`]).
+    #[cfg(any(unix, windows))]
+    pub(super) fn storable(file: &Path) -> Result<&str> {
+        let path = file.to_str().ok_or_else(|| EngineError::Io(format!("{}: its name isn't valid Unicode", file.display())))?;
+        if stored_path(path, file).as_deref() != Ok(file) {
             return Err(EngineError::Io(format!("{path}: the session cannot preserve this path")));
         }
-        Ok(Link { path: path.to_owned(), identity: Some(soundcraft_model::MediaIdentity::BroadcastWave(wave.umid)), digest: wave.digest })
+        Ok(path)
     }
 
     /// Makes `src` play from the file.

@@ -198,8 +198,9 @@ impl SoundApp {
         }
     }
 
-    /// Arm the input for the record-enabled tracks; a session never saved records into its
-    /// autosave folder. Returns the takes it records.
+    /// Arm the input for the record-enabled tracks. The takes go into the Media Folder set to
+    /// record into when there is one (refused while it isn't connected); otherwise a session never
+    /// saved records into its autosave folder. Returns the takes it records.
     fn arm_recorder(&mut self) -> Result<Vec<soundcraft_engine::io::Take>, String> {
         let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
         let media_folder = soundcraft_engine::io::record_folder(&self.engine).map_err(|e| e.to_string())?;
