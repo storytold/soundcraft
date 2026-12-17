@@ -260,6 +260,8 @@ pub struct Engine {
     insert_edit_seq: u64,
     /// The number of the newest edit dropped from `insert_edits`.
     insert_edits_dropped: u64,
+    /// What the command running now set, logged only if it succeeds.
+    staged_insert_edits: Vec<InsertEdit>,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
@@ -382,6 +384,7 @@ impl Engine {
             insert_edits: std::collections::VecDeque::new(),
             insert_edit_seq: 0,
             insert_edits_dropped: 0,
+            staged_insert_edits: Vec::new(),
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
@@ -683,6 +686,7 @@ impl Engine {
         let before = Arc::clone(&self.doc);
         let rev = self.revision;
         let dirty = self.dirty;
+        self.staged_insert_edits.clear();
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         let result = match result {
@@ -706,10 +710,10 @@ impl Engine {
                     // auditioned slot may have replaced it.
                     let in_place = matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass");
                     self.follow_auditions(&before, in_place);
-                    for at in inserts_changed(&before, &self.doc) {
-                        if in_place {
-                            self.note_insert_edits(&before, at.0, at.1);
-                        } else {
+                    if in_place {
+                        self.log_insert_edits();
+                    } else {
+                        for at in inserts_changed(&before, &self.doc) {
                             self.retake_insert(at.0, at.1);
                         }
                     }
@@ -824,24 +828,23 @@ impl Engine {
         (self.insert_edit_seq, Some(list))
     }
 
-    /// Logs each parameter of `track`'s insert `slot` that an in-place command changed from `before`.
-    fn note_insert_edits(&mut self, before: &Session, track: TrackId, slot: usize) {
-        fn at(s: &Session, t: TrackId, k: usize) -> Option<&soundcraft_model::Insert> {
-            s.track(t)?.mixer.inserts.get(k)?.as_ref()
-        }
-        let doc = Arc::clone(&self.doc);
-        let (Some(was), Some(now)) = (at(before, track, slot), at(&doc, track, slot)) else { return };
-        for (id, v) in &now.params {
-            if was.params.get(id) == Some(v) {
-                continue;
-            }
+    /// Notes that the command running now set `param` of `track`'s insert `slot` to `value`, a
+    /// change; logged if the command succeeds (see [`Engine::insert_edits_since`]).
+    pub(crate) fn stage_insert_edit(&mut self, track: TrackId, slot: usize, param: String, value: f32) {
+        self.staged_insert_edits.push(InsertEdit { seq: 0, track, slot, param, value });
+    }
+
+    /// Moves the edits the command that just succeeded staged into the log, oldest dropped first.
+    fn log_insert_edits(&mut self) {
+        for mut edit in std::mem::take(&mut self.staged_insert_edits) {
             if self.insert_edits.len() >= MAX_INSERT_EDITS
                 && let Some(old) = self.insert_edits.pop_front()
             {
                 self.insert_edits_dropped = old.seq;
             }
             self.insert_edit_seq += 1;
-            self.insert_edits.push_back(InsertEdit { seq: self.insert_edit_seq, track, slot, param: id.clone(), value: *v });
+            edit.seq = self.insert_edit_seq;
+            self.insert_edits.push_back(edit);
         }
     }
 

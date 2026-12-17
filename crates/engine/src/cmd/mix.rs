@@ -653,7 +653,11 @@ fn insert_param(e: &mut Engine, p: &Value) -> Result<Value> {
     let pi =
         info.params.iter().find(|x| x.id == param).ok_or_else(|| bad("mix.insert_param", format!("`{}` has no parameter `{param}`", info.id)))?;
     let v = value.clamp(pi.min, pi.max);
-    ins.params.insert(param, v);
+    let changed = ins.params.get(&param) != Some(&v);
+    ins.params.insert(param.clone(), v);
+    if changed {
+        e.stage_insert_edit(t, slot, param, v);
+    }
     Ok(json!({"value": v}))
 }
 
@@ -688,14 +692,22 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("mix.insert_params", format!("parameter(s) need a numeric value: {}", non_numeric.join(", "))));
     }
     let mut n = 0;
+    let mut edits = Vec::new();
     for (k, v) in obj {
         if let (Some(pi), Some(f)) = (info.params.iter().find(|x| x.id == k), v.as_f64().filter(|f| f.is_finite())) {
-            ins.params.insert(k, (f as f32).clamp(pi.min, pi.max));
+            let v = (f as f32).clamp(pi.min, pi.max);
+            if ins.params.get(&k) != Some(&v) {
+                edits.push((k.clone(), v));
+            }
+            ins.params.insert(k, v);
             n += 1;
         }
     }
     if let Some(name) = preset {
         ins.preset = name;
+    }
+    for (k, v) in edits {
+        e.stage_insert_edit(t, slot, k, v);
     }
     Ok(json!({"set": n}))
 }
