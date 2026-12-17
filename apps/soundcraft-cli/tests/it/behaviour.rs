@@ -227,6 +227,23 @@ fn run_value_flags_take_a_separate_or_inline_value() {
 }
 
 #[test]
+fn run_imports_a_midi_file_and_bounces_audible_wav() {
+    let dir = sandbox("midi-wav");
+    // Original format-0 Standard MIDI fixture (see ATTRIBUTION.md): one quarter-note middle C.
+    let midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0";
+    std::fs::write(dir.join("song.mid"), midi).unwrap();
+
+    let got = invoke(&dir, &["run", "--cmd", r#"file.import_midi={"path":"song.mid"}"#, "--bounce", "song.wav"]);
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    let wav = std::fs::read(dir.join("song.wav")).unwrap();
+    assert!(wav.starts_with(b"RIFF") && wav.get(8..12) == Some(&b"WAVE"[..]));
+    let (_, audio) = craft_audio::decode(&wav, None).unwrap();
+    // Stay above a dither-only signal while allowing changes to the default synth patch.
+    assert!(audio.channels.iter().flatten().any(|sample| sample.is_finite() && sample.abs() > 0.001), "the imported note rendered silence");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn run_cmd_repeats_and_runs_every_occurrence_in_order() {
     let dir = sandbox("run-repeat");
     assert_eq!(invoke(&dir, &["run", "--cmd", "track.new", "--cmd=track.new"]).stdout, "track.new: {\"tracks\":[1]}\ntrack.new: {\"tracks\":[2]}\n");

@@ -33,6 +33,17 @@ soundcraft-cli commands --json --compact
 soundcraft-cli describe file.bounce_mix
 ```
 
+## Render a MIDI file to WAV
+
+```sh
+soundcraft-cli run --cmd 'file.import_midi={"path":"song.mid"}' --bounce song.wav
+```
+
+This imports the MIDI file into a new session and uses its tempo map when present. SoundCraft
+assigns its built-in Drum Synth to percussion-only tracks on MIDI channel 10 and its Subtractive
+Synth to other tracks. The WAV contains the resulting session mix. Without `--start` or `--end`,
+`--bounce` renders from the start through the end of the session content.
+
 ## Output and exit codes
 
 Results go to standard output, as JSON where a program is meant to read them. `info` (on an audio
