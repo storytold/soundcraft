@@ -13,6 +13,13 @@
 //! units (Hz, dB, Q, ms), converts them with the engine's own knob maps, packs them and pushes the
 //! ones that moved before each block. The magnitude response for drawing ([`cleanq_response`],
 //! [`cleanq_band_response`]) goes through the same filter design as the audio.
+//!
+//! A fresh instance filters from sample zero: its first block with audio first seats the current
+//! settings through the live reset, so the bands, output, invert, solo and auto gain start at
+//! their targets. This is an intentional departure from the original, where a fresh instance
+//! passes its first 15 samples dry (until the first control step) and glides its smoothed values
+//! from their defaults. Later blocks are unchanged: parameter changes reach the engine before the
+//! block and take effect at its control steps, every 16 samples.
 
 pub mod dsp;
 
@@ -237,7 +244,8 @@ pub struct CleanQ {
     channels: usize,
     sample_rate: f64,
     /// It has processed audio: `prepare` and `reset` are then live resets ([`CleanQ::live`]);
-    /// before that they are a fresh start.
+    /// before that they are a fresh start, and the first block with audio seats the settings with
+    /// a live reset before its first sample. An empty block does not count.
     processed: bool,
 }
 
@@ -351,8 +359,15 @@ impl Plugin for CleanQ {
         if nc == 0 {
             return;
         }
-        self.processed = true;
-        self.push_params();
+        let has_audio = frames > 0 && io.iter().take(nc).any(|ch| !ch.is_empty());
+        if has_audio && !self.processed {
+            // The first block with audio: every value pushed and seated at its target, so the
+            // bands filter from sample zero (the original passes its first 15 samples dry).
+            self.processed = true;
+            self.live();
+        } else {
+            self.push_params();
+        }
         flush_non_finite(io, nc, frames);
         self.dsp.process(io, nc, frames);
         if flush_non_finite(io, nc, frames) {

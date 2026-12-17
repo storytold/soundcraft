@@ -384,13 +384,102 @@ fn the_first_block_keeps_the_input_s_polarity() {
             assert!(ch[..64].iter().all(|v| *v > 0.0), "{params:?}: a step turned negative in the first block: {:?}", &ch[..64]);
         }
     }
-    // Invert on: a fresh instance glides into the inversion over its first control steps (the
-    // first sample keeps its sign) and is fully inverted within the first block.
+    // Invert on: a fresh instance starts at its settings, so the output is inverted from the
+    // first sample (deliberately unlike the original, which glides into it).
     let step = vec![0.5f32; 512];
     let mut io = vec![step.clone(), step];
     run(cleanq(&[("invert", 1.0)]).as_mut(), &mut io, 512);
-    assert!(io[0][0] > 0.0, "the first sample glides from the input's sign, got {}", io[0][0]);
-    assert!(io[0][256..].iter().all(|v| *v < -0.45), "inverted by the end of the first block");
+    assert!(io.iter().flatten().all(|v| *v < -0.45), "not inverted from the first sample: {:?}", &io[0][..16]);
+}
+
+/// A 1 kHz, 24 dB/oct high cut: an impulse comes out a small fraction of itself at first.
+const HIGH_CUT_1K: [(&str, f32); 5] = [("b01_on", 2.0), ("b01_type", 4.0), ("b01_freq", 1000.0), ("b01_slope", 3.0), ("output_gain", -6.0)];
+
+fn impulse(len: usize) -> Vec<Vec<f32>> {
+    let mut x = vec![0.0f32; len];
+    x[0] = 0.5;
+    vec![x.clone(), x]
+}
+
+/// The first `len` samples of an impulse through `p`, in 8-frame blocks (shorter than the
+/// engine's 16-sample control step).
+fn impulse_through(p: &mut dyn Plugin, len: usize) -> Vec<Vec<f32>> {
+    let mut io = impulse(len);
+    run(p, &mut io, 8);
+    io
+}
+
+fn worst_difference(a: &[Vec<f32>], b: &[Vec<f32>]) -> f32 {
+    a.iter().flatten().zip(b.iter().flatten()).map(|(x, y)| (x - y).abs()).fold(0.0f32, f32::max)
+}
+
+/// `HIGH_CUT_1K` played for a while and reset: it then starts at its settings.
+fn played_and_reset() -> Box<dyn Plugin> {
+    let mut p = cleanq(&HIGH_CUT_1K);
+    let src = tone(300.0, 0.5, 4800);
+    run(p.as_mut(), &mut [src.clone(), src], 256);
+    p.reset();
+    p
+}
+
+#[test]
+fn a_fresh_instance_filters_from_the_first_sample() {
+    // A fresh instance's first block, shorter than a control step, already goes through the high
+    // cut and the output gain: it renders as an instance reset after playback does.
+    let fresh = impulse_through(cleanq(&HIGH_CUT_1K).as_mut(), 64);
+    let reset = impulse_through(played_and_reset().as_mut(), 64);
+    assert!(fresh[0][0].abs() < 0.05 && fresh[1][0].abs() < 0.05, "the first sample passed dry: {} / {}", fresh[0][0], fresh[1][0]);
+    let worst = worst_difference(&fresh, &reset);
+    assert!(worst < 1e-6, "a fresh instance's first samples differ from a reset one's by {worst}: {:?}", &fresh[0][..16]);
+}
+
+#[test]
+fn an_empty_block_does_not_use_up_the_first_block() {
+    // Empty blocks before the first audio (no frames, or no samples), then the settings: the
+    // first block with audio still starts at them.
+    let mut p = cleanq(&[]);
+    p.process(&mut impulse(8), 0);
+    p.process(&mut [Vec::new(), Vec::new()], 8);
+    for (id, v) in HIGH_CUT_1K {
+        assert!(p.set_param(id, v), "{id}");
+    }
+    let after_empty = impulse_through(p.as_mut(), 64);
+    let fresh = impulse_through(cleanq(&HIGH_CUT_1K).as_mut(), 64);
+    let worst = worst_difference(&after_empty, &fresh);
+    assert!(worst < 1e-6, "an empty block changed the first block with audio by {worst}: {:?}", &after_empty[0][..16]);
+}
+
+#[test]
+fn after_the_first_block_changes_glide_and_resets_start_at_the_settings() {
+    // After the first block, a change still takes effect at the next control step and glides, as
+    // before: Invert switched on mid-stream leaves the next block's first sample positive.
+    let mut p = cleanq(&[]);
+    run(p.as_mut(), &mut [vec![0.5f32; 8], vec![0.5f32; 8]], 8);
+    assert!(p.set_param("invert", 1.0));
+    let mut io = vec![vec![0.5f32; 512], vec![0.5f32; 512]];
+    run(p.as_mut(), &mut io, 512);
+    assert!(io[0][0] > 0.0, "a change after the first block jumped instead of gliding: {}", io[0][0]);
+    assert!(io[0][256..].iter().all(|v| *v < -0.45), "inverted within the block");
+
+    // A reset and a prepare after audio start at the settings, from the first sample.
+    p.reset();
+    let mut io = vec![vec![0.5f32; 64], vec![0.5f32; 64]];
+    run(p.as_mut(), &mut io, 8);
+    assert!(io.iter().flatten().all(|v| *v < -0.45), "a reset glided: {:?}", &io[0][..16]);
+    p.prepare(SR, 512, 2);
+    let mut io = vec![vec![0.5f32; 64], vec![0.5f32; 64]];
+    run(p.as_mut(), &mut io, 8);
+    assert!(io.iter().flatten().all(|v| *v < -0.45), "a prepare after audio glided: {:?}", &io[0][..16]);
+
+    // A filter set after the first block reaches its target over the control steps: its first
+    // sample is not yet the seated filter's.
+    let mut p = cleanq(&[]);
+    run(p.as_mut(), &mut [vec![0.0f32; 8], vec![0.0f32; 8]], 8);
+    for (id, v) in HIGH_CUT_1K {
+        assert!(p.set_param(id, v), "{id}");
+    }
+    let later = impulse_through(p.as_mut(), 64);
+    assert!(later[0][0] > 0.4, "a change after the first block reached the sample before the control step: {}", later[0][0]);
 }
 
 #[test]
