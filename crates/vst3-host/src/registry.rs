@@ -91,6 +91,9 @@ fn scan_dirs(dirs: &[PathBuf], cache_use: crate::isolated::CacheUse) -> Vec<Vst3
 /// which aborts) takes the app down before any error can be logged. The log file is written
 /// unbuffered, so the last `scanning` line then names the plugin that did it.
 fn scan_in_process(bundles: &[PathBuf]) -> Vec<Vst3Descriptor> {
+    // A test may have just stored a progress value in these same counters.
+    #[cfg(test)]
+    let _hold = crate::isolated::hold_progress();
     let started = Instant::now();
     crate::isolated::start_progress(bundles.len());
     let mut out = Vec::new();
@@ -438,6 +441,8 @@ mod tests {
             r.background = true;
         }
         let _guard = BackgroundGuard;
+        // Other tests in this process scan and reset the same counters.
+        let _hold = crate::isolated::hold_progress();
         crate::isolated::start_progress(3);
         crate::isolated::step_progress();
         assert_eq!(scan_progress(), Some((1, 3)));
