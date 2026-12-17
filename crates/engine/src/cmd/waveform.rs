@@ -228,11 +228,14 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     }
     let op = p["operation"].as_str().unwrap_or_default();
     if op == "trim" {
+        let render_length = clip.length;
         let start = clip.start.checked_add(a).ok_or_else(|| bad(EDIT, "Invalid trim start"))?;
         let end = clip.start.checked_add(b).ok_or_else(|| bad(EDIT, "Invalid trim end"))?;
         let c = e.session_mut().find_clip_mut(id).ok_or_else(|| bad(EDIT, "Clip unavailable"))?;
         c.trim_end_to(end);
         c.trim_start_to(start);
+        let piece = c.clone();
+        files::map_warp(e.session_mut(), id, &piece, render_length);
         return Ok(json!({"clip":id.0,"frames":b-a}));
     }
     let rate = s.sample_rate.hz();
@@ -356,7 +359,8 @@ fn restore_transients(
     let a = start.saturating_sub(130);
     let b = (start + range.len() + 130).min(clip.length as usize);
     let mut data = soundcraft_mix::source_span(media, offset as usize + a, b - a).map_err(|m| bad(EDIT, m))?;
-    let local = data.get_mut(index).filter(|v| v.len() == b - a).ok_or_else(|| bad(EDIT, "Missing repair context"))?;
+    let local =
+        data.get_mut(index).filter(|v| v.len() == b - a && v.iter().all(|x| x.is_finite())).ok_or_else(|| bad(EDIT, "Missing repair context"))?;
     if op == "declick" {
         diagnostics::declick(local);
     } else {
@@ -428,19 +432,40 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
         })
         .collect();
     for id in ids {
-        let k = format!("wave_private.{}", id.0);
-        if !from.edit.values.contains_key(&k) || e.session().source(id).is_some() {
-            continue;
-        }
-        if let (Some(src), Some(audio)) = (from.source(id), from.pool.get(id)) {
-            let s = e.session_mut();
-            s.next_id = s.next_id.max(id.0.saturating_add(1));
-            s.sources.push(src.clone());
-            s.pool.insert(id, std::sync::Arc::clone(audio));
-            s.edit.values.insert(k, 1.);
+        if from.edit.values.contains_key(&format!("wave_private.{}", id.0))
+            && let (Some(src), Some(audio)) = (from.source(id), from.pool.get(id))
+        {
+            e.clipboard.retained_audio.entry(id).or_insert_with(|| crate::ClipboardAudio(src.name.clone(), std::sync::Arc::clone(audio)));
         }
     }
 }
+
+pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) {
+    let mut remap = std::collections::BTreeMap::new();
+    for (old, media) in std::mem::take(&mut cb.retained_audio) {
+        if !cb.tracks.iter().flatten().any(|c| matches!(c.content,ClipContent::Audio{source,..} if source==old)) {
+            continue;
+        }
+        let id = if e.session().pool.get(old).is_some_and(|audio| std::sync::Arc::ptr_eq(audio, &media.1)) {
+            old
+        } else {
+            let s = e.session_mut();
+            let id = crate::io::adopt_wave_audio(s, &media.0, std::sync::Arc::clone(&media.1));
+            s.edit.values.insert(format!("wave_private.{}", id.0), 1.);
+            id
+        };
+        remap.insert(old, id);
+        cb.retained_audio.insert(id, media);
+    }
+    for c in cb.tracks.iter_mut().flatten() {
+        if let ClipContent::Audio { source, .. } = &mut c.content
+            && let Some(id) = remap.get(source)
+        {
+            *source = *id;
+        }
+    }
+}
+
 pub(crate) fn collect_private(e: &mut Engine) {
     let ids: Vec<_> =
         e.session().edit.values.keys().filter_map(|k| k.strip_prefix("wave_private.")?.parse().ok().map(soundcraft_model::SourceId)).collect();
@@ -456,7 +481,13 @@ fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
         if s.edit.values.contains_key(&marker)
             && s.clips_using(old).next().is_none()
             && !s.room_tone.is_some_and(|r| r.source == old)
-            && !s.edit.values.iter().any(|(k, v)| k.starts_with("elastic.") && k.ends_with(".src") && *v == old.0 as f64)
+            && !s.edit.values.iter().any(|(k, v)| {
+                *v == old.0 as f64
+                    && k.strip_prefix("elastic.")
+                        .and_then(|k| k.strip_suffix(".src"))
+                        .and_then(|id| id.parse().ok())
+                        .is_some_and(|id| s.find_clip(ClipId(id)).is_some())
+            })
             && !e.clipboard.tracks.iter().flatten().any(|c| matches!(c.content, ClipContent::Audio{source,..} if source==old))
         {
             let s = e.session_mut();
@@ -488,11 +519,35 @@ mod tests {
         (Engine::new(s), a, b)
     }
     #[test]
+    fn waveform_trim_maps_original_span_once() {
+        let (mut e, id, _) = fixture();
+        let s = e.session_mut();
+        let c = s.find_clip_mut(id).unwrap();
+        c.length = files::PAGE as i64 + 2000;
+        if let ClipContent::Audio { offset, .. } = &mut c.content {
+            *offset = 1000;
+        }
+        for (k, v) in [("src", 1.), ("off", 13.), ("len", files::PAGE as f64), ("ratio", 2.)] {
+            s.edit.values.insert(format!("elastic.{}.{k}", id.0), v);
+        }
+        let view = files::page(s, id, 1).unwrap();
+        let key = |part: &str| format!("elastic.{}.{part}", id.0);
+        let base = 13. + (files::PAGE as f64 + 1000.) / 2.;
+        assert_eq!(view.edit.values[&key("off")], base);
+        assert_eq!(view.edit.values[&key("len")], 1000.);
+        e.execute(EDIT, &json!({"clip":id.0,"operation":"trim","page":1,"start":100,"end":500})).unwrap();
+        assert_eq!(e.session().edit.values[&key("off")], base + 50.);
+        assert_eq!(e.session().edit.values[&key("len")], 200.);
+    }
+    #[test]
     fn waveform_page_keeps_bypass_and_warp() {
         let (mut e, id, _) = fixture();
         let s = e.session_mut();
         let c = s.find_clip_mut(id).unwrap();
         c.length = 2 * files::PAGE as i64;
+        if let ClipContent::Audio { offset, .. } = &mut c.content {
+            *offset = 0;
+        }
         s.edit.set_flag(&format!("clip_fx.bypass.{}", id.0), true);
         for (k, v) in [("src", 1.), ("off", 13.), ("len", files::PAGE as f64)] {
             s.edit.values.insert(format!("elastic.{}.{k}", id.0), v);
@@ -502,6 +557,12 @@ mod tests {
         assert!(view.edit.flag(&format!("clip_fx.bypass.{}", right.id.0)));
         assert_eq!(view.edit.values[&format!("elastic.{}.off", right.id.0)], 13. + files::PAGE as f64 / 2.);
         assert_eq!(view.edit.values[&format!("elastic.{}.len", right.id.0)], files::PAGE as f64 / 2.);
+    }
+    #[test]
+    fn waveform_declip_skips_nonfinite_samples() {
+        let mut x = [0., 0., f32::NAN, 0., 0.];
+        diagnostics::declip(&mut x);
+        assert!(x[2].is_nan());
     }
     #[test]
     fn waveform_clipboard_survives_history_swaps() {
@@ -518,9 +579,18 @@ mod tests {
         .unwrap();
         e.clipboard.tracks = vec![vec![c]];
         assert!(e.redo());
-        assert!(e.session().source(source).is_some());
+        assert!(e.session().source(source).is_none());
+        assert!(e.clipboard.retained_audio.contains_key(&source));
+        assert!(e.undo());
+        assert!(e.undo());
+        assert!(!e.is_dirty());
+        let next = e.session().next_id;
+        assert!(e.session().pool.get(source).is_none());
+        assert!(next <= source.0);
+        let mut cb = e.clipboard.clone();
+        adopt_clipboard(&mut e, &mut cb);
         assert!(e.session().pool.get(source).is_some());
-        e.clipboard.tracks.clear();
+        e.clipboard = crate::Clipboard::default();
         collect_private(&mut e);
         assert!(e.session().pool.get(source).is_none());
     }

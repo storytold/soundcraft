@@ -369,7 +369,7 @@ impl Editor {
                 let r=ui.label(text("File path"));
                 ui.text_edit_singleline(&mut self.path).labelled_by(r.id);
                 if ui.button(text("Import file")).clicked(){
-                    crate::import::start(app,json!({"path":self.path,"wave_editor_epoch":app.doc_epoch,"wave_generation":app.wave_generation}));
+                    crate::import::queue_wave(app,json!({"path":self.path,"wave_editor_epoch":app.doc_epoch,"wave_generation":app.wave_generation}));
                     self.message=text("Import queued").to_string();
                 }
                 ui.add_enabled_ui(self.band.is_none() && self.tools.mode==Mode::Rectangle && !app.engine.transport.recording,|ui|{
@@ -551,9 +551,9 @@ impl Editor {
     fn plot(&mut self, ui: &mut Ui, rate: f32, position: i64, height: f32, scripted_drag: bool) {
         let t = Tokens::current();
         let (rect, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+        ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("wave_canvas_focus"), res.id));
         if res.drag_started() || res.clicked() {
             res.request_focus();
-            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("wave_canvas_focus"), res.id));
         }
         res.widget_info(|| {
             egui::WidgetInfo::labeled(
