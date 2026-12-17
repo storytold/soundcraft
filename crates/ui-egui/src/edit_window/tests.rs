@@ -5102,3 +5102,80 @@ fn queued_motion_into_the_timeline_does_not_move_the_press_origin() {
     assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
     assert_eq!(h.state().edit_layout.scroll_y, y);
 }
+
+/// A middle pan leaves sampler drop targets registered for the current UI pass.
+#[test]
+fn middle_pan_keeps_instrument_lane_and_shell_drop_routing() {
+    #[derive(Debug)]
+    struct Dropped(std::path::PathBuf);
+    impl egui::DroppedFile for Dropped {
+        fn path(&self) -> &std::path::Path {
+            &self.0
+        }
+
+        #[cfg(not(target_arch = "wasm32"))]
+        fn bytes(&self) -> Result<Vec<u8>, String> {
+            Ok(Vec::new())
+        }
+
+        #[cfg(target_arch = "wasm32")]
+        fn bytes_async(&self) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<Vec<u8>, String>> + '_>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    fn step_with_hook(h: &mut Harness<SoundApp>) {
+        let mut raw = std::mem::take(h.input_mut());
+        let ctx = h.ctx.clone();
+        h.state_mut().raw_input_hook(&ctx, &mut raw);
+        *h.input_mut() = raw;
+        h.step();
+    }
+
+    let engine = soundcraft_engine::demo::demo_engine();
+    let keys = engine.session().tracks.iter().find(|t| t.name == "Keys").unwrap().id;
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let s = h.state().engine.session();
+    let row = h.state().edit_layout.rows.iter().find(|(id, _)| *id == keys.0).unwrap().1;
+    let lane = lane_rect(s, s.track(keys).unwrap(), rect(row), tl).intersect(tl);
+    assert!(lane.is_positive());
+    let press = lane.center();
+    let end = press - vec2(32.0, 0.0);
+    let selection = s.edit.selection;
+    let clips = s.edit.selected_clips.clone();
+    let tracks = s.edit.selected_tracks.clone();
+    let scroll = s.edit.zoom.scroll;
+    let undo = h.state().engine.undo_history().len();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(press),
+        egui::Event::PointerButton { pos: press, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(end),
+    ]);
+    step_with_hook(&mut h);
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    assert!(h.state().engine.session().edit.zoom.scroll > scroll);
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("sample.wav".into())));
+    step_with_hook(&mut h);
+    let reads = h.state_mut().take_sample_reads();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0].track, keys);
+    assert!(h.state_mut().take_dropped_files().is_empty());
+
+    // A drop outside the timeline's sampler lane still goes to the shell.
+    let outside = pos2(tl.min.x - 20.0, tl.min.y - 10.0);
+    h.input_mut().events.extend([
+        egui::Event::PointerButton { pos: end, button: egui::PointerButton::Middle, pressed: false, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(outside),
+    ]);
+    step_with_hook(&mut h);
+    h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("outside.wav".into())));
+    step_with_hook(&mut h);
+    assert!(h.state_mut().take_sample_reads().is_empty());
+    assert_eq!(h.state_mut().take_dropped_files().len(), 1);
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selection, selection);
+    assert_eq!(s.edit.selected_clips, clips);
+    assert_eq!(s.edit.selected_tracks, tracks);
+    assert_eq!(h.state().engine.undo_history().len(), undo);
+}
