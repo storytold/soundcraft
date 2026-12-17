@@ -237,18 +237,19 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             continue;
         }
         let out_len = soundcraft_time::to_samples(base.length as f64 * ratio).max(1);
+        let source_len = source_frames(&base)?;
         let Some(src) = super::more_util::render_stretched(s, "clip.elastic_properties", &base, out_len)? else { continue };
         if let soundcraft_model::ClipContent::Audio { source, offset } = base.content {
             s.edit.values.insert(key("src"), source.0 as f64);
             s.edit.values.insert(key("off"), offset as f64);
-            s.edit.values.insert(key("len"), base.length as f64);
+            s.edit.values.insert(key("len"), source_len as f64);
         }
         // A re-render starts a fresh, complete source-to-render mapping.
         for part in ["anchor", "base_off", "base_len"] {
             s.edit.values.remove(&key(part));
         }
         s.edit.values.insert(key("render"), src.0 as f64);
-        s.edit.values.insert(key("ratio"), ratio);
+        s.edit.values.insert(key("ratio"), out_len as f64 / source_len as f64);
         let mut nc = base;
         nc.content = soundcraft_model::ClipContent::Audio { source: src, offset: 0 };
         nc.length = out_len;
@@ -265,12 +266,12 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let mut n = 0;
     for id in &ids {
-        let key = |k: &str| format!("elastic.{}.{k}", id.0);
         if s.find_clip(*id).is_none() {
             continue;
         }
         let key_src = format!("elastic.{}.src", id.0);
         if s.edit.values.get(&key_src).is_some_and(|id| s.source(soundcraft_model::SourceId(*id as u64)).is_none()) {
+            clear_warp(s, *id);
             continue;
         }
         let orig = warp_original(s, *id)?;
@@ -283,11 +284,23 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
                 n += 1;
             }
         }
-        for k in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len"] {
-            s.edit.values.remove(&key(k));
-        }
+        clear_warp(s, *id);
     }
     Ok(json!({"restored": n}))
+}
+
+pub(super) fn clear_warp(s: &mut soundcraft_model::Session, id: ClipId) {
+    for k in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len"] {
+        s.edit.values.remove(&format!("elastic.{}.{k}", id.0));
+    }
+}
+
+// Match render_stretched: timeline duration includes non-destructive tempo conform.
+fn source_frames(c: &soundcraft_model::Clip) -> Result<Samples> {
+    if c.length <= 0 || !c.stretch.is_finite() || c.stretch <= 0. {
+        return Err(bad("clip.remove_warp", "Invalid stretched source duration"));
+    }
+    Ok(soundcraft_time::to_samples(c.length as f64 / c.stretch).max(1))
 }
 
 /// Keep the entire input span independent of the currently exposed trim handles.
@@ -304,7 +317,8 @@ impl WarpMap {
         let get = |k: &str| s.edit.values.get(&format!("elastic.{}.{k}", id.0)).copied();
         let invalid = || bad("clip.remove_warp", "Incomplete original audio mapping. The clip was left unchanged.");
         let Some(src) = get("src") else {
-            if ["base_len", "len", "off", "render"].iter().any(|k| get(k).is_some()) {
+            // Older builds remove the original keys but leave newer extension fields.
+            if ["len", "off", "ratio"].iter().any(|k| get(k).is_some()) {
                 return Err(invalid());
             }
             return Ok(None);
@@ -331,7 +345,7 @@ impl WarpMap {
         let invalid = || bad("clip.remove_warp", "The original span cannot be determined safely. The clip was left unchanged.");
         let soundcraft_model::ClipContent::Audio { offset, .. } = c.content else { return Err(invalid()) };
         let start = offset.checked_sub(self.anchor).filter(|x| *x >= 0).ok_or_else(invalid)?;
-        let end = start.checked_add(c.length).ok_or_else(invalid)?;
+        let end = start.checked_add(source_frames(c)?).ok_or_else(invalid)?;
         let full = soundcraft_time::to_samples(self.length as f64 * self.ratio).max(1);
         if end > full {
             return Err(invalid());
@@ -653,6 +667,52 @@ mod tests {
         let restored = e.session().find_clip(id).unwrap().1;
         assert_eq!(restored.length, original.length);
         assert_eq!(restored.content, original.content);
+    }
+    #[test]
+    fn waveform_conform_before_and_after_render_preserves_source() {
+        for before in [true, false] {
+            let (mut e, _, id) = elastic_clip(12000, 500, 12000);
+            let original = e.session().find_clip(id).unwrap().1.clone();
+            let args = json!({"clips":[id.0],"ratio":2.});
+            if before {
+                e.execute("clip.conform_to_tempo", &json!({"clips":[id.0],"source_bpm":240})).unwrap();
+            }
+            e.execute("clip.elastic_properties", &args).unwrap();
+            if !before {
+                e.execute("clip.conform_to_tempo", &json!({"clips":[id.0],"source_bpm":60})).unwrap();
+            }
+            e.execute("clip.remove_warp", &args).unwrap();
+            let clip = e.session().find_clip(id).unwrap().1;
+            assert_eq!(clip.length, original.length);
+            assert_eq!(clip.content, original.content);
+        }
+    }
+    #[test]
+    fn waveform_baked_gain_can_warp_again_and_undo_restores_mapping() {
+        let (mut e, _, id) = elastic_clip(12000, 500, 12000);
+        let args = json!({"clips":[id.0],"ratio":2.});
+        e.execute("clip.elastic_properties", &args).unwrap();
+        let k = format!("elastic.{}.src", id.0);
+        e.execute("clip.gain_render", &args).unwrap();
+        assert!(!e.session().edit.values.contains_key(&k));
+        assert!(e.undo());
+        assert!(e.session().edit.values.contains_key(&k));
+        assert!(e.redo());
+        let baked = e.session().find_clip(id).unwrap().1.source().unwrap();
+        e.execute("clip.elastic_properties", &args).unwrap();
+        e.execute("clip.remove_warp", &args).unwrap();
+        assert_eq!(e.session().find_clip(id).unwrap().1.source(), Some(baked));
+    }
+    #[test]
+    fn waveform_zero_repair_preserves_warp_and_history() {
+        let (mut e, _, id) = elastic_clip(12000, 500, 12000);
+        let args = json!({"clips":[id.0],"ratio":2.});
+        e.execute("clip.elastic_properties", &args).unwrap();
+        let before = e.session_arc();
+        e.execute("clip.waveform_edit", &json!({"clip":id.0,"operation":"repair","low_hz":100,"high_hz":400,"strength":0,"start":5000,"end":8000}))
+            .unwrap();
+        assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()));
+        assert_eq!(e.execute("clip.remove_warp", &args).unwrap()["restored"], 1);
     }
     #[test]
     fn waveform_safety_repeated_trims_round_once() {
