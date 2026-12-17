@@ -1072,6 +1072,17 @@ pub(crate) fn file_key(p: &Path) -> PathBuf {
     std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf())
 }
 
+/// When a file was last written and how long it is: what tells one version of it from the next.
+pub(crate) type FileStamp = (std::time::SystemTime, u64);
+
+/// The [`FileStamp`] of the file at `path`. `None` when the file may not be read or can't be asked.
+/// A file written again at the same length within the clock's step has the same stamp.
+pub(crate) fn file_stamp(p: &Path) -> Option<FileStamp> {
+    crate::file_access::check_read(p).ok()?;
+    let m = std::fs::metadata(p).ok()?;
+    Some((m.modified().ok()?, m.len()))
+}
+
 /// Hands a finished file (name, bytes) to the person on a host without a filesystem: the web app
 /// installs one that starts a download. Native builds write files and never install it.
 pub type DeliverHook = fn(&str, &[u8]) -> std::result::Result<(), String>;

@@ -201,6 +201,8 @@ pub(super) fn metadata(info: &craft_audio::AudioInfo, rate: u32) -> (FileFormat,
 pub struct PreparedMovie {
     pub(crate) key: PathBuf,
     pub(crate) rate: u32,
+    /// The file's [`file_stamp`] before it was read: an offer is placed only while the file still has it.
+    pub(crate) stamp: Option<super::FileStamp>,
     pub(crate) picture: std::result::Result<soundcraft_video::MovieInfo, String>,
     pub(crate) audio: Result<(craft_audio::AudioInfo, Arc<SourceAudio>)>,
 }
@@ -209,6 +211,11 @@ impl PreparedMovie {
     /// Whether the file has neither a readable picture nor audio: importing it fails.
     pub fn is_empty(&self) -> bool {
         self.picture.is_err() && self.audio.is_err()
+    }
+
+    /// Whether the file at `path` still has the stamp it had before this was read from it.
+    pub(crate) fn read_from_the_file_as_it_is(&self, path: &Path) -> bool {
+        self.stamp.is_some() && self.stamp == super::file_stamp(path)
     }
 }
 
@@ -222,8 +229,10 @@ pub(crate) fn soundtrack_name(path: &str) -> String {
 /// Reads the movie at `path` and prepares it for a session at `rate`. Thread-safe and slow (the whole file is
 /// read and its soundtrack decoded): run it off the UI thread. Fails only when the file cannot be read.
 pub fn prepare_movie(path: &str, rate: u32) -> Result<PreparedMovie> {
+    // Taken before the read: a file that changes while it is read has another stamp when it is placed.
+    let stamp = super::file_stamp(Path::new(path));
     let bytes = read_file(path)?;
-    Ok(prepare_movie_bytes(path, bytes, rate))
+    Ok(PreparedMovie { stamp, ..prepare_movie_bytes(path, bytes, rate) })
 }
 
 /// [`prepare_movie`] for a movie already in memory.
@@ -231,7 +240,7 @@ pub(crate) fn prepare_movie_bytes(path: &str, bytes: Vec<u8>, rate: u32) -> Prep
     let bytes: Arc<[u8]> = bytes.into();
     let picture = soundcraft_video::Movie::open(Arc::clone(&bytes)).map(|m| m.info().clone()).map_err(|e| e.to_string());
     let audio = decode_import_bytes(&soundtrack_name(path), &bytes, rate);
-    PreparedMovie { key: file_key(Path::new(path)), rate, picture, audio }
+    PreparedMovie { key: file_key(Path::new(path)), rate, stamp: None, picture, audio }
 }
 
 /// Place a prepared movie's soundtrack on a new audio track, as `import_audio_bytes` does.
