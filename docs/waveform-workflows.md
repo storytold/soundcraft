@@ -15,6 +15,6 @@ Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns
 
 In Audio tools > Effect rack add, bypass, reorder or remove up to twelve built-in offline effects. Preview or enable Refresh preview on change to render the selected interval again. This is a synchronous render, so long selections may pause the UI. Capture preset exposes editable JSON to copy and reuse. Presets are not persisted across sessions automatically. Operation rack accepts a rack array of objects with id, bypass and params. No tails are appended beyond the selection.
 
-Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit that would split a fade is refused.
+Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit is refused if splitting the clip at a page boundary would cut through a fade.
 
 Scan positions are offsets from the beginning of the scanned interval.
