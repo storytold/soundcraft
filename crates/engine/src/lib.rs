@@ -492,21 +492,8 @@ impl Engine {
         self.stopped_bar_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
-        // Never import a prior document's payload. A matching destination
-        // buffer can still carry clip labels and auto-rename schemes.
-        self.clipboard.retained_audio.retain(|id, media| {
-            let Some(target) = s.pool.get(*id) else { return false };
-            if !Arc::ptr_eq(&media.1, target)
-                && (soundcraft_mix::streamed(target).is_some()
-                    || soundcraft_mix::streamed(&media.1).is_some()
-                    || media.1.buffer.sample_rate != target.buffer.sample_rate
-                    || media.1.buffer.channels != target.buffer.channels)
-            {
-                return false;
-            }
-            media.1 = Arc::clone(target);
-            true
-        });
+        // Preserve the copied identity across A -> B -> A. After switching
+        // documents, paste must validate every used audio lane against the target.
         self.clipboard.audio_detached = self.clipboard.tracks.iter().flatten().any(|c| c.is_audio());
         self.wave_copy = None;
         self.doc = Arc::new(s);
