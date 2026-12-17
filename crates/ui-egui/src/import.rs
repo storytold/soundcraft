@@ -197,7 +197,11 @@ fn linking(params: &Value) -> bool {
 
 /// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
 fn run_now(app: &mut SoundApp, params: Value) -> bool {
-    let switch = params["wave_editor_epoch"].as_u64() == Some(app.doc_epoch) && app.wave_editor.is_some();
+    if params.get("wave_editor_epoch").is_some() && params["wave_editor_epoch"].as_u64() != Some(app.doc_epoch) {
+        app.ui.status = crate::localization::text("Import cancelled").to_owned();
+        return false;
+    }
+    let switch = params["wave_generation"].as_u64() == Some(app.wave_generation) && app.wave_editor.is_some();
     match app.run("file.import_audio", params) {
         Ok(v) => {
             if switch
@@ -205,6 +209,7 @@ fn run_now(app: &mut SoundApp, params: Value) -> bool {
                 && let Err(msg) = crate::wave_editor::open(app, &serde_json::json!({"clip":id}))
             {
                 app.ui.status = msg;
+                return false;
             }
             true
         }
@@ -283,6 +288,14 @@ mod tests {
         assert!(app.ui.status.starts_with("Imported next.wav"));
     }
 
+    #[test]
+    fn waveform_import_cannot_enter_replacement_session() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let params = json!({"path":tone_wav("late.wav"),"wave_editor_epoch":app.doc_epoch,"wave_generation":app.wave_generation});
+        app.run("session.new", json!({})).unwrap();
+        assert!(!super::run_now(&mut app, params));
+        assert!(app.engine.session().sources.is_empty());
+    }
     /// Issue #597: starting an import returns at once; the clip lands, as one undo step, later.
     #[test]
     fn import_runs_in_the_background_and_places_one_undoable_clip() {

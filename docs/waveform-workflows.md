@@ -19,7 +19,7 @@ In Audio tools > Effect rack add, bypass, reorder or remove up to twelve built-i
 
 Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable target and soft peak control) and duck (dialogue is the ID of an overlapping clip). The detector uses raw samples before mixer processing. Set threshold, target and depth in dB and release_ms in milliseconds. The result is a rendered edit with undo, not an automation lane. The detector follows level, so loud background sounds can trigger it too.
 
-Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit that would split a fade is refused.
+Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit is refused if splitting the clip at a page boundary would cut through a fade.
 
 Scan positions are offsets from the beginning of the scanned interval.
 

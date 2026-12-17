@@ -136,6 +136,8 @@ pub(crate) struct AudioState {
     pub(crate) shared: Arc<Shared>,
     pub(crate) session: Arc<Session>,
     pub(crate) mix: MixEngine,
+    mix_rate: f32,
+    other_rate: f32,
     other_mix: Box<MixEngine>,
     audition: bool,
     audition_channel: Option<usize>,
@@ -251,6 +253,8 @@ impl AudioState {
             shared,
             mix: new_engine(sr),
             other_mix: Box::new(new_engine(sr)),
+            mix_rate: sr,
+            other_rate: sr,
             audition: false,
             audition_channel: None,
             session,
@@ -344,13 +348,18 @@ impl AudioState {
                     // Keep the document mixer and its plugin instances parked during audition.
                     if preview != self.audition {
                         std::mem::swap(&mut self.mix, &mut *self.other_mix);
+                        std::mem::swap(&mut self.mix_rate, &mut self.other_rate);
                         self.audition = preview;
                     }
                     self.audition_channel = if preview { s.edit.values.get("wave_monitor_channel").map(|v| *v as usize) } else { None };
                     changed = true;
-                    if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
+                    if (s.sample_rate.as_f64() - f64::from(self.mix_rate)).abs() > 0.5 {
+                        self.mix_rate = s.sample_rate.as_f64() as f32;
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
-                        let _ = self.garbage.send(old.drain_plugins());
+                        let retired = old.drain_plugins();
+                        if !retired.is_empty() {
+                            let _ = self.garbage.send(retired);
+                        }
                         self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
                     }
                     self.mix.adopt(instances);
