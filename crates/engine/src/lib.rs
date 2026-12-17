@@ -403,9 +403,9 @@ impl Engine {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
-        self.keep_options(&cur, &h.before, &h.after);
+        let (before, after) = self.keep_options(&cur, &h.before, &h.after);
         self.keep_runtime_track_states(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, before: h.before, after: h.after });
+        self.redo.push(HistoryEntry { label: h.label, doc: cur, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -416,9 +416,9 @@ impl Engine {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
-        self.keep_options(&cur, &h.after, &h.before);
+        let (after, before) = self.keep_options(&cur, &h.after, &h.before);
         self.keep_runtime_track_states(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, before: h.before, after: h.after });
+        self.undo.push(HistoryEntry { label: h.label, doc: cur, before, after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -441,12 +441,21 @@ impl Engine {
     /// The `options.*` commands make no undo step, so Undo and Redo keep each Options setting as
     /// it is now, unless the step itself changed it (Create Click Track turns Click on) and it is
     /// still as the step left it: then it moves with the step. The step goes from `from` to `to`.
-    fn keep_options(&mut self, now: &Session, to: &undo_options::Options, from: &undo_options::Options) {
-        let want = to.across(from, &undo_options::Options::of(&now.edit));
+    /// Return the actual destination and source so reversing this step only reverses settings
+    /// it moved. A manual override preserved here must survive the return trip too.
+    fn keep_options(
+        &mut self,
+        now: &Session,
+        to: &undo_options::Options,
+        from: &undo_options::Options,
+    ) -> (undo_options::Options, undo_options::Options) {
+        let current = undo_options::Options::of(&now.edit);
+        let want = to.across(from, &current);
         // Copy only when some setting has to change, so shared snapshots stay shared.
         if undo_options::Options::of(&self.doc.edit) != want {
             want.apply(&mut Arc::make_mut(&mut self.doc).edit);
         }
+        (want, current)
     }
 
     /// Undo and Redo must not restore live input states captured in document snapshots. A track

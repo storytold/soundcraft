@@ -575,10 +575,19 @@ fn undoing_create_click_track_turns_click_back_off() {
     run(&mut e, "options.click", json!({"value": false}));
     assert!(e.undo());
     assert_eq!((tracks(&e), click(&e)), (n, false));
+    assert!(e.redo());
+    assert!(tracks(&e) > n && !click(&e), "Redo restores the track but respects manual Click off");
+    assert!(e.undo());
+    // Start a fresh step so Redo also has a Click change to preserve against.
+    run(&mut e, "track.create_click", json!({}));
+    assert!(e.undo());
+    assert!(!click(&e));
     // Turned on by hand after Undo: Redo leaves it on.
     run(&mut e, "options.click", json!({"value": true}));
     assert!(e.redo());
     assert!(click(&e), "Click stays as set");
+    assert!(e.undo());
+    assert!(click(&e), "Undo respects manual Click on after Redo");
 }
 
 #[test]
