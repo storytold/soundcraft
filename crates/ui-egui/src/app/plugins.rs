@@ -70,6 +70,10 @@ impl SoundApp {
             return;
         }
         self.show_plugin_window((track, slot), false);
+        // A replaced insert in an open window has a new, closed editor, which the window does not open.
+        if self.player.as_ref().is_some_and(|p| !p.editor_open(track, slot)) {
+            self.open_slot_editor((track, slot));
+        }
     }
 
     /// Parameter edits made in plugin editors go into the session (one undo step per gesture).

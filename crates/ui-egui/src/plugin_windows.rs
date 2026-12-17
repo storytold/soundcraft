@@ -129,16 +129,18 @@ impl SoundApp {
 
     /// Opens the own editor of the hosted plugin in `at`, if it has one, as its window opens. A
     /// failure goes to the status line.
-    fn open_slot_editor(&mut self, at: Slot) {
+    pub(crate) fn open_slot_editor(&mut self, at: Slot) {
         let Some(p) = &self.player else { return };
         if !p.has_editor(at.0, at.1) {
             return;
         }
         let Err(e) = p.open_editor(at.0, at.1) else { return };
         let reason = crate::localization::error_text(&e.to_string());
-        let plugin = self.engine.session().track(at.0).and_then(|t| {
-            if at.1 == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(at.1)?.as_ref() }
-        });
+        let plugin = self
+            .engine
+            .session()
+            .track(at.0)
+            .and_then(|t| if at.1 == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(at.1)?.as_ref() });
         let name = plugin.map_or("", |i| crate::mix_window::plugin_info(&i.plugin).map_or(i.plugin.as_str(), |info| info.name));
         let status = format!("{name}: {reason}");
         self.ui.status = status;
