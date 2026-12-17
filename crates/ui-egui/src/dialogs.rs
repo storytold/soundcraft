@@ -695,6 +695,16 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
     }
 }
 
+/// Whether `d` is a Place Take question that no longer describes what Place would do. It is about the takes and the
+/// edit-locked clips it named: another pass (from the control port, say) changed what is held, or Undo or a lock
+/// changed the edit-locked clips under a take. Such a question closes, so Place never places takes it did not
+/// describe or cuts a clip it did not name.
+fn place_takes_question_is_stale(app: &SoundApp, d: &Dialog) -> bool {
+    let Dialog::PlaceTakes { held, under, .. } = d else { return false };
+    *held != app.engine.locked_takes.held
+        || *under != soundcraft_engine::io::edit_locked_under_held(app.engine.session(), &app.engine.locked_takes.held)
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -711,13 +721,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.shown = false;
         return;
     };
-    // A Place Take question is about the takes and the edit-locked clips it named. Another pass (from the control
-    // port, say) changed what is held, or Undo or a lock changed the edit-locked clips under a take: close it, so
-    // Place never places takes it did not describe or cuts a clip it did not name.
-    if let Dialog::PlaceTakes { held, under, .. } = &d
-        && (*held != app.engine.locked_takes.held
-            || *under != soundcraft_engine::io::edit_locked_under_held(app.engine.session(), &app.engine.locked_takes.held))
-    {
+    if place_takes_question_is_stale(app, &d) {
         app.dialogs.shown = false;
         return;
     }
@@ -1073,14 +1077,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             // Decoded in the background so a long file doesn't freeze the app (#597).
             crate::import::start(app, params);
         } else {
-            match run_then(app, &cmd, params) {
-                Ok(v) if cmd == "transport.place_held_takes" => app.ui.status = placed_takes_status(&v),
-                Ok(v) if cmd == "file.export_clips" => {
-                    app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
-                }
-                Ok(_) => {}
-                Err(e) => app.ui.status = e,
-            }
+            run_dialog_action(app, &cmd, params);
         }
     }
     if saving
@@ -1094,6 +1091,19 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.open = Some(d);
     }
     setup_forms::close_stale(app);
+}
+
+/// Run the command a dialog's OK chose (`run_then`), and say on the status line what it did when that is not
+/// shown elsewhere, or why it failed.
+fn run_dialog_action(app: &mut SoundApp, cmd: &str, params: Value) {
+    match run_then(app, cmd, params) {
+        Ok(v) if cmd == "transport.place_held_takes" => app.ui.status = placed_takes_status(&v),
+        Ok(v) if cmd == "file.export_clips" => {
+            app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+        }
+        Ok(_) => {}
+        Err(e) => app.ui.status = e,
+    }
 }
 
 /// What the status line says after `transport.place_held_takes`: the clips placed, whether a locked clip was cut,

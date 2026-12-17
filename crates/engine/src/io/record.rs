@@ -155,7 +155,7 @@ fn add_recording_in(
             files.push(file);
         }
         let all_read = files.len() == count;
-        let (clips, skipped, problems) = place_take(e.session_mut(), tid, files, start, pass, punch, stream, &mut locks);
+        let (clips, skipped, problems) = place_take(e.session_mut(), tid, files, TakeLayout { start, pass, punch }, stream, &mut locks);
         for problem in problems {
             e.message(problem);
         }
@@ -225,6 +225,15 @@ fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
     Ok(TakeFile { path: path.to_path_buf(), len: i64::try_from(len).unwrap_or(i64::MAX), resampled, audio: None })
 }
 
+/// Where a take goes: its files start at `start`, split into passes of `pass` when loop recording,
+/// and are cut to `punch` when there is one.
+#[derive(Clone, Copy)]
+struct TakeLayout {
+    start: Samples,
+    pass: Option<Samples>,
+    punch: Option<Range>,
+}
+
 /// Place one track's take, from its files in order, as [`add_recording_in`] says. A file that
 /// holds a kept span and isn't loaded yet is loaded now; one that can't be ends the take there,
 /// as an unreadable file does, and what went wrong is returned beside the clips, after the take's
@@ -234,12 +243,11 @@ fn place_take(
     s: &mut Session,
     tid: TrackId,
     files: Vec<TakeFile>,
-    start: Samples,
-    pass: Option<Samples>,
-    punch: Option<Range>,
+    layout: TakeLayout,
     stream: bool,
     locks: &mut TakesOverLocked<'_>,
 ) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>, Vec<String>) {
+    let TakeLayout { start, pass, punch } = layout;
     let mut problems = Vec::new();
     // A track deleted while it recorded gets nothing: none of its files is placed from.
     if s.track(tid).is_none() {
@@ -889,9 +897,7 @@ mod record_tests {
             e.session_mut(),
             vox,
             std::mem::take(&mut take),
-            0,
-            None,
-            Some(Range::new(100, 500)),
+            TakeLayout { start: 0, pass: None, punch: Some(Range::new(100, 500)) },
             true,
             &mut TakesOverLocked::keep(&mut LockedTakes::default()),
         );
@@ -907,9 +913,7 @@ mod record_tests {
             e.session_mut(),
             vox,
             take,
-            0,
-            None,
-            Some(Range::new(100, 800)),
+            TakeLayout { start: 0, pass: None, punch: Some(Range::new(100, 800)) },
             true,
             &mut TakesOverLocked::keep(&mut LockedTakes::default()),
         );
