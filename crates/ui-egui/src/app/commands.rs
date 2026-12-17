@@ -78,6 +78,14 @@ impl SoundApp {
                 if id == "view.zoom_toggle_cancel" && v["canceled"] == true {
                     self.edit_layout.forget_zoom_back();
                 }
+                if id == "edit.heal"
+                    && let (Some(healed), Some(skipped)) = (v["healed"].as_u64(), v["skipped"].as_array())
+                {
+                    let count = skipped.len();
+                    self.ui.status = crate::localized_format!("Healed: {healed}. Skipped: {count}.", healed = healed, count = count);
+                    self.ui.announcement = self.ui.status.clone();
+                    self.ui.announcements += 1;
+                }
                 if matches!(id, "edit.undo" | "edit.redo") {
                     self.dialogs.history_moved();
                 }
