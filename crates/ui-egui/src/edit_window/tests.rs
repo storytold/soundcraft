@@ -3146,7 +3146,11 @@ fn marker_lines_show_over_folder_lanes_and_gutters_but_go_under_clips() {
     let (body_i, body) = *clip_bodies(&h, a_start).first().expect("clip A's body is painted");
     assert!(body.min.x < x && x < body.max.x, "the marker falls inside clip A");
     let across_body: Vec<_> = lines.iter().filter(|(_, y0, y1)| *y0 < body.max.y && *y1 > body.min.y).collect();
-    assert!(across_body.iter().any(|(_, y0, _)| *y0 >= top.min.y), "the clip's lane gets its own marker line");
+    // The window-wide line runs past the row, so only a line inside the row is the lane's own.
+    assert!(
+        across_body.iter().any(|(_, y0, y1)| *y0 >= top.min.y - 0.5 && *y1 <= top.max.y + 0.5),
+        "the clip's lane gets its own marker line: {lines:?}"
+    );
     assert!(across_body.iter().all(|(i, _, _)| *i < body_i), "clip A covers every marker line behind it: {lines:?}, body at {body_i}");
     assert!(lines.iter().any(|(_, y0, y1)| *y0 >= folder_row.min.y && *y1 <= folder_row.max.y + 0.5), "the folder lane shows the line: {lines:?}");
     assert!(lines.iter().any(|(_, y0, y1)| *y0 <= top.max.y && *y1 >= folder_row.min.y), "the line runs through the gutter between them: {lines:?}");
@@ -3207,6 +3211,31 @@ fn marker_lines_show_through_empty_alternate_playlist_lanes() {
                 if stroke.color == colour && (p.x - x).abs() < 0.5 && p.y.min(q.y) <= lane.min.y + 0.5 && p.y.max(q.y) >= lane.max.y - 0.5)
     });
     assert!(over, "a marker line is painted over the empty alternate lane's background");
+}
+
+#[test]
+fn marker_lines_cross_track_marker_lanes() {
+    let colour = [200, 40, 40];
+    let mut h = track_lane_harness(|e, _| {
+        e.session_mut().edit.set_flag("view.marker.ruler_lines", true);
+    });
+    let at = sample_at(h.state().engine.session(), timeline(&h), timeline(&h).min.x + 300.0);
+    point_marker(h.state_mut().engine.session_mut(), "On the ruler", at, 1, colour);
+    h.run_steps(3);
+    let x = x_of(h.state().engine.session(), timeline(&h), at);
+    let lane = marker_lane_rect(&h, 0);
+    let shapes = &h.output().shapes;
+    // The marker lane's background, which covers whatever was painted under it.
+    let bg_i = shapes
+        .iter()
+        .rposition(|c| matches!(&c.shape, Shape::Rect(r) if r.fill.a() == 255 && (r.rect.min - lane.min).length() < 0.5 && (r.rect.max - lane.max).length() < 0.5))
+        .expect("track 1's marker lane is painted");
+    let over = shapes.iter().enumerate().any(|(i, c)| {
+        i > bg_i
+            && matches!(&c.shape, Shape::LineSegment { points: [p, q], stroke }
+                if stroke.color == rgb(colour).gamma_multiply(0.4) && (p.x - x).abs() < 0.5 && p.y.min(q.y) <= lane.min.y + 0.5 && p.y.max(q.y) >= lane.max.y - 0.5)
+    });
+    assert!(over, "the ruler marker's line is painted over the track's marker lane");
 }
 
 fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {

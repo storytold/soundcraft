@@ -15,8 +15,9 @@ pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
 /// The marker lines of one frame, when View > Marker Displays > Ruler Lines is on: the ruler
 /// markers in the horizontal view, with their x and colour, worked out once and drawn many times. They
 /// are painted with the backgrounds: once over the window behind the tracks, where they show in
-/// the gutters and below the last track, and once on each lane (alternate playlist lanes too)
-/// before its clips, so clips cover them and a waveform is never crossed by one.
+/// the gutters and below the last track, and once on each lane (alternate playlist lanes and
+/// track marker lanes too) before its clips, so clips cover them and a waveform is never crossed
+/// by one.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct MarkerLines(Vec<(f32, Color32)>);
 
@@ -37,8 +38,12 @@ impl MarkerLines {
         )
     }
 
-    /// Draw the lines down `area`.
+    /// Draw the lines down `area`; nothing when `area` is outside the painter's clip, as for a row
+    /// scrolled out of view.
     pub(super) fn draw(&self, painter: &egui::Painter, area: Rect) {
+        if !painter.clip_rect().intersects(area) {
+            return;
+        }
         for &(x, colour) in &self.0 {
             painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.0, colour));
         }
