@@ -69,7 +69,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Track Color",
             [],
             None,
-            "{tracks?, color: [r,g,b] | automatic track colour 0..15 (wraps) | \"default\"} or {tracks?, swatch: Color Palette swatch 0..68, row by row}",
+            "{tracks?, color: [r,g,b] | automatic track colour 0..15 (wraps) | \"default\"} or {tracks?, swatch: Color Palette swatch 0..68, row by row}; replies {color: [r,g,b]}, or for \"default\" {colors: [[r,g,b], ...]}, one per track",
             has_selection,
             color
         ),

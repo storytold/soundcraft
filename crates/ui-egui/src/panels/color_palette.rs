@@ -221,7 +221,7 @@ pub(crate) fn target_color(app: &SoundApp) -> Option<[u8; 3]> {
 fn shown_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
     let s = app.engine.session();
     match app.ui.color_palette_target {
-        // Stops at the first clip that still exists rather than checking every one first, since it runs on each draw.
+        // The list of Shift clips is built whole, but the clip lookups stop at the first one found.
         PaletteTarget::Tracks if shift => {
             soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).into_iter().find_map(|c| clip_color(app, c))
         }
@@ -253,7 +253,7 @@ fn apply(app: &mut SoundApp, paint: Paint, shift: bool) {
     if clips && matches!(paint, Paint::None) {
         // A clip's colour has no transparency, so the black, translucent "no colour" body can't be shown; say so
         // rather than pass another look off as it.
-        app.ui.status = crate::localization::text("Clips cannot be set to no color yet; they are unchanged").to_owned();
+        say(app, crate::localization::text("Clips cannot be set to no color yet; they are unchanged"));
         return;
     }
     let done = match target {
@@ -275,7 +275,7 @@ fn apply(app: &mut SoundApp, paint: Paint, shift: bool) {
             };
             if ids.is_empty() {
                 let why = if target == PaletteTarget::ClipsInTracks { "The selected tracks have no clips" } else { "No clips are selected" };
-                app.ui.status = crate::localization::text(why).to_owned();
+                say(app, crate::localization::text(why));
                 return;
             }
             app.run("clip.color", json!({"clips": ids, "color": rgb}))
@@ -336,6 +336,13 @@ fn buttons(app: &mut SoundApp, ui: &mut Ui) {
             apply(app, Paint::None, shift);
         }
     });
+}
+
+/// Says `text` in the status bar and through the live region, since focus stays on the button that was clicked.
+fn say(app: &mut SoundApp, text: &str) {
+    app.ui.status = text.to_owned();
+    app.ui.announcement = app.ui.status.clone();
+    app.ui.announcements += 1;
 }
 
 /// A chip that always shows the colour a click would replace, with its hex code, whether or not it is a swatch.
@@ -455,8 +462,8 @@ fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], size: f32, on:
     resp.on_hover_text(name)
 }
 
-/// The swatch that is the colour a click would replace gets a heavier frame and a tick, so it doesn't rest on colour
-/// alone.
+/// The marked swatch (the colour a click would replace, or the held one while Hold is on) gets a heavier frame and a
+/// tick, so it doesn't rest on colour alone.
 fn mark_chosen(p: &egui::Painter, r: Rect, color: [u8; 3], t: &Tokens) {
     p.rect_stroke(r, 3.0, Stroke::new(2.0, t.text), StrokeKind::Inside);
     // The tick in black or white, whichever stands out from the swatch.
