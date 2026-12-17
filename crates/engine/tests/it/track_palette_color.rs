@@ -34,7 +34,8 @@ fn a_swatch_addresses_every_palette_colour_and_none_past_it() {
     assert_eq!(engine.session().track(track).unwrap().color, before, "a refused call leaves the colour alone");
 }
 
-/// #1984: Default gives each track back the colour it got when it was added, whatever it was coloured since.
+/// #1984: Default gives each track the colour of its position (what a new track there would get). Here the tracks
+/// were added in order and none moved, so that is the colour each was added with, whatever it was coloured since.
 #[test]
 fn default_restores_the_colour_each_track_was_added_with() {
     let mut session = Session::default();

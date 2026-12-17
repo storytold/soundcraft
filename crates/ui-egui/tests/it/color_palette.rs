@@ -285,6 +285,43 @@ fn hold_survives_an_unrelated_ui_set() {
     assert_eq!(app.ui.color_palette_held, held, "and keeps its colour");
 }
 
+/// Hold is not saved with a window configuration either, and recalling one leaves it and its colour alone.
+#[test]
+fn hold_survives_recalling_a_window_configuration() {
+    let (mut h, _) = palette_open_on("Keys");
+    click(&mut h, "Hold Color");
+    click(&mut h, "Color 2, row 2");
+    let held = h.state().ui.color_palette_held;
+    assert!(held.is_some(), "a swatch is held");
+    let layout = serde_json::to_value(soundcraft_ui_egui::UiState::default()).unwrap();
+    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
+    assert!(h.state().ui.color_palette_hold, "Hold stays on");
+    assert_eq!(h.state().ui.color_palette_held, held, "and keeps its colour");
+}
+
+/// A Shift click that changes nothing is said through the live region as well as the status bar, since focus stays
+/// on the button.
+#[test]
+fn shift_clicks_that_change_nothing_are_announced() {
+    let (mut h, keys) = palette_open_on("Keys");
+    let clip = h.state().engine.session().track(keys).and_then(|t| t.clips().first().map(|c| c.id)).unwrap();
+    h.state_mut().engine.session_mut().edit.selected_clips = vec![clip];
+    h.run_steps(2);
+    let before = h.state().ui.announcements;
+    shift_click(&mut h, "None");
+    assert!(h.state().ui.announcements > before, "Shift None was not announced");
+    assert_eq!(h.state().ui.announcement, h.state().ui.status, "the announcement is the status text");
+    let end = h.state().engine.session().track(keys).map(|t| t.clips().iter().map(|c| c.start + c.length).max().unwrap_or(0)).unwrap();
+    let edit = &mut h.state_mut().engine.session_mut().edit;
+    edit.selected_clips.clear();
+    edit.selection = Range::new(end + 48_000, end + 48_000);
+    h.run_steps(2);
+    let before = h.state().ui.announcements;
+    shift_click(&mut h, "Default");
+    assert!(h.state().ui.announcements > before, "a Shift click with no clips was not announced");
+    assert_eq!(h.state().ui.announcement, h.state().ui.status, "the announcement is the status text");
+}
+
 /// A selected clip that no longer exists is no clip to colour: Shift clicks with only that selected leave Hold alone
 /// and say so, as with nothing selected.
 #[test]

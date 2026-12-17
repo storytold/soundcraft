@@ -75,8 +75,8 @@ fn shift_clips(app: &SoundApp) -> Vec<ClipId> {
 }
 
 /// The colour a click would replace: the first selected track's, or with Shift held the first Shift clip that still
-/// exists (`clip.color` skips a selected clip that is gone, so the chip does too). It stops at that clip rather than
-/// checking every selected clip first, since it runs on each draw.
+/// exists (`clip.color` skips a selected clip that is gone, so the chip does too). The list of Shift clips is built
+/// whole, but the clip lookups stop at the first one found.
 fn current_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
     if shift {
         soundcraft_engine::cmd::clip_ids_param(&app.engine, &json!({})).into_iter().find_map(|c| clip_color(app, c))
@@ -90,7 +90,7 @@ fn current_color(app: &SoundApp, shift: bool) -> Option<[u8; 3]> {
 fn colour_clips(app: &mut SoundApp, color: serde_json::Value) -> bool {
     let clips: Vec<u64> = shift_clips(app).iter().map(|c| c.0).collect();
     if clips.is_empty() {
-        app.ui.status = crate::localization::text("No clips are selected").to_owned();
+        say(app, crate::localization::text("No clips are selected"));
         return false;
     }
     app.run("clip.color", json!({"clips": clips, "color": color})).is_ok()
@@ -125,12 +125,19 @@ fn buttons(app: &mut SoundApp, ui: &mut Ui) {
             if clips {
                 // A clip's colour has no transparency, so the black, translucent "no colour" body can't be shown;
                 // say so rather than pass another look off as it.
-                app.ui.status = crate::localization::text("Clips cannot be set to no color yet; they are unchanged").to_owned();
+                say(app, crate::localization::text("Clips cannot be set to no color yet; they are unchanged"));
             } else if app.run("track.color", json!({"color": [0, 0, 0]})).is_ok() {
                 held(app, [0, 0, 0]);
             }
         }
     });
+}
+
+/// Says `text` in the status bar and through the live region, since focus stays on the button that was clicked.
+fn say(app: &mut SoundApp, text: &str) {
+    app.ui.status = text.to_owned();
+    app.ui.announcement = app.ui.status.clone();
+    app.ui.announcements += 1;
 }
 
 /// While Hold is on, the colour just applied is the one it keeps marked.
@@ -264,8 +271,8 @@ fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], size: f32, on:
     resp.on_hover_text(name)
 }
 
-/// The swatch that is the colour a click would replace gets a heavier frame and a tick, so it doesn't rest on colour
-/// alone.
+/// The marked swatch (the colour a click would replace, or the held one while Hold is on) gets a heavier frame and a
+/// tick, so it doesn't rest on colour alone.
 fn mark_chosen(p: &egui::Painter, r: Rect, color: [u8; 3], t: &Tokens) {
     p.rect_stroke(r, 3.0, Stroke::new(2.0, t.text), StrokeKind::Inside);
     // The tick in black or white, whichever stands out from the swatch.
