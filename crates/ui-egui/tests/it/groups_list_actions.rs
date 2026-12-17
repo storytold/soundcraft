@@ -159,10 +159,11 @@ fn hide_show_only_and_show_all_change_which_tracks_are_shown() {
     assert!(hidden(&h).is_empty());
 }
 
-/// The centre of a Mix strip's name plate, at the bottom of the strip, when it is drawn.
+/// The centre of a Mix strip's name plate, near the bottom of the strip, when it is drawn. The Tracks list's rows, which
+/// show the same names, stay in the upper part of the 900-point window.
 fn plate(h: &Harness<'_, SoundApp>, name: &str) -> Option<Pos2> {
     h.output().shapes.iter().find_map(|shape| match &shape.shape {
-        Shape::Text(text) if text.galley.job.text == name && text.pos.y > 900.0 - 40.0 => Some(text.pos + text.galley.size() / 2.0),
+        Shape::Text(text) if text.galley.job.text == name && text.pos.y > 900.0 - 80.0 => Some(text.pos + text.galley.size() / 2.0),
         _ => None,
     })
 }
