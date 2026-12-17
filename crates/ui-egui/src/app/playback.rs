@@ -606,8 +606,19 @@ mod tests {
     /// nothing else changed, and the next launch places the take once, where it was recorded.
     #[test]
     fn a_media_folder_take_stop_cant_read_is_placed_at_the_next_launch() {
+        stop_an_unread_take_then_relaunch(false);
+    }
+
+    /// The same after Stop and then SoundCraft's own Quit, which lets unsaved edits go: the plan
+    /// of the unread take isn't an edit and stays for the next launch.
+    #[test]
+    fn a_media_folder_take_stop_cant_read_outlives_quit() {
+        stop_an_unread_take_then_relaunch(true);
+    }
+
+    fn stop_an_unread_take_then_relaunch(quit: bool) {
         use soundcraft_engine::io::{Recording, Take};
-        let dir = std::env::temp_dir().join(format!("soundcraft-stop-unread-take-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("soundcraft-stop-unread-take-{quit}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (media, root, song) = (dir.join("Stage"), dir.join("Autosave"), dir.join("Song.scraft"));
         std::fs::create_dir_all(&media).unwrap();
@@ -640,6 +651,11 @@ mod tests {
         app.autosaver.as_ref().unwrap().flush().unwrap();
         let plans = std::fs::read_dir(&root).unwrap().flatten().filter(|d| d.path().join("recording.json").is_file()).count();
         assert_eq!(plans, 1, "the autosave after Stop holds the plan");
+        if quit {
+            // The Quit menu item's own path: nothing to save, so it quits at once.
+            crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
+            assert!(app.quit_requested && app.dialogs.open.is_none());
+        }
         app.close_autosave();
 
         let mut next = launch();
@@ -651,10 +667,18 @@ mod tests {
         let heard = s.sources.iter().map(|src| s.pool.get(src.id).unwrap().buffer.channels[0].clone()).collect::<Vec<_>>();
         // (the recovered session's own autosave is held by `next`)
         let rest = soundcraft_engine::autosave::leftovers(&root);
+        // Quitting the recovered session, which holds no plan any more, drops its unsaved edits
+        // as Quit always does: nothing is offered to place the take a second time.
+        let after_quit = quit.then(|| {
+            next.run("app.quit", json!({})).unwrap();
+            next.close_autosave();
+            soundcraft_engine::autosave::leftovers(&root)
+        });
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(clips, [(120, 1_000)], "placed once, where it was recorded");
         assert_eq!(heard, [audio]);
         assert!(rest.is_empty(), "the plan is given up once placed: {rest:?}");
+        assert!(after_quit.as_ref().is_none_or(|left| left.is_empty()), "{after_quit:?}");
     }
 
     #[test]
