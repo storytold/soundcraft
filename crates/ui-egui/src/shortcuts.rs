@@ -1,6 +1,7 @@
 //! Keyboard shortcuts. Most come from the command registry's `shortcut` strings; a few
 //! context-sensitive keys (Space, Enter, F-keys, nudge, Tab) are handled here.
 
+use crate::dialogs::Dialog;
 use crate::{MainWindow, SoundApp};
 use egui::{Key, Modifiers};
 use serde_json::json;
@@ -165,13 +166,19 @@ pub fn clipboard_keys(ctx: &egui::Context, scripted: &[usize]) {
 }
 
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
-/// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. Decided by the command a chord
-/// resolves to, not by its keys.
+/// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. For the registry, decided by the
+/// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list: a held R / T
+/// that anchors on the selection end repeats `view.zoom_by`, which is not listed.
 const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zoom"];
 
 /// Whether a dialog that holds back the shortcuts is open.
 fn dialog_open(app: &SoundApp) -> bool {
     app.dialogs.open.is_some() || app.ui.show_preferences
+}
+
+/// Whether an open dialog holds back every shortcut: one that does not float, or Preferences.
+fn shortcuts_held(app: &SoundApp) -> bool {
+    app.dialogs.open.as_ref().is_some_and(|d| !d.floats()) || app.ui.show_preferences
 }
 
 /// Whether Tab has something to do in the focused session view: the shortcuts run and `edit.tab` has a stop ahead.
@@ -180,17 +187,26 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 }
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
-/// (except the [`REPEATING`] zoom commands) while still running a host press alongside a scripted one.
+/// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
-    if dialog_open(app) {
+    let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
+    // A floating window leaves the shortcuts working while one of its controls has the focus, even
+    // a value box being typed in (below). Any other focused widget blocks them, with or without a
+    // window open: a click or arrow key would reach both the widget and its shortcut, a text field
+    // takes letters as text, and Delete must not clear the selection behind a focused readout.
+    let in_window = floating && focus_in_floating_window(app, ctx);
+    app.dialogs.focus_elsewhere = floating && crate::framework::widget_has_keyboard(ctx) && !in_window;
+    app.dialogs.focus_before = ctx.memory(|m| m.focused());
+    if shortcuts_held(app) {
         return;
     }
+    let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
     // play, stop and record from there as from the session (#2007). Enter still presses a focused button.
-    let transport_only = crate::framework::widget_has_keyboard(ctx);
-    if transport_only && !crate::panels::plugin_window_has_keyboard(app, ctx) {
+    let transport_only = wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx);
+    if wants_keys && !transport_only {
         return;
     }
     // A scripted press is identified by its exact position in this pass's events, not by matching
@@ -222,29 +238,46 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
                 .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if space_runs_a_command(*modifiers, mac)))
         });
     }
+    let focused = floating && crate::framework::widget_has_keyboard(ctx);
+    let typing = in_window && ctx.text_edit_focused();
     for (key, physical, mods, repeat) in events {
+        // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
+        // a new session) ends the pass: the keys after it belong to that dialog, not to the session
+        // behind it, and the focus state read above no longer applies.
+        if shortcuts_held(app) {
+            break;
+        }
         if transport_only && key != Key::Space {
             continue;
         }
-        if repeat {
-            if let Some((id, params)) = repeating_command(key, mods, mac) {
-                let _ = app.run(id, params);
-            }
+        // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
+        // the keys a focused control acts on itself (see `kept_by_focus`). Tab with Ctrl, Alt or
+        // Cmd moves the edit cursor between clip boundaries, as it does with no window open.
+        let focus_tab = key == Key::Tab && !(mods.command || mods.ctrl || mods.alt);
+        if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
             continue;
         }
-        if let Some(id) = legacy_clipboard_command(key, mods, windows) {
+        let ran = if repeat {
+            repeating_command(app, key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+        } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
             if !crate::menus::invoke_shortcut_dialog(app, id) {
                 let _ = app.run(id, json!({}));
             }
-            continue;
-        }
-        if fixed(app, key, mods, mac) {
-            continue;
-        }
-        if !registered(app, key, mods, mac)
-            && let Some(base) = shifted_symbol_base(key, physical, mods)
-        {
-            registered(app, base, mods, mac);
+            true
+        } else {
+            fixed(app, key, mods, mac)
+                || registered(app, key, mods, mac)
+                || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
+        };
+        // The focused control keeps the focus, but not a key that ran a shortcut: it must not act
+        // on it too (Space must not also press a focused button). A key no shortcut uses stays
+        // with the control, and so does the focus, so a following Enter still presses the focused
+        // button rather than the window's default one. A held Space's auto-repeats run nothing,
+        // but the key is play/stop's, so they stay away from the control too: no space typed into
+        // a value box, no repeated press of a focused button.
+        let held_play = repeat && key == Key::Space && !mods.command && !mods.alt;
+        if (ran || held_play) && focused {
+            take_key(ctx, key, mods);
         }
     }
 }
@@ -261,6 +294,58 @@ fn legacy_clipboard_command(key: Key, mods: Modifiers, windows: bool) -> Option<
         Clip::Copy => "edit.copy",
         Clip::Paste => "edit.paste",
     })
+}
+
+/// The keys a focused control in a floating window keeps from the shortcuts: the plain arrows
+/// (they move a slider) and, while a value box is being typed in, the keys that edit a number
+/// (with Shift too, to select) and the box's own chords: copy, cut, paste, select all, undo and
+/// redo. Every other chord (Ctrl+Tab, Ctrl+Up, Ctrl+S) still runs its shortcut.
+fn kept_by_focus(key: Key, mods: Modifiers, typing: bool) -> bool {
+    let chord = mods.command || mods.ctrl || mods.alt;
+    let arrow = matches!(key, Key::ArrowLeft | Key::ArrowRight | Key::ArrowUp | Key::ArrowDown);
+    let edits_number = matches!(
+        key,
+        Key::Num0
+            | Key::Num1
+            | Key::Num2
+            | Key::Num3
+            | Key::Num4
+            | Key::Num5
+            | Key::Num6
+            | Key::Num7
+            | Key::Num8
+            | Key::Num9
+            | Key::Minus
+            | Key::Plus
+            | Key::Period
+            | Key::Comma
+            | Key::Backspace
+            | Key::Delete
+            | Key::Home
+            | Key::End
+    );
+    let own_chord = (mods.command || mods.ctrl) && !mods.alt && matches!(key, Key::C | Key::X | Key::V | Key::A | Key::Z | Key::Y);
+    (arrow && !chord) || (typing && (own_chord || (!chord && edits_number)))
+}
+
+/// Whether the focused widget is one of the floating window's own controls.
+fn focus_in_floating_window(app: &SoundApp, ctx: &egui::Context) -> bool {
+    let Some(layer) = app.dialogs.floating_layer else { return false };
+    ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|r| r.layer_id == layer)
+}
+
+/// Removes this pass's presses of `key` with `mods`, and the text a letter key would type, so the
+/// focused control does not act on a key that ran a shortcut.
+fn take_key(ctx: &egui::Context, key: Key, mods: Modifiers) {
+    // Space types " ", which its name doesn't match.
+    let typed = if key == Key::Space { " " } else { key.symbol_or_name() };
+    ctx.input_mut(|i| {
+        i.events.retain(|e| match e {
+            egui::Event::Key { key: k, pressed: true, modifiers, .. } => !(*k == key && *modifiers == mods),
+            egui::Event::Text(t) => !t.eq_ignore_ascii_case(typed),
+            _ => true,
+        })
+    });
 }
 
 /// Run the registry or UI command whose shortcut is this chord. Returns whether one matched.
@@ -329,12 +414,13 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
     })
 }
 
-/// The command a host auto-repeat of this chord runs, if it is one of [`REPEATING`]. A repeat
+/// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives (which may be
+/// `view.zoom_by`, anchored on the selection end), else a registry command that is one of [`REPEATING`]. A repeat
 /// resolves its chord the way a press falls through to these zooms ([`zoom_key`], then the
 /// registry) without the earlier [`fixed`] / [`fixed_more`] arms, so an arm added there for one of
 /// these chords must keep the two paths in agreement.
-fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
-    zoom_key(key, mods, mac).or_else(|| command_for(key, mods, mac).map(|id| (id, json!({})))).filter(|(id, _)| REPEATING.contains(id))
+fn repeating_command(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+    zoom_key(app, key, mods, mac).or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
@@ -486,7 +572,7 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         {
             true
         }
-        _ => match zoom_key(key, m, mac) {
+        _ => match zoom_key(app, key, m, mac) {
             Some((id, params)) => {
                 let _ = app.run(id, params);
                 true
@@ -498,10 +584,17 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
 
 /// The zoom keys [`fixed`] handles, shared with [`repeating_command`]: T / R zoom the timeline in / out
 /// (Commands Focus style) and the registry's "Cmd+Alt+[ / ]", which `parse` can't read, steps the waveform zoom.
-fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+fn zoom_key(app: &SoundApp, key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::R | Key::T if plain => Some((if key == Key::T { "view.zoom_in" } else { "view.zoom_out" }, json!({}))),
+        Key::R | Key::T if plain => {
+            let zoom_in = key == Key::T;
+            if let Some(x) = selection_end_zoom_anchor(app, zoom_in) {
+                let factor = if zoom_in { 2.0 } else { 0.5 };
+                return Some(("view.zoom_by", json!({"factor": factor, "x": x})));
+            }
+            Some((if zoom_in { "view.zoom_in" } else { "view.zoom_out" }, json!({})))
+        }
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }
@@ -683,11 +776,39 @@ fn centre_on_selection(app: &mut SoundApp, end: bool) -> bool {
     if sel.start >= sel.end {
         return false;
     }
-    let [x0, _, x1, _] = app.edit_layout.timeline;
-    let half = f64::from((x1 - x0).max(0.0)) / 2.0 * s.edit.zoom.samples_per_px.max(0.01);
+    let half = timeline_half_width(app) * s.edit.zoom.samples_per_px.max(0.01);
     let at = if end { sel.end } else { sel.start };
     let _ = app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)}));
     true
+}
+
+fn timeline_half_width(app: &SoundApp) -> f64 {
+    let [x0, _, x1, _] = app.edit_layout.timeline;
+    f64::from((x1 - x0).max(0.0)) / 2.0
+}
+
+/// The zoom anchor, in points from the timeline's left edge, that holds the selection end in place.
+/// Applies when the end sits at the centre of the view (within a sample) and the start is left of the view.
+fn selection_end_zoom_anchor(app: &SoundApp, zoom_in: bool) -> Option<f64> {
+    let edit = &app.engine.session().edit;
+    let (selection, zoom) = (edit.selection, edit.zoom);
+    let half = timeline_half_width(app);
+    if app.ui.window != MainWindow::Edit || half <= 0.0 || selection.is_empty() || selection.start >= zoom.scroll {
+        return None;
+    }
+    let offset = selection.end - zoom.scroll;
+    let middle = soundcraft_time::to_samples(half * zoom.samples_per_px);
+    // Scroll is stored in whole samples, so allow a sample of rounding after zoom.
+    (offset > 0 && offset.abs_diff(middle) <= 1).then(|| {
+        let x = offset as f64 / zoom.samples_per_px;
+        if zoom_in {
+            x
+        } else {
+            // R doubles the samples per point. Reflect x across the midpoint so the
+            // rounded offset does not double its error on each press.
+            2.0 * half - x
+        }
+    })
 }
 
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking

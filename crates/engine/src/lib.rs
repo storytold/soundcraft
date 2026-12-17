@@ -567,16 +567,27 @@ impl Engine {
         true
     }
 
-    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all).
+    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), nor the
+    /// MIDI Editor's view and tool.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
         let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
+        let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
         let ed = &self.doc.edit;
-        if ed.edit_mode != from.edit.edit_mode || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f)) {
+        if ed.edit_mode != from.edit.edit_mode
+            || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f))
+            || values.iter().any(|k| ed.values.get(*k) != from.edit.values.get(*k))
+        {
             let ed = &mut Arc::make_mut(&mut self.doc).edit;
             ed.edit_mode = from.edit.edit_mode;
             for f in flags {
                 ed.set_flag(f, from.edit.flag(f));
+            }
+            for k in values {
+                match from.edit.values.get(k) {
+                    Some(v) => ed.values.insert(k.to_string(), *v),
+                    None => ed.values.remove(k),
+                };
             }
         }
     }
