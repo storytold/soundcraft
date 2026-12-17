@@ -284,6 +284,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         cb.automation.push(lanes);
     }
     cb.keep_auto_names(e.session());
+    cb.keep_sources(e.session());
     cb.markers = e
         .session()
         .markers
@@ -323,12 +324,16 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
 }
 
 /// The clipboard for a paste, with the Auto Rename schemes of its clips put into the session first
-/// ([`Clipboard::adopt_auto_names`]). A paste that succeeds stores it back in `e.clipboard`, so later
-/// pastes find its schemes under their session keys; a refused paste leaves the clipboard as it was.
+/// ([`Clipboard::adopt_auto_names`]) and their audio sources ([`Clipboard::adopt_sources`]). A paste
+/// that succeeds stores it back in `e.clipboard`, so later pastes find its schemes and sources under
+/// their session keys; a refused paste leaves the clipboard as it was.
 pub(super) fn clipboard_for_paste(e: &mut Engine) -> Clipboard {
     let mut cb = e.clipboard.clone();
     if cb.tracks.iter().flatten().any(|c| c.auto_name.is_some()) {
         cb.adopt_auto_names(e.session_mut());
+    }
+    if !cb.sources.is_empty() {
+        cb.adopt_sources(e.session_mut());
     }
     cb
 }
@@ -1451,5 +1456,34 @@ mod tests {
         let selected = e.session().edit.selected_tracks.clone();
         assert!(!selected.contains(&id(&e, "T")) && !selected.contains(&id(&e, "G")), "hidden tracks joined: {selected:?}");
         assert!(selected.contains(&id(&e, "After")), "the next shown track joins: {selected:?}");
+    }
+
+    /// A source number only means something in the session it came from: pasting into a session whose same
+    /// number is a different file must bring the copied clip's own audio along (issue #2652).
+    #[test]
+    fn a_paste_into_another_session_plays_the_copied_audio() {
+        let mut e = crate::demo::demo_engine();
+        let s = e.session();
+        let t = s.track_by_name("Kick").unwrap();
+        let clip = &t.clips()[0];
+        let (track, start, len) = (t.id, clip.start, clip.length);
+        let source = clip.source().unwrap();
+        let copied = s.pool.get(source).unwrap().clone();
+        e.execute("edit.copy", &json!({"tracks": [track], "start": start, "end": start + len})).unwrap();
+        // The other session: the same number holds another file.
+        let other = craft_audio::AudioBuffer { sample_rate: e.session().sample_rate.hz(), channels: vec![vec![0.25; 4_800]] };
+        e.session_mut().pool.insert(source, std::sync::Arc::new(soundcraft_model::SourceAudio::new(other)));
+        let at = e.session().content_end() + 48_000;
+        e.execute("edit.paste", &json!({"tracks": [track], "at": at})).unwrap();
+        let s = e.session();
+        let pasted = s.track(track).unwrap().clips().iter().find(|c| c.start == at).unwrap();
+        let new = pasted.source().unwrap();
+        assert_ne!(new, source, "the pasted clip must not borrow the other session's source number");
+        assert!(std::sync::Arc::ptr_eq(s.pool.get(new).unwrap(), &copied), "the pasted clip plays the copied audio");
+        assert!(s.source(new).is_some());
+        // Pasting again finds the source already there.
+        let n = s.sources.len();
+        e.execute("edit.paste", &json!({"tracks": [track], "at": at + len + 48_000})).unwrap();
+        assert_eq!(e.session().sources.len(), n);
     }
 }
