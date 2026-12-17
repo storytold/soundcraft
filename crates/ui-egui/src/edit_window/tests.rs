@@ -5182,3 +5182,54 @@ fn middle_pan_keeps_instrument_lane_and_shell_drop_routing() {
     assert_eq!(s.edit.selected_tracks, tracks);
     assert_eq!(h.state().engine.undo_history().len(), undo);
 }
+
+#[test]
+fn hidden_edit_cancels_middle_pan_before_reentry() {
+    let mut h = harness(20);
+    let p = timeline(&h).center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    h.state_mut().ui.window = crate::MainWindow::Mix;
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    h.input_mut().events.extend([
+        egui::Event::PointerButton {
+            pos: p - vec2(10.0, 0.0),
+            button: egui::PointerButton::Middle,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
+    ]);
+    h.step();
+    h.state_mut().ui.window = crate::MainWindow::Edit;
+    h.step();
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
+}
+
+#[test]
+fn middle_pan_stops_at_release_before_later_motion() {
+    let mut h = harness(20);
+    let p = timeline(&h).center();
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let spp = h.state().engine.session().edit.zoom.samples_per_px;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerButton {
+            pos: p - vec2(10.0, 0.0),
+            button: egui::PointerButton::Middle,
+            pressed: false,
+            modifiers: egui::Modifiers::NONE,
+        },
+        egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
+    ]);
+    h.step();
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll + soundcraft_time::to_samples(10.0 * spp));
+    assert!(h.state().edit_layout.middle_pan.is_none());
+}

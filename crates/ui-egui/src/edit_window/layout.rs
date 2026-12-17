@@ -99,6 +99,11 @@ pub struct EditLayout {
 }
 
 impl EditLayout {
+    pub(crate) fn cancel_middle_pan(&mut self) {
+        self.middle_pan = None;
+        self.middle_pan_frame = false;
+    }
+
     pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {
         (self.content_h - view_h + 40.0).max(0.0)
     }
