@@ -284,7 +284,7 @@ mod tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod test_child_policy {
     use super::cargo_child;
     use std::ffi::OsStr;
 
