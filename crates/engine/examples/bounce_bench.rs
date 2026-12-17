@@ -9,13 +9,21 @@ fn main() {
     };
     let reps = args.get(1).and_then(|r| r.parse().ok()).unwrap_or(5usize);
     let mut params = args.get(2).and_then(|p| serde_json::from_str::<Value>(p).ok()).unwrap_or_else(|| json!({}));
-    if let Some(m) = params.as_object_mut() {
-        m.insert("path".into(), json!(out));
-    }
+    let path = std::path::Path::new(out);
+    let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+    let stage = tempfile::tempdir_in(parent).unwrap_or_else(|err| {
+        eprintln!("cannot prepare benchmark outputs: {err}");
+        std::process::exit(1);
+    });
+    let extension = path.extension().unwrap_or_default();
     let mut e = soundcraft_engine::demo::demo_engine();
     let mut times = Vec::new();
     let mut last = Value::Null;
-    for _ in 0..reps {
+    for n in 0..reps {
+        let destination = if n + 1 == reps { path.to_path_buf() } else { stage.path().join(format!("Mix-{n}")).with_extension(extension) };
+        if let Some(m) = params.as_object_mut() {
+            m.insert("path".into(), json!(destination));
+        }
         let t0 = Instant::now();
         match e.execute("file.bounce_mix", &params) {
             Ok(v) => last = v,

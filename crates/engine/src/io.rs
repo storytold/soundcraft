@@ -362,6 +362,7 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
 pub struct Bounce {
     session: Arc<Session>,
     path: PathBuf,
+    requested_path: PathBuf,
     replace: bool,
     write_roots: Option<Arc<crate::file_access::AutomationRoots>>,
     range: Range,
@@ -419,6 +420,7 @@ impl Bounce {
         }
         let (fmt, channels, fold) = bounce_layout(&s, bus, fold_stereo);
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        let requested_path = path.to_path_buf();
         let path = if cfg!(target_arch = "wasm32") {
             path.to_path_buf()
         } else {
@@ -451,6 +453,7 @@ impl Bounce {
         Ok(Bounce {
             session: s,
             path,
+            requested_path,
             replace: false,
             write_roots: crate::file_access::current(),
             range: r,
@@ -472,7 +475,7 @@ impl Bounce {
     }
 
     pub fn path(&self) -> &Path {
-        &self.path
+        &self.requested_path
     }
 
     pub fn range(&self) -> Range {

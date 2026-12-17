@@ -112,6 +112,9 @@ pub(crate) struct EngineArgs {
     /// Bounce the mix to this file at the end; without --start and --end, the whole session
     #[arg(long, value_name = "OUT")]
     pub(crate) bounce: Option<PathBuf>,
+    /// Explicitly replace the existing --bounce output
+    #[arg(long, requires = "bounce")]
+    pub(crate) replace: bool,
     /// Where the bounce starts: seconds (12.5) or a time string
     #[arg(long, value_name = "T", allow_negative_numbers = true, requires = "bounce", value_parser = time_arg)]
     pub(crate) start: Option<TimeArg>,
