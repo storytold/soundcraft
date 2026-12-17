@@ -220,6 +220,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         let mut fence = false;
                         let mut cancelled = None;
                         let mut committed = false;
+                        let mut scrubbing = false;
+                        // The values this field's drag has written, so a cancel that stops partway can tell the
+                        // drag's own first half from an edit made by something else.
+                        let wrote_id = egui::Id::unique(("plugin_drag_wrote", tid.0, slot, p.id));
                         // The drag's merge key, built only when it is needed.
                         let merge =
                             || if instrument { format!("instrument_param:{}:{}", tid.0, p.id) } else { format!("param:{}:{slot}:{}", tid.0, p.id) };
@@ -228,9 +232,13 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                             // Each of the field's gestures is a gesture of its own: one that begins does not join
                             // an earlier drag still merging (the app ends a merge only once no widget holds
                             // the keyboard and the pointer is up), and so Escape can only take back the drag
-                            // it ends.
-                            if edges.began && app.engine.merge_key() == Some(merge().as_str()) {
-                                app.engine.end_merge();
+                            // it ends. A drag cancelled in the same pass as a new one begins is still taken back
+                            // below, so its merge is left to the cancel.
+                            if edges.began {
+                                ui.data_mut(|d| d.remove::<Vec<f32>>(wrote_id));
+                                if !matches!(entry, Entry::Cancelled(_)) && app.engine.merge_key() == Some(merge().as_str()) {
+                                    app.engine.end_merge();
+                                }
                             }
                             committed = edges.committed;
                             match entry {
@@ -247,6 +255,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 Entry::Scrubbed(scrubbed) => {
                                     ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
                                     x = scrubbed;
+                                    scrubbing = true;
                                 }
                                 Entry::Cancelled(before) => {
                                     ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
@@ -262,8 +271,11 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         // it has no step to take back (it ended this pass), the value from before it is
                         // applied instead. A step taken back holds the value from where that step began:
                         // a change elsewhere during the drag (a command, the end of an automation pass)
-                        // begins a new step, and then the rest of the way back is a step of its own.
+                        // begins a new step. If the value left is one the drag wrote itself, the rest of the
+                        // way back is a step of its own; one it never wrote is another edit's, which stays (the
+                        // field lets go of a drag whose value changes under it, so this is a guard).
                         if let Some(before) = cancelled {
+                            let wrote = ui.data_mut(|d| d.remove_temp::<Vec<f32>>(wrote_id)).unwrap_or_default();
                             if app.engine.cancel_merge(&merge()) {
                                 let now = app
                                     .engine
@@ -271,7 +283,8 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                     .track(tid)
                                     .and_then(|t| if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() })
                                     .map_or(p.default, |i| i.params.get(p.id).copied().unwrap_or(p.default));
-                                if (now - before).abs() > f32::EPSILON {
+                                let ours = wrote.iter().any(|w| (w - now).abs() <= f32::EPSILON);
+                                if (now - before).abs() > f32::EPSILON && ours {
                                     x = before;
                                     fence = true;
                                 } else if let Some(pl) = app.player.as_ref().filter(|_| !instrument) {
@@ -297,13 +310,19 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 pl.editor_set_param(tid, slot, p.id, x);
                             }
                         }
+                        if moved && scrubbing {
+                            ui.data_mut(|d| d.get_temp_mut_or_default::<Vec<f32>>(wrote_id).push(x));
+                        }
                         let _ = resp;
                         if fence {
                             app.engine.end_merge();
                         }
                         // A drag that was let go is done: its step is no longer one a cancel can take back.
-                        if committed && app.engine.merge_key() == Some(merge().as_str()) {
-                            app.engine.end_merge();
+                        if committed {
+                            ui.data_mut(|d| d.remove::<Vec<f32>>(wrote_id));
+                            if app.engine.merge_key() == Some(merge().as_str()) {
+                                app.engine.end_merge();
+                            }
                         }
                         if !typed {
                             let shown = if instrument {

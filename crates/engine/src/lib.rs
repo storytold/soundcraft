@@ -779,11 +779,12 @@ impl Engine {
         }
         // A continuing tick keeps the gesture's saved start. A first tick drops any other gesture's,
         // and its step, if it pushes one, records what that step displaced (see `push_undo`); a
-        // tick that pushes none leaves nothing to cancel.
+        // tick that pushes none leaves nothing to cancel. A call that fails changes nothing (the
+        // document stays as it was), so the gesture going on, if any, keeps its key and saved start.
+        let (key_was, start_was) = (self.merge_key.clone(), if continuing { None } else { self.merge_start.take() });
         let start = if continuing {
             self.merge_start.take()
         } else {
-            self.merge_start = None;
             self.merge_capture = Some(key.clone());
             None
         };
@@ -792,8 +793,13 @@ impl Engine {
         self.history_limit = limit;
         // The first tick's step, if it pushed one, took the capture.
         let pushed = !continuing && self.merge_capture.take().is_none();
+        if r.is_err() {
+            self.merge_key = key_was;
+            self.merge_start = if continuing { start.filter(|_| self.undo.len() == before_len) } else { start_was };
+            return r;
+        }
         let start = if continuing {
-            if r.is_ok() && self.undo.len() == before_len + 1 && before_len > 0 {
+            if self.undo.len() == before_len + 1 && before_len > 0 {
                 // Drop the step just pushed; the earlier one still holds the pre-gesture document.
                 self.undo.pop();
             }
@@ -1115,6 +1121,7 @@ mod merge_tests {
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
         // Stop leaves the document as it is, so this gesture pushes no step.
         e.execute_merged("transport.stop", &json!({}), "other").unwrap();
+        assert!(e.merge_key().is_none(), "a gesture that changed nothing went on");
         assert!(!e.cancel_merge("other"), "a gesture that changed nothing was cancelled");
         assert_eq!((volume(&e, t), e.undo_history().len()), (-2.0, 1), "the earlier gesture was undone");
     }
@@ -1135,6 +1142,25 @@ mod merge_tests {
         assert_eq!(e.undo_history().len(), 2, "the pan joined the earlier volume step");
         assert!(e.cancel_merge("gesture"), "the pan's step could not be cancelled");
         assert_eq!((volume(&e, t), pan(&e), e.undo_history().len()), (-2.0, centre, 1));
+    }
+
+    /// A merged call that fails, under another key or its own, leaves the gesture going on as it
+    /// was: its next tick still joins its step, and a cancel still takes the whole of it back.
+    #[test]
+    fn a_failed_merged_call_leaves_the_gesture_as_it_was() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        let journal = e.journal.clone();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        assert!(e.execute_merged("no.such.command", &json!({}), "other").is_err());
+        assert!(e.execute_merged("mix.volume", &json!({"track": u64::MAX, "db": -9.0}), "other").is_err());
+        assert!(e.execute_merged("mix.volume", &json!({"track": u64::MAX, "db": -9.0}), "fader").is_err());
+        assert_eq!(e.merge_key(), Some("fader"));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        assert_eq!(e.undo_history().len(), 1, "the gesture's next tick has a step of its own");
+        assert!(e.cancel_merge("fader"), "the gesture can no longer be cancelled");
+        assert_eq!((volume(&e, t), e.undo_history().len()), (0.0, 0));
+        assert_eq!(e.journal, journal);
     }
 
     /// A history limit of 0 keeps no step, so a gesture has nothing to cancel, and runs without

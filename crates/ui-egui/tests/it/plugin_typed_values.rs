@@ -325,6 +325,25 @@ fn escape_after_a_change_during_the_scrub_puts_the_value_back() {
     assert_eq!(h.state().engine.session().track(kick).unwrap().mixer.pan, pan, "Escape took back the change made elsewhere");
 }
 
+/// An edit to the same parameter made by something else during the scrub wins: the field lets go
+/// of the scrub (its value changed under it), so neither more dragging nor Escape writes over it.
+#[test]
+fn escape_keeps_an_edit_to_the_same_parameter_made_during_the_scrub() {
+    let (mut h, kick) = kick_eq();
+    let from = h.get_by_role_and_label(Role::SpinButton, "Input").rect().center();
+    let at = press_and_drag(&mut h, from, 3);
+    assert_ne!(value(&h, kick, "input_gain"), 6.0, "the scrub did not move Input");
+    h.state_mut().engine.execute("mix.insert_param", &json!({"track": kick.0, "slot": 0, "param": "input_gain", "value": 3.0})).unwrap();
+    for i in 1..=3 {
+        h.event(Event::PointerMoved(at + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    assert_eq!(value(&h, kick, "input_gain"), 3.0, "the scrub wrote over the other edit");
+    key(&mut h, Key::Escape);
+    release(&mut h, at + vec2(18.0, 0.0));
+    assert_eq!(value(&h, kick, "input_gain"), 3.0, "Escape wrote over the other edit");
+}
+
 /// A parameter shown in whole numbers (semitones) moves by a whole one per arrow press, so each
 /// press shows in the field.
 #[test]
