@@ -355,3 +355,55 @@ fn a_velocity_click_picks_the_stem_and_reads_shift_where_the_button_went_down() 
     h.step();
     assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "a plain click makes the stem the only one selected");
 }
+
+#[test]
+fn a_velocity_click_that_drifts_up_selects_without_changing_velocity() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let stem = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0;
+    let press = pos2(stem, rect.bottom() - 20.0);
+    let velocities = |h: &Harness<'_, SoundApp>| notes(h.state(), clip).iter().map(|n| n.velocity).collect::<Vec<_>>();
+    let (before, history) = (velocities(&h), h.state().engine.undo_history());
+    // The pointer drifts up a little between the button going down and coming up: still a click.
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    h.step();
+    let release = press - vec2(0.0, 4.0);
+    h.event(Event::PointerMoved(release));
+    h.step();
+    h.event(button(release, false));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)], "the click selects the stem");
+    assert_eq!(velocities(&h), before, "no note's velocity changes");
+    assert_eq!(h.state().engine.undo_history(), history, "and no Undo step is added");
+}
+
+#[test]
+fn a_one_frame_velocity_click_takes_place_and_shift_from_its_press_event() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let stem = |start: f32| rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0) + 1.0;
+    let y = rect.bottom() - 20.0;
+    let click = |h: &mut Harness<'_, SoundApp>, at: Pos2, up: Pos2, down_mods: Modifiers, up_mods: Modifiers| {
+        h.event(Event::PointerMoved(at));
+        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: down_mods });
+        h.event(Event::PointerButton { pos: up, button: PointerButton::Primary, pressed: false, modifiers: up_mods });
+        h.step();
+    };
+    // Shift held at the press and let go by the release, all in one frame: the stem joins the
+    // selection. The button comes up off the stem, which must not stand in for where it went down.
+    let at = pos2(stem(300.0), y);
+    click(&mut h, at, at + vec2(20.0, 0.0), Modifiers::SHIFT, Modifiers::NONE);
+    assert_eq!(selected_notes(h.state(), clip), [(58, 0), (62, 300)], "Shift at the press adds the stem");
+    // Shift only arrives with the release: a plain click, which makes the stem the only one selected.
+    let at = pos2(stem(500.0), y);
+    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
+    click(&mut h, at, at, Modifiers::NONE, Modifiers::SHIFT);
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "Shift after the press does not add");
+}

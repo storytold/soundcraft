@@ -22,10 +22,11 @@ pub struct MidiEditorState {
     pub band: Option<egui::Pos2>,
     /// The velocity-lane drag in progress.
     pub vel_drag: Option<VelocityDrag>,
-    /// Where the button last went down on the velocity lane, and whether Shift was held then.
-    /// A drag only starts once the pointer has moved, and egui forgets the press point on the
-    /// frame the button comes up, so the gesture reads these rather than the pointer and keys
-    /// by then. Kept from the press frame, so a press and release in one frame has them too.
+    /// Where the button last went down on the velocity lane, and whether Shift was held then,
+    /// both read from the button-down event itself. A drag only starts once the pointer has moved,
+    /// and egui forgets the press point on the frame the button comes up, so the gesture reads
+    /// these rather than the pointer and keys by then. A press and release in one frame has them
+    /// too: the release position and the frame's modifiers never stand in for them.
     pub vel_press: Option<(egui::Pos2, bool)>,
 }
 
@@ -54,8 +55,10 @@ pub struct VelocityDrag {
 struct LanePointer {
     /// The lane is being dragged.
     held: bool,
-    /// The button came up on the lane this frame (a click, or the end of a drag).
+    /// A drag ended on the lane this frame.
     released: bool,
+    /// The button came up on the lane without a drag: a click, which only selects.
+    click: bool,
     /// Where the button went down.
     press: egui::Pos2,
     /// Where the pointer is now.
@@ -733,21 +736,35 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
         ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
-    if ui.input(|i| i.pointer.primary_pressed()) {
-        // A press released in the same frame has no press origin left: it went down where it came up.
-        app.midi.vel_press =
-            ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()).filter(|p| vel.contains(*p)).map(|p| (p, i.modifiers.shift)));
+    if let Some(down) = ui.input(|i| primary_press(&i.events)) {
+        app.midi.vel_press = Some(down).filter(|(p, _)| vel.contains(*p));
     }
     let held = vresp.dragged();
-    let released = vresp.drag_stopped() || vresp.clicked();
-    if !(held || released) {
+    let released = vresp.drag_stopped();
+    let click = vresp.clicked() && !released;
+    if !(held || released || click) {
         app.midi.vel_drag = None;
         return;
     }
     let Some(at) = vresp.interact_pointer_pos() else { return };
-    let (press, add) = app.midi.vel_press.unwrap_or((at, false));
-    let ptr = LanePointer { held, released, press, at, add };
+    let (press, add) = match app.midi.vel_press {
+        Some(down) => down,
+        // A click only acts where the button went down; without that there is nothing to pick.
+        None if click => return,
+        None => (at, false),
+    };
+    let ptr = LanePointer { held, released, click, press, at, add };
     velocity_lane_input(app, cid, |t| g.x_of(t), vel, ptr);
+}
+
+/// The last primary button-down in `events`: where it went down and whether its own modifiers
+/// held Shift. A press and release delivered in one frame leave no press origin behind, and the
+/// frame's modifiers may be the release's, so the press event is the one record of both.
+fn primary_press(events: &[egui::Event]) -> Option<(egui::Pos2, bool)> {
+    events.iter().rev().find_map(|e| match e {
+        egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, modifiers } => Some((*pos, modifiers.shift)),
+        _ => None,
+    })
 }
 
 /// Runs one frame of the velocity lane's gesture and sends the edit. It checks the drag against
@@ -768,7 +785,9 @@ fn velocity_lane_input(app: &mut SoundApp, cid: ClipId, x_of: impl Fn(i64) -> f3
 
 impl MidiEditorState {
     /// One frame of the velocity lane's gesture: the notes to change and their new velocities.
-    /// The frame the button comes up still applies where it came up, then ends the drag.
+    /// The frame a drag ends still applies where the button came up, then ends the drag. A click
+    /// only selects the stem it went down on: the pointer's drift within a click never sets a
+    /// velocity.
     fn velocity_gesture(
         &mut self,
         notes: &[soundcraft_midi::Note],
@@ -776,6 +795,11 @@ impl MidiEditorState {
         vel: Rect,
         ptr: LanePointer,
     ) -> Option<(Vec<usize>, Vec<i64>)> {
+        if ptr.click {
+            self.vel_drag = None;
+            select_velocity_stem(&mut self.selected, notes, x_of, ptr.press, ptr.add);
+            return None;
+        }
         if !(ptr.held || ptr.released) {
             self.vel_drag = None;
             return None;
@@ -802,7 +826,25 @@ fn begin_velocity_drag(
     press: egui::Pos2,
     add: bool,
 ) -> VelocityDrag {
-    let Some(grab) = velocity_stem_at(notes, selected, x_of, press.x) else { return VelocityDrag::default() };
+    let Some(grab) = select_velocity_stem(selected, notes, x_of, press, add) else { return VelocityDrag::default() };
+    let mut targets = velocity_targets(grab, selected);
+    targets.retain(|&i| i < notes.len());
+    let expect: Vec<soundcraft_midi::Note> = targets.iter().filter_map(|&i| notes.get(i).copied()).collect();
+    let start = expect.iter().map(|n| n.velocity).collect();
+    VelocityDrag { targets, start, press_y: press.y, notes: notes.len(), expect }
+}
+
+/// Selects the note whose stem is at `press`, when it isn't already: a plain press makes it the
+/// only selected note, with `add` it joins the selection. Returns that note, or `None` when the
+/// press is away from every stem.
+fn select_velocity_stem(
+    selected: &mut Vec<usize>,
+    notes: &[soundcraft_midi::Note],
+    x_of: impl Fn(i64) -> f32,
+    press: egui::Pos2,
+    add: bool,
+) -> Option<usize> {
+    let grab = velocity_stem_at(notes, selected, x_of, press.x)?;
     if !selected.contains(&grab) {
         if !add {
             selected.clear();
@@ -810,11 +852,7 @@ fn begin_velocity_drag(
         selected.push(grab);
         selected.sort_unstable();
     }
-    let mut targets = velocity_targets(grab, selected);
-    targets.retain(|&i| i < notes.len());
-    let expect: Vec<soundcraft_midi::Note> = targets.iter().filter_map(|&i| notes.get(i).copied()).collect();
-    let start = expect.iter().map(|n| n.velocity).collect();
-    VelocityDrag { targets, start, press_y: press.y, notes: notes.len(), expect }
+    Some(grab)
 }
 
 /// One frame of a velocity drag with the pointer at height `y` over the lane `vel`: the
@@ -1048,7 +1086,7 @@ mod tests {
         let notes = vel_notes(&[80]);
         let mut st = MidiEditorState { selected: vec![0], ..Default::default() };
         let press = pos2(0.0, 90.0);
-        let frame = |held, released, y| LanePointer { held, released, press, at: pos2(0.0, y), add: false };
+        let frame = |held, released, y| LanePointer { held, released, click: false, press, at: pos2(0.0, y), add: false };
         assert!(st.velocity_gesture(&notes, |t| t as f32, vel, frame(true, false, 90.0)).is_none(), "the press alone changes nothing");
         // The pointer moves up and the button comes up in the same frame.
         let sent = st.velocity_gesture(&notes, |t| t as f32, vel, frame(false, true, 70.0));
@@ -1089,7 +1127,7 @@ mod tests {
         let vel = Rect::from_min_size(pos2(0.0, 0.0), vec2(400.0, 131.0));
         let x_of = |t: i64| t as f32 / 10.0;
         let press = pos2(0.0, 60.0);
-        let frame = |held, released, y| LanePointer { held, released, press, at: pos2(0.0, y), add: false };
+        let frame = |held, released, y| LanePointer { held, released, click: false, press, at: pos2(0.0, y), add: false };
         let velocities = |app: &SoundApp| match app.engine.session().find_clip(cid).map(|(_, c)| &c.content) {
             Some(ClipContent::Midi { sequence }) => sequence.notes.iter().map(|n| n.velocity).collect::<Vec<_>>(),
             _ => Vec::new(),
