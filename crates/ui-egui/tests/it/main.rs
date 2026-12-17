@@ -30,6 +30,7 @@ mod import_browse;
 mod insert_bypass_gestures;
 mod insert_on_many_tracks;
 mod key_families;
+mod lfe_lowpass;
 mod long_menu_scroll;
 mod marker_dialog;
 mod media_catalog;
