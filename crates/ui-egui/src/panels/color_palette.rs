@@ -172,6 +172,9 @@ fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], size: f32, on:
     }
     let name = crate::localized_format!("Color {column}, row {row}", column = column + 1, row = row + 1);
     resp.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), on, &name));
+    // The colour itself, for someone who can't see the swatch. Built only while assistive technology is listening.
+    let hex = || format!("#{:02X}{:02X}{:02X}", color[0], color[1], color[2]);
+    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(hex()));
     let p = ui.painter();
     p.rect_filled(r, 3.0, rgb(color));
     p.rect_stroke(r, 3.0, Stroke::new(1.0, swatch_outline(&t)), StrokeKind::Inside);
@@ -182,7 +185,9 @@ fn swatch(ui: &mut Ui, row: usize, column: usize, color: [u8; 3], size: f32, on:
         // In the gap round the swatch, where no neighbour paints over it.
         p.rect_stroke(r.expand(GAP), 4.0, Stroke::new(GAP, t.text), StrokeKind::Inside);
     }
-    resp.on_hover_text(name)
+    resp.on_hover_ui(|ui| {
+        ui.label(format!("{name} {}", hex()));
+    })
 }
 
 /// The swatch that is the colour a click would replace gets a heavier frame and a tick, so it doesn't rest on colour
