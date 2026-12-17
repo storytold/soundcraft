@@ -1099,9 +1099,10 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         Ok(_) => {}
         Err(e) => {
             app.ui.status = e;
-            // A group the command refuses (a name already in use) keeps its form, so what was typed
-            // and ticked can be corrected instead of entered again.
-            return matches!(d, Dialog::Group { .. });
+            // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
+            // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
+            // ticked can be corrected instead of entered again.
+            return d.floats() || matches!(d, Dialog::Group { .. });
         }
     }
     d.floats()
