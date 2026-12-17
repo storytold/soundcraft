@@ -1225,16 +1225,33 @@ mod tests {
         assert!(super::eq_curve(&track_with(vec![]), &freqs, 48_000.0).is_none());
     }
 
-    /// The response is computed at the session's rate: near Nyquist a lower rate bends the curve.
+    /// The response is computed at the session's rate: near Nyquist a lower rate bends the curve. A peak gives its
+    /// set gain at its centre whatever the rate, so the curve is read beside it.
     #[test]
     fn eq_curve_follows_the_sample_rate() {
         let mut hi = eq(6.0, false);
         hi.params.insert("freq".into(), 15_000.0);
         let t = track_with(vec![hi]);
-        let freqs = [15_000.0];
-        let at_44 = super::eq_curve(&t, &freqs, 44_100.0).unwrap();
-        let at_96 = super::eq_curve(&t, &freqs, 96_000.0).unwrap();
-        assert_ne!(at_44, at_96);
+        let freqs = [14_000.0];
+        let at_44 = super::eq_curve(&t, &freqs, 44_100.0).unwrap()[0];
+        let at_96 = super::eq_curve(&t, &freqs, 96_000.0).unwrap()[0];
+        assert!((at_44 - at_96).abs() > 0.2, "beside a band near Nyquist the rate changes the curve: {at_44} dB at 44.1 kHz, {at_96} dB at 96 kHz");
+    }
+
+    /// A 7-band EQ adds its own response to the sum, after a 1-band EQ on the same track.
+    #[test]
+    fn eq_curve_adds_a_seven_band_eq_by_its_own_response() {
+        let freqs = [100.0, 1000.0, 4000.0, 10_000.0];
+        let mut seven = soundcraft_model::Insert::new("eq_7band");
+        seven.params.insert("high_mid_gain".into(), -9.0);
+        let t = track_with(vec![eq(6.0, false), seven]);
+        let curve = super::eq_curve(&t, &freqs, 48_000.0).unwrap();
+        let one = soundcraft_dsp::eq1_response(&[("freq", 1000.0), ("gain", 6.0)], &freqs, 48_000.0);
+        let cut = soundcraft_dsp::eq7_response(&[("high_mid_gain", -9.0)], &freqs, 48_000.0);
+        for (i, f) in freqs.iter().enumerate() {
+            assert!((curve[i] - (one[i] + cut[i])).abs() < 1e-3, "at {f} Hz the curve is {} dB, not {} + {} dB", curve[i], one[i], cut[i]);
+        }
+        assert!(curve[2] < one[2] - 3.0, "the 7-band cut pulls the curve down at 4 kHz: {curve:?} vs {one:?}");
     }
 
     /// The curve's span stays under Nyquist at a low rate and reaches no further at a high one.
