@@ -112,6 +112,19 @@ names the variable.
 | `--version`, `-V` | Print the version |
 | `--help`, `-h` | Print the flags and the environment variables |
 
+## Linux AppImage
+
+For stable Linux AppImages built with this launcher, pass `--cli` as the first
+argument to run the bundled command-line program. For example:
+
+```sh
+./SoundCraft.AppImage --cli --version
+./SoundCraft.AppImage --cli commands bounce
+```
+
+The second command lists bounce commands without opening a window. Relative paths remain relative
+to the directory from which you launched the AppImage.
+
 ## Man pages and completions
 
 The Linux `.deb` and `.rpm` packages install `man soundcraft-cli` (plus a page per subcommand, such
