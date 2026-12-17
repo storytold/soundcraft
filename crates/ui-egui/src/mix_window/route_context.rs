@@ -83,27 +83,30 @@ pub(crate) fn path_context_menu(app: &mut SoundApp, resp: &egui::Response, id: T
         popup = popup.at_position(at);
     }
     let focus_first = opened.is_some_and(|o| o.focus_first);
-    let shown = popup.show(|ui| path_menu(app, ui, id, input, focus_first));
+    let shown = popup.show(|ui| path_menu(app, ui, id, input, focus_first, resp.id));
     if shown.is_some() {
         if let Some(o) = opened.filter(|o| o.focus_first) {
             ctx.data_mut(|d| d.insert_temp(state_id, Opened { focus_first: false, ..o }));
         }
     } else if let Some(o) = opened {
         ctx.data_mut(|d| d.remove::<Opened>(state_id));
-        if app.dialogs.open.is_some() {
-            // Rename… opened its dialog, which takes the focus; the selector gets it back when
-            // the dialog closes. The mark lives outside the popup, which forgets its state.
+        if app.dialogs.rename_path_origin() == Some(resp.id) {
+            // This menu's Rename… opened its dialog, which takes the focus; the selector gets it
+            // back when the dialog closes. The mark lives outside the popup, which forgets its state.
             ctx.data_mut(|d| d.insert_temp(wait_id, true));
         } else if o.keyboard || escaped {
             resp.request_focus();
         }
-    } else if app.dialogs.open.is_none() && ctx.data_mut(|d| d.remove_temp::<bool>(wait_id)).is_some() {
-        resp.request_focus();
+    } else if app.dialogs.rename_path_origin() != Some(resp.id) && ctx.data_mut(|d| d.remove_temp::<bool>(wait_id)).is_some() {
+        // The dialog closed, or another selector's Rename… replaced it and returns the focus itself.
+        if app.dialogs.open.is_none() {
+            resp.request_focus();
+        }
     }
 }
 
 /// The menu's entries; those that do not apply to the path are disabled.
-fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_first: bool) {
+fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_first: bool, origin: egui::Id) {
     let paths = PathActions::of(app, id, input);
     let used = paths.path.is_some() && paths.users > 0;
     let rename = ui.add_enabled(paths.rename.is_some(), egui::Button::new(crate::localization::text("Rename…")));
@@ -114,7 +117,7 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
     if rename.clicked()
         && let Some((bus, old)) = &paths.rename
     {
-        app.dialogs.open_rename_path(*bus, old);
+        app.dialogs.open_rename_path(*bus, old, origin);
         ui.close();
     }
     ui.separator();
@@ -298,6 +301,32 @@ mod tests {
             assert!(h.get_by_role_and_label(Role::ComboBox, selector).is_focused(), "confirm {confirm}: focus is back on the selector");
         }
         assert_eq!(h.state().engine.session().outputs[0].name, "Monitor", "the confirmed name was applied");
+    }
+
+    /// While Rename is open, a second selector's menu, opened and used from the keyboard, gives the
+    /// focus back to that selector; closing Rename then gives it back to the selector Rename was
+    /// opened from, not to the second one.
+    #[test]
+    fn closing_rename_returns_focus_to_its_opener_after_another_selectors_menu() {
+        let (mut h, [.., verb, vox]) = harness(MainWindow::Edit);
+        open_rename_by_keyboard(&mut h, "Output for Kick");
+        h.get_by_role_and_label(Role::ComboBox, "Output for Vox").focus();
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(Role::Button, "Rename…").is_focused(), "Vox's menu opens over Rename");
+        h.key_press(Key::Tab);
+        h.run_steps(2);
+        assert!(h.get_by_role_and_label(Role::Button, "Select tracks using this path").is_focused());
+        h.key_press(Key::Enter);
+        h.run_steps(3);
+        assert_eq!(selected(&h), [verb, vox], "Select works while Rename is open");
+        assert_eq!(h.state().dialogs.open_name(), Some("rename_path"), "Rename stays open");
+        assert!(h.get_by_role_and_label(Role::ComboBox, "Output for Vox").is_focused(), "Select gives focus back to Vox");
+        h.get_by_role_and_label(Role::Button, "Cancel").click();
+        h.run_steps(4);
+        assert_eq!(h.state().dialogs.open_name(), None, "Cancel closes Rename");
+        assert!(h.get_by_role_and_label(Role::ComboBox, "Output for Kick").is_focused(), "focus returns to the opener");
     }
 
     /// Opens the Rename dialog from `selector` by the keyboard: Shift+F10, then Enter on Rename….

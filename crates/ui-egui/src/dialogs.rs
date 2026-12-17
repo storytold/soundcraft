@@ -43,7 +43,8 @@ pub enum Dialog {
     // A memory location: a new one OK adds (`id: None`), or an existing one to edit.
     MemoryLocation(Box<memory_location::Location>),
     // An Input or Output selector's Rename…: `bus` renames the bus called `old`, otherwise the output path.
-    RenamePath { bus: bool, old: String, name: String },
+    // `origin` is the selector it was opened from, which gets the focus back when it closes.
+    RenamePath { bus: bool, old: String, name: String, origin: egui::Id },
     ClearClips { clips: Vec<ClipId>, sources: Vec<SourceId>, message: String },
     // Clip › Unloop…: the clips `clip.unloop` would take when it opened.
     Unloop { clips: Vec<ClipId> },
@@ -224,9 +225,17 @@ impl Dialogs {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
     }
 
-    /// Rename… on an Input or Output selector: renames the bus (`bus`) or output path called `old`.
-    pub fn open_rename_path(&mut self, bus: bool, old: &str) {
-        self.set(Dialog::RenamePath { bus, old: old.to_string(), name: old.to_string() });
+    /// Rename… on the Input or Output selector `origin`: renames the bus (`bus`) or output path called `old`.
+    pub fn open_rename_path(&mut self, bus: bool, old: &str, origin: egui::Id) {
+        self.set(Dialog::RenamePath { bus, old: old.to_string(), name: old.to_string(), origin });
+    }
+
+    /// The selector the open Rename… on a path was opened from.
+    pub(crate) fn rename_path_origin(&self) -> Option<egui::Id> {
+        match &self.open {
+            Some(Dialog::RenamePath { origin, .. }) => Some(*origin),
+            _ => None,
+        }
     }
 
     /// The memory-location dialog for a new location of `kind`, at `at` (or where `markers.add` would put it) on
@@ -799,7 +808,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::MemoryLocation(l) => {
                     action = memory_location::form(ui, app.engine.session(), l, enter).or(action.take());
                 }
-                Dialog::RenamePath { bus, old, name } => action = rename_path_action(ui, *bus, old, name, enter),
+                Dialog::RenamePath { bus, old, name, .. } => action = rename_path_action(ui, *bus, old, name, enter),
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
                     ui.label(message.as_str());
