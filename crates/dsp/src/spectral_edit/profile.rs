@@ -29,6 +29,9 @@ pub struct Profile(Vec<Vec<f32>>);
 impl Profile {
     pub fn learn(audio: &[Vec<f32>]) -> Result<Self, &'static str> {
         let n = audio.first().map_or(0, Vec::len);
+        if audio.iter().any(|ch| ch.len() != n) {
+            return Err("Reference channels must have equal length");
+        }
         if n < SIZE {
             return Err("Select at least 2048 reference samples");
         }
@@ -47,6 +50,17 @@ impl Profile {
             let mut v = a.magnitudes(audio, at).to_vec();
             if normalize(&mut v) {
                 data.push(v);
+            }
+        }
+        if data.is_empty() {
+            for at in (0..n).step_by(HOP) {
+                let mut v = a.magnitudes(audio, at).to_vec();
+                if normalize(&mut v) {
+                    data.push(v);
+                    if data.len() == 128 {
+                        break;
+                    }
+                }
             }
         }
         if data.is_empty() {
@@ -104,6 +118,14 @@ impl Profile {
 }
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn waveform_sparse_reference_and_unequal_lengths() {
+        let mut x = vec![1e-12; 307200];
+        x[1536] = 0.5;
+        assert!(super::Profile::learn(&[x]).is_ok());
+        assert!(super::Profile::learn(&[vec![0.; 4096], vec![0.; 2048]]).is_err());
+    }
+
     use super::*;
     #[test]
     fn waveform_sparse_reference_uses_the_end() {
