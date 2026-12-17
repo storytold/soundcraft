@@ -364,6 +364,24 @@ fn the_announcement_goes_after_it_has_been_said() {
     assert!(h.query_by_label_contains("is now a kept window").is_none(), "it went once it had been said");
 }
 
+/// The note coming and going leaves the ids of the controls after it alone, so a control there keeps its focus.
+#[test]
+fn the_controls_after_the_announcement_keep_their_ids() {
+    let mut h = harness();
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
+    let ids = |h: &Harness<'_, SoundApp>| h.get_all_by_label("Bypass").map(|n| n.accesskit_node().id()).collect::<Vec<_>>();
+    let before = ids(&h);
+    h.get_by_label("Keep this window, Gtr · Insert A").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("is now a kept window").is_some(), "the note is there");
+    assert_eq!(ids(&h), before, "the note moved the ids of the controls after it");
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(60));
+    h.run_steps(2);
+    assert_eq!(ids(&h), before, "the note going moved them back");
+}
+
 /// A slot whose plugin isn't installed has no window to show: the command says so, and the
 /// reusable window keeps showing what it showed.
 #[test]

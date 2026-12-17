@@ -92,13 +92,18 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 // A role another window took from this toggle, said where focus is.
                 // It is said once and then goes: the words describe a change, not a state.
-                if let Some((_, words, made)) = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, ..)| *s == at) {
-                    let left = crate::plugin_windows::ANNOUNCEMENT_SECS - (app.last_frame.unwrap_or_default() - made);
-                    if left > 0.0 {
-                        let said = ui.label(egui::RichText::new(words).color(Tokens::current().text_dim));
-                        ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
-                        ui.ctx().request_repaint_after_secs(left as f32);
-                    }
+                let now = app.last_frame.unwrap_or_default();
+                let note = app.ui.plugin_window_focus.announce.as_ref().filter(|(s, ..)| *s == at).and_then(|(_, words, made)| {
+                    let left = crate::plugin_windows::ANNOUNCEMENT_SECS - (now - made);
+                    (left > 0.0).then_some((words, left))
+                });
+                if let Some((words, left)) = note {
+                    let said = ui.label(egui::RichText::new(words).color(Tokens::current().text_dim));
+                    ui.ctx().accesskit_node_builder(said.id, |node| node.set_live(egui::accesskit::Live::Polite));
+                    ui.ctx().request_repaint_after_secs(left as f32);
+                } else {
+                    // The controls after the note keep their ids, and with them their focus, whether it is there or not.
+                    ui.skip_ahead_auto_ids(1);
                 }
                 // Bypass and presets act on insert slots.
                 if !instrument {
