@@ -73,7 +73,7 @@ impl SoundApp {
     /// the front as it is, except that `keep` turns the reusable window into a kept one. Otherwise
     /// `keep` opens a kept window, and without it the reusable window shows `at`, replacing the
     /// plugin it showed (returned), or opens if there is none. A plugin's own editor goes with its
-    /// slot's window: it closes when the slot leaves the window and comes forward with it.
+    /// slot's window: it opens with the window, closes when the slot leaves the window and comes forward with it.
     pub fn show_plugin_window(&mut self, at: Slot, keep: bool) -> (Role, Option<Slot>) {
         let reusable = self.reusable_plugin_window();
         let focus = &mut self.ui.plugin_window_focus;
@@ -101,6 +101,7 @@ impl SoundApp {
         }
         if keep {
             self.ui.plugin_windows.push(at);
+            self.open_slot_editor(at);
             return (Role::Kept, None);
         }
         self.ui.reusable_plugin_window = Some(at);
@@ -115,13 +116,32 @@ impl SoundApp {
                     _ => old,
                 };
                 focus.replaced = Some((at, place));
+                self.open_slot_editor(at);
                 (Role::Reusable, Some(old))
             }
             None => {
                 self.ui.plugin_windows.push(at);
+                self.open_slot_editor(at);
                 (Role::Reusable, None)
             }
         }
+    }
+
+    /// Opens the own editor of the hosted plugin in `at`, if it has one, as its window opens. A
+    /// failure goes to the status line.
+    fn open_slot_editor(&mut self, at: Slot) {
+        let Some(p) = &self.player else { return };
+        if !p.has_editor(at.0, at.1) {
+            return;
+        }
+        let Err(e) = p.open_editor(at.0, at.1) else { return };
+        let reason = crate::localization::error_text(&e.to_string());
+        let plugin = self.engine.session().track(at.0).and_then(|t| {
+            if at.1 == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(at.1)?.as_ref() }
+        });
+        let name = plugin.map_or("", |i| crate::mix_window::plugin_info(&i.plugin).map_or(i.plugin.as_str(), |info| info.name));
+        let status = format!("{name}: {reason}");
+        self.ui.status = status;
     }
 
     /// Closes `at`'s plugin window, if open, and sends focus back to the slot it was opened from.
