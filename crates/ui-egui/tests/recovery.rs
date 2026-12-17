@@ -184,7 +184,14 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
 #[test]
 fn earlier_version_opens_as_a_copy_and_keeps_newer_work() {
     let _one = one_at_a_time();
-    let dir = folder("recover-earlier-version");
+    struct Clean(PathBuf);
+    impl Drop for Clean {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let guard = Clean(soundcraft_engine::autosave::create_unique_folder(&std::env::temp_dir(), "recover-earlier-version").unwrap());
+    let dir = &guard.0;
     let root = dir.join("Autosave");
     let mut first = launch(&root);
     first.run("session.save_as", json!({"path":dir.join("song.scraft")})).unwrap();
@@ -216,7 +223,4 @@ fn earlier_version_opens_as_a_copy_and_keeps_newer_work() {
     let mut restored = soundcraft_engine::Engine::default();
     soundcraft_engine::autosave::recover(&mut restored, &latest).unwrap();
     assert!(restored.session().track_by_name("Bass").is_some());
-    drop(h);
-    drop(first);
-    let _ = std::fs::remove_dir_all(&dir);
 }

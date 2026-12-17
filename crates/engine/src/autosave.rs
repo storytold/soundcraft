@@ -1316,6 +1316,13 @@ mod tests {
         e.session_mut().name = "Failed".into();
         assert!(writer.write(e.session(), None, None).is_err());
         assert_eq!(std::fs::read_to_string(blocker).unwrap(), "keep");
+        let mut disk: Vec<_> = std::fs::read_dir(&writer.dir)
+            .unwrap()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.strip_prefix("version-")?.parse::<u64>().ok())
+            .collect();
+        disk.sort_unstable();
+        assert_eq!(disk, (6..=15).collect::<Vec<_>>());
         drop(writer);
         let left = leftovers(root.path()).remove(0);
         assert_eq!(left.name, "Song 14");
