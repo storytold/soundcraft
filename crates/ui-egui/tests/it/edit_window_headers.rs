@@ -515,6 +515,38 @@ fn holding_the_volume_readout_moves_a_temporary_fader_in_one_undo_step() {
 }
 
 #[test]
+fn queued_release_uses_its_final_position_and_ignores_later_motion() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let before = undo_steps(&h);
+    let from = vol_at(row);
+    let release = from - vec2(0.0, 60.0);
+    let modifiers = Modifiers::NONE;
+    h.input_mut()
+        .events
+        .extend([Event::PointerMoved(from), Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers }]);
+    step(&mut h);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_some());
+    h.input_mut().events.extend([
+        Event::PointerMoved(release),
+        Event::PointerButton { pos: release, button: PointerButton::Primary, pressed: false, modifiers },
+        Event::PointerMoved(from - vec2(0.0, 120.0)),
+    ]);
+    step(&mut h);
+    let height = soundcraft_ui_egui::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
+    let expected = soundcraft_model::fader_pos_to_db((soundcraft_model::fader_db_to_pos(db) + 60.0 / height).clamp(0.0, 1.0)).clamp(-144.0, 12.0);
+    assert!((kick(&h).mixer.volume_db - expected).abs() < 0.0001);
+    assert_eq!(undo_steps(&h), before + 1);
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    assert!((kick(&h).mixer.volume_db - expected).abs() < 0.0001);
+    h.state_mut().engine.undo();
+    assert_eq!(kick(&h).mixer.volume_db, db);
+}
+
+#[test]
 fn other_buttons_and_lost_pointer_do_not_move_the_volume() {
     let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
     let db = kick(&h).mixer.volume_db;

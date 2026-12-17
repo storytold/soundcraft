@@ -800,23 +800,42 @@ struct VolumePress {
 fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, track: &Track, alt: bool) {
     let key = resp.id.with("volume-press");
     let frame = ui.ctx().cumulative_frame_nr();
-    let (focused, down, pressed, pos, fine, lost) = ui.input(|i| {
+    let (focused, down, pressed, pos, fine, lost, released) = ui.input(|i| {
         let lost = i.events.iter().any(|event| matches!(event, egui::Event::PointerGone | egui::Event::WindowFocused(false)));
-        (i.focused, i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.latest_pos(), i.modifiers.command || i.modifiers.ctrl, lost)
+        // The release position belongs to this press. Later moves in the same
+        // input batch do not, even if egui's final pointer position includes them.
+        let released = i.events.iter().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => Some(*pos),
+            _ => None,
+        });
+        (
+            i.focused,
+            i.pointer.primary_down(),
+            i.pointer.primary_pressed(),
+            i.pointer.latest_pos(),
+            i.modifiers.command || i.modifiers.ctrl,
+            lost,
+            released,
+        )
     });
     let mut press: Option<VolumePress> = ui.data(|d| d.get_temp(key)).flatten();
-    if lost || !focused || !down || pos.is_none() || press.is_some_and(|p| p.document != app.doc_epoch || frame.saturating_sub(p.frame) > 1) {
+    if lost
+        || !focused
+        || (!down && released.is_none())
+        || (pos.is_none() && released.is_none())
+        || press.is_some_and(|p| p.document != app.doc_epoch || frame.saturating_sub(p.frame) > 1)
+    {
         if press.is_some() && matches!(app.gesture, Some(Gesture::Fader { track: id, .. }) if id == track.id) {
             app.gesture = None;
         }
         press = None;
     }
-    if !lost && focused && down && pressed && !alt && resp.is_pointer_button_down_on() {
+    if !lost && focused && down && pressed && released.is_none() && !alt && resp.is_pointer_button_down_on() {
         if let Some(pos) = pos {
             egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(resp));
             press = Some(VolumePress { y: pos.y, document: app.doc_epoch, frame, start_db: track.mixer.volume_db });
         }
-    } else if let (Some(mut p), Some(pos)) = (press, pos) {
+    } else if let (Some(mut p), Some(pos)) = (press, released.or(pos)) {
         let dy = pos.y - p.y;
         if dy != 0.0 {
             let height = crate::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
@@ -833,6 +852,12 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
         }
         p.frame = frame;
         press = Some(p);
+    }
+    if released.is_some() && press.is_some() {
+        if matches!(app.gesture, Some(Gesture::Fader { track: id, .. }) if id == track.id) {
+            app.gesture = None;
+        }
+        press = None;
     }
     ui.data_mut(|d| d.insert_temp(key, press));
     // Keyboard, accessibility and double-click activation retain the editable popup.
