@@ -490,6 +490,7 @@ pub struct SoundApp {
     pub midi: midi_editor::MidiEditorState,
     pub ops: ops_windows::OpsState,
     pub extra: extra_windows::ExtraState,
+    wave_generation: u64,
     wave_origin: Option<i64>,
     pub(crate) wave_editor: Option<wave_editor::Editor>,
     pub palette: palette::PaletteState,
