@@ -57,19 +57,19 @@ pub enum Shape {
 }
 
 impl Shape {
-    fn write_intervals(&self, out: &mut Vec<(usize, usize)>) {
+    fn write_intervals<'a>(&'a self, out: &mut Vec<(&'a Shape, usize, usize)>) {
         match self {
             Self::Union(parts) => {
                 for part in parts {
                     part.write_intervals(out);
                 }
             }
-            Self::Band(..) => out.push((0, usize::MAX)),
+            Self::Band(..) => out.push((self, 0, usize::MAX)),
             Self::Brush { points, .. } | Self::Lasso(points) => {
                 let radius = if let Self::Brush { samples, .. } = self { *samples } else { 0 };
                 if !points.is_empty() {
                     let (lo, hi) = points.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.0)));
-                    out.push((lo.saturating_sub(radius), hi.saturating_add(radius)));
+                    out.push((self, lo.saturating_sub(radius), hi.saturating_add(radius)));
                 }
             }
         }
@@ -236,37 +236,63 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
     let mut scratch = vec![Complex32::default(); inv.get_inplace_scratch_len()];
     let mut diff = vec![0.0; range.len()];
     let ramp = (rate as usize / 500).max(1).min(range.len().div_ceil(2));
+    let mut spans = Vec::new();
+    shape.write_intervals(&mut spans);
+    let mut work = vec![Complex32::default(); SIZE];
+    let mut cuts = Vec::new();
+    let pad = 0usize;
     for center in (range.start / HOP * HOP..range.end.saturating_add(HOP)).step_by(HOP) {
         analysis.frame(input, center);
         let at = center.clamp(range.start, range.end - 1);
-        let mut mask = [0.0_f32; HOP + 1];
-        for (lo, hi) in shape.window_spans(at) {
-            let first = (lo / bin).floor() as usize;
-            let last = ((hi / bin).ceil() as usize).min(HOP);
-            if first > last {
-                continue;
-            }
-            for (j, m) in mask[first..=last].iter_mut().enumerate() {
-                let f = (first + j) as f32 * bin;
-                *m = m.max(1.0 - (lo - f).max(f - hi).max(0.0) / bin);
-            }
-            covered = true;
+        // Only combine masks that actually own the output sample. Reconstruct
+        // a separate window where a lasso starts or ends inside this FFT hop.
+        let left = range.start.max(center.saturating_sub(HOP));
+        let right = range.end.min(center + HOP);
+        if left >= right {
+            continue;
         }
-        for (k, b) in analysis.bins.iter_mut().enumerate() {
-            let w = mask[k.min(SIZE - k)];
-            if w <= 0.0 {
-                *b = Complex32::default();
-                continue;
+        cuts.clear();
+        cuts.extend([left, right]);
+        for &(_, lo, hi) in &spans {
+            for edge in [lo, hi.saturating_add(1)] {
+                let edge = edge.saturating_add(pad);
+                if left < edge && edge < right {
+                    cuts.push(edge);
+                }
             }
-            *b = match change {
-                Change::Gain(g) => *b * ((g - 1.0) * w),
-                Change::Repair(strength) => (replacement(&refs, k, center, *b) - *b) * (w * strength),
-            };
         }
-        inv.process_with_scratch(&mut analysis.bins, &mut scratch);
-        for (i, b) in analysis.bins.iter().enumerate() {
-            if let Some(d) = (center + i).checked_sub(HOP + range.start).and_then(|j| diff.get_mut(j)) {
-                *d += b.re / SIZE as f32;
+        cuts.sort_unstable();
+        cuts.dedup();
+        for segment in cuts.windows(2) {
+            let t = segment[0].saturating_sub(pad);
+            let mut mask = [0.0_f32; HOP + 1];
+            for (lo, hi) in spans.iter().filter(|&&(_, a, b)| a <= t && t <= b).flat_map(|(part, _, _)| part.window_spans(at.saturating_sub(pad))) {
+                let first = (lo / bin).floor() as usize;
+                let last = ((hi / bin).ceil() as usize).min(HOP);
+                if first > last {
+                    continue;
+                }
+                for (j, m) in mask[first..=last].iter_mut().enumerate() {
+                    let f = (first + j) as f32 * bin;
+                    *m = m.max(1.0 - (lo - f).max(f - hi).max(0.0) / bin);
+                }
+                covered = true;
+            }
+            work.copy_from_slice(&analysis.bins);
+            for (k, b) in work.iter_mut().enumerate() {
+                let w = mask[k.min(SIZE - k)];
+                if w <= 0.0 {
+                    *b = Complex32::default();
+                    continue;
+                }
+                *b = match change {
+                    Change::Gain(g) => *b * ((g - 1.0) * w),
+                    Change::Repair(strength) => (replacement(&refs, k, center, *b) - *b) * (w * strength),
+                };
+            }
+            inv.process_with_scratch(&mut work, &mut scratch);
+            for pos in segment[0]..segment[1] {
+                diff[pos - range.start] += work[pos + HOP - center].re / SIZE as f32;
             }
         }
     }
@@ -274,15 +300,13 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
         return Err("Draw a wider spectral selection");
     }
     let n = range.len();
-    let mut spans = Vec::new();
-    shape.write_intervals(&mut spans);
     let start = range.start;
     for (i, (sample, delta)) in input[range].iter_mut().zip(diff).enumerate() {
         let at = start + i;
         let envelope = spans
             .iter()
-            .filter(|&&(lo, hi)| lo <= at && at <= hi)
-            .map(|&(lo, hi)| {
+            .filter(|&&(_, lo, hi)| lo <= at && at <= hi)
+            .map(|&(_, lo, hi)| {
                 let width = ramp.min((hi - lo) / 2).max(1);
                 (at - lo).min(hi - at).saturating_add(1).min(width) as f32 / width as f32
             })
@@ -320,6 +344,17 @@ mod tests {
         assert_eq!(c.spans(5), vec![(0.0, 4.0), (16.0, 25.0)]);
     }
 
+    #[test]
+    fn waveform_union_does_not_spill_between_frequency_bands() {
+        let low = Shape::Lasso(vec![(3000, 0.), (4500, 0.), (4500, 120.), (3000, 120.)]);
+        let high = || Shape::Lasso(vec![(4600, 3000.), (5400, 3000.), (5400, 4000.), (4600, 4000.)]);
+        let mut a = vec![0.2; 8192];
+        let mut b = a.clone();
+        process(&mut a, 2048..6144, 48000, &Shape::Union(vec![low, high()]), Change::Gain(0.)).unwrap();
+        process(&mut b, 2048..6144, 48000, &high(), Change::Gain(0.)).unwrap();
+        assert_eq!(&a[4600..5400], &b[4600..5400]);
+        assert!(a[4096] < 0.15);
+    }
     #[test]
     fn waveform_dab_between_hops() {
         let mut x = vec![0.2; SIZE * 6];

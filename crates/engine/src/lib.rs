@@ -488,6 +488,8 @@ impl Engine {
         self.stopped_bar_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
+        let previous = self.session_arc();
+        cmd::waveform::carry_clipboard(self, &previous);
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
