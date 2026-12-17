@@ -123,7 +123,9 @@ pub struct TransportStatus {
 /// Clipboard contents: per-track clip copies relative to the copied range start.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Clipboard {
-    /// Private sources held across history changes, adopted only on paste.
+    /// Audio belongs to one document. Keep unrelated MIDI lanes usable on Open.
+    pub audio_detached: bool,
+    /// Source identity held across history changes, adopted only on paste.
     pub retained_audio: std::collections::BTreeMap<soundcraft_model::SourceId, ClipboardAudio>,
     pub length: Samples,
     pub tracks: Vec<Vec<Clip>>,
@@ -490,8 +492,23 @@ impl Engine {
         self.stopped_bar_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
-        let previous = self.session_arc();
-        cmd::waveform::carry_clipboard(self, &previous);
+        // Never import a prior document's payload. A matching destination
+        // buffer can still carry clip labels and auto-rename schemes.
+        self.clipboard.retained_audio.retain(|id, media| {
+            let Some(target) = s.pool.get(*id) else { return false };
+            if !Arc::ptr_eq(&media.1, target)
+                && (soundcraft_mix::streamed(target).is_some()
+                    || soundcraft_mix::streamed(&media.1).is_some()
+                    || media.1.buffer.sample_rate != target.buffer.sample_rate
+                    || media.1.buffer.channels != target.buffer.channels)
+            {
+                return false;
+            }
+            media.1 = Arc::clone(target);
+            true
+        });
+        self.clipboard.audio_detached = self.clipboard.tracks.iter().flatten().any(|c| c.is_audio());
+        self.wave_copy = None;
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
@@ -700,6 +717,7 @@ impl Engine {
                     self.zoom_fit.forget_gone(&before, &self.doc);
                 }
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
+                    cmd::waveform::retire_replaced_warps(self, &before);
                     self.push_undo(spec.label, before);
                 }
                 if spec.journal {
@@ -709,6 +727,7 @@ impl Engine {
             }
             Err(e) => {
                 // Commands must not leave half-applied edits behind.
+                self.clipboard = side_effects.0;
                 if !Arc::ptr_eq(&before, &self.doc) {
                     self.doc = before;
                     self.revision = self.revision.wrapping_add(1);
