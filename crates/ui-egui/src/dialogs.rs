@@ -144,8 +144,15 @@ pub struct Dialogs {
     /// The focused widget when the shortcuts ran, before any widget handled this pass's input, so
     /// the floating window can tell whether the focus moved since.
     pub(crate) focus_before: Option<egui::Id>,
-    /// The setup form open on the app's dialog host, while `open` is one.
+    /// The setup or memory-location form open on the app's dialog host, while `open` is one.
     hosted: Option<setup_forms::Hosted>,
+    /// Set once the hosted form closes on the host (a client's OK or Cancel), which can be before the app's next pass.
+    hosted_closed: setup_forms::Closed,
+    /// The forms closed on the dialog host whose results are still to be taken.
+    closing: Vec<craft_ui::dialog::DialogId>,
+    /// The open dialog was set again in the place of the hosted form while that form was still open, so the form stays
+    /// as it is and an answer a host client gives it before the next pass is for the form still shown.
+    in_place: bool,
 }
 
 impl Dialogs {
@@ -269,8 +276,17 @@ impl Dialogs {
     /// Opens `d` in place of any open dialog. Its first frame clears the keyboard focus and ignores Enter, as for a
     /// dialog opened when none was open.
     pub(crate) fn set(&mut self, d: Dialog) {
+        self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d);
         self.open = Some(d);
         self.shown = false;
+    }
+
+    /// After a command changed the session: an open memory-location dialog checks its values against the session as it is
+    /// now, so a host client's OK right after that command (freeing a number, say) is not held off by the last pass.
+    pub(crate) fn session_changed(&mut self, s: &Session) {
+        if let Some(Dialog::MemoryLocation(l)) = &mut self.open {
+            l.recheck(s);
+        }
     }
 
     /// Clip List › Auto Rename: the clips' naming scheme, filled in from the first clip's. False
@@ -707,8 +723,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused())
         && (!d.floats() || floating_window_owns_enter(app, ctx));
     let esc = crate::framework::escape_pressed(ctx);
-    // The one-value and setup forms are craft-ui's shared parameter dialog, which takes its own Enter and Escape; the
-    // setup forms run on the app's dialog host.
+    // The one-value and setup forms and the memory-location dialog are craft-ui's shared parameter dialog, which takes
+    // its own Enter and Escape; all but the one-value forms run on the app's dialog host.
     let shared = value_forms::handles(&d) || setup_forms::handles(&d);
     if shared {
         let outcome = if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title) } else { value_forms::show(ui, &mut d, &title) };
@@ -785,9 +801,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         action = Some(("clip.rename".into(), json!({"clip": id.0, "name": name})));
                     }
                 }
-                Dialog::MemoryLocation(l) => {
-                    action = memory_location::form(ui, app.engine.session(), l, enter).or(action.take());
-                }
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
                     ui.label(message.as_str());
@@ -835,7 +848,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::Fades { .. }
                 | Dialog::Session { .. }
                 | Dialog::ScoreSetup { .. }
-                | Dialog::NewSession { .. } => {}
+                | Dialog::NewSession { .. }
+                | Dialog::MemoryLocation(_) => {}
                 Dialog::Spot(d) => {
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
