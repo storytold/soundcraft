@@ -277,6 +277,54 @@ fn escape_after_a_finished_scrub_keeps_it() {
     assert_eq!((value(&h, kick, "input_gain"), undo_steps(&h)), (first, steps + 1), "Escape over typed text undid the scrub");
 }
 
+/// A scrub on the value field begins a gesture of its own even when a merge of the same
+/// parameter is still open when its drag begins (here one left by a command while the pointer is
+/// down on the field, so the app does not end it): Escape on the scrub keeps that earlier change.
+#[test]
+fn escape_during_a_scrub_keeps_a_change_still_merging_when_it_began() {
+    let (mut h, kick) = kick_eq();
+    let steps = undo_steps(&h);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Input").rect().center();
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    let gesture = format!("param:{}:0:input_gain", kick.0);
+    h.state_mut()
+        .engine
+        .execute_merged("mix.insert_param", &json!({"track": kick.0, "slot": 0, "param": "input_gain", "value": 3.0}), &gesture)
+        .unwrap();
+    for i in 1..=4 {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    assert_ne!(value(&h, kick, "input_gain"), 3.0, "the scrub did not move Input");
+    key(&mut h, Key::Escape);
+    release(&mut h, from + vec2(24.0, 0.0));
+    assert_eq!(value(&h, kick, "input_gain"), 3.0, "Escape took back the earlier change too");
+    assert_eq!(undo_steps(&h), steps + 1, "the earlier change's step is gone, or the scrub left one");
+}
+
+/// Escape puts the value from before the scrub back even when a change elsewhere during the scrub
+/// split it into two undo steps, and keeps that other change.
+#[test]
+fn escape_after_a_change_during_the_scrub_puts_the_value_back() {
+    let (mut h, kick) = kick_eq();
+    let from = h.get_by_role_and_label(Role::SpinButton, "Input").rect().center();
+    let at = press_and_drag(&mut h, from, 3);
+    assert_ne!(value(&h, kick, "input_gain"), 6.0, "the scrub did not move Input");
+    h.state_mut().engine.execute("mix.pan", &json!({"track": kick.0, "pan": 0.5})).unwrap();
+    let pan = h.state().engine.session().track(kick).unwrap().mixer.pan.clone();
+    for i in 1..=3 {
+        h.event(Event::PointerMoved(at + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    key(&mut h, Key::Escape);
+    release(&mut h, at + vec2(18.0, 0.0));
+    assert_eq!(value(&h, kick, "input_gain"), 6.0, "Escape stopped where the change split the scrub");
+    assert_eq!(h.state().engine.session().track(kick).unwrap().mixer.pan, pan, "Escape took back the change made elsewhere");
+}
+
 /// A parameter shown in whole numbers (semitones) moves by a whole one per arrow press, so each
 /// press shows in the field.
 #[test]

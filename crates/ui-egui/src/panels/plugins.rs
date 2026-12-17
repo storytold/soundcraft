@@ -226,8 +226,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         if typed {
                             let (entry, edges) = value_field(ui, label_text, p, x);
                             // Each of the field's gestures is a gesture of its own: one that begins does not join
-                            // an earlier drag still merging (the field keeps the keyboard after a release, so
-                            // nothing else ends it), and so Escape can only take back the drag it ends.
+                            // an earlier drag still merging (the app ends a merge only once no widget holds
+                            // the keyboard and the pointer is up), and so Escape can only take back the drag
+                            // it ends.
                             if edges.began && app.engine.merge_key() == Some(merge().as_str()) {
                                 app.engine.end_merge();
                             }
@@ -259,10 +260,21 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                         // A cancelled drag takes back its step, so the history is as it was before it. When
                         // it has no step to take back (it ended this pass), the value from before it is
-                        // applied instead.
+                        // applied instead. A step taken back holds the value from where that step began:
+                        // a change elsewhere during the drag (a command, the end of an automation pass)
+                        // begins a new step, and then the rest of the way back is a step of its own.
                         if let Some(before) = cancelled {
                             if app.engine.cancel_merge(&merge()) {
-                                if let Some(pl) = app.player.as_ref().filter(|_| !instrument) {
+                                let now = app
+                                    .engine
+                                    .session()
+                                    .track(tid)
+                                    .and_then(|t| if instrument { t.instrument.as_ref() } else { t.mixer.inserts.get(slot)?.as_ref() })
+                                    .map_or(p.default, |i| i.params.get(p.id).copied().unwrap_or(p.default));
+                                if (now - before).abs() > f32::EPSILON {
+                                    x = before;
+                                    fence = true;
+                                } else if let Some(pl) = app.player.as_ref().filter(|_| !instrument) {
                                     // Keep the plugin's own editor in step.
                                     pl.editor_set_param(tid, slot, p.id, before);
                                 }
