@@ -162,6 +162,28 @@ pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Draw the floating send window for the remembered track and slot, or close it when that send no longer exists.
 fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
+    // A draft belongs to the document and exact send target shown when it opened.
+    let popup_id = app.ui.send_window.and_then(|(track, slot)| {
+        let send = app.engine.session().track(track)?.mixer.sends.get(slot)?.as_ref()?;
+        let Route::Bus(bus) = send.target else { return None };
+        app.engine.session().bus(bus)?;
+        Some(egui::Id::unique(("rename-send-bus", ctx.viewport_id(), app.doc_epoch, track.0, slot, bus.0)))
+    });
+    let previous_key = egui::Id::unique(("rename-send-bus-previous", ctx.viewport_id()));
+    let previous: Option<egui::Id> = ctx.data(|d| d.get_temp(previous_key));
+    if let Some(old) = previous
+        && Some(old) != popup_id
+    {
+        egui::Popup::close_id(ctx, old);
+        ctx.data_mut(|d| d.remove::<String>(old.with("text")));
+    }
+    ctx.data_mut(|d| {
+        if let Some(id) = popup_id {
+            d.insert_temp(previous_key, id);
+        } else {
+            d.remove::<egui::Id>(previous_key);
+        }
+    });
     let Some((id, slot)) = app.ui.send_window else { return };
     let Some((name, send)) = app.engine.session().track(id).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?))) else {
         app.ui.send_window = None;
@@ -183,8 +205,13 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     && let Some(name) = app.engine.session().bus(bus).map(|b| b.name.clone())
                 {
                     let button = ui.button(crate::localization::text("Rename bus..."));
-                    let edit_id = button.id.with(("rename-send-bus", id.0, slot, bus.0));
-                    let popup = egui::Popup::menu(&button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    let popup_id = popup_id.expect("existing bus has a popup identity");
+                    let edit_id = popup_id.with("text");
+                    let popup = egui::Popup::new(popup_id, ui.ctx().clone(), egui::PopupAnchor::Position(button.rect.left_bottom()), ui.layer_id())
+                        .kind(egui::PopupKind::Menu)
+                        .open_memory(button.clicked().then_some(egui::SetOpenCommand::Toggle))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    let document = app.doc_epoch;
                     let shown = popup.show(|ui| {
                         let saved: Option<String> = ui.data(|d| d.get_temp(edit_id));
                         let fresh = saved.is_none();
@@ -210,7 +237,8 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         } else if commit {
                             // The slot or bus may have changed while the editor was open.
                             let session = app.engine.session();
-                            let still_targeted = app.ui.send_window == Some((id, slot))
+                            let still_targeted = app.doc_epoch == document
+                                && app.ui.send_window == Some((id, slot))
                                 && session
                                     .track(id)
                                     .and_then(|t| t.mixer.sends.get(slot))
