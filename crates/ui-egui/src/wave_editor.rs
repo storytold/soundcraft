@@ -87,6 +87,7 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         editor.studio.batch = std::mem::take(&mut old.studio.batch);
     }
     let n = editor.view.end;
+    app.wave_generation = app.wave_generation.wrapping_add(1);
     app.wave_editor = Some(editor);
     Ok(json!({"value":true,"clip":id.0,"frames":n}))
 }
@@ -106,7 +107,15 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 }
 fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(mut ed) = app.wave_editor.take() else { return };
-    let Some(current) = key(app, ed.clip) else { return };
+    let Some(current) = key(app, ed.clip) else {
+        if ed.studio.batch.invalidated(ctx) {
+            app.wave_editor = Some(ed);
+        }
+        if app.wave_origin.is_some() {
+            app.stop_play();
+        }
+        return;
+    };
     if current != ed.key {
         match Editor::at_page(app, ed.clip, if current.2 == ed.key.2 { ed.page } else { 0 }) {
             Ok(mut fresh) => {
@@ -141,6 +150,7 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
     if visible {
         ed.studio_window(app, ctx);
         if before.2 != ed.message && !ed.message.is_empty() {
+            app.ui.status.clone_from(&ed.message);
             app.ui.announcement = ed.message.clone();
             app.ui.announcements += 1;
         } else if before.0 != ed.selection || before.1 != ed.band || before.3 != ed.tools.more.len() || before.4 != ed.tools.points.len() {
@@ -151,6 +161,7 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
             if !ed.tools.more.is_empty() || !ed.tools.points.is_empty() {
                 msg.push_str(&crate::localized_format!(" Kept areas {}, active points {}", ed.tools.more.len(), ed.tools.points.len()));
             }
+            app.ui.status.clone_from(&msg);
             app.ui.announcement = msg;
             app.ui.announcements += 1;
         }
@@ -394,7 +405,7 @@ impl Editor {
                 let r=ui.label(text("File path"));
                 ui.text_edit_singleline(&mut self.path).labelled_by(r.id);
                 if ui.button(text("Import file")).clicked(){
-                    crate::import::start(app,json!({"path":self.path,"wave_editor_epoch":app.doc_epoch}));
+                    crate::import::start(app,json!({"path":self.path,"wave_editor_epoch":app.doc_epoch,"wave_generation":app.wave_generation}));
                     self.message=text("Import queued").to_string();
                 }
                 ui.add_enabled_ui(self.band.is_none() && self.tools.mode==Mode::Rectangle && !app.engine.transport.recording,|ui|{
@@ -416,6 +427,7 @@ impl Editor {
                     fresh.studio = std::mem::take(&mut self.studio);
                     fresh.studio.lab = Default::default();
                     fresh.studio.scan = Value::Null;
+                    app.wave_generation = app.wave_generation.wrapping_add(1);
                     *self = fresh;
                 }
                 Err(msg) => self.message = msg,
@@ -578,6 +590,7 @@ impl Editor {
         let (rect, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
         if res.drag_started() || res.clicked() {
             res.request_focus();
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("wave_canvas_focus"), res.id));
         }
         res.widget_info(|| {
             egui::WidgetInfo::labeled(

@@ -208,4 +208,4 @@ default Edit and Mix layouts and keep every other setting.
 
 ### Waveform coordinates
 
-Use an optional zero-based page (8,388,608 frames each). Start and exclusive end are page-relative frame offsets. The limit applies per page. For example, clip frames 9,000,000 to 9,001,000 use page 1 and offsets 611392 to 612392. Edits that would split a fade are refused. Preview repair uses the current brush or polygon and needs 2,048 unselected frames on one side. The editor can read adjacent pages for this context.
+Use an optional zero-based page (8,388,608 frames each). Start and exclusive end are page-relative frame offsets. The limit applies per page. For example, clip frames 9,000,000 to 9,001,000 use page 1 and offsets 611392 to 612392. Edits are refused when a page boundary would cut through a fade. Preview repair uses the current brush or polygon and needs 2,048 unselected frames on one side. The editor can read adjacent pages for this context.

@@ -94,7 +94,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let wants_keys = crate::framework::widget_has_keyboard(ctx) && !in_window;
     // A control in a plugin window keeps the keyboard for everything but Space, Shift+Space and Cmd+Space, which
     // play, stop and record from there as from the session (#2007). Enter still presses a focused button.
-    let transport_only = wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx);
+    let canvas = app.wave_editor.is_some()
+        && ctx.memory(|m| m.focused()).is_some_and(|id| ctx.data(|d| d.get_temp::<egui::Id>(egui::Id::unique("wave_canvas_focus"))) == Some(id));
+    let transport_only = canvas || (wants_keys && crate::panels::plugin_window_has_keyboard(app, ctx));
     if wants_keys && !transport_only {
         return;
     }
@@ -324,7 +326,7 @@ fn fixed(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         // Pro Tools' Delete (Backspace on a Mac laptop) is Clear, as Edit › Clear (Cmd+B) is. In the
         // Edit window only (the one actually drawn), and not while the MIDI editor has a valid target
         // with notes selected: it deletes those.
-        Key::Delete | Key::Backspace if plain && app.wave_editor.is_none() && (app.ui.mix_separate || app.ui.window == MainWindow::Edit) => {
+        Key::Delete | Key::Backspace if plain && (app.ui.mix_separate || app.ui.window == MainWindow::Edit) => {
             if crate::panels::midi_editor::target_clip(app).is_none() {
                 // No MIDI target can consume the notes any more: drop the stale selection.
                 app.midi.selected.clear();
