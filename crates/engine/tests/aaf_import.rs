@@ -330,9 +330,9 @@ impl Cfb {
 }
 
 /// A locator naming a file on another computer, plain or percent-encoded, is relinked by its file
-/// name from the media folder, as any other locator is: the preview doesn't fail. `127.0.0.1` is
-/// this computer, so the test reaches no other host.
-#[cfg(windows)]
+/// name from the media folder, as any other locator is: the preview doesn't fail. A Windows share
+/// path is split at its backslashes on every platform, so an AAF made on Windows relinks anywhere.
+/// `127.0.0.1` is this computer, so the test reaches no other host.
 #[test]
 fn a_locator_on_another_computer_is_relinked_by_its_file_name() {
     let f = AafFolder::new();
@@ -346,11 +346,11 @@ fn a_locator_on_another_computer_is_relinked_by_its_file_name() {
     }
 }
 
-/// A locator whose file name the roots refuse (a device name) is reported as missing media, and
-/// the rest of the composition still previews.
+/// A locator whose file name names no file on Windows (a device name) is reported as missing
+/// media, and the rest of the composition still previews.
 #[cfg(windows)]
 #[test]
-fn a_locator_whose_name_the_roots_refuse_is_reported_missing() {
+fn a_locator_with_a_device_name_is_reported_missing() {
     let f = AafFolder::new();
     let roots = file_access::AutomationRoots::new(&[&f.dir], &[]).unwrap();
     let preview = file_access::confine(roots.as_ref(), || with_locator(&f, "abcd/x/x/x/x/x/x/x/x/x/x/CON.wav")).unwrap();
@@ -641,7 +641,23 @@ fn relative_locators_of_an_aaf_on_a_mapped_drive_are_found() {
     let plan = &preview["plan"];
     let warnings: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
     assert!(!warnings.iter().any(|w| w.starts_with("Missing media")), "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.starts_with("Relinked")), "{warnings:?}");
     assert_eq!(plan["sources"].as_array().unwrap().len(), 2, "{warnings:?}");
+}
+
+/// A WAV in the media folder that is a link to a file outside the read roots fails the preview
+/// with the roots' reason, not as a missing file.
+#[cfg(unix)]
+#[test]
+fn a_media_folder_link_outside_the_roots_keeps_its_reason() {
+    let f = AafFolder::new();
+    let outside = Fixture::new();
+    let name = "Diálogo á #1.wav";
+    std::fs::rename(f.dir.join(name), outside.dir.join(name)).unwrap();
+    std::os::unix::fs::symlink(outside.dir.join(name), f.dir.join(name)).unwrap();
+    let roots = file_access::AutomationRoots::new(&[&f.dir], &[]).unwrap();
+    let err = file_access::confine(roots.as_ref(), || f.preview()).unwrap_err().to_string();
+    assert!(err.contains("automation path rejected") && !err.contains("Missing"), "{err}");
 }
 
 /// A WAV whose locator names the very file in the media folder, spelt another way than its real

@@ -1392,18 +1392,21 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
             }
             // Only the locator's file name is used, whatever computer it names.
             Some(dir) => {
-                let name = locator.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
+                let name =
+                    locator_file_name(locator).ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
                 let chosen = dir.join(name);
-                // Checked before its links are followed below. A name the roots refuse (a device
-                // name such as `CON.wav`) names no file in the folder: missing, like any other.
-                if crate::file_access::check_read(&chosen).is_err() {
+                // A Windows device name such as `CON.wav` names no file in the folder: missing,
+                // like any other. Any other refusal keeps its reason. Both come before links are
+                // followed below.
+                if crate::file_access::names_no_file(name) {
                     return Err(MediaError::Missing(chosen.display().to_string()));
                 }
+                crate::file_access::check_read(&chosen).map_err(MediaError::Invalid)?;
                 let resolved = lenient_canonical(&chosen);
                 if resolved.parent() != Some(dir.as_path()) {
                     return Err(MediaError::Invalid(format!("Relink escapes media directory: {}", chosen.display())));
                 }
-                let from = (!locator_names(locator, &resolved)).then(|| locator.display().to_string());
+                let from = (!locator_names(locator, &chosen, &resolved)).then(|| locator.display().to_string());
                 (resolved, from)
             }
         };
@@ -1417,11 +1420,25 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
     }
 }
 
-/// Whether an AAF `locator` names `found`, the file taken from the media folder, so the import
-/// isn't reported as a relink. Only a locator on this computer's disks that the roots allow is
-/// looked up; one naming another computer, a device or a place outside the roots counts as moved.
+/// The last name in an AAF locator, split at both `/` and `\` on every platform: an AAF written on
+/// Windows names `\\server\share\take.wav` or `C:\me\take.wav`, which elsewhere is one name with no
+/// separator in it. `None` for a locator ending in no name.
 #[cfg(not(target_arch = "wasm32"))]
-fn locator_names(locator: &Path, found: &Path) -> bool {
+pub(crate) fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
+    let last = locator.to_str().map_or(locator, |text| Path::new(text.rsplit(['/', '\\']).next().unwrap_or(text)));
+    last.file_name()
+}
+
+/// Whether an AAF `locator` names `found`, the file taken from the media folder as `chosen`, so
+/// the import isn't reported as a relink. A locator that is `chosen` or `found` as written is
+/// compared as text (an AAF on a share joins its relative locators onto its `\\?\UNC\` folder).
+/// Otherwise only a locator on this computer's disks that the roots allow is looked up; one
+/// naming another computer, a device or a place outside the roots counts as moved.
+#[cfg(not(target_arch = "wasm32"))]
+fn locator_names(locator: &Path, chosen: &Path, found: &Path) -> bool {
+    if locator == chosen || locator == found {
+        return true;
+    }
     // On Windows `file:///C:/me/a.wav` gives `/C:/me/a.wav`: the drive path it stands for.
     let text = locator.to_string_lossy();
     let drive = text.as_bytes();

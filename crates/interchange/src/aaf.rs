@@ -106,7 +106,8 @@ const SF_WEAK_REF: u16 = 0x02;
 pub struct MediaInfo {
     /// Absolute, resolved path of the file that will be imported.
     pub path: String,
-    /// The resolved locator path when the caller substituted another file (explicit relink).
+    /// The locator's path as the AAF gives it (decoded, not looked up) when the caller substituted
+    /// another file (explicit relink).
     pub relinked_from: Option<String>,
     pub channels: u16,
     pub frames: u64,

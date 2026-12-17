@@ -295,6 +295,12 @@ pub fn refuse_network_and_device(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether a single file `name` can name no file on this system: on Windows a device name
+/// (`CON.wav`) or a name ending in a period or space, which Win32 trims. Never elsewhere.
+pub fn names_no_file(name: &std::ffi::OsStr) -> bool {
+    cfg!(windows) && (is_device_name(&name.to_string_lossy()) || has_trimmed_name(Path::new(name)))
+}
+
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Write))
