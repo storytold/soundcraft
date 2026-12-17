@@ -1511,15 +1511,24 @@ fn has_inner_prefix(path: &Path) -> bool {
 /// compared as text (an AAF on a share joins its relative locators onto its `\\?\UNC\` folder).
 /// Otherwise only a locator on this computer's disks that the roots allow, and none of whose links
 /// leads off them, is looked up; one naming another computer, a device or a place outside the
-/// roots, or reached through a link to one, counts as moved. Its links are judged by their own
-/// text, so deciding this never contacts a share.
+/// roots, or reached through a link to one other than the share the media folder stands on,
+/// counts as moved. Its links are judged by their own text, so deciding this never contacts a
+/// share the import doesn't already read from.
 #[cfg(not(target_arch = "wasm32"))]
 fn locator_names(locator: &Path, chosen: &Path, found: &Path) -> bool {
     if locator == chosen || locator == found {
         return true;
     }
     let locator = local_spelling(locator);
-    may_look_up(&locator) && crate::file_access::check_read(&locator).is_ok() && lenient_canonical(&locator) == found
+    // A link to the share the media folder stands on contacts no computer the import doesn't
+    // already read from: the AAF's own folder reached through a mapped drive, whose relative
+    // locators are joined onto the folder as given (`open_aaf`).
+    let folder = chosen.parent().unwrap_or(chosen);
+    crate::file_access::refuse_network_and_device(&locator).is_ok()
+        && !has_inner_prefix(&locator)
+        && may_look_up_in(&locator, &[folder])
+        && crate::file_access::check_read(&locator).is_ok()
+        && lenient_canonical(&locator) == found
 }
 
 /// `locator` as a path on this computer: on Windows `file:///C:/me/a.wav` gives `/C:/me/a.wav`,
