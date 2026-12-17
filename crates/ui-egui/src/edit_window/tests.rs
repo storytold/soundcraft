@@ -758,6 +758,46 @@ fn a_quick_drag_from_a_clip_edge_trims_it() {
 }
 
 #[test]
+fn trim_tool_keeps_the_selected_clip_and_range_together() {
+    for left in [true, false] {
+        let mut h = smart_demo();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 20.0 && xe < tl.max.x - 20.0 && xe - xs > 100.0);
+        let app = h.state_mut();
+        app.run("options.link_timeline_edit", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"clips": [clip.id]})).unwrap();
+        app.run("edit.tool", json!({"tool": "trim"})).unwrap();
+        let s = app.engine.session();
+        let edge = if left { clip.start } else { clip.end() };
+        let direction = if left { 1.0 } else { -1.0 };
+        let press = pos2(x_of(s, tl, edge) + 2.0 * direction, lane.min.y + lane.height() * 0.75);
+        assert_eq!(s.edit.selection, clip.range());
+        assert_eq!(s.edit.timeline_selection, clip.range());
+        quick_drag(&mut h, press, press + vec2(40.0 * direction, 0.0));
+
+        let s = h.state().engine.session();
+        let after = s.find_clip(clip.id).unwrap().1;
+        if left {
+            assert!(after.start > clip.start);
+            assert_eq!(after.end(), clip.end());
+        } else {
+            assert_eq!(after.start, clip.start);
+            assert!(after.end() < clip.end());
+        }
+        assert_eq!(s.edit.selection, after.range());
+        assert_eq!(s.edit.timeline_selection, after.range());
+        assert_eq!(s.edit.selected_clips, [clip.id]);
+
+        assert!(h.state_mut().engine.undo());
+        let restored = h.state().engine.session();
+        assert_eq!(restored.find_clip(clip.id).unwrap().1.range(), clip.range());
+        assert_eq!(restored.edit.selection, clip.range());
+        assert_eq!(restored.edit.timeline_selection, clip.range());
+        assert_eq!(restored.edit.selected_clips, [clip.id]);
+    }
+}
+
+#[test]
 fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     let mut h = smart_demo();
     let tl = timeline(&h);
@@ -2857,13 +2897,14 @@ fn alt_click_on_a_marker_deletes_it() {
 }
 
 #[test]
-fn short_track_name_is_centered_and_long_name_is_left_aligned() {
+fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     let mut h = harness(2);
     let s = h.state().engine.session_arc();
     let first = s.tracks[0].id.0;
     let second = s.tracks[1].id.0;
+    let long = "A Very Long Track Name That Exceeds Header Width";
     h.state_mut().run("track.rename", json!({"track": first, "name": "Vocal"})).unwrap();
-    h.state_mut().run("track.rename", json!({"track": second, "name": "A Very Long Track Name That Exceeds Header Width"})).unwrap();
+    h.state_mut().run("track.rename", json!({"track": second, "name": long})).unwrap();
     h.step();
 
     let r0 = row(&h, 0);
@@ -2873,15 +2914,19 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
         Shape::Text(t) if t.galley.text() == "Vocal" && s.clip_rect.intersects(r0) => Some((t.pos, t.galley.size())),
         _ => None,
     });
+    // The long name's plate is its clip rect: the one text in the second header clipped to less than it.
     let long_text = h.output().shapes.iter().find_map(|s| match &s.shape {
-        Shape::Text(t) if t.galley.text() == "A Very Long Track Name That Exceeds Header Width" && s.clip_rect.intersects(r1) => Some(t.pos),
+        Shape::Text(t) if t.galley.text().starts_with("AV") && s.clip_rect.intersects(r1) => Some((t, s.clip_rect)),
         _ => None,
     });
 
     let (first_pos, first_size) = first_text.expect("short track name should be rendered in edit header");
-    let long_pos = long_text.expect("long track name should be rendered in edit header");
+    let (long_text, plate) = long_text.expect("long track name should be rendered shortened in edit header");
 
-    assert_eq!(long_pos.x, r1.min.x + 17.5);
+    assert!(long_text.galley.text().len() < long.len(), "{:?} is shortened", long_text.galley.text());
+    assert!(plate.contains_rect(long_text.visual_bounding_rect()), "{:?} fits its plate", long_text.galley.text());
+    let long_center_x = long_text.visual_bounding_rect().center().x;
+    assert!((long_center_x - plate.center().x).abs() <= 1.0, "shortened name should be centered (center was at {long_center_x})");
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
@@ -3137,6 +3182,155 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+/// Zoomed far out a Grid stays drawn, stepping to a coarser spacing rather than disappearing. No two
+/// lines are closer than the spacing at which a Grid is drawn at all (including the uneven gaps of
+/// dotted and triplet values, which restart at each bar), and every line is a line of the Grid's
+/// kind, counted from the same origin as the ruler's labels (not necessarily on its ticks): once
+/// lines are a foot, a second or a bar apart, they fall on whole feet, timecode seconds or bars.
+#[test]
+fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
+    use soundcraft_time::{FeetFramesValue, FrameRate, TimecodeValue};
+    let width = 1600.0;
+    let note = |value, dotted, triplet| GridValue::Note { value, dotted, triplet };
+    // Plain values of each kind, finest first; the lines of the coarsest one no longer than the widest
+    // gap must include the drawn lines (drop-frame seconds have a short gap at each minute).
+    let kind_values = |g: GridValue| match g {
+        GridValue::Note { .. } => NoteValue::ALL.iter().rev().map(|&value| note(value, false, false)).collect(),
+        GridValue::FeetFrames(_) => FeetFramesValue::ALL.iter().rev().map(|&v| GridValue::FeetFrames(v)).collect(),
+        GridValue::Timecode(_) => TimecodeValue::ALL.iter().rev().map(|&v| GridValue::Timecode(v)).collect(),
+        g => vec![g],
+    };
+    let grids = [
+        note(NoteValue::Sixteenth, false, false),
+        note(NoteValue::Eighth, true, false),
+        note(NoteValue::Sixteenth, false, true),
+        GridValue::Seconds(0.001),
+        GridValue::Samples(1),
+        GridValue::Timecode(TimecodeValue::SubFrame),
+        GridValue::FeetFrames(FeetFramesValue::Frame),
+    ];
+    // Timecode also at fractional rates, where real seconds drift off the timecode seconds.
+    let fractional = [FrameRate::Fps23_976, FrameRate::Fps29_97Drop].map(|rate| (GridValue::Timecode(TimecodeValue::SubFrame), rate));
+    for (grid, rate) in grids.map(|g| (g, Session::default().frame_rate)).into_iter().chain(fractional) {
+        // Includes 4,600-9,100 samples/pt, where a dotted or triplet Bar-sized value is nominally wide enough.
+        for spp in [10.0, 1_000.0, 4_800.0, 6_000.0, 9_000.0, 100_000.0, 1_000_000.0] {
+            let mut s = Session::default();
+            (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px, s.frame_rate) = (grid, true, spp, rate);
+            s.timecode_start = 12_345;
+            s.edit.values.insert(soundcraft_model::FEET_FRAMES_START.into(), 7.0);
+            let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+            let lines = super::clips::visible_grid(&s, view, width as usize);
+            let step = |g: GridValue| g.step_samples(0, s.sample_rate, &s.tempo, s.frame_rate);
+            if step(grid) as f64 / spp > super::clips::GRID_MIN_PX {
+                // Wide enough to draw as it is: the Grid itself, as before.
+                assert_eq!(lines, s.grid_lines(view.start, view.end, width as usize), "{grid:?} at {spp}");
+                continue;
+            }
+            assert!(lines.len() >= 2, "{grid:?} at {spp} samples/pt: {} lines", lines.len());
+            let gaps: Vec<Samples> = lines.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            for gap in &gaps {
+                let pt = *gap as f64 / spp;
+                assert!(pt > super::clips::GRID_MIN_PX, "{grid:?} at {spp} samples/pt: lines {pt} pt apart");
+            }
+            let widest = gaps.iter().copied().max().unwrap_or(0);
+            let mut kind = s.clone();
+            kind.edit.grid = kind_values(grid).into_iter().rev().find(|g| step(*g) <= widest).unwrap_or(grid);
+            for &at in &lines {
+                assert_eq!(kind.grid_lines(at, at + 1, 1), [at], "{grid:?} at {rate:?}, {spp} samples/pt: {at} is not a {:?} line", kind.edit.grid);
+            }
+        }
+    }
+}
+
+/// Scrolled far into a long session, a Grid coarsened to every 2nd, 4th… timecode second still draws
+/// the line at the left edge of the view: the lines are counted by their timecode labels, not by
+/// dividing a late position by a rounded second, which drifts by whole seconds at fractional rates.
+#[test]
+fn coarse_timecode_grid_keeps_the_line_at_a_late_left_edge() {
+    use soundcraft_time::{FrameRate, SampleRate, TimecodeValue};
+    let second = GridValue::Timecode(TimecodeValue::Second);
+    let width = 1600.0;
+    for rate in [FrameRate::Fps23_976, FrameRate::Fps29_97Drop, FrameRate::Fps59_94Drop] {
+        for origin in [0, 12_345] {
+            let mut s = Session::default();
+            (s.sample_rate, s.frame_rate, s.timecode_start) = (SampleRate::HZ_44100, rate, origin);
+            // Too dense at one second a line (about 4.4 pt), so lines are every 2nd second or wider.
+            (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) = (GridValue::Timecode(TimecodeValue::SubFrame), true, 10_000.0);
+            // Late positions: near timecode second 1,200,000, and 4 s before minute 60,001, which drops frames.
+            for late in [52_972_920_000_i64, 158_762_469_600] {
+                let mut line = second.line_at_or_before(late, s.sample_rate, &s.tempo, rate);
+                // Start the view on several consecutive one-second lines, so some fall on a drawn line.
+                for _ in 0..8 {
+                    let start = line - origin;
+                    let view = Range::new(start, start + soundcraft_time::to_samples(width * 10_000.0));
+                    let lines = super::clips::visible_grid(&s, view, width as usize);
+                    assert!(lines.len() >= 2, "{rate:?} from {start}: {} lines", lines.len());
+                    let gap = lines[1] - lines[0];
+                    assert!(
+                        lines[0] - start < gap,
+                        "{rate:?} from {start}: the first line is {} samples in, a full gap ({gap}) late",
+                        lines[0] - start
+                    );
+                    let mut seconds = s.clone();
+                    seconds.edit.grid = second;
+                    for &at in &lines {
+                        assert_eq!(seconds.grid_lines(at, at + 1, 1), [at], "{rate:?} from {start}: {at} is not a timecode second");
+                    }
+                    line = second.next_line(line, s.sample_rate, &s.tempo, rate);
+                }
+            }
+        }
+    }
+}
+
+/// After a tempo change the bars a coarsened Grid steps over are not all as long as the one at the
+/// view's start. The Grid takes the smallest stride whose real gaps are wide enough, so a fast first
+/// bar followed by slow ones still shows every 2nd bar rather than skipping to every 4th.
+#[test]
+fn coarse_bar_grid_measures_real_gaps_across_a_tempo_change() {
+    let mut s = Session::default();
+    let sr = s.sample_rate;
+    s.tempo.set_tempo(0, 240.0).unwrap();
+    let bar2 = s.tempo.bar_start_tick(s.tempo.first_bar() + 1);
+    s.tempo.set_tempo(bar2, 60.0).unwrap();
+    // One 240 BPM bar is under the drawing spacing (and two of them nominally too), while a bar and
+    // a 60 BPM bar together are well over it.
+    let spp = sr.as_f64() / 2.4;
+    (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) =
+        (GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: false }, true, spp);
+    let width = 1600.0;
+    let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+    let lines = super::clips::visible_grid(&s, view, width as usize);
+    let bar = |n: i64| s.tempo.tick_to_samples(s.tempo.bar_start_tick(s.tempo.first_bar() + n), sr);
+    assert!(lines.windows(2).all(|p| (p[1] - p[0]) as f64 / spp > super::clips::GRID_MIN_PX), "{lines:?}");
+    assert_eq!(&lines[..2], [bar(0), bar(2)], "every 2nd bar is wide enough here, so it is the spacing drawn");
+}
+
+/// The same tempo map with the view starting halfway through the short first bar: the bar's length
+/// at the view's start is under the drawing spacing, but the bar lines actually visible are wide
+/// enough apart, so every bar is drawn from the next one on rather than every 2nd.
+#[test]
+fn coarse_bar_grid_measures_visible_lines_when_scrolled_into_a_short_bar() {
+    let mut s = Session::default();
+    let sr = s.sample_rate;
+    s.tempo.set_tempo(0, 240.0).unwrap();
+    let bar2 = s.tempo.bar_start_tick(s.tempo.first_bar() + 1);
+    s.tempo.set_tempo(bar2, 60.0).unwrap();
+    let spp = sr.as_f64() / 2.4;
+    (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) =
+        (GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: false }, true, spp);
+    let bar = |n: i64| s.tempo.tick_to_samples(s.tempo.bar_start_tick(s.tempo.first_bar() + n), sr);
+    let width = 1600.0;
+    let start = bar(1) / 2;
+    let view = Range::new(start, start + soundcraft_time::to_samples(width * spp));
+    let lines = super::clips::visible_grid(&s, view, width as usize);
+    assert!(lines.windows(2).all(|p| (p[1] - p[0]) as f64 / spp > super::clips::GRID_MIN_PX), "{lines:?}");
+    assert_eq!(&lines[..2], [bar(1), bar(2)], "each visible bar is wide enough apart, so none is skipped");
+    // Starting at zero still rejects the short first bar.
+    let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+    assert_eq!(&super::clips::visible_grid(&s, view, width as usize)[..2], [bar(0), bar(2)]);
 }
 
 fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {
