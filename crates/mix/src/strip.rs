@@ -1,4 +1,5 @@
 use super::automation::{Level, apply_gain, transport_at, volume_level};
+use super::click::{Click, is_click_track};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party};
 use super::live_midi::{LiveMidi, LiveNotes, MidiPorts, midi_thru};
@@ -241,6 +242,11 @@ pub(crate) struct LiveInput<'a> {
     pub(crate) midi_lost: u64,
     pub(crate) monitor_only: bool,
     pub(crate) recording: bool,
+    /// What a Click track plays in this block.
+    pub(crate) click: Click,
+    /// How far the busses an aux reads are held back by delay compensation: a Click track's
+    /// click waits as long, so it stays in time with what reaches it from the tracks.
+    pub(crate) click_delay: Samples,
 }
 
 /// The block being rendered: where it starts, its length, and whether any track is soloed.
@@ -510,6 +516,10 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         TrackKind::Audio => render_audio_clips(s, t, strip, blk),
         TrackKind::Aux | TrackKind::Folder => {
             input_age = read_aux_bus(t, strip, busses, frames);
+            // A Click track's source: the click, ahead of its inserts and fader.
+            if is_click_track(t) {
+                live.click.render(s, pos, live.click_delay, frames, &mut strip.buf);
+            }
         }
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}

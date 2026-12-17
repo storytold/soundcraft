@@ -152,13 +152,16 @@ pub struct MixEngine {
     pub monitor_only: bool,
     /// Recording: record-armed tracks hear their input (auto input).
     pub recording: bool,
-    /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
-    /// (bounces, stems, exports) leave it off so the click is never printed into a file.
+    /// Play the metronome (Options > Click): through the Click tracks, or straight into the output
+    /// when the session has none. Playback turns this on; offline renders (bounces, stems,
+    /// exports) leave it off so the click is never printed into a file.
     pub metronome: bool,
     /// A count-off is running, and how far into it this block starts (frames). Set by the audio
     /// host for each block while the transport waits for the count-off to end: the block then
     /// holds the count-off's clicks instead of the metronome on the timeline.
     pub countoff: Option<(CountOff, Samples)>,
+    /// What clicks in the block being rendered (from `metronome`, `countoff` and Options › Click).
+    click: Click,
     /// Third-party instances come from [`MixEngine::adopt`] instead of being created in `sync`.
     external: bool,
     /// An offline render: the plugins `sync` creates are told so ([`Plugin::set_offline`]).
@@ -199,6 +202,7 @@ impl MixEngine {
             recording: false,
             metronome: false,
             countoff: None,
+            click: Click::Off,
             external: false,
             offline: false,
             adopt: HashMap::new(),
@@ -393,6 +397,7 @@ impl MixEngine {
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
+        self.click = self.click_now(s);
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
@@ -437,6 +442,24 @@ impl MixEngine {
             midi_lost: self.midi_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
+            click: self.click,
+            click_delay: i64::try_from(self.track_latency).unwrap_or(i64::MAX),
+        }
+    }
+
+    /// What clicks in this block. Only the playback engine sets `metronome`, so offline renders
+    /// (bounces, stems, exports) never print the click, not even through a Click track.
+    /// Not while monitoring only (transport stopped): the position does not advance there, so the
+    /// start of the same beat would repeat every block as a buzz. A count-off has its own beats.
+    /// Both follow Options › Click and its "only during record" choice, for the pass the
+    /// count-off leads into; "only during countoff" leaves the click for the count-off alone.
+    fn click_now(&self, s: &Session) -> Click {
+        let click_on = self.metronome && s.edit.click && (!s.edit.flag("click.only_during_record") || self.recording);
+        match self.countoff {
+            Some((c, elapsed)) if click_on => Click::CountOff(c, elapsed),
+            Some(_) => Click::Off,
+            None if click_on && !self.monitor_only && !s.edit.flag("click.only_during_countoff") => Click::Metronome,
+            None => Click::Off,
         }
     }
 
@@ -597,23 +620,14 @@ impl MixEngine {
         }
     }
 
-    /// Add the metronome and copy the main mix to `out`.
+    /// Add the click when no Click track carries it, and copy the main mix to `out`.
     fn write_output(&mut self, s: &Session, blk: Block, out: &mut [Vec<f32>]) {
         let Block { pos, frames, .. } = blk;
-        // Metronome: summed after the master fader, so it reaches the speakers without passing
-        // through any track, send or insert. Only the playback engine sets `metronome`.
-        // Not while monitoring only (transport stopped): the position does not advance there, so the
-        // start of the same beat would repeat every block as a buzz. A count-off has its own beats.
-        // Both follow Options › Click and its "only during record" choice, for the pass the
-        // count-off leads into (Pro Tools Reference Guide p. 767 steps 2-3, p. 768 step 4);
-        // "only during countoff" leaves the click for the count-off alone.
-        let click_on = self.metronome && s.edit.click && (!s.edit.flag("click.only_during_record") || self.recording);
-        if let Some((c, elapsed)) = self.countoff {
-            if click_on {
-                click::render_countoff(s, &c, elapsed, frames, &mut self.main);
-            }
-        } else if click_on && !self.monitor_only && !s.edit.flag("click.only_during_countoff") {
-            click::render(s, pos, frames, &mut self.main);
+        // With no Click track the click is summed after the master fader, so it reaches the
+        // speakers without passing through any track, send or insert. A session with a Click
+        // track plays it there instead (an inactive one, or one routed nowhere, stays silent).
+        if !s.tracks.iter().any(is_click_track) {
+            self.click.render(s, pos, 0, frames, &mut self.main);
         }
         // Output: min(out.len(), main channels) channels; any further output channels are silent.
         for (c, o) in out.iter_mut().enumerate() {
@@ -749,7 +763,8 @@ fn is_aux(t: &Track) -> bool {
 /// each bar; the count-off plays the same blip on its own beats. Settings come from
 /// `setup.click_countoff` (`click.*` values).
 mod click;
-pub use click::CountOff;
+use click::Click;
+pub use click::{CLICK_TRACK_COMMENT, CountOff, is_click_track};
 
 #[cfg(test)]
 mod tests;

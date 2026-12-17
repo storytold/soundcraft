@@ -1,6 +1,40 @@
 use super::db_to_gain;
-use soundcraft_model::Session;
+use soundcraft_model::{Session, Track, TrackKind};
 use soundcraft_time::Samples;
+
+/// What clicks in the block being rendered.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum Click {
+    /// Nothing: the click is off, the transport stands still, or the render is offline.
+    Off,
+    /// The metronome on the tempo map, at the block's timeline position.
+    Metronome,
+    /// The count-off's clicks, the block starting this many frames into it.
+    CountOff(CountOff, Samples),
+}
+
+impl Click {
+    /// Adds the block's clicks to every channel of `buf`, the block starting at `pos`, held back
+    /// by `delay` frames.
+    pub(crate) fn render(self, s: &Session, pos: Samples, delay: Samples, frames: usize, buf: &mut [Vec<f32>]) {
+        match self {
+            Click::Off => {}
+            Click::Metronome => render(s, pos.saturating_sub(delay), frames, buf),
+            Click::CountOff(c, elapsed) => render_countoff(s, &c, elapsed.saturating_sub(delay), frames, buf),
+        }
+    }
+}
+
+/// The track Track › Create Click Track adds: an Aux whose comment reads "click". The click plays
+/// through every such track (its inserts, fader, mute, solo, sends, output and meter) instead of
+/// going straight to the main output; with none in the session it goes straight to the main
+/// output. An inactive one stays silent.
+pub fn is_click_track(t: &Track) -> bool {
+    t.kind == TrackKind::Aux && t.comments.trim().eq_ignore_ascii_case(CLICK_TRACK_COMMENT)
+}
+
+/// The comment that marks a Click track (see [`is_click_track`]).
+pub const CLICK_TRACK_COMMENT: &str = "click";
 
 /// Blip length in seconds.
 const LEN_S: f64 = 0.03;

@@ -966,7 +966,8 @@ fn create_click(e: &mut Engine, _: &Value) -> Result<Value> {
     let s = e.session_mut();
     let id = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Click"));
     if let Some(t) = s.track_mut(id) {
-        t.comments = "click".into();
+        // The mix engine plays the click through every track marked so.
+        t.comments = soundcraft_mix::CLICK_TRACK_COMMENT.into();
     }
     s.edit.click = true;
     Ok(json!({"track": id}))
