@@ -77,6 +77,14 @@ pub(crate) fn step_progress() {
     DONE.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Tests share these counters with every scan in this process. Hold this across a value the test
+/// stored and the read that checks it. A scan holds it for the whole pass that resets the counters.
+#[cfg(test)]
+pub(crate) fn hold_progress() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 /// What scanning one file came to.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -576,6 +584,10 @@ pub(crate) enum CacheUse {
 /// order. Needs [`enable`].
 pub(crate) fn scan(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<ClapDescriptor> {
     let Some(config) = CONFIG.get() else { return Vec::new() };
+    // A test may have just stored a progress value in these same counters. Held across the worker
+    // threads below: they advance the counters, they do not take this lock.
+    #[cfg(test)]
+    let _hold = hold_progress();
     let started = Instant::now();
     start_progress(bundles.len());
     let cache = match (&config.cache, cache_use) {
