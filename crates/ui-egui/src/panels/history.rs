@@ -28,8 +28,8 @@ impl DisplayOrder<usize> for Steps<'_> {
 impl ItemSource<usize> for Steps<'_> {}
 
 /// The Undo History window: craft-ui's list of the undo steps, oldest first, with the latest selected, and the step a
-/// redo would bring back under it. Picking a step, by click or by Enter on the keyboard lead, undoes every step after
-/// it.
+/// redo would bring back under it. Picking a step, by click or by Enter or Space on the keyboard lead, undoes every
+/// step after it.
 pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
     let steps: Vec<String> =
         app.engine.undo_history().iter().enumerate().map(|(i, h)| format!("{}  {}", i + 1, crate::localization::text(h))).collect();
@@ -38,8 +38,18 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
     // The latest step is the selection every frame: the list shows where the session is, not a choice.
     let mut selection = n.checked_sub(1).map_or_else(Selection::default, Selection::single);
     let source = Steps(&steps);
-    // The list scrolls by itself in the panel's height less one line, which stays for the redo step under it.
-    let reserve = ui.text_style_height(&egui::TextStyle::Body) + ui.spacing().item_spacing.y;
+    // The redo step's line, laid out before the list so the list leaves exactly its height: one line, cut with an
+    // ellipsis when the panel is narrow, the whole name showing on hover and staying the label's accessible name.
+    // Without a redo step the line is measured all the same and left empty, so the list does not jump when one
+    // appears.
+    let line = egui::WidgetText::from(egui::RichText::new(redo.as_deref().unwrap_or(" ")).italics().color(Tokens::current().text_dim)).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Truncate),
+        ui.available_width(),
+        egui::TextStyle::Body,
+    );
+    // The list scrolls by itself in the panel's height less that line.
+    let reserve = line.size().y + ui.spacing().item_spacing.y;
     let list = egui::vec2(ui.available_width(), (ui.available_height() - reserve).max(0.0));
     let out = ui
         .allocate_ui(list, |ui| {
@@ -59,10 +69,8 @@ pub(crate) fn undo_history(app: &mut SoundApp, ui: &mut Ui) {
         CollectionEvent::Activate(i) => Some(i),
         _ => None,
     });
-    if let Some(redo) = redo {
-        // One line, cut with an ellipsis when the panel is narrow; the whole name shows on hover and stays the
-        // label's accessible name.
-        ui.add(egui::Label::new(egui::RichText::new(redo).italics().color(Tokens::current().text_dim)).truncate());
+    if redo.is_some() {
+        ui.add(egui::Label::new(line));
     }
     if let Some(i) = picked {
         for _ in 0..n.saturating_sub(i + 1) {
