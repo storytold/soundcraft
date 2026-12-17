@@ -34,10 +34,21 @@ impl Profile {
         }
         let mut a = Analysis::default();
         let mut data = Vec::new();
-        for at in (HOP..=n - HOP).step_by(HOP.max(n / 128)) {
+        for at in (HOP..=n - HOP).step_by(HOP.max(n / 128)).chain([n - HOP, n]) {
             let mut v = a.magnitudes(audio, at).to_vec();
             if normalize(&mut v) {
                 data.push(v);
+            }
+        }
+        if data.is_empty() {
+            for at in (0..n).step_by(HOP) {
+                let mut v = a.magnitudes(audio, at).to_vec();
+                if normalize(&mut v) {
+                    data.push(v);
+                    if data.len() == 128 {
+                        break;
+                    }
+                }
             }
         }
         if data.is_empty() {
@@ -73,6 +84,8 @@ impl Profile {
             for (m, b) in mags.iter_mut().zip(&a.bins) {
                 *m = b.norm();
             }
+            mags[0] *= 0.5;
+            mags[HOP] *= 0.5;
             let (idx, g) = nearest(&self.0, &mags);
             for (j, b) in a.bins.iter_mut().enumerate() {
                 let k = j.min(SIZE - j);
@@ -94,6 +107,15 @@ impl Profile {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waveform_sparse_reference_uses_the_end() {
+        let mut x = vec![0.; 2400];
+        x[2320] = 0.5;
+        assert!(Profile::learn(&[x]).is_ok());
+        let mut y = vec![0.; 500000];
+        y[2450] = 0.5;
+        assert!(Profile::learn(&[y]).is_ok());
+    }
     #[test]
     fn waveform_learned_stems_sum_back_and_isolate_the_example() {
         let tone = |k: usize, i: usize| (std::f32::consts::TAU * ((i * k) % SIZE) as f32 / SIZE as f32).sin() * 0.3;

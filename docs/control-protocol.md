@@ -93,7 +93,7 @@ session transport, including its loop and roll settings.
 - `window.waveform_editor` opens a clip by numeric `clip` id, or the selected
   audio clip. Pass `{"value":false}` to close it.
 - `clip.waveform_edit` works without a window. Supply `clip`, `operation` and
-  two integer sample offsets from the **clip start**. The first sample is
+  two integer frame offsets from the **page start**. Optional page defaults to 0. The first sample is
   included and the end is excluded. Use `gain` with `db`, `reverse`, `silence`,
   `fade_in`, `fade_out` or `trim`. Trim keeps the selected interval in its
   original timeline position. Use `band` with `db`, `low_hz` and `high_hz` to
@@ -101,8 +101,7 @@ session transport, including its loop and roll settings.
   one bin and blends the change over up to 2 ms at the time edges.
 - The display reads pre-fader source samples before clip gain or fades, with
   the louder channel in each frequency bin. It accepts unstretched mono and
-  stereo clips with at most 16,777,216 samples total. Select a shorter clip
-  or consolidate stretched audio first. Sample edits create new session media
+  stereo clips in [pages](waveform-workflows.md) of 8,388,608 frames each. Consolidate stretched audio first. Sample edits create new session media
   and keep other clips and the original file intact. Each edit is undoable.
 
 For example, attenuate a tone near 1 kHz by 12 dB between 1 s and 2 s of
@@ -121,7 +120,7 @@ tip, then dab or drag. Each new stroke replaces the preview. To draw without a
 pointer, enter a sample and frequency and choose **Add point** repeatedly.
 Choose **Repair selection** to commit one undoable edit.
 
-For `clip.waveform_edit`, supply `points` as up to 1024 pairs of clip-relative
+For `clip.waveform_edit`, supply `points` as up to 1024 pairs of page-relative
 sample and Hz within the edit range instead of frequency limits. A polygon
 needs at least three points. Edges follow the square-root frequency axis.
 For a brush, include both radii (`brush_ms` from 1 to 500 and `brush_hz` from
@@ -206,3 +205,7 @@ rules apply equally to both forms.
 The saved UI preferences and window configurations carry `docking_version`. Settings with no
 version, or an older one, hold the split-frame layouts of earlier releases: they load with the
 default Edit and Mix layouts and keep every other setting.
+
+### Waveform coordinates
+
+Use an optional zero-based page (8,388,608 frames each). Start and exclusive end are page-relative frame offsets. The limit applies per page. For example, clip frames 9,000,000 to 9,001,000 use page 1 and offsets 611392 to 612392. Edits that would split a fade are refused. Preview repair uses the current brush or polygon and needs 2,048 unselected frames on one side. The editor can read adjacent pages for this context.
