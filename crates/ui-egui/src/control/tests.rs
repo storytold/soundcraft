@@ -957,3 +957,24 @@ fn shared_base64_retains_control_wire_bytes() {
         assert_eq!(craft_mime::base64::STANDARD.decode(&encoded).unwrap(), bytes[..len]);
     }
 }
+
+#[test]
+fn waveform_control_refuses_stale_and_expired_edits() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    for stale in [true, false] {
+        publish_revision(&a, &ctx);
+        let (mut req, rx) = ControlRequest::new("command", json!({"id":"clip.waveform_edit"}));
+        let queued = req.bind_waveform(&ctx).unwrap();
+        if stale {
+            a.engine.replace_session(Default::default());
+        } else {
+            assert!(queued.swap(false, std::sync::atomic::Ordering::AcqRel));
+        }
+        let before = a.engine.revision;
+        run_request(&mut a, &ctx, &req);
+        let result = rx.try_recv().unwrap();
+        assert!(result["error"].as_str().unwrap().contains("expired"));
+        assert_eq!(a.engine.revision, before);
+    }
+}
