@@ -361,6 +361,33 @@ fn a_locator_with_a_device_name_is_reported_missing() {
     assert_eq!(preview["plan"]["sources"].as_array().unwrap().len(), 1, "{warnings:?}");
 }
 
+/// Off Windows a backslash is an ordinary character in a file name: a WAV in the media folder
+/// named `Room\ToneOfTheBigHallTake1.wav` is found by a locator of that name, not split into a
+/// Windows path.
+#[cfg(unix)]
+#[test]
+fn a_local_file_name_holding_a_backslash_is_found() {
+    let f = AafFolder::new();
+    let name = "Room\\ToneOfTheBigHallTake1.wav";
+    std::fs::rename(f.dir.join("Diálogo á #1.wav"), f.dir.join(name)).unwrap();
+    let preview = with_locator(&f, "Room%5CToneOfTheBigHallTake1.wav").unwrap();
+    let plan = &preview["plan"];
+    let warnings: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+    assert!(!warnings.iter().any(|w| w.starts_with("Missing media")), "{warnings:?}");
+    assert_eq!(plan["sources"].as_array().unwrap().len(), 2, "{warnings:?}");
+    let found = std::fs::canonicalize(&f.dir).unwrap().join(name);
+    assert_eq!(plan["sources"][0]["path"], json!(found.display().to_string()));
+}
+
+/// A relative locator written on Windows, `Audio\Takes\A\…`, finds its file by the name after
+/// its last backslash on every platform, as the media folder holds no file of the whole name.
+#[test]
+fn a_relative_windows_locator_finds_its_file_by_its_last_name() {
+    let f = AafFolder::new();
+    let preview = with_locator(&f, r"Audio\Takes\A\Diálogo á %231.wav").unwrap();
+    found_in_media_folder(&f, &preview);
+}
+
 /// Whether the preview found the dialogue file in the media folder, relinked from `locator`.
 fn found_in_media_folder(f: &AafFolder, preview: &Value) {
     let plan = &preview["plan"];

@@ -309,8 +309,15 @@ pub fn names_no_file(name: &std::ffi::OsStr) -> bool {
 /// (a name the system refuses, a missing drive) or is a link that leads nowhere, rather than that
 /// it lies outside the roots: for a file named in a document, it names no file there.
 pub fn is_unresolvable(error: &str) -> bool {
-    ["automation path rejected: cannot resolve ", "automation path rejected: a link that leads nowhere: "].iter().any(|p| error.starts_with(p))
+    [format!("automation path rejected: {CANNOT_RESOLVE} "), format!("automation path rejected: {LEADS_NOWHERE}: ")]
+        .iter()
+        .any(|p| error.starts_with(p))
 }
+
+/// The opening words of a refusal for a path the system couldn't look up, and of one for a link
+/// that leads nowhere: one wording for the messages and for [`is_unresolvable`].
+const CANNOT_RESOLVE: &str = "cannot resolve";
+const LEADS_NOWHERE: &str = "a link that leads nowhere";
 
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
@@ -338,7 +345,7 @@ fn resolve(path: &Path, roots: &[&Path]) -> Result<PathBuf, String> {
     if let Some(why) = refused_prefix(path, roots) {
         return Err(format!("automation path rejected: {why}: {}", path.display()));
     }
-    let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: cannot resolve {}: {e}", path.display()))?;
+    let absolute = std::path::absolute(path).map_err(|e| format!("automation path rejected: {CANNOT_RESOLVE} {}: {e}", path.display()))?;
     if let Some(why) = refused_prefix(&absolute, roots) {
         return Err(format!("automation path rejected: {why}: {}", path.display()));
     }
@@ -361,12 +368,12 @@ fn resolve(path: &Path, roots: &[&Path]) -> Result<PathBuf, String> {
             }
             Err(e) => match std::fs::symlink_metadata(at) {
                 Ok(m) if m.file_type().is_symlink() => {
-                    return Err(format!("automation path rejected: a link that leads nowhere: {}", path.display()));
+                    return Err(format!("automation path rejected: {LEADS_NOWHERE}: {}", path.display()));
                 }
                 // There, yet its real path can't be had (no permission): nothing to compare.
-                Ok(_) => return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display())),
+                Ok(_) => return Err(format!("automation path rejected: {CANNOT_RESOLVE} {}: {e}", path.display())),
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display())),
+                Err(e) => return Err(format!("automation path rejected: {CANNOT_RESOLVE} {}: {e}", path.display())),
             },
         }
         let parent = at.parent();
@@ -381,7 +388,7 @@ fn resolve(path: &Path, roots: &[&Path]) -> Result<PathBuf, String> {
             // Down to the root (or drive) and it doesn't exist either.
             _ => {
                 let e = std::io::Error::from(std::io::ErrorKind::NotFound);
-                return Err(format!("automation path rejected: cannot resolve {}: {e}", path.display()));
+                return Err(format!("automation path rejected: {CANNOT_RESOLVE} {}: {e}", path.display()));
             }
         }
     }
@@ -543,7 +550,7 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
         if hops_left == 0 {
             return Some("too many links");
         }
-        let Ok(target) = std::fs::read_link(prefix) else { return Some("a link that leads nowhere") };
+        let Ok(target) = std::fs::read_link(prefix) else { return Some(LEADS_NOWHERE) };
         if cfg!(windows) && is_native_name(&target) {
             return Some("device paths are refused");
         }
