@@ -240,7 +240,7 @@ fn bounce_output_is_only_replaced_with_explicit_permission() {
     assert_eq!(replaced.code, 0, "{}", replaced.stderr);
     assert!(replaced.stdout.contains(r#""path":"Mix.wav""#), "{}", replaced.stdout);
     assert_ne!(std::fs::read(&path).unwrap(), b"previous mix");
-    assert_usage_error(&invoke(&dir, &["run", "--replace"]), "--bounce <OUT>");
+    assert_usage_error(&invoke(&dir, &["run", "--replace"]), "the following required arguments were not provided:\n  --bounce <OUT>");
 }
 
 #[test]
