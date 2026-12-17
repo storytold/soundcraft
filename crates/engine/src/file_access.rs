@@ -301,7 +301,7 @@ pub fn refuse_network_and_device(path: &Path) -> Result<(), String> {
 /// Mac's `Take 1?.wav`. Never elsewhere, where those are ordinary names.
 pub fn names_no_file(name: &std::ffi::OsStr) -> bool {
     let text = name.to_string_lossy();
-    let unheld = |c: char| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+    let unheld = |c: char| u32::from(c) < 0x20 || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
     cfg!(windows) && (is_device_name(&text) || has_trimmed_name(Path::new(name)) || text.chars().any(unheld))
 }
 
