@@ -22,7 +22,7 @@ pub mod no_input;
 pub mod score;
 
 use serde_json::{Value, json};
-use soundcraft_model::{Clip, Session, TrackId, ZoomState};
+use soundcraft_model::{Clip, EditState, Session, TrackId, ZoomState};
 use soundcraft_time::Samples;
 use std::cell::Cell;
 use std::sync::Arc;
@@ -200,6 +200,10 @@ impl Clipboard {
 struct HistoryEntry {
     label: String,
     doc: Arc<Session>,
+    /// The settings just before and just after the step, so Undo and Redo can tell which Options
+    /// the step itself changed from ones changed later.
+    before: EditState,
+    after: EditState,
 }
 
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
@@ -398,9 +402,9 @@ impl Engine {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
-        self.keep_options(&cur);
+        self.keep_options(&cur, &h.before, &h.after);
         self.keep_runtime_track_states(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur });
+        self.redo.push(HistoryEntry { label: h.label, doc: cur, before: h.before, after: h.after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -411,9 +415,9 @@ impl Engine {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.keep_edit_mode(&cur);
-        self.keep_options(&cur);
+        self.keep_options(&cur, &h.after, &h.before);
         self.keep_runtime_track_states(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur });
+        self.undo.push(HistoryEntry { label: h.label, doc: cur, before: h.before, after: h.after });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -433,8 +437,13 @@ impl Engine {
         }
     }
 
-    /// Undo and Redo never change the Options settings: the `options.*` commands make no undo step.
-    fn keep_options(&mut self, from: &Session) {
+    /// The `options.*` commands make no undo step, so Undo and Redo keep each Options setting as
+    /// it is now, unless the step itself changed it (Create Click Track turns Click on) and it is
+    /// still as the step left it: then it moves with the step. The step goes from `from` to `to`.
+    fn keep_options(&mut self, now: &Session, to: &EditState, from: &EditState) {
+        fn pick<'a, T: PartialEq>(to: &'a T, from: &T, now: &'a T) -> &'a T {
+            if to != from && now == from { to } else { now }
+        }
         // The flags of the `options.*` toggles in `cmd/setup_more.rs`.
         const FLAGS: [&str; 10] = [
             "options.destructive_punch",
@@ -450,12 +459,15 @@ impl Engine {
         ];
         macro_rules! keep {
             ($($field:ident),*) => {
-                let (ed, old) = (&self.doc.edit, &from.edit);
-                if $(ed.$field != old.$field)||* || FLAGS.iter().any(|f| ed.flag(f) != old.flag(f)) {
+                let (ed, now) = (&self.doc.edit, &now.edit);
+                // Copy only when some setting has to change, so shared snapshots stay shared.
+                if $(pick(&to.$field, &from.$field, &now.$field) != &ed.$field)||*
+                    || FLAGS.iter().any(|f| *pick(&to.flag(f), &from.flag(f), &now.flag(f)) != ed.flag(f))
+                {
                     let ed = &mut Arc::make_mut(&mut self.doc).edit;
-                    $(ed.$field.clone_from(&old.$field);)*
+                    $(ed.$field.clone_from(pick(&to.$field, &from.$field, &now.$field));)*
                     for f in FLAGS {
-                        ed.set_flag(f, old.flag(f));
+                        ed.set_flag(f, *pick(&to.flag(f), &from.flag(f), &now.flag(f)));
                     }
                 }
             };
@@ -511,7 +523,8 @@ impl Engine {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before });
+        let (before_edit, after) = (before.edit.clone(), self.doc.edit.clone());
+        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, before: before_edit, after });
         self.redo.clear();
         if self.undo.len() > self.history_limit {
             let excess = self.undo.len() - self.history_limit;
@@ -611,8 +624,13 @@ impl Engine {
         self.history_limit = limit;
         let r = r?;
         if continuing && self.undo.len() == before_len + 1 && before_len > 0 {
-            // Drop the step just pushed; the earlier one still holds the pre-gesture document.
-            self.undo.pop();
+            // Drop the step just pushed; the earlier one still holds the pre-gesture document and
+            // now ends where this one does.
+            if let Some(step) = self.undo.pop()
+                && let Some(first) = self.undo.last_mut()
+            {
+                first.after = step.after;
+            }
         }
         self.merge_key = Some(key);
         Ok(r)

@@ -557,6 +557,30 @@ fn undo_and_redo_leave_the_options_settings_alone() {
     }
 }
 
+/// An undoable step that changes a setting takes it with it, unless the setting was changed since.
+#[test]
+fn undoing_create_click_track_turns_click_back_off() {
+    let (mut e, _, _) = engine("slip");
+    let click = |e: &Engine| e.session().edit.click;
+    let tracks = |e: &Engine| e.session().tracks.len();
+    let (n, was) = (tracks(&e), click(&e));
+    assert!(!was);
+    run(&mut e, "track.create_click", json!({}));
+    assert!(click(&e));
+    assert!(e.undo());
+    assert_eq!((tracks(&e), click(&e)), (n, false), "the Click track and Click go back together");
+    assert!(e.redo());
+    assert!(tracks(&e) > n && click(&e), "Redo brings both back");
+    // Turned off by hand after the step: Undo leaves it off.
+    run(&mut e, "options.click", json!({"value": false}));
+    assert!(e.undo());
+    assert_eq!((tracks(&e), click(&e)), (n, false));
+    // Turned on by hand after Undo: Redo leaves it on.
+    run(&mut e, "options.click", json!({"value": true}));
+    assert!(e.redo());
+    assert!(click(&e), "Click stays as set");
+}
+
 #[test]
 fn shuffle_cuts_reaching_before_the_session_start_keep_the_spacing() {
     let (mut e, t, _) = long("shuffle", &[(0, 1000, 0), (1000, 1000, 0), (2000, 1000, 0)]);
