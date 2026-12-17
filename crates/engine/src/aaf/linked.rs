@@ -47,7 +47,7 @@ pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<S
         named.to_owned()
     } else {
         let dir = std::path::absolute(media_dir).map_err(|e| bad(e.to_string()))?;
-        match crate::io::locator_file_name(named) {
+        match crate::io::locator_name_in(named, &dir) {
             Some(name) => dir.join(name),
             None => dir.join(format!("{}.mxf", crate::io::sanitize_name(&media.name))),
         }

@@ -1418,7 +1418,7 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
             // Only the locator's file name is used, whatever computer it names.
             Some(dir) => {
                 let name =
-                    locator_file_name(locator).ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
+                    locator_name_in(locator, dir).ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
                 let chosen = dir.join(name);
                 // A Windows device name such as `CON.wav`, a name the system can't look up or a link
                 // that leads nowhere names no file in the folder: missing, like any other. Any other
@@ -1458,9 +1458,23 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
 /// (read as `/C:/me/take.wav`), and the backslashed ones are one name with no separator elsewhere.
 /// `None` for a locator ending in no name.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
+fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
     let last = locator.to_str().map_or(locator, |text| Path::new(text.rsplit(['/', '\\']).next().unwrap_or(text)));
     last.file_name()
+}
+
+/// The name an AAF `locator` gives its file in the folder `dir`. Off Windows a backslash is an
+/// ordinary character in a file name, so the locator's own last name (after its last `/`) is taken
+/// when `dir` holds an entry of that name, such as `Room\Take 1.wav`; otherwise the name after its
+/// last `/` or `\`, as [`locator_file_name`] gives it. Only the entry's presence is asked here: the
+/// caller checks the chosen file with the roots as before.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn locator_name_in<'a>(locator: &'a Path, dir: &Path) -> Option<&'a std::ffi::OsStr> {
+    let split = locator_file_name(locator);
+    match locator.file_name() {
+        Some(own) if !cfg!(windows) && Some(own) != split && std::fs::symlink_metadata(dir.join(own)).is_ok() => Some(own),
+        _ => split,
+    }
 }
 
 /// Whether an AAF `locator` names `found`, the file taken from the media folder as `chosen`, so
