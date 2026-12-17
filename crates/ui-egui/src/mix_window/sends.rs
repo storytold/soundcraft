@@ -218,7 +218,7 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                         let mut edit = saved.unwrap_or_else(|| name.clone());
                         let field = crate::widgets::named_text_field(
                             ui.add(egui::TextEdit::singleline(&mut edit).id(edit_id)),
-                            &crate::localization::text("Bus name"),
+                            crate::localization::text("Bus name"),
                         );
                         if fresh {
                             field.request_focus();
