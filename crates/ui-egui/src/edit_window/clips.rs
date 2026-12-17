@@ -379,10 +379,36 @@ struct ClipGeom<'a> {
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
 pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
+    draw_clip_with_selection(cl, clip, cut, dim, false);
+}
+
+/// Draw the part of a clip inside a time selection with the same colours as an
+/// individually selected clip. The painter clip keeps its content and labels aligned.
+pub(super) fn draw_clip_selection(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
+    let s = cl.s;
+    let sel = s.edit.selection;
+    if !s.edit.selected_tracks.contains(&cl.track.id)
+        || sel.is_empty()
+        || s.edit.selected_clips.contains(&clip.id)
+        || (sel.start <= clip.start && sel.end >= clip.end())
+    {
+        return;
+    }
+    let r = clip_rect(s, cl.tl, cl.lane, clip);
+    let selected = Rect::from_min_max(pos2(x_of(s, cl.tl, sel.start), r.min.y), pos2(x_of(s, cl.tl, sel.end), r.max.y));
+    let visible = r.intersect(selected).intersect(cl.painter.clip_rect());
+    if visible.is_positive() {
+        let painter = cl.painter.with_clip_rect(visible);
+        draw_clip_with_selection(&ClipLane { painter: &painter, ..*cl }, clip, cut, dim, true);
+    }
+}
+
+fn draw_clip_with_selection(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool, time_selected: bool) {
     let ClipLane { app, painter, s, track, tl, lane, .. } = *cl;
     let r = clip_rect(s, tl, lane, clip);
     let (x0, x1) = (r.min.x, r.max.x);
-    let selected = s.edit.selected_clips.contains(&clip.id)
+    let selected = time_selected
+        || s.edit.selected_clips.contains(&clip.id)
         || (s.edit.selected_tracks.contains(&track.id)
             && !s.edit.selection.is_empty()
             && s.edit.selection.start <= clip.start
@@ -531,7 +557,12 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 200);
         painter.line_segment([pos2(icon.center().x, icon.min.y), pos2(icon.center().x, icon.max.y)], Stroke::new(1.0, col));
         painter.rect_filled(Rect::from_center_size(pos2(icon.center().x, icon.center().y + 2.0), vec2(icon.width(), 3.0)), 1.0, col);
-        painter.text(pos2(icon.max.x + 3.0, icon.center().y), Align2::LEFT_CENTER, format!("{:+.1} dB", clip.gain_db), regular(9.5), col);
+        let p = painter.with_clip_rect(body_r.intersect(lane));
+        let label = p.layout_no_wrap(format!("{:+.1} dB", clip.gain_db), regular(9.5), Color32::WHITE);
+        let at = pos2(icon.max.x + 3.0, icon.center().y - label.size().y * 0.5);
+        let backing = Rect::from_min_size(at, label.size()).expand(2.0);
+        p.rect_filled(backing, CornerRadius::same(3), Color32::from_rgb(32, 32, 36));
+        p.galley(at, label, Color32::WHITE);
     }
 }
 

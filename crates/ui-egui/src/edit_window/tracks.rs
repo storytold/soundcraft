@@ -1,5 +1,5 @@
 use super::automation::draw_automation;
-use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, draw_clip, draw_clip_selection, draw_live_take, draw_strip_silence, trim_lane_preview};
 use super::drag::move_lane_preview;
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
@@ -318,11 +318,22 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         drawn.push(c);
     }
     let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane };
+    // The range remains visible in empty space. Clips paint their own selection
+    // using their assigned colours, over this background.
+    let sel = s.edit.selection;
+    if selected && !sel.is_empty() {
+        let x0 = x_of(&s, tl, sel.start).max(lane.min.x);
+        let x1 = x_of(&s, tl, sel.end).min(lane.max.x);
+        if x1 > x0 {
+            painter.rect_filled(Rect::from_min_max(pos2(x0, lane.min.y), pos2(x1, lane.max.y)), 0.0, t.selection);
+        }
+    }
     for clip in &drawn {
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
+        draw_clip_selection(&lane_clips, clip, cut_of(clip), auto_view.is_some());
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
-    crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
+    crate::video_track::draw_lane(app, &painter, &s, track, &drawn, tl, lane);
     // A clip drag draws the clips it carries where the drop will leave them, waveform included,
     // see-through over everything the lane drew for the clips as they are now, video thumbnails
     // too. A video clip's preview is its body only.
@@ -345,15 +356,6 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     if track.kind == TrackKind::Master || track.kind == TrackKind::Aux || track.kind == TrackKind::Vca {
         let p = auto_view.clone().unwrap_or(AutoParam::Volume);
         draw_automation(&painter, &s, track, &p, tl, lane);
-    }
-    // Selection highlight on this track.
-    let sel = s.edit.selection;
-    if selected && !sel.is_empty() {
-        let x0 = x_of(&s, tl, sel.start).max(lane.min.x);
-        let x1 = x_of(&s, tl, sel.end).min(lane.max.x);
-        if x1 > x0 {
-            painter.rect_filled(Rect::from_min_max(pos2(x0, lane.min.y), pos2(x1, lane.max.y)), 0.0, t.selection);
-        }
     }
     let strip = crate::dialogs::strip_silence_rectangles(app, ui.ctx());
     if let Some((_, ranges)) = strip.iter().find(|(t, _)| *t == id) {

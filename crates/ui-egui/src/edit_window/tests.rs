@@ -298,6 +298,66 @@ fn harness_with(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp>
     h
 }
 
+/// A time selection recolours only the covered part of each clip, leaving the
+/// empty range visible and the clip's own colour and labels intact.
+#[test]
+fn selected_clips_keep_their_colours_under_a_time_range() {
+    let mut h = harness(1);
+    let tl = timeline(&h);
+    let at = |x| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (a, b, c, d, e, f, from, to) = (at(60.0), at(200.0), at(250.0), at(390.0), at(440.0), at(550.0), at(130.0), at(650.0));
+    let s = h.state_mut().engine.session_mut();
+    let track = s.tracks[0].id;
+    for (start, end, color, muted) in [(a, b, [220, 50, 40], false), (c, d, [40, 190, 80], false), (e, f, [80, 90, 210], true)] {
+        let id = s.new_clip_id();
+        let mut clip = if start == a {
+            let mut clip = Clip::audio(id, "Colour test", soundcraft_model::SourceId(0), 0, start, end - start);
+            clip.gain_db = 3.0;
+            clip
+        } else {
+            Clip::midi(id, "Colour test", start, end - start, soundcraft_midi::Sequence::default())
+        };
+        clip.color = Some(color);
+        clip.muted = muted;
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+    }
+    s.edit.selected_tracks = vec![track];
+    s.edit.selected_clips.clear();
+    s.edit.selection = Range::new(from, to);
+    h.run_steps(2);
+    let lane = row(&h, 0);
+    let p = |x| pos2(tl.min.x + x, lane.max.y - 4.0);
+    let painted = |point, color| {
+        h.output()
+            .shapes
+            .iter()
+            .any(|c| matches!(&c.shape, Shape::Rect(r) if r.fill == color && r.rect.contains(point) && c.clip_rect.contains(point)))
+    };
+    let red = [220, 50, 40];
+    let green = [40, 190, 80];
+    let blue = [80, 90, 210];
+    let (red_normal, _, _) = clip_colors(red, false);
+    let (red_selected, _, _) = clip_colors(red, true);
+    let (green_selected, _, _) = clip_colors(green, true);
+    let (blue_selected, _, _) = clip_colors(blue, true);
+    assert_ne!(red_normal, red_selected);
+    assert!(painted(p(90.0), red_normal), "outside the range retains the normal red");
+    assert!(!painted(p(90.0), red_selected), "partial recolouring must not escape the range");
+    assert!(painted(p(170.0), red_selected), "inside the range uses selected red");
+    assert!(painted(p(320.0), green_selected), "the contained clip uses selected green");
+    assert!(painted(p(500.0), blue_selected.gamma_multiply(0.45)), "muted clips retain their dimming");
+    assert!(painted(p(600.0), Tokens::current().selection), "the empty part of the range remains visible");
+    assert!(!texts(&h, "Colour test").is_empty(), "clip names remain painted");
+    assert!(!texts(&h, "+3.0 dB").is_empty(), "the audio clip's gain remains painted");
+    let (_, _, normal_wave) = clip_colors(red, false);
+    let (_, _, selected_wave) = clip_colors(red, true);
+    assert!(
+        u16::from(selected_wave.r()) + u16::from(selected_wave.g()) + u16::from(selected_wave.b())
+            < u16::from(normal_wave.r()) + u16::from(normal_wave.g()) + u16::from(normal_wave.b()),
+        "selection darkens the waveform"
+    );
+}
+
 #[test]
 fn a_file_time_stamp_at_the_end_of_the_range_draws() {
     let mut engine = soundcraft_engine::demo::demo_engine();
