@@ -174,6 +174,31 @@ fn the_io_columns_route_menus_stay_open_while_searching() {
     assert!(h.query_by_label("no output").is_some(), "a click in the menu's search closed the Output menu");
 }
 
+/// Check the momentary volume and ordinary pan popup at the current row height.
+fn assert_io_readout_interactions(h: &mut Harness<'_, SoundApp>, height: &str, volume: Rect, pan: Rect) {
+    // The volume fader is visible while the primary button is held.
+    let pos = volume.center();
+    let modifiers = Modifiers::NONE;
+    h.state_mut()
+        .synthetic
+        .extend([Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }]);
+    for _ in 0..6 {
+        step(h);
+    }
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_some(), "the {height} volume readout did not open");
+    assert_eq!(kick(h).mixer.volume_db, -3.0);
+    h.state_mut().synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers });
+    for _ in 0..6 {
+        step(h);
+    }
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
+
+    click(h, pan.center());
+    assert!(egui::Popup::is_any_open(&h.ctx), "the {height} pan readout did not open");
+    click(h, pos2(800.0, 990.0));
+    assert!(!egui::Popup::is_any_open(&h.ctx));
+}
+
 #[test]
 fn small_edit_io_keeps_routes_and_readouts_usable() {
     for height in ["small", "medium"] {
@@ -201,27 +226,7 @@ fn small_edit_io_keeps_routes_and_readouts_usable() {
         assert_eq!(output.y_range(), window.y_range());
         assert!(output.max.x <= window.min.x && output.max.y < volume.min.y && volume.max.y < pan.min.y);
 
-        // The volume fader is visible while the primary button is held.
-        let pos = volume.center();
-        let modifiers = Modifiers::NONE;
-        h.state_mut()
-            .synthetic
-            .extend([Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }]);
-        for _ in 0..6 {
-            step(&mut h);
-        }
-        assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_some(), "the {height} volume readout did not open");
-        assert_eq!(kick(&h).mixer.volume_db, -3.0);
-        h.state_mut().synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers });
-        for _ in 0..6 {
-            step(&mut h);
-        }
-        assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
-
-        click(&mut h, pan.center());
-        assert!(egui::Popup::is_any_open(&h.ctx), "the {height} pan readout did not open");
-        click(&mut h, pos2(800.0, 990.0));
-        assert!(!egui::Popup::is_any_open(&h.ctx));
+        assert_io_readout_interactions(&mut h, height, volume, pan);
 
         assert_ne!(kick(&h).mixer.input, Route::None);
         assert_ne!(kick(&h).mixer.output, Route::None);
