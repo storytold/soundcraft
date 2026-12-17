@@ -61,8 +61,9 @@ note, controller and SysEx event belongs to the piece containing the sample wher
 starts in the source. The start of a piece is included and its end is excluded, so Shuffle can't
 leave the same event on both sides of a split. The events are re-anchored after this decision;
 rounding to ticks or moving the copy does not change which events it holds. A whole MIDI clip
-keeps all its events, including any a trim left hidden past its end. A piece leaves hidden events
-behind. A piece of a clip that carries per-clip effect, elastic, pitch/tempo settings or a saved
+keeps all its events, including any a trim left hidden past its end; where the copy's start
+rounds to another tick, such an event is moved just past the copy's end so it stays hidden. A
+piece leaves hidden events behind. A piece of a clip that carries per-clip effect, elastic, pitch/tempo settings or a saved
 MIDI performance is refused, because those settings describe the whole clip. Locked or grouped material that would be copied, split or moved, and touched loop identities are
 refused atomically. Loop identities are not copied or split because that would change the meaning
 of a later Unloop operation. Invalid timing, processing values, identities and unsupported
@@ -103,7 +104,7 @@ originals store, file-delivery path, repository-wide contributor rule or UI impl
 
 ## Revision history
 
-- 2026-12-17: Every clip view is a target (Clip Gain and Playlists were refused); a clip with gain-line points past its end, as Separate leaves them, copies again.
+- 2026-12-17: Every clip view is a target (Clip Gain and Playlists were refused); a clip with gain-line points past its end, as Separate leaves them, copies again; a hidden MIDI event stays hidden in a whole copy whose start rounds to another tick.
 
 - 2026-12-11 (fifth round): Sample-based event ownership is described for the piece's end only; the start edge follows Copy's tick-rounded trim.
 - 2026-12-11 (fourth round): A piece picks MIDI events by the sample they play at in the source, and a piece that ends at the clip end leaves hidden events behind; skipped tracks are described by kind.

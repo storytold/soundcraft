@@ -132,7 +132,8 @@ fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
 }
 
 /// Event fields a copy can carry. Events past the clip's end are allowed: a trim that keeps the
-/// sequence hides them, and playback skips them, so a whole copy keeps them hidden too.
+/// sequence hides them, and playback skips them, so a whole copy keeps them hidden too
+/// (`keep_hidden`).
 fn check_sequence(sequence: &soundcraft_midi::Sequence) -> Result<()> {
     if sequence.notes.iter().any(|n| {
         n.start < 0
@@ -283,8 +284,38 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
             true
         });
     }
+    if range == c.range()
+        && let ClipContent::Midi { sequence } = &mut out.content
+    {
+        keep_hidden(s, sequence, c, start);
+    }
     out.start = start;
     Ok(out)
+}
+
+/// A whole copy of `c` placed at `start` keeps the events hidden past `c`'s end hidden: the copy's
+/// origin can round to another tick, which would move such an event inside the copy.
+fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, c: &Clip, start: i64) {
+    let (sr, tempo) = (s.sample_rate, &s.tempo);
+    let (from, to) = (tempo.samples_to_ticks(c.start, sr), tempo.samples_to_ticks(start, sr));
+    let end = start.saturating_add(c.length);
+    let hidden = |tick: i64| tempo.tick_to_samples(from.saturating_add(tick), sr) >= c.end();
+    // The first tick at or past the copy's end, as playback places it.
+    let mut first = tempo.samples_to_ticks(end, sr).saturating_sub(to);
+    for _ in 0..4 {
+        if tempo.tick_to_samples(to.saturating_add(first), sr) >= end {
+            break;
+        }
+        first = first.saturating_add(1);
+    }
+    let fix = |tick: &mut i64| {
+        if hidden(*tick) {
+            *tick = (*tick).max(first);
+        }
+    };
+    sequence.notes.iter_mut().for_each(|n| fix(&mut n.start));
+    sequence.ctrls.iter_mut().for_each(|c| fix(&mut c.tick));
+    sequence.sysex.iter_mut().for_each(|e| fix(&mut e.tick));
 }
 
 struct Ids {

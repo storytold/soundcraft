@@ -948,6 +948,24 @@ fn a_midi_clip_trimmed_without_cutting_its_events_still_duplicates() {
     assert_eq!(copy_notes(&e, midi, 1000), vec![10, late]);
 }
 
+/// A whole copy whose origin rounds to another tick than the original's still hides an event that
+/// was hidden past the original's end (48 kHz, 120 BPM: a note at tick 4 lies past a 98-sample clip,
+/// and a copy at 110 would play it at tick 8, inside the copy).
+#[test]
+fn a_hidden_midi_event_stays_hidden_in_a_copy_that_rounds_to_another_tick() {
+    let (mut e, midi, _) = midi_fixture(48_000, 0, 98, &[4]);
+    let s = e.session();
+    assert!(s.tempo.tick_to_samples(4, s.sample_rate) >= 98, "the case under test: the note is hidden");
+    e.execute("edit.duplicate", &json!({"start": 0, "end": 110})).unwrap();
+    let s = e.session();
+    let base = s.tempo.samples_to_ticks(110, s.sample_rate);
+    let notes = copy_notes(&e, midi, 110);
+    assert_eq!(notes.len(), 1, "the hidden note goes with the whole copy");
+    for tick in notes {
+        assert!(s.tempo.tick_to_samples(base + tick, s.sample_rate) >= 110 + 98, "the note plays inside the copy at tick {tick}");
+    }
+}
+
 #[test]
 fn midi_events_inside_the_source_piece_stay_in_its_copy() {
     // At 44.1 kHz the source piece and its copy round to different tick widths; a note that plays
