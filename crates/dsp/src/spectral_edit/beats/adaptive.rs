@@ -81,7 +81,7 @@ fn trace(x: &[f32], fps: f64, peak: &[usize]) -> Vec<usize> {
         else {
             break;
         };
-        if next.abs_diff(predicted) > period / 16 {
+        if next.abs_diff(predicted) > period / 16 || !(0.29..=1.015).contains(&((next - b) as f64 / fps)) {
             break;
         }
         hits.push(next);
