@@ -1,6 +1,6 @@
 # Safe Heal Separation
 
-Last reviewed: 2026-12-14. Last updated: 2026-12-14.
+Last reviewed: 2026-12-17. Last updated: 2026-12-17.
 
 `edit.heal` joins compatible audio clips across selected separations or cut gaps. It plans the
 operation without changing the document, then applies accepted joins as one undoable command.
@@ -10,7 +10,8 @@ The result retains `healed` and adds `skipped` entries with track, left/right cl
 
 The clips must be neighbours in time on the active playlist (Heal walks them in time order even
 if the playlist is stored out of order), without overlap, and continue the same
-source across the intervening timeline span. Their gain must be equal and finite, mute states
+source across the intervening timeline span. Their gain must be finite and equal within 1e-6 dB (the f32 rounding left by nudging a
+clip's gain up and back down), mute states
 must agree, and positive finite stretch factors must match within the existing 1e-9 tolerance.
 The selected range must span the left end and right start; a point selection checks the seam
 around that position using saturating arithmetic.
@@ -26,7 +27,9 @@ from one of them; the pieces above the match drop out of the line. A chain is jo
 order of splits explains every offset in it, so a chain of splits, made in any order, heals back to
 the original clip. A piece that was moved or trimmed after its split, so that its offset
 only fits a piece another split order would need, is refused (`not_contiguous`) and left as it is,
-with any other seams still healed in the same undo step. Unstretched pieces must meet their left
+with any other seams still healed in the same undo step. The line of pieces starts at the
+selection: a stretched piece whose parent piece lies outside the selected range is refused
+(`not_contiguous`), and healing a wider range joins it. Unstretched pieces must meet their left
 neighbour exactly. Envelopes retain their existing join algorithm, including pins at both audible seam
 edges. Their points must be ordered and finite, and shifted offsets must not overflow.
 
@@ -87,6 +90,7 @@ renderer, MIDI editing, file delivery or session formats.
 
 ## Revision history
 
+- 2026-12-17: Accept gain differences below 1e-6 dB, as before this change; note that a narrow selection can refuse a stretched seam a wider one joins.
 - 2026-12-14: Join a stretched chain only when one order of splits explains every piece in it; refuse a piece whose offset fits only a different split order.
 - 2026-12-11 (third round): Check stretched pieces exactly against the split rounding from any piece joined on the left, so splits that subdivide the left side of an earlier split heal too.
 - 2026-12-11 (second round): Join chains of stretched splits; refuse a fade that fills its piece.

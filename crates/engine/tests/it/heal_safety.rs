@@ -153,7 +153,7 @@ fn heal_preserves_upstream_cut_gap_stretch_and_envelope_joins_with_one_undo() {
 fn heal_refuses_processing_and_locks_without_consuming_redo() {
     let changes: &[(fn(&mut Clip), &str)] = &[
         (|c| c.muted = true, "mute_mismatch"),
-        (|c| c.gain_db += 0.0000005, "gain_mismatch"),
+        (|c| c.gain_db += 0.001, "gain_mismatch"),
         (|c| c.gain_db = f32::NAN, "gain_mismatch"),
         (|c| c.gain_env = vec![(c.length, -1.0), (0, 0.0)], "unsupported_envelope"),
         (|c| c.gain_env = vec![(0, f32::NAN)], "unsupported_envelope"),
@@ -175,6 +175,24 @@ fn heal_refuses_processing_and_locks_without_consuming_redo() {
         // Only the first seam: a fade on the middle clip's far edge is an outer fade there.
         assert_noop(&mut e, track, json!({"start": 121, "end": 121}), Some(reason));
     }
+}
+
+#[test]
+fn heal_joins_clips_whose_gain_differs_only_by_rounding() {
+    // Nudging a 0 dB clip up and back down by 0.1 dB leaves its f32 gain about 1.5e-9 dB off
+    // its neighbour's. Both clips show the same gain, so they must still heal.
+    let (mut s, track, _, ids) = fixture(ChannelFormat::Mono);
+    for c in &mut s.track_mut(track).unwrap().playlist_mut().unwrap().clips {
+        c.gain_db = 0.0;
+    }
+    let mut e = Engine::new(s);
+    e.execute("clip.gain", &json!({"clips": [ids[1].0], "delta_db": 0.1})).unwrap();
+    e.execute("clip.gain", &json!({"clips": [ids[1].0], "delta_db": -0.1})).unwrap();
+    let nudged = e.session().find_clip(ids[1]).unwrap().1.gain_db;
+    assert!(nudged != 0.0 && nudged.abs() < 1e-6, "{nudged}");
+    assert_eq!(e.execute("edit.heal", &json!({"start": 121, "end": 121})).unwrap(), json!({"healed": 1, "skipped": []}));
+    let clips = e.session().track(track).unwrap().clips();
+    assert_eq!((clips.len(), clips[0].id, clips[0].gain_db), (2, ids[0], 0.0));
 }
 
 #[test]
@@ -339,7 +357,7 @@ fn assert_heals_all_but_the_last_piece(s: Session, track: TrackId, root: ClipId)
 
 #[test]
 fn heal_of_stretched_splits_in_any_order_gives_back_the_clip() {
-    // Every order of the same splits must heal back, whichever piece each split cut.
+    // Each set of splits, in several orders, must heal back, whichever piece each split cut.
     for order in [[2, 6, 10], [2, 10, 6], [6, 2, 10], [6, 10, 2], [10, 2, 6], [10, 6, 2], [4, 2, 5], [2, 1, 5], [4, 2, 1]] {
         let (s, track, id) = stretched_pieces(&order);
         let unsplit = {

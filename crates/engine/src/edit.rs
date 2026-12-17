@@ -659,7 +659,9 @@ pub fn plan_heal(s: &Session, tracks: &[TrackId], range: Range) -> HealPlan {
         // stored playlist, so a heal that changes nothing leaves it as it was.
         let mut order: Vec<&Clip> = pl.clips.iter().collect();
         order.sort_by_key(|c| (c.start, c.id.0));
-        let mut out: Vec<Clip> = Vec::with_capacity(pl.clips.len());
+        // Borrow the clips and copy only the ones a join changes, so a heal that joins nothing
+        // copies nothing.
+        let mut out: Vec<std::borrow::Cow<Clip>> = Vec::with_capacity(pl.clips.len());
         // The start and source offset of the pieces joined into `out.last()` that a later piece
         // could still have been split from (see `split_parent`).
         let mut chain: Vec<(Samples, Samples)> = Vec::new();
@@ -670,6 +672,7 @@ pub fn plan_heal(s: &Session, tracks: &[TrackId], range: Range) -> HealPlan {
             {
                 match heal_pair(s, prev, &chain, c, &duplicates) {
                     Ok((length, parent)) => {
+                        let prev = prev.to_mut();
                         if !prev.gain_env.is_empty() || !c.gain_env.is_empty() {
                             join_gain_env(prev, c);
                         }
@@ -686,10 +689,10 @@ pub fn plan_heal(s: &Session, tracks: &[TrackId], range: Range) -> HealPlan {
             }
             chain.clear();
             chain.push((c.start, c.source_offset()));
-            out.push(c.clone());
+            out.push(std::borrow::Cow::Borrowed(c));
         }
         if plan.report.healed > before {
-            plan.playlists.push((track, out));
+            plan.playlists.push((track, out.into_iter().map(std::borrow::Cow::into_owned).collect()));
         }
     }
     plan
@@ -722,7 +725,8 @@ fn heal_pair(
     if sa != sb {
         return Err("different_source");
     }
-    if !a.gain_db.is_finite() || !b.gain_db.is_finite() || a.gain_db != b.gain_db {
+    // Nudging a clip's gain up and back leaves an f32 rounding remainder; treat that as equal.
+    if !a.gain_db.is_finite() || !b.gain_db.is_finite() || (a.gain_db - b.gain_db).abs() >= 1e-6 {
         return Err("gain_mismatch");
     }
     if a.muted != b.muted {
