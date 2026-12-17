@@ -14,3 +14,12 @@ Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns
 Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit is refused if splitting the clip at a page boundary would cut through a fade.
 
 Scan positions are offsets from the beginning of the scanned interval.
+
+
+### Moving elastic edits between versions
+
+Save a separate project copy before editing a rendered warp in an older version.
+Older versions can change the render without updating its source mapping. When the
+render IDs disagree, Remove Warp refuses to guess. A new trim or warp starts from
+the audible render and keeps the previous source available in the source list.
+Use the pre-downgrade copy to restore the earlier warp and its exact trim handles.
