@@ -284,22 +284,18 @@ fn fragment(s: &Session, c: &Clip, range: Range, start: i64, id: ClipId) -> Resu
             true
         });
     }
-    if range == c.range()
-        && let ClipContent::Midi { sequence } = &mut out.content
-    {
-        keep_hidden(s, sequence, c, start);
-    }
     out.start = start;
     Ok(out)
 }
 
 /// A whole copy of `c` placed at `start` keeps the events hidden past `c`'s end hidden: the copy's
-/// origin can round to another tick, which would move such an event inside the copy.
-fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, c: &Clip, start: i64) {
+/// origin can round to another tick, which would move such an event inside the copy. Hidden and
+/// shown are judged where playback puts an event, after the track's real-time `delay`.
+fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, c: &Clip, start: i64, delay: i64) {
     let (sr, tempo) = (s.sample_rate, &s.tempo);
     let (from, to) = (tempo.samples_to_ticks(c.start, sr), tempo.samples_to_ticks(start, sr));
     let end = start.saturating_add(c.length);
-    let hidden = |tick: i64| tempo.tick_to_samples(from.saturating_add(tick), sr) >= c.end();
+    let hidden = |tick: i64| tempo.tick_to_samples(from.saturating_add(soundcraft_mix::delayed_tick(tick, delay)), sr) >= c.end();
     // The first tick at or past the copy's end, as playback places it.
     let mut first = tempo.samples_to_ticks(end, sr).saturating_sub(to);
     for _ in 0..4 {
@@ -310,7 +306,7 @@ fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, c: &Clip, 
     }
     let fix = |tick: &mut i64| {
         if hidden(*tick) {
-            *tick = (*tick).max(first);
+            *tick = (*tick).max(first.saturating_sub(delay));
         }
     };
     sequence.notes.iter_mut().for_each(|n| fix(&mut n.start));
@@ -562,6 +558,8 @@ struct Span {
     destination: Range,
     count: usize,
     shuffle: bool,
+    /// The target track's MIDI real-time delay, in ticks (set per track while placing).
+    delay: i64,
 }
 
 fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
@@ -584,7 +582,7 @@ fn check_target(s: &Session, track: &soundcraft_model::Track) -> Result<()> {
 
 /// Check and cost one clip of a target track: its copies, and how the destination edit touches it.
 fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget) -> Result<()> {
-    let Span { range, destination, count, shuffle } = span;
+    let Span { range, destination, count, shuffle, .. } = span;
     let end = c
         .start
         .checked_add(c.length)
@@ -698,7 +696,12 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
         let fresh = ids.take()?;
         let start = add(*at, piece.start - span.range.start)?;
         add(start, piece.len())?;
-        let copied = fragment(s, c, piece, start, fresh)?;
+        let mut copied = fragment(s, c, piece, start, fresh)?;
+        if piece == c.range()
+            && let ClipContent::Midi { sequence } = &mut copied.content
+        {
+            keep_hidden(s, sequence, c, start, span.delay);
+        }
         check_clip(s, &copied)?;
         clips.push(copied);
         plan.mappings.push((c.id, fresh));
@@ -743,7 +746,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     let (positions, musical) = boundaries(s, p, range, count)?;
     let final_end = positions.last().copied().ok_or_else(|| unsupported("no destination"))?;
     let destination = Range::new(range.end, final_end);
-    let span = Span { range, destination, count, shuffle: s.edit.edit_mode == EditMode::Shuffle };
+    let span = Span { range, destination, count, shuffle: s.edit.edit_mode == EditMode::Shuffle, delay: 0 };
     let follow = s.edit.automation_follows_edit;
     let mut targets = cmd::tracks_required(e, kind.id(), p)?;
     targets.sort();
@@ -815,6 +818,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         for c in track.clips() {
             place_existing(s, c, span, limit, &mut ids, &mut plan, &mut clips)?;
         }
+        let span = Span { delay: soundcraft_mix::rtp_delay(s, id), ..span };
         for c in track.clips() {
             copied_ids.extend(place_copies(s, c, span, &positions, &mut ids, &mut plan, &mut clips)?);
         }

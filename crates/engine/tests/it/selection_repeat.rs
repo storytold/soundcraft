@@ -966,6 +966,32 @@ fn a_hidden_midi_event_stays_hidden_in_a_copy_that_rounds_to_another_tick() {
     }
 }
 
+/// The track's real-time delay decides what is hidden, as in playback: with -1 tick the note at
+/// tick 4 plays inside the 98-sample clip and must still play inside the copy; with +1 the note at
+/// tick 3 plays past the end and must stay past the copy's end.
+#[test]
+fn hidden_midi_events_in_a_copy_follow_the_tracks_real_time_delay() {
+    for (delay, tick, audible) in [(-1.0, 4, true), (1.0, 3, false)] {
+        let (mut e, midi, _) = midi_fixture(48_000, 0, 98, &[tick]);
+        e.session_mut().edit.values.insert(format!("rtp.{}.delay", midi.0), delay);
+        let plays_inside = |e: &Engine, start: i64, tick: i64| {
+            let s = e.session();
+            let at = s
+                .tempo
+                .tick_to_samples(s.tempo.samples_to_ticks(start, s.sample_rate) + soundcraft_mix::delayed_tick(tick, delay as i64), s.sample_rate);
+            at < start + 98
+        };
+        assert_eq!(plays_inside(&e, 0, tick), audible, "the case under test, delay {delay}");
+        e.execute("edit.duplicate", &json!({"start": 0, "end": 110})).unwrap();
+        let notes = copy_notes(&e, midi, 110);
+        assert_eq!(notes.len(), 1, "delay {delay}");
+        assert_eq!(plays_inside(&e, 110, notes[0]), audible, "delay {delay}: the copy plays it as the original does");
+        if audible {
+            assert_eq!(notes[0], tick, "a note the original plays is not moved");
+        }
+    }
+}
+
 #[test]
 fn midi_events_inside_the_source_piece_stay_in_its_copy() {
     // At 44.1 kHz the source piece and its copy round to different tick widths; a note that plays
