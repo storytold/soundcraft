@@ -8,8 +8,9 @@ For the general rules see [`glossary.md`](glossary.md).
 consult another product's translation files, string tables or localized interface. Where a term is
 hard, argue it here, not with a source we are not allowed to read.
 
-**Review status.** AI-assisted wording; no native-speaking audio engineer has read it yet. Terms
-marked *open* are the first questions for that review.
+**Review status.** AI-assisted wording; no native-speaking audio engineer has read it yet. The
+two terms once marked *open* (grid, Show / Hide) were confirmed by a native speaker
+(Utakata, PR #1958) and are settled below.
 
 ## Terms
 
@@ -22,7 +23,7 @@ marked *open* are the first questions for that review.
 | Insert / Send | インサート / センド | katakana, as in everyday use |
 | Plugin | プラグイン | without a hyphen, one word |
 | Automation | オートメーション | |
-| Grid / Snap to Grid | 区切り / 区切りに吸着 | what the grid does: it divides time; *open* (グリッド is the common loanword) |
+| Grid / Snap to Grid | グリッド / グリッドに吸着 | the standard term in Japanese DAWs; confirmed by a native speaker |
 | Quantize | クオンタイズ | |
 | Nudge | 微調整 | a small move; `Fine` of a pitch control stays ファイン so the two differ |
 | Undo / Redo | 取り消す / やり直す | |
@@ -32,7 +33,7 @@ marked *open* are the first questions for that review.
 | Latch / Touch / Read / Write | ラッチ / タッチ / 読み取り / 書き込み | automation modes |
 | Pre-roll / Post-roll | プリロール / ポストロール | |
 | Meter | 拍子 (music) / メーター (level) | by context: `Meter denominator` is the time signature, `Meter Type` the level meter |
-| Show / Hide... | 表示 / 隠す... | *open*: 表示 / 非表示 reads more like a toggle pair |
+| Show / Hide... | 表示 / 非表示... | 表示 / 非表示 is the toggle pair; confirmed by a native speaker |
 | Playlist | プレイリスト | |
 | Marker / Memory Location | マーカー / メモリーロケーション | |
 

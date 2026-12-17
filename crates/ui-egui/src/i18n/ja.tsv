@@ -679,7 +679,7 @@
 	Frequency Shifter	周波数シフター
 	Function Tool Tips	機能のツールチップ
 	G major	ト長調
-	GRID	区切り
+	GRID	グリッド
 	GROUPS	グループ
 	Gain	ゲイン
 	Gain Reduction Meter Type	ゲインリダクションメーターのタイプ
@@ -701,9 +701,9 @@
 	Go to Previous Marker	前のマーカーへ移動
 	Grab bag	その他
 	Grabber	つかみツール
-	Grid	区切り
-	Grid Value	区切りの単位
-	Grid mode ({fkey}; again for Relative); Shift-click: Snap to Grid in the other modes	区切りモード（{fkey}、もう一度押すと相対）。Shift クリック: 他のモードで「区切りに吸着」
+	Grid	グリッド
+	Grid Value	グリッドの単位
+	Grid mode ({fkey}; again for Relative); Shift-click: Snap to Grid in the other modes	グリッドモード（{fkey}、もう一度押すと相対）。Shift クリック: 他のモードで「グリッドに吸着」
 	Group	グループ化
 	Group for {}	{} のグループ
 	Group...	グループ...
@@ -726,12 +726,12 @@
 	Hardware...	ハードウェア...
 	Harmonic	ハーモニック
 	Heal Separation	分割を修復
-	Hide	隠す
-	Hide All Floating Windows	すべてのフローティングウィンドウを隠す
-	Hide Others	ほかを隠す
-	Hide SoundCraft	SoundCraft を隠す
-	Hide Track	トラックを隠す
-	Hide automation	オートメーションを隠す
+	Hide	非表示
+	Hide All Floating Windows	すべてのフローティングウィンドウを非表示
+	Hide Others	ほかを表示しない
+	Hide SoundCraft	SoundCraft を非表示
+	Hide Track	トラックを非表示
+	Hide automation	オートメーションを非表示
 	High	高
 	High Freq	高域周波数
 	High Gain	高域ゲイン
@@ -1128,7 +1128,7 @@
 	Offline Processing	オフライン処理
 	On	オン
 	On Exiting Trim Mode	トリムモード終了時
-	On Grid	区切りで
+	On Grid	グリッドで
 	Online Recording Starts	オンライン録音の開始
 	Only During Playback	再生中のみ
 	Open	開く
@@ -1271,13 +1271,13 @@
 	Quad	クアッド
 	Quantize	クオンタイズ
 	Quantize strength	クオンタイズの強さ
-	Quantize to Grid	区切りにクオンタイズ
-	Quantize to the grid	区切りにクオンタイズ
+	Quantize to Grid	グリッドにクオンタイズ
+	Quantize to the grid	グリッドにクオンタイズ
 	Quantize...	クオンタイズ...
 	QuickPunch	クイックパンチ
 	Quit	終了
 	Quit SoundCraft	SoundCraft を終了
-	REL GRID	相対区切り
+	REL GRID	相対グリッド
 	RMS	RMS
 	Randomize Marker Color Upon Creation	作成時にマーカーの色をランダムにする
 	Range	レンジ
@@ -1507,7 +1507,7 @@
 	Sensitivity	感度
 	Separate	分割
 	Separate Clip Operates on All Related Takes	クリップの分割を関連するすべてのテイクに適用
-	Separate Grid Settings when Zoomed In	拡大表示時に別の区切り設定を使う
+	Separate Grid Settings when Zoomed In	拡大表示時に別のグリッド設定を使う
 	Separate clips at detected beats	検出したビートでクリップを分割
 	Session	セッション
 	Session Audio Health	セッションのオーディオ状態
@@ -1545,11 +1545,11 @@
 	Shift (seconds)	ずらす量（秒）
 	Shift...	ずらす...
 	Show	表示
-	Show / Hide...	表示 / 隠す...
+	Show / Hide...	表示 / 非表示...
 	Show Dashboard After Closing a Session	セッションを閉じた後にダッシュボードを表示
 	Show Dashboard Window at Startup	起動時にダッシュボードウィンドウを表示
 	Show Edit and Mix at once, e.g. one per monitor	編集とミックスを同時に表示（例: モニターごとに1つ）
-	Show Grid Lines	区切り線を表示
+	Show Grid Lines	グリッド線を表示
 	Show Insert Assignment Gain Reduction Meter	インサート割り当てのゲインリダクションメーターを表示
 	Show Marker Lane Colors in Timeline Rulers	タイムラインルーラーにマーカーレーンの色を表示
 	Show Marker Lane Colors in Tracks	トラックにマーカーレーンの色を表示
@@ -1558,7 +1558,7 @@
 	Show Target Playlist	対象プレイリストを表示
 	Show Target Playlists after Sending a Clip Selection	クリップの選択を送った後に対象プレイリストを表示
 	Show Track Gain Reduction Meter	トラックのゲインリダクションメーターを表示
-	Show grid lines	区切り線を表示
+	Show grid lines	グリッド線を表示
 	Show in the Mix window	ミックスウィンドウに表示
 	Show track names	トラック名を表示
 	Show volume automation	音量オートメーションを表示
@@ -1577,7 +1577,7 @@
 	Sketch...	スケッチ...
 	Slewing	スルーイング
 	Slip	自由移動
-	Slip mode ({fkey}); Shift-click adds Snap to Grid	スリップモード（{fkey}）。Shift クリックで「区切りに吸着」を追加
+	Slip mode ({fkey}); Shift-click adds Snap to Grid	スリップモード（{fkey}）。Shift クリックで「グリッドに吸着」を追加
 	Slow Down	速度を下げる
 	Small	小
 	Smart Tool	スマートツール
@@ -1585,7 +1585,7 @@
 	Smart Tool Fade Adjustment	スマートツールのフェード調整
 	Smooth and Thin Data after Pass	パスの後にデータを平滑化して間引く
 	Snap to	吸着先
-	Snap to Grid	区切りに吸着
+	Snap to Grid	グリッドに吸着
 	Snare Decay	スネアのディケイ
 	Snare Snappy	スネアのスナッピー
 	Snare Tune	スネアのチューン
@@ -1612,7 +1612,7 @@
 	Splice	Splice
 	Split into Mono	モノラルに分割
 	Spot	位置指定
-	Spot mode ({fkey}); Shift-click adds Snap to Grid	スポットモード（{fkey}）。Shift クリックで「区切りに吸着」を追加
+	Spot mode ({fkey}); Shift-click adds Snap to Grid	スポットモード（{fkey}）。Shift クリックで「グリッドに吸着」を追加
 	Spot to where it was recorded	録音された位置に配置
 	Spread	スプレッド
 	Standard VCA Logic for Group Attributes	グループ属性に標準の VCA ロジックを使う
@@ -2048,7 +2048,7 @@
 	{device} · {rate} Hz · {channels} ch	{device} · {rate} Hz · {channels} ch
 	{device} · {rate} Hz · {channels} ch · {buffer}	{device} · {rate} Hz · {channels} ch · {buffer}
 	{menu} — {command}	{menu} — {command}
-	{mode} mode ({fkey}); Shift-click adds Snap to Grid	{mode} モード（{fkey}）。Shift クリックで「区切りに吸着」を追加
+	{mode} mode ({fkey}); Shift-click adds Snap to Grid	{mode} モード（{fkey}）。Shift クリックで「グリッドに吸着」を追加
 	{name} (not connected)	{name}（未接続）
 	{name} loaded into the sampler	{name} をサンプラーに読み込みました
 	{name} on {track} put out invalid audio, so it is bypassed until playback stops or starts again.	{track} の {name} が不正なオーディオを出力したため、再生を止めるか再開するまでバイパスされます。
@@ -2125,8 +2125,8 @@
 	♩ = {bpm:.2}   {n}/{d}	♩ = {bpm:.2}   {n}/{d}
 	⬆	⬆
 	🔍 Find clips	🔍 クリップを検索
-@error	Clips/Markers is available only for Grid	「クリップ/マーカー」は区切りモードでのみ使えます
-@error	Grid mode always snaps	区切りモードでは常に区切りに吸着します
+@error	Clips/Markers is available only for Grid	「クリップ/マーカー」はグリッドモードでのみ使えます
+@error	Grid mode always snaps	グリッドモードでは常にグリッドに吸着します
 @error	MIDI file: more than {MAX_MIDI_METERS} meter changes	MIDIファイル: 拍子の変更が{MAX_MIDI_METERS}回を超えています
 @error	MIDI file: more than {n} tempo changes	MIDI ファイル: テンポ変更が {n} 個を超えています
 @error	MIDI file: more than {n} tracks	MIDI ファイル: トラックが {n} 本を超えています
@@ -2341,7 +2341,7 @@
 @error	the clip's audio is not loaded	クリップのオーディオが読み込まれていません
 @error	the clips can't land there: past the last track, or on a track that can't hold them	その位置には配置できません。最後のトラックを超えるか、クリップを置けないトラックです
 @error	the main output must have 2 to 16 channels (`{v1}` has {v2})	メイン出力のチャンネル数は2〜16にしてください（`{v1}` は{v2}チャンネルです）
-@error	the range contains more than 10,000 grid boundaries	範囲に 10,000 を超える区切りの境界が含まれています
+@error	the range contains more than 10,000 grid boundaries	範囲に 10,000 を超えるグリッド境界が含まれています
 @error	the sampler has no parameter `{k}`	サンプラーにパラメーター `{k}` はありません
 @error	the sampler is not available	サンプラーを利用できません
 @error	the scan was stopped	スキャンを停止しました
@@ -2373,7 +2373,7 @@
 @error	unknown format `{f}`	不明な形式 `{f}` です
 @error	unknown format `{name}`	不明な形式 `{name}` です
 @error	unknown frame rate	不明なフレームレートです
-@error	unknown grid value or format	区切りの値または形式が不明です
+@error	unknown grid value or format	グリッドの値または形式が不明です
 @error	unknown height	不明なトラックの高さです
 @error	unknown kind `{k}`	不明な種類 `{k}` です
 @error	unknown kind `{other}`	不明な種類 `{other}` です
