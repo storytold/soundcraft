@@ -219,6 +219,12 @@ pub fn scan_in_background() -> crate::ScanState {
     crate::ScanState::Scanning { done, total }
 }
 
+/// A scan is running or queued on the background thread. Cheap: copies no list.
+pub fn scan_running() -> bool {
+    let r = lock();
+    r.scanning || r.background
+}
+
 /// Clears the background-scan flag when the background scan ends, also if it unwinds.
 struct BackgroundDone;
 

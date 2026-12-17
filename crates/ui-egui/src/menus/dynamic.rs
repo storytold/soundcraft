@@ -143,19 +143,26 @@ pub(crate) struct MenuScans {
     vst3: bool,
 }
 
-/// Once per frame: forgets a scan once its list is cached, and keeps frames coming while one
-/// runs, so the host's menu sync sees the progress and then the list.
+/// Once per frame: forgets a scan once it stops running (its list cached, or none if it failed,
+/// so the scan entry comes back instead of a retry every refresh), and keeps frames coming while
+/// one runs, so the host's menu sync sees the progress and then the list. Asks the hosts only
+/// while a scan is followed, and copies no plugin list.
 pub(crate) fn follow_scans(app: &mut SoundApp, ctx: &egui::Context) {
     let scans = &mut app.menu_scans;
-    scans.clap &= soundcraft_clap_host::cached().is_none();
-    scans.vst3 &= soundcraft_vst3_host::cached().is_none();
+    if scans.clap && !soundcraft_clap_host::scan_running() {
+        scans.clap = false;
+    }
+    if scans.vst3 && !soundcraft_vst3_host::scan_running() {
+        scans.vst3 = false;
+    }
     if scans.clap || scans.vst3 {
         ctx.request_repaint_after(crate::mix_window::SCAN_REFRESH);
     }
 }
 
-/// The entry a format's submenu shows before its first scan: the scan's progress once one runs
-/// (asking for it then only reports, the scan is already started), otherwise the entry that starts it.
+/// The entry a format's submenu shows before its first scan: the scan's progress while one runs
+/// (asking for it then only reports, the scan is already started; `running` checks the host, so
+/// a scan that ended without a list is not started again here), otherwise the entry that starts it.
 fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>, label: &str, action: Action) -> Entry {
     match running.then(progress).flatten() {
         Some((done, total)) => Entry::disabled(&crate::mix_window::scanning_text(done, total)),
@@ -195,7 +202,7 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
     let clap = soundcraft_clap_host::cached()
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
     let clap_scan = before_scan(
-        app.menu_scans.clap,
+        app.menu_scans.clap && soundcraft_clap_host::scan_running(),
         || match soundcraft_clap_host::scan_in_background() {
             soundcraft_clap_host::ScanState::Scanning { done, total } => Some((done, total)),
             soundcraft_clap_host::ScanState::Ready(_) => None,
@@ -207,7 +214,7 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
     let vst3 = soundcraft_vst3_host::cached()
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
     let vst3_scan = before_scan(
-        app.menu_scans.vst3,
+        app.menu_scans.vst3 && soundcraft_vst3_host::scan_running(),
         || match soundcraft_vst3_host::scan_in_background() {
             soundcraft_vst3_host::ScanState::Scanning { done, total } => Some((done, total)),
             soundcraft_vst3_host::ScanState::Ready(_) => None,
@@ -437,5 +444,16 @@ mod tests {
         assert!(!offers_scan(&running), "a running scan is not offered again");
         assert!(matches!(&running, Entry::Item { label, enabled: false, action: None, .. } if label.contains('3') && label.contains("10")));
         assert!(offers_scan(&before_scan(true, || None, "Scan CLAP", Action::ScanClap)), "finished: the list replaces this entry");
+    }
+
+    /// A followed scan that is no longer running is forgotten even without a list (a scan that
+    /// unwound stores none), so the menu offers the scan again instead of restarting it on every
+    /// refresh.
+    #[test]
+    fn a_menu_scan_that_ended_without_a_list_is_no_longer_followed() {
+        let mut app = app();
+        app.menu_scans = MenuScans { clap: true, vst3: true };
+        follow_scans(&mut app, &egui::Context::default());
+        assert!(!app.menu_scans.clap && !app.menu_scans.vst3, "no scan runs here, so neither is followed");
     }
 }

@@ -132,6 +132,9 @@ mod api {
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
+    pub fn scan_running() -> bool {
+        registry::scan_running()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
@@ -167,6 +170,9 @@ mod api {
     }
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
+    }
+    pub fn scan_running() -> bool {
+        false
     }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
@@ -212,6 +218,13 @@ pub enum ScanState {
 /// background thread; without them it scans here, like [`scan`].
 pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
+}
+
+/// A scan is running, or started on the background thread and not finished. False again once
+/// the scan stored its list, and also when it ended without one, so a caller waiting for the
+/// list can stop waiting.
+pub fn scan_running() -> bool {
+    api::scan_running()
 }
 
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many
