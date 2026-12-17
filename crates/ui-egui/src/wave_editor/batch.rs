@@ -33,14 +33,21 @@ impl Editor {
         }
         if cfg!(target_arch = "wasm32") {
             ui.label(text("The browser chooses where to save each download."));
+        } else {
+            let label = ui.label(text("Existing output folder"));
+            ui.text_edit_singleline(&mut batch.dir).labelled_by(label.id);
         }
-        let label = ui.label(text("Existing output folder"));
-        ui.text_edit_singleline(&mut batch.dir).labelled_by(label.id);
         ui.add(egui::Slider::new(&mut batch.target, -36.0..=-8.0).text("LUFS"));
         ui.checkbox(&mut batch.rack, text("Process through effect rack"));
         if batch.pending.is_empty() {
             for (write, label) in [(false, "Check quality"), (true, "Export WAV batch")] {
-                if ui.add_enabled(!batch.ids.is_empty() && (!write || !batch.dir.trim().is_empty()), egui::Button::new(text(label))).clicked() {
+                if ui
+                    .add_enabled(
+                        !batch.ids.is_empty() && (!write || cfg!(target_arch = "wasm32") || !batch.dir.trim().is_empty()),
+                        egui::Button::new(text(label)),
+                    )
+                    .clicked()
+                {
                     batch.rows.clear();
                     batch.revision = app.engine.revision;
                     for &id in &batch.ids {
@@ -85,7 +92,7 @@ impl Editor {
                             r["true_peak_db"].as_f64().unwrap_or_default(),
                             crate::localized_format!("Clipped samples: {}", r["input_clipped"]),
                             if r["download_requested"] == true {
-                                text("Download requested").to_owned()
+                                format!("  |  {}", text("Download requested"))
                             } else {
                                 r["path"].as_str().map_or(String::new(), |x| format!("  |  {x}"))
                             }

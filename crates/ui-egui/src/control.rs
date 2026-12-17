@@ -38,6 +38,7 @@ pub struct ControlRequest {
     /// An agent's request through the shared agent link (`crate::agents`): what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
+    wave_request: Option<(Option<u64>, Arc<std::sync::atomic::AtomicBool>)>,
 }
 
 /// What an agent's requests may do in the open window: the files they, and the input they queue
@@ -55,15 +56,34 @@ pub const AGENT_FOLDERS_METHOD: &str = "agent.folders";
 /// The UI commands an agent's request may not run: the agent settings choose the agent folders.
 const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings"];
 
+fn revision_key() -> egui::Id {
+    egui::Id::unique("soundcraft.control.document_revision")
+}
+fn publish_revision(app: &SoundApp, ctx: &egui::Context) {
+    ctx.data_mut(|d| d.insert_temp(revision_key(), app.engine.revision));
+}
+
 impl ControlRequest {
+    /// Bind personal-channel waveform work to the last observed document revision.
+    /// The UI and a queued timeout compete for one admission, never both.
+    pub fn bind_waveform(&mut self, ctx: &egui::Context) -> Option<Arc<std::sync::atomic::AtomicBool>> {
+        let command = self.params.get("command").or_else(|| self.params.get("id")).and_then(Value::as_str)?;
+        if !matches!(self.method.as_str(), "engine.execute" | "command") || !command.starts_with("clip.wave") && !command.starts_with("file.wave") {
+            return None;
+        }
+        let pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        self.wave_request = Some((ctx.data(|d| d.get_temp::<u64>(revision_key())), pending.clone()));
+        Some(pending)
+    }
+
     pub fn new(method: impl Into<String>, params: Value) -> (Self, Receiver<Value>) {
         let (tx, rx) = channel();
-        (ControlRequest { method: method.into(), params, reply: tx, agent: None }, rx)
+        (ControlRequest { method: method.into(), params, reply: tx, agent: None, wave_request: None }, rx)
     }
 
     /// An agent's request answered on `reply`, which may do what `scope` allows.
     pub fn for_agent(method: String, params: Value, reply: Sender<Value>, scope: Arc<AgentScope>) -> Self {
-        ControlRequest { method, params, reply, agent: Some(scope) }
+        ControlRequest { method, params, reply, agent: Some(scope), wave_request: None }
     }
 }
 
@@ -461,6 +481,9 @@ pub fn drain(app: &mut SoundApp, ctx: &egui::Context) {
     if let Some(agents) = app.agents.as_mut() {
         agents.sync(&WindowHost::of(ctx));
     }
+    if app.control_rx.is_some() {
+        publish_revision(app, ctx);
+    }
     let rx = app.control_rx.take();
     let mut n = 0;
     loop {
@@ -501,12 +524,19 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 /// Run one request and send its reply, unless it replies later. An agent's request runs inside its
 /// agent folders, and input it queues keeps them until a UI pass has applied it.
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
+    if let Some((revision, pending)) = &req.wave_request
+        && (!pending.swap(false, std::sync::atomic::Ordering::AcqRel) || *revision != Some(app.engine.revision))
+    {
+        let _ = req.reply.send(err("Waveform request expired or the document changed. Inspect it again."));
+        return;
+    }
     let roots = req.agent.as_ref().map(|scope| scope.roots.clone());
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
     // one level up, and a dead control channel afterwards would be a second failure.
     app.remote_request = true;
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
     app.remote_request = false;
+    publish_revision(app, ctx);
     if roots.is_some() && gesture_pending(app) {
         app.agent_input_roots = roots;
     }
@@ -583,6 +613,11 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            let uses_worker = matches!(id, "clip.wave_process" | "clip.wave_analyze")
+                || (id == "clip.wave_stems" && matches!(params["backend"].as_str(), Some("demucs" | "extended")));
+            if uses_worker && (req.agent.is_some() || std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1")) {
+                return Some(err("Start audio processors in the local editor or explicitly enable personal control workers"));
+            }
             match app.run(id, params) {
                 Ok(v) => ok(v),
                 Err(e) => err(e),

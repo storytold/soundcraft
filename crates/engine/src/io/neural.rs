@@ -43,6 +43,24 @@ fn receive(input: &[Vec<f32>], mut source: impl Read) -> io::Result<Parts> {
     Ok(parts)
 }
 
+// A complete response does not imply process exit. Keep the watchdog pipe
+// alive while polling, with the original cancellation token and deadline.
+fn finish_worker(child: &mut std::process::Child, started: std::time::Instant, cancel: impl Fn() -> bool) -> Result<bool> {
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => return Ok(status.success()),
+            Ok(None) if !cancel() && started.elapsed() < Duration::from_secs(3600) => {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(fail("Processor cancelled or failed to exit"));
+            }
+        }
+    }
+}
+
 fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
     let unavailable = || fail("Install the local Hybrid Demucs environment first (docs/neural-stems.md)");
     let root = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" })
@@ -104,7 +122,7 @@ fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
         if result.is_err() {
             let _ = child.kill();
         }
-        if !child.wait().is_ok_and(|s| s.success()) {
+        if !finish_worker(&mut child, now, cancel)? {
             return Err(failure());
         }
         result.map_err(|_| failure())
@@ -145,6 +163,24 @@ pub(crate) fn separate(data: &AudioBuffer, cancel: impl Fn() -> bool) -> Result<
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waveform_worker_is_reaped_on_cancel_during_exit() {
+        const CHILD: &str = "SOUNDCRAFT_TEST_WAIT_FOR_EXIT";
+        if std::env::var_os(CHILD).is_some() {
+            std::thread::sleep(Duration::from_secs(20));
+            return;
+        }
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(["waveform_worker_is_reaped_on_cancel_during_exit", "--test-threads=1"])
+            .env(CHILD, "1")
+            .stdout(Stdio::null())
+            .spawn()
+            .unwrap();
+        let start = std::time::Instant::now();
+        assert!(finish_worker(&mut child, start, || true).is_err());
+        assert!(child.try_wait().unwrap().is_some());
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
     #[test]
     fn waveform_neural_protocol_checks_shape_order_and_finiteness() {
         let x = vec![vec![0.25], vec![-0.5]];
