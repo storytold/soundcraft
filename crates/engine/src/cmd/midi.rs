@@ -28,7 +28,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Change Note Velocity",
             [],
             None,
-            "{clip, indices: [n], set?: 1-127 | add?: n | values?: [1-127 per index]}",
+            "{clip, indices: [n], set?: 1-127 | add?: n | values?: [1-127 per index]} (exactly one of set, add and values)",
             always,
             notes_velocity
         ),
@@ -160,37 +160,56 @@ fn notes_move(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"moved": idx.len(), "indices": indices}))
 }
 
-/// Set or shift the velocity of the notes at `indices` only: one `set` value, an `add` offset, or
-/// `values`, one velocity per index. Each result is clamped to 1–127. Returns `indices`, where
-/// each edited note sits after the re-sort, in the order the request named them, and `moved`,
+/// Set or shift the velocity of the notes at `indices` only: exactly one of a `set` value, an
+/// `add` offset, or `values`, one velocity per index. Each result is clamped to 1–127. A missing,
+/// malformed, repeated or out-of-range index, a value that is not a whole number, or more than
+/// one of `set`, `add` and `values` is refused and changes nothing. Returns `indices`, where each
+/// edited note sits after the re-sort, in the order the request named them, and `moved`,
 /// `[old, new]` for every note (edited or not) whose index changed.
 fn notes_velocity(e: &mut Engine, p: &Value) -> Result<Value> {
-    let id = clip_id(p, "midi.notes_velocity")?;
-    let idx = indices(p);
-    let set = p.get("set").and_then(Value::as_i64);
-    let add = p.get("add").and_then(Value::as_i64);
+    const CMD: &str = "midi.notes_velocity";
+    let id = clip_id(p, CMD)?;
+    let idx: Vec<usize> = p
+        .get("indices")
+        .and_then(Value::as_array)
+        .and_then(|a| a.iter().map(|x| x.as_u64().and_then(|x| usize::try_from(x).ok())).collect::<Option<Vec<usize>>>())
+        .ok_or_else(|| bad(CMD, "`indices` must be a list of note indices"))?;
+    let whole = |key: &str| -> Result<Option<i64>> {
+        match p.get(key) {
+            None | Some(Value::Null) => Ok(None),
+            Some(v) => v.as_i64().map(Some).ok_or_else(|| bad(CMD, format!("`{key}` must be a whole number"))),
+        }
+    };
+    let set = whole("set")?;
+    let add = whole("add")?;
     let values: Option<Vec<i64>> = match p.get("values") {
         None | Some(Value::Null) => None,
         Some(v) => Some(
             v.as_array()
                 .and_then(|a| a.iter().map(Value::as_i64).collect::<Option<Vec<i64>>>())
-                .ok_or_else(|| bad("midi.notes_velocity", "`values` must be a list of numbers"))?,
+                .ok_or_else(|| bad(CMD, "`values` must be a list of whole numbers"))?,
         ),
     };
-    if set.is_none() && add.is_none() && values.is_none() {
-        return Err(bad("midi.notes_velocity", "`set`, `add` or `values` required"));
+    match [set.is_some(), add.is_some(), values.is_some()].iter().filter(|x| **x).count() {
+        0 => return Err(bad(CMD, "`set`, `add` or `values` required")),
+        1 => {}
+        _ => return Err(bad(CMD, "give only one of `set`, `add` and `values`")),
     }
     if values.as_ref().is_some_and(|v| v.len() != idx.len()) {
-        return Err(bad("midi.notes_velocity", "`values` needs one entry per index"));
+        return Err(bad(CMD, "`values` needs one entry per index"));
     }
-    let seq = seq_mut(e, id, "midi.notes_velocity")?;
+    let seq = seq_mut(e, id, CMD)?;
     let mut seen = vec![false; seq.notes.len()];
+    for &i in &idx {
+        match seen.get_mut(i) {
+            None => return Err(bad(CMD, "index out of range")),
+            Some(s) if *s => return Err(bad(CMD, "an index is named twice")),
+            Some(s) => *s = true,
+        }
+    }
     let mut edited = Vec::with_capacity(idx.len());
     for (k, &i) in idx.iter().enumerate() {
         let Some(n) = seq.notes.get_mut(i) else { continue };
-        if std::mem::replace(&mut seen[i], true) {
-            continue;
-        }
         let v = match (&values, set) {
             (Some(vals), _) => vals.get(k).copied().unwrap_or(1),
             (None, Some(v)) => v,
@@ -264,7 +283,9 @@ mod tests {
         assert!(v[0] > v[1] && v[2] > v[3], "the named notes rose: {v:?}");
         assert_eq!((v[1], v[3]), (100, 100), "the others, including the last note, kept theirs: {v:?}");
         e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [1], "set": 300})).unwrap();
-        assert!(vels(&mut e)[1] <= 127, "set is clamped");
+        assert_eq!(vels(&mut e)[1], 127, "set is clamped to the top of the range, not wrapped");
+        e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [1], "set": -5})).unwrap();
+        assert_eq!(vels(&mut e)[1], 1, "and to the bottom");
         assert!(e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [1]})).is_err());
         e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [3, 0], "values": [40, 50]})).unwrap();
         let v = vels(&mut e);
@@ -275,6 +296,40 @@ mod tests {
             assert!(e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [0, 1], "values": bad})).is_err(), "{bad} is refused");
         }
         assert_eq!(vels(&mut e), before, "a refused call changes nothing");
+    }
+
+    #[test]
+    fn notes_velocity_refuses_bad_indices_and_conflicting_or_malformed_changes() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, Some("Keys"));
+        let clip = e.execute("midi.new_clip", &json!({"track": t.0})).unwrap()["clip"].as_u64().unwrap();
+        for s in [0, 480] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": s, "velocity": 100})).unwrap();
+        }
+        let vels = |e: &mut Engine| -> Vec<i64> {
+            let n = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+            n["notes"].as_array().unwrap().iter().map(|x| x["velocity"].as_i64().unwrap()).collect()
+        };
+        let before = vels(&mut e);
+        for p in [
+            json!({"clip": clip, "add": 10}),
+            json!({"clip": clip, "indices": 0, "add": 10}),
+            json!({"clip": clip, "indices": [-1, 1], "values": [40]}),
+            json!({"clip": clip, "indices": [-1, 1], "values": [40, 50]}),
+            json!({"clip": clip, "indices": [0.5], "add": 10}),
+            json!({"clip": clip, "indices": [0, 0], "values": [40, 50]}),
+            json!({"clip": clip, "indices": [0, 7], "add": 10}),
+            json!({"clip": clip, "indices": [0], "set": "90", "add": 10}),
+            json!({"clip": clip, "indices": [0], "set": 90.5}),
+            json!({"clip": clip, "indices": [0], "add": "10"}),
+            json!({"clip": clip, "indices": [0], "set": 90, "add": 10}),
+            json!({"clip": clip, "indices": [0], "set": 90, "values": [40]}),
+        ] {
+            assert!(e.execute("midi.notes_velocity", &p).is_err(), "{p} is refused");
+        }
+        assert_eq!(vels(&mut e), before, "a refused call changes nothing");
+        let r = e.execute("midi.notes_velocity", &json!({"clip": clip, "indices": [], "add": 10})).unwrap();
+        assert_eq!(r["changed"], 0, "an empty selection is a valid request that changes nothing");
     }
 
     #[test]

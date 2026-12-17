@@ -22,9 +22,11 @@ pub struct MidiEditorState {
     pub band: Option<egui::Pos2>,
     /// The velocity-lane drag in progress.
     pub vel_drag: Option<VelocityDrag>,
-    /// Shift was held when the button went down on the velocity lane. A drag only starts once
-    /// the pointer has moved, so it reads this rather than the keys held by then.
-    pub vel_press_add: bool,
+    /// Where the button last went down on the velocity lane, and whether Shift was held then.
+    /// A drag only starts once the pointer has moved, and egui forgets the press point on the
+    /// frame the button comes up, so the gesture reads these rather than the pointer and keys
+    /// by then. Kept from the press frame, so a press and release in one frame has them too.
+    pub vel_press: Option<(egui::Pos2, bool)>,
 }
 
 /// A velocity-lane drag: the selected notes it changes and their velocities when it began. The
@@ -407,9 +409,9 @@ fn grid_ticks_of(app: &SoundApp) -> i64 {
     }
 }
 
-/// The header toolbar: whole-clip MIDI operations.
+/// The header toolbar: Legato and Quantize act on the whole clip, the velocity steps on the
+/// selected notes only.
 fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, header: Rect, cid: ClipId, grid_ticks: i64) {
-    // Header toolbar: whole-clip MIDI operations.
     let bar = Rect::from_min_max(pos2(header.max.x - 330.0, header.min.y + 1.0), pos2(header.max.x - 6.0, header.max.y - 1.0));
     let mut tb = ui.new_child(egui::UiBuilder::new().max_rect(bar).layout(egui::Layout::right_to_left(egui::Align::Center)));
     tb.spacing_mut().item_spacing.x = 4.0;
@@ -731,8 +733,10 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
         ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
         ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
-    if ui.input(|i| i.pointer.primary_pressed() && i.pointer.press_origin().is_some_and(|p| vel.contains(p))) {
-        app.midi.vel_press_add = ui.input(|i| i.modifiers.shift);
+    if ui.input(|i| i.pointer.primary_pressed()) {
+        // A press released in the same frame has no press origin left: it went down where it came up.
+        app.midi.vel_press =
+            ui.input(|i| i.pointer.press_origin().or_else(|| i.pointer.interact_pos()).filter(|p| vel.contains(*p)).map(|p| (p, i.modifiers.shift)));
     }
     let held = vresp.dragged();
     let released = vresp.drag_stopped() || vresp.clicked();
@@ -741,8 +745,7 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
         return;
     }
     let Some(at) = vresp.interact_pointer_pos() else { return };
-    let press = ui.input(|i| i.pointer.press_origin()).unwrap_or(at);
-    let add = app.midi.vel_press_add;
+    let (press, add) = app.midi.vel_press.unwrap_or((at, false));
     let ptr = LanePointer { held, released, press, at, add };
     velocity_lane_input(app, cid, |t| g.x_of(t), vel, ptr);
 }

@@ -224,6 +224,14 @@ fn history_keeps_an_unchanged_note_and_drops_a_changed_note_without_reordering()
 
 #[test]
 fn a_clip_switch_in_the_velocity_click_frame_edits_neither_clip() {
+    for (label, stepped) in [("Vel +10", 110), ("Vel −10", 90)] {
+        a_clip_switch_in_the_click_frame_of(label, stepped);
+    }
+}
+
+/// The velocity button `label` steps the selected note to `stepped`; a click on it that lands
+/// after the editor switched clips edits neither clip.
+fn a_clip_switch_in_the_click_frame_of(label: &str, stepped: u8) {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.ui.show_midi_editor = true;
     let mut clips = Vec::new();
@@ -251,17 +259,21 @@ fn a_clip_switch_in_the_velocity_click_frame_edits_neither_clip() {
     h.run_steps(6);
     h.state_mut().midi.selected = vec![0];
     h.step();
-    // A plain click raises A's selected note, so the click below does reach the button.
-    h.get_by_label("Vel +10").click();
+    // A plain click steps A's selected note, so the click below does reach the button.
+    h.get_by_label(label).click();
     h.step();
-    assert_eq!(notes(h.state(), a)[0].velocity, 110);
+    assert_eq!(notes(h.state(), a)[0].velocity, stepped, "{label}");
     let before = [notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity];
     // The control channel retargets the editor after the click arrives and before the frame that handles it.
-    h.get_by_label("Vel +10").click();
+    h.get_by_label(label).click();
     h.state_mut().run("edit.select", json!({"clips": [b.0]})).unwrap();
     h.step();
-    assert_eq!([notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity], before, "a click that lands after the switch edits neither clip");
-    assert!(h.state().midi.selected.is_empty(), "the old clip's selection does not carry over");
+    assert_eq!(
+        [notes(h.state(), a)[0].velocity, notes(h.state(), b)[0].velocity],
+        before,
+        "{label}: a click that lands after the switch edits neither clip"
+    );
+    assert!(h.state().midi.selected.is_empty(), "{label}: the old clip's selection does not carry over");
 }
 
 #[test]
@@ -302,4 +314,44 @@ fn shift_at_the_velocity_press_adds_the_stem_even_if_released_before_the_drag() 
     assert_eq!(selected_notes(h.state(), clip), [(58, 0), (62, 300)], "the pressed stem joined the selection");
     h.event(button(press - vec2(0.0, 20.0), false));
     h.step();
+}
+
+#[test]
+fn a_velocity_click_picks_the_stem_and_reads_shift_where_the_button_went_down() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let stem = |start: f32| rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0) + 1.0;
+    let y = rect.bottom() - 20.0;
+    // A click that drifts off the stem before the button comes up (still a click, not a drag)
+    // picks the stem it went down on, not what lies where it came up.
+    let press = pos2(stem(300.0) - 5.0, y);
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    h.step();
+    let release = press - vec2(5.0, 0.0);
+    h.event(Event::PointerMoved(release));
+    h.step();
+    h.event(button(release, false));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)], "the pressed stem is picked");
+    // A Shift-click adds the next stem...
+    let shift = Modifiers::SHIFT;
+    let at = pos2(stem(0.0), y);
+    h.event(Event::ModifiersChanged(shift));
+    h.event(Event::PointerMoved(at));
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: shift });
+    h.step();
+    h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: shift });
+    h.event(Event::ModifiersChanged(Modifiers::NONE));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(58, 0), (62, 300)], "Shift adds the stem");
+    // ...and a plain click pressed and released within one frame does not inherit that Shift.
+    let at = pos2(stem(500.0), y);
+    h.event(Event::PointerMoved(at));
+    h.event(button(at, true));
+    h.event(button(at, false));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "a plain click makes the stem the only one selected");
 }
