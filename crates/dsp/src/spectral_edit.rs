@@ -253,7 +253,17 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
         return Err("Draw a wider spectral selection");
     }
     let n = range.len();
+    let bounds = if let Shape::Brush { points, samples, .. } = shape {
+        let (lo, hi) = points.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.0)));
+        Some(lo.saturating_sub(*samples)..=hi.saturating_add(*samples))
+    } else {
+        None
+    };
+    let start = range.start;
     for (i, (sample, d)) in input[range].iter_mut().zip(diff).enumerate() {
+        if bounds.as_ref().is_some_and(|b| !b.contains(&(start + i).saturating_sub(0))) {
+            continue;
+        }
         *sample += d * ((i + 1).min(n - i) as f32 / ramp as f32).min(1.0);
     }
     Ok(())
@@ -294,6 +304,8 @@ mod tests {
         let shape = Shape::Brush { points: vec![(at, 0.)], samples: 12, hz: 120. };
         process(&mut x, SIZE..SIZE * 4, 48000, &shape, Change::Gain(0.)).unwrap();
         assert!(x[at] < 0.15);
+        assert_eq!(x[at - 13], 0.2);
+        assert_eq!(x[at + 13], 0.2);
     }
     #[test]
     fn brush_rebuilds_a_missing_partial_and_removes_a_burst() {

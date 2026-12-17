@@ -309,6 +309,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     }
     let n: usize = cb.tracks.iter().map(Vec::len).sum();
     e.clipboard = cb;
+    super::waveform::collect_private(e);
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
@@ -376,6 +377,7 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
     e.clipboard = cb;
+    super::waveform::collect_private(e);
     Ok(json!({"pasted": pasted}))
 }
 
@@ -474,6 +476,7 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
         n += 1;
     }
     e.clipboard = cb;
+    super::waveform::collect_private(e);
     Ok(json!({"repeats": n}))
 }
 

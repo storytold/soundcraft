@@ -160,6 +160,40 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"clip":id.0,"source":source.0,"frames":b-a}))
 }
 
+// History swaps the document but leaves the timeline clipboard in place.
+pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
+    let ids: std::collections::BTreeSet<_> = e
+        .clipboard
+        .tracks
+        .iter()
+        .flatten()
+        .filter_map(|c| match c.content {
+            ClipContent::Audio { source, .. } => Some(source),
+            _ => None,
+        })
+        .collect();
+    for id in ids {
+        let k = format!("wave_private.{}", id.0);
+        if !from.edit.values.contains_key(&k) || e.session().source(id).is_some() {
+            continue;
+        }
+        if let (Some(src), Some(audio)) = (from.source(id), from.pool.get(id)) {
+            let s = e.session_mut();
+            s.next_id = s.next_id.max(id.0.saturating_add(1));
+            s.sources.push(src.clone());
+            s.pool.insert(id, std::sync::Arc::clone(audio));
+            s.edit.values.insert(k, 1.);
+        }
+    }
+}
+pub(crate) fn collect_private(e: &mut Engine) {
+    let ids: Vec<_> =
+        e.session().edit.values.keys().filter_map(|k| k.strip_prefix("wave_private.")?.parse().ok().map(soundcraft_model::SourceId)).collect();
+    for id in ids {
+        retire_private(e, Some(id));
+    }
+}
+
 fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
     let s = e.session();
     if let Some(old) = old {
@@ -197,6 +231,27 @@ mod tests {
         crate::edit::place_clip(&mut s, t, Clip::audio(a, "first", source, 1, 100, 4));
         crate::edit::place_clip(&mut s, t, Clip::audio(b, "other", source, 1, 200, 4));
         (Engine::new(s), a, b)
+    }
+    #[test]
+    fn waveform_clipboard_survives_history_swaps() {
+        let (mut e, id, _) = fixture();
+        let p = json!({"clip":id.0,"start":1,"end":3,"operation":"reverse"});
+        e.execute(EDIT, &p).unwrap();
+        e.execute(EDIT, &p).unwrap();
+        assert!(e.undo());
+        let c = e.session().find_clip(id).unwrap().1.clone();
+        let source = match c.content {
+            ClipContent::Audio { source, .. } => Some(source),
+            _ => None,
+        }
+        .unwrap();
+        e.clipboard.tracks = vec![vec![c]];
+        assert!(e.redo());
+        assert!(e.session().source(source).is_some());
+        assert!(e.session().pool.get(source).is_some());
+        e.clipboard.tracks.clear();
+        collect_private(&mut e);
+        assert!(e.session().pool.get(source).is_none());
     }
     #[test]
     fn waveform_private_sources_and_warp_keys_follow_commit() {

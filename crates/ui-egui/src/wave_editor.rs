@@ -100,6 +100,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| ed.draw(ui, app));
     if visible {
         if before.2 != ed.message && !ed.message.is_empty() {
+            app.ui.status.clone_from(&ed.message);
             app.ui.announcement = ed.message.clone();
             app.ui.announcements += 1;
         } else if before.0 != ed.selection || before.1 != ed.band {
@@ -107,6 +108,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if let Some((lo, hi)) = ed.band {
                 msg.push_str(&format!(", {lo:.0} - {hi:.0} Hz"));
             }
+            app.ui.status.clone_from(&msg);
             app.ui.announcement = msg;
             app.ui.announcements += 1;
         }
@@ -419,6 +421,7 @@ impl Editor {
         let (rect, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
         if res.drag_started() || res.clicked() {
             res.request_focus();
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("wave_canvas_focus"), res.id));
         }
         res.widget_info(|| {
             egui::WidgetInfo::labeled(
