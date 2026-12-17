@@ -3,7 +3,11 @@ use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, edit_window, widgets};
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
-    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
+    frame_with_modifiers(ctx, app, events, Default::default());
+}
+
+fn frame_with_modifiers(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>, modifiers: egui::Modifiers) {
+    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, modifiers, ..Default::default() };
     ctx.run_ui(raw, |ui| {
         app.logic(ui.ctx());
         app.ui(ui);
@@ -11,7 +15,6 @@ fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
     .textures_delta
     .clear();
 }
-
 fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
 }
@@ -85,4 +88,74 @@ fn the_clip_gain_icon_drags_with_the_pointer_in_one_undo_step() {
 
     app.engine.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(gain(&app), 0.0);
+}
+
+fn alt_click(ctx: &egui::Context, app: &mut SoundApp, at: Pos2) {
+    let modifiers = egui::Modifiers { alt: true, ..Default::default() };
+    frame_with_modifiers(ctx, app, vec![Event::PointerMoved(at)], modifiers);
+    for pressed in [true, false] {
+        let event = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers };
+        frame_with_modifiers(ctx, app, vec![event], modifiers);
+    }
+}
+
+#[test]
+fn alt_click_resets_only_the_icon_clip_in_one_undo_step() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.engine.execute("view.clip_gain_info", &json!({"value": true})).unwrap();
+    let s = app.engine.session();
+    let kick = s.track_by_name("Kick").unwrap().clone();
+    let clip = kick.clips()[0].clone();
+    let other = s.track_by_name("Snare").unwrap().clips()[0].id;
+    let neighbor = kick.clips()[1].id;
+    app.engine.execute("clip.gain", &json!({"clips": [clip.id.0], "db": -6.0})).unwrap();
+    app.engine.execute("clip.gain", &json!({"clips": [other.0], "db": -12.0})).unwrap();
+    app.engine.execute("clip.gain", &json!({"clips": [neighbor.0], "db": -3.0})).unwrap();
+    app.engine.execute("clip.gain_point", &json!({"clip": clip.id.0, "at": clip.start + 5000, "db": -9.0})).unwrap();
+    app.engine.execute("edit.select", &json!({"clips": [other.0]})).unwrap();
+
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    frame(&ctx, &mut app, vec![]);
+    frame(&ctx, &mut app, vec![]);
+    let [x0, y0, x1, y1] = app.edit_layout.timeline;
+    let tl = Rect::from_min_max(pos2(x0, y0), pos2(x1, y1));
+    let row = app.edit_layout.rows.iter().find(|(id, _)| *id == kick.id.0).unwrap().1;
+    let lane = Rect::from_min_max(pos2(tl.min.x, row[1]), pos2(tl.max.x, row[1] + kick.height.points()));
+    let s = app.engine.session();
+    let live = s.find_clip(clip.id).unwrap().1;
+    let at = edit_window::clip_gain_icon(s, tl, lane, live).unwrap().center();
+    let env = live.gain_env.clone();
+    let edit = s.edit.clone();
+    alt_click(&ctx, &mut app, at);
+    let s = app.engine.session();
+    assert_eq!(s.find_clip(clip.id).unwrap().1.gain_db, 0.0);
+    assert_eq!(s.find_clip(clip.id).unwrap().1.gain_env, env);
+    assert_eq!(s.find_clip(other).unwrap().1.gain_db, -12.0);
+    assert_eq!(s.find_clip(neighbor).unwrap().1.gain_db, -3.0);
+    assert_eq!(s.edit.selected_clips, edit.selected_clips);
+    assert_eq!(s.edit.selected_tracks, edit.selected_tracks);
+    assert_eq!(s.edit.selection, edit.selection);
+
+    // An already-unity icon does not add an undo entry.
+    alt_click(&ctx, &mut app, at);
+    app.engine.execute("edit.undo", &json!({})).unwrap();
+    let s = app.engine.session();
+    assert_eq!(s.find_clip(clip.id).unwrap().1.gain_db, -6.0);
+    assert_eq!(s.find_clip(clip.id).unwrap().1.gain_env, env);
+    assert_eq!(s.find_clip(other).unwrap().1.gain_db, -12.0);
+    assert_eq!(s.find_clip(neighbor).unwrap().1.gain_db, -3.0);
+
+    // An Alt-drag still opens the temporary fader and follows the pointer.
+    let modifiers = egui::Modifiers { alt: true, ..Default::default() };
+    let event = Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers };
+    frame_with_modifiers(&ctx, &mut app, vec![event], modifiers);
+    for dy in [3.0, 6.0, 20.0] {
+        frame_with_modifiers(&ctx, &mut app, vec![Event::PointerMoved(at - vec2(0.0, dy))], modifiers);
+    }
+    assert!(app.engine.session().find_clip(clip.id).unwrap().1.gain_db > -6.0);
+    let event = Event::PointerButton { pos: at - vec2(0.0, 20.0), button: PointerButton::Primary, pressed: false, modifiers };
+    frame_with_modifiers(&ctx, &mut app, vec![event], modifiers);
+    app.engine.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(app.engine.session().find_clip(clip.id).unwrap().1.gain_db, -6.0);
 }

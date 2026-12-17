@@ -513,6 +513,15 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         None => start_gesture(app, ui, &cx, &resp, gain_drag),
     }
     drag_clip_gain(app, ui, &cx, &resp);
+    // Alt-click resets only the on-clip gain control. Keep the click away from the
+    // active tool and the gain line, and leave selection and envelope points alone.
+    let reset = if resp.clicked() && mods.alt && !mods.shift && !mods.ctrl && !mods.command { gain_icon_at(p) } else { None };
+    if let Some(c) = reset {
+        if c.gain_db != 0.0 {
+            let _ = app.run("clip.gain", json!({"clips": [c.id.0], "db": 0.0}));
+        }
+        return;
+    }
     // A click the gain line uses (adding or deleting a breakpoint) does nothing else.
     if !(resp.clicked() && !gain_blocked && curve_handle.is_none() && gain_line::click(app, &gain_lane, cx.gain, p, mods)) {
         lane_click(app, ui, &cx, &resp);
