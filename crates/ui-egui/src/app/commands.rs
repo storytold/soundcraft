@@ -25,7 +25,10 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
-        let before_history = (matches!(id, "edit.undo" | "edit.redo") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
+        // Undo, redo and a fret write (from the panel or the control channel) can move the edited
+        // clip's notes under the piano roll's selection.
+        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write");
+        let before_history = (notes_move && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 if let Some((target, before)) = pre_fader_before {
@@ -52,7 +55,7 @@ impl SoundApp {
                     self.document_replaced();
                 }
                 if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true)
+                    && (v["undone"] == true || v["redone"] == true || id == "midi.fret_write")
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
