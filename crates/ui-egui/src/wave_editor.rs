@@ -85,6 +85,8 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     };
     let mut editor = Editor::new(app, id)?;
     if let Some(old) = app.wave_editor.as_mut() {
+        editor.studio.rack = std::mem::take(&mut old.studio.rack);
+        editor.studio.voice = std::mem::take(&mut old.studio.voice);
         editor.studio.batch = std::mem::take(&mut old.studio.batch);
     }
     let n = editor.view.end;
@@ -109,9 +111,10 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(mut ed) = app.wave_editor.take() else { return };
     let Some(current) = key(app, ed.clip) else {
-        let batch = std::mem::take(&mut ed.studio.batch);
-        ed.studio = Default::default();
-        ed.studio.batch = batch;
+        let old = std::mem::take(&mut ed.studio);
+        ed.studio.rack = old.rack;
+        ed.studio.voice = old.voice;
+        ed.studio.batch = old.batch;
         if ed.studio.batch.invalidated(ctx, app) {
             app.wave_editor = Some(ed);
         }
