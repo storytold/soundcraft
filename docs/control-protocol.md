@@ -209,3 +209,16 @@ default Edit and Mix layouts and keep every other setting.
 ### Waveform coordinates
 
 Use an optional zero-based page (8,388,608 frames each). Start and exclusive end are page-relative frame offsets. The limit applies per page. For example, clip frames 9,000,000 to 9,001,000 use page 1 and offsets 611392 to 612392. Edits are refused when a page boundary would cut through a fade. Preview repair uses the current brush or polygon and needs 2,048 unselected frames on one side. The editor can read adjacent pages for this context.
+
+### Offline audio processors on the personal desktop channel
+
+Use the local editor for external audio processing by default. To allow trusted
+clients on the personal desktop control channel to start these workers, set
+`SOUNDCRAFT_CONTROL_AUDIO_WORKERS=1` before starting SoundCraft. Leave the
+variable unset when other users or untrusted applications can access the listener.
+This setting does not grant worker access to folder-confined agents.
+The built-in DSP stem separator runs without a worker.
+
+Queued waveform commands expire if the document revision changes. Once a waveform
+command starts, the server waits for its real outcome. If your client loses its
+connection, inspect the current project and any output before retrying.

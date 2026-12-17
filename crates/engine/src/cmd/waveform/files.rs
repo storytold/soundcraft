@@ -45,6 +45,7 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
         }
     }
     map_warp(&mut out, id, &center, c.length)?;
+    out.edit.values.remove(&format!("clip.len0.{}", id.0));
     let pl = out.track_mut(track).and_then(|t| t.playlist_mut()).ok_or_else(|| bad(EDIT, "No playlist"))?;
     pl.clips.retain(|v| v.id != id);
     pl.clips.extend(pieces);
@@ -58,6 +59,15 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
 pub(super) fn map_warp(s: &mut Session, id: ClipId, piece: &soundcraft_model::Clip, render_length: i64) -> Result<()> {
     let Some(map) = super::super::clip::WarpMap::read(s, id, render_length)? else { return Ok(()) };
     let (off, len) = map.mapped_span(piece, true)?;
+    for key in ["split_at", "split_frames"] {
+        s.edit.values.remove(&format!("elastic.{}.{key}", piece.id.0));
+    }
+    if map.span(piece).is_err()
+        && let soundcraft_model::ClipContent::Audio { offset, .. } = piece.content
+    {
+        s.edit.values.insert(format!("elastic.{}.split_at", piece.id.0), offset as f64);
+        s.edit.values.insert(format!("elastic.{}.split_frames", piece.id.0), piece.length as f64);
+    }
     let source = piece.source().ok_or_else(|| bad(EDIT, "Missing rendered source"))?;
     for (part, val) in [
         ("src", map.source.0 as f64),
@@ -142,6 +152,9 @@ pub(super) fn write_new(path: &std::path::Path, data: &AudioBuffer) -> Result<()
 pub(super) fn splice(e: &mut Engine, p: &Value, op: &str, channels: &mut [Vec<f32>], range: std::ops::Range<usize>) -> Result<()> {
     let n = channels[0].len();
     if op == "paste" {
+        if crate::file_access::current().is_some() {
+            return Err(bad(EDIT, "Paste waveform samples locally"));
+        }
         let copy = e
             .wave_copy
             .as_ref()
