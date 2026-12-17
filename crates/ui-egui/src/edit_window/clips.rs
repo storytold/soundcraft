@@ -373,17 +373,16 @@ struct ClipGeom<'a> {
     fade_in: soundcraft_model::Fade,
     fade_out: soundcraft_model::Fade,
     prev: Option<&'a Clip>,
-    /// How the clip meets its neighbours in its playlist (see [`clip_cuts`]).
-    cut: ClipCut,
 }
 
 /// `cut`: how the clip meets its neighbours in its playlist (see [`clip_cuts`]).
 pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
     draw_clip_with_selection(cl, clip, cut, dim, false);
+    finish_clip(cl, clip, cut, dim);
 }
 
-/// Paint disjoint portions of a clip so transparent fills and labels are never
-/// composited twice. Whole-clip and non-overlapping selections use one draw.
+/// Paint disjoint portions of a clip so transparent fills are never
+/// composited twice. Labels are painted once after the portions.
 pub(super) fn draw_clip_selection(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
     let s = cl.s;
     let sel = s.edit.selection;
@@ -408,6 +407,7 @@ pub(super) fn draw_clip_selection(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, 
             draw_clip_with_selection(&ClipLane { painter: &painter, ..*cl }, clip, cut, dim, selected);
         }
     }
+    finish_clip(cl, clip, cut, dim);
 }
 
 fn draw_clip_with_selection(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool, time_selected: bool) {
@@ -443,7 +443,7 @@ fn draw_clip_with_selection(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: b
     // The waveform and fade curve share the same temporary envelope every frame.
     let (fade_in, fade_out) = clip_preview_fades(clip, app.gesture.as_ref().filter(|_| !dim));
     let prev = crossfade_partner(cl.clips, clip);
-    let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut };
+    let g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev };
     draw_clip_content(cl, clip, &g);
     draw_crossfade_tail(cl, &g);
     draw_gain_line(cl, clip, &g);
@@ -546,8 +546,8 @@ fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
 
 /// The clip gain line and its icon.
 fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
-    let ClipLane { painter, s, track, tl, lane, .. } = *cl;
-    let ClipGeom { body_r, dim, .. } = *g;
+    let ClipLane { painter, s, track, tl, .. } = *cl;
+    let ClipGeom { body_r, .. } = *g;
     // Clip gain line, drawn from the same points its hit-test uses.
     let show_gain = s.edit.flag("view.clip.gain_line") && (!clip.gain_env.is_empty() || clip.gain_db.abs() > 0.01 || track.view == "clip_gain");
     if show_gain && body_r.height() > 12.0 {
@@ -560,16 +560,38 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         }
         painter.add(Shape::line(pts, Stroke::new(1.0, col)));
     }
+}
+
+/// Paint labels once, after the clip's selected and unselected portions.
+fn finish_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool) {
+    let ClipLane { painter, s, tl, lane, .. } = *cl;
+    let r = clip_rect(s, tl, lane, clip);
     if !dim && let Some(icon) = clip_gain_icon(s, tl, lane, clip) {
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 200);
         painter.line_segment([pos2(icon.center().x, icon.min.y), pos2(icon.center().x, icon.max.y)], Stroke::new(1.0, col));
         painter.rect_filled(Rect::from_center_size(pos2(icon.center().x, icon.center().y + 2.0), vec2(icon.width(), 3.0)), 1.0, col);
-        let p = painter.with_clip_rect(body_r.intersect(lane));
+        let p = painter.with_clip_rect(r.intersect(lane));
         let label = p.layout_no_wrap(format!("{:+.1} dB", clip.gain_db), regular(9.5), Color32::WHITE);
         let at = pos2(icon.max.x + 3.0, icon.center().y - label.size().y * 0.5);
         let backing = Rect::from_min_size(at, label.size()).expand(2.0);
         p.rect_filled(backing, CornerRadius::same(3), Color32::from_rgb(32, 32, 36));
         p.galley(at, label, Color32::WHITE);
+    }
+    let ov = Color32::from_rgb(16, 16, 16);
+    if let Some(tt) = clip_time_text(s, clip)
+        && r.height() > 30.0
+    {
+        painter.with_clip_rect(r.intersect(lane)).text(pos2(r.min.x.max(lane.min.x) + 4.0, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(9.0), ov);
+    }
+    if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
+        painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(9.0), Color32::from_rgb(250, 230, 120));
+    }
+    // Video names are drawn after thumbnails by `video_track::draw_lane`.
+    if !clip.is_video() {
+        draw_clip_labels(painter, s, tl, lane, clip);
+    }
+    if cut.left {
+        painter.rect_filled(Rect::from_min_size(r.min, vec2(1.0, r.height())), 0.0, CLIP_OUTLINE);
     }
 }
 
@@ -604,10 +626,9 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
 
 /// Optional clip overlays (View › Clip).
 fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
-    let ClipLane { painter, s, clips, sorted, tl, lane, on_top, .. } = *cl;
-    let ClipGeom { r, cut, .. } = *g;
+    let ClipLane { painter, s, clips, sorted, tl, on_top, .. } = *cl;
+    let ClipGeom { r, .. } = *g;
     // Optional clip overlays (View › Clip).
-    let ov = Color32::from_rgb(16, 16, 16);
     if s.edit.flag("view.clip.sync_point") && clip.sync_point > 0 {
         let x = x_of(s, tl, clip.start + clip.sync_point);
         painter.add(Shape::convex_polygon(
@@ -616,15 +637,6 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
             Stroke::NONE,
         ));
         painter.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90)));
-    }
-    let time_text = clip_time_text(s, clip);
-    if let Some(tt) = time_text
-        && r.height() > 30.0
-    {
-        painter.with_clip_rect(r.intersect(lane)).text(pos2(r.min.x.max(lane.min.x) + 4.0, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(9.0), ov);
-    }
-    if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
-        painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(9.0), Color32::from_rgb(250, 230, 120));
     }
     if s.edit.flag("view.clip.overlap_shadows") && on_top != Some(clip.id) {
         // Shade where a later clip covers this one (crossfades and layered edits). Only clips that
@@ -642,14 +654,6 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                 painter.rect_filled(Rect::from_min_max(pos2(x0, r.min.y), pos2(x1, r.max.y)), 0.0, Color32::from_black_alpha(70));
             }
         }
-    }
-    // Video clips get their pills from `video_track::draw_lane`, after their thumbnails.
-    if !clip.is_video() {
-        draw_clip_labels(painter, s, tl, lane, clip);
-    }
-    if cut.left {
-        // The cut's one line, on top of the waveform so it runs the full height.
-        painter.rect_filled(Rect::from_min_size(r.min, vec2(1.0, r.height())), 0.0, CLIP_OUTLINE);
     }
 }
 
