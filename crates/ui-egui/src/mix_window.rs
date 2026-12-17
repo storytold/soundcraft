@@ -168,8 +168,19 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
         let h = if tall { body } else { ui.available_height().max(body) };
         let strips = ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
-            let drawn: Vec<StripLayout> =
-                ids.iter().zip(&chains).map(|(id, chain)| strip(app, ui, *id, chain, scroll_to == Some(*id), deep_top, h)).collect();
+            // Looked up once a redraw, not per strip: a session can have hundreds of tracks, and every strip is
+            // drawn, those scrolled out of view too.
+            let session = app.engine.session_arc();
+            let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
+            let color = app.ui.mix_views.iter().any(|v| v == "color");
+            let drawn: Vec<StripLayout> = ids
+                .iter()
+                .zip(&chains)
+                .map(|(id, chain)| {
+                    let bands = color.then(|| tracks.get(id).map(|track| band_colours(&tracks, track, chain))).flatten();
+                    strip(app, ui, *id, StripPlace { chain, bands }, scroll_to == Some(*id), deep_top, h)
+                })
+                .collect();
             let columns: Vec<Rect> = drawn.iter().map(|d| d.column).collect();
             let needed = drawn.iter().map(|d| d.needed).fold(MIN_STRIP_H, f32::max);
             if (needed - body).abs() > 0.5 {
@@ -177,10 +188,6 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 ui.ctx().request_repaint();
             }
             if levels > 0 {
-                // Looked up once a redraw, not per frame and member: a session can have hundreds of tracks.
-                let session = app.engine.session();
-                let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
-                let color = app.ui.mix_views.iter().any(|v| v == "color");
                 for level in 0..levels {
                     for frame in folder_frames(&ids, &chains, &columns, level, color) {
                         folder_frame(ui, &tracks, &frame);
@@ -455,6 +462,13 @@ impl StripCtx<'_> {
     }
 }
 
+/// Where a strip's track sits: the folders round it, outermost first, and, with Track Color shown, its colour bands'
+/// rows (see [`band_colours`]), worked out once a redraw for every strip.
+struct StripPlace<'a> {
+    chain: &'a [TrackId],
+    bands: Option<([Color32; BAND_ROWS], usize)>,
+}
+
 struct StripLayout {
     column: Rect,
     needed: f32,
@@ -466,7 +480,8 @@ struct StripLayout {
 /// below them for the lines of folders nested past the margin, and a strip nested past it is wider by its own. With
 /// Track Color shown, the colour bands at its top and foot take their height from the controls' area, so the fader
 /// gives it up.
-fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, chain: &[TrackId], scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
+    let StripPlace { chain, bands } = place;
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
@@ -493,10 +508,9 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, chain: &[TrackId], scroll
     // With Track Color shown, every strip has a band of colour across its top and its foot, so a strip is found by
     // colour at a glance and the folders round it read across neighbouring strips. With it hidden, a folder's strip
     // keeps a thin bar: it carries its colour more strongly than its members', its comments and name filled with it too.
-    if color {
-        let colours = band_colours(app.engine.session(), track, chain);
-        color_band(ui, Rect::from_min_size(column.min, vec2(column.width(), COLOR_BAND_H)), &colours, true);
-        color_band(ui, Rect::from_min_max(pos2(column.min.x, column.max.y - COLOR_BAND_H), column.max), &colours, false);
+    if let (true, Some(colours)) = (color, &bands) {
+        color_band(ui, Rect::from_min_size(column.min, vec2(column.width(), COLOR_BAND_H)), colours, true);
+        color_band(ui, Rect::from_min_max(pos2(column.min.x, column.max.y - COLOR_BAND_H), column.max), colours, false);
     } else if track.is_folder() {
         ui.painter().rect_filled(Rect::from_min_size(column.min, vec2(column.width(), FOLDER_BAR_H)), 0.0, rgb(track.color));
     }
@@ -1190,9 +1204,9 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
 /// folder in the same row, the row its frame runs along, however deep the strip is nested. So a top-level folder's
 /// band is all its own colour, and a member's (a nested folder's too) starts with its folders' at its edge, the row
 /// its folder's frame runs along. Also how many of the rows are folders'.
-fn band_colours(s: &Session, track: &Track, chain: &[TrackId]) -> ([Color32; BAND_ROWS], usize) {
+fn band_colours(tracks: &std::collections::HashMap<TrackId, &Track>, track: &Track, chain: &[TrackId]) -> ([Color32; BAND_ROWS], usize) {
     let own = rgb(track.color);
-    let folders: Vec<Color32> = chain.iter().take(BAND_ROWS - 1).filter_map(|f| s.track(*f)).map(|f| rgb(f.color)).collect();
+    let folders: Vec<Color32> = chain.iter().take(BAND_ROWS - 1).filter_map(|f| tracks.get(f)).map(|f| rgb(f.color)).collect();
     (std::array::from_fn(|k| folders.get(k).copied().unwrap_or(own)), folders.len())
 }
 
