@@ -40,19 +40,27 @@ impl Prepared {
         if !Arc::ptr_eq(&self.source, &e.session_arc()) || e.transport.recording {
             return Err(bad(ID, "Session changed during separation"));
         }
+        let mut warning = None;
         if let Some(path) = output {
             let temp = self.staged.take().ok_or_else(|| bad(ID, "Missing staged karaoke"))?;
-            temp.publish(path)?;
+            warning = temp.publish(path)?;
         }
 
         e.prepared_stems = Some(self);
         let result = e.execute(ID, &p);
         e.prepared_stems = None;
-        result
+        let mut result = result?;
+        if let Some(msg) = warning {
+            result["export_warning"] = json!(msg);
+        }
+        Ok(result)
     }
 }
 
 pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
+    if crate::file_access::current().is_some() {
+        return Err(bad(ID, "Start separation locally"));
+    }
     if e.transport.recording {
         return Err(bad(ID, "Stop recording first"));
     }

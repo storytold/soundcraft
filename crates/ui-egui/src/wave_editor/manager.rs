@@ -27,6 +27,7 @@ pub(super) struct Manager {
     gpu: bool,
     whole: bool,
     folder: String,
+    warning: String,
     setup: Option<mpsc::Receiver<Result<(), String>>>,
     installed: Option<[bool; 3]>,
 }
@@ -78,6 +79,9 @@ impl Editor {
         }
         let base = self.params("stems");
         let m = &mut self.studio.manager;
+        if !m.warning.is_empty() {
+            ui.label(&m.warning);
+        }
         ui.collapsing(text("Local model setup"), |ui| m.setup_ui(ui, &mut self.message));
         if m.active.is_some() || m.setup.is_some() {
             return;
@@ -166,6 +170,12 @@ impl Editor {
                     self.message = e;
                 }
                 Ok(v) => {
+                    if let Some(warning) = v["export_warning"].as_str() {
+                        m.warning = warning.to_string();
+                        app.ui.status.clone_from(&m.warning);
+                        app.ui.announcement.clone_from(&m.warning);
+                        app.ui.announcements += 1;
+                    }
                     self.message = crate::localized_format!(
                         "{} muted tracks on {}",
                         v["stems"].as_array().map_or(0, Vec::len),
