@@ -289,7 +289,10 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
         });
-        let ids = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
+        // A take in a Media Folder that couldn't be read keeps its plan, for recovery to place it
+        // once the folder is back: the autosaves after this Stop still hold it.
+        let (ids, kept) = soundcraft_engine::io::finish_recording_keeping(&mut self.engine, &plan, takes);
+        self.take_plan = kept;
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -597,6 +600,62 @@ impl SoundApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Stop that can't read a take recorded into a Media Folder (its drive went away as the
+    /// recorder finished) keeps the take's plan: the autosave after it holds the plan though
+    /// nothing else changed, and the next launch places the take once, where it was recorded.
+    #[test]
+    fn a_media_folder_take_stop_cant_read_is_placed_at_the_next_launch() {
+        use soundcraft_engine::io::{Recording, Take};
+        let dir = std::env::temp_dir().join(format!("soundcraft-stop-unread-take-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (media, root, song) = (dir.join("Stage"), dir.join("Autosave"), dir.join("Song.scraft"));
+        std::fs::create_dir_all(&media).unwrap();
+        let launch = || {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.autosave_dir = Some(root.clone());
+            app.run("media.configure", json!({"enabled": true, "folders": [media], "record_to": media})).unwrap();
+            app
+        };
+        let mut app = launch();
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("session.save_as", json!({"path": song})).unwrap();
+        let take = soundcraft_engine::io::take_into(&media, std::path::Path::new("Vox_01.wav"));
+        let audio: Vec<f32> = (0..1_000).map(|i| i as f32 / 1_000.0).collect();
+        let header = soundcraft_engine::io::take_header(&take, 48_000, 1, 1_000).unwrap();
+        std::fs::write(&take, [header, audio.iter().flat_map(|v| v.to_le_bytes()).collect()].concat()).unwrap();
+        let plan = Recording { start: 120, pass: None, punch: None, rate: 48_000, takes: vec![Take { track, path: take.clone(), channels: 1 }] };
+        app.record_start = 120;
+        app.take_plan = Some(plan.clone());
+        app.start_play(120, None, None);
+        app.engine.transport.recording = true;
+        let aside = dir.join("aside.wav");
+        std::fs::rename(&take, &aside).unwrap();
+        app.stop_play();
+        std::fs::rename(&aside, &take).unwrap();
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty() && !app.engine.is_dirty());
+        assert_eq!(app.take_plan, Some(plan), "the plan outlives Stop");
+        app.autosave_changes();
+        app.autosaver.as_ref().unwrap().flush().unwrap();
+        let plans = std::fs::read_dir(&root).unwrap().flatten().filter(|d| d.path().join("recording.json").is_file()).count();
+        assert_eq!(plans, 1, "the autosave after Stop holds the plan");
+        app.close_autosave();
+
+        let mut next = launch();
+        let left = soundcraft_engine::autosave::leftovers(&root);
+        assert!(left.len() == 1 && left[0].recording, "{left:?}");
+        next.recover(&left[0]);
+        let clips: Vec<_> = next.engine.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect();
+        let s = next.engine.session();
+        let heard = s.sources.iter().map(|src| s.pool.get(src.id).unwrap().buffer.channels[0].clone()).collect::<Vec<_>>();
+        // (the recovered session's own autosave is held by `next`)
+        let rest = soundcraft_engine::autosave::leftovers(&root);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(clips, [(120, 1_000)], "placed once, where it was recorded");
+        assert_eq!(heard, [audio]);
+        assert!(rest.is_empty(), "the plan is given up once placed: {rest:?}");
+    }
 
     #[test]
     fn the_fallback_take_folder_is_made_once_under_the_temporary_folder() {

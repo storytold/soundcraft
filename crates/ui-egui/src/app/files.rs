@@ -13,6 +13,8 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
+        // A plan kept from a Stop that couldn't read a take is the old session's.
+        self.take_plan = None;
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();
@@ -49,7 +51,8 @@ impl SoundApp {
             return;
         }
         self.autosaved_rev = self.engine.revision;
-        if !self.engine.is_dirty() {
+        // (a plan kept from a Stop that couldn't read a take is autosaved even with nothing else)
+        if !self.engine.is_dirty() && self.take_plan.is_none() {
             self.release_autosave(false);
         } else if let Some(root) = self.autosave_dir.clone() {
             self.queue_autosave(root);
@@ -87,14 +90,14 @@ impl SoundApp {
     }
 
     /// Done with the open session. Unsaved changes stay in its autosave folder for the next
-    /// launch, unless the user quit with SoundCraft's Quit; a take still recording is finished
-    /// and always stays.
+    /// launch, unless the user quit with SoundCraft's Quit, and so does the plan of a take Stop
+    /// couldn't read; a take still recording is finished and always stays.
     pub fn close_autosave(&mut self) {
         let recording = self.engine.transport.recording;
         if recording {
             self.stop_play();
         }
-        let keep = self.has_unsaved_changes() && (recording || !self.quit_requested);
+        let keep = (self.has_unsaved_changes() || self.take_plan.is_some()) && (recording || !self.quit_requested);
         if keep {
             self.capture_plugin_states();
             self.write_autosave();

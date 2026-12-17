@@ -33,9 +33,10 @@ pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };
 #[cfg(test)]
-pub(crate) use record::FAIL_TAKE_READS;
+pub(crate) use record::{FAIL_TAKE_READS, REFUSE_PUBLICATION};
 pub use record::{
-    Recording, Take, add_recording, finish_recording, live_span, place_recording, record_folder, take_file_samples, take_header, take_into, take_part,
+    Recording, Take, add_recording, finish_recording, finish_recording_keeping, live_span, place_recording, record_folder, take_file_samples,
+    take_header, take_into, take_part,
 };
 pub(crate) use record::{place_recording_reporting, take_file};
 pub(crate) use render::render_track_checked;
