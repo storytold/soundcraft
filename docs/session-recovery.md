@@ -37,3 +37,7 @@ Audio already stored on disk and externally linked files remain references.
 The checkpoint checksum does not cover those files or the audio samples.
 Damaged media, drive failure, and storage devices that ignore flush requests
 can still prevent complete recovery.
+
+Older builds ignore the new checkpoint lock. Recover and save work before
+downgrading. When no numbered checkpoint validates, the current build can
+offer the compatibility session as a copy, without repairing an unverified take.

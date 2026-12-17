@@ -23,11 +23,11 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     // Only retire a single recovered checkpoint after saving it to its original.
-    if let Some(left) = e.recovered.take()
+    if let Some(left) = e.recovered.as_ref()
         && left.origin == e.path
-        && left.validate().is_ok()
+        && left.retire_saved()
     {
-        crate::autosave::discard(&left);
+        e.recovered = None;
     }
     Ok(written)
 }

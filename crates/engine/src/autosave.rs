@@ -70,12 +70,16 @@ mod history {
                 #[cfg(windows)]
                 {
                     let path = |p: &Path| p.to_str().map(str::to_owned).ok_or_else(|| EngineError::Io("Invalid recovery path".into()));
-                    winsafe::MoveFileEx(&path(&staging)?, Some(&path(&committed)?), winsafe::co::MOVEFILE::WRITE_THROUGH)
+                    // canonicalize supplies the verbatim drive or UNC prefix for long profiles.
+                    let parent = fs::canonicalize(dir).map_err(|e| io_error(dir, e))?;
+                    let from = parent.join(format!(".pending-{}", self.next));
+                    let to = parent.join(format!("version-{:016}", self.next));
+                    winsafe::MoveFileEx(&path(&from)?, Some(&path(&to)?), winsafe::co::MOVEFILE::WRITE_THROUGH)
                         .map_err(|err| EngineError::Io(err.to_string()))?;
                 }
                 #[cfg(not(windows))]
                 fs::rename(&staging, &committed).map_err(|e| io_error(&committed, e))?;
-                sync(dir)
+                Ok::<(), EngineError>(())
             })();
             if result.is_err() {
                 let _ = fs::remove_dir_all(&staging);
@@ -83,11 +87,22 @@ mod history {
             result?;
             self.last = Some(sum);
             self.live.push_back((committed, media));
-            if self.live.len() > KEEP
-                && let Some((old, files)) = self.live.pop_front()
-            {
-                fs::remove_dir_all(&old).map_err(|e| io_error(&old, e))?;
+            Ok(())
+        }
+
+        // Called even for duplicate submissions. A failed sync or removal must
+        // leave its owner in the queue until directory changes are durable.
+        pub(super) fn finish(&mut self, dir: &Path) -> Result<()> {
+            sync(dir)?;
+            while self.live.len() > KEEP {
+                let Some((old, _)) = self.live.front() else { break };
+                if let Err(err) = fs::remove_dir_all(old)
+                    && err.kind() != std::io::ErrorKind::NotFound
+                {
+                    return Err(io_error(old, err));
+                }
                 sync(dir)?;
+                let Some((_, files)) = self.live.pop_front() else { break };
                 for name in files {
                     if !self.live.iter().any(|(_, names)| names.contains(&name)) {
                         let _ = fs::remove_file(dir.join("Audio Files").join(name));
@@ -129,6 +144,12 @@ mod history {
         pub(super) fn location(&self) -> PathBuf {
             if self.number == 0 { self.dir.clone() } else { self.dir.join(format!("version-{:016}", self.number)) }
         }
+        pub(crate) fn retire_saved(&self) -> bool {
+            if matches!(self.dir.try_exists(), Ok(false)) {
+                return true;
+            }
+            self.validate().is_ok() && super::discard(self).is_ok()
+        }
         pub(crate) fn validate(&self) -> Result<()> {
             if self.number != 0 && checked(&self.location()).is_none() {
                 return Err(EngineError::Io("Damaged backup. Choose another version.".into()));
@@ -146,10 +167,7 @@ mod history {
                 }
             }
             ids.sort_unstable_by(|a, b| b.cmp(a));
-            if ids.is_empty() {
-                ids.push(0)
-            }
-            let mut found = ids.into_iter().take(KEEP).enumerate().filter_map(|(index, number)| {
+            let candidate = |(index, number): (usize, u64)| {
                 let path = if number == 0 { dir.clone() } else { dir.join(format!("version-{number:016}")) };
                 let (origin, recording) =
                     if number == 0 { (read_small(&path.join(ORIGIN)).unwrap_or_default(), path.join(RECORDING).is_file()) } else { checked(&path)? };
@@ -159,8 +177,19 @@ mod history {
                 let copy = index != 0 || origin.as_ref().is_some_and(|o| fs::metadata(o).and_then(|f| f.modified()).is_ok_and(|t| t >= saved));
                 let name = saved_name(&session)?;
                 Some(Self { dir: dir.clone(), name, origin, saved, recording, number, copy, earlier: Vec::new() })
-            });
-            let mut newest = found.next()?;
+            };
+            let legacy = ids.is_empty() && dir.join("lock").is_file();
+            let mut found = ids.into_iter().enumerate().filter_map(candidate).take(KEEP);
+            let Some(mut newest) = found.next() else {
+                // The compatibility files weren't published together. Never
+                // write back to their origin or repair an unverified take.
+                if legacy {
+                    return candidate((0, 0));
+                }
+                let mut fallback = candidate((1, 0))?;
+                fallback.recording = false;
+                return Some(fallback);
+            };
             newest.earlier = found.collect();
             Some(newest)
         }
@@ -169,7 +198,8 @@ mod history {
 
 const SESSION: &str = "session.scraft";
 const ORIGIN: &str = "origin";
-const LOCK: &str = "lock";
+// An older scanner deletes folders containing "lock" on a timestamp check.
+const LOCK: &str = "checkpoints.lock";
 /// The plan of a recording still running when the folder was written.
 const RECORDING: &str = "recording.json";
 /// While changes keep coming, the newest is written at most this often.
@@ -421,14 +451,23 @@ impl Autosave {
             }
         }
         self.next = next;
-        if !fresh.is_empty() {
-            history::sync(&audio_dir)?;
-        }
-        let plan = recording.map(serde_json::to_string).transpose().map_err(|err| EngineError::Io(err.to_string()))?.unwrap_or_default();
         let origin = origin.unwrap_or_default();
-        let media = copies.values().map(|(_, name)| name.clone()).collect();
-        self.history.publish(&self.dir, &text, origin, &plan, media)?;
+        let prepare = (|| {
+            if !fresh.is_empty() {
+                history::sync(&audio_dir)?;
+            }
+            let plan = recording.map(serde_json::to_string).transpose().map_err(|err| EngineError::Io(err.to_string()))?.unwrap_or_default();
+            let media = copies.values().map(|(_, name)| name.clone()).collect();
+            self.history.publish(&self.dir, &text, origin, &plan, media)?;
+            Ok::<_, EngineError>(plan)
+        })();
+        let plan = prepare.inspect_err(|_| {
+            for (name, _) in &fresh {
+                let _ = std::fs::remove_file(audio_dir.join(name));
+            }
+        })?;
         self.copies = copies;
+        self.history.finish(&self.dir)?;
         // Keep the conventional path for older readers and latest_autosave.
         write_atomically(&self.dir.join(ORIGIN), origin.as_bytes())?;
         if recording.is_some() {
@@ -473,7 +512,12 @@ pub fn leftovers(root: &Path) -> Vec<Leftover> {
             continue;
         }
         let dir = entry.path();
-        let Ok(lock) = std::fs::OpenOptions::new().write(true).open(dir.join(LOCK)) else { continue };
+        let marker = match dir.join(LOCK).try_exists() {
+            Ok(true) => LOCK,
+            Ok(false) => "lock",
+            Err(_) => continue,
+        };
+        let Ok(lock) = std::fs::OpenOptions::new().write(true).open(dir.join(marker)) else { continue };
         if lock.try_lock().is_ok()
             && let Some(left) = Leftover::newest(dir)
         {
@@ -516,7 +560,7 @@ pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     let links = left.origin.as_deref().map_or(session.as_path(), Path::new);
     let mut missing = open_session_linked(&mut r, &session, links)?;
     let mut s = r.session().clone();
-    let unfinished = unfinished_takes(left, &s, &mut missing);
+    let unfinished = if left.recording { unfinished_takes(left, &s, &mut missing) } else { None };
     if !copy
         && missing.is_empty()
         && let Some(home) = left.origin.as_deref().and_then(|o| Path::new(o).parent())
@@ -628,8 +672,11 @@ fn is_take_header(head: &[u8], channels: usize, rate: u32) -> bool {
 }
 
 /// Delete a leftover autosave.
-pub fn discard(left: &Leftover) {
-    let _ = std::fs::remove_dir_all(&left.dir);
+pub fn discard(left: &Leftover) -> Result<()> {
+    match std::fs::remove_dir_all(&left.dir) {
+        Err(err) if err.kind() != std::io::ErrorKind::NotFound => Err(io_error(&left.dir, err)),
+        _ => Ok(()),
+    }
 }
 
 /// Create `dir` and its missing parents under the autosave root. On Unix every folder made here is
@@ -966,7 +1013,7 @@ mod tests {
         let mut r = Engine::default();
         recover(&mut r, &left[0]).unwrap();
         assert_eq!(clips(&r), [(48_000, 480)], "all of the take, its last second included");
-        discard(&left[0]);
+        discard(&left[0]).unwrap();
         let w = Autosaver::new(root.clone());
         w.write(r.session_arc(), None, Some(plan));
         drop(w);
@@ -1278,6 +1325,52 @@ mod tests {
             assert!(recover(&mut r, version).unwrap().is_empty());
             assert_eq!(levels(&r), [0.25]);
         }
+    }
+
+    #[test]
+    fn compatibility_copy_survives_a_broken_numbered_version() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut engine = Engine::default();
+        record(&mut engine, 0.5);
+        writer.write(engine.session(), None, None).unwrap();
+        assert!(!writer.dir.join("lock").exists());
+        drop(writer);
+        let left = leftovers(root.path()).remove(0);
+        std::fs::write(left.location().join(SESSION), "{").unwrap();
+        let fallback = leftovers(root.path()).remove(0);
+        assert!(fallback.is_copy());
+        recover(&mut engine, &fallback).unwrap();
+        assert_eq!(levels(&engine), [0.5]);
+        discard(&fallback).unwrap();
+        discard(&fallback).unwrap();
+    }
+    #[test]
+    fn failed_publication_reclaims_only_fresh_audio() {
+        let root = tempfile::tempdir().unwrap();
+        let mut writer = Autosave::create(root.path(), "Song").unwrap();
+        let mut engine = Engine::default();
+        record(&mut engine, 0.5);
+        writer.write(engine.session(), None, None).unwrap();
+        record(&mut engine, 0.25);
+        std::fs::write(writer.dir.join(".pending-2"), "blocked").unwrap();
+        assert!(writer.write(engine.session(), None, None).is_err());
+        assert_eq!(std::fs::read_dir(writer.dir.join("Audio Files")).unwrap().count(), 1);
+        writer.write(engine.session(), None, None).unwrap();
+        drop(writer);
+        let latest = leftovers(root.path()).remove(0);
+        recover(&mut engine, &latest).unwrap();
+        assert_eq!(levels(&engine), [0.5, 0.25]);
+    }
+    #[cfg(windows)]
+    #[test]
+    fn portable_checkpoint_beyond_max_path() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("deep".repeat(34)).join("portable".repeat(15));
+        let mut writer = Autosave::create(&path, "Song").unwrap();
+        writer.write(&Session::default(), None, None).unwrap();
+        drop(writer);
+        assert_eq!(leftovers(&path).len(), 1);
     }
 
     #[test]

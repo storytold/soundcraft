@@ -145,8 +145,15 @@ impl SoundApp {
                     self.ui.status = crate::localization::text("Recovered in memory. Autosave failed. Save a copy now.").into();
                     return;
                 }
-                if missing.is_empty() && left.number() <= 1 && left.earlier().is_empty() && !left.is_copy() {
-                    soundcraft_engine::autosave::discard(left);
+                if missing.is_empty()
+                    && left.number() <= 1
+                    && left.earlier().is_empty()
+                    && !left.is_copy()
+                    && self.engine.path == left.origin
+                    && let Err(err) = soundcraft_engine::autosave::discard(left)
+                {
+                    self.ui.status = crate::localized_format!("Recovered, but could not remove the previous backup. {err}", err = err);
+                    return;
                 }
                 self.ui.status = match missing.len() {
                     0 if self.engine.path.is_none() => crate::localization::text("Recovered as a copy. Use Save As to keep it.").into(),

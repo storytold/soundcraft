@@ -75,10 +75,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             app.ui.announcement.clone_from(&app.ui.status);
             app.ui.announcements += 1;
         }
-        Some(false) => {
-            soundcraft_engine::autosave::discard(&left);
-            dismiss = true;
-        }
+        Some(false) => match soundcraft_engine::autosave::discard(&left) {
+            Ok(()) => dismiss = true,
+            Err(err) => {
+                dismiss = false;
+                app.ui.status = crate::localized_format!("Could not delete recovery versions. {err}", err = err);
+                app.ui.announcement.clone_from(&app.ui.status);
+                app.ui.announcements += 1;
+            }
+        },
         None => {}
     }
     ctx.data_mut(|d| d.insert_temp(confirm, deleting && !dismiss));
