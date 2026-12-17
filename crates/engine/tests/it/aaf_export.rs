@@ -617,7 +617,8 @@ fn an_aaf_published_during_export_is_kept_and_this_exports_audio_removed() {
     armed.store(true, Ordering::SeqCst);
     let error = e.execute("file.export_aaf", &json!({"path":path,"audio":"files","replace":true})).unwrap_err();
     assert!(appeared.load(Ordering::SeqCst), "the other file appeared after this export wrote audio");
-    assert!(error.to_string().to_lowercase().contains("file exists"), "{error}");
+    // The system's own wording is localized: check that the AAF's write failed, not its text.
+    assert!(error.to_string().contains("mix.aaf"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), b"another export");
     assert!(!dir.join("mix Audio Files").exists(), "the audio this export wrote is gone");
     std::fs::remove_dir_all(dir).unwrap();
