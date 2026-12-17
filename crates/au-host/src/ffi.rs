@@ -1128,10 +1128,14 @@ mod tests {
                 match reverb.configure(48_000.0, 512, 4).expect("reconfigures") {
                     4 => {
                         let (input, output) = both(&reverb);
+                        let mut checked = false;
                         for (bus, got) in [("input", input), ("output", output)] {
                             let fits = matches!(got, Ok(NotTaken | Empty | Layout { channels: 4, .. }));
                             assert!(fits, "no stereo layout is left on the {bus} bus at 4 channels, but it reports {got:?}");
+                            checked |= got != Ok(NotTaken);
                         }
+                        unverified
+                            .extend((!checked).then(|| "the reverb has no layout property on either bus at 4 channels: the clearing".to_owned()));
                     }
                     ch => unverified.push(format!("the reverb took {ch} channels, not 4: the clearing")),
                 }
