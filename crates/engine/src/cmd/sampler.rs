@@ -80,6 +80,9 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
     if buf.frames() == 0 || buf.num_channels() == 0 {
         return Err(EngineError::Io(format!("{name}: no audio")));
     }
+    // The file's audio before resampling, which a track preset finds the same file by in a session
+    // at another rate (`track_more::file_fingerprint`): kept now, so saving one needn't decode it again.
+    let own = path.map(|_| super::track_more::file_identity(&buf.channels, buf.sample_rate));
     let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_SAMPLE_VALUES)
         .map_err(|r| EngineError::Io(format!("{name}: {}", r.message("too long for a sample (ten minutes of 192 kHz stereo at most)"))))?;
     let channels = buf.num_channels();
@@ -100,6 +103,9 @@ pub(crate) fn attach(e: &mut Engine, t: TrackId, name: &str, bytes: &[u8], path:
         for (k, v) in values {
             ins.params.insert(k, v);
         }
+    }
+    if let Some(own) = own {
+        super::track_more::remember_file_audio(e, src, own);
     }
     Ok(json!({"track": t, "source": src, "name": stem, "frames": frames, "channels": channels, "sample_rate": rate}))
 }
@@ -403,6 +409,38 @@ mod tests {
         let r = c.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
         assert_eq!(sample(&c, fresh), None, "the session's audio isn't the saved take, whatever its file now holds: {r}");
         assert!(r["missing_samples"].as_array().is_some_and(|m| !m.is_empty()), "{r}");
+        let _ = std::fs::remove_dir_all(d);
+    }
+
+    /// The sampler keeps its file's own-rate identity from the audio it loaded, so saving a preset
+    /// doesn't read the file again: a preset saved after the file is gone still finds the same file
+    /// in a session at another rate.
+    #[test]
+    fn a_preset_keeps_the_file_identity_the_sampler_loaded() {
+        let d = dir("preset-kept");
+        let wav = d.join("tone.wav");
+        let preset = d.join("seq.json").to_string_lossy().into_owned();
+        let at = |rate: u32| {
+            let mut e = Engine::default();
+            e.session_mut().sample_rate = soundcraft_time::SampleRate::new(rate).unwrap();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            let t = e.session().tracks.last().unwrap().id;
+            e.execute("mix.sampler_load", &json!({"track": t.0, "path": wav.to_string_lossy()})).unwrap();
+            e.execute("track.new", &json!({"kind": "midi"})).unwrap();
+            let fresh = e.session().tracks.last().unwrap().id;
+            (e, t, fresh)
+        };
+        tone_wav(&wav, 440.0, 44_100, 0.5, 1);
+        let (mut a, t, _) = at(48_000);
+        std::fs::remove_file(&wav).unwrap();
+        let r = a.execute("track.save_preset", &json!({"path": preset, "track": t.0})).unwrap();
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&preset).unwrap()).unwrap();
+        assert!(saved["sample"].get("file").is_some(), "the preset keeps the file's identity: {r} {saved}");
+        tone_wav(&wav, 440.0, 44_100, 0.5, 1);
+        let (mut b, u, fresh) = at(44_100);
+        let r = b.execute("track.load_preset", &json!({"path": preset, "tracks": [fresh.0]})).unwrap();
+        let sample = |e: &Engine, t: TrackId| e.session().track(t).unwrap().instrument.as_ref().and_then(|i| i.sample);
+        assert!(sample(&b, fresh).is_some() && sample(&b, fresh) == sample(&b, u), "the same file at another rate is found: {r}");
         let _ = std::fs::remove_dir_all(d);
     }
 

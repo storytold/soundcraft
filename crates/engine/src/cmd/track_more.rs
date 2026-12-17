@@ -337,13 +337,22 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(x) => Some(serde_json::from_value(x.clone()).map_err(|err| EngineError::Io(format!("{path}: instrument: {err}")))?),
     };
-    // A preset from a track that hosts an instrument gives its instrument, or its lack of one.
-    let gives_instrument = matches!(v.get("kind").and_then(Value::as_str), Some("instrument" | "midi")) || instrument.is_some();
+    // A preset from a track that hosts an instrument gives its instrument. Its lack of one clears
+    // only a MIDI track's, from a MIDI track's preset: every MIDI preset saved before MIDI tracks
+    // could hold an instrument has none, and an instrument track keeps its own unless the preset
+    // gives another (as before), so loading such a preset for its mix doesn't silence it.
+    let kind = v.get("kind").and_then(Value::as_str);
+    let gives = instrument.is_some();
+    let clears = !gives && kind == Some("midi");
+    let takes_from = move |k: TrackKind| match k {
+        TrackKind::Instrument => gives,
+        TrackKind::Midi => gives || clears,
+        _ => false,
+    };
     // The sampler's sample was a source of the session that saved the preset: find the same audio
     // here, or play nothing and say so, rather than whatever source holds that id or file name here.
     // Only a destination that takes the instrument (an instrument or MIDI track) can be missing it.
-    let takes = |t: &TrackId| e.session().track(*t).is_some_and(|tr| matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi));
-    let taken = gives_instrument && tracks.iter().any(takes);
+    let taken = tracks.iter().any(|t| e.session().track(*t).is_some_and(|tr| takes_from(tr.kind)));
     let mut missing = Vec::new();
     if let Some(ins) = instrument.as_mut().filter(|i| taken && i.sample.is_some()) {
         let saved = v.get("sample");
@@ -384,7 +393,7 @@ fn load_preset(e: &mut Engine, p: &Value) -> Result<Value> {
                 tr.mixer.pan = keep.5;
             }
             // Instrument and MIDI tracks both play `Track::instrument` from their notes.
-            if matches!(tr.kind, TrackKind::Instrument | TrackKind::Midi) && gives_instrument {
+            if takes_from(tr.kind) {
                 tr.instrument = instrument.clone();
             }
         }
@@ -427,13 +436,49 @@ fn find_audio(s: &soundcraft_model::Session, want: &str, frames: usize, channels
         .map(|(id, _)| id)
 }
 
+/// A source's file as decoded at the file's own rate ([`file_fingerprint`]), kept in
+/// `Engine::file_audio` for the audio the session plays from it: the fingerprint, length in frames
+/// and rate stand only while the pool still holds that same audio. The weak reference keeps the
+/// audio from being changed in place or its memory reused, and doesn't keep the samples alive.
+pub(crate) struct FileAudio {
+    played: std::sync::Weak<soundcraft_model::SourceAudio>,
+    id: (String, u64, u32),
+}
+
+/// The identity [`file_fingerprint`] gives a file that decodes, at its own rate `rate`, to `channels`.
+pub(crate) fn file_identity(channels: &[Vec<f32>], rate: u32) -> (String, u64, u32) {
+    (audio_fingerprint(channels, rate), channels.first().map_or(0, Vec::len) as u64, rate)
+}
+
+/// Keeps `identity` ([`file_identity`]) for source `id`'s file: that of the audio a sampler decoded
+/// from it before resampling it to the session's rate into the pool, as the pool holds it now. A
+/// preset saved later needs no second decode of the file.
+pub(crate) fn remember_file_audio(e: &Engine, id: soundcraft_model::SourceId, identity: (String, u64, u32)) {
+    let Some(played) = e.session().pool.get(id) else { return };
+    e.file_audio.borrow_mut().insert(id, FileAudio { played: std::sync::Arc::downgrade(played), id: identity });
+}
+
 /// A fingerprint of the audio in source `id`'s file, decoded at the file's own rate and not
 /// resampled, so the same file gives the same one in a session at any rate; with that audio's
 /// length in frames and its rate. None where the file can't be read or decoded, or no longer holds
 /// the audio the session plays from it: the file may have been edited outside SoundCraft since the
 /// session loaded it, so it counts only while it still decodes, at the session's rate, to exactly
-/// the samples in the pool.
+/// the samples in the pool. Found once for the audio in the pool (or kept when a sampler loaded
+/// it, [`remember_file_audio`]) and kept for that audio, so saving and loading presets doesn't
+/// decode the file each time, and the file edited later doesn't change what that audio was.
 fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
+    let s = e.session();
+    let audio = s.pool.get(id)?;
+    if let Some(known) = e.file_audio.borrow().get(&id).filter(|k| std::sync::Weak::ptr_eq(&k.played, &std::sync::Arc::downgrade(audio))) {
+        return Some(known.id.clone());
+    }
+    let found = read_file_fingerprint(e, id)?;
+    e.file_audio.borrow_mut().insert(id, FileAudio { played: std::sync::Arc::downgrade(audio), id: found.clone() });
+    Some(found)
+}
+
+/// [`file_fingerprint`], reading and decoding the file.
+fn read_file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(String, u64, u32)> {
     let s = e.session();
     let src = s.sources.iter().find(|x| x.id == id)?;
     let audio = s.pool.get(id)?;
@@ -455,7 +500,7 @@ fn file_fingerprint(e: &Engine, id: soundcraft_model::SourceId) -> Option<(Strin
     } else {
         same_samples(&buf.channels, played)
     };
-    still.then(|| (audio_fingerprint(&buf.channels, buf.sample_rate), frames, buf.sample_rate))
+    still.then(|| file_identity(&buf.channels, buf.sample_rate))
 }
 
 /// Whether `a` and `b` hold the same samples, bit for bit.
@@ -854,6 +899,31 @@ mod tests {
         e.execute("track.save_preset", &json!({"path": path, "track": empty.0})).unwrap();
         e.execute("track.load_preset", &json!({"path": path, "tracks": [seq.0]})).unwrap();
         assert!(e.session().track(seq).unwrap().instrument.is_none(), "the empty MIDI preset clears the instrument");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A MIDI track's preset without an instrument (as every MIDI preset was before MIDI tracks
+    /// could hold one) leaves an instrument track's instrument alone, and still gives it the mix.
+    #[test]
+    fn an_empty_midi_preset_keeps_an_instrument_tracks_instrument() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-empty-midi-to-keys-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("seq.json").to_string_lossy().into_owned();
+        let mut e = Engine::default();
+        for (name, kind) in [("Seq", "midi"), ("Keys", "instrument")] {
+            e.execute("track.new", &json!({"name": name, "kind": kind})).unwrap();
+        }
+        let id = |e: &Engine, n: &str| e.session().track_by_name(n).unwrap().id;
+        let (seq, keys) = (id(&e, "Seq"), id(&e, "Keys"));
+        e.execute("mix.volume", &json!({"track": seq.0, "db": -9.0})).unwrap();
+        e.execute("track.save_preset", &json!({"path": path, "track": seq.0})).unwrap();
+        e.execute("mix.instrument", &json!({"track": keys.0, "plugin": "subtractive_synth"})).unwrap();
+        let before = e.session().track(keys).unwrap().mixer.volume_db;
+        e.execute("track.load_preset", &json!({"path": path, "tracks": [keys.0]})).unwrap();
+        let after = e.session().track(keys).unwrap();
+        assert_ne!(after.mixer.volume_db, before, "the preset's mix still applies");
+        let got = after.instrument.as_ref().map(|i| i.plugin.clone());
+        assert_eq!(got.as_deref(), Some("subtractive_synth"), "the instrument track keeps its synth");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
