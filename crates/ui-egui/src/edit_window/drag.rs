@@ -441,17 +441,27 @@ pub(super) fn move_landings(plan: &DragPlan, delta: Samples, copy: bool) -> Vec<
         .collect()
 }
 
+/// What the ghost of a clip drag draws: each moving clip with the track and start it lands on
+/// (see [`move_landings`]), leaving out a copy that would land on its own clip, which the drop
+/// doesn't make (see `ops::shuffle_copy`). The lanes and the landing outlines both use it.
+pub(super) fn ghost_landings(drag: &ClipDrag) -> impl Iterator<Item = (MovingClip, TrackId, Samples)> + '_ {
+    drag.plan
+        .moving
+        .iter()
+        .zip(move_landings(&drag.plan, drag.delta, drag.copy))
+        .filter(|(clip, (_, d, start))| !(drag.copy && *d == clip.track && *start == clip.start))
+        .map(|(clip, (_, d, start))| (*clip, d, start))
+}
+
 /// The moving clips of a clip drag that land on `track`, each a copy placed where the drop will
 /// leave it, so the lane can draw them (waveform included) before release. The plan is cached per
 /// target, and only the clips that land on this track inside `view` are looked up and copied.
 pub(super) fn move_lane_preview(app: &SoundApp, s: &Session, track: TrackId, view: Range) -> Vec<Clip> {
     let Some(Gesture::MoveClips(drag)) = &app.gesture else { return Vec::new() };
-    let plan = &drag.plan;
     let mut out = Vec::new();
-    for (clip, (_, d, start)) in plan.moving.iter().zip(move_landings(plan, drag.delta, drag.copy)) {
+    for (clip, d, start) in ghost_landings(drag) {
         let (id, from, len) = (clip.id, clip.track, clip.length);
-        // A copy landing on its own clip makes nothing (see `ops::shuffle_copy`), so none is drawn.
-        if d != track || (drag.copy && d == from && start == clip.start) || !Range::new(start, start.saturating_add(len)).overlaps(&view) {
+        if d != track || !Range::new(start, start.saturating_add(len)).overlaps(&view) {
             continue;
         }
         let Some(c) = s.track(from).and_then(|t| t.clips().iter().find(|c| c.id == id)) else { continue };

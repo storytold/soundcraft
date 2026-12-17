@@ -4331,6 +4331,31 @@ fn an_alt_drag_drops_copies_and_a_plain_drag_moves() {
     }
 }
 
+/// An Alt-drag brought back onto the clip it started from would copy nothing: the ghost draws no
+/// outline, plus or see-through clip there, so it doesn't promise a copy the drop won't make.
+#[test]
+fn an_alt_drag_back_onto_its_own_clip_draws_no_copy() {
+    let (mut h, a, _) = move_harness("slip");
+    let old_a = h.state().engine.session().find_clip(a).unwrap().1.clone();
+    let from = pos2(clip_x(&h, old_a.start) + 40.0, row(&h, 0).center().y);
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    hold_drag(&mut h, from, from + vec2(150.0, 0.0));
+    assert!(has_copy_badge(&h), "away from its clip, the copy is drawn");
+    h.hover_at(from);
+    h.step();
+    h.hover_at(from);
+    h.step();
+    assert!(drag_copies(&h), "still a copy");
+    assert_eq!(move_landing(&h, a), (TrackId(h.state().edit_layout.rows[0].0), old_a.start), "it lands on its own clip");
+    let outlines = h.output().shapes.iter().filter(|c| matches!(&c.shape, Shape::Rect(r) if r.stroke == Stroke::new(2.0, Color32::WHITE))).count();
+    assert_eq!(outlines, 0, "no landing outline");
+    assert!(!has_copy_badge(&h), "no copy plus");
+    let s = h.state().engine.session_arc();
+    let ghosts = super::drag::move_lane_preview(h.state(), &s, s.tracks[0].id, Range::new(0, Samples::MAX));
+    assert!(ghosts.is_empty(), "no see-through copy: {ghosts:?}");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+}
+
 #[test]
 fn alt_pressed_or_released_mid_drag_switches_between_copy_and_move() {
     let (mut h, a, _) = move_harness("slip");

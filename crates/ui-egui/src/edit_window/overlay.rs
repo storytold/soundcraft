@@ -1,4 +1,4 @@
-use super::drag::move_landings;
+use super::drag::ghost_landings;
 use super::input::midi_clip_span;
 use super::layout::x_of;
 use super::rulers::{is_ruler_point_marker, marker_colour, marker_lane, stripe};
@@ -103,8 +103,7 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     // Outline of where a clip move lands (the lanes draw the clips themselves there). A copy
     // also marks each outline with a plus and shows the copy pointer, so it doesn't rest on colour.
     if let Some(Gesture::MoveClips(drag)) = &app.gesture {
-        let plan = &drag.plan;
-        for (clip, (_, d, start)) in plan.moving.iter().zip(move_landings(plan, drag.delta, drag.copy)) {
+        for (clip, d, start) in ghost_landings(drag) {
             let len = clip.length;
             if let Some((_, r)) = app.edit_layout.rows.iter().find(|(i, _)| *i == d.0) {
                 let x0 = x_of(s, tl, start);
