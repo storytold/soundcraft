@@ -24,6 +24,16 @@ impl SoundApp {
         (fresh && !self.engine.session().tracks.iter().any(|t| t.mixer.record_arm)).then_some(why)
     }
 
+    /// Where a punch on the fly begins: the audio engine's own playhead as the input is armed.
+    /// The transport's copy is read back once per frame, after the frame's requests, so by now
+    /// it can be a callback or more behind, and the take would be placed that much early.
+    fn punch_in_at(&self) -> Samples {
+        match &self.player {
+            Some(p) if self.is_playing() => p.position(),
+            _ => self.position(),
+        }
+    }
+
     /// Current transport position (playhead while playing, else the edit insertion).
     pub fn position(&self) -> Samples {
         if self.engine.transport.playing { self.engine.transport.position } else { self.engine.session().edit.selection.start }
@@ -155,7 +165,7 @@ impl SoundApp {
         if already_playing {
             // Punch in on the fly at the current playhead. The player hears it one output
             // latency later: MIDI played from the press on is heard from that much before it.
-            self.record_start = self.position();
+            self.record_start = self.punch_in_at();
             let rate = self.engine.session().sample_rate.hz();
             self.record_heard_lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate));
             self.punch = None;
@@ -678,6 +688,29 @@ mod tests {
             assert_eq!(streamed, !punch_out, "punch-out: {punch_out}");
         }
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// A punch on the fly starts where the audio engine's playhead is as the pass begins, not
+    /// at the position the transport last read back from it (a callback or more earlier): the
+    /// take would be placed that much early.
+    #[test]
+    fn a_punch_on_the_fly_starts_at_the_audio_engines_playhead() {
+        let engine = soundcraft_engine::Engine::default();
+        let player = soundcraft_playback::Player::new(engine.session_arc());
+        let mut app = SoundApp::new(engine, Some(player), crate::Services::default());
+        // A MIDI pass needs no audio input device: a stand-in keyboard is enough.
+        app.midi_inputs = Some(soundcraft_playback::midi::MidiInputs::with_port_names(Vec::new(), vec!["Keys".into()]));
+        app.run("track.new", json!({"kind": "midi"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+        // Playing, with the position read back a callback ago; the audio engine is at 100_256 now.
+        app.engine.transport.playing = true;
+        app.engine.transport.position = 100_000;
+        app.player.as_ref().unwrap().locate(100_256);
+        app.start_recording();
+        assert!(app.engine.transport.recording, "the pass starts: {}", app.ui.status);
+        assert_eq!(app.record_start, 100_256, "the punch-in is the audio engine's playhead");
+        assert_eq!(app.take_plan.as_ref().map(|r| r.start), Some(100_256), "the take is planned from there");
     }
 
     /// A Record press while recording but not playing (a player that died mid-take, say)
