@@ -63,6 +63,12 @@ fn enter_never_replaces_an_existing_file_and_replace_does() {
     h.run_steps(3);
     assert_eq!(std::fs::read(&path).unwrap(), b"older file");
     assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExport(_))));
+    if cfg!(windows) {
+        // Windows replaces no AAF yet: the form says so and Replace stays off.
+        h.get_by_label("Replacing an existing AAF is not available on Windows yet. Choose a new file name.");
+        assert!(h.get_by_role_and_label(Role::Button, "Replace").accesskit_node().is_disabled());
+        return;
+    }
     h.get_by_role_and_label(Role::Button, "Replace").click();
     h.run_steps(3);
     assert_ne!(std::fs::read(&path).unwrap(), b"older file");

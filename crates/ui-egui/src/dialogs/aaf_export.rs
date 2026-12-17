@@ -95,12 +95,17 @@ impl AafExport {
         if exists {
             ui.label(crate::localization::text("A file with this name already exists."));
         }
+        // Windows cannot yet keep another export out while a file is swapped, so it only writes new files.
+        let refused = exists && cfg!(windows);
+        if refused {
+            ui.label(crate::localization::text("Replacing an existing AAF is not available on Windows yet. Choose a new file name."));
+        }
         if let Some(error) = &self.error {
             // Announced when it appears: focus stays on the button that failed.
             let resp = ui.label(error);
             let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Assertive));
         }
-        let ready = !self.path.trim().is_empty() && !nothing_selected;
+        let ready = !self.path.trim().is_empty() && !nothing_selected && !refused;
         // Enter exports to a new file only; replacing takes a click on Replace.
         super::buttons_enabled(ui, if exists { "Replace" } else { "Export" }, enter && !exists, ready)
             .then(|| ("file.export_aaf".to_string(), self.params(&selected, exists)))

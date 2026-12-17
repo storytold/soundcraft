@@ -117,6 +117,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   original recording.
   Embedded PCM is limited to 512 MiB on desktop and 64 MiB in the browser to allow for writer
   copies. This is not a limit on total memory. Choose an existing destination folder in either mode.
+  On Windows, export writes only new AAF files: replacing one is refused until another export can
+  be kept out while the file is swapped.
   Checked by reading the files back with craft-aaf. Third-party DAW verification remains open.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.

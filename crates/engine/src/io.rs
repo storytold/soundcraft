@@ -15,7 +15,7 @@ mod aaf_export;
 mod aaf_output {
     use super::{write_new_file, written_path};
     use crate::{EngineError, Result};
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     use std::path::Path;
     use std::path::PathBuf;
 
@@ -25,7 +25,7 @@ mod aaf_output {
 
     pub(super) struct Destination {
         pub(super) path: PathBuf,
-        #[cfg(any(unix, windows))]
+        #[cfg(unix)]
         original: Option<(same_file::Handle, super::AafStamp)>,
     }
 
@@ -34,7 +34,14 @@ mod aaf_output {
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
         let path = if replace && !cfg!(target_arch = "wasm32") { written_path(path)? } else { PathBuf::from(path) };
         crate::file_access::check_write(&path).map_err(EngineError::Io)?;
-        #[cfg(any(unix, windows))]
+        // Windows has no lock that keeps another export out between the unchanged check and the
+        // swap, so one export could silently replace another's file. Until it has one, only new
+        // files are written there. Checked before any audio file is written.
+        #[cfg(windows)]
+        if replace && path.try_exists().map_err(|e| bad(e.to_string()))? {
+            return Err(bad(format!("{}: replacing an existing AAF is not available on Windows yet; choose a new file name", path.display())));
+        }
+        #[cfg(unix)]
         let original = if replace && path.try_exists().map_err(|e| bad(e.to_string()))? {
             if !std::fs::symlink_metadata(&path).map_err(|e| bad(e.to_string()))?.is_file() {
                 return Err(bad(format!("{}: not a regular file", path.display())));
@@ -42,7 +49,6 @@ mod aaf_output {
             let file = std::fs::OpenOptions::new().write(true).open(&path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
             // Serialize cooperating exporters from version capture through publication.
             // A waiter must reopen the path after a rename, never reuse the old inode.
-            #[cfg(unix)]
             file.try_lock().map_err(|e| bad(format!("{}: cannot lock AAF for replacement ({e})", path.display())))?;
             let stamp = super::AafStamp::new(&file)?;
             Some((same_file::Handle::from_file(file).map_err(|e| bad(e.to_string()))?, stamp))
@@ -51,14 +57,14 @@ mod aaf_output {
         };
         Ok(Destination {
             path,
-            #[cfg(any(unix, windows))]
+            #[cfg(unix)]
             original,
         })
     }
 
     pub(super) fn publish(destination: Destination, bytes: &[u8]) -> Result<()> {
         let target = &destination.path;
-        #[cfg(any(unix, windows))]
+        #[cfg(unix)]
         if let Some((original, stamp)) = destination.original {
             use std::io::Write;
             crate::file_access::check_write(target).map_err(EngineError::Io)?;
@@ -69,7 +75,7 @@ mod aaf_output {
         write_new_file(path, bytes)
     }
 
-    #[cfg(any(unix, windows))]
+    #[cfg(unix)]
     fn stage_replacement(
         target: &Path,
         original: same_file::Handle,
@@ -77,6 +83,7 @@ mod aaf_output {
         write: impl FnOnce(&mut std::fs::File) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
         let meta = std::fs::symlink_metadata(target)?;
         if !meta.is_file() {
             return Err(Error::other("not a regular file"));
@@ -84,29 +91,19 @@ mod aaf_output {
         if meta.permissions().readonly() {
             return Err(ErrorKind::PermissionDenied.into());
         }
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if original.as_file().metadata()?.nlink() > 1 {
-                return Err(super::hard_link_export_error());
-            }
+        if original.as_file().metadata()?.nlink() > 1 {
+            return Err(super::hard_link_export_error());
         }
-        #[cfg(windows)]
-        let checked = super::open_existing_export(target)?;
         let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let mut staged = tempfile::NamedTempFile::new_in(dir)?;
         #[cfg(all(unix, not(target_os = "freebsd")))]
         check_acl(target, staged.path())?;
         write(staged.as_file_mut())?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::{MetadataExt, PermissionsExt};
-            let new = staged.as_file().metadata()?;
-            if (meta.uid(), meta.gid()) != (new.uid(), new.gid()) {
-                return Err(Error::other("cannot preserve AAF ownership; choose a new export path"));
-            }
-            staged.as_file().set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
+        let new = staged.as_file().metadata()?;
+        if (meta.uid(), meta.gid()) != (new.uid(), new.gid()) {
+            return Err(Error::other("cannot preserve AAF ownership; choose a new export path"));
         }
+        staged.as_file().set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
         staged.as_file().sync_all()?;
         let current = std::fs::symlink_metadata(target)?;
         if !current.is_file()
@@ -116,47 +113,9 @@ mod aaf_output {
         {
             return Err(Error::other("AAF changed during export; choose a new path or try again"));
         }
-        #[cfg(unix)]
-        {
-            check_acl(target, staged.path())?;
-            staged.persist(target).map_err(|e| e.error)?;
-        }
-        #[cfg(windows)]
-        {
-            // Keep the old name recoverable even if ReplaceFile only moves the original.
-            let tmp = staged.into_temp_path();
-            let target = std::fs::canonicalize(dir)?.join(target.file_name().ok_or(ErrorKind::InvalidInput)?);
-            let replacement = std::fs::canonicalize(&tmp)?;
-            let backup_dir = tempfile::tempdir_in(dir)?;
-            let backup = std::fs::canonicalize(backup_dir.path())?.join("original.aaf");
-            let text = |p: &Path| p.to_str().map(str::to_owned).ok_or(ErrorKind::InvalidInput);
-            let result = winsafe::ReplaceFile(&text(&target)?, &text(&replacement)?, Some(&text(&backup)?), winsafe::co::REPLACEFILE::default());
-            // The backup now names the original. Close all its handles before cleanup
-            // so volumes with deferred deletion can remove the temporary folder.
-            drop((checked, original, stamp));
-            if let Err(error) = result {
-                return Err(recover_original(&target, backup_dir, Error::other(error.to_string())));
-            }
-        }
+        check_acl(target, staged.path())?;
+        staged.persist(target).map_err(|e| e.error)?;
         Ok(())
-    }
-
-    #[cfg(windows)]
-    fn recover_original(target: &Path, dir: tempfile::TempDir, error: std::io::Error) -> std::io::Error {
-        // Never let TempDir cleanup delete the only copy. A hard link restores the
-        // name without overwriting an intervening save. Keep the backup on failure.
-        let dir = dir.keep();
-        let backup = dir.join("original.aaf");
-        if !matches!(backup.try_exists(), Ok(false)) {
-            if let Err(restore) = std::fs::hard_link(&backup, target) {
-                return std::io::Error::other(format!("{error}; could not restore ({restore}). Check {}", backup.display()));
-            }
-            if let Err(cleanup) = std::fs::remove_file(&backup) {
-                return std::io::Error::other(format!("{error}; restored, extra backup at {} ({cleanup})", backup.display()));
-            }
-        }
-        let _ = std::fs::remove_dir(dir);
-        error
     }
 
     // FreeBSD can return a nonempty ACL even for ordinary mode bits. Compare the
@@ -199,12 +158,11 @@ mod aaf_output {
         Ok(())
     }
 
-    #[cfg(all(test, any(unix, windows)))]
+    #[cfg(all(test, unix))]
     mod tests {
         use super::*;
         use std::io::Write;
 
-        #[cfg(unix)]
         #[test]
         fn aaf_export_two_writers_cannot_commit_the_same_version() {
             let dir = tempfile::tempdir().unwrap();
@@ -217,43 +175,6 @@ mod aaf_output {
             assert_eq!(std::fs::read(&path).unwrap(), b"first");
             publish(destination(name, true).unwrap(), b"second").unwrap();
             assert_eq!(std::fs::read(path).unwrap(), b"second");
-        }
-
-        #[cfg(windows)]
-        #[test]
-        fn aaf_export_successful_replacements_remove_backup_directories() {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("mix.aaf");
-            std::fs::write(&path, b"old").unwrap();
-            for data in [b"one", b"two"] {
-                publish(destination(path.to_str().unwrap(), true).unwrap(), data).unwrap();
-                assert_eq!(std::fs::read(&path).unwrap(), *data);
-                assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
-            }
-        }
-
-        #[cfg(windows)]
-        #[test]
-        fn aaf_export_restores_displaced_original_without_replacing_a_later_save() {
-            let dir = tempfile::tempdir().unwrap();
-            let target = dir.path().join("mix.aaf");
-            for later in [false, true] {
-                let temp = tempfile::tempdir_in(dir.path()).unwrap();
-                let backup = temp.path().join("original.aaf");
-                std::fs::write(&backup, b"old").unwrap();
-                if later {
-                    std::fs::write(&target, b"new").unwrap();
-                }
-                let err = recover_original(&target, temp, std::io::Error::other("interrupted"));
-                if later {
-                    assert_eq!(std::fs::read(&target).unwrap(), b"new");
-                    assert_eq!(std::fs::read(&backup).unwrap(), b"old");
-                    assert!(err.to_string().contains(backup.to_str().unwrap()));
-                } else {
-                    assert_eq!(std::fs::read(&target).unwrap(), b"old");
-                    assert!(!backup.exists());
-                }
-            }
         }
 
         #[test]
@@ -284,7 +205,6 @@ mod aaf_output {
             assert_eq!(std::fs::read(&file).unwrap(), b"later edit");
         }
 
-        #[cfg(unix)]
         #[test]
         fn aaf_export_retargeted_link_does_not_redirect_publication() {
             use std::os::unix::fs::symlink;

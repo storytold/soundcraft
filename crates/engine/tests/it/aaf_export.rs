@@ -172,6 +172,11 @@ fn audio_files_travel_with_the_aaf_and_are_never_overwritten() {
     assert_eq!(preview["tracks"][0]["clips"], 1, "{preview}");
     let refused = e.execute("file.export_aaf", &json!({"path": path}));
     assert!(refused.is_err(), "an existing AAF is not replaced unasked: {refused:?}");
+    if cfg!(windows) {
+        // Replacing is refused there; `windows_refuses_to_replace_an_aaf_and_writes_no_audio`.
+        std::fs::remove_dir_all(dir).unwrap();
+        return;
+    }
     let (second, _) = export(&mut e, &path, json!({"replace": true}));
     assert_ne!(first["audio_files"], second["audio_files"]);
     // The earlier export's audio is kept, and the reply says so.
@@ -467,13 +472,21 @@ fn a_failed_stream_read_rolls_back_the_export() {
     std::fs::write(&sentinel, b"existing audio").unwrap();
     fail_second_source(&mut e, &dir, folder.clone(), 1);
     let target = dir.join("old.aaf");
-    std::fs::write(&target, b"keep").unwrap();
-    let err = e.execute("file.export_aaf", &json!({"path":target,"audio":"files","replace":true})).unwrap_err();
+    // Windows replaces no AAF, so there the export writes a new one.
+    let replace = cfg!(unix);
+    if replace {
+        std::fs::write(&target, b"keep").unwrap();
+    }
+    let err = e.execute("file.export_aaf", &json!({"path":target,"audio":"files","replace":replace})).unwrap_err();
     assert!(err.to_string().contains("recording unavailable"), "{err}");
-    assert_eq!(std::fs::read(target).unwrap(), b"keep");
+    if replace {
+        assert_eq!(std::fs::read(&target).unwrap(), b"keep");
+    } else {
+        assert!(!target.exists());
+    }
     assert_eq!(std::fs::read(sentinel).unwrap(), b"existing audio");
     assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1 + usize::from(replace));
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -485,6 +498,10 @@ fn long_stereo_names_survive_repeated_linked_exports() {
     let path = dir.path().join("edit.aaf");
     let mut files = std::collections::HashSet::new();
     for replace in [false, true] {
+        // Windows replaces no AAF: export again beside the first export's audio instead.
+        if replace && cfg!(windows) {
+            std::fs::remove_file(&path).unwrap();
+        }
         let (_, doc) = export(&mut e, &path, json!({"replace": replace}));
         assert_eq!(doc.sources.len(), 2);
         for source in doc.sources {
@@ -504,7 +521,8 @@ fn aaf_replace_refuses_hard_links_and_removes_new_audio() {
     std::fs::write(&original, b"original").unwrap();
     std::fs::hard_link(&original, &target).unwrap();
     let error = e.execute("file.export_aaf", &json!({"path":target,"replace":true})).unwrap_err();
-    assert!(error.to_string().contains("hard-linked"), "{error}");
+    let why = if cfg!(windows) { "not available on Windows" } else { "hard-linked" };
+    assert!(error.to_string().contains(why), "{error}");
     assert_eq!(std::fs::read(&original).unwrap(), b"original");
     assert_eq!(std::fs::read(&target).unwrap(), b"original");
     assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
@@ -537,14 +555,62 @@ fn colon_in_aaf_name_does_not_make_the_wav_locator_a_url() {
 
 #[cfg(windows)]
 #[test]
-fn replace_aaf_beyond_the_legacy_windows_path_limit() {
+fn export_aaf_beyond_the_legacy_windows_path_limit() {
     let dir = tempfile::tempdir().unwrap();
     let parent = dir.path().join("a".repeat(140)).join("b".repeat(140));
     std::fs::create_dir_all(&parent).unwrap();
     let path = parent.join("mix.aaf");
-    std::fs::write(&path, b"old").unwrap();
     let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
-    export(&mut e, &path, json!({"audio":"embedded","replace":true}));
+    export(&mut e, &path, json!({"audio":"embedded"}));
+}
+
+/// Without a lock that keeps another export out until the swap, Windows could let one export
+/// replace another's AAF. It refuses before writing any audio; a new file is still written.
+#[cfg(windows)]
+#[test]
+fn windows_refuses_to_replace_an_aaf_and_writes_no_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut e = engine(ChannelFormat::Mono, &[(500, 1_000, 20)]);
+    let path = dir.path().join("mix.aaf");
+    std::fs::write(&path, b"another export").unwrap();
+    let error = e.execute("file.export_aaf", &json!({"path":path,"audio":"files","replace":true})).unwrap_err();
+    assert!(error.to_string().contains("not available on Windows"), "{error}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"another export");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1, "no audio folder or files");
+    let (reply, _) = export(&mut e, &dir.path().join("new.aaf"), json!({"audio":"files","replace":true}));
+    assert!(dir.path().join(reply["audio_files"][0].as_str().unwrap()).is_file(), "{reply}");
+}
+
+/// Another export publishes the same new AAF while this one writes its audio: this one fails,
+/// leaves that file as it is and takes back the audio it wrote.
+#[test]
+fn an_aaf_published_during_export_is_kept_and_this_exports_audio_removed() {
+    let dir = scratch("published-meanwhile");
+    let mut e = engine(ChannelFormat::Mono, &[(0, 1_000, 0)]);
+    let path = dir.join("mix.aaf");
+    let s = e.session_mut();
+    let id = SourceId(s.alloc());
+    let mut second = s.sources[0].clone();
+    second.id = id;
+    second.name = "second".into();
+    second.path = "second.wav".into();
+    s.sources.push(second);
+    let clip = Clip::audio(ClipId(s.alloc()), "second", id, 0, 2000, 1000);
+    clips_of(&mut e).push(clip);
+    let other = path.clone();
+    let stream = soundcraft_mix::open_streamed_mono(&dir.join("second.wav"), RATE as u32, FRAMES as u64, move |_, len| {
+        if !other.exists() {
+            std::fs::write(&other, b"another export").map_err(|e| e.to_string())?;
+        }
+        Ok(vec![0.5; len])
+    })
+    .unwrap();
+    e.session_mut().pool.insert(id, stream);
+    let result = e.execute("file.export_aaf", &json!({"path":path,"audio":"files"}));
+    assert!(result.is_err(), "{result:?}");
+    assert_eq!(std::fs::read(&path).unwrap(), b"another export");
+    assert!(!dir.join("mix Audio Files").exists(), "the audio this export wrote is gone");
+    std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
