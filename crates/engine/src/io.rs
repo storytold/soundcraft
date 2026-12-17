@@ -34,7 +34,15 @@ impl StagedWave {
         }
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
         crate::file_access::check_write(&self.temp).map_err(EngineError::Io)?;
-        self.temp.persist_noclobber(path).map_err(|e| EngineError::Io(e.to_string()))
+        self.temp.persist_noclobber(path).map_err(|e| EngineError::Io(e.to_string()))?;
+        #[cfg(unix)]
+        {
+            let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+            std::fs::File::open(dir)
+                .and_then(|d| d.sync_all())
+                .map_err(|err| EngineError::Io(format!("Export created but directory sync failed: {err}")))?;
+        }
+        Ok(())
     }
 }
 
