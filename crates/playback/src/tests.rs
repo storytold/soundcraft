@@ -193,6 +193,158 @@ fn a_spike_rendered_while_the_ui_holds_the_meters_arrives_later() {
     assert!(ui.tracks[&t].peak[0] > 0.85, "{:?}", ui.tracks[&t]);
 }
 
+/// A second of a 1 kHz tone at -20 dBFS on a mono track panned to the centre, and an audio thread
+/// ready to play it.
+fn tone_session() -> (Arc<Shared>, AudioState, std::sync::mpsc::Sender<Cmd>) {
+    use soundcraft_model::{ChannelFormat, Clip, SourceAudio, SourceId, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let x: Vec<f32> = (0..96_000).map(|i| 0.1 * (std::f32::consts::TAU * 1_000.0 * i as f32 / 48_000.0).sin()).collect();
+    s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![x] })));
+    let id = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "tone", SourceId(6), 0, 0, 96_000));
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    (shared, st, tx)
+}
+
+#[test]
+fn loudness_of_the_main_mix_reaches_the_ui_and_outlives_takes_and_stops() {
+    let (shared, mut st, tx) = tone_session();
+    assert_eq!(shared.meters.lock().unwrap().loudness, Loudness::default(), "nothing measured before the first block");
+    let mut out = vec![0.0f32; 2 * 512];
+    // One second.
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    let mut ui = MeterSnapshot::default();
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    let l = ui.loudness;
+    assert!(l.momentary_lufs > -40.0 && l.momentary_lufs < -10.0, "{l:?}");
+    assert!((l.integrated_lufs - l.momentary_lufs).abs() < 0.5 && (l.short_term_lufs - l.momentary_lufs).abs() < 0.5, "a steady tone: {l:?}");
+    assert!(l.true_peak_db > -30.0 && l.true_peak_db < -15.0 && l.max_momentary_lufs >= l.momentary_lufs, "{l:?}");
+    // A take starts the peaks again, not the loudness.
+    assert_eq!(shared.meters.lock().unwrap().loudness, l);
+    // Stopping zeroes the peaks; the programme's loudness stays to be read.
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    assert_eq!(ui.main.peak, [0.0; 2]);
+    assert_eq!((ui.loudness.integrated_lufs, ui.loudness.true_peak_db), (l.integrated_lufs, l.true_peak_db));
+    assert_eq!((ui.loudness.max_momentary_lufs, ui.loudness.measured_secs), (l.max_momentary_lufs, l.measured_secs));
+    // Momentary and short-term say how loud it is now: with nothing playing, nothing is measured.
+    assert_eq!((ui.loudness.momentary_lufs, ui.loudness.short_term_lufs), (soundcraft_dsp::MIN_DB, soundcraft_dsp::MIN_DB));
+    // 94 blocks of 512 frames at 48 kHz.
+    assert!((l.measured_secs - 94.0 * 512.0 / 48_000.0).abs() < 1e-9, "{l:?}");
+    // Playing on adds to the same measurement.
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+    for _ in 0..47 {
+        st.fill(&mut out, 2);
+    }
+    let more = shared.meters.lock().unwrap().loudness;
+    assert!((more.integrated_lufs - l.integrated_lufs).abs() < 0.2 && more.true_peak_db >= l.true_peak_db, "{more:?} after {l:?}");
+}
+
+/// A session at another sample rate is another programme on a new mix engine: the old reading does not stay on
+/// screen while stopped.
+#[test]
+fn a_session_at_another_rate_clears_the_loudness_shown_while_stopped() {
+    let (shared, mut st, tx) = tone_session();
+    let mut out = vec![0.0f32; 2 * 512];
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    assert!(shared.meters.lock().unwrap().loudness.integrated_lufs > -40.0);
+    let other = soundcraft_model::Session { sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(), ..Default::default() };
+    tx.send(Cmd::Session(Arc::new(other), Vec::new())).unwrap();
+    st.fill(&mut out, 2);
+    assert_eq!(shared.meters.lock().unwrap().loudness, Loudness::default());
+}
+
+#[test]
+fn resetting_the_loudness_shows_at_once_even_while_stopped() {
+    let (shared, mut st, tx) = tone_session();
+    let mut out = vec![0.0f32; 2 * 512];
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    tx.send(Cmd::Stop).unwrap();
+    st.fill(&mut out, 2);
+    let mut ui = MeterSnapshot::default();
+    take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui);
+    assert!(ui.loudness.integrated_lufs > -40.0);
+    tx.send(Cmd::ResetLoudness).unwrap();
+    st.fill(&mut out, 2);
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui), "the UI is told");
+    assert_eq!(ui.loudness, Loudness::default());
+    // The next pass starts from nothing: half a second is one momentary window and no more.
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    for _ in 0..47 {
+        st.fill(&mut out, 2);
+    }
+    let l = shared.meters.lock().unwrap().loudness;
+    assert!(l.momentary_lufs > -40.0 && l.integrated_lufs > -40.0, "{l:?}");
+}
+
+/// A reading taken after a reset was asked for is never the old programme's, also when the audio
+/// callback has not got to the request yet (what `Player::reset_loudness` and `Player::loudness`
+/// do, without a device).
+#[test]
+fn a_loudness_read_right_after_a_reset_is_not_the_old_reading() {
+    let (shared, mut st, tx) = tone_session();
+    let mut out = vec![0.0f32; 2 * 512];
+    for _ in 0..94 {
+        st.fill(&mut out, 2);
+    }
+    assert!(shared.meters.lock().unwrap().shown_loudness().integrated_lufs > -40.0);
+    // Asked for; the callback has not run since.
+    shared.meters.lock().unwrap().loudness_resets_asked += 1;
+    tx.send(Cmd::ResetLoudness).unwrap();
+    assert!(shared.meters.lock().unwrap().loudness.integrated_lufs > -40.0, "the callback's last word is still the old reading");
+    assert_eq!(shared.meters.lock().unwrap().shown_loudness(), Loudness::default());
+    let mut ui = MeterSnapshot::default();
+    assert!(take_meter_snapshot(&mut shared.meters.lock().unwrap(), &mut ui));
+    assert_eq!(ui.loudness, Loudness::default(), "nor does the window get it");
+    // The callback answers, and what it measures from then on is shown again.
+    for _ in 0..47 {
+        st.fill(&mut out, 2);
+    }
+    let shown = shared.meters.lock().unwrap().shown_loudness();
+    assert!(shown.momentary_lufs > -40.0, "{shown:?}");
+    assert_eq!(shown, shared.meters.lock().unwrap().loudness);
+}
+
+#[test]
+fn the_metronome_is_not_part_of_the_measured_loudness() {
+    let measure = |click: bool| {
+        let (shared, mut st, tx) = tone_session();
+        let mut s = (*st.session).clone();
+        s.edit.click = click;
+        tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+        let mut out = vec![0.0f32; 2 * 512];
+        let mut peak = 0.0f32;
+        for _ in 0..94 {
+            st.fill(&mut out, 2);
+            peak = out.iter().fold(peak, |a, b| a.max(b.abs()));
+        }
+        (shared.meters.lock().unwrap().loudness, peak)
+    };
+    let (quiet, tone_peak) = measure(false);
+    let (clicked, click_peak) = measure(true);
+    assert!(click_peak > tone_peak + 0.1, "the click is heard: {click_peak} over {tone_peak}");
+    assert_eq!(clicked, quiet);
+}
+
 #[test]
 fn stopping_zeroes_meters_in_place_and_removed_tracks_are_pruned() {
     let (shared, mut st, tx, t) = spike_session(100);

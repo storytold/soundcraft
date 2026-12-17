@@ -31,6 +31,7 @@ mod insert_bypass_gestures;
 mod insert_on_many_tracks;
 mod key_families;
 mod long_menu_scroll;
+mod loudness_window;
 mod marker_dialog;
 mod media_catalog;
 mod menu_search;
