@@ -154,3 +154,14 @@ fn shift_enter_and_shift_space_colour_the_selected_clips() {
         assert_eq!(focused_name(&h).as_deref(), Some(swatch), "the focus stays on the swatch");
     }
 }
+
+/// A swatch tells a screen reader its colour, not only its place, so colour is not the only way to tell swatches apart.
+#[test]
+fn each_swatch_describes_its_colour() {
+    let (h, _) = palette_open_on("Keys");
+    for (label, row, column) in [("Color 1, row 1", 0, 0), ("Color 23, row 3", 2, 22)] {
+        let [r, g, b] = palette_color(row, column).unwrap();
+        let description = h.get_by_role_and_label(Role::Button, label).accesskit_node().description();
+        assert_eq!(description.as_deref(), Some(format!("#{r:02X}{g:02X}{b:02X}").as_str()), "{label}");
+    }
+}
