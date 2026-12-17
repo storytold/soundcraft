@@ -597,6 +597,45 @@ fn linked_wav_gain_and_dissolves_preview_with_notices() {
     assert!(warnings.contains("bypassed") && warnings.contains("hard cuts"), "{warnings}");
 }
 
+/// The shared reader checks each edit against its file descriptor's declared length before it
+/// looks for the file, so a missing recording whose master clip is longer than its descriptor
+/// fails the whole read. The older reader skips missing recordings before that check. Retrying
+/// with it keeps the valid audio importable, with the missing file reported.
+#[test]
+fn a_missing_wav_whose_edit_overruns_its_descriptor_imports_through_the_older_reader() {
+    use craft_aaf::model::{CItem, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    use soundcraft_interchange::aaf::{AafOptions, read_turnover_from};
+    let f = DocAaf::new();
+    let good = f.source("Good.wav", 96000, false);
+    // Two sources of one missing file: the first gives the file descriptor 0.2 s, the second a
+    // one-second master clip, which its one-second edit uses.
+    let short = f.source("Gone.wav", 9600, false);
+    std::fs::remove_file(f.dir.join("Gone.wav")).unwrap();
+    let long = craft_aaf::model::Source { length: Tick::from_units(48000, 48000), ..short.clone() };
+    let items = vec![cut(0, 0, 10), CItem::Filler(Tick::from_units(5, 25)), cut(2, 0, 25)];
+    f.write(&Document {
+        compositions: vec![sound_composition("Partly missing", FrameRate::FPS_25, items)],
+        sources: vec![good, short, long],
+        ..Default::default()
+    });
+
+    let options = AafOptions { composition: None, base_dir: &f.dir, default_name: "Doc" };
+    let mut media = soundcraft_engine::io::LocalMedia { media_dir: Some(std::fs::canonicalize(&f.dir).unwrap()) };
+    let shared = read_turnover_from(std::fs::File::open(f.path()).unwrap(), &options, &mut media).unwrap_err().to_string();
+    assert!(shared.contains("SourceClip exceeds file length"), "the shared reader alone refuses the file: {shared}");
+
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let plan = &p["plan"];
+    let missing: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with("Missing media")).collect();
+    assert!(missing.len() == 1 && missing[0].contains("Gone.wav"), "{missing:?}");
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": f.dir, "selected": [0]})).unwrap();
+    let clips: Vec<_> = e.session().tracks.iter().flat_map(|t| t.clips()).collect();
+    assert_eq!(clips.len(), 1, "the Good.wav edit");
+    assert!(e.session().sources.iter().all(|s| s.name != "Gone.wav" && !s.path.contains("Gone")));
+}
+
 #[test]
 fn separate_mono_pcm_wav_aaf_imports_one_mono_track_per_file() {
     let f = MonoWavAaf::new(1);
