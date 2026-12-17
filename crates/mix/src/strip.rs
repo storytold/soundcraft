@@ -84,8 +84,9 @@ pub(crate) struct Strip {
     pub(crate) align: DelayLine,
     pub(crate) align_pre: DelayLine,
     pub(crate) out_extra: DelayLine,
-    /// The last block fed this track's live input to it ([`listens`]): when that stops, the input
-    /// still in its delay lines is dropped ([`Strip::forget_delay`]).
+    /// The last block ended on this track's live input, so its delay lines hold that input: when
+    /// the track stops hearing it ([`listens`]), the lines are zeroed ([`Strip::forget_delay`]). A
+    /// block that ended on its clips leaves this false, so the clip audio in the lines plays out.
     pub(crate) listening: bool,
     pub(crate) outbuf: Vec<Vec<f32>>,
     pub(crate) failures: PluginFailures,
@@ -590,13 +591,15 @@ pub(crate) fn listens(s: &Session, t: &Track, live: &LiveInput<'_>) -> bool {
 pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &HashMap<BusId, BusBuf>, live: &LiveInput<'_>, blk: Block) {
     let Block { pos, frames, any_solo } = blk;
     zero_buf(&mut strip.buf, frames);
-    // A track that stops hearing its input (the option or its monitor switch turned off) drops
-    // the input its delay compensation still holds, instead of playing it out after the switch.
-    let listening = listens(s, t, live);
-    if strip.listening && !listening {
+    // A track that stops hearing its input (the option or its monitor switch turned off, or the
+    // recording pass over) drops the input its delay compensation still holds, instead of playing
+    // it out after the switch. Only when the last block ended on that input: after a pre-roll,
+    // post-roll or punch-out the lines hold clip audio, which plays out.
+    if strip.listening && !listens(s, t, live) {
         strip.forget_delay();
     }
-    strip.listening = listening;
+    // Whether this block ends on live input, set by the arm that feeds it.
+    let mut ends_on_input = false;
     let mut input_age = SignalAge::Known(0);
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     match t.kind {
@@ -607,6 +610,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                     || (t.mixer.record_arm && (live.monitor_only || live.armed_input == ArmedInput::Input) && crate::monitors_armed_input(s))) =>
         {
             monitor_input(t, strip, live, frames);
+            ends_on_input = true;
         }
         TrackKind::Audio if live.monitor_only => {}
         // Inside the punch an armed track never plays the take it replaces. With Options > Monitor
@@ -620,13 +624,15 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
             if let ArmedInput::Punch { from, to } = live.armed_input {
                 if crate::monitors_armed_input(s) {
                     monitor_input_span(t, strip, live, from, to);
+                    ends_on_input = to == frames && !live.input.is_empty();
                 } else {
                     silence_span(strip, from, to);
                 }
             }
         }
-        // Recording with no punch range and the option off: an armed track is silent, never the
-        // take it replaces; its input is only captured (#42). The strip is already zeroed.
+        // Recording with no punch range, and the option off or no audio input: an armed track is
+        // silent, never the take it replaces (as inside a punch); its input is only captured (#42).
+        // The strip is already zeroed.
         TrackKind::Audio if t.mixer.record_arm && live.armed_input == ArmedInput::Input => {}
         // Stopped: only a track that plays live MIDI input sounds (and one that just stopped
         // doing so, to release its notes).
@@ -638,6 +644,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}
     }
+    strip.listening = ends_on_input;
     let trim = db_to_gain(t.mixer.trim_db) * if t.mixer.phase_invert { -1.0 } else { 1.0 };
     if (trim - 1.0).abs() > f32::EPSILON {
         for c in strip.buf.iter_mut() {

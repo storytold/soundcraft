@@ -1003,6 +1003,42 @@ fn delay_compensation_does_not_replay_input_after_monitoring_stops() {
     assert!(out[0][500] > 0.05, "and the fresh input is heard");
 }
 
+/// Delay compensation drops only live input, never clip audio: with the option on, an armed track
+/// that plays its clips in the pre-roll of a punch keeps playing them without a gap when the
+/// recording pass ends and playback goes on, and when the option turns off.
+#[test]
+fn delay_compensation_keeps_clip_audio_when_a_recording_pass_ends() {
+    for turn_off in [false, true] {
+        let (mut s, armed) = session_with_dc(0.5, 48_000);
+        s.edit.click = false;
+        let tr = s.track_mut(armed).unwrap();
+        tr.mixer.record_arm = true;
+        tr.mixer.input = Route::Hardware("In 1".into());
+        s.edit.set_flag(crate::MONITOR_ARMED_INPUT, true);
+        let latent = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut comp = Insert::new("compressor");
+        comp.params.insert("lookahead".into(), 5.0);
+        s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
+        let mut eng = MixEngine::new(48_000.0, 512);
+        eng.input = vec![vec![0.0; 512]];
+        eng.recording = true;
+        eng.punch = Some(Range::new(40_000, 44_000));
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        for b in 0..4i64 {
+            eng.render(&s, b * 512, 512, &mut out);
+        }
+        assert!(eng.latency > 0 && out[0][500] > 0.1, "the pre-roll plays the clip through the alignment delay");
+        if turn_off {
+            s.edit.set_flag(crate::MONITOR_ARMED_INPUT, false);
+        } else {
+            eng.recording = false;
+        }
+        eng.render(&s, 2048, 512, &mut out);
+        let gap = out[0].iter().filter(|x| x.abs() < 0.1).count();
+        assert_eq!(gap, 0, "option turned off: {turn_off}; {gap} frames of the clip were dropped");
+    }
+}
+
 /// A reset (stop, locate) must clear the cached clip EQ/compressor history too.
 #[test]
 fn reset_clears_clip_effect_history() {
