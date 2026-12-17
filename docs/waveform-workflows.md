@@ -1,7 +1,7 @@
 
 ### Monitor spectral selections, compare edits and target individual channels
 
-Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
+Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair in brush mode or with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
 
 ### Edit long clips in sections, switch clips and save waveform selections
 
@@ -14,3 +14,7 @@ Open Audio tools > Diagnostics and scan a time selection. clip.wave_scan returns
 ### Preview and apply ordered waveform effect racks with presets
 
 In Audio tools > Effect rack add, bypass, reorder or remove up to twelve built-in offline effects. Preview or enable Refresh preview on change to render the selected interval again. This is a synchronous render, so long selections may pause the UI. Capture preset exposes editable JSON to copy and reuse. Presets are not persisted across sessions automatically. Operation rack accepts a rack array of objects with id, bypass and params. No tails are appended beyond the selection.
+
+Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit that would split a fade is refused.
+
+Scan positions are offsets from the beginning of the scanned interval.

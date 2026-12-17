@@ -59,13 +59,20 @@ impl Editor {
             }
         }
         ui.collapsing(text("Preset JSON"), |ui| {
-            ui.text_edit_multiline(&mut rack.saved);
+            let label = ui.label(text("Preset JSON"));
+            ui.text_edit_multiline(&mut rack.saved).labelled_by(label.id);
             if ui.button(text("Capture preset")).clicked() {
                 rack.saved = json!(rack.slots).to_string();
             }
             if ui.button(text("Load preset")).clicked() {
-                match serde_json::from_str::<Value>(&rack.saved).map_err(|e| e.to_string()).and_then(|v| rack::parse(&v).map_err(|e| e.to_string())) {
-                    Ok(slots) => rack.slots = slots,
+                match serde_json::from_str::<Value>(&rack.saved)
+                    .map_err(|e| e.to_string())
+                    .and_then(|v| if v == json!([]) { Ok(Vec::new()) } else { rack::parse(&v).map_err(|e| e.to_string()) })
+                {
+                    Ok(slots) => {
+                        rack.slots = slots;
+                        self.message.clear();
+                    }
                     Err(e) => self.message = e,
                 }
             }
@@ -79,6 +86,9 @@ impl Editor {
         let slots = json!(rack.slots);
         let mut p = self.params("rack");
         p["rack"] = slots;
+        if refresh && self.studio.rack.slots.is_empty() && app.wave_origin.is_some() {
+            app.stop_play();
+        }
         if refresh && !self.studio.rack.slots.is_empty() {
             self.listen(app, &p, "after");
         }
