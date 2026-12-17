@@ -348,8 +348,8 @@ fn saved_name(file: &Path) -> Option<String> {
     serde_json::from_reader::<_, Named>(std::io::BufReader::new(read)).ok().map(|n| n.name)
 }
 
-/// Open `left` as an unsaved version of the session it came from, so Save writes it back there,
-/// with the takes of a recording that never finished placed as Stop would have. Returns the
+/// Open `left` as an unsaved version of the session it came from, so Save writes it back there
+/// (unless that file may have been saved since the autosave: then Save asks where), with the takes of a recording that never finished placed as Stop would have. Returns the
 /// media that couldn't be loaded.
 pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     recover_with_status(e, left).map(|(missing, _)| missing)
@@ -401,10 +401,11 @@ pub fn recover_with_status(e: &mut Engine, left: &Leftover) -> Result<(Vec<Strin
 /// `file` may hold work newer than an autosave written at `time`, when it was `len` bytes long:
 /// unless it is strictly older than the autosave and still that long. A tie counts as newer, as
 /// coarse filesystem timestamps can give a later save the autosave's own; so does a file whose
-/// time can't be read, so the recovery never takes a file it can't tell is older.
+/// time can't be read, and one whose length then is unknown (`None`: not recorded or not
+/// readable), so the recovery never takes a file it can't tell is the one the autosave came from.
 fn saved_since(file: &Path, time: SystemTime, len: Option<u64>) -> bool {
     let Ok(meta) = std::fs::metadata(file) else { return true };
-    !meta.modified().is_ok_and(|m| m < time) || len.is_some_and(|l| l != meta.len())
+    !meta.modified().is_ok_and(|m| m < time) || len != Some(meta.len())
 }
 
 /// The takes of the recording `left` holds the plan of, repaired, minus those already in `s`.
@@ -538,8 +539,8 @@ fn take_folders(left: &Leftover) -> Vec<PathBuf> {
 }
 
 /// Make the header of the take recorded at `path`, which is at `file` now, cover all the audio in
-/// it; returns its frames. The recorder rewrites the header only every second, so a crash leaves
-/// up to a second uncovered. Only a regular file in one of `folders` that starts with the header
+/// it, cutting off the start of a frame it ends in; returns its frames. The recorder rewrites the
+/// header only every second, so a crash leaves up to a second uncovered. Only a regular file in one of `folders` that starts with the header
 /// the recorder writes is touched.
 fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> std::io::Result<u64> {
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
@@ -804,6 +805,41 @@ mod tests {
         let mut longer = Engine::default();
         recover(&mut longer, &left).unwrap();
         assert_eq!(longer.path, None, "a save that changed the file, stamped before the autosave");
+    }
+
+    /// An autosave whose record of the session file's length is missing or unreadable can't show
+    /// that file is the one it came from: the recovery gets no file, and the file is left as it is.
+    #[test]
+    fn a_recovery_without_a_readable_origin_length_gets_no_file() {
+        let dir = Gone(folder("autosave-no-origin-length"));
+        let path = dir.0.join("Song/Song.scraft");
+        let mut e = Engine::default();
+        record(&mut e, 0.5);
+        crate::io::save_session(&mut e, &path.to_string_lossy()).unwrap();
+        backdate(&path);
+        record(&mut e, -0.25);
+        let mut a = Autosave::create(&dir.0.join("Autosave"), "Song").unwrap();
+        a.write(e.session(), e.path.as_deref(), None).unwrap();
+        drop(a);
+        let left = leftovers(&dir.0.join("Autosave")).remove(0);
+        let before = std::fs::read(&path).unwrap();
+        let mut known = Engine::default();
+        recover(&mut known, &left).unwrap();
+        assert_eq!(known.path, left.origin, "with its length recorded, the session's own file");
+
+        for written in [None, Some("not a length"), Some("")] {
+            let record = left.dir.join(ORIGIN_LEN);
+            match written {
+                None => std::fs::remove_file(&record).unwrap(),
+                Some(text) => std::fs::write(&record, text).unwrap(),
+            }
+            let mut r = Engine::default();
+            recover(&mut r, &left).unwrap();
+            assert_eq!(r.path, None, "{written:?}");
+            assert_eq!(levels(&r), [0.5, -0.25], "{written:?}: with all its audio");
+            assert!(r.execute("session.save", &json!({})).is_err(), "{written:?}: Save asks where");
+            assert_eq!(std::fs::read(&path).unwrap(), before, "{written:?}: the session file is left as it was");
+        }
     }
 
     #[test]
