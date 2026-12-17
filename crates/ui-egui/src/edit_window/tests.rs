@@ -5077,9 +5077,11 @@ fn middle_pan_uses_the_press_position_for_queued_motion_and_stops_on_focus_loss(
         egui::Event::PointerMoved(end),
     ]);
     h.step();
-    assert!(h.state().engine.session().edit.zoom.scroll > scroll);
+    assert_eq!(h.state().edit_layout.middle_pan, Some(end), "captured position after queued motion");
+    let actual = h.state().engine.session().edit.zoom.scroll;
+    assert!(actual > scroll, "horizontal scroll after {press:?} -> {end:?}: {scroll} -> {actual}");
     assert!(h.state().edit_layout.scroll_y > y);
-    assert_eq!(h.state().edit_layout.middle_pan, Some(end));
+    h.input_mut().focused = false;
     h.input_mut().events.push(egui::Event::WindowFocused(false));
     h.step();
     assert!(h.state().edit_layout.middle_pan.is_none());
@@ -5153,8 +5155,9 @@ fn middle_pan_keeps_instrument_lane_and_shell_drop_routing() {
         egui::Event::PointerMoved(end),
     ]);
     step_with_hook(&mut h);
-    assert!(h.state().edit_layout.middle_pan.is_some());
-    assert!(h.state().engine.session().edit.zoom.scroll > scroll);
+    assert_eq!(h.state().edit_layout.middle_pan, Some(end), "captured position after queued motion");
+    let actual = h.state().engine.session().edit.zoom.scroll;
+    assert!(actual > scroll, "horizontal scroll after {press:?} -> {end:?}: {scroll} -> {actual}");
     h.input_mut().dropped_files.push(std::sync::Arc::new(Dropped("sample.wav".into())));
     step_with_hook(&mut h);
     let reads = h.state_mut().take_sample_reads();
