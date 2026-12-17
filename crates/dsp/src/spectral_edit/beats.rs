@@ -75,7 +75,15 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     if !power.is_finite() || power < 1e-8 {
         return None;
     }
-    if let Some(grid) = adaptive::follow(&x, rate, hop) {
+    if let Some(mut grid) = adaptive::follow(&x, rate, hop) {
+        if let [.., a, b] = grid.beats.as_slice()
+            && (b + (b - a)).abs_diff(n) <= hop / 2
+            && *b < n
+        {
+            grid.beats.push(n);
+            grid.tempo = adaptive::tempi(&grid.beats, rate);
+            grid.bpm = 60. * rate as f64 * (grid.beats.len() - 1) as f64 / (n - grid.beats[0]) as f64;
+        }
         return Some(grid);
     }
     let correlation = |lag: usize| x.iter().zip(x.iter().skip(lag)).map(|(a, b)| a * b).sum::<f32>() / power;
@@ -83,7 +91,12 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     let weight = |i: usize| scores[i] + 0.85 * (scores[i - 1] + scores[i + 1]) + 0.45 * (scores[i - 2] + scores[i + 2]);
     let lag = ((fps * 0.30) as usize..=fps as usize).max_by(|&a, &b| weight(a).total_cmp(&weight(b)))?;
     let half = lag / 2;
-    let lag = if (half as f64) >= fps * 0.30 && weight(half) > 0.62 * weight(lag) { half } else { lag };
+    let lag = if (half as f64) >= fps * 0.30 && weight(half) > 0.62 * weight(lag) && ((lag as f64) >= fps * 0.78 || weight(half) > 0.92 * weight(lag))
+    {
+        half
+    } else {
+        lag
+    };
     let confidence = weight(lag).min(1.);
     if confidence < 0.24 {
         return None;
@@ -125,8 +138,12 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     let step = hits.iter().map(|(i, t)| (i - mean) * t).sum::<f64>() / hits.iter().map(|(i, _)| (i - mean).powi(2)).sum::<f64>();
     let offset = hits.iter().map(|(i, t)| t - step * i).sum::<f64>() / count;
     let mut beats: Vec<_> = (0..strength.len()).map(|i| ((offset + i as f64 * step) * hop as f64).round() as usize).take_while(|i| *i < n).collect();
-    let boundary = ((offset + strength.len() as f64 * step) * hop as f64).round() as usize;
+    let nearest = ((n as f64 / hop as f64 - offset) / step).round();
+    let boundary = ((offset + nearest * step) * hop as f64).round() as usize;
     if boundary.abs_diff(n) <= hop / 2 {
+        if beats.last().is_some_and(|b| b.abs_diff(n) <= hop / 2) {
+            beats.pop();
+        }
         beats.push(n);
     }
     Some(Grid { tempo: Vec::new(), bpm: 60. * fps / step, confidence, beats, meter: accent(&strength) })
@@ -150,6 +167,12 @@ mod tests {
             x[i * 19200] = if i % 2 == 0 { 1. } else { 0.4 };
         }
         assert!((detect(&[&x], 48000).unwrap().bpm - 150.).abs() < 1.);
+        let mut x = vec![0.; 16 * 34560];
+        for i in 0..16 {
+            x[i * 34560] = 1.;
+            x[i * 34560 + 17280] = 0.5;
+        }
+        assert!((detect(&[&x], 48000).unwrap().bpm - 83.333).abs() < 1.);
     }
     #[test]
     fn waveform_tempo_steps_and_ramps_keep_phase() {

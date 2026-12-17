@@ -55,6 +55,7 @@ pub(super) fn process(
     channels: &mut [Vec<f32>],
     range: std::ops::Range<usize>,
     channel: Option<usize>,
+    edges: (bool, bool),
 ) -> Result<()> {
     let duck = p["operation"] == "duck";
     let key = if duck {
@@ -93,8 +94,8 @@ pub(super) fn process(
                 *x = x.signum() * (x.abs().min(0.85) + 0.13 * (excess / 0.13).tanh());
             }
         }
-        let right = range.end < ch.len();
-        super::blend_edges(&mut ch[range.clone()], &dry, range.start > 0, right, s.sample_rate.hz());
+
+        super::blend_edges(&mut ch[range.clone()], &dry, edges.0, edges.1, s.sample_rate.hz());
     }
     Ok(())
 }

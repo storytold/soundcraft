@@ -95,3 +95,24 @@ impl Editor {
         }
     }
 }
+
+impl Batch {
+    pub(super) fn invalidated(&mut self, ctx: &egui::Context) -> bool {
+        if !self.pending.is_empty() {
+            self.pending.clear();
+            self.rows.push(text("Batch stopped").to_owned());
+        }
+        if self.rows.is_empty() {
+            return false;
+        }
+        let mut open = true;
+        egui::Window::new(text("Batch stopped")).open(&mut open).show(ctx, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for row in &self.rows {
+                    ui.label(row);
+                }
+            });
+        });
+        open
+    }
+}
