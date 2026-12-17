@@ -137,11 +137,19 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context) 
                 } else {
                     Duration::from_secs(90)
                 };
-                let (req, rrx) = ControlRequest::new(method, params);
+                let (mut req, rrx) = ControlRequest::new(method, params);
+                let pending = req.bind_waveform(&ctx);
                 match tx.try_send(req) {
                     Ok(()) => {
                         ctx.request_repaint();
-                        let mut r = rrx.recv_timeout(timeout).unwrap_or_else(|_| json!({"ok": false, "error": "timeout"}));
+                        let mut r = match rrx.recv_timeout(timeout) {
+                            Ok(result) => result,
+                            Err(_) if pending.is_some_and(|flag| !flag.swap(false, std::sync::atomic::Ordering::AcqRel)) => {
+                                // Already running: never report a timeout for a write that can still commit.
+                                rrx.recv().unwrap_or_else(|_| json!({"ok":false,"error":"control disconnected"}))
+                            }
+                            Err(_) => json!({"ok":false,"error":"timeout"}),
+                        };
                         if let Some(o) = r.as_object_mut() {
                             o.insert("id".into(), id);
                         }

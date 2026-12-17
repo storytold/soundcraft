@@ -116,6 +116,7 @@ impl Editor {
             params["clip"] = json!(id);
             params["six"] = json!(m.six);
             params["gpu"] = json!(m.gpu);
+            m.warning.clear();
             params["output_folder"] = json!(m.folder);
             params["whole"] = json!(m.whole);
             m.queue.push_back(params);
@@ -172,15 +173,16 @@ impl Editor {
                 Ok(v) => {
                     if let Some(warning) = v["export_warning"].as_str() {
                         m.warning = warning.to_string();
-                        app.ui.status.clone_from(&m.warning);
-                        app.ui.announcement.clone_from(&m.warning);
-                        app.ui.announcements += 1;
                     }
                     self.message = crate::localized_format!(
                         "{} muted tracks on {}",
                         v["stems"].as_array().map_or(0, Vec::len),
                         v["device"].as_str().unwrap_or_default()
-                    )
+                    );
+                    if !m.warning.is_empty() {
+                        self.message.push_str(" — ");
+                        self.message.push_str(&m.warning);
+                    }
                 }
             }
         }

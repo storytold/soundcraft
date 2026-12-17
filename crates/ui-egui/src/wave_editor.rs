@@ -101,6 +101,11 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    // Defer the whole editor, including local completions, to an unscoped pass.
+    if app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some() {
+        ctx.request_repaint();
+        return;
+    }
     show_editor(app, ctx);
     if let Some((p, _)) = &app.live_rack
         && !app.wave_editor.as_ref().is_some_and(|ed| {
@@ -186,6 +191,9 @@ impl Editor {
         Self::at_page(app, clip, 0)
     }
     fn at_page(app: &SoundApp, clip: ClipId, page: usize) -> Result<Self, String> {
+        if soundcraft_engine::file_access::current().is_some() {
+            return Err(text("Open the waveform editor locally").to_owned());
+        }
         let key = key(app, clip).ok_or_else(|| text("Select one audio clip").to_owned())?;
         let view = files::page(app.engine.session(), clip, page).map_err(|e| e.to_string())?;
         let audio = soundcraft_engine::cmd::waveform::samples(&view, clip).map_err(|e| e.to_string())?;
