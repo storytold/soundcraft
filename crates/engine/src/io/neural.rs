@@ -36,6 +36,9 @@ fn receive(input: &[Vec<f32>], mut source: impl Read) -> io::Result<Parts> {
 }
 
 fn worker() -> Result<Command> {
+    if crate::file_access::current().is_some() {
+        return Err(fail("Start the local processor outside automation"));
+    }
     let unavailable = || fail("Install the local Hybrid Demucs environment first (docs/neural-stems.md)");
     let root = std::env::var_os(if cfg!(windows) { "LOCALAPPDATA" } else { "HOME" })
         .map(std::path::PathBuf::from)

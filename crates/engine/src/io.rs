@@ -13,17 +13,26 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Write a new waveform export, refusing to replace any existing file.
 pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<()> {
-    use std::io::Write;
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     let bytes = craft_audio::encode(data, &EncodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
     if cfg!(target_arch = "wasm32") {
         return write_file(&path.to_string_lossy(), &bytes);
     }
-    let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| EngineError::Io(e.to_string()))?;
-    if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
-        drop(file);
-        let _ = std::fs::remove_file(path);
-        return Err(EngineError::Io(err.to_string()));
+    publish_new(path, &bytes)
+}
+
+// Keep failed writes private. Never unlink the public destination by name.
+fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
+    use std::io::Write;
+    let err = |e: std::io::Error| EngineError::Io(e.to_string());
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut tmp = tempfile::Builder::new().prefix(".soundcraft-").tempfile_in(dir).map_err(err)?;
+    tmp.write_all(bytes).and_then(|_| tmp.as_file().sync_all()).map_err(err)?;
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    tmp.persist_noclobber(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(dir).and_then(|f| f.sync_all()) {
+        log::warn!("Export published but directory sync failed: {e}");
     }
     Ok(())
 }
