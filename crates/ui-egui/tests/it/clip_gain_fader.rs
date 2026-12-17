@@ -161,7 +161,14 @@ fn alt_click_must_start_on_the_same_gain_icon_even_when_events_are_queued() {
 
         // The same event route with both endpoints inside still resets.
         if queued {
-            frame_with_modifiers(&ctx, &mut app, vec![button_at(inside, true), button_at(inside, false)], modifiers);
+            // A later move inside must not turn an outside release into a reset.
+            frame_with_modifiers(&ctx, &mut app, vec![button_at(outside, true), button_at(outside, false), Event::PointerMoved(inside)], modifiers);
+            assert!(ctx.input(|i| i.pointer.primary_clicked()));
+            assert_eq!(app.engine.session().find_clip(clip.id).unwrap().1.gain_db, -6.0);
+            // A later move outside must not hide the valid release.
+            frame_with_modifiers(&ctx, &mut app, vec![button_at(inside, true), button_at(inside, false), Event::PointerMoved(outside)], modifiers);
+            assert!(ctx.input(|i| i.pointer.primary_clicked()));
+            assert_eq!(ctx.input(|i| i.pointer.interact_pos()), Some(outside));
         } else {
             alt_click(&ctx, &mut app, inside);
         }

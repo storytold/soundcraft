@@ -559,7 +559,8 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     // Alt-click resets only the on-clip gain control. Keep the click away from the
     // active tool and the gain line, and leave selection and envelope points alone.
     let reset = if resp.clicked_by(egui::PointerButton::Primary) && mods.alt && !mods.shift && !mods.ctrl && !mods.command {
-        gain_icon_at(p).filter(|c| Some(c.id) == reset_release)
+        // The pointer may have moved again after the release in this frame.
+        reset_release.and_then(|id| track.clips().iter().find(|c| c.id == id))
     } else {
         None
     };
