@@ -195,6 +195,9 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let id = clip_id(p, EDIT)?;
     let page = files::page_number(p)?;
+    if p["operation"] == "trim" {
+        super::clip::detach_baked_warp(e.session_mut(), id);
+    }
     if e.session().find_clip(id).is_some_and(|(_, c)| c.length <= files::PAGE as i64) && page == 0 {
         return apply(e, p, &e.session_arc(), 0);
     }
@@ -476,8 +479,21 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
     // Preflight the entire selection before registering even the first source.
     let rate = e.session().sample_rate.hz();
     for clip in cb.tracks.iter().flatten() {
-        if cb.audio_detached && clip.source().is_some_and(|id| !cb.retained_audio.contains_key(&id)) {
-            return Err(bad("edit.paste", "Audio belongs to a different session. Copy it again in this session."));
+        if cb.audio_detached
+            && let Some(id) = clip.source()
+        {
+            let mismatch = || bad("edit.paste", "Audio belongs to a different session. Copy it again in this session.");
+            let media = cb.retained_audio.get_mut(&id).ok_or_else(mismatch)?;
+            let target = e.session().pool.get(id).ok_or_else(mismatch)?;
+            if !std::sync::Arc::ptr_eq(&media.1, target)
+                && (soundcraft_mix::streamed(target).is_some()
+                    || soundcraft_mix::streamed(&media.1).is_some()
+                    || media.1.buffer.sample_rate != target.buffer.sample_rate
+                    || media.1.buffer.channels != target.buffer.channels)
+            {
+                return Err(mismatch());
+            }
+            media.1 = std::sync::Arc::clone(target);
         }
         if let Some(media) = clip.source().and_then(|id| cb.retained_audio.get(&id))
             && media.1.buffer.sample_rate != rate
@@ -643,9 +659,19 @@ mod tests {
         assert_eq!(e.clipboard.tracks.len(), 2);
         assert!(super::super::edit::clipboard_for_paste(&mut e, 2).is_err());
         assert_eq!(e.session().next_id, next);
-        e.replace_session((*original).clone());
+        let source = original.find_clip(id).unwrap().1.source().unwrap();
+        let mut unrelated = Session::default();
+        let mut wrong = original.pool.get(source).unwrap().buffer.clone();
+        wrong.channels[0][0] += 1.;
+        assert_eq!(crate::io::add_source(&mut unrelated, "other", wrong, None, FileFormat::Wav), source);
+        e.replace_session(unrelated);
         assert!(super::super::edit::clipboard_for_paste(&mut e, 2).is_err());
-        assert!(e.clipboard.retained_audio.is_empty());
+        e.replace_session((*original).clone());
+        let next = e.session().next_id;
+        let cb = super::super::edit::clipboard_for_paste(&mut e, 2).unwrap();
+        assert_eq!(cb.tracks[1][0].source(), Some(source));
+        assert_eq!(e.session().next_id, next);
+        assert!(std::sync::Arc::ptr_eq(e.session().pool.get(source).unwrap(), original.pool.get(source).unwrap()));
     }
     #[test]
     fn waveform_clipboard_survives_history_swaps() {
