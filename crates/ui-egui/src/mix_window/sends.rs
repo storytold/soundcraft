@@ -709,6 +709,35 @@ mod tests {
     }
 
     #[test]
+    fn moving_or_copying_a_send_onto_a_used_slot_announces_its_changed_pre_fader() {
+        let (mut app, track) = app_with_send();
+        app.run("mix.send", json!({"track": track.0, "slot": "b", "bus": "Verb", "pre_fader": true})).unwrap();
+        app.run("mix.send", json!({"track": track.0, "slot": "c", "bus": "Verb"})).unwrap();
+        let mut h = send_harness(app);
+        assert_send_status(&mut h, None);
+        let pre = "Send A for Vox: Pre-fader";
+        let post = "Send A for Vox: Post-fader";
+        let transfer = |slot: &str, to_slot: &str, copy: bool| json!({"track": track.0, "slot": slot, "to_slot": to_slot, "copy": copy});
+
+        // The pre-fader B copied onto the post-fader A.
+        h.state_mut().run("mix.send_transfer", transfer("b", "a", true)).unwrap();
+        assert_send_status(&mut h, Some(pre));
+        // The same copy again changes nothing about A's pre/post.
+        h.state_mut().run("mix.send_transfer", transfer("b", "a", true)).unwrap();
+        assert_send_status(&mut h, None);
+        // The post-fader C moved onto A; C itself goes, and says nothing.
+        h.state_mut().run("mix.send_transfer", transfer("c", "a", false)).unwrap();
+        assert_send_status(&mut h, Some(post));
+        // Onto an empty slot there is no earlier pre/post to change.
+        h.state_mut().run("mix.send_transfer", transfer("b", "d", false)).unwrap();
+        assert_send_status(&mut h, None);
+        assert_eq!(h.state_mut().run("edit.undo", json!({})).unwrap()["undone"], true);
+        assert_send_status(&mut h, None);
+        assert_eq!(h.state_mut().run("edit.undo", json!({})).unwrap()["undone"], true);
+        assert_send_status(&mut h, Some(pre));
+    }
+
+    #[test]
     fn send_pre_fader_changes_announce_once_away_from_the_focused_toggle() {
         let (mut app, track) = app_with_send();
         app.ui.send_window = Some((track, 0));
