@@ -603,7 +603,14 @@ impl Out {
         #[cfg(any(unix, windows))]
         {
             let parent = path.parent().unwrap_or(Path::new("."));
-            let dir = tempfile::Builder::new().prefix(".soundcraft-bounce-").tempdir_in(parent)?;
+            let mut builder = tempfile::Builder::new();
+            builder.prefix(".soundcraft-bounce-");
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                builder.permissions(std::fs::Permissions::from_mode(0o700));
+            }
+            let dir = builder.tempdir_in(parent)?;
             let file = tempfile::NamedTempFile::new_in(dir.path())?;
             crate::file_access::check_write(file.path()).map_err(std::io::Error::other)?;
             Ok(Out::File(std::io::BufWriter::with_capacity(1 << 20, file), dir))
