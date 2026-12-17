@@ -56,6 +56,9 @@ fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
 }
 
 pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if p["value"] != false && soundcraft_engine::file_access::current().is_some() {
+        return Err(text("Open the waveform editor locally").to_owned());
+    }
     if app.wave_origin.is_some() {
         app.stop_play();
     }
@@ -398,7 +401,7 @@ impl Editor {
                             if ui.button(text(label)).clicked(){
                                 let id=if action.contains('.') {action}else{"clip.waveform_edit"};
                                 let p=json!({"clip":self.clip.0,"start":self.selection.start,"page":self.page,"end":self.selection.end,"operation":action,"path":self.path});
-                                self.message=match app.run(id,p){Ok(_)=>text("Done").to_owned(),Err(e)=>e};
+                                self.message=match app.run(id,p){Ok(v) if v["download_requested"]==true=>text("Download requested").to_owned(),Ok(_)=>text("Done").to_owned(),Err(e)=>e};
                             }
                         }
                     });
@@ -411,6 +414,9 @@ impl Editor {
                     fresh.studio = std::mem::take(&mut self.studio);
                     fresh.studio.scan = Value::Null;
                     app.wave_generation = app.wave_generation.wrapping_add(1);
+                    if app.wave_origin.is_some() {
+                        app.stop_play();
+                    }
                     *self = fresh;
                 }
                 Err(msg) => self.message = msg,

@@ -77,8 +77,7 @@ impl SoundApp {
         let looped = Some(range).filter(|r| soundcraft_playback::loops(*r));
         if let Some(player) = &self.player {
             player.set_speed(1.0);
-            player.audition(std::sync::Arc::new(session));
-            player.play(range.start, Some(range.end), looped);
+            player.start_audition(std::sync::Arc::new(session), range, looped);
         } else {
             self.sim = Some((range.start, Some(range.end), looped));
         }
@@ -597,7 +596,7 @@ impl SoundApp {
         }
         // Read back the position.
         if let Some(p) = &self.player {
-            let playing = p.is_playing();
+            let playing = (self.wave_origin.is_some() && p.audition_pending()) || p.is_playing();
             let ended = self.engine.transport.playing && !playing;
             if ended {
                 p.set_speed(1.0);

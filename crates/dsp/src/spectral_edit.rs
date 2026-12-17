@@ -251,79 +251,84 @@ pub fn process_padded(
     let mut spans = Vec::new();
     shape.write_intervals(&mut spans);
     let mut work = vec![Complex32::default(); SIZE];
-    let mut cuts = Vec::new();
 
     for center in (range.start / HOP * HOP..range.end.saturating_add(HOP)).step_by(HOP) {
         analysis.frame(input, center);
-        let at = center.clamp(range.start, range.end - 1);
-        // Only combine masks that actually own the output sample. Reconstruct
-        // a separate window where a lasso starts or ends inside this FFT hop.
         let left = range.start.max(center.saturating_sub(HOP));
         let right = range.end.min(center + HOP);
         if left >= right {
             continue;
         }
-        cuts.clear();
-        cuts.extend([left, right]);
-        for &(_, lo, hi) in &spans {
-            for edge in [lo, hi.saturating_add(1)] {
-                let edge = edge.saturating_add(pad);
-                if left < edge && edge < right {
-                    cuts.push(edge);
+        let mut owners = vec![Vec::<usize>::new(); HOP + 1];
+        let mut weights = [0.0_f32; HOP + 1];
+        for (index, &(part, start, end)) in spans.iter().enumerate() {
+            let first = left.saturating_sub(pad).max(start);
+            let last = (right - 1).saturating_sub(pad).min(end);
+            if first > last {
+                continue;
+            }
+            // Evaluate inside this shape, even when the window center falls
+            // outside it. Lasso intersections are half-open at the right edge.
+            let at = center.saturating_sub(pad).clamp(first, last.min(end.saturating_sub(1)).max(first));
+            for (lo, hi) in part.window_spans(at) {
+                let low = (lo / bin).floor() as usize;
+                let high = ((hi / bin).ceil() as usize).min(HOP);
+                for k in low..=high {
+                    let f = k as f32 * bin;
+                    let weight = 1.0 - (lo - f).max(f - hi).max(0.0) / bin;
+                    if weight > 0. {
+                        weights[k] = weights[k].max(weight);
+                        if owners[k].last() != Some(&index) {
+                            owners[k].push(index);
+                        }
+                    }
                 }
             }
         }
-        cuts.sort_unstable();
-        cuts.dedup();
-        for segment in cuts.windows(2) {
-            let t = segment[0].saturating_sub(pad);
-            let mut mask = [0.0_f32; HOP + 1];
-            for (lo, hi) in spans.iter().filter(|&&(_, a, b)| a <= t && t <= b).flat_map(|(part, _, _)| part.window_spans(at.saturating_sub(pad))) {
-                let first = (lo / bin).floor() as usize;
-                let last = ((hi / bin).ceil() as usize).min(HOP);
-                if first > last {
-                    continue;
-                }
-                for (j, m) in mask[first..=last].iter_mut().enumerate() {
-                    let f = (first + j) as f32 * bin;
-                    *m = m.max(1.0 - (lo - f).max(f - hi).max(0.0) / bin);
-                }
-                covered = true;
+        // Reconstruct disjoint bin groups once. Only shapes selecting those
+        // bins contribute to their common envelope, including in overlaps.
+        let mut groups = std::collections::BTreeMap::<Vec<usize>, Vec<usize>>::new();
+        for (k, ids) in owners.into_iter().enumerate() {
+            if !ids.is_empty() {
+                groups.entry(ids).or_default().push(k);
             }
-            work.copy_from_slice(&analysis.bins);
-            for (k, b) in work.iter_mut().enumerate() {
-                let w = mask[k.min(SIZE - k)];
-                if w <= 0.0 {
-                    *b = Complex32::default();
-                    continue;
-                }
-                *b = match change {
-                    Change::Gain(g) => *b * ((g - 1.0) * w),
-                    Change::Repair(strength) => (replacement(&refs, k, center, *b) - *b) * (w * strength),
+        }
+        for (ids, bins) in groups {
+            covered = true;
+            work.fill(Complex32::default());
+            for k in bins {
+                let b = analysis.bins[k];
+                work[k] = match change {
+                    Change::Gain(g) => b * ((g - 1.) * weights[k]),
+                    Change::Repair(strength) => (replacement(&refs, k, center, b) - b) * (weights[k] * strength),
                 };
+                if k != 0 && k != HOP {
+                    work[SIZE - k] = work[k].conj();
+                }
             }
             inv.process_with_scratch(&mut work, &mut scratch);
-            for pos in segment[0]..segment[1] {
-                diff[pos - range.start] += work[pos + HOP - center].re / SIZE as f32;
+            for pos in left..right {
+                let at = pos.saturating_sub(pad);
+                let mut envelope = 0.0_f32;
+                for &index in &ids {
+                    let (_, lo, hi) = spans[index];
+                    if !(lo..=hi).contains(&at) {
+                        continue;
+                    }
+                    let width = ramp.min((hi - lo) / 2).max(1);
+                    let edge = (at - lo).min(hi - at).saturating_add(1).min(width);
+                    envelope = envelope.max(edge as f32 / width as f32);
+                }
+                let outer = (pos - range.start + 1).min(range.end - pos) as f32 / ramp as f32;
+                diff[pos - range.start] += work[pos + HOP - center].re / SIZE as f32 * envelope.min(outer);
             }
         }
     }
     if !covered {
         return Err("Draw a wider spectral selection");
     }
-    let n = range.len();
-    let start = range.start;
-    for (i, (sample, delta)) in input[range].iter_mut().zip(diff).enumerate() {
-        let at = (start + i).saturating_sub(pad);
-        let envelope = spans
-            .iter()
-            .filter(|&&(_, lo, hi)| lo <= at && at <= hi)
-            .map(|&(_, lo, hi)| {
-                let width = ramp.min((hi - lo) / 2).max(1);
-                (at - lo).min(hi - at).saturating_add(1).min(width) as f32 / width as f32
-            })
-            .fold(0.0_f32, f32::max);
-        *sample += delta * envelope.min((i + 1).min(n - i) as f32 / ramp as f32);
+    for (sample, delta) in input[range].iter_mut().zip(diff) {
+        *sample += delta;
     }
     Ok(())
 }
@@ -356,6 +361,20 @@ mod tests {
         assert_eq!(c.spans(5), vec![(0.0, 4.0), (16.0, 25.0)]);
     }
 
+    #[test]
+    fn waveform_overlap_keeps_each_taper_and_covers_wide_shapes() {
+        let low = || Shape::Lasso(vec![(3000, 0.), (5100, 0.), (5100, 120.), (3000, 120.)]);
+        let high = Shape::Lasso(vec![(4000, 3000.), (6000, 3000.), (6000, 4000.), (4000, 4000.)]);
+        let mut a = vec![0.2; 8192];
+        let mut b = a.clone();
+        process(&mut a, 2048..6144, 48000, &Shape::Union(vec![low(), high]), Change::Gain(0.)).unwrap();
+        process(&mut b, 2048..6144, 48000, &low(), Change::Gain(0.)).unwrap();
+        assert!(a[5000].abs() < 0.01);
+        assert!(a[5099] > 0.18);
+        for i in 5000..5100 {
+            assert!((a[i] - b[i]).abs() < 0.0001);
+        }
+    }
     #[test]
     fn waveform_union_does_not_spill_between_frequency_bands() {
         let low = Shape::Lasso(vec![(3000, 0.), (4500, 0.), (4500, 120.), (3000, 120.)]);
