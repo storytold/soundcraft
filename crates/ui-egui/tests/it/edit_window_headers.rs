@@ -537,6 +537,33 @@ fn other_buttons_and_lost_pointer_do_not_move_the_volume() {
     }
 }
 
+#[test]
+fn queued_pointer_or_focus_loss_cancels_even_if_the_pointer_returns_in_the_same_frame() {
+    for loss in [Event::PointerGone, Event::WindowFocused(false)] {
+        let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+        let db = kick(&h).mixer.volume_db;
+        let before = undo_steps(&h);
+        let from = vol_at(row);
+        h.state_mut().synthetic.extend([
+            Event::PointerMoved(from),
+            Event::PointerButton { pos: from, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE },
+        ]);
+        // Let synthetic-input exclusivity expire before queuing a single raw frame.
+        for _ in 0..15 {
+            step(&mut h);
+        }
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_some());
+        let to = from - vec2(0.0, 60.0);
+        h.input_mut().events.extend([loss, Event::WindowFocused(true), Event::PointerMoved(to)]);
+        step(&mut h);
+        assert_eq!(kick(&h).mixer.volume_db, db);
+        assert_eq!(undo_steps(&h), before);
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
+        h.input_mut().events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+        step(&mut h);
+    }
+}
+
 /// Keyboard activation keeps the value editor available independently of a pointer hold.
 fn open_volume_with_keyboard(h: &mut Harness<'_, SoundApp>) {
     h.get_by_label("Kick volume -3.0").focus();
