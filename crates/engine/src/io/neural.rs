@@ -187,7 +187,7 @@ pub(crate) fn render(
                 let (a, b) = ([a, b, c, d], [e, f, g, h]);
                 let bytes = u32::from_le_bytes(a) as usize;
                 let frames = u32::from_le_bytes(b) as usize;
-                if bytes > 8 * 1024 * 1024 || frames > 16777216 / input.len() {
+                if bytes > 18 * 1024 * 1024 || frames > 16777216 / input.len() {
                     return Err(fail("Invalid processor response"));
                 }
                 let mut buf = vec![0; bytes];

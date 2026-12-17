@@ -63,6 +63,8 @@ impl SoundApp {
             return Err(crate::localization::text("Stop recording first").to_owned());
         }
         self.live_rack = None;
+        // This preview already reflects edits made before its admission.
+        self.last_rev = self.engine.revision;
         self.wave_origin.get_or_insert(self.engine.transport.position);
         let looped = Some(range).filter(|r| soundcraft_playback::loops(*r));
         if let Some(player) = &self.player {
