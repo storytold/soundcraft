@@ -24,6 +24,17 @@ fn pick<'a, T: PartialEq>(to: &'a T, from: &T, now: &'a T) -> &'a T {
     if to != from && now == from { to } else { now }
 }
 
+/// A manual change between ticks breaks the chain for this setting. Undo should then
+/// return to the manual value, even if the tick brings it back to the original value.
+fn fold_change<T: Clone + PartialEq>(start: &mut T, end: &mut T, before: &T, after: &T) {
+    if before != after {
+        if end != before {
+            start.clone_from(before);
+        }
+        end.clone_from(after);
+    }
+}
+
 macro_rules! options {
     ($($field:ident: $ty:ty),* $(,)?) => {
         /// The settings the `options.*` commands change.
@@ -55,16 +66,11 @@ macro_rules! options {
                 }
             }
 
-            /// Take in what a later tick of the same gesture changed (`before` → `after`), and
-            /// nothing changed between ticks by commands outside the gesture.
-            pub(crate) fn fold(&mut self, before: &Self, after: &Self) {
-                $(if before.$field != after.$field {
-                    self.$field.clone_from(&after.$field);
-                })*
-                for ((on, was), is) in self.flags.iter_mut().zip(before.flags).zip(after.flags) {
-                    if was != is {
-                        *on = is;
-                    }
+            /// Extend the gesture only for settings this tick changed.
+            pub(crate) fn fold(&mut self, start: &mut Self, before: &Self, after: &Self) {
+                $(fold_change(&mut start.$field, &mut self.$field, &before.$field, &after.$field);)*
+                for (i, end) in self.flags.iter_mut().enumerate() {
+                    fold_change(&mut start.flags[i], end, &before.flags[i], &after.flags[i]);
                 }
             }
         }

@@ -201,8 +201,7 @@ impl Clipboard {
 struct HistoryEntry {
     label: String,
     doc: Arc<Session>,
-    /// The settings just before and just after the step, so Undo and Redo can tell which Options
-    /// the step itself changed from ones changed later.
+    /// Each setting spans the changes made by this step since its last manual override.
     before: undo_options::Options,
     after: undo_options::Options,
 }
@@ -588,7 +587,7 @@ impl Engine {
             if let Some(step) = self.undo.pop()
                 && let Some(first) = self.undo.last_mut()
             {
-                first.after.fold(&step.before, &step.after);
+                first.after.fold(&mut first.before, &step.before, &step.after);
             }
         }
         self.merge_key = Some(key);
@@ -799,6 +798,29 @@ mod merge_tests {
         assert_eq!(s.track(t).unwrap().mixer.volume_db, 0.0);
         assert!(s.edit.loop_playback, "set between ticks: stays");
         assert!(!s.edit.click, "changed by a tick: goes back");
+    }
+
+    #[test]
+    fn undoing_a_held_pass_restores_click_as_set_before_track_creation() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("options.click", &json!({"value": true})).unwrap();
+        e.hold_merge(Some("pass"));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        e.execute_merged("options.click", &json!({"value": false}), "manual").unwrap();
+        assert!(!e.session().edit.click);
+        e.execute_merged("track.create_click", &json!({}), "click").unwrap();
+        e.hold_merge(None);
+        let tracks = e.session().tracks.len();
+        assert!(e.session().edit.click);
+
+        assert!(e.undo());
+        assert!(e.session().tracks.len() < tracks);
+        assert!(!e.session().edit.click, "Undo must respect Click off set during the pass");
+        assert_eq!(e.session().track(t).unwrap().mixer.volume_db, 0.0);
+        assert!(e.redo());
+        assert_eq!(e.session().tracks.len(), tracks);
+        assert!(e.session().edit.click);
     }
 
     #[test]
