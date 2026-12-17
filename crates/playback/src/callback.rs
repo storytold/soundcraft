@@ -338,6 +338,10 @@ impl AudioState {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
+                        // The auditions taken for the next block go with it (both hold
+                        // `AUDITIONS`: nothing is allocated).
+                        self.mix.audition.append(&mut old.audition);
+                        self.mix.audition_lost = old.audition_lost;
                         let _ = self.garbage.send(old.drain_plugins());
                         self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
                     }
@@ -375,6 +379,10 @@ impl AudioState {
                     self.playing = false;
                     self.end = None;
                     self.looped = None;
+                    // What was rendered before the stop is not heard after it (an audition or a
+                    // monitored input would play it first).
+                    self.pending_len = 0;
+                    self.read = 0.0;
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
@@ -656,14 +664,18 @@ impl AudioState {
     /// renders. What does not fit counts as dropped: every auditioned note is released after
     /// the ones it gets.
     fn take_auditions(&mut self) {
-        while let Some(a) = self.shared.audition.pop() {
+        // The loss first, then where the queue ends: what was accepted before a loss is all
+        // taken in this block, and the release that recovers from it comes after.
+        let lost = self.shared.audition.take_lost();
+        let end = self.shared.audition.end();
+        while let Some(a) = self.shared.audition.pop_before(end) {
             if self.mix.audition.len() < self.mix.audition.capacity() {
                 self.mix.audition.push(a);
             } else {
                 self.mix.audition_lost = true;
             }
         }
-        if self.shared.audition.take_lost() {
+        if lost {
             self.mix.audition_lost = true;
         }
     }
@@ -816,6 +828,9 @@ impl AudioState {
         if let Some(hook) = &mut self.before_commands {
             hook();
         }
+        // The auditions before the commands: a session the UI sent before an audition is then
+        // among the commands, so the audition plays on the session that has its track.
+        self.take_auditions();
         self.drain();
         if let Some(ended) = self.midi_ended.take() {
             // A command ended the pass. What arrived after the queue was read above and before
@@ -850,7 +865,6 @@ impl AudioState {
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
         // A note the editor auditions plays while stopped too, until its tail has rung out.
-        self.take_auditions();
         let auditioning = !self.mix.audition.is_empty() || self.mix.audition_lost || self.mix.auditioning();
         let monitoring =
             midi_live || auditioning || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));

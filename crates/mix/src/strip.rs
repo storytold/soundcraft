@@ -417,6 +417,12 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             strip.live.resend_controllers(inst.plugin.as_mut());
             chased = true;
         }
+        // The editor's auditions reach this track whatever it listens to. They sound at the start
+        // of the block, so they take or let go of their pitches before the clips' and the live
+        // events of the block are weighed against what holds them.
+        let tail = (s.sample_rate.as_f64() * AUDITION_TAIL_SECS) as usize;
+        let mine = live.audition.iter().filter(|a| a.track == t.id).map(|a| a.event);
+        strip.live.audition(inst.plugin.as_mut(), mine, live.audition_lost, frames, tail);
         if !live.monitor_only {
             schedule_notes(s, t, pos, frames, inst, &mut strip.held, &mut strip.live, chase);
             strip.clips_played = true;
@@ -445,10 +451,6 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
             // Live controllers moved the instrument: the next block sets them from the clips.
             strip.restore_controllers = true;
         }
-        // The editor's auditions reach this track whatever it listens to.
-        let tail = (s.sample_rate.as_f64() * AUDITION_TAIL_SECS) as usize;
-        let mine = live.audition.iter().filter(|a| a.track == t.id).map(|a| a.event);
-        strip.live.audition(inst.plugin.as_mut(), mine, live.audition_lost, frames, tail);
         if strip.buf.len() >= 2 {
             inst.plugin.process(&mut strip.buf, frames);
         } else if let Some(c0) = strip.buf.first_mut() {

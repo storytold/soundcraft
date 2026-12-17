@@ -550,6 +550,19 @@ impl LiveNotes {
         self.audition_tail = if any || !self.audition.is_empty() { tail } else { self.audition_tail.saturating_sub(frames) };
     }
 
+    /// The track renders nothing (inactive, removed, or without a working instrument), so its
+    /// auditions can neither sound nor be released in a block: forget them, and release their
+    /// notes on `inst` when there is one, so it holds none when it plays again.
+    pub(crate) fn drop_auditions(&mut self, inst: Option<&mut dyn Plugin>) {
+        let freed = std::mem::take(&mut self.audition);
+        self.audition_tail = 0;
+        if let Some(inst) = inst {
+            for note in freed.notes().filter(|n| !self.sounding(*n)) {
+                inst.note_off(0, note);
+            }
+        }
+    }
+
     /// Release every auditioned note; a pitch a device or a clip still holds keeps sounding.
     fn audition_all_off(&mut self, inst: &mut dyn Plugin) {
         let freed = std::mem::take(&mut self.audition);

@@ -55,6 +55,14 @@ pub(super) fn hold(app: &mut SoundApp, track: TrackId, pitch: u8) {
     sound(app, track, pitch, 100, None);
 }
 
+/// A pointer clicked `pitch` on `track`. A press held over a pass already sounded it; a press and
+/// release in one frame did not, and it sounds for [`TAP_SECS`] now.
+pub(super) fn clicked(app: &mut SoundApp, track: TrackId, pitch: u8) {
+    if !app.midi.audition.held.is_some_and(|h| h.track == track && h.pitch == pitch && h.until.is_none()) {
+        tap(app, track, pitch, 100);
+    }
+}
+
 /// Sound `pitch` on `track` for [`TAP_SECS`].
 pub(super) fn tap(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8) {
     let until = app.uptime + TAP_SECS;
@@ -93,6 +101,16 @@ pub(crate) fn release(app: &mut SoundApp) {
     if let Some(h) = app.midi.audition.held.take() {
         let _ = app.run("midi.audition", json!({"track": h.track.0, "note": h.pitch, "on": false}));
         app.forward_auditions();
+    }
+}
+
+/// A logic tick, also while the window is hidden and no UI pass runs: a timed note whose time is
+/// up ends, and so does any note while the window is hidden, as no pass can claim it then.
+/// Passes are counted by [`settle`] only.
+pub(crate) fn tick(app: &mut SoundApp, hidden: bool) {
+    let Some(h) = app.midi.audition.held else { return };
+    if hidden || h.until.is_some_and(|t| app.uptime >= t) {
+        release(app);
     }
 }
 
@@ -187,6 +205,40 @@ mod tests {
         let calls = calls(&app);
         let on = calls.iter().filter(|c| c.2).count();
         assert_eq!(on, calls.len() - on, "every note sounded was released: {calls:?}");
+    }
+
+    #[test]
+    fn a_click_with_no_held_frame_sounds_and_a_held_one_is_not_struck_again() {
+        let (mut app, a, _) = app();
+        let ctx = egui::Context::default();
+        // Press and release in one frame: no pass held the key, the click sounds it.
+        pass(&mut app, &ctx, true, |app| clicked(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), Some(60));
+        app.uptime += TAP_SECS * 2.0;
+        pass(&mut app, &ctx, true, |_| {});
+        // A press held over a pass sounded already: its click does not strike it again.
+        pass(&mut app, &ctx, true, |app| hold(app, a, 62));
+        pass(&mut app, &ctx, true, |app| clicked(app, a, 62));
+        let ons = calls(&app).iter().filter(|c| c.1 == Some(62) && c.2).count();
+        assert_eq!(ons, 1, "{:?}", calls(&app));
+    }
+
+    #[test]
+    fn a_logic_tick_ends_a_timed_note_on_time_and_any_note_while_hidden() {
+        let (mut app, a, _) = app();
+        let ctx = egui::Context::default();
+        pass(&mut app, &ctx, true, |app| tap(app, a, 60, 100));
+        tick(&mut app, false);
+        assert_eq!(app.midi.audition.sounding(a), Some(60), "the tap is not over yet");
+        app.uptime += TAP_SECS * 2.0;
+        tick(&mut app, false);
+        assert_eq!(app.midi.audition.sounding(a), None, "no UI pass needed to end it");
+        // A key the pointer holds is kept by a visible window's ticks, and ends when it is hidden.
+        pass(&mut app, &ctx, true, |app| hold(app, a, 62));
+        tick(&mut app, false);
+        assert_eq!(app.midi.audition.sounding(a), Some(62));
+        tick(&mut app, true);
+        assert_eq!(app.midi.audition.sounding(a), None);
     }
 
     #[test]

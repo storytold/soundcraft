@@ -432,9 +432,20 @@ impl SoundApp {
         }
     }
 
+    /// `midi.audition` tells its callers whether a note can be heard: not with the silent clock.
+    pub(crate) fn sync_live_audio(&mut self) {
+        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent);
+    }
+
     /// Send the auditions `midi.audition` queued to the player now, without waiting for the next
-    /// frame: the editor's piano keys and frets sound as they are pressed.
+    /// frame: the editor's piano keys and frets sound as they are pressed. Not while the player
+    /// has an older session than the engine (a command just added the track, say): the audition
+    /// would reach the audio thread before the session that has its track, so it waits for the
+    /// frame's session update ([`Self::logic`]) to go after it.
     pub(crate) fn forward_auditions(&mut self) {
+        if self.engine.revision != self.last_rev {
+            return;
+        }
         let mut reqs = std::mem::take(&mut self.engine.transport_requests);
         reqs.retain(|r| match *r {
             TransportRequest::Audition { track, note, velocity } => {
@@ -464,9 +475,13 @@ impl SoundApp {
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
     pub(crate) fn handle_transport(&mut self, dt: f32) {
-        // `midi.audition` tells its callers whether a note can be heard: not with the silent clock.
-        self.engine.live_audio = self.player.as_ref().is_some_and(|p| !p.silent);
+        self.sync_live_audio();
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
+        // Auditions go after the session update that follows ([`Self::forward_auditions`]): the
+        // track they sound on may be new in it.
+        let (mut auditions, reqs): (Vec<_>, Vec<_>) = reqs.into_iter().partition(|r| matches!(r, TransportRequest::Audition { .. }));
+        auditions.append(&mut self.engine.transport_requests);
+        self.engine.transport_requests = auditions;
         for r in reqs {
             match r {
                 TransportRequest::ResetSession => {

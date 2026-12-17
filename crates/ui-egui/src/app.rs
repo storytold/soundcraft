@@ -233,7 +233,11 @@ impl SoundApp {
         // Frame pacing and the transport simulation use a monotonic host clock instead.
         let dt = self.tick_dt();
         self.last_frame = Some(self.uptime);
+        // No UI pass comes while the window is hidden: a note the MIDI Editor sounds ends here then.
+        crate::midi_editor::tick_audition(self, hidden);
         crate::control::expire_gestures(self, ctx);
+        // A control request may audition a note before `handle_transport` runs.
+        self.sync_live_audio();
         crate::control::drain(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
@@ -271,6 +275,8 @@ impl SoundApp {
                 p.update_session(self.engine.session_arc());
             }
         }
+        // Auditions go after the session that has their track.
+        self.forward_auditions();
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();

@@ -74,11 +74,16 @@ impl AuditionQueue {
         true
     }
 
-    /// Audio thread: the next audition, oldest first.
-    pub(crate) fn pop(&self) -> Option<Audition> {
+    /// Audio thread: where the queue ends now. Every audition accepted so far is before it.
+    pub(crate) fn end(&self) -> usize {
+        self.write.load(Ordering::Acquire)
+    }
+
+    /// Audio thread: the next audition before `end` ([`Self::end`]), oldest first.
+    pub(crate) fn pop_before(&self, end: usize) -> Option<Audition> {
         let n = self.events.len();
         let r = self.read.load(Ordering::Relaxed);
-        if r == self.write.load(Ordering::Acquire) {
+        if r == end {
             return None;
         }
         let a = Audition {
@@ -89,8 +94,9 @@ impl AuditionQueue {
         Some(a)
     }
 
-    /// Audio thread: whether an audition was dropped since the last call. Ask after taking what
-    /// is queued: the dropped one came after all of that.
+    /// Audio thread: whether an audition was dropped since the last call. Ask before reading
+    /// where the queue ends ([`Self::end`]): every audition accepted before the dropped one is
+    /// then before that end, so the release that recovers from the loss comes after all of them.
     pub(crate) fn take_lost(&self) -> bool {
         self.lost.swap(false, Ordering::AcqRel)
     }
@@ -110,7 +116,7 @@ mod tests {
             Audition { track: TrackId(u64::MAX), event: AuditionEvent::AllOff },
         ];
         assert!(sent.iter().all(|a| q.push(*a)));
-        let got: Vec<_> = std::iter::from_fn(|| q.pop()).collect();
+        let got: Vec<_> = std::iter::from_fn(|| q.pop_before(q.end())).collect();
         assert_eq!(got, sent);
         assert!(!q.take_lost());
         // Fill it: the one that does not fit is reported, once.
@@ -118,7 +124,11 @@ mod tests {
         assert!(q.take_lost());
         assert!(!q.take_lost());
         // Taking one out makes room again.
-        assert!(q.pop().is_some());
+        let end = q.end();
+        assert!(q.pop_before(end).is_some());
         assert!(q.push(on(1, 2)));
+        // What came after the end that was read waits for the next read.
+        while q.pop_before(end).is_some() {}
+        assert_eq!(q.pop_before(q.end()), Some(on(1, 2)));
     }
 }

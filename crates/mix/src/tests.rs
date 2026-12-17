@@ -2289,6 +2289,44 @@ fn hostile_auditions_stay_in_range_and_a_stop_ends_what_they_hold() {
 }
 
 #[test]
+fn an_audition_that_starts_as_a_clip_note_ends_outlasts_the_clips_note_off() {
+    // The clip plays C4 (60) from 0 to 24 000 samples: its note-off falls in block 46.
+    let s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.monitor_only = false;
+    let mut play = |eng: &mut MixEngine, blocks: std::ops::Range<i64>, at: i64, event: AuditionEvent| {
+        for b in blocks {
+            eng.audition.clear();
+            if b == at {
+                eng.audition.push(Audition { track: t, event });
+            }
+            eng.render(&s, b * 512, 512, &mut out);
+        }
+        eng.audition.clear();
+        peak(&out[0])
+    };
+    let on = AuditionEvent::On { note: 60, velocity: 100 };
+    assert!(play(&mut eng, 0..200, 46, on) > 0.01, "the clip's note-off later in the block ended the audition");
+    assert!(play(&mut eng, 200..600, 200, AuditionEvent::Off { note: 60 }) < 1e-4, "its own release ends it");
+}
+
+#[test]
+fn a_release_reaches_an_audition_on_a_track_made_inactive() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } }], 4);
+    s.track_mut(t).unwrap().inactive = true;
+    audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::Off { note: 60 } }], 2);
+    assert!(!eng.auditioning(), "the engine goes on rendering for a release the track never took");
+    // Active again, the instrument holds no note.
+    s.track_mut(t).unwrap().inactive = false;
+    assert!(audition_peak(&mut eng, &s, &[], 400) < 1e-4, "the note came back with the track");
+}
+
+#[test]
 fn live_midi_honours_the_track_input_device_and_channel() {
     let mut s = synth_session(-6.0);
     let t = s.tracks[0].id;

@@ -280,9 +280,12 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (T
     if let Some((at, by_keyboard)) = chosen {
         app.midi.fret = at;
         ui.memory_mut(|m| m.request_focus(cell_id(base, at)));
-        // A pointer heard the fret while it held it; Enter or Space hears it now.
+        // A pointer heard the fret while it held it, unless it pressed and let go in one frame;
+        // Enter or Space hears it now.
         if by_keyboard {
             audition::tap(app, track, at.pitch(), 100);
+        } else {
+            audition::clicked(app, track, at.pitch());
         }
         write(app, cid, at);
     }

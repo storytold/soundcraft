@@ -460,6 +460,7 @@ impl MixEngine {
         stream::next_render_round();
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let armed_input = self.armed_input(pos, frames);
+        self.drop_silent_auditions(s);
         let order = std::mem::take(&mut self.order);
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
@@ -498,6 +499,26 @@ impl MixEngine {
     /// keeps rendering meanwhile, though nothing is monitored.
     pub fn auditioning(&self) -> bool {
         self.strips.values().any(|s| s.live.auditioning())
+    }
+
+    /// A track that renders nothing in this block (inactive, removed, or without a working
+    /// instrument) would never see its auditions' releases: forget what they hold, or the engine
+    /// would go on rendering for them and the instrument would keep the note for when it plays
+    /// again.
+    fn drop_silent_auditions(&mut self, s: &Session) {
+        for (id, st) in &mut self.strips {
+            if !st.live.auditioning() {
+                continue;
+            }
+            let instrument = st.instrument.as_mut().filter(|i| !i.failed);
+            if instrument.is_some() && s.track(*id).is_some_and(|t| is_live(t) && !is_aux(t)) {
+                continue;
+            }
+            match instrument {
+                Some(i) => st.live.drop_auditions(Some(i.plugin.as_mut())),
+                None => st.live.drop_auditions(None),
+            }
+        }
     }
 
     /// The live audio and MIDI input of the block.

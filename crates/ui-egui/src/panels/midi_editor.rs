@@ -65,6 +65,12 @@ pub(crate) fn settle_audition(app: &mut SoundApp, ctx: &egui::Context) {
     audition::settle(app, ctx);
 }
 
+/// A logic tick, which runs while the window is hidden too: end a timed note whose time is up,
+/// and every note while the window is hidden (see [`audition`]).
+pub(crate) fn tick_audition(app: &mut SoundApp, hidden: bool) {
+    audition::tick(app, hidden);
+}
+
 /// The end of a note a drag trims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoteEnd {
@@ -804,6 +810,13 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
     } else if resp.clicked() && !resp.clicked_by(PointerButton::Primary) {
         // Enter or Space on the focused keys.
         audition::tap(app, track, cursor, 100);
+    } else if resp.clicked()
+        && let Some(p) = resp.interact_pointer_pos().filter(|p| g.keys.contains(*p))
+        && let Ok(pitch) = u8::try_from(g.pitch_at(p.y).clamp(0, 127))
+    {
+        // A press and release in one frame: no pass held the key, so the click sounds it.
+        app.midi.key = Some(pitch);
+        audition::clicked(app, track, pitch);
     }
     // Light the key that sounds, and ring the chosen one while the keys have the focus.
     let painter = ui.painter().with_clip_rect(g.keys);
