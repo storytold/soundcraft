@@ -118,9 +118,8 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     // Each part capped on its own, so a long session name can't push the message out.
     // The session name is a caption, not an instruction to add rows to the status bar.
     let mut name = s.name.replace(['\r', '\n', '\u{2028}', '\u{2029}'], " ");
-    let mut status = app.ui.status.clone();
+    let status = capped_status(&app.ui.status);
     soundcraft_model::truncate_chars(&mut name, soundcraft_model::MAX_NAME_CHARS);
-    soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
     let left = crate::localized_format!("{} · {} Hz · {} · {} · {}", name, s.sample_rate.hz(), depth, tracks, status);
     let undo = app.engine.undo_label().map_or(String::new(), |l| crate::localized_format!("Undo {l}", l = crate::localization::text(l)));
     let right = if app.frame_ms < 50.0 { crate::localized_format!("{undo}   {ms:.1} ms/frame", undo = undo, ms = app.frame_ms) } else { undo };
@@ -146,29 +145,39 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
     });
 }
 
-/// `text`, which ends with the status, laid out for a status line: on one paragraph (a line break
-/// in a file name doesn't start a new line), wrapped at `wrap`, and at most `rows` lines, the rest
-/// cut off with an ellipsis.
-pub(crate) fn status_galley(ui: &Ui, text: &str, wrap: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
-    let flat = text.replace(['\r', '\n'], " ");
+/// `status` cut to the length either window's status line shows, so a very long one (a summary of
+/// many skipped tracks) isn't copied and laid out whole every frame.
+pub(crate) fn capped_status(status: &str) -> String {
+    let mut status = status.to_owned();
+    soundcraft_model::truncate_chars(&mut status, 4 * soundcraft_model::MAX_NAME_CHARS);
+    status
+}
+
+/// The Mix window's status line: `status`, capped as the Edit window's is ([`capped_status`]), laid
+/// out on one paragraph (a line break in a file name doesn't start a new line), wrapped at `wrap`,
+/// and at most `rows` lines, the rest cut off with an ellipsis.
+pub(crate) fn status_galley(ui: &Ui, status: &str, wrap: f32, rows: usize) -> std::sync::Arc<egui::Galley> {
+    let flat = capped_status(status).replace(['\r', '\n'], " ");
     let mut job = egui::text::LayoutJob::simple(flat, regular(11.0), Tokens::current().text_dim, wrap);
     job.wrap.max_rows = rows;
     job.wrap.overflow_character = Some('…');
     ui.painter().layout_job(job)
 }
 
-/// Paints `galley` (from [`status_galley`]) with its left middle at `pos`, labelled with the whole
-/// status. A status cut short shows all of it on hover. Screen readers hear a status a feature
-/// announces through `app::status_live_region`, not here, so it isn't read twice.
+/// Paints the Mix window's status `galley` (from [`status_galley`]) with its left middle at `pos`,
+/// labelled with the status, capped as it is drawn. A status cut short shows all of that on hover.
+/// Screen readers hear a status a feature announces through `app::status_live_region`, not here,
+/// so it isn't read twice.
 pub(crate) fn status_line(app: &SoundApp, ui: &mut Ui, pos: Pos2, galley: std::sync::Arc<egui::Galley>) {
     let shown = Align2::LEFT_CENTER.anchor_size(pos, galley.size());
     let elided = galley.elided;
     ui.painter().galley(shown.min, galley, Tokens::current().text_dim);
     let mut said = ui.interact(shown, ui.scope_id().with("status"), egui::Sense::hover());
+    let status = capped_status(&app.ui.status);
     if elided {
-        said = said.on_hover_text(app.ui.status.as_str());
+        said = said.on_hover_text(status.as_str());
     }
-    said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, app.ui.status.as_str()));
+    said.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, status.as_str()));
 }
 
 pub(crate) fn main_area(app: &mut SoundApp, ui: &mut Ui) {
