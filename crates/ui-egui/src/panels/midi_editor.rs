@@ -744,10 +744,15 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     // click that drifts out of it is still a click and only selects. A keyboard activation of the
     // focused lane is not a click on a stem.
     let primary = egui::PointerButton::Primary;
+    // Once a drag has been decided it stays a drag to its release: egui forgets how long the
+    // button was held on the frame it comes up, so a slow drag that ends near where it began would
+    // otherwise read as a click there and lose its last update.
     let could_click = ui.input(|i| i.pointer.could_any_button_be_click());
-    let click = vresp.clicked_by(primary) || (vresp.drag_stopped_by(primary) && could_click);
-    let held = vresp.dragged_by(primary) && !could_click;
-    let released = vresp.drag_stopped_by(primary) && !click;
+    let dragging = app.midi.vel_drag.is_some();
+    let stopped = vresp.drag_stopped_by(primary);
+    let click = !dragging && (vresp.clicked_by(primary) || (stopped && could_click));
+    let held = vresp.dragged_by(primary) && (dragging || !could_click);
+    let released = stopped && !click;
     if !(held || released || click) {
         app.midi.vel_drag = None;
         return;

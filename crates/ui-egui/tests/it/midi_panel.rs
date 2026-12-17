@@ -388,24 +388,35 @@ fn a_one_frame_velocity_click_takes_place_and_shift_from_its_press_event() {
     let rect = panel(&h.ctx);
     let stem = |start: f32| rect.left() + 48.0 + start / 1920.0 * (rect.width() - 52.0) + 1.0;
     let y = rect.bottom() - 20.0;
-    let click = |h: &mut Harness<'_, SoundApp>, at: Pos2, up: Pos2, down_mods: Modifiers, up_mods: Modifiers| {
-        h.event(Event::PointerMoved(at));
-        h.event(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: down_mods });
-        h.event(Event::PointerButton { pos: up, button: PointerButton::Primary, pressed: false, modifiers: up_mods });
-        h.step();
+    // `frame_mods` are the modifiers the frame reports; the press and release carry their own.
+    let click = |h: &mut Harness<'_, SoundApp>, at: Pos2, up: Pos2, frame_mods: Modifiers, down_mods: Modifiers, up_mods: Modifiers| {
+        one_frame(
+            h,
+            vec![
+                Event::ModifiersChanged(frame_mods),
+                Event::PointerMoved(at),
+                Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: down_mods },
+                Event::PointerButton { pos: up, button: PointerButton::Primary, pressed: false, modifiers: up_mods },
+            ],
+        );
+        one_frame(h, vec![Event::ModifiersChanged(Modifiers::NONE)]);
     };
     // Shift held at the press and let go by the release, all in one frame: the stem joins the
     // selection. The button comes up off the stem, which must not stand in for where it went down.
     let at = pos2(stem(300.0), y);
-    click(&mut h, at, at + vec2(20.0, 0.0), Modifiers::SHIFT, Modifiers::NONE);
+    click(&mut h, at, at + vec2(20.0, 0.0), Modifiers::NONE, Modifiers::SHIFT, Modifiers::NONE);
     assert_eq!(selected_notes(h.state(), clip), [(58, 0), (62, 300)], "Shift at the press adds the stem");
     // Shift only arrives with the release: a plain click, which makes the stem the only one selected.
     let at = pos2(stem(500.0), y);
-    h.event(Event::ModifiersChanged(Modifiers::SHIFT));
-    click(&mut h, at, at, Modifiers::NONE, Modifiers::SHIFT);
-    h.event(Event::ModifiersChanged(Modifiers::NONE));
-    h.step();
+    click(&mut h, at, at, Modifiers::SHIFT, Modifiers::NONE, Modifiers::SHIFT);
     assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "Shift after the press does not add");
+}
+
+/// Delivers `events` to the app in a single frame. `Harness::event` runs one frame per queued
+/// event, so a press and release queued that way arrive in separate frames.
+fn one_frame(h: &mut Harness<'_, SoundApp>, events: Vec<Event>) {
+    h.input_mut().events.extend(events);
+    h.step();
 }
 
 /// The velocities of the clip's notes and the Undo history, to check a gesture left both alone.
@@ -471,4 +482,29 @@ fn a_secondary_button_drag_on_the_velocity_lane_changes_nothing() {
     h.event(right(press - vec2(0.0, 30.0), false));
     h.step();
     assert_eq!(velocities_and_history(&h, clip), before, "only the primary button edits velocity");
+}
+
+#[test]
+fn a_slow_velocity_drag_that_ends_where_it_began_restores_the_velocity() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    let rect = panel(&h.ctx);
+    let press = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    let (before, history) = velocities_and_history(&h, clip);
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    h.step();
+    // Held past the longest click, so the press is a drag even though it hardly moves.
+    for _ in 0..5 {
+        h.step();
+    }
+    h.event(Event::PointerMoved(press - vec2(0.0, 4.0)));
+    h.step();
+    assert!(notes(h.state(), clip)[1].velocity > before[1], "the slow drag raises the note");
+    // Back to where it began, and the button comes up there in the same frame.
+    one_frame(&mut h, vec![Event::PointerMoved(press), button(press, false)]);
+    let (after, steps) = velocities_and_history(&h, clip);
+    assert_eq!(after, before, "the release lands the drag where it ended: back at the starting velocity");
+    assert!(steps.len() <= history.len() + 1, "the drag is at most one Undo step: {steps:?}");
 }
