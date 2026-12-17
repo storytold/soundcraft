@@ -675,6 +675,7 @@ impl std::io::Write for Out {
         match self {
             #[cfg(any(unix, windows))]
             Out::File(f, _) => f.flush(),
+            #[cfg(not(any(unix, windows)))]
             Out::Memory(_) => Ok(()),
         }
     }
