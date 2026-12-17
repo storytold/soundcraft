@@ -452,6 +452,14 @@ const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::OverlayCaret, |t| &mut t.insertion),
 ];
 
+/// craft-theme tokens no `Tokens` field names, pinned to the values SoundCraft's entry in craft-theme's suite theme
+/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the text on an
+/// accent fill (key tips), which would otherwise be derived, and change.
+fn accent_ink(mode: Mode) -> [(ColorToken, Rgba); 2] {
+    let accent_text = if mode == Mode::Light { [0x3b, 0x6e, 0xab, 0xff] } else { [0xc4, 0xd9, 0xed, 0xff] };
+    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccent, Rgba([0xff; 4]))]
+}
+
 /// SoundCraft's theme, built once: [`RESOLVED`] reads it, and the craft-ui runtime is handed this one allocation
 /// ([`shared_theme`]), which its token cache finds by pointer.
 static THEME: LazyLock<Arc<ThemeDef>> = LazyLock::new(|| Arc::new(builtin_theme()));
@@ -470,15 +478,17 @@ fn to_rgba(c: Color32) -> Rgba {
 }
 
 /// SoundCraft's look as a craft-theme definition: one theme with a dark and a light mode, each semantic token
-/// SoundCraft reads pinned to its table value, seeded from SoundCraft's own panel, accent and meter colours.
+/// SoundCraft reads pinned to its table value, and the accent ink craft-ui reads ([`accent_ink`]), seeded from
+/// SoundCraft's own panel, accent and meter colours.
 pub(crate) fn builtin_theme() -> ThemeDef {
-    let pins = |palette: Tokens| -> Pins {
+    let pins = |palette: Tokens, mode: Mode| -> Pins {
         SEMANTIC
             .iter()
             .map(|(token, field)| {
                 let mut t = palette;
                 (*token, to_rgba(*field(&mut t)))
             })
+            .chain(accent_ink(mode))
             .collect()
     };
     let (d, l) = (Tokens::DARK, Tokens::LIGHT);
@@ -496,7 +506,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         },
         shape: None,
         variants: Variants::Both,
-        pins: ModePins { light: pins(l), dark: pins(d) },
+        pins: ModePins { light: pins(l, Mode::Light), dark: pins(d, Mode::Dark) },
         high_contrast: ModePins::default(),
         contrast_intent: ContrastIntent::Standard,
         icon_pack: None,
@@ -696,7 +706,8 @@ mod tests {
     fn craft_ui_widgets_draw_with_soundcrafts_colours() {
         // The hand-off under test: the root SoundCraft gives the craft-ui runtime carries SoundCraft's theme, so a
         // craft-ui check box paints its label, its checked fill and its empty well with SoundCraft's text, accent and
-        // well colours in each mode. craft-theme's own palette has none of these values.
+        // well colours in each mode. The label and well colours are SoundCraft's own; the accent is the one craft-theme's
+        // suite theme already gives SoundCraft, so the label and well checks are the ones that catch a lost hand-off.
         use craft_ui::contract::{Bind, Props as _, Show as _};
         fn collect(shape: &egui::Shape, out: &mut Vec<Color32>) {
             match shape {
@@ -753,6 +764,24 @@ mod tests {
             assert!(!checked.contains(&t.slot_bg), "the checked box must not show the empty well ({mode:?}); painted {checked:?}");
             assert!(empty.contains(&t.slot_bg), "the empty box must show SoundCraft's well ({mode:?}); painted {empty:?}");
             assert!(!empty.contains(&t.accent), "the empty box must not fill with the accent ({mode:?}); painted {empty:?}");
+        }
+    }
+
+    #[test]
+    fn craft_ui_accent_ink_reads_as_it_did_in_the_suite_theme() {
+        // Before SoundCraft gave craft-ui its own theme, the runtime resolved the suite theme with SoundCraft's entry in
+        // it. Accent-coloured text and the text on an accent fill must read the same with SoundCraft's own theme.
+        let suite = craft_theme::builtins().iter().find(|t| t.id.as_str() == "craft.artcraft").expect("the suite theme is built in");
+        let app = craft_theme::AppId::parse("soundcraft").unwrap();
+        let ours = builtin_theme();
+        for mode in [Mode::Dark, Mode::Light] {
+            let appearance =
+                Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
+            let before = craft_theme::resolve(suite, appearance, Some(&app)).tokens.color;
+            let now = craft_theme::resolve(&ours, appearance, Some(&app)).tokens.color;
+            for token in [ColorToken::AccentText, ColorToken::TextOnAccent] {
+                assert_eq!(now.get(token), before.get(token), "{token:?} in {mode:?}");
+            }
         }
     }
 

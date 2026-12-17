@@ -213,10 +213,12 @@ impl SoundApp {
             }
         }
         // The OS theme `before_input` read for this frame, so craft-ui's root and this palette agree; a frame without
-        // that hook (an offscreen render) reads it here.
+        // that hook (an offscreen render), or one whose hook ran in Dark or Light, reads it here, and only for Follow
+        // System.
         let os = match self.frame_os_theme {
             Some((frame, os)) if frame == ctx.cumulative_frame_nr() => os,
-            _ => theme::os_theme(ctx, ctx.system_theme()),
+            _ if self.ui.theme == theme::ThemeMode::System => theme::os_theme(ctx, ctx.system_theme()),
+            _ => None,
         };
         let light = theme::wants_light(self.ui.theme, os);
         if self.theme_applied != Some(light) || theme::is_light() != light {
