@@ -156,7 +156,14 @@ fn alt_click_must_start_on_the_same_gain_icon_even_when_events_are_queued() {
         let button_at = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
         frame_with_modifiers(&ctx, &mut app, vec![Event::PointerMoved(outside)], modifiers);
         let crossing = if queued {
-            frame_with_modifiers(&ctx, &mut app, vec![button_at(outside, true), Event::PointerMoved(inside), button_at(inside, false)], modifiers)
+            let first = frame_with_modifiers(
+                &ctx,
+                &mut app,
+                vec![button_at(outside, true), Event::PointerMoved(inside), button_at(inside, false)],
+                modifiers,
+            );
+            assert!(!first.0);
+            frame_with_modifiers(&ctx, &mut app, vec![], modifiers)
         } else {
             frame_with_modifiers(&ctx, &mut app, vec![button_at(outside, true)], modifiers);
             frame_with_modifiers(&ctx, &mut app, vec![Event::PointerMoved(inside)], modifiers);
@@ -168,21 +175,25 @@ fn alt_click_must_start_on_the_same_gain_icon_even_when_events_are_queued() {
         // The same event route with both endpoints inside still resets.
         if queued {
             // A later move inside must not turn an outside release into a reset.
-            let outside_release = frame_with_modifiers(
+            let first = frame_with_modifiers(
                 &ctx,
                 &mut app,
                 vec![button_at(outside, true), button_at(outside, false), Event::PointerMoved(inside)],
                 modifiers,
             );
+            assert!(!first.0);
+            let outside_release = frame_with_modifiers(&ctx, &mut app, vec![], modifiers);
             assert!(outside_release.0);
             assert_eq!(app.engine.session().find_clip(clip.id).unwrap().1.gain_db, -6.0);
             // A later move outside must not hide the valid release.
-            let inside_release = frame_with_modifiers(
+            let first = frame_with_modifiers(
                 &ctx,
                 &mut app,
                 vec![button_at(inside, true), button_at(inside, false), Event::PointerMoved(outside)],
                 modifiers,
             );
+            assert!(!first.0);
+            let inside_release = frame_with_modifiers(&ctx, &mut app, vec![], modifiers);
             assert!(inside_release.0);
             assert_eq!(inside_release.1, Some(outside));
         } else {
