@@ -20,21 +20,49 @@
       </Directory>
     </StandardDirectory>
     <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="DesktopFolder" />
+
+    <!-- Remember consent in the selected installation context for major upgrades. -->
+    <Property Id="SC_USER_DESKTOP" Secure="yes">
+      <RegistrySearch Id="SoundcraftUserDesktop" Root="HKCU" Key="Software\SoundCraft" Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <Property Id="SC_MACHINE_DESKTOP" Secure="yes">
+      <RegistrySearch Id="SoundcraftMachineDesktop" Root="HKLM" Key="Software\SoundCraft" Name="DesktopShortcut" Type="raw" />
+    </Property>
+    <Property Id="SOUNDCRAFT_DESKTOP" Secure="yes" />
 
     <Feature Id="Main" Title="SoundCraft" Level="1">
       <ComponentGroupRef Id="SoundcraftFiles" />
     </Feature>
   <ui:WixUI Id="WixUI_InstallDir" InstallDirectory="INSTALLFOLDER" />
     <UI>
+      <Dialog Id="SoundcraftDesktopDlg" Width="370" Height="220" Title="[ProductName] Setup" NoMinimize="yes">
+        <Control Id="Title" Type="Text" X="20" Y="20" Width="330" Height="30" Text="Desktop shortcut" />
+        <Control Id="Desktop" Type="CheckBox" X="20" Y="65" Width="330" Height="25" Property="SOUNDCRAFT_DESKTOP" CheckBoxValue="1" Text="Create a SoundCraft desktop shortcut" />
+        <Control Id="Continue" Type="PushButton" X="214" Y="182" Width="66" Height="20" Default="yes" Text="Continue">
+          <Publish Event="EndDialog" Value="Return" />
+        </Control>
+        <Control Id="Cancel" Type="PushButton" X="290" Y="182" Width="60" Height="20" Cancel="yes" Text="Cancel">
+          <Publish Event="EndDialog" Value="Exit" />
+        </Control>
+      </Dialog>
       <Publish Dialog="WelcomeDlg" Control="Next" Event="NewDialog" Value="InstallDirDlg" Order="2" Condition="NOT Installed" />
       <Publish Dialog="InstallDirDlg" Control="Back" Event="NewDialog" Value="WelcomeDlg" Order="2" Condition="NOT Installed" />
     </UI>
+    <InstallUISequence>
+      <Show Dialog="SoundcraftDesktopDlg" Before="CostInitialize" Condition="NOT Installed AND NOT WIX_UPGRADE_DETECTED AND NOT REMOVE AND UILevel = 5" />
+    </InstallUISequence>
   </Package>
 
   <Fragment>
     <ComponentGroup Id="SoundcraftFiles" Directory="INSTALLFOLDER">
       <Component Id="SoundcraftNotice">
         <File Id="SoundcraftNoticeFile" Source="$(var.BinDir)\NOTICE" KeyPath="yes" />
+      </Component>
+      <Component Id="SoundcraftDesktop" Directory="DesktopFolder" Guid="D7E91C6F-21ED-4AF9-9E3F-563438C8A96B"
+                 Condition="(NOT Installed AND NOT WIX_UPGRADE_DETECTED AND UILevel = 5 AND SOUNDCRAFT_DESKTOP = &quot;1&quot;) OR (WIX_UPGRADE_DETECTED AND ((ALLUSERS = 1 AND SC_MACHINE_DESKTOP = &quot;#1&quot;) OR (ALLUSERS &lt;&gt; 1 AND SC_USER_DESKTOP = &quot;#1&quot;)))">
+        <Shortcut Id="SoundcraftDesktopShortcut" Name="SoundCraft" Target="[#SoundcraftExe]" WorkingDirectory="INSTALLFOLDER" Icon="SoundcraftIcon.ico" IconIndex="0" />
+        <RegistryValue Root="HKMU" Key="Software\SoundCraft" Name="DesktopShortcut" Type="integer" Value="1" KeyPath="yes" />
       </Component>
       <Component Id="SoundcraftApp" Guid="091136D7-205E-41A8-9D27-5E231F7CBBD4">
         <File Id="SoundcraftExe" Source="$(var.BinDir)\soundcraft.exe" KeyPath="yes">
