@@ -56,6 +56,14 @@ pub(crate) fn onto(channel: usize) -> Matrix {
     m
 }
 
+/// A number that stands for the bus `b` in [`LfeFeed::aim`], never 0.
+pub(crate) fn bus_number(b: &impl std::hash::Hash) -> u64 {
+    use std::hash::Hasher;
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    b.hash(&mut h);
+    h.finish() | 1
+}
+
 /// One LFE send's low-pass and the block of filtered audio it made.
 pub(crate) struct LfeFeed {
     stages: [Biquad; 2],
@@ -65,6 +73,8 @@ pub(crate) struct LfeFeed {
     pub(crate) buf: Vec<Vec<f32>>,
     /// Whether [`LfeFeed::filter`] ran since the last [`LfeFeed::settle`].
     ran: bool,
+    /// Where a send's feed goes ([`LfeFeed::aim`]); 0 before it went anywhere.
+    aimed: u64,
 }
 
 impl LfeFeed {
@@ -74,6 +84,7 @@ impl LfeFeed {
             set: (0.0, 0.0),
             buf: vec![Vec::new()],
             ran: false,
+            aimed: 0,
         }
     }
 
@@ -89,6 +100,15 @@ impl LfeFeed {
     /// Forget the audio that went through (a stop or a locate).
     pub(crate) fn reset(&mut self) {
         self.stages.iter_mut().for_each(Biquad::reset);
+    }
+
+    /// A send's feed goes to `to` (a number that stands for its bus) from here on. Sent elsewhere
+    /// before, it forgets the audio that went through: the low-pass would ring on with it in a
+    /// bus that was never sent it.
+    pub(crate) fn aim(&mut self, to: u64) {
+        if std::mem::replace(&mut self.aimed, to) != to {
+            self.reset();
+        }
     }
 
     /// End a block: a feed the block left out (the low-pass off, a send muted, no LFE send)
@@ -133,18 +153,83 @@ impl LfeFeed {
     }
 }
 
+/// How many changes of mute a [`MuteLine`] keeps.
+const MUTE_EDGES: usize = 8;
+
+/// When a strip was muted and unmuted (its Mute key, a solo elsewhere, its VCA): what its output
+/// does that many frames later as its alignment delays are long. A change holds from the first
+/// frame of the block it came with.
+pub(crate) struct MuteLine {
+    /// The newest changes, oldest first: the frame each took hold at and whether it muted.
+    edges: [(u64, bool); MUTE_EDGES],
+    held: usize,
+    /// Whether the strip was muted before the oldest change kept.
+    before: bool,
+    /// The first frame of the block being routed, counted from when the strip was made.
+    clock: u64,
+}
+
+impl MuteLine {
+    fn new() -> Self {
+        MuteLine { edges: [(0, false); MUTE_EDGES], held: 0, before: false, clock: 0 }
+    }
+
+    fn newest(&self) -> bool {
+        self.edges.get(self.held.wrapping_sub(1)).map_or(self.before, |e| e.1)
+    }
+
+    /// The block being routed is `muted`. With more changes than are kept, the oldest is taken
+    /// as past: it is, unless the strip was muted and unmuted that often within its delay.
+    pub(crate) fn mark(&mut self, muted: bool) {
+        if muted == self.newest() {
+            return;
+        }
+        if self.held == MUTE_EDGES {
+            self.before = self.edges.first().is_some_and(|e| e.1);
+            self.edges.rotate_left(1);
+            self.held -= 1;
+        }
+        if let Some(e) = self.edges.get_mut(self.held) {
+            *e = (self.clock, muted);
+            self.held += 1;
+        }
+    }
+
+    /// Whether anything it holds mutes: without, nothing is gated.
+    pub(crate) fn any(&self) -> bool {
+        self.before || self.edges.iter().take(self.held).any(|e| e.1)
+    }
+
+    /// Whether frame `i` of the block being routed is muted where the strip's audio comes out
+    /// `delay` frames late.
+    pub(crate) fn at(&self, i: usize, delay: usize) -> bool {
+        let Some(t) = self.clock.saturating_add(i as u64).checked_sub(delay as u64) else { return self.before };
+        self.edges.iter().take(self.held).rev().find(|e| e.0 <= t).map_or(self.before, |e| e.1)
+    }
+
+    /// End a block of `frames`.
+    fn advance(&mut self, frames: usize) {
+        self.clock = self.clock.saturating_add(frames as u64);
+    }
+
+    /// The delays were emptied (a stop or a locate): what came before is past.
+    fn reset(&mut self) {
+        self.before = self.newest();
+        self.held = 0;
+    }
+}
+
 /// A strip's LFE feeds: its output's and each send's.
 pub(crate) struct LfeFeeds {
     pub(crate) out: LfeFeed,
     pub(crate) sends: Vec<LfeFeed>,
-    /// The frames the strip has been muted for (its Mute key, a solo elsewhere, its VCA), up to
-    /// the block being routed; 0 while it plays.
-    pub(crate) muted_for: usize,
+    /// The strip's mutes, for the output's feed to follow through its alignment delays.
+    pub(crate) mutes: MuteLine,
 }
 
 impl LfeFeeds {
     pub(crate) fn new() -> Self {
-        LfeFeeds { out: LfeFeed::new(), sends: Vec::new(), muted_for: 0 }
+        LfeFeeds { out: LfeFeed::new(), sends: Vec::new(), mutes: MuteLine::new() }
     }
 
     /// Room for `sends` sends and blocks of `max_block` frames. Allocates only when either grew.
@@ -156,9 +241,9 @@ impl LfeFeeds {
         self.sends.iter_mut().for_each(|f| f.prepare(max_block));
     }
 
-    /// End a block (see [`LfeFeed::settle`]), of `muted` frames when the strip was muted for it.
-    pub(crate) fn settle(&mut self, muted: Option<usize>) {
-        self.muted_for = muted.map_or(0, |frames| self.muted_for.saturating_add(frames));
+    /// End a block of `frames` (see [`LfeFeed::settle`]).
+    pub(crate) fn settle(&mut self, frames: usize) {
+        self.mutes.advance(frames);
         self.out.settle();
         self.sends.iter_mut().for_each(LfeFeed::settle);
     }
@@ -166,5 +251,6 @@ impl LfeFeeds {
     pub(crate) fn reset(&mut self) {
         self.out.reset();
         self.sends.iter_mut().for_each(LfeFeed::reset);
+        self.mutes.reset();
     }
 }

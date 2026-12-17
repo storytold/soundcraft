@@ -2899,6 +2899,78 @@ fn the_lfe_low_pass_does_not_ring_on_after_the_mute_key() {
     assert!(block(&s, 1_536)[3] > 0.1, "and back with the track");
 }
 
+/// A track whose output is delayed for alignment is muted for one block and unmuted: the muted
+/// block comes out that delay later, and the filtered LFE feed is silent for those frames, as the
+/// rest of the track is. Before, the feed was let through from the block that unmuted the track.
+#[test]
+fn the_lfe_low_pass_follows_a_short_mute_through_the_alignment_delay() {
+    let (mut s, t) = surround_session_with_sine(60.0, 9_600);
+    s.track_mut(t).unwrap().mixer.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    // A latent insert on another track delays this one.
+    let other = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let cid = s.new_clip_id();
+    let tr = s.track_mut(other).unwrap();
+    tr.playlist_mut().unwrap().clips.push(Clip::audio(cid, "late", SourceId(1311), 0, 9_600, 64));
+    tr.mixer.inserts[0] = Some(Insert::new("maximizer"));
+    let delay = soundcraft_dsp::create("maximizer").unwrap().latency();
+    assert!(delay > 0 && !delay.is_multiple_of(512), "the test needs a delay that is not whole blocks: {delay}");
+    let mut muted = s.clone();
+    muted.track_mut(t).unwrap().mixer.mute = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![Vec::new(); 6];
+    let muted_block = 6;
+    for b in 0..14 {
+        let mut block = vec![vec![0.0f32; 512]; 6];
+        eng.render(if b == muted_block { &muted } else { &s }, b as i64 * 512, 512, &mut block);
+        out.iter_mut().zip(block).for_each(|(o, c)| o.extend(c));
+    }
+    let peak = |x: &[f32]| x.iter().fold(0.0f32, |a, v| a.max(v.abs()));
+    let fronts = |r: std::ops::Range<usize>| [0, 1, 2, 4, 5].iter().map(|c| peak(&out[*c][r.clone()])).fold(0.0f32, f32::max);
+    let silent = muted_block * 512 + delay..(muted_block + 1) * 512 + delay;
+    assert!(fronts(silent.start - 512..silent.start) > 0.1 && fronts(silent.end..silent.end + 512) > 0.1, "the track plays around the mute");
+    assert_eq!(fronts(silent.clone()), 0.0, "the muted block comes out the delay later");
+    assert!(peak(&out[3][silent.start - 512..silent.start]) > 0.1, "the LFE plays up to the mute");
+    assert_eq!(peak(&out[3][silent.clone()]), 0.0, "the LFE is silent with the track");
+    assert!(peak(&out[3][silent.end..silent.end + 512]) > 0.1, "and back with it");
+}
+
+/// A send pointed at another bus takes none of what its low-pass filtered for the first one along:
+/// the new bus gets what the track plays from then on, as it does with the low-pass off.
+#[test]
+fn the_lfe_low_pass_of_a_send_forgets_the_bus_it_was_sent_to_before() {
+    let (mut s, t) = surround_session_with_sine(60.0, 512);
+    let mut buses = Vec::new();
+    for name in ["Sub A", "Sub B"] {
+        let bus = s.add_bus(name, ChannelFormat::Surround51);
+        let aux = s.add_track(TrackKind::Aux, ChannelFormat::Surround51, None);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+        buses.push(bus);
+    }
+    let send_to = |s: &Session, bus| {
+        let mut s = s.clone();
+        let mut slot = soundcraft_model::SendSlot::new(Route::Bus(bus));
+        slot.level_db = 0.0;
+        slot.surround = Some(SurroundPan { lfe_db: 0.0, ..SurroundPan::default() });
+        s.track_mut(t).unwrap().mixer.sends[0] = Some(slot);
+        s
+    };
+    s.edit.values.insert(LFE_LOWPASS_KEY.to_string(), 120.0);
+    let (first, second) = (send_to(&s, buses[0]), send_to(&s, buses[1]));
+    let lfe_after = |then: &Session| {
+        let mut eng = MixEngine::new(48_000.0, 512);
+        let mut out = vec![vec![0.0f32; 512]; 6];
+        eng.render(&first, 0, 512, &mut out);
+        assert!(out[3].iter().any(|x| x.abs() > 0.05), "the send reaches the LFE");
+        // The clip has ended: nothing new is sent.
+        out.iter_mut().for_each(|c| c.fill(0.0));
+        eng.render(then, 512, 512, &mut out);
+        out[3].iter().fold(0.0f32, |a, x| a.max(x.abs()))
+    };
+    assert!(lfe_after(&first) > 0.001, "left where it is, the low-pass rings out in its bus");
+    assert_eq!(lfe_after(&second), 0.0, "the other bus was sent nothing");
+}
+
 /// A 5.1 track's own LFE channel goes to the LFE one for one: it is not a panner send, so the
 /// low-pass leaves it alone.
 #[test]
