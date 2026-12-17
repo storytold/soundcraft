@@ -23,12 +23,18 @@ pub type Takes = (Vec<(TrackId, PathBuf)>, Option<String>);
 /// `n`-th (2, 3, …) after `first`.
 #[derive(Debug, Clone, Copy)]
 pub struct TakeFiles {
+    /// Only ordinary session takes can create their destination. A missing
+    /// Media Folder may mean a drive was disconnected after arming.
+    pub create_parent: bool,
     /// The most samples (frames × channels, whole frames) a file holds; at least one frame is
     /// written to each file, whatever this says.
     pub samples: u64,
     /// The path of the take's `n`-th file (`n` = 2, 3, …) after `first`. It has to name a file
     /// that doesn't exist yet: one that does stops the take there, as any file it can't make.
     pub part: fn(&Path, usize) -> PathBuf,
+    /// The header of the file at a path, for its rate, channels and frames so far. Its length is the same
+    /// whatever the frames: it is rewritten in place as the file grows.
+    pub header: fn(&Path, u32, u16, u64) -> std::io::Result<Vec<u8>>,
 }
 
 /// Frames each block of a [`LiveTake`] sums up.
@@ -409,25 +415,24 @@ struct TakeWriter {
     before: u64,
     /// Frames a file holds at most.
     limit: u64,
-    /// Names the take's next file ([`TakeFiles::part`]).
-    part: fn(&Path, usize) -> PathBuf,
+    files: TakeFiles,
     error: Option<String>,
     live: Arc<Mutex<LiveTake>>,
 }
 
-/// A new take file at `path`, its folder made if needed; never one that's there already.
-fn create_take_file(path: &Path) -> Result<File, String> {
-    let file = path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| File::create_new(path));
-    file.map_err(|e| format!("{}: {e}", path.display()))
+/// A new take file at `path`, its folder made if needed when `files` may create it
+/// ([`TakeFiles::create_parent`]); never one that's there already.
+fn create_take_file(path: &Path, files: &TakeFiles) -> Result<File, String> {
+    let made = if files.create_parent { path.parent().map_or(Ok(()), std::fs::create_dir_all) } else { Ok(()) };
+    made.and_then(|()| File::create_new(path)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl TakeWriter {
     fn create(id: TrackId, inputs: Vec<usize>, path: PathBuf, rate: u32, files: TakeFiles) -> Result<TakeWriter, String> {
-        let file = create_take_file(&path)?;
+        let file = create_take_file(&path, &files)?;
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
-        let (full, part) = (Vec::new(), files.part);
-        let mut take = TakeWriter { id, inputs, path, file, full, rate, frames: 0, before: 0, limit, part, error: None, live };
+        let mut take = TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, live };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
     }
@@ -465,8 +470,8 @@ impl TakeWriter {
             return;
         }
         let first = self.full.first().unwrap_or(&self.path);
-        let next = (self.part)(first, self.full.len() + 2);
-        match create_take_file(&next) {
+        let next = (self.files.part)(first, self.full.len() + 2);
+        match create_take_file(&next, &self.files) {
             Ok(file) => {
                 self.file = file;
                 self.full.push(std::mem::replace(&mut self.path, next));
@@ -496,7 +501,7 @@ impl TakeWriter {
     }
 
     fn write_header(&mut self) {
-        let header = match craft_audio::wav_float_header(self.rate, u16::try_from(self.inputs.len()).unwrap_or(u16::MAX), self.frames) {
+        let header = match (self.files.header)(&self.path, self.rate, u16::try_from(self.inputs.len()).unwrap_or(u16::MAX), self.frames) {
             Ok(h) => h,
             Err(e) => return self.fail(e),
         };
@@ -524,8 +529,43 @@ mod tests {
         first.with_file_name(format!("{}-{n}.wav", first.file_stem().unwrap().to_string_lossy()))
     }
 
+    fn header(_: &Path, rate: u32, channels: u16, frames: u64) -> std::io::Result<Vec<u8>> {
+        craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other)
+    }
+
     /// Files no take in these tests fills.
-    const ONE_FILE: TakeFiles = TakeFiles { samples: u64::MAX, part };
+    const ONE_FILE: TakeFiles = TakeFiles { create_parent: true, samples: u64::MAX, part, header };
+
+    #[test]
+    fn a_managed_take_cannot_recreate_a_disconnected_folder() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-missing-media-{}", std::process::id()));
+        let path = dir.join("take.wav");
+        let managed = TakeFiles { create_parent: false, ..ONE_FILE };
+        assert!(TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, managed).is_err());
+        assert!(!dir.exists());
+        drop(TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap());
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// A session take whose folder goes away while it records makes the folder again for its next
+    /// file, as it did for its first; a take in a Media Folder stops there instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_take_makes_its_folder_again_for_its_next_file() {
+        for create_parent in [true, false] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-take-folder-gone-{create_parent}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let files = TakeFiles { create_parent, samples: 100, ..ONE_FILE };
+            let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            take.write(&[0.5; 300], 1);
+            assert_eq!(part(&dir.join("Gtr_01.wav"), 2).exists(), create_parent);
+            assert_eq!(take.error.is_none(), create_parent, "{:?}", take.error);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 
     #[test]
     fn a_full_ring_owes_the_lost_samples_as_silence() {
@@ -696,7 +736,7 @@ mod tests {
     fn a_take_that_fills_its_file_goes_on_in_the_next() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-parts-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let files = TakeFiles { samples: 200, part };
+        let files = TakeFiles { samples: 200, ..ONE_FILE };
         let gtr = TakeWriter::create(TrackId(1), vec![1, 2], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
         let vox = TakeWriter::create(TrackId(2), vec![0], dir.join("Vox_01.wav"), 48_000, files).unwrap();
         let live = Arc::clone(&gtr.live);
@@ -724,7 +764,7 @@ mod tests {
         assert_eq!(live[0], [(1.0, 382.0), (385.0, 748.0)], "the live take runs on across the files");
 
         // A take that ends just as its file fills makes no empty file after it.
-        let mut bass = TakeWriter::create(TrackId(3), vec![0], dir.join("Bass_01.wav"), 48_000, TakeFiles { samples: 100, part }).unwrap();
+        let mut bass = TakeWriter::create(TrackId(3), vec![0], dir.join("Bass_01.wav"), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();
         bass.write(&[0.5; 300], 3);
         assert!(bass.full.is_empty() && !part(&bass.path, 2).exists());
         let _ = std::fs::remove_dir_all(&dir);
@@ -736,7 +776,7 @@ mod tests {
     fn a_take_whose_next_file_cannot_be_made_stops_there() {
         let dir = std::env::temp_dir().join(format!("soundcraft-take-part-taken-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let vox = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, TakeFiles { samples: 100, part }).unwrap();
+        let vox = TakeWriter::create(TrackId(1), vec![0], dir.join("Vox_01.wav"), 48_000, TakeFiles { samples: 100, ..ONE_FILE }).unwrap();
         std::fs::write(dir.join("Vox_01-2.wav"), b"someone else's").unwrap();
         let shared = Arc::new(Shared::new(CaptureRing::new(1 << 12)));
         shared.armed.store(true, Ordering::Release);

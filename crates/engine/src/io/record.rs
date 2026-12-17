@@ -1,6 +1,6 @@
 #[cfg(test)]
 use super::import::add_source;
-use super::import::{MAX_IMPORT_SAMPLES, add_source_audio};
+use super::import::{Link, MAX_IMPORT_SAMPLES, add_source_audio};
 #[cfg(test)]
 use super::session::{save_copy, save_session};
 use super::{
@@ -34,10 +34,84 @@ pub struct Take {
 /// [`take_file_samples`]. The name is the first file's stem with `-part` and `.wav`, in its
 /// folder (a first file without a stem gives `-2.wav`); `part` is taken as given, the recorder
 /// asks for 2 and up.
+///
+/// A take recorded into a Media Folder ([`take_into`]) goes on as more recordings there.
 pub fn take_part(first: &Path, part: usize) -> PathBuf {
+    #[cfg(any(unix, windows))]
+    if let (Some(wave), Some(folder)) = (capture(first), first.parent()) {
+        return wave.part(part).capture_path(folder);
+    }
     let mut name = first.file_stem().unwrap_or_default().to_os_string();
     name.push(format!("-{part}.wav"));
     first.with_file_name(name)
+}
+
+/// The Media Folder takes are recorded into now; `None`: the session's own folder. An error when
+/// that Media Folder can't be written to.
+pub fn record_folder(e: &Engine) -> Result<Option<PathBuf>, EngineError> {
+    #[cfg(any(unix, windows))]
+    if let Some(folder) = e.media_catalog.record_to.as_deref().filter(|_| e.media_catalog.enabled) {
+        e.media_catalog.check_destination(folder)?;
+        return Ok(Some(folder.to_owned()));
+    }
+    let _ = e;
+    Ok(None)
+}
+
+/// `take`, the first file of a take in the session's folder, recorded into Media Folder `folder`
+/// instead: a file searches don't see until the take is placed, which gives it its name there.
+pub fn take_into(folder: &Path, take: &Path) -> PathBuf {
+    #[cfg(any(unix, windows))]
+    {
+        let stem = take.file_stem().and_then(OsStr::to_str).unwrap_or("Take");
+        craft_media_catalog::ManagedWave::new(stem).capture_path(folder)
+    }
+    #[cfg(not(any(unix, windows)))]
+    folder.join(take)
+}
+
+/// The header of the take file at `path` while it holds `frames`: 32-bit float, RIFF or RF64 by
+/// size, and as long whatever the size. One in a Media Folder holds its recording's identity.
+pub fn take_header(path: &Path, rate: u32, channels: u16, frames: u64) -> std::io::Result<Vec<u8>> {
+    #[cfg(any(unix, windows))]
+    if let Some(wave) = capture(path) {
+        return wave.capture_header(rate, channels, frames);
+    }
+    let _ = path;
+    craft_audio::wav_float_header(rate, channels, frames).map_err(std::io::Error::other)
+}
+
+/// The recording being made at `path`, when it is one in a Media Folder ([`take_into`]).
+#[cfg(any(unix, windows))]
+fn capture(path: &Path) -> Option<craft_media_catalog::ManagedWave> {
+    craft_media_catalog::ManagedWave::from_capture(path)
+}
+
+/// Where the take recorded at `path` is now, and whether that is a Media Folder, where it has
+/// another name once it was placed.
+pub(crate) fn take_file(path: &Path) -> (PathBuf, bool) {
+    #[cfg(any(unix, windows))]
+    if let (Some(wave), Some(folder)) = (capture(path), path.parent()) {
+        let placed = wave.path(folder);
+        return (if super::file_found(&placed) && !super::file_found(path) { placed } else { path.to_owned() }, true);
+    }
+    (path.to_owned(), false)
+}
+
+/// Give a take recorded into a Media Folder its name there, for the session to play it from
+/// there: the link to it and its name in the session. `None` for any other take. A name a session
+/// couldn't link to is refused before the take gets it, so the capture keeps its own.
+#[cfg(any(unix, windows))]
+fn publish_take(path: &Path) -> Result<Option<Link>, EngineError> {
+    let (Some(wave), Some(folder)) = (capture(path), path.parent()) else { return Ok(None) };
+    Link::storable(&wave.path(folder))?;
+    let published = wave.publish_capture(folder).map_err(|err| EngineError::Io(err.to_string()))?;
+    Link::to_wave(&published).map(Some)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn publish_take(_: &Path) -> Result<Option<Link>, EngineError> {
+    Ok(None)
 }
 
 /// The most samples (frames × channels) one take file recorded at `rate` holds in a session at
@@ -56,7 +130,27 @@ pub fn take_file_samples(rate: u32, session_rate: u32) -> u64 {
 
 /// Place recorded take files as `plan` says, as one undo step ("Record").
 pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, plan.start, takes, plan.pass, plan.punch).0
+    add_recording_in(e, plan.start, takes, plan.pass, plan.punch).clips
+}
+
+/// A take file that couldn't be read as its take was placed, which ended that take there.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Unread {
+    /// The take was recorded into a Media Folder.
+    pub managed: bool,
+    /// What went wrong, naming the file.
+    pub error: String,
+}
+
+/// [`place_recording`], also returning the take files that couldn't be read. A file left out
+/// because the pre-roll, a punch or a loop keeps none of it isn't one of them.
+pub(crate) fn place_recording_reporting(
+    e: &mut Engine,
+    plan: &Recording,
+    takes: Vec<(TrackId, PathBuf)>,
+) -> (Vec<soundcraft_model::ClipId>, Vec<Unread>) {
+    let placed = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
+    (placed.clips, placed.unread)
 }
 
 /// [`place_recording`] at the end of a pass, which then deletes the files of each take nothing was
@@ -67,7 +161,7 @@ pub fn place_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, Pa
 /// a source names, in the session, in a document Undo or Redo can bring back, or in the session
 /// as last saved.
 pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, PathBuf)>) -> Vec<soundcraft_model::ClipId> {
-    let (clips, unused) = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
+    let Placed { clips, unused, .. } = add_recording_in(e, plan.start, takes, plan.pass, plan.punch);
     if unused.is_empty() {
         return clips;
     }
@@ -103,19 +197,22 @@ pub fn finish_recording(e: &mut Engine, plan: &Recording, takes: Vec<(TrackId, P
 /// `pass` (loop recording), a take becomes one clip per pass (at most 1000), each pass after the
 /// first on a new playlist.
 pub fn add_recording(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>) -> Vec<soundcraft_model::ClipId> {
-    add_recording_in(e, start, takes, pass, None).0
+    add_recording_in(e, start, takes, pass, None).clips
+}
+
+/// What [`add_recording_in`] placed and left.
+struct Placed {
+    clips: Vec<soundcraft_model::ClipId>,
+    /// The files of the takes nothing was placed from, whose files could all be read.
+    unused: Vec<PathBuf>,
+    /// The files that couldn't be read, each of which ended its take.
+    unread: Vec<Unread>,
 }
 
 /// [`add_recording`] limited to the `punch` range: each clip is cut to it before it's placed, so
 /// the material around the punch isn't overwritten. Also returns the files of the takes nothing
-/// was placed from, whose files could all be read.
-fn add_recording_in(
-    e: &mut Engine,
-    start: Samples,
-    takes: Vec<(TrackId, PathBuf)>,
-    pass: Option<Samples>,
-    punch: Option<Range>,
-) -> (Vec<soundcraft_model::ClipId>, Vec<PathBuf>) {
+/// was placed from, whose files could all be read, and the files that couldn't be.
+fn add_recording_in(e: &mut Engine, start: Samples, takes: Vec<(TrackId, PathBuf)>, pass: Option<Samples>, punch: Option<Range>) -> Placed {
     let before = e.session_arc();
     let hz = e.session().sample_rate.hz();
     // A take placed while the transport runs on (a punch-out) is decoded into memory: opening a
@@ -137,19 +234,38 @@ fn add_recording_in(
     let every_file_placed = pass.is_none() && punch.is_none();
     let mut out = Vec::new();
     let mut unused = Vec::new();
+    let mut unread = Vec::new();
     for (tid, paths) in tracks {
         let mut files = Vec::new();
         let count = paths.len();
+        let managed = paths.iter().any(|p| take_file(p).1);
+        let mut problems = Vec::new();
         for path in paths {
-            let read = if every_file_placed { read_take_file(&path, hz, stream) } else { measure_take_file(&path, hz) };
+            // A take that can't be named in its Media Folder is kept like any unsaved audio.
+            let link = publish_take(&path).unwrap_or_else(|err| {
+                e.message(format!("{}: save the session to keep this recording, which couldn't be finished there ({err})", path.display()));
+                None
+            });
+            let in_place = link.is_some() || !take_file(&path).1;
+            let name = take_name(&path);
+            // Without a link, the file as it is now: a capture recovery finds already published
+            // is under its published name, not the capture's.
+            let path = link.as_ref().map_or_else(|| take_file(&path).0, |l| PathBuf::from(&l.path));
+            let read = if every_file_placed { read_take_file(&path, hz, stream && in_place) } else { measure_take_file(&path, hz) };
             // Where the files after an unreadable one go depends on its length: the take ends there.
-            let Ok(file) = read.inspect_err(|err| e.message(err.to_string())) else { break };
-            files.push(file);
+            match read {
+                Ok(file) => files.push(TakeFile { name, link, unsaved: file.unsaved || !in_place, ..file }),
+                Err(err) => {
+                    problems.push(err.to_string());
+                    break;
+                }
+            }
         }
         let all_read = files.len() == count;
-        let (clips, skipped, problems) = place_take(e.session_mut(), tid, files, start, pass, punch, stream);
-        for problem in problems {
-            e.message(problem);
+        let (clips, skipped, placing) = place_take(e.session_mut(), tid, files, start, pass, punch, stream);
+        for problem in problems.into_iter().chain(placing) {
+            e.message(problem.clone());
+            unread.push(Unread { managed, error: problem });
         }
         out.extend(clips);
         if all_read {
@@ -159,7 +275,7 @@ fn add_recording_in(
     if !out.is_empty() {
         e.push_undo("Record", before);
     }
-    (out, unused)
+    Placed { clips: out, unused, unread }
 }
 
 /// One file of a take: its length at the session's rate (`hz`), whether it is recorded at
@@ -167,8 +283,24 @@ fn add_recording_in(
 struct TakeFile {
     path: PathBuf,
     len: Samples,
-    resampled: bool,
+    /// Its audio was resampled or the Media Folder refused publication: it is loaded rather than
+    /// streamed, and its source keeps it in memory for Save. A take with a [`link`](Self::link)
+    /// (published, resampled or not) plays from that file instead ([`Link::attach`]).
+    unsaved: bool,
     audio: Option<Arc<SourceAudio>>,
+    /// What its source is called.
+    name: String,
+    /// The file in a Media Folder its source plays.
+    link: Option<Link>,
+}
+
+/// What the source of the take recorded at `path` is called.
+fn take_name(path: &Path) -> String {
+    #[cfg(any(unix, windows))]
+    if let Some(wave) = capture(path) {
+        return wave.stem().to_owned();
+    }
+    path.file_stem().and_then(OsStr::to_str).unwrap_or("Take").to_owned()
 }
 
 /// A take file's audio at the session's rate `hz`, and whether it was recorded at another rate.
@@ -189,6 +321,7 @@ fn decode_take(path: &Path, hz: u32) -> Result<(AudioBuffer, bool), EngineError>
 /// it is placed; any other is decoded whole, converted to `hz` when it was recorded at another
 /// rate. Without `stream` every file is decoded.
 fn load_take(path: &Path, hz: u32, stream: bool) -> Result<(Arc<SourceAudio>, bool), EngineError> {
+    injected_read_failure(path)?;
     // (a file that can't be streamed, or opened, is decoded: that reports what is wrong with it)
     if stream
         && crate::file_access::check_read(path).is_ok()
@@ -200,20 +333,44 @@ fn load_take(path: &Path, hz: u32, stream: bool) -> Result<(Arc<SourceAudio>, bo
     Ok((Arc::new(SourceAudio::new(buf)), resampled))
 }
 
+#[cfg(test)]
+thread_local! {
+    /// While set, reading any take file to place it fails on this thread, as a drive that goes
+    /// away after recovery repaired a take would make it.
+    pub(crate) static FAIL_TAKE_READS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The read failure a test injects into placing the take file at `path` ([`FAIL_TAKE_READS`]).
+#[cfg(test)]
+fn injected_read_failure(path: &Path) -> Result<(), EngineError> {
+    if FAIL_TAKE_READS.get() {
+        let err = std::io::Error::other("injected read failure");
+        return Err(EngineError::Io(format!("{}: {err}", path.display())));
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn injected_read_failure(_: &Path) -> Result<(), EngineError> {
+    Ok(())
+}
+
 /// A take file loaded ([`load_take`]), at the session's rate `hz`.
 fn read_take_file(path: &Path, hz: u32, stream: bool) -> Result<TakeFile, EngineError> {
     let (audio, resampled) = load_take(path, hz, stream)?;
     let len = i64::try_from(soundcraft_mix::source_frames(&audio)).unwrap_or(0);
-    Ok(TakeFile { path: path.to_path_buf(), len, resampled, audio: Some(audio) })
+    Ok(TakeFile { path: path.to_path_buf(), len, unsaved: resampled, audio: Some(audio), name: take_name(path), link: None })
 }
 
 /// A take file's length at the session's rate `hz`, from its header alone ([`probe_file`]).
 fn measure_take_file(path: &Path, hz: u32) -> Result<TakeFile, EngineError> {
+    injected_read_failure(path)?;
     let info = probe_file(path)?;
     let resampled = info.sample_rate != hz && info.sample_rate > 0;
     let frames = usize::try_from(info.frames).unwrap_or(usize::MAX);
     let len = if resampled { soundcraft_dsp::offline::resampled_len(frames, info.sample_rate, hz) } else { frames };
-    Ok(TakeFile { path: path.to_path_buf(), len: i64::try_from(len).unwrap_or(i64::MAX), resampled, audio: None })
+    let len = i64::try_from(len).unwrap_or(i64::MAX);
+    Ok(TakeFile { path: path.to_path_buf(), len, unsaved: resampled, audio: None, name: take_name(path), link: None })
 }
 
 /// Place one track's take, from its files in order, as [`add_recording_in`] says. A file that
@@ -272,7 +429,7 @@ fn place_take(
         }
         let read = match file.audio {
             Some(audio) => Ok(audio),
-            None => load_take(&file.path, hz, stream).map(|(audio, _)| audio),
+            None => load_take(&file.path, hz, stream && !file.unsaved).map(|(audio, _)| audio),
         };
         let audio = match read {
             Ok(audio) => audio,
@@ -284,10 +441,14 @@ fn place_take(
         // (its clips stay within what it holds, should the header have said more)
         let frames = i64::try_from(soundcraft_mix::source_frames(&audio)).unwrap_or(0);
         let span = Range::new(span.start, span.start.saturating_add(frames.min(span.len())));
-        let name = file.path.file_stem().and_then(OsStr::to_str).unwrap_or("Take").to_string();
+        let name = file.name;
         let src = add_source_audio(s, &name, audio, Some(&file.path.to_string_lossy()), FileFormat::Wav);
         if let Some(x) = s.sources.last_mut() {
-            x.unsaved = file.resampled;
+            x.unsaved = file.unsaved;
+            if let Some(link) = file.link {
+                x.name.clone_from(&name);
+                link.attach(x);
+            }
         }
         sources.push((src, name, span));
     }
