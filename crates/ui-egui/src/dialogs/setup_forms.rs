@@ -215,7 +215,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
         // Another setup form took its place: close that one (its own host id), and open this one.
         _ => {
             if let Some(Hosted(old, ..)) = app.dialogs.hosted.take() {
-                app.framework_dialogs.close_by_id(old);
+                close(app, old);
             }
             app.dialogs.hosted_closed = Closed::default();
             let form = hosted(ctx, d, title, app.dialogs.hosted_closed.clone());
@@ -235,6 +235,7 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
 /// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
 /// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
 pub(crate) fn finish(app: &mut SoundApp) {
+    take_closed(app);
     let Some(Hosted(id, key, n)) = app.dialogs.hosted else { return };
     // The answer is for the form that was shown: a form set in its place since (another one, or the same one opened
     // again) is not drawn yet, keeps its `Dialog`, and opens its own form in this pass.
@@ -283,7 +284,7 @@ fn answer_held(app: &mut SoundApp, id: DialogId, fields: &DialogFields) {
     };
     app.dialogs.open = None;
     app.dialogs.hosted = None;
-    app.framework_dialogs.close_by_id(id);
+    close(app, id);
     if let Some((cmd, params)) = command
         && let Err(e) = super::run_then(app, &cmd, params)
     {
@@ -297,6 +298,24 @@ pub(super) fn close_stale(app: &mut SoundApp) {
         return;
     }
     if let Some(Hosted(id, ..)) = app.dialogs.hosted.take() {
-        app.framework_dialogs.close_by_id(id);
+        close(app, id);
     }
+}
+
+/// Closes the form `id` on the host, as a cancel at the host's next run, and has [`take_closed`] take the result that
+/// close leaves.
+fn close(app: &mut SoundApp, id: DialogId) {
+    app.framework_dialogs.close_by_id(id);
+    app.dialogs.closing.push(id);
+}
+
+/// Takes the result each form closed by [`close`] left on the host once its close has landed. Each memory-location
+/// dialog is its own instance there, so a result no one takes would stay for the rest of the session. A form open
+/// under the same id as the hosted one owns its result, which [`finish`] reads.
+fn take_closed(app: &mut SoundApp) {
+    let current = app.dialogs.hosted.map(|h| h.0);
+    let host = &mut app.framework_dialogs;
+    app.dialogs
+        .closing
+        .retain(|&id| Some(id) != current && host.take_by_id::<HostedParamDialog>(id).is_none() && host.get_by_id::<HostedParamDialog>(id).is_some());
 }

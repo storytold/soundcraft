@@ -320,7 +320,8 @@ fn color_in(fields: &DialogFields) -> Result<Option<[u8; 3]>, ()> {
     Ok(Some(c))
 }
 
-/// `fields` as a value to compare: what the form showed when its OK was refused.
+/// `fields` as a value to compare: the key of the verdict each pass stores for the form's OK, and what the form filed
+/// when its OK was refused.
 pub(super) fn snapshot(fields: &DialogFields) -> Value {
     serde_json::to_value(fields).unwrap_or(Value::Null)
 }
@@ -352,7 +353,7 @@ impl Location {
             // Name takes the focus with its text selected, so typing replaces it.
             Param::new("name", text("Name"), ParamKind::text(self.name.clone())).select_on_focus(),
             Param::new("number", text("Number"), ParamKind::int(Some(1), Some(i64::from(u32::MAX)), i64::from(self.number))),
-            Param::new("kind", text("Type"), ParamKind::radio(kinds, Some(kind_id(self.kind).to_owned()))).options_in_row(),
+            Param::new("kind", text("Type"), ParamKind::radio(kinds, Some(kind_id(self.kind).to_owned()))).options_after_caption(),
             Param::new("start", text("Start"), ParamKind::text(self.start.clone())).mono(),
             Param::read_only_text("start_format", "", format.clone()).beside_previous(),
             Param::new("end", text("End"), ParamKind::text(self.end.clone())).mono().visible_when("kind", "selection"),
@@ -484,7 +485,9 @@ impl Location {
             form.set_field("end", FieldValue::Text(self.end.clone()));
         }
         if let Some(p) = self.problem(s) {
-            self.refused = Some((snapshot(form.fields()), p));
+            // Against what OK filed, as craft-ui holds its refusal: a Start and End put back above differ from it, so
+            // craft-ui drops its reason and the next pass shows the dialog's own under the rows.
+            self.refused = Some((snapshot(fields), p));
             return Err(p);
         }
         Ok(self.command(s).filter(|(_, p)| p.as_object().is_none_or(|o| o.len() > 1)))
