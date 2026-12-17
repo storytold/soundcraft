@@ -37,14 +37,14 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
         if s.edit.flag(&format!("clip_fx.bypass.{}", id.0)) {
             out.edit.set_flag(&format!("clip_fx.bypass.{}", piece.id.0), true);
         }
-        map_warp(&mut out, id, piece, c.length);
+        map_warp(&mut out, id, piece, c.length)?;
         for (k, v) in &s.edit.values {
             if let Some(name) = k.strip_prefix(&prefix) {
                 out.edit.values.insert(format!("clip_fx.{}.{name}", piece.id.0), *v);
             }
         }
     }
-    map_warp(&mut out, id, &center, c.length);
+    map_warp(&mut out, id, &center, c.length)?;
     let pl = out.track_mut(track).and_then(|t| t.playlist_mut()).ok_or_else(|| bad(EDIT, "No playlist"))?;
     pl.clips.retain(|v| v.id != id);
     pl.clips.extend(pieces);
@@ -53,29 +53,25 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
     Ok(out)
 }
 
-// Map rendered source coordinates, including trims before this edit. The
-// anchor prevents a second page split from applying the same offset twice.
-pub(super) fn map_warp(s: &mut Session, id: ClipId, piece: &soundcraft_model::Clip, render_length: i64) {
-    let soundcraft_model::ClipContent::Audio { source, offset } = piece.content else { return };
-    let read = |part: &str| s.edit.values.get(&format!("elastic.{}.{part}", id.0)).copied();
-    let (Some(src), Some(off), Some(len)) = (read("src"), read("off"), read("len")) else { return };
-    let ratio = read("ratio").filter(|v| v.is_finite() && *v > 0.).unwrap_or(render_length as f64 / len);
-    if !ratio.is_finite() || ratio <= 0. || len < 1. {
-        return;
+// Keep the full mapping alongside each visible interval. A later trim
+// can extend either handle, even after a save and reload.
+pub(super) fn map_warp(s: &mut Session, id: ClipId, piece: &soundcraft_model::Clip, render_length: i64) -> Result<()> {
+    let Some(map) = super::super::clip::WarpMap::read(s, id, render_length)? else { return Ok(()) };
+    let (off, len) = map.span(piece)?;
+    let source = piece.source().ok_or_else(|| bad(EDIT, "Missing rendered source"))?;
+    for (part, val) in [
+        ("src", map.source.0 as f64),
+        ("off", off as f64),
+        ("len", len as f64),
+        ("ratio", map.ratio),
+        ("anchor", map.anchor as f64),
+        ("render", source.0 as f64),
+        ("base_off", map.offset as f64),
+        ("base_len", map.length as f64),
+    ] {
+        s.edit.values.insert(format!("elastic.{}.{part}", piece.id.0), val);
     }
-    let anchor = if read("render") == Some(source.0 as f64) { read("anchor").unwrap_or(0.) } else { 0. };
-    let start = offset as f64 - anchor;
-    let map = |x: f64| (x / ratio).round().clamp(0., len);
-    let a = map(start);
-    let b = map(start + piece.length as f64);
-    for (part, val) in [("src", src), ("off", off + a), ("len", b - a), ("ratio", ratio), ("anchor", offset as f64), ("render", source.0 as f64)] {
-        let k = format!("elastic.{}.{part}", piece.id.0);
-        if b > a {
-            s.edit.values.insert(k, val);
-        } else {
-            s.edit.values.remove(&k);
-        }
-    }
+    Ok(())
 }
 
 pub(super) fn interval(s: &Session, p: &Value) -> Result<AudioBuffer> {

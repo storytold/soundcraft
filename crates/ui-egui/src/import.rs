@@ -191,7 +191,12 @@ fn finish(app: &mut SoundApp) {
             }
             app.engine.drop_offered_imports();
         }
-        Err(e) => app.ui.status = e,
+        Err(e) => {
+            app.ui.status = e;
+            if job.params.get("wave_editor_epoch").is_some() {
+                announce_import(app);
+            }
+        }
     }
 }
 
@@ -206,7 +211,19 @@ enum ImportResult {
     Placed,
     PlacedWithWarning,
 }
+fn announce_import(app: &mut SoundApp) {
+    app.ui.announcement.clone_from(&app.ui.status);
+    app.ui.announcements += 1;
+}
 fn run_now(app: &mut SoundApp, params: Value) -> ImportResult {
+    let editor = params.get("wave_editor_epoch").is_some();
+    let result = place_import(app, params);
+    if editor && !matches!(result, ImportResult::Placed) {
+        announce_import(app);
+    }
+    result
+}
+fn place_import(app: &mut SoundApp, params: Value) -> ImportResult {
     if params.get("wave_editor_epoch").is_some() && params["wave_editor_epoch"].as_u64() != Some(app.doc_epoch) {
         app.ui.status = crate::localization::text("Import cancelled").to_owned();
         return ImportResult::Failed;
@@ -307,6 +324,7 @@ mod tests {
         let params = json!({"path":tone_wav("late.wav"),"wave_editor_epoch":app.doc_epoch,"wave_generation":app.wave_generation});
         app.run("session.new", json!({})).unwrap();
         assert!(matches!(super::run_now(&mut app, params), super::ImportResult::Failed));
+        assert_eq!(app.ui.announcement, app.ui.status);
         assert!(app.engine.session().sources.is_empty());
     }
     /// Issue #597: starting an import returns at once; the clip lands, as one undo step, later.
