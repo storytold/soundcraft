@@ -17,6 +17,10 @@ impl Drop for Job {
 }
 impl Editor {
     pub(super) fn stems_panel(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        if cfg!(target_arch = "wasm32") || soundcraft_engine::file_access::current().is_some() {
+            ui.label(text("Start separation locally on the desktop"));
+            return;
+        }
         ui.label(text(
             "Estimates vocals, drums, bass and other from all channels. Centred instruments may leak into vocals. New tracks start muted.",
         ));

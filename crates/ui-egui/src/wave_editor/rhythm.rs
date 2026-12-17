@@ -31,7 +31,11 @@ impl Editor {
                 if ui.button(text("Select bar")).clicked() {
                     let i = first + (self.rhythm.bar.clamp(1, count) - 1) * m;
                     self.selection = g.beats[i]..g.beats[i + m];
+                    self.message = crate::localized_format!("Bar {}, samples {} to {}", self.rhythm.bar, self.selection.start, self.selection.end);
                     self.view = 0..self.audio[0].len();
+                    self.column = 0;
+                    self.peaks.clear();
+                    self.spectrum = None;
                 }
             }
         } else {
