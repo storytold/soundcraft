@@ -274,9 +274,7 @@ pub fn remove_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
         if !shuffle {
             let spans: Vec<(Samples, Samples)> =
                 s.track(track).map(|t| t.clips().iter().filter(|c| ids.contains(&c.id)).map(|c| (c.start, c.end())).collect()).unwrap_or_default();
-            for (start, end) in spans {
-                flatten_automation(s, track, start, end);
-            }
+            flatten_spans(s, track, spans);
         }
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
             let before = pl.clips.len();
@@ -523,6 +521,23 @@ pub fn flatten_automation(s: &mut Session, track: TrackId, start: Samples, end: 
     }
 }
 
+/// [`flatten_automation`] over the spans that clips leave on `track`. Overlapping spans, as a
+/// crossfaded pair leaves, merge first and become one straight line over the place they cover, so
+/// every edge value comes from the curve before the edit and the result does not depend on order.
+fn flatten_spans(s: &mut Session, track: TrackId, mut spans: Vec<(Samples, Samples)>) {
+    spans.sort_unstable();
+    let mut merged: Vec<(Samples, Samples)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    for (start, end) in merged {
+        flatten_automation(s, track, start, end);
+    }
+}
+
 /// Replace the curve of `param` on track `t` over `[at, at + len)` with `curve` (timed from `at`).
 /// The curve just outside the span is pinned first, one sample before it and at its end, so it
 /// plays as it did; a lane with no points yet is pinned at the parameter's static value.
@@ -744,8 +759,10 @@ pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     });
     put_clips(s, placed.collect());
     // Every span is left before any is written, so a move that overlaps its old place keeps its curve.
-    for (t, start, end, _) in &curves {
-        flatten_automation(s, *t, *start, *end);
+    let mut left: Vec<TrackId> = curves.iter().map(|(t, ..)| *t).collect();
+    left.dedup();
+    for t in left {
+        flatten_spans(s, t, curves.iter().filter(|(c, ..)| *c == t).map(|(_, start, end, _)| (*start, *end)).collect());
     }
     for (t, start, end, lanes) in &curves {
         let Some(tr) = s.track_mut(lands(dest, *t)) else { continue };

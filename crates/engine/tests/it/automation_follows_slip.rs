@@ -168,3 +168,53 @@ fn a_slip_paste_of_copied_automation_writes_its_breakpoints_as_before() {
     expected.extend([(200_000, -20.0), (223_999, -20.0)]);
     assert_eq!(points(&e, t), expected, "only the copied breakpoints are written, with no pins around them");
 }
+
+/// Two overlapping clips, as a crossfaded pair, over a curve with breakpoints in each and in the overlap.
+const PAIR: [(i64, i64); 2] = [(48_000, 120_000), (96_000, 144_000)];
+const PAIR_POINTS: [(i64, f64); 5] = [(0, 0.0), (72_000, -20.0), (108_000, 0.0), (132_000, -20.0), (192_000, 0.0)];
+
+/// The pair on one track, in playlist order `order`, with the `PAIR_POINTS` curve.
+fn setup_pair(order: [usize; 2]) -> (Engine, TrackId, [ClipId; 2]) {
+    let (mut e, t, _) = setup(true);
+    let s = e.session_mut();
+    let ids = [s.new_clip_id(), s.new_clip_id()];
+    let clips = order.map(|i| Clip::audio(ids[i], "c", SourceId(8), 0, PAIR[i].0, PAIR[i].1 - PAIR[i].0));
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips = clips.to_vec();
+    tr.lane_mut(&AutoParam::Volume).points.clear();
+    for (at, v) in PAIR_POINTS {
+        run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": v}));
+    }
+    (e, t, order.map(|i| ids[i]))
+}
+
+#[test]
+fn overlapping_clips_moved_together_leave_one_line_over_both() {
+    let span = (PAIR[0].0, PAIR[1].1);
+    for order in [[0, 1], [1, 0]] {
+        let (mut e, t, ids) = setup_pair(order);
+        let edges = (value(&e, t, span.0), value(&e, t, span.1));
+        let heard: Vec<(i64, f32)> = [48_000, 72_000, 100_000, 108_000, 132_000, 143_999].iter().map(|&at| (at, value(&e, t, at))).collect();
+        let by = 480_000;
+        run(&mut e, "edit.move_clips", json!({"clips": [ids[0].0, ids[1].0], "by": by}));
+        assert_flat(&e, t, span, edges, &format!("moved pair, order {order:?}"));
+        for (at, h) in &heard {
+            assert!(close(value(&e, t, at + by), *h), "order {order:?}: the moved pair hears {} at {}, it heard {h}", value(&e, t, at + by), at + by);
+        }
+    }
+}
+
+#[test]
+fn overlapping_clips_cleared_together_leave_one_line_over_both() {
+    let span = (PAIR[0].0, PAIR[1].1);
+    for order in [[0, 1], [1, 0]] {
+        let (mut e, t, ids) = setup_pair(order);
+        let edges = (value(&e, t, span.0), value(&e, t, span.1));
+        let outside: Vec<(i64, f32)> = [10_000, 47_999, 160_000, 192_000].iter().map(|&at| (at, value(&e, t, at))).collect();
+        run(&mut e, "edit.clear", json!({"clips": [ids[0].0, ids[1].0], "tracks": [t.0], "start": 0}));
+        assert_flat(&e, t, span, edges, &format!("cleared pair, order {order:?}"));
+        for (at, v) in &outside {
+            assert!(close(value(&e, t, *at), *v), "order {order:?}: the curve at {at} changed");
+        }
+    }
+}
