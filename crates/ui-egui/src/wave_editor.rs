@@ -46,6 +46,9 @@ fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
 }
 
 pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if p["value"] != false && soundcraft_engine::file_access::current().is_some() {
+        return Err(text("Open the waveform editor locally").to_owned());
+    }
     if app.wave_origin.is_some() {
         app.stop_play();
     }
