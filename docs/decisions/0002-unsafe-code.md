@@ -197,15 +197,17 @@ Required by this record (tooling may follow in later PRs, each citing this recor
   `cfg_attr`) must be an outer `allow` within a location in the "Current exceptions" table,
   test code included. In manifests, every `unsafe_code` setting, and every member crate that
   does not inherit the workspace setting, must match a row of "Baseline manifest entries"
-  exactly. The source and manifests as they stand must pass, including the statement-level
+  exactly, and every row of that table must be present: a missing baseline entry fails the check
+  just as a changed one does. The source and manifests as they stand must pass, including the statement-level
   `allow`s in `isolated.rs`. It has negative controls, each of which must make the check fail:
   an `allow` on an unlisted function in a file that has listed ones (for example a new
   function in `src/isolated.rs`), an `allow` on an unlisted module, an `expect(unsafe_code)` on
   an unlisted function, the `allow` on `mod ffi` in `crates/au-host/src/lib.rs` replaced by
   `warn(unsafe_code)` and, separately, by `expect(unsafe_code)`, an inner
   `#![allow(unsafe_code)]` in a listed module, a `cfg_attr` that produces an unlisted
-  override, a member crate that overrides the setting without a baseline row, and a baseline
-  entry changed to `allow` or `warn`.
+  override, a member crate that overrides the setting without a baseline row, a baseline
+  entry changed to `allow` or `warn`, and a baseline entry deleted (for example
+  `unsafe_code = "forbid"` removed from the root `Cargo.toml` while its other lints stay).
 - **`// SAFETY:` comments.** `clippy::undocumented_unsafe_blocks = "deny"` in the three crates.
 - **Layouts.** Compile-time size, alignment and field-offset assertions for the Audio Unit
   structs, replacing or extending the macOS test.
