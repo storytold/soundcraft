@@ -3239,6 +3239,8 @@ fn zoom_toggle_from_the_menu_before_the_edit_window_is_laid_out_uses_the_engines
         engine.execute("track.new", &json!({"count": 3})).unwrap();
         let s = engine.session_mut();
         s.edit.selected_tracks = s.tracks.iter().map(|t| t.id).collect();
+        // A time selection too, so the fit also sets the zoom and a wrong width would show.
+        s.edit.selection = Range::new(0, 48_000);
         engine
     };
     // The fitted heights and the zoom the fit set.
