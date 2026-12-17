@@ -695,6 +695,36 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
     }
 }
 
+/// The title bar text of dialog `d`, in English: the window translates it.
+fn dialog_title(d: &Dialog) -> &str {
+    match d {
+        Dialog::NewTracks(_) => "New Tracks",
+        Dialog::NewSession { .. } => "New Session",
+        Dialog::Bounce { .. } => "Bounce Mix",
+        Dialog::RenameTrack { .. } => "Rename Track",
+        Dialog::RenameClip { .. } => "Rename Clip",
+        Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
+        Dialog::MemoryLocation(_) => "Edit Memory Location",
+        Dialog::ClearClips { .. } => "Clear",
+        Dialog::Unloop { .. } => "Unloop",
+        Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
+        Dialog::DeleteTracks { .. } => "Delete Tracks",
+        Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
+        Dialog::TempoChange { .. } => "Tempo Change (BPM)",
+        Dialog::Spot(_) => "Spot",
+        Dialog::Fades { .. } => "Fades",
+        Dialog::StripSilence { .. } => "Strip Silence",
+        Dialog::StripSilenceRename { .. } | Dialog::AutoRename { .. } => "Rename Selected Clips",
+        Dialog::Group { id: None, .. } => "Create Group",
+        Dialog::Group { id: Some(_), .. } => "Modify Group",
+        Dialog::Session { .. } => "Session Setup",
+        Dialog::Loop { .. } => "Clip Looping",
+        Dialog::ScoreSetup { .. } => "Score Setup",
+        Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
+        Dialog::SaveChanges { .. } => "Unsaved Changes",
+    }
+}
+
 /// Show the open dialog, if any.
 pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let ctx = &ui.ctx().clone();
@@ -726,33 +756,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     let mut rename_from: Option<[f64; 4]> = None;
     let mut renamed: Option<StripNames> = None;
     let strip_names = app.dialogs.strip_names.clone();
-    let title = match &d {
-        Dialog::NewTracks(_) => "New Tracks",
-        Dialog::NewSession { .. } => "New Session",
-        Dialog::Bounce { .. } => "Bounce Mix",
-        Dialog::RenameTrack { .. } => "Rename Track",
-        Dialog::RenameClip { .. } => "Rename Clip",
-        Dialog::MemoryLocation(l) if l.id.is_none() => "New Memory Location",
-        Dialog::MemoryLocation(_) => "Edit Memory Location",
-        Dialog::ClearClips { .. } => "Clear",
-        Dialog::Unloop { .. } => "Unloop",
-        Dialog::DeleteTracks { tracks, .. } if tracks.len() == 1 => "Delete Track",
-        Dialog::DeleteTracks { .. } => "Delete Tracks",
-        Dialog::PathPrompt { title, .. } | Dialog::Number { title, .. } => title.as_str(),
-        Dialog::TempoChange { .. } => "Tempo Change (BPM)",
-        Dialog::Spot(_) => "Spot",
-        Dialog::Fades { .. } => "Fades",
-        Dialog::StripSilence { .. } => "Strip Silence",
-        Dialog::StripSilenceRename { .. } | Dialog::AutoRename { .. } => "Rename Selected Clips",
-        Dialog::Group { id: None, .. } => "Create Group",
-        Dialog::Group { id: Some(_), .. } => "Modify Group",
-        Dialog::Session { .. } => "Session Setup",
-        Dialog::Loop { .. } => "Clip Looping",
-        Dialog::ScoreSetup { .. } => "Score Setup",
-        Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
-        Dialog::SaveChanges { .. } => "Unsaved Changes",
-    }
-    .to_string();
+    let title = dialog_title(&d).to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
     // button only when no widget has the keyboard focus or a text field has it. A held Enter's repeats do not press it.
     let fresh_enter =
@@ -1049,24 +1053,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = d.floats();
-        if cmd == "file.import_audio" {
-            // Decoded in the background so a long file doesn't freeze the app (#597).
-            crate::import::start(app, params);
-        } else {
-            match run_then(app, &cmd, params) {
-                Ok(v) if cmd == "file.export_clips" => {
-                    app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
-                }
-                Ok(_) => {}
-                Err(e) => {
-                    // A group the command refuses (a name already in use) keeps its form, so what was typed
-                    // and ticked can be corrected instead of entered again.
-                    keep = matches!(d, Dialog::Group { .. });
-                    app.ui.status = e;
-                }
-            }
-        }
+        keep = run_dialog_action(app, &d, &cmd, params);
     }
     if saving
         && let Some((then, params)) = app.dialogs.after_save.take()
@@ -1079,6 +1066,28 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.open = Some(d);
     }
     setup_forms::close_stale(app);
+}
+
+/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
+fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -> bool {
+    if cmd == "file.import_audio" {
+        // Decoded in the background so a long file doesn't freeze the app (#597).
+        crate::import::start(app, params);
+        return d.floats();
+    }
+    match run_then(app, cmd, params) {
+        Ok(v) if cmd == "file.export_clips" => {
+            app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+        }
+        Ok(_) => {}
+        Err(e) => {
+            app.ui.status = e;
+            // A group the command refuses (a name already in use) keeps its form, so what was typed
+            // and ticked can be corrected instead of entered again.
+            return matches!(d, Dialog::Group { .. });
+        }
+    }
+    d.floats()
 }
 
 /// Runs a dialog's command, or what `SaveChanges` carries on with.
