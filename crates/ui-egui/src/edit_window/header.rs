@@ -720,7 +720,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             ui.painter().text(pos2(vr.max.x - 6.5, vr.min.y + y), Align2::RIGHT_CENTER, value, bold(10.0), ink);
         }
         ui.painter().hline(vr.min.x + 7.0..=vr.max.x - 6.0, vr.min.y + 14.5, Stroke::new(1.0, Color32::from_gray(35)));
-        readout_popup(&vol, !alt).show(|ui| volume_fader(app, ui, track));
+        volume_readout_fader(app, &ui, &vol, track, alt);
         if let Some(resp) = &pan_resp {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
@@ -787,9 +787,70 @@ fn reset_pan(app: &mut SoundApp, track: &Track) {
     }
 }
 
+/// A press owns the readout until release. Document and frame checks prevent an old
+/// pointer from editing a replacement document or a control that disappeared.
+#[derive(Clone, Copy)]
+struct VolumePress {
+    y: f32,
+    document: u64,
+    frame: u64,
+    start_db: f32,
+}
+
+fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, track: &Track, alt: bool) {
+    let key = resp.id.with("volume-press");
+    let frame = ui.ctx().cumulative_frame_nr();
+    let (focused, down, pressed, pos, fine) = ui.input(|i| {
+        (i.focused, i.pointer.primary_down(), i.pointer.primary_pressed(), i.pointer.latest_pos(), i.modifiers.command || i.modifiers.ctrl)
+    });
+    let mut press: Option<VolumePress> = ui.data(|d| d.get_temp(key)).flatten();
+    if !focused || !down || pos.is_none() || press.is_some_and(|p| p.document != app.doc_epoch || frame.saturating_sub(p.frame) > 1) {
+        if press.is_some() && matches!(app.gesture, Some(Gesture::Fader { track: id, .. }) if id == track.id) {
+            app.gesture = None;
+        }
+        press = None;
+    }
+    if focused && down && pressed && !alt && resp.is_pointer_button_down_on() {
+        if let Some(pos) = pos {
+            egui::Popup::close_id(ui.ctx(), egui::Popup::default_response_id(resp));
+            press = Some(VolumePress { y: pos.y, document: app.doc_epoch, frame, start_db: track.mixer.volume_db });
+        }
+    } else if let (Some(mut p), Some(pos)) = (press, pos) {
+        let dy = pos.y - p.y;
+        if dy != 0.0 {
+            let height = crate::widgets::fader_slot(Rect::from_min_size(pos2(0.0, 0.0), vec2(56.0, 170.0))).height();
+            let current = track.mixer.volume_db;
+            let value = soundcraft_model::fader_pos_to_db(
+                (soundcraft_model::fader_db_to_pos(current) - dy / height * if fine { 0.1 } else { 1.0 }).clamp(0.0, 1.0),
+            )
+            .clamp(-144.0, 12.0);
+            if (value - current).abs() > f32::EPSILON {
+                app.gesture = Some(Gesture::Fader { track: track.id, start_db: p.start_db });
+                let _ = app.engine.execute_merged("mix.volume", &json!({"track": track.id.0, "db": value}), &format!("fader:{}", track.id.0));
+            }
+            p.y = pos.y;
+        }
+        p.frame = frame;
+        press = Some(p);
+    }
+    ui.data_mut(|d| d.insert_temp(key, press));
+    // Keyboard and accessibility activation retain the editable, persistent popup.
+    let activate = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) && !alt;
+    if press.is_some() {
+        egui::Popup::from_response(resp)
+            .open(true)
+            .close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+            .align(egui::RectAlign::RIGHT_START)
+            .gap(2.0)
+            .show(|ui| volume_fader(app, ui, track, false));
+    } else {
+        readout_popup(resp, activate).show(|ui| volume_fader(app, ui, track, true));
+    }
+}
+
 /// The volume popup: a fader like the Mix window's, over a readout that takes a typed value.
 /// A drag is one undo step and goes through [`Gesture::Fader`], so Touch and Latch automation write it.
-fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
+fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track, interactive: bool) {
     let t = Tokens::current();
     let id = track.id;
     let db = track.mixer.volume_db;
@@ -797,25 +858,32 @@ fn volume_fader(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     let (well, _) = ui.allocate_exact_size(vec2(56.0, 16.0), Sense::hover());
     crate::widgets::inset(ui.painter(), well, t.counter_bg);
     let readout_id = ui.scope_id().with(("io-vol", id.0));
-    let (_, typed) = crate::mix_window::editable_readout(
-        ui,
-        well,
-        readout_id,
-        crate::mix_window::Readout {
-            name: &format!("{} volume", track.name),
-            display: &crate::widgets::db_text(db),
-            edit_initial: &format!("{db:.1}"),
-            parse: crate::mix_window::parse_db,
-            reset: 0.0,
-        },
-    );
+    let typed = if interactive {
+        crate::mix_window::editable_readout(
+            ui,
+            well,
+            readout_id,
+            crate::mix_window::Readout {
+                name: &format!("{} volume", track.name),
+                display: &crate::widgets::db_text(db),
+                edit_initial: &format!("{db:.1}"),
+                parse: crate::mix_window::parse_db,
+                reset: 0.0,
+            },
+        )
+        .1
+    } else {
+        ui.painter().text(well.center(), Align2::CENTER_CENTER, crate::widgets::db_text(db), regular(9.0), t.counter_text);
+        None
+    };
     if let Some(db) = typed {
         let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": db}), &key);
     }
     ui.add_space(4.0);
     // ponytail: the fader is drawn, not focusable, so the keyboard sets the volume in the readout above it. Upgrade: arrow keys in `widgets::fader`.
     let (slot, _) = ui.allocate_exact_size(vec2(56.0, 170.0), Sense::hover());
-    if let Some(moved) = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name)) {
+    let moved = crate::widgets::fader(ui, slot, db, ui.scope_id().with(("io-fader", id.0)), &format!("{} level", track.name));
+    if let Some(moved) = moved.filter(|_| interactive) {
         app.gesture = Some(Gesture::Fader { track: id, start_db: db });
         let _ = app.engine.execute_merged("mix.volume", &json!({"track": id.0, "db": moved}), &key);
     }
