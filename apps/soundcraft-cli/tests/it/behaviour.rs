@@ -227,6 +227,23 @@ fn run_value_flags_take_a_separate_or_inline_value() {
 }
 
 #[test]
+fn bounce_output_is_only_replaced_with_explicit_permission() {
+    let dir = sandbox("bounce-replace");
+    let path = dir.join("Mix.wav");
+    std::fs::write(&path, b"previous mix").unwrap();
+    let mut args = vec!["run", "--demo", "--bounce", "Mix.wav", "--start", "0", "--end", "0.1"];
+    let refused = invoke(&dir, &args);
+    assert_ne!(refused.code, 0, "{}", refused.stdout);
+    assert_eq!(std::fs::read(&path).unwrap(), b"previous mix");
+    args.push("--replace");
+    let replaced = invoke(&dir, &args);
+    assert_eq!(replaced.code, 0, "{}", replaced.stderr);
+    assert!(replaced.stdout.contains(r#""path":"Mix.wav""#), "{}", replaced.stdout);
+    assert_ne!(std::fs::read(&path).unwrap(), b"previous mix");
+    assert_usage_error(&invoke(&dir, &["run", "--replace"]), "the following required arguments were not provided:\n  --bounce <OUT>");
+}
+
+#[test]
 fn run_cmd_repeats_and_runs_every_occurrence_in_order() {
     let dir = sandbox("run-repeat");
     assert_eq!(invoke(&dir, &["run", "--cmd", "track.new", "--cmd=track.new"]).stdout, "track.new: {\"tracks\":[1]}\ntrack.new: {\"tracks\":[2]}\n");
@@ -236,8 +253,8 @@ fn run_cmd_repeats_and_runs_every_occurrence_in_order() {
 fn negative_times_are_values_but_other_dash_words_are_not() {
     let dir = sandbox("negative-time");
     // The engine counts a position before 0, so the bounce starts a second ahead of the session.
-    for args in [&["--start", "-1"][..], &["--start=-1"]] {
-        let mut full = vec!["run", "--demo", "--end", "0.1", "--bounce", "b.wav"];
+    for (path, args) in [("spaced.wav", &["--start", "-1"][..]), ("inline.wav", &["--start=-1"][..])] {
+        let mut full = vec!["run", "--demo", "--end", "0.1", "--bounce", path];
         full.extend(args);
         let got = invoke(&dir, &full);
         assert_eq!(got.code, 0, "{}", got.stderr);

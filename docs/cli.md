@@ -69,6 +69,9 @@ An output that is one of the inputs is a usage error too, however the path is sp
 | `run` | `--in` | `--bounce`, `--save` | the `--in` session, by `--save` only |
 | `script` | `FILE`, `--in` | `--bounce`, `--save` | the `--in` session, by `--save` only; never `FILE` |
 
+`run` and `script` refuse to replace an existing bounce output unless you pass `--replace`
+with `--bounce`. This does not allow replacing an input session, script, or session media.
+
 `run` and `script` take `--in-place` only with `--in`. A `--bounce` naming the `--in` session, and
 `--bounce` and `--save` naming one file, are refused with or without `--in-place`. With
 `--in-place`, an output that is a symbolic link to the input replaces the file it links to; the

@@ -25,7 +25,7 @@ fn float_bounce_preserves_headroom_and_reports_the_written_levels() {
     let dir = scratch("bounce-float-headroom");
     for extension in ["wav", "aiff"] {
         for normalize in [false, true] {
-            let path = dir.join(format!("Mix.{extension}"));
+            let path = dir.join(format!("Mix-{normalize}.{extension}"));
             let result = e
                 .execute(
                     "file.bounce_mix",
@@ -104,7 +104,6 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
     let e = soundcraft_engine::demo::demo_engine();
     let s = e.session();
     let dir = scratch("bounce-exact");
-    let path = dir.join("Mix.wav");
     let r = Range::new(s.sample_rate.samples(10.0) + 7, s.sample_rate.samples(13.0));
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
     let verb = s.bus_by_name("Verb").unwrap().id;
@@ -115,6 +114,7 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
         };
         assert!(mix.iter().flatten().any(|v| v.abs() > 1e-3), "{bus:?}");
         for normalize in [false, true] {
+            let path = dir.join(format!("Mix-{}-{normalize}.wav", bus.is_some()));
             let mut bounce = Bounce::new(e.session_arc(), &path, r, &opts, bus, normalize, false).unwrap();
             let mut progress = vec![bounce.progress()];
             let done = loop {
@@ -137,7 +137,7 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
             assert_eq!((done.bytes, (done.peak_db, done.lufs, done.true_peak_db)), (bytes.len() as u64, levels));
         }
     }
-    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 4);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -185,7 +185,7 @@ fn wav_bounces_carry_their_timecode_position_as_a_bwf_time_reference() {
     }
     // A session that starts at zero still says where the bounce starts.
     e.session_mut().timecode_start = 0;
-    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": start, "end": end})).unwrap();
+    e.execute("file.bounce_mix", &serde_json::json!({"path": mix, "start": start, "end": end, "replace": true})).unwrap();
     assert_eq!(stamp(&mix), Some(start));
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -280,10 +280,42 @@ fn dropping_an_unfinished_bounce_cancels_it_and_keeps_the_old_file() {
     std::fs::write(&path, b"old").unwrap();
     let mut bounce = Bounce::new(e.session_arc(), &path, Range::new(0, 48_000), &EncodeOptions::default(), None, false, false).unwrap();
     assert_eq!(bounce.step(|| false).unwrap(), None);
-    assert!(dir.join("Mix.wav.part").exists());
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
     drop(bounce);
     assert_eq!(std::fs::read(&path).unwrap(), b"old");
     assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bounce_preserves_a_file_published_by_another_job() {
+    let e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-publish");
+    let path = dir.join("Mix.wav");
+    let job = || Bounce::new(e.session_arc(), &path, Range::new(0, 1024), &EncodeOptions::default(), None, false, false).unwrap();
+    let first = job();
+    let second = job();
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+    first.run().unwrap();
+    let delivered = std::fs::read(&path).unwrap();
+    assert!(second.run().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), delivered);
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn bounce_leaves_a_session_media_destination_reserved() {
+    let mut e = soundcraft_engine::demo::demo_engine();
+    let dir = scratch("bounce-reserved");
+    let path = dir.join("Original.wav");
+    let session = e.session_mut();
+    session.folder = Some(dir.clone());
+    session.sources[0].path = "Original.wav".into();
+    let args = serde_json::json!({"path": path, "start": 0, "end": 1024, "replace": true});
+    let error = e.execute("file.bounce_mix", &args).unwrap_err();
+    assert!(error.to_string().contains("used by session media"), "{error}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0);
     let _ = std::fs::remove_dir_all(&dir);
 }
 
