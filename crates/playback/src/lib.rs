@@ -583,6 +583,15 @@ impl Player {
         self.shared.output_latency.get()
     }
 
+    /// How much later than the output latency alone a sample rendered now is heard: the main
+    /// mix's delay compensation (zero with compensation off), at the session's `rate` and the
+    /// transport speed, as the latest output callback included it in its stamp (see
+    /// [`Player::heard_at`]).
+    pub fn compensation(&self, rate: f64) -> std::time::Duration {
+        let seconds = self.shared.heard.compensation() as f64 / (rate * f64::from(self.speed())).max(1.0);
+        std::time::Duration::try_from_secs_f64(seconds).unwrap_or_default()
+    }
+
     /// When the session sample `sample` was (or will be) heard at the output, at the session's
     /// `rate`: exact for the first sample of the latest Play, projected from the latest output
     /// callback otherwise. With it, the transport speed of the stamp it comes from, read in the

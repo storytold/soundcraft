@@ -728,13 +728,14 @@ impl AudioState {
         }
     }
 
-    /// Note when the first sample this fill outputs is heard: the device callback's time, plus the
-    /// output latency the stream reports, plus where in the device buffer this fill starts; and
-    /// the same on the stream clock where the output has one (see
-    /// [`super::latency::playback_clock`]).
-    fn stamp_heard(&mut self, speed: f64) {
+    /// Note when `next`, the first sample this fill outputs (see `next_heard`, taken before the
+    /// fill renders), is heard, and publish it: moved later by the delay compensation of the
+    /// main mix (`compensated`), read once the fill has rendered, so that a pass's first block
+    /// counts with the compensation it was rendered with.
+    fn stamp_heard(&mut self, next: Option<super::latency::Heard>) {
         let pass_started = std::mem::take(&mut self.pass_started);
-        let Some(heard) = self.next_heard(speed) else { return };
+        let Some(heard) = next.and_then(|h| self.compensated(h)) else { return };
+        self.shared.heard.note_compensation(self.mix.latency);
         self.shared.heard.record(heard, pass_started, &mut self.pending_pass);
         if let Some(n) = self.record_begun.take() {
             self.pending_record = Some((n, heard));
@@ -742,8 +743,11 @@ impl AudioState {
         self.shared.heard.record_begun(&mut self.pending_record);
     }
 
-    /// When the next output frame of this fill is heard, and which session sample it is (see
-    /// `stamp_heard`); `None` while stopped or untimed.
+    /// When the next output frame of this fill leaves the mix, and which session sample it is:
+    /// the device callback's time, plus the output latency the stream reports, plus where in the
+    /// device buffer this fill starts; and the same on the stream clock where the output has one
+    /// (see [`super::latency::playback_clock`]). `None` while stopped or untimed. What is heard
+    /// then is that sample less the delay compensation: see `compensated`.
     fn next_heard(&self, speed: f64) -> Option<super::latency::Heard> {
         let called = self.callback_at.filter(|_| self.playing)?;
         let into = self.chunk_offset as f64 / self.device_rate.max(1.0);
@@ -759,6 +763,16 @@ impl AudioState {
         Some(super::latency::Heard { sample, when, speed, output_latency, round })
     }
 
+    /// `heard` moved later by the main mix's delay compensation ([`MixEngine::latency`], session
+    /// samples; 0 with compensation off): the mix delays every track to the slowest one, the
+    /// aux returns to the slowest return, and adds the master faders' inserts, so the sample at
+    /// `heard.sample` reaches the output that much after the frame `next_heard` timed. At the
+    /// speed the callback renders, session samples go by at the session rate times that speed.
+    fn compensated(&self, heard: super::latency::Heard) -> Option<super::latency::Heard> {
+        let seconds = self.mix.latency as f64 / (self.session.sample_rate.as_f64() * heard.speed).max(1.0);
+        Some(super::latency::Heard { when: heard.when.shifted(seconds)?, ..heard })
+    }
+
     /// A record pass punched in while the transport was rendering, read by this callback together
     /// with a jump (PlayFrom, Locate) that follows it: its record start was the frame due before
     /// the jump, so that frame latches it now. After the jump `stamp_heard` would latch the first
@@ -766,7 +780,7 @@ impl AudioState {
     /// (the caller, `drain`, latches here only while rendering).
     fn latch_record_before_jump(&mut self, speed: f64) {
         if self.record_begun.is_some()
-            && let Some(heard) = self.next_heard(speed)
+            && let Some(heard) = self.next_heard(speed).and_then(|h| self.compensated(h))
             && let Some(n) = self.record_begun.take()
         {
             self.pending_record = Some((n, heard));
@@ -828,7 +842,7 @@ impl AudioState {
             drop(quiet);
         }
         self.midi_started = false;
-        self.stamp_heard(speed);
+        let next = self.next_heard(speed);
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
         let step = self.step(speed);
@@ -844,6 +858,7 @@ impl AudioState {
             if let Ok(mut m) = self.shared.meters.try_lock() {
                 m.silence();
             }
+            self.stamp_heard(next);
             return;
         }
         let quantum = ((callback_frames as f64 * step).ceil() as usize).clamp(1, BLOCK);
@@ -875,6 +890,7 @@ impl AudioState {
             write_frame(frame, channels, nch, sounding, &self.fold, sample);
             self.read += step;
         }
+        self.stamp_heard(next);
     }
 }
 

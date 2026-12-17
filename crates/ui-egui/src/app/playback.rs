@@ -312,6 +312,7 @@ impl SoundApp {
             && let Some(wait) = punch_tail(
                 self.player.as_ref().and_then(|p| p.output_latency()),
                 self.recorder.as_ref().and_then(|r| r.input_latency()),
+                self.player.as_ref().map(|p| p.compensation(self.engine.session().sample_rate.as_f64())).unwrap_or_default(),
                 self.ui.record_offset,
                 self.engine.session().sample_rate.as_f64(),
             )
@@ -700,18 +701,20 @@ fn device_round_trip(output: Option<std::time::Duration>, input: Option<std::tim
     output.zip(input).map(|(o, i)| o + i).filter(|rt| *rt < std::time::Duration::from_secs(1))
 }
 
-/// How long the input keeps recording after a punch-out: the devices' reported round trip, the
-/// time the last punched sample takes from the output back to the input, and a negative
-/// `record_offset` (session samples at `rate`), which places the take earlier by as much again.
-/// The round trip counts only with both latencies (the take is otherwise placed without them) and
+/// How long the input keeps recording after a punch-out: the devices' reported round trip plus
+/// the main mix's delay `compensation`, the time the last punched sample takes from the mix
+/// through the output back to the input, and a negative `record_offset` (session samples at
+/// `rate`), which places the take earlier by as much again. The round trip and the compensation
+/// count only with both latencies (the take is otherwise placed without them) and a round trip
 /// under a second, as placement takes it. `None` when there is nothing to wait for.
 fn punch_tail(
     output: Option<std::time::Duration>,
     input: Option<std::time::Duration>,
+    compensation: std::time::Duration,
     record_offset: Samples,
     rate: f64,
 ) -> Option<std::time::Duration> {
-    let round_trip = device_round_trip(output, input).unwrap_or_default();
+    let round_trip = device_round_trip(output, input).map(|rt| rt + compensation).unwrap_or_default();
     let earlier = std::time::Duration::try_from_secs_f64(record_offset.min(0).unsigned_abs() as f64 / rate.max(1.0)).unwrap_or_default();
     Some(round_trip + earlier).filter(|wait| !wait.is_zero())
 }
@@ -726,16 +729,23 @@ mod tests {
         let ms = Duration::from_millis;
         // An RME UFX on Core Audio at 256 frames: 321 samples out, 302 in, at 48 kHz.
         let (out, inp) = (Some(ms(6) + Duration::from_micros(687)), Some(ms(6) + Duration::from_micros(292)));
-        assert_eq!(punch_tail(out, inp, 0, 48_000.0), Some(ms(12) + Duration::from_micros(979)));
-        assert_eq!(punch_tail(None, Some(ms(6)), 0, 48_000.0), None);
-        assert_eq!(punch_tail(Some(ms(6)), None, 0, 48_000.0), None);
-        assert_eq!(punch_tail(Some(ms(600)), Some(ms(600)), 0, 48_000.0), None);
+        assert_eq!(punch_tail(out, inp, Duration::ZERO, 0, 48_000.0), Some(ms(12) + Duration::from_micros(979)));
+        assert_eq!(punch_tail(None, Some(ms(6)), Duration::ZERO, 0, 48_000.0), None);
+        assert_eq!(punch_tail(Some(ms(6)), None, Duration::ZERO, 0, 48_000.0), None);
+        assert_eq!(punch_tail(Some(ms(600)), Some(ms(600)), Duration::ZERO, 0, 48_000.0), None);
         // A record offset of -4800 places the take 100 ms earlier: the input records that much longer.
-        assert_eq!(punch_tail(out, inp, -4_800, 48_000.0), Some(ms(112) + Duration::from_micros(979)));
-        assert_eq!(punch_tail(None, None, -4_800, 48_000.0), Some(ms(100)));
+        assert_eq!(punch_tail(out, inp, Duration::ZERO, -4_800, 48_000.0), Some(ms(112) + Duration::from_micros(979)));
+        assert_eq!(punch_tail(None, None, Duration::ZERO, -4_800, 48_000.0), Some(ms(100)));
         // A positive one places it later; the round trip still covers the punch.
-        assert_eq!(punch_tail(out, inp, 4_800, 48_000.0), Some(ms(12) + Duration::from_micros(979)));
-        assert_eq!(punch_tail(None, None, 4_800, 48_000.0), None);
+        assert_eq!(punch_tail(out, inp, Duration::ZERO, 4_800, 48_000.0), Some(ms(12) + Duration::from_micros(979)));
+        assert_eq!(punch_tail(None, None, Duration::ZERO, 4_800, 48_000.0), None);
+        // Delay compensation of 71 samples: the last punched sample leaves the mix that much
+        // later, and the take is placed by it, so the input waits for it as well. Without the
+        // round trip the take is placed without either.
+        let comp = Duration::from_micros(1_479);
+        assert_eq!(punch_tail(out, inp, comp, 0, 48_000.0), Some(ms(14) + Duration::from_micros(458)));
+        assert_eq!(punch_tail(out, inp, comp, -4_800, 48_000.0), Some(ms(114) + Duration::from_micros(458)));
+        assert_eq!(punch_tail(None, Some(ms(6)), comp, 0, 48_000.0), None);
     }
 
     /// A punch recording with one take; nothing is open, so only the record offset times it.
@@ -876,7 +886,7 @@ mod tests {
     fn a_round_trip_the_tail_does_not_wait_for_does_not_place_the_take() {
         let ms = std::time::Duration::from_millis;
         assert_eq!(device_round_trip(Some(ms(600)), Some(ms(500))), None);
-        assert_eq!(punch_tail(Some(ms(600)), Some(ms(500)), 0, 48_000.0), None);
+        assert_eq!(punch_tail(Some(ms(600)), Some(ms(500)), std::time::Duration::ZERO, 0, 48_000.0), None);
         assert_eq!(device_round_trip(Some(ms(6)), Some(ms(5))), Some(ms(11)));
         assert_eq!(device_round_trip(None, Some(ms(5))), None);
     }

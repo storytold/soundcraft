@@ -9,7 +9,7 @@
 
 use std::sync::Mutex;
 use std::sync::atomic::{
-    AtomicU64,
+    AtomicU64, AtomicUsize,
     Ordering::{Acquire, Relaxed, Release},
 };
 use std::time::{Duration, Instant};
@@ -186,6 +186,9 @@ pub struct HeardStamps {
     /// Record passes the UI has begun ([`HeardStamps::begin_record`]): a record stamp answers only
     /// for the latest.
     records: AtomicU64,
+    /// The main mix's delay compensation the latest stamp was moved by, in session samples (see
+    /// [`HeardStamps::compensation`]).
+    compensation: AtomicUsize,
 }
 
 impl HeardStamps {
@@ -206,6 +209,19 @@ impl HeardStamps {
         if let Ok(mut l) = self.last.try_lock() {
             *l = Some(heard);
         }
+    }
+
+    /// Note the delay compensation of the main mix (session samples) that the latest callback's
+    /// stamp includes.
+    pub(crate) fn note_compensation(&self, samples: usize) {
+        self.compensation.store(samples, Relaxed);
+    }
+
+    /// The main mix's delay compensation in session samples, as the latest stamp included it: a
+    /// sample rendered now is heard that much later than the output latency alone says. 0 with
+    /// compensation off, and before any callback played.
+    pub fn compensation(&self) -> usize {
+        self.compensation.load(Relaxed)
     }
 
     /// The UI begins a record pass, before it tells the audio thread: the stamp the audio thread
