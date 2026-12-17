@@ -1654,6 +1654,31 @@ mod locator_tests {
         assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
     }
 
+    /// On Windows a locator that is a link to another computer's file whose name ends in a period,
+    /// which Win32 lookups trim, is missing media with a media folder too: the link is judged for
+    /// where it leads before its name, so the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_linking_to_a_trimmed_name_on_a_share_is_not_looked_up() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let base = std::env::temp_dir().join(format!("sc-locator-share-trimmed-{}", std::process::id()));
+        let media = base.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let link = base.join("take.wav");
+        if let Err(e) = std::os::windows::fs::symlink_file(r"\\?\UNC\203.0.113.5\s\recording.", &link) {
+            eprintln!("skipped: cannot make a file link: {e}");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let started = std::time::Instant::now();
+        let got = LocalMedia { media_dir: Some(std::fs::canonicalize(&media).unwrap()) }.resolve(&link);
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
+    }
+
     /// A locator that is a link on this computer to a recording relinks by the recording's name, as
     /// on main: the media folder's file of that name is read, not one named as the link is.
     #[cfg(any(unix, windows))]

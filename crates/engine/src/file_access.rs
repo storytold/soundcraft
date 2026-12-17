@@ -365,22 +365,32 @@ pub fn check_read_canonical(path: impl AsRef<Path>) -> Result<(), String> {
 /// verbatim prefix, judged from each link's own text, so following them can't contact another
 /// computer (other than the share or verbatim prefix one of `roots`, folders the person chose,
 /// stands on). Always elsewhere, where there are no such prefixes. For deciding whether to look up a
-/// path taken from a file's contents when no roots are in force to judge it. Only such a link
-/// says no: a folder whose attributes can't be read, a link that leads nowhere or too many links
-/// can't be judged, and the lookup goes ahead as it would without this check.
+/// path taken from a file's contents when no roots are in force to judge it. A link whose target
+/// can't be told apart from such a path (a name Windows trims, a target that can't be read, too many
+/// links) says no as well. A folder whose attributes can't be read, where no link is seen, can't be
+/// judged, and the lookup goes ahead as it would without this check.
 pub fn links_stay_on_disk(path: &Path, roots: &[&Path]) -> bool {
     !cfg!(windows) || !std::path::absolute(path).is_ok_and(|absolute| leads_off_disk(link_leads_to_refused_prefix(&absolute, roots)))
 }
 
-/// Whether a refusal from [`link_leads_to_refused_prefix`] is for a link that leads off this
-/// computer's disks (another computer, a device or a non-disk verbatim path), rather than one for
-/// what the walk couldn't judge.
+/// Whether a refusal from [`link_leads_to_refused_prefix`] is for a link that leads, or may lead, off
+/// this computer's disks (another computer, a device or a non-disk verbatim path): every refusal for
+/// a link, also one whose target couldn't be judged, rather than one for a folder that couldn't be looked at.
 fn leads_off_disk(why: Option<&str>) -> bool {
-    why.is_some_and(|why| [REFUSED_UNC, REFUSED_DEVICE, REFUSED_VERBATIM, LINK_TO_DEVICE_NAME].contains(&why))
+    why.is_some_and(|why| {
+        [REFUSED_UNC, REFUSED_DEVICE, REFUSED_VERBATIM, LINK_TO_DEVICE_NAME, LINK_TO_TRIMMED_NAME, LEADS_NOWHERE, TOO_MANY_LINKS].contains(&why)
+    })
 }
 
 /// The refusal for a link to a reserved device name (`NUL`, `COM1`).
 const LINK_TO_DEVICE_NAME: &str = "a link to a reserved device name";
+
+/// The refusal for a link to a name ending in a period or space, which Win32 lookups trim but the
+/// kernel follows as written.
+const LINK_TO_TRIMMED_NAME: &str = "a link to a name Windows trims";
+
+/// The refusal for a chain of links too long to follow to its end.
+const TOO_MANY_LINKS: &str = "too many links";
 
 /// Whether a single file `name` can name no file on this system: on Windows a device name
 /// (`CON.wav`), a name ending in a period or space, which Win32 trims, or a name holding a
@@ -613,7 +623,7 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
         return None;
     }
     if judged.len() > MAX_SPELLINGS {
-        return Some("too many links");
+        return Some(TOO_MANY_LINKS);
     }
     let mut ancestors: Vec<&Path> = path.ancestors().collect();
     ancestors.reverse();
@@ -635,22 +645,10 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
             continue;
         }
         if hops_left == 0 {
-            return Some("too many links");
+            return Some(TOO_MANY_LINKS);
         }
         let Ok(target) = std::fs::read_link(prefix) else { return Some(LEADS_NOWHERE) };
-        if cfg!(windows) && is_native_name(&target) {
-            return Some("device paths are refused");
-        }
-        // A reserved device name in a target (`NUL`, `COM1`) names the device in a Win32 lookup, so the joined path would not be the link's.
-        if cfg!(windows) && target.components().any(|c| matches!(c, Component::Normal(n) if is_device_name(&n.to_string_lossy()))) {
-            return Some(LINK_TO_DEVICE_NAME);
-        }
-        // Win32 lookups trim a trailing period or space, the kernel follows a link target as written: the two could name different things.
-        if cfg!(windows) && has_trimmed_name(&target) {
-            return Some("a link to a name Windows trims");
-        }
-        // Judged as written: joined onto the link's folder, a bare `\\server` would keep that folder's drive.
-        if let Some(why) = refused_prefix(&target, roots) {
+        if let Some(why) = link_target_refusal(&target, roots) {
             return Some(why);
         }
         let joined = match prefix.parent() {
@@ -673,6 +671,27 @@ fn follow_links(path: &Path, roots: &[&Path], judged: &mut std::collections::Has
             return Some(why);
         }
         return follow_links(&next, roots, judged, hops_left - 1);
+    }
+    None
+}
+
+/// Why a link to `target`, judged from its own text, must not be followed. Where it leads (another computer, a device, a
+/// non-disk verbatim path) is judged first, so a target that also has a name Windows trims is still refused as leading off disk.
+fn link_target_refusal(target: &Path, roots: &[&Path]) -> Option<&'static str> {
+    if cfg!(windows) && is_native_name(target) {
+        return Some(REFUSED_DEVICE);
+    }
+    // Judged as written: joined onto the link's folder, a bare `\\server` would keep that folder's drive.
+    if let Some(why) = refused_prefix(target, roots) {
+        return Some(why);
+    }
+    // A reserved device name in a target (`NUL`, `COM1`) names the device in a Win32 lookup, so the joined path would not be the link's.
+    if cfg!(windows) && target.components().any(|c| matches!(c, Component::Normal(n) if is_device_name(&n.to_string_lossy()))) {
+        return Some(LINK_TO_DEVICE_NAME);
+    }
+    // Win32 lookups trim a trailing period or space, the kernel follows a link target as written: the two could name different things.
+    if cfg!(windows) && has_trimmed_name(target) {
+        return Some(LINK_TO_TRIMMED_NAME);
     }
     None
 }
@@ -829,17 +848,30 @@ mod tests {
         }
     }
 
-    /// Only a link that leads off this computer's disks keeps a path from being looked up; what
-    /// the walk couldn't judge (a folder whose attributes can't be read, a link that leads nowhere,
-    /// too many links) lets it go ahead.
+    /// Only a link keeps a path from being looked up: one that leads off this computer's disks, or
+    /// one whose target can't be judged (a name Windows trims, a target that can't be read, too many
+    /// links). A folder whose attributes can't be read, where no link is seen, lets it go ahead.
     #[test]
-    fn only_a_link_off_disk_keeps_a_path_from_being_looked_up() {
-        for why in [REFUSED_UNC, REFUSED_DEVICE, REFUSED_VERBATIM, LINK_TO_DEVICE_NAME] {
+    fn only_a_link_keeps_a_path_from_being_looked_up() {
+        for why in [REFUSED_UNC, REFUSED_DEVICE, REFUSED_VERBATIM, LINK_TO_DEVICE_NAME, LINK_TO_TRIMMED_NAME, LEADS_NOWHERE, TOO_MANY_LINKS] {
             assert!(leads_off_disk(Some(why)), "{why}");
         }
-        for why in [None, Some("a folder that can't be looked at"), Some(LEADS_NOWHERE), Some("too many links")] {
+        for why in [None, Some("a folder that can't be looked at")] {
             assert!(!leads_off_disk(why), "{why:?}");
         }
+    }
+
+    /// On Windows a link target is judged for where it leads before its names: a target on
+    /// another computer that also ends in a period is refused as leading to that computer.
+    #[cfg(windows)]
+    #[test]
+    fn a_link_target_is_judged_for_where_it_leads_first() {
+        for target in [r"\\?\UNC\203.0.113.5\s\recording.", r"\\203.0.113.5\s\recording.", r"\\.\COM1\recording."] {
+            let why = link_target_refusal(Path::new(target), &[]);
+            assert!(why.is_some_and(|why| why != LINK_TO_TRIMMED_NAME) && leads_off_disk(why), "{target}: {why:?}");
+        }
+        assert_eq!(link_target_refusal(Path::new(r"C:\work\recording."), &[]), Some(LINK_TO_TRIMMED_NAME));
+        assert_eq!(link_target_refusal(Path::new(r"C:\work\recording.wav"), &[]), None);
     }
 
     /// On Windows, a settings folder on a share no write root is on keeps the write roots.
