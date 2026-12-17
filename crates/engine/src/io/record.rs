@@ -1014,6 +1014,55 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A take long enough to stream that is held over an edit-locked clip keeps its file, streamed,
+    /// through Undo, Redo, Save and Save As, and Place Held Takes places that audio: what plays is
+    /// what the same take placed over the clip at the end of its pass plays.
+    #[test]
+    fn a_held_long_take_streams_through_undo_redo_and_saves() {
+        use super::super::{OverEditLocked, place_held_takes};
+        let dir = std::env::temp_dir().join(format!("soundcraft-held-stream-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _threshold = super::super::session::StreamThreshold::set(1 << 12);
+        let range = Range::new(0, 40_000);
+        let mut heard = Vec::new();
+        for over in [OverEditLocked::Place, OverEditLocked::Keep] {
+            let song = dir.join(over.name());
+            let mut e = Engine::default();
+            let vox = armed(&mut e, "Vox", "mono", "In 1");
+            let session = song.join("Song/Song.scraft").to_string_lossy().into_owned();
+            e.execute("session.save_as", &json!({"path": session})).unwrap();
+            let base = song.join("Song/Audio Files/Vox_01.wav");
+            write_take_of(&base, 30_000, 0.1);
+            add_recording(&mut e, 0, vec![(vox, base)], None);
+            let locked = e.session().track(vox).unwrap().clips()[0].id.0;
+            e.execute("clip.edit_lock", &json!({"clips": [locked]})).unwrap();
+            let path = song.join("Song/Audio Files/Vox_02.wav");
+            write_take(&path, 20_000);
+            e.over_edit_locked = over;
+            add_recording(&mut e, 5_000, vec![(vox, path)], None);
+            let (src, streamed) = last_take(&e);
+            assert!(streamed && src.frames == 20_000, "{over:?}: the take plays from its file: {src:?}");
+            if over == OverEditLocked::Keep {
+                assert_eq!(e.locked_takes.held.len(), 1, "the take is held");
+                for step in ["edit.undo", "edit.redo"] {
+                    e.execute(step, &json!({})).unwrap();
+                }
+                assert_eq!(save_session(&mut e, &session).unwrap(), 0, "the take is saved where it was recorded");
+                let copy = song.join("Copy/Song.scraft").to_string_lossy().into_owned();
+                e.execute("session.save_as", &json!({"path": copy})).unwrap();
+                let done = place_held_takes(&mut e);
+                assert_eq!((done.clips.len(), done.left_out), (1, 0), "{done:?}");
+                let s = e.session();
+                let placed = s.track(vox).unwrap().clips().iter().find(|c| c.start == 5_000).and_then(Clip::source).unwrap();
+                assert!(soundcraft_mix::streamed(s.pool.get(placed).unwrap()).is_some(), "the placed take still plays from its file");
+            }
+            heard.push(soundcraft_mix::render_range(e.session(), range, 1_024));
+        }
+        assert!(heard[1][0][10_000].abs() > 0.0, "the take sounds");
+        assert_eq!(heard[0], heard[1], "the held take placed plays as the take placed at the end of its pass");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A take recorded at another rate than the session's is converted into memory, however long.
     #[test]
     fn a_take_at_another_rate_is_still_converted() {
