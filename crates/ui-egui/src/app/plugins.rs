@@ -69,9 +69,10 @@ impl SoundApp {
         if self.engine.session().track(track).is_none_or(|t| t.mixer.inserts.get(slot).is_none_or(|i| i.is_none())) {
             return;
         }
+        let was_open = self.plugin_window_role((track, slot)).is_some();
         self.show_plugin_window((track, slot), false);
         // A replaced insert in an open window has a new, closed editor, which the window does not open.
-        if self.player.as_ref().is_some_and(|p| !p.editor_open(track, slot)) {
+        if was_open && self.player.as_ref().is_some_and(|p| !p.editor_open(track, slot)) {
             self.open_slot_editor((track, slot));
         }
     }
