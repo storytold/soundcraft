@@ -520,3 +520,110 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     assert!(!info(&opened), "opening a session turned its Clip Gain Info back on");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn ltc_wav(dir: &std::path::Path, name: &str, rate: soundcraft_time::FrameRate, seconds: f64) -> String {
+    let sample_rate = soundcraft_time::SampleRate::HZ_48000;
+    let mut encoder = soundcraft_ltc::Encoder::new(sample_rate, rate, -20.0).unwrap();
+    encoder.start(soundcraft_time::Timecode::parse("01:00:00:00").unwrap()).unwrap();
+    let mut samples = vec![0.0; (sample_rate.as_f64() * seconds) as usize];
+    encoder.fill(&mut samples);
+    let buffer = AudioBuffer { sample_rate: sample_rate.hz(), channels: vec![samples] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let path = dir.join(name);
+    std::fs::write(&path, craft_audio::encode(&buffer, &options).unwrap()).unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn read_ltc_reads_a_generated_file() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav, "rate": "30"})).unwrap();
+    assert!(read["frames_seen"].as_u64().unwrap() >= 25, "{read}");
+    assert_eq!(read["rate"], "30");
+    assert_eq!(read["parity_errors"], 0);
+    assert_eq!(read["directions"], json!(["forward"]));
+    assert!(read["first"].as_str().unwrap().starts_with("01:00:00:"), "{read}");
+    assert!(!read["frames"].as_array().unwrap().is_empty());
+    assert_eq!(read["truncated"], false);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_auto_detects_the_rate() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-auto-rate-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc25.wav", soundcraft_time::FrameRate::Fps25, 2.0);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
+    assert_eq!(read["rate"], "25", "{read}");
+    assert_eq!(read["parity_errors"], 0, "{read}");
+    assert!(read["frames_seen"].as_u64().unwrap() >= 40, "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_auto_detects_the_rate_of_a_short_file() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-auto-short-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc25.wav", soundcraft_time::FrameRate::Fps25, 0.2);
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav})).unwrap();
+    assert_eq!(read["rate"], "25", "{read}");
+    assert_eq!(read["parity_errors"], 0, "{read}");
+    assert!(read["frames_seen"].as_u64().unwrap() >= 3, "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_rejects_an_invalid_channel() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-channel-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 1.0);
+    let mut e = Engine::default();
+    for channel in [json!(-1), json!(1.5), json!("0")] {
+        let err = e.execute("file.read_ltc", &json!({"path": wav, "channel": channel})).unwrap_err();
+        assert!(format!("{err}").contains("channel"), "{err}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_finds_no_frames_in_plain_audio() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-tone-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = tone_wav(&dir, "tone.wav");
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": wav, "rate": "30"})).unwrap();
+    assert_eq!(read["frames_seen"], 0, "{read}");
+    assert!(read["first"].is_null());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn read_ltc_reports_reverse_direction() {
+    let dir = std::env::temp_dir().join(format!("sc-ltc-reverse-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = ltc_wav(&dir, "ltc.wav", soundcraft_time::FrameRate::Fps30, 2.0);
+    let bytes = std::fs::read(&path).unwrap();
+    let (info, buffer) = craft_audio::decode(&bytes, Some("wav")).unwrap();
+    let mut samples = buffer.channels.first().cloned().unwrap_or_default();
+    samples.reverse();
+    let reversed_buffer = AudioBuffer { sample_rate: info.sample_rate, channels: vec![samples] };
+    let options = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+    let reversed = dir.join("reversed.wav");
+    std::fs::write(&reversed, craft_audio::encode(&reversed_buffer, &options).unwrap()).unwrap();
+    let mut e = Engine::default();
+    let read = e.execute("file.read_ltc", &json!({"path": reversed.to_string_lossy(), "rate": "30"})).unwrap();
+    assert!(read["frames_seen"].as_u64().unwrap() > 20, "{read}");
+    assert!(read["directions"].as_array().unwrap().iter().any(|value| value == "reverse"), "{read}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
