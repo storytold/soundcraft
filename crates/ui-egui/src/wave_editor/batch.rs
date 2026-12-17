@@ -56,7 +56,7 @@ impl Editor {
             ui.label(crate::localized_format!("Remaining: {}", batch.pending.len()));
             if ui.button(text("Cancel batch")).clicked() || app.engine.revision != batch.revision {
                 batch.pending.clear();
-                batch.rows.push(text("Batch stopped").to_owned());
+                batch.rows.push(announce_stop(app));
             }
         }
         if ui.is_enabled()
@@ -97,10 +97,10 @@ impl Editor {
 }
 
 impl Batch {
-    pub(super) fn invalidated(&mut self, ctx: &egui::Context) -> bool {
+    pub(super) fn invalidated(&mut self, ctx: &egui::Context, app: &mut SoundApp) -> bool {
         if !self.pending.is_empty() {
             self.pending.clear();
-            self.rows.push(text("Batch stopped").to_owned());
+            self.rows.push(announce_stop(app));
         }
         if self.rows.is_empty() {
             return false;
@@ -115,4 +115,12 @@ impl Batch {
         });
         open
     }
+}
+
+fn announce_stop(app: &mut SoundApp) -> String {
+    let msg = text("Batch stopped").to_owned();
+    app.ui.status.clone_from(&msg);
+    app.ui.announcement.clone_from(&msg);
+    app.ui.announcements += 1;
+    msg
 }

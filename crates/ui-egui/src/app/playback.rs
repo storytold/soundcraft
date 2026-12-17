@@ -63,6 +63,16 @@ impl SoundApp {
             return Err(crate::localization::text("Stop recording first").to_owned());
         }
         self.live_rack = None;
+        // Finish a running document pass at its own position before audition owns transport.
+        if self.wave_origin.is_none() {
+            self.engine.transport.playing = false;
+            self.write_automation();
+            if self.engine.revision != self.last_rev
+                && let Some(player) = &self.player
+            {
+                player.update_session(self.engine.session_arc());
+            }
+        }
         // This preview already reflects edits made before its admission.
         self.last_rev = self.engine.revision;
         self.wave_origin.get_or_insert(self.engine.transport.position);
@@ -651,8 +661,13 @@ mod tests {
     fn waveform_preview_restores_transport() {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
         app.engine.transport.position = 500;
+        app.engine.transport.playing = true;
+        app.last_write_at = 123;
+        app.touched.insert(soundcraft_model::TrackId(77));
         app.monitor_wave(soundcraft_model::Session::default(), Range::new(0, 1)).unwrap();
         assert!(app.play_loop.is_none());
+        assert_eq!(app.last_write_at, i64::MIN);
+        assert!(app.touched.is_empty());
         app.handle_transport(0.1);
         assert!(app.wave_origin.is_none());
         assert_eq!(app.engine.transport.position, 500);
