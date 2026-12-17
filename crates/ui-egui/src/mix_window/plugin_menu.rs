@@ -384,9 +384,17 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
 
 /// A submenu's placeholder while that format's scan runs in the background; repaints until it ends.
 fn scanning_label(ui: &mut Ui, done: usize, total: usize) {
+    ui.label(scanning_text(done, total));
+    ui.ctx().request_repaint_after(SCAN_REFRESH);
+}
+
+/// How often a scan's progress is redrawn while it runs.
+pub(crate) const SCAN_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
+
+/// A running scan's progress, as the plugin menus show it.
+pub(crate) fn scanning_text(done: usize, total: usize) -> String {
     let text = crate::localization::text("Scanning plugins…");
-    ui.label(if total == 0 { text.to_string() } else { format!("{text} {done} / {total}") });
-    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+    if total == 0 { text.to_string() } else { format!("{text} {done} / {total}") }
 }
 
 /// One submenu per vendor (as Pro Tools lists plug-ins by manufacturer), each list scrolling
