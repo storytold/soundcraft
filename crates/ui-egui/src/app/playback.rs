@@ -78,6 +78,7 @@ impl SoundApp {
         self.wave_origin.get_or_insert(self.engine.transport.position);
         let looped = Some(range).filter(|r| soundcraft_playback::loops(*r));
         if let Some(player) = &self.player {
+            player.set_speed(1.0);
             player.audition(std::sync::Arc::new(session));
             player.play(range.start, Some(range.end), looped);
         } else {
