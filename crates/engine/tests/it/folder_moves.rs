@@ -3,7 +3,7 @@
 
 use serde_json::json;
 use soundcraft_engine::Engine;
-use soundcraft_engine::folders::{drop_index, track_block};
+use soundcraft_engine::folders::{dragged_tracks, drop_index, track_block};
 use soundcraft_model::{Route, TrackId};
 use std::sync::Arc;
 
@@ -431,4 +431,19 @@ fn a_move_in_a_folder_cycle_never_makes_a_track_its_own_folder_and_reports_where
             }
         }
     }
+}
+
+#[test]
+fn a_drag_of_a_selected_track_still_moves_when_the_selection_names_a_missing_track() {
+    let mut e = session();
+    let gone = TrackId(u64::MAX);
+    let (t3, t4) = (id(&e, "T3"), id(&e, "T4"));
+    e.session_mut().edit.selected_tracks = vec![t4, gone, t3];
+    let moving = dragged_tracks(e.session(), t4);
+    assert!(!moving.contains(&gone), "a track the session no longer has is left out: {moving:?}");
+    assert!(moving.contains(&t3) && moving.contains(&t4), "the rest of the selection still moves: {moving:?}");
+    let to = drop_index(e.session(), &moving, index(&e, "Folder 1")).expect("the drop changes the order");
+    let ids: Vec<u64> = moving.iter().map(|t| t.0).collect();
+    e.execute("track.move", &json!({"tracks": ids, "to": to})).unwrap();
+    assert!(before(&e, "T3", "Folder 1") && before(&e, "T4", "Folder 1"), "both selected tracks moved: {:?}", names(&e));
 }

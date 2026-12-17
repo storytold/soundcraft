@@ -43,8 +43,7 @@ fn drag_track(app: &mut SoundApp, ui: &Ui, row: Rect, rows: &[u64], id: u64, dro
             Some(next) => s.track_index(soundcraft_model::TrackId(*next)),
             None => Some(s.tracks.len()),
         };
-        let dragged = soundcraft_model::TrackId(id);
-        let moving = if s.edit.selected_tracks.contains(&dragged) { s.edit.selected_tracks.clone() } else { vec![dragged] };
+        let moving = soundcraft_engine::folders::dragged_tracks(s, soundcraft_model::TrackId(id));
         if let Some(to) = before.and_then(|before| soundcraft_engine::folders::drop_index(s, &moving, before)) {
             let ids: Vec<u64> = moving.iter().map(|t| t.0).collect();
             let _ = app.run("track.move", json!({"tracks": ids, "to": to}));

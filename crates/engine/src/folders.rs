@@ -15,20 +15,36 @@ use soundcraft_model::{Session, TrackId};
 /// Whether `track` sits inside `folder`, directly or through nested folders.
 pub fn is_inside(s: &Session, track: TrackId, folder: TrackId) -> bool {
     let mut current = s.track(track).and_then(|track| track.folder);
-    // A chain with no cycle has at most one link per track, so this bound only stops a cyclic chain
-    // in a hostile session file.
-    for _ in 0..=s.tracks.len() {
+    // Most chains are shallow: walk them directly.
+    for _ in 0..SHORT_WALK {
         match current {
             Some(parent) if parent == folder => return true,
             Some(parent) => current = s.track(parent).and_then(|track| track.folder),
             None => return false,
         }
     }
+    // A deep chain, or a cycle in a hostile session file: finish the walk on a parent map, so each
+    // step is a lookup and not a search of the track list, and stop at the first repeat.
+    let parents = parent_links(s);
+    let mut seen = HashSet::new();
+    while let Some(parent) = current {
+        if parent == folder {
+            return true;
+        }
+        if !seen.insert(parent) {
+            return false;
+        }
+        current = parents.get(&parent).copied();
+    }
     false
 }
 
+/// How far [`is_inside`] walks a folder chain on the track list before it switches to a parent map.
+const SHORT_WALK: usize = 64;
+
 /// The rows `track` heads in `Session::tracks`: itself and the run of its descendants directly
-/// after it. For a track that is not a folder (or an empty one) that is its own row.
+/// after it. For a track nothing links to (any track that is not a folder, unless a hand-edited
+/// file links tracks to it, or an empty folder) that is its own row.
 pub fn track_block(s: &Session, track: TrackId) -> Option<Range<usize>> {
     let start = s.track_index(track)?;
     let members = s.tracks.iter().skip(start + 1).take_while(|candidate| is_inside(s, candidate.id, track)).count();
@@ -54,7 +70,8 @@ pub(crate) fn block_len(parents: &HashMap<TrackId, TrackId>, head: TrackId, rows
 }
 
 /// The track order with every folder's descendants pulled to directly after it, each group keeping
-/// its relative order. Tracks caught in a cyclic folder chain keep their place among the top level.
+/// its relative order. Tracks caught in a cyclic folder chain, which no top-level track reaches,
+/// go after all the top-level blocks, in their session order.
 pub(crate) fn folder_order(s: &Session) -> Vec<TrackId> {
     let parents = parent_links(s);
     let mut children: HashMap<TrackId, Vec<TrackId>> = HashMap::new();
@@ -131,6 +148,17 @@ pub(crate) fn moved_with(s: &Session, order: &[TrackId], tracks: &[TrackId]) -> 
         }
     }
     moved
+}
+
+/// The tracks a drag of `dragged` moves: the selection, in its order, when `dragged` is in it, else
+/// just `dragged`. A selected id the session no longer has (a stale selection in an opened file) is
+/// left out, since `track.move` refuses a list that names a missing track.
+pub fn dragged_tracks(s: &Session, dragged: TrackId) -> Vec<TrackId> {
+    if s.edit.selected_tracks.contains(&dragged) {
+        s.edit.selected_tracks.iter().copied().filter(|id| s.track(*id).is_some()).collect()
+    } else {
+        vec![dragged]
+    }
 }
 
 /// The `track.move` `to` for dropping `tracks` (each with its block) just before session row
