@@ -548,6 +548,8 @@ impl Engine {
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
+        // Undo and Redo end the gesture: its next tick must record a step of its own.
+        self.merge_key = None;
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -562,6 +564,8 @@ impl Engine {
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
+        // Undo and Redo end the gesture: its next tick must record a step of its own.
+        self.merge_key = None;
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -931,6 +935,27 @@ mod merge_tests {
         e.hold_merge(None);
         e.execute_merged("mix.volume", &json!({"track": t.0, "db": -6.0}), "fader").unwrap();
         assert_eq!(e.undo_history().len(), 2);
+    }
+
+    #[test]
+    fn undo_and_redo_end_the_gesture() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
+        e.hold_merge(Some("p"));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        assert!(e.undo());
+        assert_eq!(e.merge_key(), None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        e.hold_merge(None);
+        e.end_merge();
+        assert!(e.undo());
+        assert_eq!(e.session().track(t).unwrap().mixer.volume_db, -1.0);
+        // Stop opens a gesture without touching the document, so Redo still has its step.
+        e.execute_merged("transport.stop", &json!({}), "fader").unwrap();
+        assert_eq!(e.merge_key(), Some("fader"));
+        assert!(e.redo());
+        assert_eq!(e.merge_key(), None);
     }
 
     #[test]
