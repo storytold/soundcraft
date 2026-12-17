@@ -2649,6 +2649,16 @@ fn an_output_that_never_answers_leaves_the_player_on_the_silent_clock() {
     assert!(settled.is_some() && player.silent);
 }
 
+/// The opening thread ends without an answer: nothing is pending, since none will come.
+#[test]
+fn an_opening_thread_that_ends_without_an_answer_leaves_nothing_pending() {
+    let session = Arc::new(Session::default());
+    let player =
+        Player::open_within(Arc::clone(&session), std::time::Duration::from_secs(5), || panic!("the audio system gave way (expected in this test)"));
+    assert!(player.silent && !player.output_pending() && !player.output_answered());
+    assert!(player.late_output(session).is_none());
+}
+
 #[test]
 fn an_output_that_answers_in_time_is_the_players_device() {
     let session = Arc::new(Session::default());

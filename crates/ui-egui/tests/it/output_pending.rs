@@ -63,7 +63,14 @@ fn a_take_in_progress_is_finished_before_the_late_device_is_taken_up() {
     assert!(frames_until(&mut app, |app| app.ui.status.contains("has not answered yet")));
     app.engine.transport.recording = true;
     answer.send(true).unwrap();
+    // The answer is there before the frames that must leave it alone are run.
+    let answered = (0..1_000).any(|_| {
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        app.player.as_ref().is_some_and(|p| p.output_answered())
+    });
+    assert!(answered, "the device did not answer");
     assert!(!frames_until_quickly(&mut app), "the player was replaced under a take");
+    assert!(app.player.as_ref().is_some_and(|p| p.output_pending()), "the answer waits for the take to end");
     app.engine.transport.recording = false;
     assert!(frames_until(&mut app, |app| app.player.as_ref().is_some_and(|p| !p.silent)));
 }

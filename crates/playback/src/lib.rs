@@ -235,10 +235,10 @@ pub struct Player {
     tx: Sender<Cmd>,
     side: Mutex<Side>,
     _stream: Option<Held>,
-    /// Where the output device answers when it had not within [`OPEN_LIMIT`] (see
-    /// [`Player::late_output`]); `None` once it has answered, and when it answered in time.
+    /// The output device's answer when it had not come within [`OPEN_LIMIT`] (see
+    /// [`Player::late_output`]); `None` once the answer was taken, and when it came in time.
     #[cfg(not(target_arch = "wasm32"))]
-    late: Mutex<Option<Receiver<Tried>>>,
+    late: Mutex<Option<Late>>,
     pub device_name: String,
     pub device_rate: u32,
     /// Output channels the device was opened with (0 for the silent clock).
@@ -281,6 +281,15 @@ struct Output {
 }
 
 /// What opening the output device came to.
+/// An output device's answer that did not come within the time limit.
+#[cfg(not(target_arch = "wasm32"))]
+enum Late {
+    /// Not here yet: where it will arrive.
+    Awaited(Receiver<Tried>),
+    /// Here, and not taken up yet.
+    Here(Tried),
+}
+
 enum Tried {
     Opened(Box<Output>),
     /// The device is there, but no stream configuration starts on it.
@@ -356,6 +365,12 @@ impl Player {
     /// system is asked from there because a stuck one (Core Audio in #2222) never returns, and the
     /// caller is the UI thread. When `open` has not answered within `limit`, the player runs the
     /// silent clock and keeps listening: [`Player::late_output`] has the device once it answers.
+    ///
+    /// An open that is still running when its player is replaced keeps running, and closes what it
+    /// opened when it ends. On ASIO, where a process holds one driver, an open of another driver
+    /// started meanwhile can therefore fail to find its device and leave the silent clock, until
+    /// Reconnect is used again. Opens are not made to wait for one another: a stuck one (the case
+    /// this is for) would then hold up every later one.
     #[cfg(not(target_arch = "wasm32"))]
     fn open_within(session: Arc<Session>, limit: std::time::Duration, open: impl FnOnce() -> Tried + Send + 'static) -> Player {
         let (answer, answered) = channel();
@@ -369,11 +384,16 @@ impl Player {
         }
         match answered.recv_timeout(limit) {
             Ok(tried) => Player::on(tried, &session),
-            Err(_) => {
+            // The opening thread ended without an answer (it panicked): none will come, so
+            // nothing is pending.
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                log::warn!("the audio output could not be opened (the opening thread ended without an answer); using a silent clock");
+                Player::on(Tried::NoDevice, &session)
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                 log::warn!("the audio output has not answered after {limit:?}; using a silent clock until it does");
                 let mut p = Player::on(Tried::NoDevice, &session);
-                p.device_name = "Audio device not answering (silent)".into();
-                p.late = Mutex::new(Some(answered));
+                p.late = Mutex::new(Some(Late::Awaited(answered)));
                 p
             }
         }
@@ -400,8 +420,35 @@ impl Player {
         Player::open_within(Arc::clone(&session), std::time::Duration::ZERO, open).started(session)
     }
 
-    /// True while the output device has not answered yet: the player runs the silent clock, and
-    /// [`Player::late_output`] has the device when it does.
+    /// True once the output device that had not answered in time has (that it opened, or that it
+    /// cannot be opened): [`Player::late_output`] then settles it. The host can bring the session
+    /// up to date first (plugin state that is only in this player's instances), since the new
+    /// player is built from the session.
+    pub fn output_answered(&self) -> bool {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            use std::sync::mpsc::TryRecvError;
+            let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
+            let answer = match late.as_ref() {
+                Some(Late::Awaited(answered)) => answered.try_recv(),
+                Some(Late::Here(_)) => return true,
+                None => return false,
+            };
+            match answer {
+                Ok(tried) => *late = Some(Late::Here(tried)),
+                // The opening thread ended without an answer: the device cannot be opened.
+                Err(TryRecvError::Disconnected) => *late = Some(Late::Here(Tried::NoDevice)),
+                Err(TryRecvError::Empty) => return false,
+            }
+            true
+        }
+        #[cfg(target_arch = "wasm32")]
+        false
+    }
+
+    /// True while the output device's late answer has not been taken up with
+    /// [`Player::late_output`]: it has not come yet, or it has and waits to be settled. The
+    /// player runs the silent clock meanwhile.
     pub fn output_pending(&self) -> bool {
         #[cfg(not(target_arch = "wasm32"))]
         return self.late.lock().unwrap_or_else(PoisonError::into_inner).is_some();
@@ -415,14 +462,12 @@ impl Player {
     pub fn late_output(&self, session: Arc<Session>) -> Option<Player> {
         #[cfg(not(target_arch = "wasm32"))]
         {
-            let mut late = self.late.lock().unwrap_or_else(PoisonError::into_inner);
-            let answer = late.as_ref()?.try_recv();
-            if matches!(answer, Err(std::sync::mpsc::TryRecvError::Empty)) {
+            if !self.output_answered() {
                 return None;
             }
-            *late = None;
-            match answer {
-                Ok(tried @ Tried::Opened(_)) => Some(Player::on(tried, &session).started(session)),
+            let late = self.late.lock().unwrap_or_else(PoisonError::into_inner).take();
+            match late {
+                Some(Late::Here(tried @ Tried::Opened(_))) => Some(Player::on(tried, &session).started(session)),
                 _ => None,
             }
         }

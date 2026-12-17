@@ -149,6 +149,13 @@ impl SoundApp {
         if self.engine.transport.recording {
             return;
         }
+        if !p.output_answered() {
+            return;
+        }
+        // The new player is built from the session: what a plugin editor changed and only the old
+        // player's instances hold yet goes into the session first.
+        self.capture_plugin_states();
+        let Some(p) = &self.player else { return };
         let Some(player) = p.late_output(self.engine.session_arc()) else {
             if !p.output_pending() {
                 self.ui.status = crate::localization::text(
