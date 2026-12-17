@@ -20,7 +20,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 | Pro Tools session `.ptx` (and `.ptf` from 7–9) | native | ❌ | ❌ | Proprietary, undocumented. Owner decision needed on black-box format study (G-03) |
 | Session templates `.ptxt` | read/write | ❌ | ❌ | We have no templates at all (G-16) |
 | AAF (Advanced Authoring Format) | import/export | 🟡 | ❌ | #40, #1952. External mono/stereo PCM WAV edits retain full source handles and relink. Embedded packed PCM imports copy complete sources for the selected tracks, with static gain and equal-power transition fades. SoundCraft links mono OP-Atom MXF recordings (#1946) by file package, searches the selected media folder and configured Media Folders, and keeps edits offline until it finds the recordings. Long matching-rate mono MXF recordings stream from disk. Import budgets their caches and waveform data and still verifies the entire file. Import uses one path per composition. If the composition uses embedded audio, tracks that reference external WAV or MXF are unavailable for import. Both paths support timecode mapping. Plugin processing, mixed sample rates and export remain open (G-03). |
-| OMF | import/export | ❌ | ❌ | Legacy, still delivered by some editors |
+| OMF | import/export | 🟡 | ❌ | Legacy, still delivered by some editors. #1503: OMF 2.0 with embedded PCM (WAVE/AIFF, 16/24/32-bit) imports through the embedded AAF path (positions, source handles, static gain, transitions as fades), up to 1 GiB. Refused with a message: external media files, 8-bit audio, and embedded audio over 16 MiB per source (a limit of the shared reader, craft-libs#7189). Export remains open (G-03) |
 | Media Composer–compatible session | export | ❌ | ❌ | AAF variant |
 | ADM BWF (Dolby Atmos master) | import/export | ❌ | ❌ | G-12 |
 | SoundCraft session `.scraft` + `Audio Files/` | — | ✅ | ✅ | JSON (serde); mutated-file property test loads or fails cleanly; plugin state embedded. Fades save optional `curvature` (-1..1); missing values default to 0 and preserve legacy envelopes |
@@ -90,6 +90,7 @@ complete MIDI or XG playback parity.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-17 | minor | OMF import of embedded PCM through the embedded AAF import (#1503); OMF with external media, sources over 16 MiB and OMF export remain; readiness estimate unchanged |
 | 2026-12-10 | minor | AAF edits of MXF recordings, found by file package and kept when offline (#1946); readiness estimate unchanged |
 | 2026-12-10 | minor | Audio linked in place, and identified recordings found again in the Media Folders (#1946); readiness estimate unchanged |
 | 2026-11-18 | minor | Retain SMF SysEx packets through MIDI import/export and session saves, including SysEx-only tracks; playback forwarding remains unsupported |
