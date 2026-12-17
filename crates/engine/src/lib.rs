@@ -123,6 +123,8 @@ pub struct TransportStatus {
 /// Clipboard contents: per-track clip copies relative to the copied range start.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Clipboard {
+    /// Private sources held across history changes, adopted only on paste.
+    pub retained_audio: std::collections::BTreeMap<soundcraft_model::SourceId, ClipboardAudio>,
     pub length: Samples,
     pub tracks: Vec<Vec<Clip>>,
     /// Visible duration at copy time. An ordinary paste keeps the underlying clip's trim handles,
@@ -143,6 +145,14 @@ pub struct Clipboard {
     pub automation_only: bool,
     /// The Auto Rename schemes of the copied clips, keyed as in their `auto_name`.
     pub auto_names: std::collections::BTreeMap<u64, soundcraft_model::AutoName>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClipboardAudio(pub(crate) String, pub(crate) Arc<soundcraft_model::SourceAudio>);
+impl PartialEq for ClipboardAudio {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && Arc::ptr_eq(&self.1, &other.1)
+    }
 }
 
 impl Clipboard {
