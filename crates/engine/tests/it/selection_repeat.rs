@@ -992,6 +992,26 @@ fn hidden_midi_events_in_a_copy_follow_the_tracks_real_time_delay() {
     }
 }
 
+/// Playback delays notes and controllers but does not schedule SysEx, and export keeps SysEx by
+/// its plain tick. At 48 kHz, 120 BPM, a SysEx event at tick 3 in a 98-sample clip exports;
+/// with the track delayed by +1 its copy in a 110-sample duplicate must export as well.
+#[test]
+fn sysex_in_a_copy_ignores_the_tracks_real_time_delay() {
+    let (mut e, midi, id) = midi_fixture(48_000, 0, 98, &[]);
+    e.session_mut().edit.values.insert(format!("rtp.{}.delay", midi.0), 1.0);
+    let clip = e.session_mut().track_mut(midi).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == id).unwrap();
+    let ClipContent::Midi { sequence } = &mut clip.content else { panic!("not MIDI") };
+    sequence.sysex.push(soundcraft_midi::SysExEvent { tick: 3, status: 0xF0, data: vec![0x7D, 1, 0xF7] });
+    let exported = |e: &Engine| {
+        let smf = soundcraft_midi::read_smf(&io::export_midi(e, None).unwrap()).unwrap();
+        smf.tracks.into_iter().map(|t| t.sequence.sysex.len()).sum::<usize>()
+    };
+    let before = exported(&e);
+    assert_eq!(before, 1, "the original exports its SysEx");
+    e.execute("edit.duplicate", &json!({"start": 0, "end": 110})).unwrap();
+    assert!(exported(&e) > before, "the copy's SysEx exports too");
+}
+
 #[test]
 fn midi_events_inside_the_source_piece_stay_in_its_copy() {
     // At 44.1 kHz the source piece and its copy round to different tick widths; a note that plays

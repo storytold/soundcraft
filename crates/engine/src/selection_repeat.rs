@@ -295,7 +295,9 @@ fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, c: &Clip, 
     let (sr, tempo) = (s.sample_rate, &s.tempo);
     let (from, to) = (tempo.samples_to_ticks(c.start, sr), tempo.samples_to_ticks(start, sr));
     let end = start.saturating_add(c.length);
-    let hidden = |tick: i64| tempo.tick_to_samples(from.saturating_add(soundcraft_mix::delayed_tick(tick, delay)), sr) >= c.end();
+    // Playback delays notes and controllers by the track's real-time delay; SysEx is not
+    // scheduled by playback, and export judges it on its plain tick, so it takes no delay.
+    let hidden = |tick: i64, delay: i64| tempo.tick_to_samples(from.saturating_add(soundcraft_mix::delayed_tick(tick, delay)), sr) >= c.end();
     // The first tick at or past the copy's end, as playback places it.
     let mut first = tempo.samples_to_ticks(end, sr).saturating_sub(to);
     for _ in 0..4 {
@@ -304,14 +306,14 @@ fn keep_hidden(s: &Session, sequence: &mut soundcraft_midi::Sequence, c: &Clip, 
         }
         first = first.saturating_add(1);
     }
-    let fix = |tick: &mut i64| {
-        if hidden(*tick) {
+    let fix = |tick: &mut i64, delay: i64| {
+        if hidden(*tick, delay) {
             *tick = (*tick).max(first.saturating_sub(delay));
         }
     };
-    sequence.notes.iter_mut().for_each(|n| fix(&mut n.start));
-    sequence.ctrls.iter_mut().for_each(|c| fix(&mut c.tick));
-    sequence.sysex.iter_mut().for_each(|e| fix(&mut e.tick));
+    sequence.notes.iter_mut().for_each(|n| fix(&mut n.start, delay));
+    sequence.ctrls.iter_mut().for_each(|c| fix(&mut c.tick, delay));
+    sequence.sysex.iter_mut().for_each(|e| fix(&mut e.tick, 0));
 }
 
 struct Ids {
