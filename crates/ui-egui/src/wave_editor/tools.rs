@@ -52,7 +52,12 @@ impl Tools {
     pub fn params(&self, p: &mut serde_json::Value) {
         p["channel"] = json!(self.channel);
         if !self.more.is_empty() {
-            p["additional"] = json!(self.more);
+            if self.points.is_empty() && self.mode == Mode::Lasso {
+                p["points"] = json!(self.more[0]);
+                p["additional"] = json!(self.more[1..]);
+            } else {
+                p["additional"] = json!(self.more);
+            }
         }
         p["strength"] = json!(self.strength / 100.0);
         if !self.points.is_empty() {
@@ -78,7 +83,7 @@ impl Tools {
         let shape = if self.mode == Mode::Brush {
             Shape::Brush { points: self.points.clone(), samples: self.radius(rate), hz: self.hz }
         } else {
-            Shape::Union(self.more.iter().chain(std::iter::once(&self.points)).cloned().map(Shape::Lasso).collect())
+            Shape::Union(self.more.iter().chain(std::iter::once(&self.points)).filter(|v| !v.is_empty()).cloned().map(Shape::Lasso).collect())
         };
         let paint = paint.with_clip_rect(paint.clip_rect().intersect(spec));
         let color = Color32::from_rgb(255, 230, 149);
