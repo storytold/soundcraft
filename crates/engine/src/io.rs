@@ -1429,11 +1429,14 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
 /// The last name in an AAF locator, split at both `/` and `\` on every platform: an AAF written on
 /// Windows names `\\server\share\take.wav`, a relative `Audio\take.wav` or `file:///C:/me/take.wav`
 /// (read as `/C:/me/take.wav`), and the backslashed ones are one name with no separator elsewhere.
-/// `None` for a locator ending in no name.
+/// `None` for a locator ending in no name, `.` or `..`. The name is taken as written, not read as
+/// a path: on Windows `A:take.wav` would read as `take.wav` on drive `A:`, and is a name no file
+/// there has ([`crate::file_access::names_no_file`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
-    let last = locator.to_str().map_or(locator, |text| Path::new(text.rsplit(['/', '\\']).next().unwrap_or(text)));
-    last.file_name()
+    let Some(text) = locator.to_str() else { return locator.file_name() };
+    let last = text.rsplit(['/', '\\']).next().unwrap_or(text);
+    (!matches!(last, "" | "." | "..")).then(|| OsStr::new(last))
 }
 
 /// The name an AAF `locator` gives its file in the folder `dir`. Off Windows a backslash is an
@@ -1453,8 +1456,10 @@ pub(crate) fn locator_name_in<'a>(locator: &'a Path, dir: &Path) -> Option<&'a s
 /// Whether an AAF `locator` names `found`, the file taken from the media folder as `chosen`, so
 /// the import isn't reported as a relink. A locator that is `chosen` or `found` as written is
 /// compared as text (an AAF on a share joins its relative locators onto its `\\?\UNC\` folder).
-/// Otherwise only a locator on this computer's disks that the roots allow is looked up; one
-/// naming another computer, a device or a place outside the roots counts as moved.
+/// Otherwise only a locator on this computer's disks that the roots allow, and none of whose links
+/// leads off them, is looked up; one naming another computer, a device or a place outside the
+/// roots, or reached through a link to one, counts as moved. Its links are judged by their own
+/// text, so deciding this never contacts a share.
 #[cfg(not(target_arch = "wasm32"))]
 fn locator_names(locator: &Path, chosen: &Path, found: &Path) -> bool {
     if locator == chosen || locator == found {
@@ -1469,6 +1474,7 @@ fn locator_names(locator: &Path, chosen: &Path, found: &Path) -> bool {
         locator.to_path_buf()
     };
     crate::file_access::refuse_network_and_device(&locator).is_ok()
+        && crate::file_access::links_stay_on_disk(&locator)
         && crate::file_access::check_read(&locator).is_ok()
         && lenient_canonical(&locator) == found
 }
@@ -1496,6 +1502,45 @@ mod locator_tests {
         assert_eq!(locator_file_name(Path::new("/base/Audio/take.wav")), Some(std::ffi::OsStr::new("take.wav")));
         assert_eq!(locator_file_name(Path::new(r"/base/Audio\take.wav")), Some(std::ffi::OsStr::new("take.wav")));
         assert_eq!(locator_file_name(Path::new(r"/base/Audio\..")), None);
+        // Not a drive prefix: the name as written.
+        assert_eq!(locator_file_name(Path::new("/Audio/A:take.wav")), Some(std::ffi::OsStr::new("A:take.wav")));
+    }
+
+    /// On Windows a locator whose name holds a colon is missing media, even when the media folder
+    /// holds a file named as the part after the colon.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_name_with_a_colon_is_missing_on_windows() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let dir = std::env::temp_dir().join(format!("sc-locator-colon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("take.wav"), b"").unwrap();
+        let mut media = LocalMedia { media_dir: Some(std::fs::canonicalize(&dir).unwrap()) };
+        let got = media.resolve(Path::new("/Audio/A:take.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+    }
+
+    /// A locator reached through a folder link to another computer counts as moved, decided from
+    /// the link's own text: the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_through_a_link_to_a_share_is_a_relink() {
+        let dir = std::env::temp_dir().join(format!("sc-locator-share-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("remote");
+        if let Err(e) = std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s\media", &link) {
+            eprintln!("skipped: cannot make a folder link: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let found = dir.join("a.wav");
+        let started = std::time::Instant::now();
+        let names = locator_names(&link.join("a.wav"), &found, &found);
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!names);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "looked up the share: {:?}", started.elapsed());
     }
 }
 

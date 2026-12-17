@@ -295,6 +295,14 @@ pub fn refuse_network_and_device(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Whether no link along `path` leads to a Windows network, device or non-disk verbatim prefix,
+/// judged from each link's own text, so following them can't contact another computer. Always
+/// elsewhere, where there are no such prefixes. For deciding whether to look up a path taken from
+/// a file's contents when no roots are in force to judge it.
+pub fn links_stay_on_disk(path: &Path) -> bool {
+    !cfg!(windows) || std::path::absolute(path).is_ok_and(|absolute| link_leads_to_refused_prefix(&absolute, &[]).is_none())
+}
+
 /// Whether a single file `name` can name no file on this system: on Windows a device name
 /// (`CON.wav`), a name ending in a period or space, which Win32 trims, or a name holding a
 /// character Windows file names can't (`< > : " / \ | ? *` or a control character), such as a
