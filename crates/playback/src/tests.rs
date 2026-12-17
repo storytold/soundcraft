@@ -732,6 +732,67 @@ fn locate_while_playing_drops_the_old_position_audio() {
     }
 }
 
+/// Stop, back to the session start and Play again (#2011): no effect on the track carries what
+/// it held from the last pass into the new one. The clip lies past the start, so anything heard
+/// at the start is left over.
+#[test]
+fn play_again_from_the_start_hears_nothing_of_the_last_pass() {
+    use soundcraft_model::{ChannelFormat, Clip, Insert, SourceAudio, SourceId, TrackKind};
+    let tone: Vec<f32> = (0..9600).map(|i| 0.5 * (i as f32 * 0.07).sin()).collect();
+    let effects = soundcraft_dsp::plugins().iter().filter(|i| !i.is_instrument && !soundcraft_dsp::is_generator(i.id));
+    let mut compared = 0;
+    for info in effects {
+        let mut s = soundcraft_model::Session::default();
+        s.edit.click = false;
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone.clone()] })));
+        let id = s.new_clip_id();
+        let tr = s.track_mut(t).unwrap();
+        tr.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 48_000, 9600));
+        tr.mixer.inserts[0] = Some(Insert::new(info.id));
+        let shared = Arc::new(Shared {
+            position: AtomicI64::new(0),
+            playing: AtomicBool::new(false),
+            speed: AtomicU32::new(1000),
+            meters: Mutex::new(MeterSnapshot::default()),
+            output_latency: Default::default(),
+        });
+        let (tx, rx) = channel();
+        let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+        let mut out = vec![0.0f32; 2 * 512];
+        // A fresh start is the reference: what the effect makes of silence on its own.
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        let mut fresh = Vec::new();
+        for _ in 0..8 {
+            st.fill(&mut out, 2);
+            fresh.extend_from_slice(&out);
+        }
+        tx.send(Cmd::Stop).unwrap();
+        tx.send(Cmd::Locate(48_000)).unwrap();
+        tx.send(Cmd::Play { from: 48_000, end: None, looped: None }).unwrap();
+        let mut heard = 0.0f32;
+        for _ in 0..20 {
+            st.fill(&mut out, 2);
+            heard = out.iter().fold(heard, |m, x| m.max(x.abs()));
+        }
+        if heard < 0.01 {
+            continue; // this effect passes nothing of the fixture through
+        }
+        compared += 1;
+        tx.send(Cmd::Stop).unwrap();
+        st.fill(&mut out, 2);
+        tx.send(Cmd::Locate(0)).unwrap();
+        st.fill(&mut out, 2);
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        for (b, want) in fresh.chunks(out.len()).enumerate() {
+            st.fill(&mut out, 2);
+            let left = out.iter().zip(want).fold(0.0f32, |m, (x, w)| m.max((x - w).abs()));
+            assert!(left < 1e-4, "{}: block {b} from the start carries {left} of the last pass", info.id);
+        }
+    }
+    assert!(compared > 5, "the sweep compares the built-in effects ({compared} pass the fixture through)");
+}
+
 #[test]
 fn armed_tracks_are_heard_and_metered_after_playback_stops() {
     use soundcraft_model::{ChannelFormat, TrackKind};
@@ -758,6 +819,56 @@ fn armed_tracks_are_heard_and_metered_after_playback_stops() {
     st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 0.1), "the input is heard");
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_some_and(|m| m.peak[0] > 0.1), "and metered");
+}
+
+/// The punch range the player sends reaches the mix: an armed track plays its clip before and
+/// after it and hears its input inside it. The pass that follows, with no range, hears the input
+/// throughout.
+#[test]
+fn a_punch_reaches_the_mix_and_ends_with_its_pass() {
+    use soundcraft_model::{ChannelFormat, Clip, Route, SourceAudio, SourceId, TrackKind};
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.pool.insert(SourceId(6), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.2; 48_000]] })));
+    let id = s.new_clip_id();
+    let track = s.track_mut(t).unwrap();
+    track.playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(6), 0, 0, 48_000));
+    track.mixer.record_arm = true;
+    track.mixer.input = Route::Hardware("In 1".into());
+    let shared = Arc::new(Shared {
+        position: AtomicI64::new(0),
+        playing: AtomicBool::new(false),
+        speed: AtomicU32::new(1000),
+        meters: Mutex::new(MeterSnapshot::default()),
+        output_latency: Default::default(),
+    });
+    let (tx, rx) = channel();
+    let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(s), 48_000.0, channel().0);
+    let ring = record::InputRing::new(1, 48_000);
+    tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    let (clip, input) = (0.2 * std::f32::consts::FRAC_1_SQRT_2, 0.6 * std::f32::consts::FRAC_1_SQRT_2);
+    let mut out = vec![0.0f32; 2 * 2048];
+    // As the app starts a punch: the pass, its range, then the transport.
+    let punch = Range::new(700, 1300);
+    tx.send(Cmd::Recording(true, 1)).unwrap();
+    tx.send(Cmd::Punch(Some(punch))).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    ring.push(&[0.6; 4096]);
+    st.fill(&mut out, 2);
+    for (at, x) in out.iter().step_by(2).enumerate() {
+        let want = if punch.contains(at as i64) { input } else { clip };
+        assert!((x - want).abs() < 1e-3, "punched pass, sample {at}: {x}, want {want}");
+    }
+    // The pass ends; the next has no range and hears the input from its first sample.
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Recording(false, 1)).unwrap();
+    tx.send(Cmd::Recording(true, 2)).unwrap();
+    tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+    ring.push(&[0.6; 4096]);
+    st.fill(&mut out, 2);
+    for (at, x) in out.iter().step_by(2).enumerate() {
+        assert!((x - input).abs() < 1e-3, "pass with no range, sample {at}: {x}, want {input}");
+    }
 }
 
 /// A stopped engine with one record-enabled instrument track and a MIDI feed with one open port.

@@ -1,12 +1,17 @@
 use super::automation::draw_automation;
-use super::clips::{ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::drag::move_lane_preview;
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
+use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
     Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
     pos2, regular, rgb, vec2,
 };
+
+/// How see-through a clip drag draws the clips it carries, so the lane under them still shows.
+const MOVE_PREVIEW_OPACITY: f32 = 0.6;
 
 pub(super) fn in_edit_window(s: &Session, t: &Track) -> bool {
     ops::shown(s, t)
@@ -262,8 +267,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         header_column(app, ui, track, col, Rect::from_min_size(pos2(x, row.min.y), vec2(w, row.height())), head_bg);
         x += w;
     }
-    let main_h = track.height.points();
-    let lane = lane_rect(track, row, tl);
+    let main_h = app.engine.shown_height(track).points();
+    let lane = lane_rect(&s, track, row, tl);
     ui.painter().rect_filled(head, 0.0, head_bg);
     paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
@@ -318,6 +323,19 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     draw_live_take(app, &painter, &s, track, tl, lane);
     crate::video_track::draw_lane(app, &painter, &s, &drawn, tl, lane);
+    // A clip drag draws the clips it carries where the drop will leave them, waveform included,
+    // see-through over everything the lane drew for the clips as they are now, video thumbnails
+    // too. A video clip's preview is its body only.
+    let moving = move_lane_preview(app, &s, id, view);
+    if !moving.is_empty() {
+        let mut ghost = painter.clone();
+        ghost.multiply_opacity(MOVE_PREVIEW_OPACITY);
+        let moving_refs: Vec<&Clip> = moving.iter().collect();
+        let ghost_lane = ClipLane { app, painter: &ghost, s: &s, track, clips: &moving_refs, on_top: None, sorted: true, tl, lane };
+        for clip in &moving {
+            draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some());
+        }
+    }
     if s.edit.grid_lines {
         grid.draw(&painter, lane);
     }
@@ -342,8 +360,13 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_strip_silence(&painter, &s, tl, lane, ranges);
     }
     lane_interaction(app, ui, track, lane, tl);
+    let marker_h = marker_lane_height(&s, track);
+    if marker_h > 0.0 {
+        let y = row.min.y + main_h;
+        marker_lane(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + marker_h)), tl);
+    }
     if track.view == "playlists" {
-        playlist_lanes(app, ui, track, row, main_h, tl);
+        playlist_lanes(app, ui, track, row, main_h + marker_h, tl);
     }
 }
 
@@ -442,6 +465,11 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         if selected.contains(&id) { selected.iter().map(|track| track.0).collect() } else { vec![tid] }
     };
     for (label, cmd) in items {
+        let label = if cmd == "track.make_inactive" {
+            crate::menus::track_activation_label(app.engine.session(), selection.iter().copied().map(TrackId))
+        } else {
+            label
+        };
         if ui.button(label).clicked() {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
@@ -490,11 +518,11 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
     });
     ui.menu_button(crate::localization::text("Track Color"), |ui| {
-        for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
+        for c in soundcraft_model::TRACK_COLORS {
             let (r, resp) = ui.allocate_exact_size(vec2(120.0, 14.0), Sense::click());
-            ui.painter().rect_filled(r, 2.0, rgb(*c));
+            ui.painter().rect_filled(r, 2.0, rgb(c));
             if resp.clicked() {
-                let _ = app.run("track.color", json!({"tracks": selection, "color": i}));
+                let _ = app.run("track.color", json!({"tracks": selection, "color": c}));
             }
         }
     });
