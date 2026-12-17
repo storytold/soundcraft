@@ -290,6 +290,16 @@ impl Default for UiState {
     }
 }
 
+/// Which part of the still-combined audio setup window a menu entry opens.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum PlaybackEngineSection {
+    /// Preserve the existing default route for direct window, control and MIDI-menu calls.
+    #[default]
+    Combined,
+    Hardware,
+    PlaybackEngine,
+}
+
 /// File-system-safe folder name for a plugin id (`clap:com.x.y` → `clap_com.x.y`).
 pub fn preset_folder_name(plugin: &str) -> String {
     plugin.chars().map(|c| if c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_' { c } else { '_' }).collect()
@@ -458,6 +468,10 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     take_plan: Option<soundcraft_engine::io::Recording>,
     pub ui: UiState,
+    /// The selected section of the combined audio setup window. This is transient menu intent.
+    playback_engine_section: PlaybackEngineSection,
+    /// A menu selection to scroll to on the next frame, if the window is open.
+    playback_engine_section_request: Option<PlaybackEngineSection>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,
     /// Set only by a desktop host after installing an OS menu bar.

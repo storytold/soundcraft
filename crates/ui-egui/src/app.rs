@@ -57,6 +57,8 @@ impl SoundApp {
             lost_shown: 0,
             take_plan: None,
             ui: UiState::default(),
+            playback_engine_section: super::PlaybackEngineSection::default(),
+            playback_engine_section_request: None,
             audio_health_report: None,
             services,
             native_menu_bar: false,
