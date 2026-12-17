@@ -658,6 +658,15 @@ fn a_host_clients_ok_with_a_taken_number_keeps_the_dialog_open_with_the_reason()
     h.run_steps(3);
     assert_eq!(h.state().dialogs.open_name(), None, "OK with a free number closes the dialog");
     assert!(markers(&h).iter().any(|m| m.number == taken + 1), "and adds the location");
+    h.run_steps(1);
+    let left = h.state_mut().framework_dialogs.take_by_id::<craft_ui::patterns::form_dialogs::HostedParamDialog>(id);
+    assert!(left.is_none(), "the closed form leaves no result on the dialog host");
+}
+
+#[test]
+fn the_type_options_keep_their_caption() {
+    let (h, _) = hosted_new(SoundApp::new(engine(), None, Services::default()));
+    assert!(h.query_by_role_and_label(Role::Label, "Type").is_some(), "Type shows beside its options");
 }
 
 #[test]
@@ -702,6 +711,7 @@ fn a_selection_a_host_client_switched_to_keeps_its_range_through_a_refused_ok() 
     h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);
     h.run_steps(3);
     assert_eq!(markers(&h).len(), 1, "the taken number is refused");
+    assert!(h.query_by_role_and_label(Role::Label, "Another memory location already has this number.").is_some(), "it says why");
     h.state_mut().framework_dialogs.set_json_field(&ctx, id, "number", json!(taken + 1)).unwrap();
     h.run_steps(2);
     h.state_mut().framework_dialogs.confirm_by_id(&ctx, id);

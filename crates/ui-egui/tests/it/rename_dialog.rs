@@ -1,3 +1,4 @@
+use egui::accesskit::Role;
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{Harness, kittest::NodeT, kittest::Queryable};
 use serde_json::json;
@@ -66,21 +67,48 @@ fn track_names(h: &AppHarness) -> Vec<String> {
 }
 
 #[test]
-fn tab_reaches_cancel_and_keeps_it_so_enter_cancels() {
-    let mut h = rename_track("Kick");
-    let before = track_names(&h);
-    assert_eq!(focused_name(&h).as_deref(), Some("Name"), "the Name field takes the focus as the dialog opens");
-    let mut seen = Vec::new();
-    while !focused_name(&h).is_some_and(|n| n.starts_with("Cancel")) {
-        assert!(seen.len() < 4, "Tab did not reach Cancel: {seen:?}");
+fn the_rename_track_name_takes_the_focus_once_so_tab_can_reach_cancel() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    app.dialogs.open_rename_track(kick, "Kick");
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Name").is_focused(), "the dialog opens in Name");
+    // A new name that OK would apply, so Enter on Cancel can only keep "Kick" if Cancel, not OK, has the focus.
+    h.event(Event::Text("Drums".into()));
+    h.run_steps(1);
+
+    for _ in 0..4 {
+        if h.get_by_role_and_label(Role::Button, "Cancel").is_focused() {
+            break;
+        }
         press(&mut h, Key::Tab);
-        seen.push(focused_name(&h).unwrap_or_default());
     }
-    h.run_steps(4);
-    assert!(focused_name(&h).is_some_and(|n| n.starts_with("Cancel")), "the Name field does not take the focus back");
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::Button, "Cancel").is_focused(), "Tab reaches Cancel and Name does not take the focus back");
+
     press(&mut h, Key::Enter);
     assert_eq!(h.state().dialogs.open_name(), None, "Enter on Cancel closes the dialog");
-    assert_eq!(track_names(&h), before, "and renames nothing");
+    assert!(h.state().engine.session().track_by_name("Kick").is_some(), "Cancel leaves the name as it was");
+    assert!(h.state().engine.session().track_by_name("Drums").is_none(), "Cancel drops the typed name");
+
+    // Opened again, Name takes the focus again with the old name selected, so typing replaces it.
+    h.state_mut().dialogs.open_rename_track(kick, "Kick");
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::TextInput, "Name").is_focused(), "the reopened dialog starts in Name");
+    h.event(Event::Text("Intro".into()));
+    h.run_steps(1);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert!(h.state().engine.session().track_by_name("Intro").is_some(), "the typed name replaced the old one");
 }
 
 #[test]
