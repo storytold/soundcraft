@@ -833,3 +833,36 @@ fn the_reply_reports_the_width_the_strip_processes() {
     assert_eq!(format("Synth"), ChannelFormat::Stereo.label());
     assert_eq!(format("Vox"), ChannelFormat::Mono.label());
 }
+
+/// Anchors around a write on a plugin parameter come from the insert. A key the insert does not
+/// store uses the default the plugin reports, which is not 0 for this generator, and a stored
+/// value still wins over that default. Nothing here is written onto the plugin.
+#[test]
+fn an_unstored_plugin_param_anchors_a_write_at_its_reported_default() {
+    let info = soundcraft_dsp::plugin_info("signal_generator").unwrap();
+    let reported = info.params.iter().find(|p| p.id == "level").unwrap().default;
+    let stored = reported * 0.5;
+    assert!((reported - 0.0).abs() > 1.0 && (stored - reported).abs() > 1.0 && (stored - 0.0).abs() > 1.0, "{reported}");
+    let mut s = Session::default();
+    let open = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let held = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(open).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    let mut with = Insert::new("signal_generator");
+    with.params.insert("level".into(), stored);
+    s.track_mut(held).unwrap().mixer.inserts[0] = Some(with);
+    s.edit.selection = Range::new(100, 200);
+    let mut e = Engine::new(s);
+    let anchors = |e: &Engine, t: TrackId| {
+        let param = AutoParam::parse("plugin:a:level").unwrap();
+        let lane = e.session().track(t).unwrap().lane(&param).unwrap();
+        let before = lane.points.iter().find(|p| p.at < 100).unwrap().value;
+        let after = lane.points.iter().find(|p| p.at > 200).unwrap().value;
+        (before, after)
+    };
+    e.execute("automation.write_range", &json!({ "track": open.0, "param": "plugin:a:level", "start": 100, "end": 200, "value": stored })).unwrap();
+    let (before, after) = anchors(&e, open);
+    assert!((before - reported).abs() < 1e-3 && (after - reported).abs() < 1e-3, "unstored anchors {before} {after}, reported {reported}");
+    e.execute("automation.write_range", &json!({ "track": held.0, "param": "plugin:a:level", "start": 100, "end": 200, "value": reported })).unwrap();
+    let (before, after) = anchors(&e, held);
+    assert!((before - stored).abs() < 1e-3 && (after - stored).abs() < 1e-3, "stored anchors {before} {after}, stored {stored}, reported {reported}");
+}
