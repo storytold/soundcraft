@@ -5077,6 +5077,8 @@ fn middle_pan_uses_the_press_position_for_queued_motion_and_stops_on_focus_loss(
         egui::Event::PointerMoved(end),
     ]);
     h.step();
+    // Craft UI admits the press first and defers subsequent pointer events to the next frame.
+    h.step();
     assert_eq!(h.state().edit_layout.middle_pan, Some(end), "captured position after queued motion");
     let actual = h.state().engine.session().edit.zoom.scroll;
     assert!(actual > scroll, "horizontal scroll after {press:?} -> {end:?}: {scroll} -> {actual}");
@@ -5155,6 +5157,8 @@ fn middle_pan_keeps_instrument_lane_and_shell_drop_routing() {
         egui::Event::PointerMoved(end),
     ]);
     step_with_hook(&mut h);
+    // Craft UI admits the press first and defers subsequent pointer events to the next frame.
+    step_with_hook(&mut h);
     assert_eq!(h.state().edit_layout.middle_pan, Some(end), "captured position after queued motion");
     let actual = h.state().engine.session().edit.zoom.scroll;
     assert!(actual > scroll, "horizontal scroll after {press:?} -> {end:?}: {scroll} -> {actual}");
@@ -5229,6 +5233,8 @@ fn middle_pan_stops_at_release_before_later_motion() {
         },
         egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
     ]);
+    h.step();
+    // Craft UI admits the press first and defers subsequent pointer events to the next frame.
     h.step();
     assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll + soundcraft_time::to_samples(10.0 * spp));
     assert!(h.state().edit_layout.middle_pan.is_none());
