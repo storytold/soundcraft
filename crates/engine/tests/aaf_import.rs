@@ -747,8 +747,9 @@ fn through_a_share(dir: &std::path::Path) -> Option<FolderLink> {
 fn a_plan_previewed_on_a_mapped_drive_imports() {
     for embedded in [false, true] {
         let f = MonoWavAaf::generate(1, embedded);
-        let Some(mapped) = through_a_share(&f.dir) else { return };
-        let roots = file_access::AutomationRoots::new(&[&mapped], &[]).unwrap();
+        let Some(link) = through_a_share(&f.dir) else { return };
+        let mapped = &link.0;
+        let roots = file_access::AutomationRoots::new(&[mapped], &[]).unwrap();
         let params = json!({"path": mapped.join("Separate mono.aaf"), "media_dir": mapped});
         let result = file_access::confine(roots.as_ref(), || {
             let mut e = Engine::default();
@@ -756,7 +757,7 @@ fn a_plan_previewed_on_a_mapped_drive_imports() {
             e.execute("file.import_aaf", &json!({"plan": preview["plan"], "media_dir": mapped, "selected": [0, 1]}))?;
             Ok::<_, soundcraft_engine::EngineError>(e.session().tracks.len())
         });
-        let _ = std::fs::remove_dir(&mapped);
+        drop(link);
         assert_eq!(result.unwrap(), 2, "embedded: {embedded}");
     }
 }
