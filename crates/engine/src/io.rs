@@ -1387,6 +1387,9 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
             None => {
                 crate::file_access::refuse_network_and_device(locator)
                     .map_err(|_| MediaError::Invalid(format!("Locator names a file on another computer or a device: {}", locator.display())))?;
+                if has_inner_prefix(locator) {
+                    return Err(MediaError::Invalid(format!("Locator names another drive inside its path: {}", locator.display())));
+                }
                 crate::file_access::check_read(locator).map_err(MediaError::Invalid)?;
                 (lenient_canonical(locator), None)
             }
@@ -1446,11 +1449,21 @@ fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
 /// caller checks the chosen file with the roots as before.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn locator_name_in<'a>(locator: &'a Path, dir: &Path) -> Option<&'a std::ffi::OsStr> {
-    let split = locator_file_name(locator);
-    match locator.file_name() {
-        Some(own) if !cfg!(windows) && Some(own) != split && std::fs::symlink_metadata(dir.join(own)).is_ok() => Some(own),
-        _ => split,
-    }
+    let split = locator_file_name(locator)?;
+    // The name after the last `/` as written: a locator ending in `.` or `..` names no file, as
+    // `split` says, even where reading it as a path would drop the `.`.
+    let Some(text) = locator.to_str() else { return Some(split) };
+    let own = OsStr::new(text.rsplit('/').next().unwrap_or(text));
+    if !cfg!(windows) && own != split && std::fs::symlink_metadata(dir.join(own)).is_ok() { Some(own) } else { Some(split) }
+}
+
+/// Whether a component of `path` after its first holds a drive, share or root of its own, such
+/// as `D:remote` on Windows in `C:\missing\D:remote\take.wav`: joining it onto the components
+/// before would replace them, so the path would be read as one on another drive. Never elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_inner_prefix(path: &Path) -> bool {
+    use std::path::Component;
+    path.components().skip(1).any(|c| matches!(c, Component::Normal(n) if !matches!(Path::new(n).components().next(), Some(Component::Normal(_)))))
 }
 
 /// Whether an AAF `locator` names `found`, the file taken from the media folder as `chosen`, so
@@ -1473,7 +1486,8 @@ fn locator_names(locator: &Path, chosen: &Path, found: &Path) -> bool {
     } else {
         locator.to_path_buf()
     };
-    crate::file_access::refuse_network_and_device(&locator).is_ok()
+    !has_inner_prefix(&locator)
+        && crate::file_access::refuse_network_and_device(&locator).is_ok()
         && crate::file_access::links_stay_on_disk(&locator)
         && crate::file_access::check_read(&locator).is_ok()
         && lenient_canonical(&locator) == found
@@ -1504,6 +1518,32 @@ mod locator_tests {
         assert_eq!(locator_file_name(Path::new(r"/base/Audio\..")), None);
         // Not a drive prefix: the name as written.
         assert_eq!(locator_file_name(Path::new("/Audio/A:take.wav")), Some(std::ffi::OsStr::new("A:take.wav")));
+    }
+
+    /// A locator ending in `.` names no file, even where the folder holds the name before it.
+    #[test]
+    fn a_locator_ending_in_a_dot_names_no_file() {
+        let dir = std::env::temp_dir().join(format!("sc-locator-dot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("take.wav"), b"").unwrap();
+        let got = locator_name_in(Path::new("/elsewhere/take.wav/."), &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, None);
+    }
+
+    /// On Windows a path with another drive inside it (`D:remote`) is neither rebuilt onto that
+    /// drive nor looked up: as a locator it is refused, and never names the media-folder file.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_with_a_drive_inside_it_is_not_rebuilt_onto_that_drive() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let inner = Path::new(r"C:\sc-missing-folder\D:remote\take.wav");
+        assert!(has_inner_prefix(inner) && !has_inner_prefix(Path::new(r"C:\sc-missing-folder\remote\take.wav")));
+        assert_eq!(lenient_canonical(inner), inner);
+        let found = Path::new(r"D:\remote\take.wav");
+        assert!(!locator_names(Path::new("/C:/sc-missing-folder/D:remote/take.wav"), found, found));
+        let got = LocalMedia { media_dir: None }.resolve(Path::new("/C:/sc-missing-folder/D:remote/take.wav"));
+        assert!(matches!(got, Err(MediaError::Invalid(_))), "{got:?}");
     }
 
     /// On Windows a locator whose name holds a colon is missing media, even when the media folder
@@ -1546,9 +1586,14 @@ mod locator_tests {
 
 /// `realpath` without requiring the path to exist: the longest existing prefix is canonical
 /// (symlinks resolved) and the remaining components are appended after lexical `.`/`..` handling.
+/// A path with another drive inside it ([`has_inner_prefix`]) is given back as it is, with nothing
+/// looked up: rebuilt, it would name that drive.
 #[cfg(not(target_arch = "wasm32"))]
 fn lenient_canonical(path: &Path) -> PathBuf {
     use std::path::Component;
+    if has_inner_prefix(path) {
+        return path.to_path_buf();
+    }
     let mut lexical = PathBuf::new();
     for c in path.components() {
         match c {

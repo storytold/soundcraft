@@ -47,7 +47,9 @@ pub(super) fn hint(engine: &Engine, media: &Media, media_dir: &Path) -> Result<S
         named.to_owned()
     } else {
         let dir = std::path::absolute(media_dir).map_err(|e| bad(e.to_string()))?;
-        match crate::io::locator_name_in(named, &dir) {
+        // A name no file here can have (`A:take.mxf` on Windows, which joined on would name
+        // another drive) is looked for under the recording's own name instead.
+        match crate::io::locator_name_in(named, &dir).filter(|name| !crate::file_access::names_no_file(name)) {
             Some(name) => dir.join(name),
             None => dir.join(format!("{}.mxf", crate::io::sanitize_name(&media.name))),
         }
@@ -95,5 +97,31 @@ fn find(finder: &mut Finder, src: &Source, rate: u32) -> Result<(PathBuf, [u8; 3
             let (loaded, path) = found.map_err(|err| bad(format!("{why}; {err}")))?;
             Ok((path, loaded.digest, loaded.audio))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    /// On Windows an MXF locator whose name holds a colon (`A:take.mxf`) is looked for under the
+    /// recording's own name in the media folder, not joined on as a path on drive `A:`.
+    #[cfg(windows)]
+    #[test]
+    fn an_mxf_name_with_a_colon_stays_in_the_media_folder() {
+        use super::*;
+        let dir = std::env::temp_dir().join(format!("sc-mxf-colon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let identity = MediaIdentity::Mxf { file_package_umid: [1; 32], aaf_source_slot: None, mxf_track_id: None, material_package_umid: None };
+        let media = Media {
+            file_reference: Some(identity),
+            key: "k".into(),
+            name: "Dialogue".into(),
+            path: "/Audio/A:take.mxf".into(),
+            channels: 1,
+            frames: 0,
+            sample_rate: 48_000,
+        };
+        let got = hint(&Engine::default(), &media, &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.unwrap(), std::path::absolute(&dir).unwrap().join("Dialogue.mxf").to_str().unwrap());
     }
 }
