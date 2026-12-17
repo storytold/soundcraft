@@ -57,6 +57,24 @@ pub enum Shape {
 }
 
 impl Shape {
+    fn write_intervals(&self, out: &mut Vec<(usize, usize)>) {
+        match self {
+            Self::Union(parts) => {
+                for part in parts {
+                    part.write_intervals(out);
+                }
+            }
+            Self::Band(..) => out.push((0, usize::MAX)),
+            Self::Brush { points, .. } | Self::Lasso(points) => {
+                let radius = if let Self::Brush { samples, .. } = self { *samples } else { 0 };
+                if !points.is_empty() {
+                    let (lo, hi) = points.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.0)));
+                    out.push((lo.saturating_sub(radius), hi.saturating_add(radius)));
+                }
+            }
+        }
+    }
+
     // When a narrow gesture falls between analysis centers, take its own
     // midpoint in both overlapping windows. Treat each stored polygon independently.
     fn window_spans(&self, at: usize) -> Vec<(f32, f32)> {
@@ -266,18 +284,20 @@ pub fn process_padded(
         return Err("Draw a wider spectral selection");
     }
     let n = range.len();
-    let bounds = if let Shape::Brush { points, samples, .. } = shape {
-        let (lo, hi) = points.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.0)));
-        Some(lo.saturating_sub(*samples)..=hi.saturating_add(*samples))
-    } else {
-        None
-    };
+    let mut spans = Vec::new();
+    shape.write_intervals(&mut spans);
     let start = range.start;
-    for (i, (sample, d)) in input[range].iter_mut().zip(diff).enumerate() {
-        if bounds.as_ref().is_some_and(|b| !b.contains(&(start + i).saturating_sub(pad))) {
-            continue;
-        }
-        *sample += d * ((i + 1).min(n - i) as f32 / ramp as f32).min(1.0);
+    for (i, (sample, delta)) in input[range].iter_mut().zip(diff).enumerate() {
+        let at = (start + i).saturating_sub(pad);
+        let envelope = spans
+            .iter()
+            .filter(|&&(lo, hi)| lo <= at && at <= hi)
+            .map(|&(lo, hi)| {
+                let width = ramp.min((hi - lo) / 2).max(1);
+                (at - lo).min(hi - at).saturating_add(1).min(width) as f32 / width as f32
+            })
+            .fold(0.0_f32, f32::max);
+        *sample += delta * envelope.min((i + 1).min(n - i) as f32 / ramp as f32);
     }
     Ok(())
 }
@@ -319,6 +339,10 @@ mod tests {
         assert!(x[at] < 0.15);
         assert_eq!(x[at - 13], 0.2);
         assert_eq!(x[at + 13], 0.2);
+        assert!(x[at - 12] > 0.17);
+        let mut y = vec![0.2; SIZE * 6];
+        process(&mut y, SIZE..SIZE * 4, 48000, &Shape::Union(vec![shape]), Change::Gain(0.)).unwrap();
+        assert_eq!(x, y);
     }
     #[test]
     fn brush_rebuilds_a_missing_partial_and_removes_a_burst() {
