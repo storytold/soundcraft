@@ -251,11 +251,13 @@ impl ClipGeom<'_> {
     /// clipped to it, in that span's ink. The points are moved into the last shape drawn, so a
     /// clip drawn in one span clones none of them.
     fn mark_line(&self, painter: &egui::Painter, pts: Vec<Pos2>, width: f32, alpha: u8) {
-        let spans: Vec<(f32, f32, bool)> = self.spans().into_iter().filter(|(from, to, _)| to > from).collect();
+        let spans = self.spans();
+        let shown = |(from, to, _): &(f32, f32, bool)| to > from;
+        let last = spans.iter().rposition(shown);
         let mut pts = Some(pts);
-        for (i, &(from, to, selected)) in spans.iter().enumerate() {
+        for (i, &(from, to, selected)) in spans.iter().enumerate().filter(|(_, span)| shown(span)) {
             let p = painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_x_y_ranges(from..=to, self.r.y_range())));
-            let Some(line) = (if i + 1 == spans.len() { pts.take() } else { pts.clone() }) else { return };
+            let Some(line) = (if Some(i) == last { pts.take() } else { pts.clone() }) else { return };
             mark_line(&p, line, width, selected, alpha);
         }
     }
@@ -558,10 +560,16 @@ fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
         if !dim && s.edit.tool == Tool::Smart && AutoParam::parse(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
-            // Filled and ringed like the part of the clip it sits in.
+            // Filled and ringed like the part of the clip it sits in. Hovered or dragged, a white
+            // ring brightens; the dark ring on a selected body grows and thickens instead.
             let covered = in_covered(midpoint.x);
-            let col = if covered { MARK_CORE } else { mark_ink(if active || hovered { 230 } else { 200 }) };
-            vis_painter.circle(midpoint, 3.5, if covered { covered_body } else { body }, Stroke::new(1.0, col));
+            let lit = active || hovered;
+            let (radius, ring) = match (covered, lit) {
+                (true, true) => (4.5, Stroke::new(2.0, MARK_CORE)),
+                (true, false) => (3.5, Stroke::new(1.0, MARK_CORE)),
+                (false, _) => (3.5, Stroke::new(1.0, mark_ink(if lit { 230 } else { 200 }))),
+            };
+            vis_painter.circle(midpoint, radius, if covered { covered_body } else { body }, ring);
         }
     }
     // The fade-out of the clip this one crossfades with, drawn over the overlap.
@@ -586,18 +594,24 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         ));
         painter.line_segment([pos2(x, r.min.y), pos2(x, r.max.y)], Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 90)));
     }
+    // The gain pill drawn at the clip's bottom-left (see `draw_gain_line`), which the other marks
+    // there keep clear of.
+    let gain = if dim { None } else { gain_pill(painter, s, tl, lane, clip).map(|(_, _, pill)| pill) };
     let time_text = clip_time_text(s, clip);
     if let Some(tt) = time_text
         && r.height() > 30.0
     {
         // Past the gain pill when it shows, which sits at the same corner.
-        let pill = if dim { None } else { gain_pill(painter, s, tl, lane, clip).map(|(_, _, pill)| pill) };
-        let x = pill.map_or(r.min.x.max(lane.min.x) + 4.0, |p| p.max.x + 4.0);
+        let x = gain.map_or(r.min.x.max(lane.min.x) + 4.0, |p| p.max.x + 4.0);
         painter.with_clip_rect(r.intersect(lane)).text(pos2(x, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(9.0), ov);
     }
     if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
-        let p = painter.with_clip_rect(painter.clip_rect().intersect(r));
-        text_pill(&p, pos2(r.max.x - 4.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX".to_owned(), bold(9.0), FX_MARK);
+        // Left out where it would cover the gain pill at the same height, on a narrow clip.
+        let fx_left = r.max.x - 4.0 - (painter.layout_no_wrap("FX".to_owned(), bold(9.0), FX_MARK).size().x + 2.0 * PILL_PAD);
+        if gain.is_none_or(|g| g.max.x + PILL_INSET <= fx_left) {
+            let p = painter.with_clip_rect(painter.clip_rect().intersect(r));
+            text_pill(&p, pos2(r.max.x - 4.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX".to_owned(), bold(9.0), FX_MARK);
+        }
     }
     if s.edit.flag("view.clip.overlap_shadows") && on_top != Some(clip.id) {
         // Shade where a later clip covers this one (crossfades and layered edits). Only clips that

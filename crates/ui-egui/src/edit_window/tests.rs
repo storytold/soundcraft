@@ -3041,6 +3041,40 @@ fn the_gain_line_reads_on_every_selected_body() {
     }
 }
 
+/// A selected clip's gain line is painted as a light halo stroke under a dark core stroke, so it
+/// reads on the bright body and across the dark waveform (see the contrast test above).
+#[test]
+fn a_selected_clips_gain_line_is_drawn_with_a_halo_under_its_core() {
+    let mut h = smart_demo();
+    let (clip, lane) = clip_on_screen(&h, |a, b| b - a > 100.0);
+    {
+        let s = h.state_mut().engine.session_mut();
+        s.edit.set_flag("view.clip.gain_line", true);
+        s.find_clip_mut(clip.id).unwrap().gain_env = vec![(clip.length / 2, -6.0)];
+    }
+    h.state_mut().engine.execute("edit.select", &json!({"clips": [clip.id.0]})).unwrap();
+    h.run_steps(2);
+    let strokes: Vec<(usize, f32, Color32)> = h
+        .output()
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::Path(p) if p.points.iter().any(|q| lane.contains(*q)) => match p.stroke.color {
+                egui::epaint::ColorMode::Solid(col) if col == super::clips::MARK_HALO || col == super::clips::MARK_CORE => {
+                    Some((i, p.stroke.width, col))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let halo = strokes.iter().find(|s| s.2 == super::clips::MARK_HALO).expect("a halo stroke");
+    let core = strokes.iter().find(|s| s.2 == super::clips::MARK_CORE).expect("a core stroke");
+    assert!(halo.1 > core.1, "the halo is wider than the core ({} vs {})", halo.1, core.1);
+    assert!(halo.0 < core.0, "the halo is painted under the core");
+}
+
 /// Where a crossfade's overlap lies on a selected clip, the neighbour's waveform is drawn over the
 /// selected body: on every selected body, solid or see-through over its lane, it keeps 3:1 and
 /// stays fainter than the clip's own waveform.
