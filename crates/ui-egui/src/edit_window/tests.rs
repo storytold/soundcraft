@@ -5233,3 +5233,24 @@ fn middle_pan_stops_at_release_before_later_motion() {
     assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll + soundcraft_time::to_samples(10.0 * spp));
     assert!(h.state().edit_layout.middle_pan.is_none());
 }
+
+#[test]
+fn middle_pan_focus_round_trip_cancels_before_later_motion() {
+    let mut h = harness(20);
+    let p = timeline(&h).center();
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(p),
+        egui::Event::PointerButton { pos: p, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    h.input_mut().events.extend([
+        egui::Event::WindowFocused(false),
+        egui::Event::WindowFocused(true),
+        egui::Event::PointerMoved(p - vec2(100.0, 0.0)),
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
+}

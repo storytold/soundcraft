@@ -33,7 +33,10 @@ fn middle_pan(app: &mut SoundApp, ui: &Ui, tl: Rect) {
             .filter(|event| {
                 matches!(
                     event,
-                    egui::Event::PointerMoved(_) | egui::Event::PointerButton { button: egui::PointerButton::Middle, .. } | egui::Event::PointerGone
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { button: egui::PointerButton::Middle, .. }
+                        | egui::Event::PointerGone
+                        | egui::Event::WindowFocused(_)
                 )
             })
             .cloned()
@@ -45,11 +48,19 @@ fn middle_pan(app: &mut SoundApp, ui: &Ui, tl: Rect) {
         app.edit_layout.middle_pan = None;
         return;
     }
+    let mut window_focused = focused;
     for event in events {
         match event {
+            egui::Event::WindowFocused(value) => {
+                window_focused = value;
+                if !value {
+                    app.edit_layout.middle_pan = None;
+                }
+            }
             egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed: true, .. } => {
                 // Check the press itself, even if motion is queued in this frame.
-                let start = app.gesture.is_none()
+                let start = window_focused
+                    && app.gesture.is_none()
                     && !primary
                     && tl.contains(pos)
                     && ui.clip_rect().contains(pos)
