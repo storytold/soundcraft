@@ -93,7 +93,8 @@ pub fn tool_definitions() -> Vec<Value> {
                 },
             }),
             &[],
-            Effect::Replaces,
+            // A saved template is a session file read from disk, as `open_session` reads one.
+            Effect::Files,
         ),
         tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Files),
         tool(
@@ -353,7 +354,7 @@ mod tests {
         assert_eq!(tools.len(), tool_definitions().len());
         let lookers = ["list_commands", "inspect_session", "parity", AGENT_FOLDERS_TOOL, "ui_inspect"];
         let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke", "ui_set"];
-        let file_readers = ["open_session", "import_audio"];
+        let file_readers = ["new_session", "open_session", "import_audio"];
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name} has no title");

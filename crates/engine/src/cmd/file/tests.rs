@@ -631,7 +631,8 @@ fn a_template_that_cannot_be_used_is_refused_and_the_open_session_stays() {
 #[test]
 fn a_template_carries_no_midi_performances_or_selected_clips() {
     let dir = template_dir("midi");
-    // A session holding what is kept for its clips: an original MIDI performance and a selection.
+    // A session holding what is kept for its clips and files: an original MIDI performance, a selection, and a
+    // Sampler playing one of its sources.
     let mut e = crate::demo::demo_engine();
     let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id;
     let source = e.session().sources[0].id;
@@ -640,8 +641,16 @@ fn a_template_carries_no_midi_performances_or_selected_clips() {
         s.midi_originals.insert(clip.0, soundcraft_midi::Sequence::default());
         s.edit.selected_clips = vec![clip];
         s.edit.selected_sources = vec![source];
+        let mut sampler = soundcraft_model::Insert::new("sampler");
+        sampler.sample = Some(source);
+        s.tracks[0].instrument = Some(sampler);
     }
-    let empty = |s: &Session| s.midi_originals.is_empty() && s.edit.selected_clips.is_empty() && s.edit.selected_sources.is_empty();
+    let empty = |s: &Session| {
+        s.midi_originals.is_empty()
+            && s.edit.selected_clips.is_empty()
+            && s.edit.selected_sources.is_empty()
+            && s.tracks.iter().all(|t| t.instrument.as_ref().is_none_or(|i| i.sample.is_none()))
+    };
     // Save As Template leaves them out of the file.
     let template = dir.join("T.scraft");
     e.execute("session.save_template", &json!({"path": template.to_string_lossy()})).unwrap();
@@ -653,5 +662,6 @@ fn a_template_carries_no_midi_performances_or_selected_clips() {
     let mut opened = Engine::default();
     opened.execute("session.new", &json!({"template": full.to_string_lossy()})).unwrap();
     assert!(empty(opened.session()), "the new session kept them");
+    assert!(opened.session().tracks[0].instrument.is_some(), "the Sampler itself is part of the template");
     let _ = std::fs::remove_dir_all(&dir);
 }

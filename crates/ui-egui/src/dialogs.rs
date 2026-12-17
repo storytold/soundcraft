@@ -98,7 +98,8 @@ pub struct Dialogs {
     shown: bool,
     /// The setup form open on the app's dialog host, while `open` is one.
     hosted: Option<setup_forms::Hosted>,
-    /// A setup form whose held Create its command turned down, kept held until the host has drawn it once more.
+    /// A setup form whose held Create its command turned down, kept held until the host has drawn it once more with
+    /// Enter up.
     turned_down: Option<craft_ui::dialog::DialogId>,
 }
 

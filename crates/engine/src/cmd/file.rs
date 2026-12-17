@@ -297,11 +297,16 @@ fn requested_rate(p: &Value) -> Result<Option<SampleRate>> {
 }
 
 /// What a template keeps of `s`: its tracks, routing and settings, without clips or media, or
-/// anything kept for a clip or file (MIDI performances, Auto Rename schemes, the selection of them).
+/// anything kept for a clip or file (MIDI performances, Auto Rename schemes, the selection of them,
+/// the sample a Sampler plays).
 fn strip_to_template(s: &mut Session) {
     for t in &mut s.tracks {
         for pl in &mut t.playlists {
             pl.clips.clear()
+        }
+        // The sample names a source, and the sources go.
+        if let Some(ins) = t.instrument.as_mut() {
+            ins.sample = None;
         }
     }
     s.sources.clear();

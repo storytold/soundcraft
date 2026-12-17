@@ -30,7 +30,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-13 | Sidechain inputs, ARA, out-of-process plugin sandboxing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 30–50 |
 | G-14 | Windows/Linux/Web exercised only lightly at runtime; no PR CI running the tests | Platforms / Stability | this file | 20–40 |
 | G-15 | Elastic Audio depth: one algorithm, no Elastic Pitch | Features | [target-app-parity.md](target-app-parity.md) | 30–45 |
-| G-16 | Session templates, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
+| G-16 | Template browser, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
 | G-17 | Video: HEVC/DNx decode, video export, external timecode | Features / Formats | [file-format-parity.md](file-format-parity.md) | 30–50 |
 | G-18 | Speech-to-text transcription | AI | this file | 30–50 |
 | G-19 | UI feel: shared craft-libs UI layer, generic plugin windows, shortcut collisions, pro-grade meters and scaling | UI/UX | [ui-parity.md](ui-parity.md) | 60–100 |
@@ -241,10 +241,10 @@ varispeed, high-quality offline) plus Elastic Pitch and warp-marker editing dept
 
 ### G-16. Session management
 
-Session templates, track-preset recall UI and browser, workspace/sound browser with previews,
-batch rename (new in 2026.4), disk-usage and relink depth remain. Track-preset saves capture the
-current hosted-plugin state before writing (#661); recall UI, partial recall and preset browsing remain
-tracked in #639. ≈ 25–40 h.
+A session template browser (Save As Template and New from a saved template are in), track-preset
+recall UI and browser, workspace/sound browser with previews, batch rename (new in 2026.4),
+disk-usage and relink depth remain. Track-preset saves capture the current hosted-plugin state before
+writing (#661); recall UI, partial recall and preset browsing remain tracked in #639. ≈ 25–40 h.
 
 ### G-17. Video and post
 

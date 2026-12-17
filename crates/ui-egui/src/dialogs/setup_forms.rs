@@ -262,20 +262,24 @@ pub(super) fn show(app: &mut SoundApp, ctx: &egui::Context, d: &mut Dialog, titl
     Outcome::Open
 }
 
-/// Applies the answer the host has for the open setup form: right after the host ran, so OK's command runs in the pass
-/// that pressed it (a control client that sent Enter reads the applied values in its next query), and again before the
-/// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
-/// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
 /// Makes Create available again on a form whose command turned it down in an earlier pass, once the host has drawn it
-/// held. Runs right after the host.
-pub(crate) fn release_turned_down(app: &mut SoundApp) {
-    if let Some(id) = app.dialogs.turned_down.take()
-        && let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id)
-    {
+/// held and Enter is up. Runs right after the host. While Enter stays down, Create stays held: egui sends the
+/// auto-repeats of a held Enter as presses, and the form takes one as its OK wherever the focus is (Create, or a text
+/// field), so only a fresh Enter, a click or a client's press can try again.
+pub(crate) fn release_turned_down(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(id) = app.dialogs.turned_down.take() else { return };
+    let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) else { return };
+    if ctx.input(|i| i.key_down(egui::Key::Enter)) {
+        app.dialogs.turned_down = Some(id);
+    } else {
         form.withdraw_ok();
     }
 }
 
+/// Applies the answer the host has for the open setup form: right after the host ran, so OK's command runs in the pass
+/// that pressed it (a control client that sent Enter reads the applied values in its next query), and again before the
+/// dialogs are drawn, so an answer a host client gave between passes (`cancel_by_id`) closes the form rather than
+/// letting it reopen. A New Session that would drop unsaved changes asks to save them first, as before.
 pub(crate) fn finish(app: &mut SoundApp) {
     let Some(Hosted(id, key)) = app.dialogs.hosted else { return };
     if held_create(app, id) {
@@ -332,20 +336,21 @@ fn held_create(app: &mut SoundApp, id: DialogId) -> bool {
     match super::run_then(app, &cmd, params) {
         Ok(_) => close(app),
         Err(e) => {
+            // In the interface language, as `run` put it on the status line.
+            let said = crate::localization::error_text(&e);
             if let Some(form) = app.framework_dialogs.get_mut_by_id::<HostedParamDialog>(id) {
                 let template = match &d {
                     Dialog::NewSession { template, .. } => template.clone(),
                     _ => String::new(),
                 };
-                form.set_field(ERROR, FieldValue::Text(e.clone()));
+                form.set_field(ERROR, FieldValue::Text(said.clone()));
                 form.set_field(ERROR_FOR, FieldValue::Text(template));
             }
-            // Create stays held, and so unavailable, until the host has drawn the form again (`release_turned_down`): enabled
-            // again in the pass that pressed it, it would keep the focus, and the auto-repeats of the Enter that pressed
-            // it would press it again.
+            // Create stays held, and so unavailable, until the host has drawn the form again with Enter up
+            // (`release_turned_down`): the auto-repeats of the Enter that pressed it would otherwise press it again.
             app.dialogs.turned_down = Some(id);
             app.dialogs.open = Some(d);
-            app.ui.status = e;
+            app.ui.status = said;
         }
     }
     true
