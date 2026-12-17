@@ -53,6 +53,12 @@ impl Editor {
                 .map_err(|e| e.to_string())
                 .and_then(|(mut s, r)| {
                     rack::live(&mut s, &slots).map_err(|e| e.to_string())?;
+                    if let Some(side @ ("left" | "right")) = self.params("tune")["channel"].as_str() {
+                        if side == "right" && self.audio.len() < 2 {
+                            return Err(text("Unavailable channel").to_string());
+                        }
+                        s.edit.values.insert("wave_monitor_channel".into(), if side == "left" { 0. } else { 1. });
+                    }
                     app.monitor_wave(s.clone(), r)?;
                     app.live_rack = Some((self.params("tune"), s));
                     self.studio.lab.live_note = Some((i, shift));
