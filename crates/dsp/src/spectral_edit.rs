@@ -260,8 +260,8 @@ pub fn process_padded(
         if left >= right {
             continue;
         }
-        let mut owners = vec![Vec::<usize>::new(); HOP + 1];
-        let mut weights = [0.0_f32; HOP + 1];
+        let mut owners = vec![Vec::<(usize, u32)>::new(); HOP + 1];
+
         for (index, &(part, start, end)) in spans.iter().enumerate() {
             let first = left.saturating_sub(pad).max(start);
             let last = (right - 1).saturating_sub(pad).min(end);
@@ -274,13 +274,16 @@ pub fn process_padded(
             for (lo, hi) in part.window_spans(at) {
                 let low = (lo / bin).floor() as usize;
                 let high = ((hi / bin).ceil() as usize).min(HOP);
-                for k in low..=high {
+                for (k, owners_at_bin) in owners.iter_mut().enumerate().take(high + 1).skip(low) {
                     let f = k as f32 * bin;
                     let weight = 1.0 - (lo - f).max(f - hi).max(0.0) / bin;
                     if weight > 0. {
-                        weights[k] = weights[k].max(weight);
-                        if owners[k].last() != Some(&index) {
-                            owners[k].push(index);
+                        if let Some((owner, bits)) = owners_at_bin.last_mut()
+                            && *owner == index
+                        {
+                            *bits = f32::from_bits(*bits).max(weight).to_bits();
+                        } else {
+                            owners_at_bin.push((index, weight.to_bits()));
                         }
                     }
                 }
@@ -288,7 +291,7 @@ pub fn process_padded(
         }
         // Reconstruct disjoint bin groups once. Only shapes selecting those
         // bins contribute to their common envelope, including in overlaps.
-        let mut groups = std::collections::BTreeMap::<Vec<usize>, Vec<usize>>::new();
+        let mut groups = std::collections::BTreeMap::<Vec<(usize, u32)>, Vec<usize>>::new();
         for (k, ids) in owners.into_iter().enumerate() {
             if !ids.is_empty() {
                 groups.entry(ids).or_default().push(k);
@@ -300,8 +303,8 @@ pub fn process_padded(
             for k in bins {
                 let b = analysis.bins[k];
                 work[k] = match change {
-                    Change::Gain(g) => b * ((g - 1.) * weights[k]),
-                    Change::Repair(strength) => (replacement(&refs, k, center, b) - b) * (weights[k] * strength),
+                    Change::Gain(g) => b * (g - 1.),
+                    Change::Repair(strength) => (replacement(&refs, k, center, b) - b) * strength,
                 };
                 if k != 0 && k != HOP {
                     work[SIZE - k] = work[k].conj();
@@ -311,17 +314,18 @@ pub fn process_padded(
             for pos in left..right {
                 let at = pos.saturating_sub(pad);
                 let mut envelope = 0.0_f32;
-                for &index in &ids {
+                let outer = (pos - range.start + 1).min(range.end - pos) as f32 / ramp as f32;
+                for &(index, bits) in &ids {
                     let (_, lo, hi) = spans[index];
                     if !(lo..=hi).contains(&at) {
                         continue;
                     }
                     let width = ramp.min((hi - lo) / 2).max(1);
                     let edge = (at - lo).min(hi - at).saturating_add(1).min(width);
-                    envelope = envelope.max(edge as f32 / width as f32);
+                    envelope = envelope.max(f32::from_bits(bits) * (edge as f32 / width as f32).min(outer));
                 }
-                let outer = (pos - range.start + 1).min(range.end - pos) as f32 / ramp as f32;
-                diff[pos - range.start] += work[pos + HOP - center].re / SIZE as f32 * envelope.min(outer);
+
+                diff[pos - range.start] += work[pos + HOP - center].re / SIZE as f32 * envelope;
             }
         }
     }
@@ -362,6 +366,18 @@ mod tests {
         assert_eq!(c.spans(5), vec![(0.0, 4.0), (16.0, 25.0)]);
     }
 
+    #[test]
+    fn waveform_shared_edge_keeps_the_surviving_bin_weight() {
+        let low = Shape::Lasso(vec![(3000, 0.), (4500, 0.), (4500, 120.), (3000, 120.)]);
+        let high = || Shape::Lasso(vec![(4000, 125.), (6000, 125.), (6000, 4000.), (4000, 4000.)]);
+        let mut a: Vec<f32> = (0..8192).map(|i| (std::f32::consts::TAU * 5. * i as f32 / SIZE as f32).sin()).collect();
+        let mut b = a.clone();
+        process(&mut a, 2048..6144, 48000, &Shape::Union(vec![low, high()]), Change::Gain(0.)).unwrap();
+        process(&mut b, 2048..6144, 48000, &high(), Change::Gain(0.)).unwrap();
+        for i in 4501..5100 {
+            assert!((a[i] - b[i]).abs() < 0.00001)
+        }
+    }
     #[test]
     fn waveform_overlap_keeps_each_taper_and_covers_wide_shapes() {
         let low = || Shape::Lasso(vec![(3000, 0.), (5100, 0.), (5100, 120.), (3000, 120.)]);
