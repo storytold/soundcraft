@@ -156,4 +156,11 @@ fn a_written_fret_keeps_the_piano_rolls_selection_on_the_same_note() {
     h.run_steps(3);
     assert_eq!(pitches(&h, clip).len(), 3, "nothing was written");
     assert_eq!(h.state().midi.selected, selected);
+    // A write from the control channel, which runs the command without the panel, carries the
+    // selection over too.
+    h.state_mut().run("midi.fret_write", json!({"clip": clip, "string": 6, "fret": 0, "start_ticks": 0})).unwrap();
+    let selected = h.state().midi.selected.clone();
+    assert_eq!(pitches(&h, clip).len(), 4);
+    assert_eq!(selected.len(), 1, "the selection survives a control write: {selected:?}");
+    assert_eq!(pitches(&h, clip)[selected[0]], later, "and still names the note that was selected");
 }

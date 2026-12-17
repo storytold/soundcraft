@@ -179,11 +179,12 @@ pub fn scientific_note_name(pitch: u8) -> String {
     format!("{class}{}", i32::from(pitch / 12) - 1)
 }
 
-/// The grid step in ticks, from the session's grid value (a sixteenth for a non-musical grid).
-fn grid_ticks(s: &Session) -> i64 {
+/// The grid step in ticks at session tick `at`, from the session's grid value (a sixteenth for a
+/// non-musical grid). A bar grid follows the meter there, so a bar in 3/4 is three quarter notes.
+fn grid_ticks(s: &Session, at: i64) -> i64 {
     match s.edit.grid {
         soundcraft_time::GridValue::Note { value, dotted, triplet } => {
-            let mut g = value.ticks();
+            let mut g = if value == soundcraft_time::NoteValue::Bar { s.tempo.meter_at_tick(at).ticks_per_bar() } else { value.ticks() };
             if dotted {
                 g = g * 3 / 2;
             }
@@ -214,7 +215,6 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let (sr, clip_start, clip_end) = (s.sample_rate, clip.start, clip.end());
     let base = s.tempo.samples_to_ticks(clip_start, sr);
     let len_ticks = s.tempo.samples_to_ticks(clip_end, sr) - base;
-    let length = i64_or(p, "length_ticks", grid_ticks(s)).max(1);
     let at_insertion = p.get("start_ticks").is_none();
     let start = if at_insertion {
         // Check the sample position first: rounding to ticks can pull a point just outside an
@@ -228,6 +228,7 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         i64_or(p, "start_ticks", 0).max(0)
     };
+    let length = i64_or(p, "length_ticks", grid_ticks(s, base.saturating_add(start))).max(1);
     let velocity = i64_or(p, "velocity", 100);
     let added = note_add(e, &json!({"clip": id.0, "pitch": pitch, "start_ticks": start, "length_ticks": length, "velocity": velocity}))?;
     let mut reply = json!({"index": added["index"], "notes": added["notes"], "pitch": pitch, "name": scientific_note_name(pitch), "start_ticks": start, "length_ticks": length});
@@ -420,6 +421,18 @@ mod tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert!(e.session().edit.selection.start < before.start);
         assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_bar_grid_writes_a_bar_of_the_meter() {
+        let mut e = Engine::default();
+        e.session_mut().tempo = soundcraft_time::TempoMap::new(120.0, 3, 4).unwrap();
+        e.session_mut().edit.grid = soundcraft_time::GridValue::Note { value: soundcraft_time::NoteValue::Bar, dotted: false, triplet: false };
+        let clip = guitar_clip(&mut e);
+        let end = e.session().find_clip(ClipId(clip)).map(|(_, c)| c.end()).unwrap();
+        let wrote = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0})).unwrap();
+        assert!(wrote["length_ticks"].as_i64() < Some(soundcraft_time::NoteValue::Whole.ticks()), "a 3/4 bar is shorter than a whole note: {wrote}");
+        assert_eq!(wrote["next"].as_i64(), Some(end), "the insertion point moves on to the next bar line");
     }
 
     #[test]
