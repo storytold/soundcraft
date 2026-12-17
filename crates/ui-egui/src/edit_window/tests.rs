@@ -2926,6 +2926,7 @@ fn a_selection_scrolled_almost_out_keeps_its_edge_at_its_end() {
             let outer: Vec<f32> = edge_lines(&h).iter().filter(|p| in_lane(p)).map(|p| p.x).collect();
             let inner: Vec<f32> = edge_lines_in(&h, Tokens::current().selection_edge_inner).iter().filter(|p| in_lane(p)).map(|p| p.x).collect();
             let place = if left_open { "start scrolled out" } else { "end scrolled out" };
+            assert!(!inner.is_empty(), "{place}, {shown} pt: the inner line is drawn");
             assert!(outer.iter().any(|x| (x - at).abs() <= 1.0), "{place}, {shown} pt: the edge stands at the selection's end {at}: {outer:?}");
             let outermost = |o: &f32| inner.iter().all(|i| if left_open { o > i } else { o < i });
             assert!(outer.iter().any(outermost), "{place}, {shown} pt: the outer tone is outside the inner line ({outer:?}, {inner:?})");
@@ -3017,8 +3018,9 @@ fn clip_name_pills_read_on_every_clip_body() {
     }
 }
 
-/// The gain line is drawn straight on the clip body: over every selected body, solid or
-/// see-through over its lane, its ink keeps 3:1.
+/// The gain line and the fade curves are drawn straight on the clip body: over every selected
+/// body, solid or see-through over its lane, their dark core keeps 3:1, and where they cross the
+/// selected clip's near-black waveform, their light halo keeps 3:1 against it.
 #[test]
 fn the_gain_line_reads_on_every_selected_body() {
     let steps = [0u8, 85, 170, 255];
@@ -3029,10 +3031,13 @@ fn the_gain_line_reads_on_every_selected_body() {
             crate::theme::composite(crate::theme::selected_body_over(rgb, lane, super::clips::CLIP_TRANSPARENCY), lane)
         });
         for body in std::iter::once(solid).chain(see_through) {
-            let ink = crate::theme::composite(super::clips::mark_ink(true, super::clips::GAIN_LINE_ALPHA), body);
+            let ink = crate::theme::composite(super::clips::MARK_CORE, body);
             let ratio = contrast(ink, body);
             assert!(ratio >= 3.0, "the gain line over {body:?} is only {ratio:.2}:1");
         }
+        let wave = clip_colors(rgb, true).2;
+        let ratio = contrast(crate::theme::composite(super::clips::MARK_HALO, wave), wave);
+        assert!(ratio >= 3.0, "the gain line's halo over the waveform {wave:?} is only {ratio:.2}:1");
     }
 }
 
@@ -3320,7 +3325,7 @@ fn a_trim_drag_draws_no_gain_line_past_the_previewed_edge() {
     assert!(preview.end() < old_a.start + 80_000, "the breakpoint is past the previewed end");
     let end = clip_x(&h, preview.end());
     // The gain line's ink on an unselected and on a selected body.
-    let inks = [false, true].map(|selected| super::clips::mark_ink(selected, super::clips::GAIN_LINE_ALPHA));
+    let inks = [super::clips::mark_ink(super::clips::GAIN_LINE_ALPHA), super::clips::MARK_CORE, super::clips::MARK_HALO];
     let gain = |c: Color32| inks.contains(&c);
     let r = row(&h, 0);
     let mut drawn = 0;
