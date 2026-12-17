@@ -413,7 +413,7 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
     let response =
-        if catalog::is_placeholder(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
+        if not_available_yet(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
     if response.clicked()
         && let Some(id) = id
     {
@@ -429,7 +429,7 @@ pub fn command_for_path(path: &str, extra: &[(&str, &str)]) -> Option<String> {
 
 /// Enabled and checked state shared by all menu presentations.
 pub fn item_state(app: &SoundApp, path: &str, id: Option<&str>) -> (bool, bool) {
-    let enabled = if app.ui.show_preferences || catalog::is_placeholder(path) || unavailable_solo_mode(path) {
+    let enabled = if app.ui.show_preferences || not_available_yet(path) {
         false
     } else {
         match id {
@@ -527,12 +527,17 @@ fn mix_section_id(label: &str) -> &'static str {
     }
 }
 
-/// Parameters implied by the menu item a command was reached through.
 /// Solo Mode leaves for modes the mixer doesn't have (`options.solo_mode` refuses them): never enabled.
 fn unavailable_solo_mode(path: &str) -> bool {
     path.strip_prefix("Options > Solo Mode > ").is_some_and(|leaf| ["AFL", "PFL", "Momentary"].iter().any(|m| leaf.starts_with(m)))
 }
 
+/// Disabled leaves that say "Not available yet." on hover: placeholders and the missing solo modes.
+fn not_available_yet(path: &str) -> bool {
+    catalog::is_placeholder(path) || unavailable_solo_mode(path)
+}
+
+/// Parameters implied by the menu item a command was reached through.
 fn params_for(path: &str, id: &str) -> Value {
     let leaf = path.rsplit(" > ").next().unwrap_or("");
     match id {
@@ -1004,7 +1009,9 @@ mod tests {
             ["Options > Solo Mode > AFL (After Fader Listen)", "Options > Solo Mode > PFL (Pre Fader Listen)", "Options > Solo Mode > Momentary"]
         {
             assert_eq!(state(&app, path), (false, false), "{path}: disabled, never ticked");
+            assert!(not_available_yet(path), "{path}: hovering says it isn't available yet");
         }
+        assert!(!not_available_yet(SIP) && !not_available_yet(XOR) && !not_available_yet(LATCH));
     }
 
     /// Preferences menu entries follow transport safety and the modal window locks every menu.
