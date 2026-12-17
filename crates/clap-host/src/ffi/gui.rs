@@ -366,10 +366,12 @@ impl GuiLink {
                     s.requested(w, h);
                 }
                 if let Some(f) = GuiLink::vt(&g).and_then(|v| v.set_size) {
+                    // A request for this size from inside the call (an echo) is dropped, or each
+                    // idle would apply it and ask again.
                     // SAFETY: live plugin with a created embedded GUI, main thread. The size is
                     // the plugin's own request, which it may already have applied and so decline
                     // here: its answer changes nothing.
-                    unsafe { f(g.plugin, w, h) };
+                    self.host.tell_size(w, h, || unsafe { f(g.plugin, w, h) });
                 }
             }
             if g.window.as_ref().is_some_and(|w| !w.is_visible()) {
