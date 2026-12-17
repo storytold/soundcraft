@@ -56,8 +56,9 @@ fn search_chord(m: Modifiers, mac: bool) -> bool {
 }
 
 /// Commands a host auto-repeat runs again, so holding a zoom key keeps zooming (#1377). Every other
-/// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. Decided by the command a chord
-/// resolves to, not by its keys.
+/// shortcut ignores auto-repeats (#1063): holding Cmd+Z undoes once. For the registry, decided by the
+/// command a chord resolves to, not by its keys. [`zoom_key`] repeats without this list: a held R / T
+/// that anchors on the selection end repeats `view.zoom_by`, which is not listed.
 const REPEATING: [&str; 3] = ["view.zoom_in", "view.zoom_out", "view.waveform_zoom"];
 
 /// Whether a dialog that holds back the shortcuts is open.
@@ -76,7 +77,7 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 }
 
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
-/// (except the [`REPEATING`] zoom commands) while still running a host press alongside a scripted one.
+/// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
@@ -146,7 +147,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             continue;
         }
         let ran = if repeat {
-            repeating_command(key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
+            repeating_command(app, key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else {
             fixed(app, key, mods, mac)
                 || registered(app, key, mods, mac)
@@ -283,12 +284,13 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
     })
 }
 
-/// The command a host auto-repeat of this chord runs, if it is one of [`REPEATING`]. A repeat
+/// The command a host auto-repeat of this chord runs: whatever [`zoom_key`] gives (which may be
+/// `view.zoom_by`, anchored on the selection end), else a registry command that is one of [`REPEATING`]. A repeat
 /// resolves its chord the way a press falls through to these zooms ([`zoom_key`], then the
 /// registry) without the earlier [`fixed`] / [`fixed_more`] arms, so an arm added there for one of
 /// these chords must keep the two paths in agreement.
-fn repeating_command(key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
-    zoom_key(key, mods, mac).or_else(|| command_for(key, mods, mac).map(|id| (id, json!({})))).filter(|(id, _)| REPEATING.contains(id))
+fn repeating_command(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+    zoom_key(app, key, mods, mac).or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
@@ -440,7 +442,7 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
         {
             true
         }
-        _ => match zoom_key(key, m, mac) {
+        _ => match zoom_key(app, key, m, mac) {
             Some((id, params)) => {
                 let _ = app.run(id, params);
                 true
@@ -452,10 +454,17 @@ fn fixed_more(app: &mut SoundApp, key: Key, m: Modifiers, mac: bool) -> bool {
 
 /// The zoom keys [`fixed`] handles, shared with [`repeating_command`]: T / R zoom the timeline in / out
 /// (Commands Focus style) and the registry's "Cmd+Alt+[ / ]", which `parse` can't read, steps the waveform zoom.
-fn zoom_key(key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
+fn zoom_key(app: &SoundApp, key: Key, m: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
     let plain = !m.command && !m.alt && !m.ctrl && !m.shift;
     match key {
-        Key::R | Key::T if plain => Some((if key == Key::T { "view.zoom_in" } else { "view.zoom_out" }, json!({}))),
+        Key::R | Key::T if plain => {
+            let zoom_in = key == Key::T;
+            if let Some(x) = selection_end_zoom_anchor(app, zoom_in) {
+                let factor = if zoom_in { 2.0 } else { 0.5 };
+                return Some(("view.zoom_by", json!({"factor": factor, "x": x})));
+            }
+            Some((if zoom_in { "view.zoom_in" } else { "view.zoom_out" }, json!({})))
+        }
         Key::OpenBracket | Key::CloseBracket if mods_match(Modifiers::COMMAND | Modifiers::ALT, m, mac) => {
             Some(("view.waveform_zoom", json!({"factor": if key == Key::CloseBracket { 2.0 } else { 0.5 }})))
         }
@@ -637,11 +646,39 @@ fn centre_on_selection(app: &mut SoundApp, end: bool) -> bool {
     if sel.start >= sel.end {
         return false;
     }
-    let [x0, _, x1, _] = app.edit_layout.timeline;
-    let half = f64::from((x1 - x0).max(0.0)) / 2.0 * s.edit.zoom.samples_per_px.max(0.01);
+    let half = timeline_half_width(app) * s.edit.zoom.samples_per_px.max(0.01);
     let at = if end { sel.end } else { sel.start };
     let _ = app.run("view.scroll", json!({"to": at.saturating_sub(soundcraft_time::to_samples(half)).max(0)}));
     true
+}
+
+fn timeline_half_width(app: &SoundApp) -> f64 {
+    let [x0, _, x1, _] = app.edit_layout.timeline;
+    f64::from((x1 - x0).max(0.0)) / 2.0
+}
+
+/// The zoom anchor, in points from the timeline's left edge, that holds the selection end in place.
+/// Applies when the end sits at the centre of the view (within a sample) and the start is left of the view.
+fn selection_end_zoom_anchor(app: &SoundApp, zoom_in: bool) -> Option<f64> {
+    let edit = &app.engine.session().edit;
+    let (selection, zoom) = (edit.selection, edit.zoom);
+    let half = timeline_half_width(app);
+    if app.ui.window != MainWindow::Edit || half <= 0.0 || selection.is_empty() || selection.start >= zoom.scroll {
+        return None;
+    }
+    let offset = selection.end - zoom.scroll;
+    let middle = soundcraft_time::to_samples(half * zoom.samples_per_px);
+    // Scroll is stored in whole samples, so allow a sample of rounding after zoom.
+    (offset > 0 && offset.abs_diff(middle) <= 1).then(|| {
+        let x = offset as f64 / zoom.samples_per_px;
+        if zoom_in {
+            x
+        } else {
+            // R doubles the samples per point. Reflect x across the midpoint so the
+            // rounded offset does not double its error on each press.
+            2.0 * half - x
+        }
+    })
 }
 
 /// Whether the MIDI editor's body was drawn on the last frame, and is still in front: docking
