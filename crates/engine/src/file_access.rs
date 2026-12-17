@@ -132,9 +132,11 @@ impl AutomationRoots {
 
     /// Every path on this computer, read and written alike; on Windows a network, device or
     /// non-disk verbatim path, or a link whose text leads to one, is refused before anything looks
-    /// it up (looking it up would contact that host). What a request on the person's own control channel (`--control`)
-    /// runs under: unconfined. It judges how a path is written, not where the file lives: a drive letter mapped to a
-    /// network folder still reaches that folder.
+    /// it up (looking it up would contact that host). What a request on the person's own control
+    /// channel (`--control`) runs under: unconfined. It judges how a path is written, not where the
+    /// file lives: redirection Windows does without it showing in a link's text still reaches
+    /// another computer (a drive letter mapped to a network folder, a mount point or junction whose
+    /// target can't be read, a link inside a folder that can't be looked into).
     pub fn local() -> Arc<Self> {
         Arc::new(Self { read: Vec::new(), write: Vec::new(), no_write: Vec::new(), local: true })
     }

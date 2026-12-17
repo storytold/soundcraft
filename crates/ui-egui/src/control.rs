@@ -505,7 +505,8 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 /// Run one request and send its reply, unless it replies later. An agent's request runs inside its
 /// agent folders, and input it queues keeps them until a UI pass has applied it. A request on the
 /// person's own channel (`--control`) is not confined: it may reach any file the person can, except
-/// a path written as a network or device path ([`AutomationRoots::local`]; a mapped drive is allowed).
+/// a path written as a network or device path ([`AutomationRoots::local`], which lists what that
+/// check can't see, such as a mapped drive).
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
     let agent_roots = req.agent.as_ref().map(|scope| scope.roots.clone());
     let roots = Some(agent_roots.clone().unwrap_or_else(AutomationRoots::local));

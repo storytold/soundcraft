@@ -90,11 +90,15 @@ computer's own disks:
   access, use the agents channel or `soundcraft-cli mcp` with automation roots ([mcp.md](mcp.md)).
 - **A check of how a path is written, not of where it lives.** On Windows, a path written as a path
   on another computer (`\\server\share\...`, `\\?\UNC\...`), a device path, or a path through a
-  link whose text leads to one, is refused before anything opens it (opening a network path
-  connects to that computer). A drive letter mapped to a network folder is still allowed, and so is
-  a file the app reaches through one, so requests can still read and write on another computer that
-  way. On macOS, Linux and FreeBSD paths aren't checked at all: a network mount is an ordinary
-  folder there.
+  link whose own text leads to one, is refused before anything opens it (opening a network path
+  connects to that computer). Redirection that Windows does without it showing in any link's text
+  isn't caught, so requests can still read and write on another computer through:
+  - a drive letter mapped to a network folder, and any file reached through one;
+  - a mount point or junction whose target the app can't read;
+  - a link inside a folder the app can't look into.
+
+  On macOS, Linux and FreeBSD paths aren't checked at all: a network mount is an ordinary folder
+  there.
 
 ## Methods
 
