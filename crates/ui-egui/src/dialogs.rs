@@ -924,7 +924,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     setup_forms::close_stale(app);
 }
 
-/// Runs a dialog's command, or what `SaveChanges` carries on with.
 /// The dialog window's title, in English: the window localises it.
 fn window_title(d: &Dialog) -> String {
     match d {
@@ -957,6 +956,7 @@ fn window_title(d: &Dialog) -> String {
     .to_string()
 }
 
+/// Runs a dialog's command, or what `SaveChanges` carries on with.
 fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
         open_pending_session(app);
