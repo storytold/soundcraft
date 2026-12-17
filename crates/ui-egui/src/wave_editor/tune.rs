@@ -44,7 +44,8 @@ impl Editor {
             (n[3].as_f64().unwrap_or_default() + self.studio.lab.config["tune"]["offsets"][i.to_string()].as_f64().unwrap_or_default()) as f32;
         let slots = json!([{"id":"pitch_shifter","params":{"semitones":shift}}]);
         if ui.button(text("Loop note (live pitch only)")).clicked() {
-            let mut p = self.params("rack");
+            let mut p = self.params("tune");
+            p["channel"] = json!("both");
             let rate = app.engine.session().sample_rate.hz() as f64;
             p["start"] = json!(self.selection.start + (n[0].as_f64().unwrap_or_default() * rate) as usize);
             p["end"] = json!((self.selection.start + (n[1].as_f64().unwrap_or_default() * rate) as usize).min(self.selection.end));
@@ -53,14 +54,14 @@ impl Editor {
                 .and_then(|(mut s, r)| {
                     rack::live(&mut s, &slots).map_err(|e| e.to_string())?;
                     app.monitor_wave(s.clone(), r)?;
-                    app.live_rack = Some((self.params("rack"), s));
+                    app.live_rack = Some((self.params("tune"), s));
                     self.studio.lab.live_note = Some((i, shift));
                     Ok(())
                 })
                 .err()
                 .unwrap_or_default();
         }
-        if app.live_rack.is_none() {
+        if !app.live_rack.as_ref().is_some_and(|(owner, _)| owner["operation"] == "tune") {
             self.studio.lab.live_note = None;
         }
         if let Some((j, old)) = self.studio.lab.live_note {
@@ -72,7 +73,7 @@ impl Editor {
                 && rack::live(session, &slots).is_ok()
             {
                 if let Some(player) = &app.player {
-                    player.update_session(std::sync::Arc::new(session.clone()));
+                    player.audition(std::sync::Arc::new(session.clone()));
                 }
                 self.studio.lab.live_note = Some((i, shift));
             }
@@ -87,6 +88,7 @@ impl Editor {
             lab.reports["tune"] = Value::Null;
         }
         let p = &mut lab.config["tune"];
+        let previous = json!([p["scale"], p["key"], p["correction"]]);
         ui.horizontal_wrapped(|ui| {
             for item in ["auto", "major", "minor", "chromatic"] {
                 if ui.selectable_label(p["scale"] == item, text(item)).clicked() {
@@ -101,6 +103,12 @@ impl Editor {
         slider(ui, p, "vibrato", "Vibrato", 1., 0., 2.);
         slider(ui, p, "formant", "Formants (st)", 0., -5., 5.);
         slider(ui, p, "mix", "Processed mix", 1., 0., 1.);
+        if previous != json!([p["scale"], p["key"], p["correction"]]) {
+            lab.reports["tune"] = Value::Null;
+            if lab.live_note.take().is_some() && app.live_rack.as_ref().is_some_and(|(key, _)| key["operation"] == "tune") {
+                app.stop_play();
+            }
+        }
         if ui.button(text("Detect notes")).clicked() {
             p["inspect"] = json!(true);
             self.launch(ui, app, "tune", Action::Analyze);

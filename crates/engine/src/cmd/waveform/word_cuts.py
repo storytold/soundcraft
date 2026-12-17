@@ -67,4 +67,4 @@ def process(x, rate, p):
         a,b = [clock[min(round(w[k]*rate),len(keep))]/rate for k in ("start","end")]
         if b>a:
             edited.append(dict(w,start=float(a),end=float(b)))
-    return y, {"words": edited, "removed": int((~keep).sum())}
+    return y, {"source_words": words, "words": edited, "removed": int((~keep).sum())}
