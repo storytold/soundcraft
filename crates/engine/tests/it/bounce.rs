@@ -25,7 +25,7 @@ fn float_bounce_preserves_headroom_and_reports_the_written_levels() {
     let dir = scratch("bounce-float-headroom");
     for extension in ["wav", "aiff"] {
         for normalize in [false, true] {
-            let path = dir.join(format!("Mix.{extension}"));
+            let path = dir.join(format!("Mix-{normalize}.{extension}"));
             let result = e
                 .execute(
                     "file.bounce_mix",
@@ -104,7 +104,6 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
     let e = soundcraft_engine::demo::demo_engine();
     let s = e.session();
     let dir = scratch("bounce-exact");
-    let path = dir.join("Mix.wav");
     let r = Range::new(s.sample_rate.samples(10.0) + 7, s.sample_rate.samples(13.0));
     let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(BitDepth::Float32);
     let verb = s.bus_by_name("Verb").unwrap().id;
@@ -115,6 +114,7 @@ fn bounces_write_exactly_the_mix_and_report_its_levels() {
         };
         assert!(mix.iter().flatten().any(|v| v.abs() > 1e-3), "{bus:?}");
         for normalize in [false, true] {
+            let path = dir.join(format!("Mix-{}-{normalize}.wav", bus.is_some()));
             let mut bounce = Bounce::new(e.session_arc(), &path, r, &opts, bus, normalize, false).unwrap();
             let mut progress = vec![bounce.progress()];
             let done = loop {
