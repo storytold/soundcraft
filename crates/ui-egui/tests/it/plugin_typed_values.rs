@@ -187,6 +187,40 @@ fn escape_during_a_scrub_puts_the_value_back() {
     assert_eq!(undo_steps(&h), steps, "the cancelled scrub left an undo step");
 }
 
+/// Escape during a scrub of a parameter the insert holds no value for (it reads its default)
+/// leaves it without one, and leaves the history as it was: no undo step, and Redo still there.
+#[test]
+fn escape_during_a_scrub_writes_no_default_and_keeps_redo() {
+    let (mut h, kick) = kick_eq();
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    // A session can hold no value for a parameter; the demo stores them all, so drop Input's.
+    h.state_mut().engine.session_mut().track_mut(kick).unwrap().mixer.inserts[0].as_mut().unwrap().params.remove("input_gain");
+    let held = |h: &Harness<'_, SoundApp>| {
+        h.state().engine.session().track(kick).unwrap().mixer.inserts[0].as_ref().unwrap().params.contains_key("input_gain")
+    };
+    assert!(!held(&h), "Input already holds a value");
+    let (steps, redo) = (undo_steps(&h), h.state().engine.redo_label().map(str::to_string));
+    assert!(redo.is_some());
+    h.run_steps(2);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Input").rect().center();
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    for i in 1..=6 {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    assert!(held(&h), "the scrub did not move Input");
+    key(&mut h, Key::Escape);
+    let to = from + vec2(36.0, 0.0);
+    h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+    assert!(!held(&h), "Escape wrote a value for Input");
+    assert_eq!(undo_steps(&h), steps, "the cancelled scrub left an undo step");
+    assert_eq!(h.state().engine.redo_label().map(str::to_string), redo, "the cancelled scrub cleared Redo");
+}
+
 /// A parameter shown in whole numbers (semitones) moves by a whole one per arrow press, so each
 /// press shows in the field.
 #[test]

@@ -218,7 +218,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         // A typed value is an undo step of its own, apart from a drag before or after it;
                         // a drag stays one step, as its frames merge.
                         let mut fence = false;
-                        let mut cancelled = false;
+                        let mut cancelled = None;
                         if typed {
                             match value_field(ui, label_text, p, x) {
                                 Entry::Value(entered) => {
@@ -237,8 +237,7 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 }
                                 Entry::Cancelled(before) => {
                                     ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
-                                    x = before;
-                                    cancelled = true;
+                                    cancelled = Some(before);
                                 }
                                 Entry::Refused(said) => {
                                     ui.data_mut(|d| d.insert_temp::<Refusal>(refusal_id, (pass, ins.plugin.clone(), said)));
@@ -246,11 +245,24 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 Entry::None => {}
                             }
                         }
-                        // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
-                        let moved = fence || (x - v).abs() > f32::EPSILON;
-                        // The drag's merge key, built only when a value moves.
+                        // The drag's merge key, built only when it is needed.
                         let merge =
                             || if instrument { format!("instrument_param:{}:{}", tid.0, p.id) } else { format!("param:{}:{slot}:{}", tid.0, p.id) };
+                        // A cancelled drag takes back its step, so the history is as it was before it. When
+                        // it has no step to take back (it ended this pass), the value from before it is
+                        // applied instead.
+                        if let Some(before) = cancelled {
+                            if app.engine.cancel_merge(&merge()) {
+                                if let Some(pl) = app.player.as_ref().filter(|_| !instrument) {
+                                    // Keep the plugin's own editor in step.
+                                    pl.editor_set_param(tid, slot, p.id, before);
+                                }
+                            } else {
+                                x = before;
+                            }
+                        }
+                        // A drag's frames move by more than a rounding error; a typed value moves however it was typed.
+                        let moved = fence || (x - v).abs() > f32::EPSILON;
                         if moved && instrument {
                             let _ = app.engine.execute_merged("mix.instrument_param", &json!({"track": tid.0, "param": p.id, "value": x}), &merge());
                         } else if moved {
@@ -267,10 +279,6 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         let _ = resp;
                         if fence {
                             app.engine.end_merge();
-                        }
-                        // A cancelled drag put the value back, so its step would change nothing.
-                        if cancelled {
-                            app.engine.cancel_merge(&merge());
                         }
                         if !typed {
                             let shown = if instrument {
@@ -392,8 +400,8 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -
     }
     let out = field.show(ui);
     if out.edit.escaped {
-        // Escape over typed text leaves the value as it was. Escape during a scrub puts back the value
-        // from before it, and the scrub leaves no undo step.
+        // Escape over typed text leaves the value as it was. Escape during a scrub cancels it: the value
+        // from before it comes back, and the scrub leaves no undo step.
         return match out.edit.events.ended() {
             Some(craft_behavior::EditEvent::Cancel { before: Some(craft_behavior::Mixed::Same(before)), .. }) => {
                 Entry::Cancelled(p.clamp(*before as f32))
