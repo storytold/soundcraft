@@ -1396,10 +1396,19 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
                 crate::file_access::check_read(&local).map_err(MediaError::Invalid)?;
                 (lenient_canonical(&local), None)
             }
-            // Only the locator's file name is used, whatever computer it names.
+            // Only a file name is used, whatever computer the locator names: that of the file the
+            // locator leads to when it is on this computer and may be looked up (a link beside the
+            // AAF to a recording relinks by the recording's name), otherwise the locator's own.
             Some(dir) => {
-                let name =
-                    locator_name_in(locator, dir).ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
+                let local = local_spelling(locator);
+                let target = (may_look_up(&local) && crate::file_access::check_read(&local).is_ok() && std::fs::symlink_metadata(&local).is_ok())
+                    .then(|| lenient_canonical(&local))
+                    .filter(|target| target.is_file());
+                let name = match target.as_deref().and_then(Path::file_name) {
+                    Some(name) => name,
+                    None => locator_name_in(locator, dir)
+                        .ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?,
+                };
                 let chosen = dir.join(name);
                 // A Windows device name such as `CON.wav`, a name the system can't look up or a link
                 // that leads nowhere names no file in the folder: missing, like any other. Any other
@@ -1607,6 +1616,43 @@ mod locator_tests {
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
         assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
+    }
+
+    /// A locator that is a link on this computer to a recording relinks by the recording's name, as
+    /// on main: the media folder's file of that name is read, not one named as the link is.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_locator_that_links_to_a_recording_relinks_by_its_name() {
+        use soundcraft_interchange::aaf::MediaResolver;
+        let base = std::env::temp_dir().join(format!("sc-locator-alias-{}", std::process::id()));
+        let media = base.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let wav = |frames: usize| {
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; frames]] };
+            craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()
+        };
+        std::fs::write(media.join("real.wav"), wav(480)).unwrap();
+        let alias = base.join("alias.wav");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(media.join("real.wav"), &alias);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(media.join("real.wav"), &alias);
+        if let Err(e) = linked {
+            eprintln!("skipped: cannot make a file link: {e}");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let real = std::fs::canonicalize(media.join("real.wav")).unwrap();
+        let mut resolver = LocalMedia { media_dir: Some(std::fs::canonicalize(&media).unwrap()) };
+        let only = resolver.resolve(&alias).map(|m| (m.path, m.frames));
+        // An unrelated file named as the link is in the folder too.
+        std::fs::write(media.join("alias.wav"), wav(96)).unwrap();
+        let both = resolver.resolve(&alias).map(|m| (m.path, m.frames));
+        let _ = std::fs::remove_file(&alias);
+        let _ = std::fs::remove_dir_all(&base);
+        for got in [only, both] {
+            assert_eq!(got.ok(), Some((real.display().to_string(), 480)));
+        }
     }
 
     /// On Windows a WAV in the media folder that is a link to another computer is missing media,
