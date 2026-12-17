@@ -633,7 +633,8 @@ fn a_missing_wav_whose_edit_overruns_its_descriptor_imports_through_the_older_re
     e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": f.dir, "selected": [0]})).unwrap();
     let clips: Vec<_> = e.session().tracks.iter().flat_map(|t| t.clips()).collect();
     assert_eq!(clips.len(), 1, "the Good.wav edit");
-    assert!(e.session().sources.iter().all(|s| s.name != "Gone.wav" && !s.path.contains("Gone")));
+    let gone = |s: &soundcraft_model::Source| s.name == "Gone.wav" || std::path::Path::new(&s.path).file_name().is_some_and(|n| n == "Gone.wav");
+    assert!(!e.session().sources.iter().any(gone));
 }
 
 #[test]
