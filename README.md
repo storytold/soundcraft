@@ -183,8 +183,11 @@ field you click. A new row starts with its count focused and selected; Enter cre
 
 1. Start with an empty session. Choose **File › Import › MIDI…** and open your `.mid` file.
    SoundCraft creates instrument tracks with built-in synths. Play the session to check the sound.
-2. Choose **File › Bounce Mix…**, select **WAV** as the format, choose the output file and click
-   **Bounce**. An edit time selection limits the bounce. Clear it to render the whole session.
+2. To capture a synth's release or an effect tail, use the **Selector** tool in the Edit window to
+   drag a time selection from the start to a point past the last note, leaving enough time for the
+   sound to decay. Without a time selection, the bounce ends with the session content.
+3. Choose **File › Bounce Mix…**, select **WAV** as the format, choose the output file and click
+   **Bounce**.
 
 For use without the app window, see the [command-line example](docs/cli.md#render-a-midi-file-to-wav).
 
