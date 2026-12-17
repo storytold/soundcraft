@@ -4977,3 +4977,128 @@ fn the_marker_picker_tells_same_named_markers_apart() {
     let left: Vec<u64> = h.state().engine.session().markers.iter().map(|m| m.id.0).collect();
     assert!(left.contains(&added[0]) && !left.contains(&added[1]), "#{second} is the one deleted");
 }
+
+/// Middle dragging over a clip pans both axes without taking its edit gesture.
+#[test]
+fn middle_drag_pans_both_axes_without_editing_the_clip_or_selection() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.execute("track.new", &json!({"count": 20})).unwrap();
+    let mut h = harness_with(engine);
+    let tl = timeline(&h);
+    let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 60.0 && xe < tl.max.x - 20.0 && xe - xs > 100.0);
+    h.state_mut().run("edit.select", json!({"clips": [clip.id]})).unwrap();
+    h.state_mut().run("edit.tool", json!({"tool": "selector"})).unwrap();
+    let s = h.state().engine.session();
+    let press = pos2((x_of(s, tl, clip.start) + x_of(s, tl, clip.end())) * 0.5, lane.center().y);
+    let selection = s.edit.selection;
+    let timeline_selection = s.edit.timeline_selection;
+    let clips = s.edit.selected_clips.clone();
+    let tracks = s.edit.selected_tracks.clone();
+    let cursor = h.state().position();
+    let undo = h.state().engine.undo_history().len();
+    let scroll = s.edit.zoom.scroll;
+    let y = h.state().edit_layout.scroll_y;
+    h.hover_at(press);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    h.input_mut().events.push(button(press, true));
+    h.step();
+    let end = press - vec2(40.0, 24.0);
+    h.input_mut().events.push(egui::Event::PointerMoved(end));
+    h.step();
+    assert!(h.state().engine.session().edit.zoom.scroll > scroll);
+    assert!(h.state().edit_layout.scroll_y > y);
+    h.input_mut().events.push(button(end, false));
+    h.step();
+    let s = h.state().engine.session();
+    assert_eq!(s.edit.selection, selection);
+    assert_eq!(s.edit.timeline_selection, timeline_selection);
+    assert_eq!(s.edit.selected_clips, clips);
+    assert_eq!(s.edit.selected_tracks, tracks);
+    assert_eq!(h.state().position(), cursor);
+    assert_eq!(h.state().engine.undo_history().len(), undo);
+    let after = s.find_clip(clip.id).unwrap().1;
+    assert_eq!((after.start, after.end()), (clip.start, clip.end()));
+    assert!(h.state().edit_layout.middle_pan.is_none());
+
+    // The next primary click still places an insertion point.
+    let s = h.state().engine.session();
+    let x = tl.max.x - 60.0;
+    let at = h
+        .state()
+        .edit_layout
+        .rows
+        .iter()
+        .find_map(|(id, r)| {
+            let track = s.track(TrackId(*id))?;
+            let lane = lane_rect(s, track, rect(*r), tl).intersect(tl);
+            let p = pos2(x, lane.center().y);
+            (lane.height() > 12.0 && clip_at(track, sample_at(s, tl, x)).is_none()).then_some(p)
+        })
+        .expect("a visible empty lane");
+    let expected = super::input::snap(s, sample_at(s, tl, at.x));
+    click(&mut h, at);
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(expected));
+}
+
+#[test]
+fn middle_pan_cancels_on_pointer_gone_and_cannot_start_outside_the_timeline() {
+    let mut h = harness(20);
+    let tl = timeline(&h);
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed, modifiers: egui::Modifiers::NONE };
+    let outside = pos2(tl.min.x - 20.0, tl.min.y + 20.0);
+    h.hover_at(outside);
+    h.input_mut().events.push(button(outside, true));
+    h.step();
+    h.input_mut().events.push(egui::Event::PointerMoved(tl.center()));
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    h.input_mut().events.push(button(tl.center(), false));
+    h.step();
+    h.hover_at(tl.center());
+    h.input_mut().events.push(button(tl.center(), true));
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_some());
+    h.input_mut().events.push(egui::Event::PointerGone);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+}
+
+#[test]
+fn middle_pan_uses_the_press_position_for_queued_motion_and_stops_on_focus_loss() {
+    let mut h = harness(20);
+    let tl = timeline(&h);
+    let press = tl.center();
+    let end = press - vec2(32.0, 20.0);
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let y = h.state().edit_layout.scroll_y;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(press),
+        egui::Event::PointerButton { pos: press, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(end),
+    ]);
+    h.step();
+    assert!(h.state().engine.session().edit.zoom.scroll > scroll);
+    assert!(h.state().edit_layout.scroll_y > y);
+    assert_eq!(h.state().edit_layout.middle_pan, Some(end));
+    h.input_mut().events.push(egui::Event::WindowFocused(false));
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+}
+
+#[test]
+fn queued_motion_into_the_timeline_does_not_move_the_press_origin() {
+    let mut h = harness(20);
+    let tl = timeline(&h);
+    let outside = pos2(tl.min.x - 20.0, tl.min.y + 20.0);
+    let scroll = h.state().engine.session().edit.zoom.scroll;
+    let y = h.state().edit_layout.scroll_y;
+    h.input_mut().events.extend([
+        egui::Event::PointerMoved(outside),
+        egui::Event::PointerButton { pos: outside, button: egui::PointerButton::Middle, pressed: true, modifiers: egui::Modifiers::NONE },
+        egui::Event::PointerMoved(tl.center()),
+    ]);
+    h.step();
+    assert!(h.state().edit_layout.middle_pan.is_none());
+    assert_eq!(h.state().engine.session().edit.zoom.scroll, scroll);
+    assert_eq!(h.state().edit_layout.scroll_y, y);
+}

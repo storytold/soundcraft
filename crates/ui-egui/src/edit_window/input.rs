@@ -446,6 +446,10 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
 /// Handle one track lane: clip context menus, drag-and-drop sources, sampler drops, and the active tool's selection,
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
+    // A middle-button pan must never start or finish an edit gesture.
+    if app.edit_layout.middle_pan_frame {
+        return;
+    }
     let resp = lane_menu_and_drops(app, ui, track, lane, tl);
     let s = app.engine.session_arc();
     let tool = s.edit.tool;

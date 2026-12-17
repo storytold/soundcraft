@@ -22,7 +22,49 @@ pub(super) fn scroll_into_view(app: &mut SoundApp, id: TrackId, view_h: f32) {
     }
 }
 
+/// Middle-button navigation owns the press until release, even outside the timeline.
+/// Keep the last position rather than the original scroll offset so reversing at a
+/// clamp responds immediately.
+fn middle_pan(app: &mut SoundApp, ui: &Ui, tl: Rect) {
+    let (focused, press, down, primary, pos) = ui.input(|i| {
+        let press = i.events.iter().rev().find_map(|event| match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Middle, pressed: true, .. } => Some(*pos),
+            _ => None,
+        });
+        (
+            i.focused,
+            press,
+            i.pointer.button_down(egui::PointerButton::Middle),
+            i.pointer.primary_down() || i.pointer.button_pressed(egui::PointerButton::Primary),
+            i.pointer.hover_pos(),
+        )
+    });
+    let last = app.edit_layout.middle_pan;
+    // Test the actual press position, even if a move was queued in this frame.
+    let start = focused
+        && app.gesture.is_none()
+        && !primary
+        && press.is_some_and(|p| tl.contains(p) && ui.clip_rect().contains(p) && ui.ctx().layer_id_at(p).is_none_or(|layer| layer == ui.layer_id()));
+    app.edit_layout.middle_pan_frame = last.is_some() || start;
+    if !focused || pos.is_none() {
+        // hover_pos becomes None on PointerGone, unlike interact_pos.
+        app.edit_layout.middle_pan = None;
+        return;
+    }
+    if let Some(origin) = last.or(press.filter(|_| start))
+        && let Some(p) = pos
+    {
+        let delta = p - origin;
+        if delta.x != 0.0 {
+            pan(app, -f64::from(delta.x));
+        }
+        app.edit_layout.scroll_by(-delta.y, tl.height());
+        app.edit_layout.middle_pan = if down { Some(p) } else { None };
+    }
+}
+
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
+    middle_pan(app, ui, tl);
     let (delta, zoom, pointer, scrolling) = ui.input(|i| (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling()));
     let mut swipe = if scrolling { app.edit_layout.swipe } else { egui::Vec2::ZERO };
     if swipe.max_elem() < 6.0 {
