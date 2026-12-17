@@ -103,6 +103,12 @@ pub fn start(app: &mut SoundApp, params: Value) {
     app.imports.queue.push_back(Queued::new(params));
 }
 
+/// Queue editor imports even on the web. The active editor is back in
+/// SoundApp on the next logic pass, after the initiating button is drawn.
+pub(crate) fn queue_wave(app: &mut SoundApp, params: Value) {
+    app.imports.queue.push_back(Queued::new(params));
+}
+
 /// Starts the next import, and places a finished one. Called every frame from `logic`.
 pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
     #[cfg(not(target_arch = "wasm32"))]
@@ -176,7 +182,7 @@ fn finish(app: &mut SoundApp) {
         Ok(decoded) => {
             app.engine.offer_import(decoded);
             let linking = linking(&job.params);
-            if file_access::confine(job.roots.as_ref(), || run_now(app, job.params)) {
+            if let ImportResult::Placed = file_access::confine(job.roots.as_ref(), || run_now(app, job.params)) {
                 app.ui.status = if linking {
                     crate::localized_format!("Linked {name}", name = name)
                 } else {
@@ -195,27 +201,34 @@ fn linking(params: &Value) -> bool {
     params.get("link").and_then(Value::as_bool) == Some(true)
 }
 
-/// Runs `file.import_audio` on this thread; the status line shows a failure. True on success.
-fn run_now(app: &mut SoundApp, params: Value) -> bool {
+enum ImportResult {
+    Failed,
+    Placed,
+    PlacedWithWarning,
+}
+fn run_now(app: &mut SoundApp, params: Value) -> ImportResult {
     if params.get("wave_editor_epoch").is_some() && params["wave_editor_epoch"].as_u64() != Some(app.doc_epoch) {
         app.ui.status = crate::localization::text("Import cancelled").to_owned();
-        return false;
+        return ImportResult::Failed;
     }
-    let switch = params["wave_generation"].as_u64() == Some(app.wave_generation) && app.wave_editor.is_some();
+    let generation = app.wave_generation;
+    let switch = params["wave_generation"].as_u64() == Some(generation) && app.wave_editor.is_some();
     match app.run("file.import_audio", params) {
         Ok(v) => {
-            if switch
-                && let Some(id) = v["imported"][0]["clip"].as_u64()
-                && let Err(msg) = crate::wave_editor::open(app, &serde_json::json!({"clip":id}))
-            {
-                app.ui.status = msg;
-                return false;
+            if switch && let Some(id) = v["imported"][0]["clip"].as_u64() {
+                let result = crate::wave_editor::open(app, &serde_json::json!({"clip":id}));
+                // A completion does not supersede other queued requests from this editor.
+                app.wave_generation = generation;
+                if let Err(msg) = result {
+                    app.ui.status = format!("{} — {}", crate::localization::text("Import complete"), msg);
+                    return ImportResult::PlacedWithWarning;
+                }
             }
-            true
+            ImportResult::Placed
         }
         Err(e) => {
             app.ui.status = e;
-            false
+            ImportResult::Failed
         }
     }
 }
@@ -293,7 +306,7 @@ mod tests {
         let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
         let params = json!({"path":tone_wav("late.wav"),"wave_editor_epoch":app.doc_epoch,"wave_generation":app.wave_generation});
         app.run("session.new", json!({})).unwrap();
-        assert!(!super::run_now(&mut app, params));
+        assert!(matches!(super::run_now(&mut app, params), super::ImportResult::Failed));
         assert!(app.engine.session().sources.is_empty());
     }
     /// Issue #597: starting an import returns at once; the clip lands, as one undo step, later.
