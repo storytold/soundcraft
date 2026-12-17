@@ -264,7 +264,7 @@ pub(super) fn stream_file(p: &Path, rate: u32) -> std::result::Result<Option<Arc
 
 #[cfg(test)]
 mod save_tests {
-    use super::super::{AudioBuffer, BACKUP_RUN_LIMIT, ChannelFormat, Clip, Engine, FileFormat, Range, TrackKind, back_up, copy_new};
+    use super::super::{AudioBuffer, BACKUP_RUN_LIMIT, ChannelFormat, Clip, Engine, FileFormat, Range, TrackKind, back_up, copy_new, write_backup};
     use super::*;
     use serde_json::json;
 
@@ -1191,7 +1191,7 @@ mod save_tests {
     /// case, the old `song backup 1.scraft` holds the name `Song backup 1.scraft` though the scan
     /// doesn't count it. The save steps past such names instead of giving up, and the old backups
     /// are left as they were. (On a volume that tells case apart nothing collides, and the same
-    /// holds.)
+    /// holds; `a_backup_steps_past_a_name_taken_behind_the_scan` covers the stepping on any volume.)
     #[test]
     fn a_session_renamed_by_case_only_still_gets_a_backup() {
         let dir = std::env::temp_dir().join(format!("soundcraft-backups-case-{}", std::process::id()));
@@ -1210,6 +1210,46 @@ mod save_tests {
             std::fs::read_dir(dir.join("Backups")).unwrap().flatten().map(|f| std::fs::read_to_string(f.path()).unwrap()).collect();
         contents.sort();
         assert_eq!(contents, ["lower 0", "lower 1", "upper"], "the renamed session got its backup and the old ones stayed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A name the scan didn't count can still turn out taken when the copy opens it (a case-only
+    /// rename on a volume that ignores case, or an entry made after the scan). The backup steps
+    /// past such names to the next free one; any other failure ends it at once, without a retry.
+    #[test]
+    fn a_backup_steps_past_a_name_taken_behind_the_scan() {
+        let none: Vec<(u32, Option<std::time::SystemTime>, ())> = Vec::new();
+        let held = [1, 2];
+        let mut tried = Vec::new();
+        let written = write_backup(&none, &mut std::collections::BTreeSet::new(), |n| {
+            tried.push(n);
+            if held.contains(&n) { Err(std::io::ErrorKind::AlreadyExists.into()) } else { Ok(()) }
+        });
+        assert!(written.is_ok(), "{written:?}");
+        assert!(tried.iter().all(|n| tried.last() == Some(n) || held.contains(n)), "only held names were stepped past: {tried:?}");
+        assert!(!held.contains(tried.last().unwrap()), "the backup landed on a free name: {tried:?}");
+        let mut tries = 0;
+        let failed = write_backup(&none, &mut std::collections::BTreeSet::new(), |_| {
+            tries += 1;
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        });
+        assert!(failed.is_err());
+        assert_eq!(tries, 1, "another failure is not retried under the next number");
+    }
+
+    /// A file where `Backups/` should go stops the backup with one message, never the save, and is
+    /// left alone. Making the folder fails with `AlreadyExists` there, which was once taken for a
+    /// held backup name, so every save tried each of the million numbers in turn.
+    #[test]
+    fn a_file_named_backups_stops_the_backup_at_once() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-backups-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("Backups"), b"not a folder").unwrap();
+        let path = dir.join("Song.scraft");
+        std::fs::write(&path, b"session").unwrap();
+        back_up(&path);
+        assert_eq!(std::fs::read(dir.join("Backups")).unwrap(), b"not a folder");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1340,8 +1380,10 @@ mod save_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A name outside the range (`u32::MAX`) is left alone, and the copy never overwrites an
+    /// entry already at the name it writes.
     #[test]
-    fn backup_never_overwrites_an_existing_entry_when_numbers_run_out() {
+    fn backup_never_overwrites_an_existing_entry() {
         let dir = std::env::temp_dir().join(format!("soundcraft-backups-full-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("Backups")).unwrap();
@@ -1402,7 +1444,8 @@ mod save_tests {
     }
 
     /// #917: a planted name inside the range still occupies its number, so a save never
-    /// overwrites it, and pruning cannot be talked into deleting the real backups around it.
+    /// overwrites it. It counts as one backup, written when it was planted, and pruning still
+    /// keeps the most recent versions around it rather than the highest numbers.
     #[test]
     fn a_planted_number_inside_the_run_does_not_prune_the_real_backups() {
         let dir = std::env::temp_dir().join(format!("soundcraft-backups-run-{}", std::process::id()));
@@ -1414,10 +1457,14 @@ mod save_tests {
             back_up(&path);
         }
         std::fs::write(dir.join("Backups/Song backup 900.scraft"), b"planted").unwrap();
-        std::fs::write(&path, b"version 5").unwrap();
-        back_up(&path);
+        // Enough saves that pruning runs: 4 + the planted one + 8 makes 13, of which 10 stay.
+        for n in 5..=12 {
+            std::fs::write(&path, format!("version {n}").as_bytes()).unwrap();
+            back_up(&path);
+        }
         let found = backup_contents(&dir);
-        for n in 1..=5 {
+        assert_eq!(found.len(), 10);
+        for n in 4..=12 {
             assert!(found.contains(&format!("version {n}").into_bytes()), "version {n} was kept");
         }
         assert_eq!(std::fs::read(dir.join("Backups/Song backup 900.scraft")).unwrap(), b"planted");

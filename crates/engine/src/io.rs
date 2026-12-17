@@ -1013,9 +1013,20 @@ fn back_up(file: &Path) {
     // Only the name a save writes counts: `Song backup 010.scraft` or `+10` parses to 10 too, but
     // is no backup, so it is never numbered from, never takes a name and never pruned. Each backup
     // keeps its own file name, so a prune deletes exactly the file the plan chose.
+    // The folder is made before it is read, and a folder that can't be made or read stops the
+    // backup here with one message, never the save. A file named `Backups` fails `create_dir_all`
+    // with `AlreadyExists`, which must not be read as a taken backup name; an unreadable folder
+    // would look empty, so each save would add a backup past the ones it can't see and prune none.
+    let entries = match std::fs::create_dir_all(&backups).and_then(|()| std::fs::read_dir(&backups)) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!("no backup of {}: {err}", file.display());
+            return;
+        }
+    };
     let mut found = Vec::new();
     let mut taken = std::collections::BTreeSet::new();
-    for f in std::fs::read_dir(&backups).into_iter().flatten().flatten() {
+    for f in entries.flatten() {
         let name = f.file_name();
         let Some(n) = name.to_str().and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse::<u32>().ok()) else {
             continue;
@@ -1040,42 +1051,54 @@ fn back_up(file: &Path) {
     // read the clocks when a time was read, so platforms without file times never ask for them.)
     if found.iter().any(|(_, modified, _)| modified.is_some()) {
         let replaced = std::fs::metadata(file).and_then(|m| m.modified()).ok();
-        let latest = std::time::SystemTime::now().max(replaced.unwrap_or(std::time::UNIX_EPOCH)) + BACKUP_CLOCK_SLACK;
-        for (_, modified, _) in &mut found {
-            if modified.is_some_and(|t| t > latest) {
-                *modified = None;
+        // A time so late that the slack can't be added to it sets no bound, rather than panic.
+        if let Some(latest) = std::time::SystemTime::now().max(replaced.unwrap_or(std::time::UNIX_EPOCH)).checked_add(BACKUP_CLOCK_SLACK) {
+            for (_, modified, _) in &mut found {
+                if modified.is_some_and(|t| t > latest) {
+                    *modified = None;
+                }
             }
         }
     }
-    // A name the scan didn't see can still be taken: on a volume that ignores case, renaming
-    // `song.scraft` to `Song.scraft` leaves `song backup 1.scraft`, which isn't this session's
-    // backup but holds the name `Song backup 1.scraft`. Such a name counts as taken and the next
-    // free one is tried; each try takes one more number, so this ends when the numbers run out.
-    loop {
-        let Some((next, prune)) = backup_plan(&found, &taken) else {
-            log::warn!("no backup of {}: backup numbers are exhausted", file.display());
-            return;
-        };
-        let dest = backups.join(format!("{prefix}{next}{suffix}"));
-        if let Err(err) = crate::file_access::check_write(&dest) {
-            log::warn!("no backup of {}: {err}", file.display());
-            return;
+    let written = write_backup(&found, &mut taken, |n| {
+        let dest = backups.join(format!("{prefix}{n}{suffix}"));
+        crate::file_access::check_write(&dest).map_err(std::io::Error::other)?;
+        copy_new(file, &dest)
+    });
+    match written {
+        Ok(prune) => {
+            for name in prune {
+                let _ = std::fs::remove_file(backups.join(name));
+            }
         }
-        match std::fs::create_dir_all(&backups).and_then(|()| copy_new(file, &dest)) {
-            Ok(()) => {}
+        Err(err) => log::warn!("no backup of {}: {err}", file.display()),
+    }
+}
+
+/// Writes the next backup with `write`, given its number, and returns the backups to prune now that
+/// it is written (see [`backup_plan`]).
+///
+/// A name the scan didn't see can still be taken: on a volume that ignores case, renaming
+/// `song.scraft` to `Song.scraft` leaves `song backup 1.scraft`, which isn't this session's backup
+/// but holds the name `Song backup 1.scraft`. When `write` finds its name taken (`AlreadyExists`),
+/// that name counts as taken and the next free one is tried; each try takes one more number, so
+/// this ends when the numbers run out. Any other failure ends it at once.
+fn write_backup<T: Clone>(
+    found: &[(u32, Option<std::time::SystemTime>, T)],
+    taken: &mut std::collections::BTreeSet<u32>,
+    mut write: impl FnMut(u32) -> std::io::Result<()>,
+) -> std::io::Result<Vec<T>> {
+    loop {
+        let Some((next, prune)) = backup_plan(found, taken) else {
+            return Err(std::io::Error::other("backup numbers are exhausted"));
+        };
+        match write(next) {
+            Ok(()) => return Ok(prune),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 taken.insert(next);
-                continue;
             }
-            Err(err) => {
-                log::warn!("no backup of {}: {err}", file.display());
-                return;
-            }
+            Err(err) => return Err(err),
         }
-        for name in prune {
-            let _ = std::fs::remove_file(backups.join(name));
-        }
-        return;
     }
 }
 
@@ -1089,7 +1112,8 @@ const BACKUP_RUN_LIMIT: u32 = 1_000_000;
 
 /// The number the next backup takes and the backups to prune once it is written (by their `T`,
 /// the file name), given the backups already in `Backups/` (number, modification time and file name, all within
-/// `1..=BACKUP_RUN_LIMIT`) and every name there in that range, backup or not. `None` only when
+/// `1..=BACKUP_RUN_LIMIT`) and every name there in that range a save could write (the canonical
+/// `<name> backup <n>.<ext>`), backup or not. `None` only when
 /// every number is taken.
 ///
 /// Recency is the modification time: backups copied in from elsewhere can carry any number, so the
