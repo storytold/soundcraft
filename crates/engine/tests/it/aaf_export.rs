@@ -172,10 +172,9 @@ fn audio_files_travel_with_the_aaf_and_are_never_overwritten() {
     assert_eq!(preview["tracks"][0]["clips"], 1, "{preview}");
     let refused = e.execute("file.export_aaf", &json!({"path": path}));
     assert!(refused.is_err(), "an existing AAF is not replaced unasked: {refused:?}");
+    // Windows replaces no AAF: export again beside the first export's audio instead.
     if cfg!(windows) {
-        // Replacing is refused there; `windows_refuses_to_replace_an_aaf_and_writes_no_audio`.
-        std::fs::remove_dir_all(dir).unwrap();
-        return;
+        std::fs::remove_file(&path).unwrap();
     }
     let (second, _) = export(&mut e, &path, json!({"replace": true}));
     assert_ne!(first["audio_files"], second["audio_files"]);
@@ -581,8 +580,9 @@ fn windows_refuses_to_replace_an_aaf_and_writes_no_audio() {
     assert!(dir.path().join(reply["audio_files"][0].as_str().unwrap()).is_file(), "{reply}");
 }
 
-/// Another export publishes the same new AAF while this one writes its audio: this one fails,
-/// leaves that file as it is and takes back the audio it wrote.
+/// Another export publishes the same new AAF after this one's checks, once its first WAV is
+/// written: this one fails, leaves that file as it is and takes back the audio it wrote. Asked
+/// to replace, so the check that refuses an existing AAF has already passed when it appears.
 #[test]
 fn an_aaf_published_during_export_is_kept_and_this_exports_audio_removed() {
     let dir = scratch("published-meanwhile");
@@ -597,17 +597,27 @@ fn an_aaf_published_during_export_is_kept_and_this_exports_audio_removed() {
     s.sources.push(second);
     let clip = Clip::audio(ClipId(s.alloc()), "second", id, 0, 2000, 1000);
     clips_of(&mut e).push(clip);
-    let other = path.clone();
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Opening a stream reads it for the overview: only arm the callback after that.
+    let armed = Arc::new(AtomicBool::new(false));
+    let appeared = Arc::new(AtomicBool::new(false));
+    let (other, folder) = (path.clone(), dir.join("mix Audio Files"));
+    let (arm, seen) = (armed.clone(), appeared.clone());
     let stream = soundcraft_mix::open_streamed_mono(&dir.join("second.wav"), RATE as u32, FRAMES as u64, move |_, len| {
-        if !other.exists() {
+        let first_wav_written = std::fs::read_dir(&folder).is_ok_and(|d| d.count() > 0);
+        if arm.load(Ordering::SeqCst) && first_wav_written && !other.exists() {
             std::fs::write(&other, b"another export").map_err(|e| e.to_string())?;
+            seen.store(true, Ordering::SeqCst);
         }
         Ok(vec![0.5; len])
     })
     .unwrap();
     e.session_mut().pool.insert(id, stream);
-    let result = e.execute("file.export_aaf", &json!({"path":path,"audio":"files"}));
-    assert!(result.is_err(), "{result:?}");
+    assert!(!path.exists());
+    armed.store(true, Ordering::SeqCst);
+    let error = e.execute("file.export_aaf", &json!({"path":path,"audio":"files","replace":true})).unwrap_err();
+    assert!(appeared.load(Ordering::SeqCst), "the other file appeared after this export wrote audio");
+    assert!(error.to_string().to_lowercase().contains("file exists"), "{error}");
     assert_eq!(std::fs::read(&path).unwrap(), b"another export");
     assert!(!dir.join("mix Audio Files").exists(), "the audio this export wrote is gone");
     std::fs::remove_dir_all(dir).unwrap();
