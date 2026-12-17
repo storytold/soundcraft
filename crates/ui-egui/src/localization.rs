@@ -625,6 +625,29 @@ mod tests {
         (found, missing)
     }
 
+    /// The scanner only sees a string literal inside `localization::text("…")`. The in-process
+    /// scan note has to be written that way, or a translation of it can never be added.
+    #[test]
+    fn the_in_process_scan_note_is_a_literal_passed_to_text() {
+        let needle = "localization::text(\"Without helper processes, a scan freezes the window until every plugin has loaded\")";
+        fn contains(dir: &std::path::Path, needle: &str) -> bool {
+            let Ok(read) = std::fs::read_dir(dir) else { return false };
+            for entry in read.flatten() {
+                let path = entry.path();
+                if path.is_dir() {
+                    if contains(&path, needle) {
+                        return true;
+                    }
+                } else if path.extension().is_some_and(|e| e == "rs") && std::fs::read_to_string(&path).is_ok_and(|text| text.contains(needle)) {
+                    return true;
+                }
+            }
+            false
+        }
+        let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        assert!(contains(&src, needle), "the note must be a literal, or the scanner misses it");
+    }
+
     /// AGENTS.md rule 16: a feature PR adds English only, translations are added in
     /// storytold/craft-i18n, and a string without one shows in English. So a source string that a
     /// catalog lacks is reported here, not a failure.

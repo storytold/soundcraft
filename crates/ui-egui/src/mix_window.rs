@@ -18,7 +18,7 @@ mod sends;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
-pub(crate) use plugin_menu::{IN_PROCESS_SCAN_NOTE, SCAN_REFRESH, scanning_text};
+pub(crate) use plugin_menu::{SCAN_REFRESH, in_process_scan_note, scanning_text};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
 pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]

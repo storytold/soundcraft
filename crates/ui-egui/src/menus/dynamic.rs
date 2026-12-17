@@ -173,7 +173,7 @@ pub(crate) fn follow_scans(app: &mut SoundApp, ctx: &egui::Context) {
 fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>, in_process: bool, label: &str, action: Action) -> Vec<Entry> {
     match running.then(progress).flatten() {
         Some((done, total)) => vec![Entry::disabled(&crate::mix_window::scanning_text(done, total))],
-        None if in_process => vec![Entry::disabled(text(crate::mix_window::IN_PROCESS_SCAN_NOTE)), Entry::item(label, action)],
+        None if in_process => vec![Entry::disabled(crate::mix_window::in_process_scan_note()), Entry::item(label, action)],
         None => vec![Entry::item(label, action)],
     }
 }
@@ -454,11 +454,15 @@ mod tests {
     /// it that the window freezes until it ends; with helper processes it does not.
     #[test]
     fn an_in_process_scan_is_announced_before_it_starts() {
-        let notes = |e: &[Entry]| e.iter().filter(|e| matches!(e, Entry::Item { enabled: false, action: None, .. })).count();
+        let note = crate::mix_window::in_process_scan_note();
+        let is_note = |e: &Entry| matches!(e, Entry::Item { label, enabled: false, action: None, .. } if label == note);
+        let is_scan = |e: &Entry| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. });
         let helpers = before_scan(false, || None, false, "Scan CLAP", Action::ScanClap);
         let in_process = before_scan(false, || None, true, "Scan CLAP", Action::ScanClap);
-        assert!(in_process.iter().any(|e| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. })), "still offered");
-        assert!(notes(&in_process) > notes(&helpers), "with a note the helper case does not show");
+        let note_at = in_process.iter().position(is_note);
+        let scan_at = in_process.iter().position(is_scan);
+        assert!(note_at.is_some_and(|n| scan_at.is_some_and(|s| n < s)), "the note is the disabled row above the scan: {in_process:?}");
+        assert!(!helpers.iter().any(is_note), "helper processes do not freeze the window");
     }
 
     /// A followed scan that is no longer running is forgotten even without a list (a scan that

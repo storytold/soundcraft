@@ -115,6 +115,9 @@ mod api {
     pub fn scan_progress() -> Option<(usize, usize)> {
         registry::scan_progress()
     }
+    pub fn is_scanned() -> bool {
+        registry::is_scanned()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
@@ -156,6 +159,9 @@ mod api {
     }
     pub fn scan_progress() -> Option<(usize, usize)> {
         None
+    }
+    pub fn is_scanned() -> bool {
+        true
     }
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
@@ -220,6 +226,11 @@ pub fn scans_in_process() -> bool {
 /// Unlike [`scan_in_background`], this never starts a scan.
 pub fn scan_progress() -> Option<(usize, usize)> {
     api::scan_progress()
+}
+
+/// Whether a scan has stored its list. Copies nothing and never starts a scan, unlike [`cached`].
+pub fn is_scanned() -> bool {
+    api::is_scanned()
 }
 
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many
