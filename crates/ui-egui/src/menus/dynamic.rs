@@ -160,13 +160,16 @@ pub(crate) fn follow_scans(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-/// The entry a format's submenu shows before its first scan: the scan's progress while one runs
+/// The entries a format's submenu shows before its first scan: the scan's progress while one runs
 /// (asking for it then only reports, the scan is already started; `running` checks the host, so
-/// a scan that ended without a list is not started again here), otherwise the entry that starts it.
-fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>, label: &str, action: Action) -> Entry {
+/// a scan that ended without a list is not started again here), otherwise the entry that starts
+/// it. When the scan would run in this process (`in_process`), a note above that entry says the
+/// window freezes until it ends, as in the in-window menus.
+fn before_scan(running: bool, progress: impl FnOnce() -> Option<(usize, usize)>, in_process: bool, label: &str, action: Action) -> Vec<Entry> {
     match running.then(progress).flatten() {
-        Some((done, total)) => Entry::disabled(&crate::mix_window::scanning_text(done, total)),
-        None => Entry::item(label, action),
+        Some((done, total)) => vec![Entry::disabled(&crate::mix_window::scanning_text(done, total))],
+        None if in_process => vec![Entry::disabled(text(crate::mix_window::IN_PROCESS_SCAN_NOTE)), Entry::item(label, action)],
+        None => vec![Entry::item(label, action)],
     }
 }
 
@@ -207,10 +210,11 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
             soundcraft_clap_host::ScanState::Scanning { done, total } => Some((done, total)),
             soundcraft_clap_host::ScanState::Ready(_) => None,
         },
+        soundcraft_clap_host::scans_in_process(),
         text("Scan CLAP"),
         Action::ScanClap,
     );
-    out.push(hosted(text("CLAP"), clap, Some(clap_scan), text("No CLAP plugins found"), &pick));
+    out.push(hosted(text("CLAP"), clap, clap_scan, text("No CLAP plugins found"), &pick));
     let vst3 = soundcraft_vst3_host::cached()
         .map(|l| l.into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect());
     let vst3_scan = before_scan(
@@ -219,14 +223,15 @@ fn instrument(app: &SoundApp) -> (bool, Vec<Entry>) {
             soundcraft_vst3_host::ScanState::Scanning { done, total } => Some((done, total)),
             soundcraft_vst3_host::ScanState::Ready(_) => None,
         },
+        soundcraft_vst3_host::scans_in_process(),
         text("Scan VST3"),
         Action::ScanVst3,
     );
-    out.push(hosted(text("VST3"), vst3, Some(vst3_scan), text("No VST3 plugins found"), &pick));
+    out.push(hosted(text("VST3"), vst3, vst3_scan, text("No VST3 plugins found"), &pick));
     if cfg!(target_os = "macos") {
         let au =
             soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument).map(|d| Hosted { id: d.id, name: d.name, vendor: d.vendor }).collect();
-        out.push(hosted(text("Audio Units"), Some(au), None, text("No Audio Units found"), &pick));
+        out.push(hosted(text("Audio Units"), Some(au), Vec::new(), text("No Audio Units found"), &pick));
     }
     (true, out)
 }
@@ -240,10 +245,10 @@ struct Hosted {
 
 /// One plugin format's submenu: `before_scan` (the scan entry or its progress) until it has been
 /// scanned, then one submenu per vendor, as the egui menu lists them.
-fn hosted(label: &str, list: Option<Vec<Hosted>>, before_scan: Option<Entry>, none: &str, pick: &dyn Fn(&str, &str) -> Entry) -> Entry {
+fn hosted(label: &str, list: Option<Vec<Hosted>>, before_scan: Vec<Entry>, none: &str, pick: &dyn Fn(&str, &str) -> Entry) -> Entry {
     let entries = match (list, before_scan) {
-        (None, Some(entry)) => vec![entry],
-        (None, None) => vec![Entry::disabled(none)],
+        (None, before) if before.is_empty() => vec![Entry::disabled(none)],
+        (None, before) => before,
         (Some(list), _) if list.is_empty() => vec![Entry::disabled(none)],
         (Some(mut list), _) => {
             list.sort_by_cached_key(|p| (p.vendor.to_lowercase(), p.name.to_lowercase()));
@@ -438,12 +443,23 @@ mod tests {
     /// offers no second scan; before one runs, or once it is done, it offers the scan entry.
     #[test]
     fn a_running_menu_scan_shows_its_progress_instead_of_the_scan_entry() {
-        let offers_scan = |e: &Entry| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. });
-        assert!(offers_scan(&before_scan(false, || Some((3, 10)), "Scan CLAP", Action::ScanClap)), "not started: the scan entry");
-        let running = before_scan(true, || Some((3, 10)), "Scan CLAP", Action::ScanClap);
+        let offers_scan = |e: &[Entry]| e.iter().any(|e| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. }));
+        assert!(offers_scan(&before_scan(false, || Some((3, 10)), false, "Scan CLAP", Action::ScanClap)), "not started: the scan entry");
+        let running = before_scan(true, || Some((3, 10)), false, "Scan CLAP", Action::ScanClap);
         assert!(!offers_scan(&running), "a running scan is not offered again");
-        assert!(matches!(&running, Entry::Item { label, enabled: false, action: None, .. } if label.contains('3') && label.contains("10")));
-        assert!(offers_scan(&before_scan(true, || None, "Scan CLAP", Action::ScanClap)), "finished: the list replaces this entry");
+        assert!(matches!(&running[..], [Entry::Item { label, enabled: false, action: None, .. }] if label.contains('3') && label.contains("10")));
+        assert!(offers_scan(&before_scan(true, || None, false, "Scan CLAP", Action::ScanClap)), "finished: the list replaces this entry");
+    }
+
+    /// #2679: when the scan would run in this process, the submenu still offers it, and says above
+    /// it that the window freezes until it ends; with helper processes it does not.
+    #[test]
+    fn an_in_process_scan_is_announced_before_it_starts() {
+        let notes = |e: &[Entry]| e.iter().filter(|e| matches!(e, Entry::Item { enabled: false, action: None, .. })).count();
+        let helpers = before_scan(false, || None, false, "Scan CLAP", Action::ScanClap);
+        let in_process = before_scan(false, || None, true, "Scan CLAP", Action::ScanClap);
+        assert!(in_process.iter().any(|e| matches!(e, Entry::Item { enabled: true, action: Some(Action::ScanClap), .. })), "still offered");
+        assert!(notes(&in_process) > notes(&helpers), "with a note the helper case does not show");
     }
 
     /// A followed scan that is no longer running is forgotten even without a list (a scan that

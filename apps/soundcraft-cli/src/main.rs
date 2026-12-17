@@ -10,11 +10,16 @@ fn main() {
     }
     // Scan VST3 and CLAP plugins in helper copies of this program, so a plugin that crashes while it
     // loads is skipped instead of aborting the command (no cache: the CLI has no settings folder).
-    if let Ok(exe) = std::env::current_exe() {
+    let helpers = std::env::current_exe().map(|exe| {
         soundcraft_vst3_host::isolated::enable(exe.clone(), None);
         soundcraft_clap_host::isolated::enable(exe, None);
-    }
+    });
     soundcraft_cli::logger::install();
+    // Said as the app says it: without helpers a crashing plugin ends the command, and a scan
+    // takes as long as loading every plugin in this process.
+    if let Err(e) = helpers {
+        log::warn!("plugins are scanned in-process: cannot find this program's path: {e}");
+    }
     // `args_os`, not `args`: a non-Unicode argument must reach clap, not panic before anything is printed.
     let code = soundcraft_cli::run(std::env::args_os().skip(1), &mut std::io::stdout(), &mut std::io::stderr());
     // The subcommand's engine and its plugin instances are gone by now. This is process teardown,

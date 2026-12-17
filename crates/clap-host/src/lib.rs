@@ -109,6 +109,9 @@ mod api {
     pub fn scan_running() -> bool {
         registry::scan_running()
     }
+    pub fn scans_in_process() -> bool {
+        !crate::isolated::enabled()
+    }
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
@@ -143,6 +146,9 @@ mod api {
         ScanState::Ready(Vec::new())
     }
     pub fn scan_running() -> bool {
+        false
+    }
+    pub fn scans_in_process() -> bool {
         false
     }
     pub fn add_search_dir(_dir: &Path) -> usize {
@@ -195,6 +201,13 @@ pub fn scan_in_background() -> ScanState {
 /// list can stop waiting.
 pub fn scan_running() -> bool {
     api::scan_running()
+}
+
+/// Scans load plugins in this process: [`isolated::enable`] was not called, so
+/// [`scan_in_background`] scans on the calling thread and returns only once every plugin has
+/// loaded. A UI should say so before it starts one, because its window stops drawing meanwhile.
+pub fn scans_in_process() -> bool {
+    api::scans_in_process()
 }
 
 /// Adds a folder to the search path and merges its plugins into the cache. Returns how many

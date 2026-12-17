@@ -347,28 +347,40 @@ struct MenuPlugin {
 /// id picked. Each format is scanned the first time its submenu opens, then cached by its host.
 fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     let mut picked = None;
-    ui.menu_button(crate::localization::text("CLAP"), |ui| match soundcraft_clap_host::scan_in_background() {
-        soundcraft_clap_host::ScanState::Ready(list) => {
-            let list = list.into_iter().filter(|d| d.is_instrument == instruments);
-            if let Some(p) =
-                vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No CLAP plugins found")
-            {
-                picked = Some(p);
-            }
+    ui.menu_button(crate::localization::text("CLAP"), |ui| {
+        let blocks = soundcraft_clap_host::scans_in_process() && soundcraft_clap_host::cached().is_none();
+        if !scan_now(ui, blocks, "Scan CLAP") {
+            return;
         }
-        // The scan runs in helper processes; the menu keeps drawing and fills in when it ends.
-        soundcraft_clap_host::ScanState::Scanning { done, total } => scanning_label(ui, done, total),
+        match soundcraft_clap_host::scan_in_background() {
+            soundcraft_clap_host::ScanState::Ready(list) => {
+                let list = list.into_iter().filter(|d| d.is_instrument == instruments);
+                if let Some(p) =
+                    vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No CLAP plugins found")
+                {
+                    picked = Some(p);
+                }
+            }
+            // The scan runs in helper processes; the menu keeps drawing and fills in when it ends.
+            soundcraft_clap_host::ScanState::Scanning { done, total } => scanning_label(ui, done, total),
+        }
     });
-    ui.menu_button(crate::localization::text("VST3"), |ui| match soundcraft_vst3_host::scan_in_background() {
-        soundcraft_vst3_host::ScanState::Ready(list) => {
-            let list = list.into_iter().filter(|d| d.is_instrument == instruments);
-            if let Some(p) =
-                vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found")
-            {
-                picked = Some(p);
-            }
+    ui.menu_button(crate::localization::text("VST3"), |ui| {
+        let blocks = soundcraft_vst3_host::scans_in_process() && soundcraft_vst3_host::cached().is_none();
+        if !scan_now(ui, blocks, "Scan VST3") {
+            return;
         }
-        soundcraft_vst3_host::ScanState::Scanning { done, total } => scanning_label(ui, done, total),
+        match soundcraft_vst3_host::scan_in_background() {
+            soundcraft_vst3_host::ScanState::Ready(list) => {
+                let list = list.into_iter().filter(|d| d.is_instrument == instruments);
+                if let Some(p) =
+                    vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found")
+                {
+                    picked = Some(p);
+                }
+            }
+            soundcraft_vst3_host::ScanState::Scanning { done, total } => scanning_label(ui, done, total),
+        }
     });
     if cfg!(target_os = "macos") {
         ui.menu_button(crate::localization::text("Audio Units"), |ui| {
@@ -389,6 +401,20 @@ fn scanning_label(ui: &mut Ui, done: usize, total: usize) {
 }
 
 /// How often a scan's progress is redrawn while it runs.
+/// Said where a scan would load plugins in this process (no helper processes), before it starts.
+pub(crate) const IN_PROCESS_SCAN_NOTE: &str = "Without helper processes, a scan freezes the window until every plugin has loaded";
+
+/// Whether a format's submenu goes on to scan and list. A scan in this process freezes the window
+/// until it ends, so the submenu does not start one by being opened: it says so and offers the
+/// scan, and goes on only when that is clicked (the scan then runs, and the list follows).
+fn scan_now(ui: &mut Ui, blocks: bool, scan: &str) -> bool {
+    if !blocks {
+        return true;
+    }
+    ui.label(crate::localization::text(IN_PROCESS_SCAN_NOTE));
+    menu_row(ui, false, crate::localization::text(scan))
+}
+
 pub(crate) const SCAN_REFRESH: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// A running scan's progress, as the plugin menus show it.
