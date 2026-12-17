@@ -432,6 +432,29 @@ fn hold_survives_recalling_a_window_configuration() {
     assert_eq!(h.state().ui.color_palette_held, held, "and keeps its colour");
 }
 
+/// What the palette colours isn't saved with a window configuration either, so recalling one keeps the target and
+/// the picked memory location: the next swatch colours it, not the selected tracks.
+#[test]
+fn target_and_picked_item_survive_recalling_a_window_configuration() {
+    let (mut h, kick) = palette_open_on("Kick");
+    let track_color = h.state().engine.session().track(kick).map(|t| t.color);
+    choose(&mut h, "Apply to", "Markers");
+    let verse = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").map(|m| (m.id.0, format!("{} Verse", m.number))).unwrap();
+    choose(&mut h, "Marker", &verse.1);
+    assert_eq!(h.state().ui.color_palette_item, Some(verse.0), "Verse is picked");
+    let layout = serde_json::to_value(soundcraft_ui_egui::UiState::default()).unwrap();
+    soundcraft_ui_egui::panels::windows::recall_configuration(h.state_mut(), &layout).unwrap();
+    h.run_steps(2);
+    assert_eq!(h.state().ui.color_palette_target, soundcraft_ui_egui::panels::PaletteTarget::Markers, "the target stays");
+    assert_eq!(h.state().ui.color_palette_item, Some(verse.0), "and so does the picked memory location");
+    h.state_mut().ui.show_color_palette = true;
+    h.run_steps(2);
+    click(&mut h, "Color 12, row 3");
+    let verse_color = h.state().engine.session().markers.iter().find(|m| m.name == "Verse").and_then(|m| m.color);
+    assert_eq!(verse_color, palette_color(2, 11), "the picked memory location takes the swatch");
+    assert_eq!(h.state().engine.session().track(kick).map(|t| t.color), track_color, "and the track keeps its colour");
+}
+
 /// A Shift click that changes nothing is said through the live region as well as the status bar, since focus stays
 /// on the button.
 #[test]
