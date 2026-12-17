@@ -103,6 +103,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| ed.draw(ui, app));
     if visible {
         if before.2 != ed.message && !ed.message.is_empty() {
+            app.ui.status.clone_from(&ed.message);
             app.ui.announcement = ed.message.clone();
             app.ui.announcements += 1;
         } else if before.0 != ed.selection || before.1 != ed.band || before.3 != ed.tools.more.len() || before.4 != ed.tools.points.len() {
@@ -113,6 +114,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             if !ed.tools.more.is_empty() || !ed.tools.points.is_empty() {
                 msg.push_str(&crate::localized_format!(" Kept areas {}, active points {}", ed.tools.more.len(), ed.tools.points.len()));
             }
+            app.ui.status.clone_from(&msg);
             app.ui.announcement = msg;
             app.ui.announcements += 1;
         }
@@ -466,6 +468,7 @@ impl Editor {
         let (rect, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
         if res.drag_started() || res.clicked() {
             res.request_focus();
+            ui.ctx().data_mut(|d| d.insert_temp(egui::Id::unique("wave_canvas_focus"), res.id));
         }
         res.widget_info(|| {
             egui::WidgetInfo::labeled(

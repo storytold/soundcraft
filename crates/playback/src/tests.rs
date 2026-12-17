@@ -517,7 +517,8 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
     let mut out = vec![0.0f32; 256];
     st.fill(&mut out, 2);
     assert!(grx.try_recv().is_err(), "nothing retired yet");
-    tx.send(Cmd::Audition(Arc::new(soundcraft_model::Session::default()), Vec::new())).unwrap();
+    let preview = soundcraft_model::Session { sample_rate: soundcraft_time::SampleRate::new(44_100).unwrap(), ..Default::default() };
+    tx.send(Cmd::Audition(Arc::new(preview), Vec::new())).unwrap();
     st.fill(&mut out, 2);
     tx.send(Cmd::Session(Arc::clone(&s), Vec::new())).unwrap();
     st.fill(&mut out, 2);
