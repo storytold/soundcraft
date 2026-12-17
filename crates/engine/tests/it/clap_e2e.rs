@@ -127,3 +127,27 @@ fn clap_state_is_captured_stored_and_restored_before_the_first_block() {
     let half = gain_of(e.session());
     assert!((half - reference / 3.0).abs() < 1e-5, "{half} vs {}", reference / 3.0);
 }
+
+/// #2681: a hosted plugin chosen as an insert or an instrument keeps its own initial state. The
+/// session stores only the values the call gave, not the defaults the plugin reports, which a
+/// plugin may report wrongly (all 0 silences it); a built-in plugin still gets its defaults.
+#[test]
+fn a_hosted_plugin_keeps_its_own_state_when_chosen() {
+    install_fixture();
+    let mut e = Engine::default();
+    let fx = e.session_mut().add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    e.execute("mix.insert", &json!({"track": fx.0, "plugin": "clap:org.soundcraft.test.gain"})).unwrap();
+    e.execute("mix.insert", &json!({"track": fx.0, "plugin": "clap:org.soundcraft.test.gain", "params": {"7": 0.5}})).unwrap();
+    e.execute("mix.insert", &json!({"track": fx.0, "plugin": "eq_1band"})).unwrap();
+    let inserts = &e.session().track(fx).unwrap().mixer.inserts;
+    let params = |slot: usize| inserts[slot].as_ref().unwrap().params.clone();
+    assert!(params(0).is_empty(), "no reported defaults stored: {:?}", params(0));
+    assert_eq!(params(1).keys().collect::<Vec<_>>(), ["7"], "only what was given");
+    assert!(!params(2).is_empty(), "a built-in plugin still gets its defaults");
+
+    let inst = e.session_mut().add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    e.execute("mix.instrument", &json!({"track": inst.0, "plugin": "clap:org.soundcraft.test.synth"})).unwrap();
+    let ins = e.session().track(inst).unwrap().instrument.clone().unwrap();
+    assert_eq!(ins.plugin, "clap:org.soundcraft.test.synth");
+    assert!(ins.params.is_empty(), "{:?}", ins.params);
+}
