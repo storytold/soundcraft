@@ -219,8 +219,20 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         // a drag stays one step, as its frames merge.
                         let mut fence = false;
                         let mut cancelled = None;
+                        let mut committed = false;
+                        // The drag's merge key, built only when it is needed.
+                        let merge =
+                            || if instrument { format!("instrument_param:{}:{}", tid.0, p.id) } else { format!("param:{}:{slot}:{}", tid.0, p.id) };
                         if typed {
-                            match value_field(ui, label_text, p, x) {
+                            let (entry, edges) = value_field(ui, label_text, p, x);
+                            // Each of the field's gestures is a gesture of its own: one that begins does not join
+                            // an earlier drag still merging (the field keeps the keyboard after a release, so
+                            // nothing else ends it), and so Escape can only take back the drag it ends.
+                            if edges.began && app.engine.merge_key() == Some(merge().as_str()) {
+                                app.engine.end_merge();
+                            }
+                            committed = edges.committed;
+                            match entry {
                                 Entry::Value(entered) => {
                                     ui.data_mut(|d| d.remove::<Refusal>(refusal_id));
                                     // Any different value typed applies, however close: a typed value is exact.
@@ -245,9 +257,6 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                                 Entry::None => {}
                             }
                         }
-                        // The drag's merge key, built only when it is needed.
-                        let merge =
-                            || if instrument { format!("instrument_param:{}:{}", tid.0, p.id) } else { format!("param:{}:{slot}:{}", tid.0, p.id) };
                         // A cancelled drag takes back its step, so the history is as it was before it. When
                         // it has no step to take back (it ended this pass), the value from before it is
                         // applied instead.
@@ -278,6 +287,10 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
                         }
                         let _ = resp;
                         if fence {
+                            app.engine.end_merge();
+                        }
+                        // A drag that was let go is done: its step is no longer one a cancel can take back.
+                        if committed && app.engine.merge_key() == Some(merge().as_str()) {
                             app.engine.end_merge();
                         }
                         if !typed {
@@ -361,10 +374,19 @@ enum Entry {
     Refused(String),
 }
 
+/// Where a [`value_field`]'s gesture is this pass.
+#[derive(Clone, Copy)]
+struct Edges {
+    /// A gesture (a drag, or a typing run) began.
+    began: bool,
+    /// A gesture ended with its value kept.
+    committed: bool,
+}
+
 /// A parameter's value as a field that takes typed text, with or without its unit ("-6 dB", "2.5k"):
 /// Enter applies it and Escape leaves the value as it was. Text that is no value, blank text
 /// included, is refused and said so through the live region.
-fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -> Entry {
+fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -> (Entry, Edges) {
     use craft_ui::contract::{Bind, Show as _};
     use soundcraft_dsp::Unit;
     let (unit, most, least) = match p.unit {
@@ -399,22 +421,25 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -
         field = field.unit(unit);
     }
     let out = field.show(ui);
+    let edges =
+        Edges { began: out.edit.events.began(), committed: matches!(out.edit.events.ended(), Some(craft_behavior::EditEvent::Commit { .. })) };
     if out.edit.escaped {
         // Escape over typed text leaves the value as it was. Escape during a scrub cancels it: the value
         // from before it comes back, and the scrub leaves no undo step.
-        return match out.edit.events.ended() {
+        let entry = match out.edit.events.ended() {
             Some(craft_behavior::EditEvent::Cancel { before: Some(craft_behavior::Mixed::Same(before)), .. }) => {
                 Entry::Cancelled(p.clamp(*before as f32))
             }
             _ => Entry::None,
         };
+        return (entry, edges);
     }
     // The value is a plain number, which blank text is not, so the field refuses blank text too.
     if out.edit.rejected {
-        return refused(ui, name);
+        return (refused(ui, name), edges);
     }
     let events = &out.edit.events;
-    let Some(v) = events.landed() else { return Entry::None };
+    let Some(v) = events.landed() else { return (Entry::None, edges) };
     let v = p.clamp(*v as f32);
     // A typed value or a step arrives as one `Set`, or as a gesture that begins and ends in one pass. A scrub runs
     // over several passes: its updates, and the commit or cancel that ends it, are frames of one drag.
@@ -424,7 +449,7 @@ fn value_field(ui: &mut Ui, name: &str, p: &soundcraft_dsp::ParamInfo, x: f32) -
         Some(_) => events.began() && !updated,
         None => false,
     };
-    if entered { Entry::Value(v) } else { Entry::Scrubbed(v) }
+    (if entered { Entry::Value(v) } else { Entry::Scrubbed(v) }, edges)
 }
 
 /// Says that the entry in `name`'s field was refused, through the live region.

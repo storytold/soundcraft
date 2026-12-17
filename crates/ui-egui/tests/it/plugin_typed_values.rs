@@ -221,6 +221,62 @@ fn escape_during_a_scrub_writes_no_default_and_keeps_redo() {
     assert_eq!(h.state().engine.redo_label().map(str::to_string), redo, "the cancelled scrub cleared Redo");
 }
 
+/// Presses on `from` and drags right over `frames` passes; returns where the pointer is.
+fn press_and_drag(h: &mut Harness<'_, SoundApp>, from: egui::Pos2, frames: usize) -> egui::Pos2 {
+    h.event(Event::PointerMoved(from));
+    h.run_steps(1);
+    h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
+    h.run_steps(1);
+    for i in 1..=frames {
+        h.event(Event::PointerMoved(from + vec2(6.0 * i as f32, 0.0)));
+        h.run_steps(1);
+    }
+    from + vec2(6.0 * frames as f32, 0.0)
+}
+
+fn release(h: &mut Harness<'_, SoundApp>, at: egui::Pos2) {
+    h.event(Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
+    h.run_steps(2);
+}
+
+/// Escape during a second scrub takes back only that scrub: the first, let go before it began,
+/// keeps its value and its undo step.
+#[test]
+fn escape_during_a_second_scrub_keeps_the_first() {
+    let (mut h, kick) = kick_eq();
+    let steps = undo_steps(&h);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Input").rect().center();
+    let to = press_and_drag(&mut h, from, 6);
+    release(&mut h, to);
+    let first = value(&h, kick, "input_gain");
+    assert_ne!(first, 6.0, "the scrub did not move Input");
+    let to = press_and_drag(&mut h, from, 4);
+    assert_ne!(value(&h, kick, "input_gain"), first, "the second scrub did not move Input");
+    key(&mut h, Key::Escape);
+    release(&mut h, to);
+    assert_eq!(value(&h, kick, "input_gain"), first, "Escape took back the first scrub too");
+    assert_eq!(undo_steps(&h), steps + 1, "the first scrub's step is gone, or the second left one");
+}
+
+/// After a scrub is let go, Escape on a press that moves nothing, and Escape over typed text,
+/// leave the scrub's value and its undo step alone.
+#[test]
+fn escape_after_a_finished_scrub_keeps_it() {
+    let (mut h, kick) = kick_eq();
+    let steps = undo_steps(&h);
+    let from = h.get_by_role_and_label(Role::SpinButton, "Input").rect().center();
+    let to = press_and_drag(&mut h, from, 6);
+    release(&mut h, to);
+    let first = value(&h, kick, "input_gain");
+    assert_ne!(first, 6.0, "the scrub did not move Input");
+    let at = press_and_drag(&mut h, from, 0);
+    key(&mut h, Key::Escape);
+    release(&mut h, at);
+    assert_eq!((value(&h, kick, "input_gain"), undo_steps(&h)), (first, steps + 1), "Escape on a still press undid the scrub");
+    type_into(&mut h, "Input", "-3 dB", Key::Escape);
+    assert_eq!((value(&h, kick, "input_gain"), undo_steps(&h)), (first, steps + 1), "Escape over typed text undid the scrub");
+}
+
 /// A parameter shown in whole numbers (semitones) moves by a whole one per arrow press, so each
 /// press shows in the field.
 #[test]
