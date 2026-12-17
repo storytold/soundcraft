@@ -459,6 +459,19 @@ impl SoundApp {
         self.engine.transport_requests = reqs;
     }
 
+    /// How many times the player has cancelled the auditions sent before a Stop or Locate.
+    fn audition_cuts(&self) -> Option<u64> {
+        self.player.as_ref().map(soundcraft_playback::Player::audition_cuts)
+    }
+
+    /// The player cancelled the auditions sent before a Stop or Locate since it had `cuts`: the
+    /// ones still waiting (asked for before that command) go too.
+    fn drop_cut_auditions(&self, cuts: Option<u64>, waiting: &mut Vec<TransportRequest>) {
+        if self.audition_cuts() != cuts {
+            waiting.clear();
+        }
+    }
+
     /// One audition to the player: `velocity` 0 releases `note`, no `note` releases them all.
     fn send_audition(&self, track: soundcraft_model::TrackId, note: Option<u8>, velocity: u8) {
         use soundcraft_mix::AuditionEvent;
@@ -478,11 +491,11 @@ impl SoundApp {
         self.sync_live_audio();
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         // Auditions go after the session update that follows ([`Self::forward_auditions`]): the
-        // track they sound on may be new in it.
-        let (mut auditions, reqs): (Vec<_>, Vec<_>) = reqs.into_iter().partition(|r| matches!(r, TransportRequest::Audition { .. }));
-        auditions.append(&mut self.engine.transport_requests);
-        self.engine.transport_requests = auditions;
+        // track they sound on may be new in it. A Stop or Locate the player gets meanwhile
+        // cancels those asked for before it, as it would have had they gone out first.
+        let mut auditions = Vec::new();
         for r in reqs {
+            let cuts = self.audition_cuts();
             match r {
                 TransportRequest::ResetSession => {
                     if let Some(p) = &self.player {
@@ -580,9 +593,12 @@ impl SoundApp {
                 }
                 TransportRequest::Scrub(at) => self.engine.transport.position = at,
                 TransportRequest::AllNotesOff => {}
-                TransportRequest::Audition { track, note, velocity } => self.send_audition(track, note, velocity),
+                TransportRequest::Audition { track, note, velocity } => auditions.push(TransportRequest::Audition { track, note, velocity }),
             }
+            self.drop_cut_auditions(cuts, &mut auditions);
         }
+        auditions.append(&mut self.engine.transport_requests);
+        self.engine.transport_requests = auditions;
         // Read back the position.
         if let Some(p) = &self.player {
             let playing = p.is_playing();

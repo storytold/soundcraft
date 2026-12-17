@@ -22,6 +22,8 @@ pub(crate) struct AuditionQueue {
     read: AtomicUsize,
     writers: Mutex<()>,
     lost: AtomicBool,
+    /// How many times a Stop or Locate cut the queue ([`Self::cut`]).
+    cuts: AtomicU64,
 }
 
 impl Default for AuditionQueue {
@@ -34,6 +36,7 @@ impl Default for AuditionQueue {
             read: AtomicUsize::new(0),
             writers: Mutex::new(()),
             lost: AtomicBool::new(false),
+            cuts: AtomicU64::new(0),
         }
     }
 }
@@ -79,6 +82,24 @@ impl AuditionQueue {
         self.write.load(Ordering::Acquire)
     }
 
+    /// UI thread, for a Stop or Locate: where the queue ends now, so that the auditions accepted
+    /// before the command never sound after it ([`before`]). Counted ([`Self::cuts`]).
+    pub(crate) fn cut(&self) -> usize {
+        let _turn = self.writers.lock().unwrap_or_else(PoisonError::into_inner);
+        self.cuts.fetch_add(1, Ordering::Relaxed);
+        self.write.load(Ordering::Relaxed)
+    }
+
+    /// How many cuts there have been: a change says a Stop or Locate went out meanwhile.
+    pub(crate) fn cuts(&self) -> u64 {
+        self.cuts.load(Ordering::Relaxed)
+    }
+
+    /// Audio thread: where the next [`Self::pop_before`] reads.
+    pub(crate) fn next(&self) -> usize {
+        self.read.load(Ordering::Relaxed)
+    }
+
     /// Audio thread: the next audition before `end` ([`Self::end`]), oldest first.
     pub(crate) fn pop_before(&self, end: usize) -> Option<Audition> {
         let n = self.events.len();
@@ -100,6 +121,12 @@ impl AuditionQueue {
     pub(crate) fn take_lost(&self) -> bool {
         self.lost.swap(false, Ordering::AcqRel)
     }
+}
+
+/// Whether queue place `at` comes before `cut` (places count up and wrap around).
+pub(crate) fn before(at: usize, cut: usize) -> bool {
+    let d = cut.wrapping_sub(at);
+    d != 0 && d <= usize::MAX / 2
 }
 
 #[cfg(test)]

@@ -973,6 +973,33 @@ fn an_audition_plays_on_a_stopped_track_that_is_not_armed_and_its_release_lets_t
     assert!(!heard(&mut st, tail), "a loss left the note held");
 }
 
+/// A Stop or Locate cancels the auditions sent before it, also when both reach the audio thread
+/// in the same callback (the auditions are taken before the commands), and keeps those sent after.
+#[test]
+fn a_stop_or_locate_cancels_the_auditions_sent_before_it_only() {
+    use soundcraft_mix::{Audition, AuditionEvent};
+    for locate in [false, true] {
+        let (mut st, tx, _feed, mut s, t) = keyboard_session();
+        s.track_mut(t).unwrap().mixer.record_arm = false;
+        tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+        assert!(!heard(&mut st, 4));
+        let on = |note| Audition { track: t, event: AuditionEvent::On { note, velocity: 100 } };
+        // As `Player::stop` and `Player::locate` send it: the cut, then the command.
+        let reset = |st: &AudioState| {
+            tx.send(Cmd::CutAuditions(st.shared.audition.cut())).unwrap();
+            tx.send(if locate { Cmd::Locate(0) } else { Cmd::Stop }).unwrap();
+        };
+        assert!(st.shared.audition.push(on(60)));
+        reset(&st);
+        assert!(!heard(&mut st, 4), "locate {locate}: the key sent before is not heard after");
+        assert!(!st.mix.auditioning(), "locate {locate}: and holds nothing");
+        assert!(st.shared.audition.push(on(62)));
+        reset(&st);
+        assert!(st.shared.audition.push(on(64)));
+        assert!(heard(&mut st, 4), "locate {locate}: the key sent after sounds");
+    }
+}
+
 #[test]
 fn a_full_midi_queue_releases_the_held_note_and_the_pedal_of_its_port_only() {
     // Either queue overflows: the one from the device (1024 events) and the audio thread's own

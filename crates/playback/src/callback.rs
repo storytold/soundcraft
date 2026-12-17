@@ -159,6 +159,12 @@ pub(crate) struct AudioState {
     /// Ports ([`midi_port_bit`]) that lost events and still have to let go of their notes in
     /// the engine: it is told with the next block it renders.
     midi_lost: u64,
+    /// The audition queue's place of `mix.audition[0]`: the auditions taken for the next block
+    /// are the ones from there on, in order ([`AudioState::take_auditions`]).
+    audition_from: usize,
+    /// Auditions queued before this place were cancelled by a Stop or Locate
+    /// ([`Cmd::CutAuditions`]): they are dropped, whether already taken or still queued.
+    audition_cut: usize,
     /// For each port (by the place of its bit in `midi_lost`), the time up to which its losses
     /// were dealt with at their mark in the queue: the port's flag for the same loss, seen a
     /// callback later, is not a second loss.
@@ -264,6 +270,8 @@ impl AudioState {
             midi_pending: Vec::with_capacity(MIDI_EVENTS),
             midi_delay: 0,
             midi_lost: 0,
+            audition_from: 0,
+            audition_cut: 0,
             midi_loss_seen: [i64::MIN; 64],
             midi_flag_seen: [i64::MIN; 64],
             midi_speed: 1.0,
@@ -297,6 +305,15 @@ impl AudioState {
                     // Its times are on its own clock.
                     self.midi_loss_seen = [i64::MIN; 64];
                     self.midi_flag_seen = [i64::MIN; 64];
+                }
+                Cmd::CutAuditions(cut) => {
+                    self.audition_cut = cut;
+                    // Those already taken for the next block that were queued before the cut go:
+                    // the Stop or Locate after this resets the engine, and they would sound after it.
+                    let d = cut.wrapping_sub(self.audition_from);
+                    let k = if crate::audition::before(self.audition_from, cut) { d.min(self.mix.audition.len()) } else { 0 };
+                    self.mix.audition.drain(..k);
+                    self.audition_from = self.audition_from.wrapping_add(k);
                 }
                 Cmd::Forget(gone) => {
                     self.unsent.forget(&gone);
@@ -668,7 +685,16 @@ impl AudioState {
         // taken in this block, and the release that recovers from it comes after.
         let lost = self.shared.audition.take_lost();
         let end = self.shared.audition.end();
-        while let Some(a) = self.shared.audition.pop_before(end) {
+        loop {
+            let at = self.shared.audition.next();
+            let Some(a) = self.shared.audition.pop_before(end) else { break };
+            // Queued before a Stop or Locate already handled: cancelled.
+            if crate::audition::before(at, self.audition_cut) {
+                continue;
+            }
+            if self.mix.audition.is_empty() {
+                self.audition_from = at;
+            }
             if self.mix.audition.len() < self.mix.audition.capacity() {
                 self.mix.audition.push(a);
             } else {

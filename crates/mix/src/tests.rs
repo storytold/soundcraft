@@ -2313,6 +2313,52 @@ fn an_audition_that_starts_as_a_clip_note_ends_outlasts_the_clips_note_off() {
 }
 
 #[test]
+fn an_audition_released_in_the_block_of_the_clips_note_off_lets_the_clip_end_its_note() {
+    // The clip plays C4 (60) from 0 to 24 000 samples: its note-off falls 448 frames into block 46.
+    let s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.monitor_only = false;
+    for b in 0..47i64 {
+        eng.audition.clear();
+        match b {
+            10 => eng.audition.push(Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } }),
+            46 => eng.audition.push(Audition { track: t, event: AuditionEvent::Off { note: 60 } }),
+            _ => {}
+        }
+        eng.render(&s, b * 512, 512, &mut out);
+    }
+    eng.audition.clear();
+    assert!(peak(&out[0][..400]) > 0.01, "the audition's release cut the clip's note before its note-off");
+    for b in 47..600i64 {
+        eng.render(&s, b * 512, 512, &mut out);
+    }
+    assert!(peak(&out[0]) < 1e-4, "the clip's note-off in the release's block did not end the note");
+    assert!(!eng.auditioning());
+}
+
+#[test]
+fn an_audition_started_in_the_block_of_a_device_release_outlasts_it() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    s.track_mut(t).unwrap().mixer.record_arm = true;
+    let mut eng = MixEngine::new(48_000.0, 512);
+    // A keyboard holds C4; in one block the editor auditions C4 and the keyboard lets go of it.
+    live_peak(&mut eng, &s, &[(0x90, 60, 100)], 4);
+    eng.audition.clear();
+    eng.audition.push(Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } });
+    eng.midi.clear();
+    eng.midi.push(LiveMidi { offset: 100, port: 0, status: 0x80, data1: 60, data2: 0 });
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    eng.audition.clear();
+    eng.midi.clear();
+    assert!(audition_peak(&mut eng, &s, &[], 40) > 0.01, "the device's release in the same block cut the audition");
+    assert!(audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::Off { note: 60 } }], 400) < 1e-4, "its own release ends it");
+}
+
+#[test]
 fn a_release_reaches_an_audition_on_a_track_made_inactive() {
     let mut s = synth_session(-6.0);
     let t = s.tracks[0].id;
