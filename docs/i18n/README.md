@@ -3,11 +3,12 @@
 Working files for SoundCraft's own catalog (`zh-Hans`). The runtime mechanism and the language list
 are described in [`../localization.md`](../localization.md); the translator workflow in
 [`../localization-zh-hans.md`](../localization-zh-hans.md); wording decisions in
-[`glossary.md`](glossary.md).
+[`glossary.md`](glossary.md) and, for Japanese, [`glossary-ja.md`](glossary-ja.md).
 
 | Path | What |
 |---|---|
 | `tools/gen_zh_hans_locale.py` | turns `crates/ui-egui/src/i18n/zh-hans.tsv` into `crates/ui-egui/locales/zh-Hans/mod.rs`; `--check` is the CI/`xtask`-style staleness gate |
+| `tools/gen_ja_locale.py` | turns `crates/ui-egui/src/i18n/ja.tsv` into `crates/ui-egui/locales/ja/mod.rs` (`@error` rows become the engine error templates); `--check` fails when it is out of date |
 | `tools/subset_web_font.py` | rebuilds `assets/fonts/NotoSansSC-SoundCraftSubset.ttf` from the catalog's glyph set and the pinned Noto Sans SC source |
 
 ## Why the catalog lives here

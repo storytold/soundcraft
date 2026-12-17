@@ -1,6 +1,6 @@
 # Localization
 
-SoundCraft's interface ships in English and 简体中文 (Simplified Chinese), and English source text
+SoundCraft's interface ships in English, 简体中文 (Simplified Chinese) and 日本語 (Japanese) among others, and English source text
 is the key: the strings in the code are what the catalogs translate, so a missing translation falls
 back to readable English instead of an empty label. Catalogs are compiled into the binary; a
 release has no catalog files to install or find, and the web build carries them too.
@@ -16,6 +16,7 @@ This page describes the mechanism. For the Chinese catalog itself see
 |---|---|---|---|
 | English (source) | `en` | — (the strings live in the code) | fallback for every catalog |
 | 简体中文 — Simplified Chinese | `zh-Hans` | [`crates/ui-egui/locales/zh-Hans/mod.rs`](../crates/ui-egui/locales/zh-Hans/mod.rs) | generated from [`zh-hans.tsv`](../crates/ui-egui/src/i18n/zh-hans.tsv) |
+| 日本語 — Japanese | `ja` | [`crates/ui-egui/locales/ja/mod.rs`](../crates/ui-egui/locales/ja/mod.rs) | generated from [`ja.tsv`](../crates/ui-egui/src/i18n/ja.tsv) by `docs/i18n/tools/gen_ja_locale.py`; `@error` rows are engine error templates |
 | Português (Brasil) — Portuguese (Brazil) | `pt-BR` | [`crates/ui-egui/locales/pt-BR/mod.rs`](../crates/ui-egui/locales/pt-BR/mod.rs) | hand-written |
 
 The registry is the `Language` enum in
@@ -84,6 +85,10 @@ egui's bundled faces carry no Han glyphs, so the interface needs a CJK fallback
   ```
 
   and keep [`ATTRIBUTION.md`](../ATTRIBUTION.md) in step; `cargo xtask assets` enforces that.
+- Every build embeds `assets/fonts/NotoSansJP-Regular.otf` (Noto Sans JP, OFL-1.1, the `SubsetOTF/JP`
+  build of the Noto CJK fonts) so Japanese draws the same everywhere. A Japanese interface puts it
+  ahead of the operating system's Han and Hangul faces, so Han glyphs take Japanese shapes; any
+  other interface appends it as the last fallback, where it supplies kana and nothing else.
 - Han comes before the Hangul fallback for every interface language except Korean, so a Chinese
   interface and Chinese names draw Chinese shapes even where fontconfig would resolve the Korean
   face of Noto Sans CJK first.

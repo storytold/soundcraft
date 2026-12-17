@@ -20,3 +20,22 @@ Rules when editing: keep the format documented at the top of the TSV, keep every
 placeholder (and its format spec) exactly, keep a trailing `…` in menu items, and run
 `python3 docs/i18n/tools/gen_zh_hans_locale.py` followed by
 `cargo test -p soundcraft-ui-egui --lib`.
+
+Japanese
+--------
+`crates/ui-egui/src/i18n/ja.tsv` holds SoundCraft's Japanese translation, under the same license
+(MIT OR Apache-2.0). `crates/ui-egui/locales/ja/mod.rs` is generated from it by
+`docs/i18n/tools/gen_ja_locale.py`; edit the TSV, never the module. Its `@error` rows are engine
+error message templates.
+
+Provenance: the catalog was first contributed by Utakata (GitHub: Utakata) in
+storytold/soundcraft#1170, AI-assisted, written from the plain meaning of the English source. It was
+ported to the `locales/` mechanism, matched against the current source strings (placeholders
+renamed to the current names, rows for strings that no longer exist dropped) and reviewed by C0uki.
+No translated string, glossary or translation memory from another product was copied.
+
+The strings the first catalog did not cover (about 900 UI strings and 80 engine error templates) were
+translated for this port, AI-assisted, with the term decisions recorded in `docs/i18n/glossary-ja.md`.
+One error template, whose `{plural}` suffix has no Japanese counterpart, stays in English.
+
+Review status: AI-assisted, not yet read by a native-speaking audio engineer.
