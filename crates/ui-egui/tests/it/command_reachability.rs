@@ -138,3 +138,14 @@ fn remove_sync_point_follows_identify_and_is_greyed_out_without_a_point() {
     app.engine.execute("clip.identify_sync_point", &serde_json::json!({})).unwrap();
     assert!(menus::item_state(&app, path, id.as_deref()).0);
 }
+
+#[test]
+fn clip_mute_actions_are_distinct_in_the_edit_menu() {
+    let extra = menus::ui_aliases();
+    let tree = menus::tree();
+    let edit = tree.iter().find(|n| n.label == "Edit").unwrap();
+    for (label, id) in [("Mute", "edit.mute_clips"), ("Invert Clip Mute", "edit.invert_clip_mute")] {
+        let leaf = edit.children.iter().find(|n| n.label == label).unwrap();
+        assert_eq!(menus::command_for_path(&leaf.path, &extra).as_deref(), Some(id));
+    }
+}

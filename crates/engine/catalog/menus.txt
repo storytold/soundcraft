@@ -97,6 +97,7 @@ Edit > Separate > At Transients
 Edit > Heal Separation
 Edit > Consolidate
 Edit > Mute
+Edit > Invert Clip Mute
 Edit > Copy Selection to... > Target Playlist
 Edit > Copy Selection to... > New Playlist
 Edit > Copy Selection to... > Duplicate of Main Playlist
