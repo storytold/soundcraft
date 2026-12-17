@@ -232,9 +232,41 @@ struct ClipGeom<'a> {
     /// The pitch range a MIDI clip's notes are drawn across (see [`midi_pitch_span`]).
     pitches: (u8, u8),
     /// The x span drawn in the selected colours: the whole clip when it is selected, the part the
-    /// time selection covers when it covers only part, else none.
+    /// time selection covers when it covers only part, else none. Muted and dimmed clips keep
+    /// their own look, so it is none for them.
     covered: Option<(f32, f32)>,
+    /// The body colour of the `covered` span.
+    covered_body: Color32,
 }
+
+impl ClipGeom<'_> {
+    /// The clip's x spans left of, inside and right of `covered`, each with whether it is drawn
+    /// in the selected colours.
+    fn spans(&self) -> [(f32, f32, bool); 3] {
+        let (a, b) = self.covered.unwrap_or((self.x1, self.x1));
+        [(self.x0, a, false), (a, b, true), (b, self.x1, false)]
+    }
+
+    /// Calls `draw` once for each non-empty span of the clip, with `painter` clipped to that span
+    /// and whether the span is drawn in the selected colours.
+    fn each_span(&self, painter: &egui::Painter, mut draw: impl FnMut(&egui::Painter, bool)) {
+        for (from, to, selected) in self.spans() {
+            if to > from {
+                draw(&painter.with_clip_rect(painter.clip_rect().intersect(Rect::from_x_y_ranges(from..=to, self.r.y_range()))), selected);
+            }
+        }
+    }
+}
+
+/// Lines drawn straight on a clip body (the gain line, the fade curves), at `alpha`: white on the
+/// muted unselected bodies, near black on the bright selected ones.
+pub(super) fn mark_ink(selected: bool, alpha: u8) -> Color32 {
+    if selected { Color32::from_rgba_unmultiplied(16, 16, 18, alpha) } else { Color32::from_rgba_unmultiplied(255, 255, 255, alpha) }
+}
+
+/// How opaque the clip gain line and its breakpoints are: enough for the dark ink to keep 3:1 on
+/// the darkest selected body.
+pub(super) const GAIN_LINE_ALPHA: u8 = 190;
 
 /// The lowest and highest pitch a MIDI clip's lane shows, worked out once per clip and frame: its
 /// notes with a little room, or two octaves around middle C when it has none.
@@ -277,7 +309,8 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
     let prev = crossfade_partner(cl.clips, clip);
     let pitches = midi_pitch_span(clip);
     let (body, wave) = paint(selected);
-    let mut g = ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut, pitches, covered: None };
+    let mut g =
+        ClipGeom { r, body_r, vis, x0, x1, body, wave, selected, dim, fade_in, fade_out, prev, cut, pitches, covered: None, covered_body: body };
     // A clip the selection covers only in part is drawn in up to three side-by-side parts, the
     // covered one in the selected colours, so every point of it is painted once: it looks the
     // same as a clip the selection covers whole, transparency included. Muted and dimmed clips keep
@@ -289,8 +322,11 @@ pub(super) fn draw_clip(cl: &ClipLane<'_>, clip: &Clip, cut: ClipCut, dim: bool)
         (snap(x_of(s, tl, sel.start).max(x0)), snap(x_of(s, tl, sel.end).min(x1)))
     });
     g.covered = match part {
-        Some((a, b)) if b > a => Some((a, b)),
-        _ if selected => Some((x0, x1)),
+        Some((a, b)) if b > a => {
+            g.covered_body = paint(true).0;
+            Some((a, b))
+        }
+        _ if selected && !greyed => Some((x0, x1)),
         _ => None,
     };
     match part {
@@ -368,12 +404,13 @@ fn draw_clip_content(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
                     }
                 }
             } else {
-                painter.text(
+                text_pill(
+                    painter,
                     body_r.center(),
                     Align2::CENTER_CENTER,
-                    crate::localization::text("media offline"),
+                    crate::localization::text("media offline").to_owned(),
                     regular(10.0),
-                    Color32::from_rgb(220, 120, 120),
+                    Color32::WHITE,
                 );
             }
         }
@@ -432,8 +469,7 @@ fn draw_crossfade_tail(cl: &ClipLane<'_>, g: &ClipGeom<'_>) {
             if prev.muted || dim { Color32::from_rgb(70, 70, 70) } else { crate::theme::crossfade_tail(prev.color.unwrap_or(track.color), selected) }
         };
         // The tail takes the colours of the part of this clip it lies over.
-        let (a, b) = g.covered.unwrap_or((x1, x1));
-        for (from, to, selected) in [(xf.min.x, a, false), (a, b, true), (b, xf.max.x, false)] {
+        for (from, to, selected) in g.spans() {
             let part = Rect::from_x_y_ranges(from.max(xf.min.x)..=to.min(xf.max.x), xf.y_range());
             if part.width() > 0.0 {
                 let canvas = crate::waveform::Canvas { painter: &painter.with_clip_rect(painter.clip_rect().intersect(part)), s, tl };
@@ -450,49 +486,65 @@ fn draw_gain_line(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     // Clip gain line, drawn from the same points its hit-test uses.
     let show_gain = s.edit.flag("view.clip.gain_line") && (!clip.gain_env.is_empty() || clip.gain_db.abs() > 0.01 || track.view == "clip_gain");
     if show_gain && body_r.height() > 12.0 {
-        let col = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
         let pts = super::gain_line::line_points(s, tl, clip, body_r);
         // Breakpoints a trim has left past the clip's edges stay in the envelope but draw nothing.
         let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
-        for p in pts.iter().skip(1).take(clip.gain_env.len()) {
-            painter.circle_filled(*p, 2.5, col);
-        }
-        painter.add(Shape::line(pts, Stroke::new(1.0, col)));
+        // Each part of the clip takes the ink that reads on its body.
+        g.each_span(&painter, |painter, selected| {
+            let col = mark_ink(selected, GAIN_LINE_ALPHA);
+            for p in pts.iter().skip(1).take(clip.gain_env.len()) {
+                painter.circle_filled(*p, 2.5, col);
+            }
+            painter.add(Shape::line(pts.clone(), Stroke::new(1.0, col)));
+        });
     }
     if !dim && let Some(icon) = clip_gain_icon(s, tl, lane, clip) {
+        // The icon and its value sit on a pill like the name's, so they read on any body.
         let col = Color32::from_rgba_unmultiplied(255, 255, 255, 200);
+        let painter = painter.with_clip_rect(body_r.intersect(painter.clip_rect()));
+        let galley = painter.layout_no_wrap(format!("{:+.1} dB", clip.gain_db), regular(9.5), Color32::WHITE);
+        let text_x = icon.max.x + 3.0;
+        let pill = Rect::from_min_max(pos2(icon.min.x - 2.0, icon.min.y - 1.0), pos2(text_x + galley.size().x + PILL_PAD, icon.max.y + 1.0));
+        painter.rect_filled(pill, CornerRadius::same(3), PILL_BG);
         painter.line_segment([pos2(icon.center().x, icon.min.y), pos2(icon.center().x, icon.max.y)], Stroke::new(1.0, col));
         painter.rect_filled(Rect::from_center_size(pos2(icon.center().x, icon.center().y + 2.0), vec2(icon.width(), 3.0)), 1.0, col);
-        painter.text(pos2(icon.max.x + 3.0, icon.center().y), Align2::LEFT_CENTER, format!("{:+.1} dB", clip.gain_db), regular(9.5), col);
+        painter.galley(pos2(text_x, icon.center().y - galley.size().y * 0.5), galley, Color32::WHITE);
     }
 }
 
 /// The fade curves, their midpoint handles and the crossfade partner's fade-out.
 fn draw_fades(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
     let ClipLane { app, painter, s, track, tl, .. } = *cl;
-    let ClipGeom { body_r, vis, x0, x1, body, dim, fade_in, fade_out, prev, .. } = *g;
-    let fade_col = Color32::from_rgba_unmultiplied(255, 255, 255, 90);
+    let ClipGeom { body_r, vis, x0, x1, body, covered_body, dim, fade_in, fade_out, prev, .. } = *g;
+    let in_covered = |x: f32| g.covered.is_some_and(|(a, b)| (a..=b).contains(&x));
+    let vis_painter = painter.with_clip_rect(vis);
+    // Each part of the clip takes the ink that reads on its body.
+    let curve = |pts: Vec<Pos2>| {
+        g.each_span(&vis_painter, |p, selected| {
+            p.add(Shape::line(pts.clone(), Stroke::new(1.2, mark_ink(selected, 90))));
+        });
+    };
     for (side, fade) in [(true, fade_in), (false, fade_out)] {
         if fade.len <= 0 {
             continue;
         }
         let (a, b) =
             if side { (x0, x_of(s, tl, clip.start.saturating_add(fade.len))) } else { (x_of(s, tl, clip.end().saturating_sub(fade.len)), x1) };
-        let pts = fade_curve_points(fade, side, a, b, body_r, painter.ctx().pixels_per_point());
-        painter.with_clip_rect(vis).add(Shape::line(pts, Stroke::new(1.2, fade_col)));
+        curve(fade_curve_points(fade, side, a, b, body_r, painter.ctx().pixels_per_point()));
         let midpoint = fade_control_position(fade, a, b, body_r);
         let active = matches!(app.gesture, Some(Gesture::FadeCurve { clip: id, fade_in, .. }) if id == clip.id && fade_in == side);
         let hovered = painter.ctx().input(|i| i.pointer.hover_pos()).is_some_and(|p| near_fade_midpoint(p, midpoint));
         if !dim && s.edit.tool == Tool::Smart && AutoParam::parse(&track.view).is_none() && b - a >= 32.0 && vis.contains(midpoint) {
-            let col = Color32::from_rgba_unmultiplied(255, 255, 255, if active || hovered { 230 } else { 200 });
-            painter.with_clip_rect(vis).circle(midpoint, 3.5, body, Stroke::new(1.0, col));
+            // Filled and ringed like the part of the clip it sits in.
+            let covered = in_covered(midpoint.x);
+            let col = mark_ink(covered, if active || hovered { 230 } else { 200 });
+            vis_painter.circle(midpoint, 3.5, if covered { covered_body } else { body }, Stroke::new(1.0, col));
         }
     }
     // The fade-out of the clip this one crossfades with, drawn over the overlap.
     if let Some(c) = prev.filter(|c| c.fade_out.len > 0) {
         let (a, b) = (x_of(s, tl, c.end().saturating_sub(c.fade_out.len)), x_of(s, tl, c.end()));
-        let pts = fade_curve_points(c.fade_out, false, a, b, body_r, painter.ctx().pixels_per_point());
-        painter.with_clip_rect(vis).add(Shape::line(pts, Stroke::new(1.2, fade_col)));
+        curve(fade_curve_points(c.fade_out, false, a, b, body_r, painter.ctx().pixels_per_point()));
     }
 }
 
@@ -518,7 +570,7 @@ fn draw_clip_overlays(cl: &ClipLane<'_>, clip: &Clip, g: &ClipGeom<'_>) {
         painter.with_clip_rect(r.intersect(lane)).text(pos2(r.min.x.max(lane.min.x) + 4.0, r.max.y - 7.0), Align2::LEFT_CENTER, tt, regular(9.0), ov);
     }
     if s.edit.flag("view.clip.effects_status") && s.edit.values.keys().any(|k| k.starts_with(&format!("clip_fx.{}.", clip.id.0))) {
-        painter.text(pos2(r.max.x - 6.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX", bold(9.0), Color32::from_rgb(250, 230, 120));
+        text_pill(painter, pos2(r.max.x - 4.0, r.max.y - 7.0), Align2::RIGHT_CENTER, "FX".to_owned(), bold(9.0), FX_MARK);
     }
     if s.edit.flag("view.clip.overlap_shadows") && on_top != Some(clip.id) {
         // Shade where a later clip covers this one (crossfades and layered edits). Only clips that
@@ -608,6 +660,17 @@ pub(super) const PILL_MIN_WIDTH: f32 = 12.0;
 /// Black, a little over half opaque, behind white text: dark enough for 4.5:1 even over a white
 /// selected body, so it reads on the light and the dark clip bodies alike.
 pub(super) const PILL_BG: Color32 = Color32::from_black_alpha(150);
+/// The FX mark's pale yellow, light enough for 4.5:1 on the pill.
+pub(super) const FX_MARK: Color32 = Color32::from_rgb(255, 240, 150);
+
+/// `text` in `ink` on a dark pill like the name's, placed by `align` at `at`, so it reads on any
+/// clip body.
+fn text_pill(painter: &egui::Painter, at: Pos2, align: Align2, text: String, font: egui::FontId, ink: Color32) {
+    let galley = painter.layout_no_wrap(text, font, ink);
+    let rect = align.anchor_size(at, galley.size() + vec2(2.0 * PILL_PAD, 2.0));
+    painter.rect_filled(rect, CornerRadius::same(3), PILL_BG);
+    painter.galley(rect.center() - galley.size() * 0.5, galley, ink);
+}
 
 /// Width of the name pill: the text plus its padding, capped to the `room` the clip leaves it (the text is then
 /// cut cleanly at the pill's edge, with no ellipsis). `None` when there is no room for anything useful.

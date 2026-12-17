@@ -397,16 +397,25 @@ pub(super) fn selection_span(s: &Session, track: &Track, tl: Rect, lane: Rect) -
 /// view is left open.
 fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32)) {
     let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
+    let (open_left, open_right) = (x0 < lane.min.x, x1 > lane.max.x);
     if b - a <= 3.0 {
         // Too narrow on screen for an outer and an inner line on each side: a line in each tone
         // side by side, so one of them reads on any clip colour, kept inside the lane at its edges.
-        let x = ((a + b) / 2.0).clamp(lane.min.x + 0.5, lane.max.x - 1.5);
+        // With one side scrolled out of view, the pair stands where the wider edge's lines do on
+        // the side that shows, so it doesn't move as the selection scrolls out; otherwise it is
+        // centred, the outer tone on the left.
+        let (x, edge_left) = match (open_left, open_right) {
+            (true, false) => (x1 - 1.5, false),
+            (false, true) => (x0 + 0.5, true),
+            _ => ((a + b) / 2.0, true),
+        };
+        let x = x.clamp(lane.min.x + 0.5, lane.max.x - 1.5);
         let ys = lane.min.y + 0.5..=lane.max.y - 0.5;
-        painter.vline(x, ys.clone(), Stroke::new(1.0, t.selection_edge));
-        painter.vline(x + 1.0, ys, Stroke::new(1.0, t.selection_edge_inner));
+        let (left, right) = if edge_left { (t.selection_edge, t.selection_edge_inner) } else { (t.selection_edge_inner, t.selection_edge) };
+        painter.vline(x, ys.clone(), Stroke::new(1.0, left));
+        painter.vline(x + 1.0, ys, Stroke::new(1.0, right));
         return;
     }
-    let (open_left, open_right) = (x0 < lane.min.x, x1 > lane.max.x);
     for (inset, color) in [(0.5, t.selection_edge), (1.5, t.selection_edge_inner)] {
         let (left, right) = (x0 + inset, x1 - inset);
         // The inner line only fits inside a selection wider than both of them.

@@ -148,9 +148,9 @@ fn level(v: f32) -> f32 {
     if v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 }
 }
 
-/// One column per physical pixel across the visible part of a channel's band, each summing up a
-/// one-point window of timeline samples anchored to absolute positions, so scrolling doesn't
-/// change what a column shows.
+/// One column per physical pixel across the visible part of a channel's band, and two more on
+/// each side within the band (see `Grid::new`), each summing up a one-point window of timeline
+/// samples anchored to absolute positions, so scrolling doesn't change what a column shows.
 struct Grid {
     vis: Rect,
     tl_x: f32,

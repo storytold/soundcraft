@@ -145,8 +145,9 @@ pub struct Tokens {
     pub selection_veil: Color32,
     /// The 1 px edge around a time selection on a selected track; it contrasts with the lane.
     pub selection_edge: Color32,
-    /// The 1 px line just inside `selection_edge`, contrasting with bright clip bodies where the
-    /// edge itself would not.
+    /// The 1 px line just inside `selection_edge`, in the opposite tone, so one of the two reads on
+    /// any clip body: on the dark theme the inner line is the dark one, on the light theme the
+    /// edge is.
     pub selection_edge_inner: Color32,
     pub playhead: Color32,
     pub insertion: Color32,

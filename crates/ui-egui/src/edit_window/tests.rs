@@ -2185,7 +2185,8 @@ fn the_clip_name_is_a_pill_over_the_waveform_not_a_bar() {
         let pills: Vec<Rect> = shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                Shape::Rect(r) if r.fill == PILL_BG && clip_rect.contains_rect(r.rect) => Some(r.rect),
+                // The pills along the clip's top: the gain value and FX mark sit on pills at its bottom.
+                Shape::Rect(r) if r.fill == PILL_BG && clip_rect.contains_rect(r.rect) && r.rect.min.y < clip_rect.center().y => Some(r.rect),
                 _ => None,
             })
             .collect();
@@ -2893,6 +2894,45 @@ fn a_narrow_selection_still_shows_its_edge_in_both_tones() {
     }
 }
 
+/// A wide selection scrolled almost out of view, with only a sliver of it showing, keeps its edge
+/// where its end really is: the outer tone outermost, on the side that shows, as when more of it
+/// shows.
+#[test]
+fn a_selection_scrolled_almost_out_keeps_its_edge_at_its_end() {
+    let mut h = harness(1);
+    h.state_mut().engine.session_mut().edit.zoom.scroll = 480_000;
+    h.run_steps(2);
+    let tl = timeline(&h);
+    let lane = row(&h, 0);
+    for shown in [1.5_f32, 2.5, 3.0] {
+        for left_open in [true, false] {
+            let s = h.state().engine.session();
+            let spp = s.edit.zoom.samples_per_px;
+            let far = (spp * 200.0) as Samples;
+            // The selection's one end in view, `shown` points inside the timeline's edge.
+            let (start, end) = if left_open {
+                let end = sample_at(s, tl, tl.min.x + shown);
+                ((end - far).max(0), end)
+            } else {
+                let start = sample_at(s, tl, tl.max.x - shown);
+                (start, start + far)
+            };
+            let id = s.tracks[0].id.0;
+            h.state_mut().engine.execute("edit.select", &json!({"tracks": [id], "start": start, "end": end})).unwrap();
+            h.run_steps(2);
+            let s = h.state().engine.session();
+            let at = if left_open { x_of(s, tl, end) } else { x_of(s, tl, start) };
+            let in_lane = |p: &Pos2| lane.contains(*p) && (tl.min.x..=tl.max.x).contains(&p.x);
+            let outer: Vec<f32> = edge_lines(&h).iter().filter(|p| in_lane(p)).map(|p| p.x).collect();
+            let inner: Vec<f32> = edge_lines_in(&h, Tokens::current().selection_edge_inner).iter().filter(|p| in_lane(p)).map(|p| p.x).collect();
+            let place = if left_open { "start scrolled out" } else { "end scrolled out" };
+            assert!(outer.iter().any(|x| (x - at).abs() <= 1.0), "{place}, {shown} pt: the edge stands at the selection's end {at}: {outer:?}");
+            let outermost = |o: &f32| inner.iter().all(|i| if left_open { o > i } else { o < i });
+            assert!(outer.iter().any(outermost), "{place}, {shown} pt: the outer tone is outside the inner line ({outer:?}, {inner:?})");
+        }
+    }
+}
+
 /// With Clip Transparency on, a selected clip's see-through body over its lane is what shows:
 /// the waveform keeps 4.5:1 on that, even for a black clip on the dark theme's dark lane.
 #[test]
@@ -2968,8 +3008,30 @@ fn clip_name_pills_read_on_every_clip_body() {
         for selected in [false, true] {
             let body = clip_colors(rgb, selected).0;
             let pill = crate::theme::composite(PILL_BG, body);
-            let ratio = contrast(Color32::WHITE, pill);
-            assert!(ratio >= 4.5, "white on the pill over {body:?} (selected: {selected}) is only {ratio:.2}:1");
+            // White for the name, the marks, the gain value and the offline notice; the FX mark's yellow.
+            for ink in [Color32::WHITE, super::clips::FX_MARK] {
+                let ratio = contrast(ink, pill);
+                assert!(ratio >= 4.5, "{ink:?} on the pill over {body:?} (selected: {selected}) is only {ratio:.2}:1");
+            }
+        }
+    }
+}
+
+/// The gain line is drawn straight on the clip body: over every selected body, solid or
+/// see-through over its lane, its ink keeps 3:1.
+#[test]
+fn the_gain_line_reads_on_every_selected_body() {
+    let steps = [0u8, 85, 170, 255];
+    for rgb in steps.into_iter().flat_map(|r| steps.into_iter().flat_map(move |g| steps.into_iter().map(move |b| [r, g, b]))) {
+        let solid = clip_colors(rgb, true).0;
+        let see_through = [0u8, 40, 128, 230].map(|v| {
+            let lane = Color32::from_rgb(v, v, v);
+            crate::theme::composite(crate::theme::selected_body_over(rgb, lane, super::clips::CLIP_TRANSPARENCY), lane)
+        });
+        for body in std::iter::once(solid).chain(see_through) {
+            let ink = crate::theme::composite(super::clips::mark_ink(true, super::clips::GAIN_LINE_ALPHA), body);
+            let ratio = contrast(ink, body);
+            assert!(ratio >= 3.0, "the gain line over {body:?} is only {ratio:.2}:1");
         }
     }
 }
@@ -3257,13 +3319,15 @@ fn a_trim_drag_draws_no_gain_line_past_the_previewed_edge() {
     let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
     assert!(preview.end() < old_a.start + 80_000, "the breakpoint is past the previewed end");
     let end = clip_x(&h, preview.end());
-    let gain = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
+    // The gain line's ink on an unselected and on a selected body.
+    let inks = [false, true].map(|selected| super::clips::mark_ink(selected, super::clips::GAIN_LINE_ALPHA));
+    let gain = |c: Color32| inks.contains(&c);
     let r = row(&h, 0);
     let mut drawn = 0;
     for c in &h.output().shapes {
         let ours = match &c.shape {
-            Shape::Circle(k) => k.fill == gain && r.contains(k.center),
-            Shape::Path(p) => p.stroke.color == egui::epaint::ColorMode::Solid(gain) && p.points.iter().any(|q| r.contains(*q)),
+            Shape::Circle(k) => gain(k.fill) && r.contains(k.center),
+            Shape::Path(p) => matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if gain(c)) && p.points.iter().any(|q| r.contains(*q)),
             _ => false,
         };
         if ours {
