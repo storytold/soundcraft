@@ -11,8 +11,10 @@ impl Editor {
             lab.config["essential"] = json!({"key":key,"role":"Auto"});
             lab.reports["essential"] = serde_json::Value::Null;
         }
+        let busy = lab.running() || soundcraft_engine::file_access::current().is_some();
         let p = &mut lab.config["essential"];
-        if ui.button(text("Suggest role with AI")).clicked() {
+        if !busy && ui.button(text("Suggest role with AI")).clicked() {
+            lab.reports["essential"] = serde_json::Value::Null;
             p["role"] = json!("Auto");
             self.launch(ui, app, "essential", Action::Analyze);
             return;

@@ -45,6 +45,12 @@ pub(super) fn check(ui: &mut Ui, p: &mut Value, key: &str, label: &str, default:
     ui.checkbox(&mut v, text(label));
     p[key] = json!(v);
 }
+
+impl Lab {
+    pub(super) fn running(&self) -> bool {
+        self.job.is_some()
+    }
+}
 impl Editor {
     pub(super) fn studio_voice(&mut self, ui: &mut Ui, app: &mut SoundApp) {
         let p = &mut self.studio.lab.config["studio_voice"];
@@ -59,7 +65,9 @@ impl Editor {
     pub(super) fn process_buttons(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str) {
         ui.horizontal_wrapped(|ui| {
             if ui.button(text("Original")).clicked() {
-                self.listen(app, &self.params(tool), "before");
+                let mut original = self.params(tool);
+                original["channel"] = json!("both");
+                self.listen(app, &original, "before");
             }
             if ui.button(text("Preview")).clicked() {
                 self.launch(ui, app, tool, Action::Preview);
@@ -70,6 +78,10 @@ impl Editor {
         });
     }
     pub(super) fn launch(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str, action: Action) {
+        if soundcraft_engine::file_access::current().is_some() {
+            self.message = text("Start offline processing locally").to_string();
+            return;
+        }
         if self.studio.lab.job.is_some() {
             return;
         }
@@ -80,6 +92,7 @@ impl Editor {
             map.extend(extra.clone());
         }
         params["tool"] = json!(tool);
+        params["export_path"] = json!(self.studio.lab.master_path);
         let source = app.engine.session_arc();
         let flag = Arc::new(AtomicBool::new(false));
         let cancel = flag.clone();
@@ -129,10 +142,14 @@ impl Editor {
             return;
         }
         let tool = p["tool"].as_str().unwrap_or_default();
+        if tool == "tune" && ["key", "scale", "correction"].iter().any(|k| p[*k] != self.studio.lab.config[tool][*k]) {
+            self.message = text("Pitch settings changed. Detect notes again.").to_string();
+            return;
+        }
         self.studio.lab.reports[tool] = render.report.clone();
         self.message = match job.action {
             Action::Analyze => String::new(),
-            Action::Export => render.export_master(std::path::Path::new(&self.studio.lab.master_path)).map_or_else(
+            Action::Export => render.export_master(std::path::Path::new(p["export_path"].as_str().unwrap_or_default())).map_or_else(
                 |e| e.to_string(),
                 |r| {
                     crate::localized_format!(

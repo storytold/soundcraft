@@ -38,7 +38,8 @@ def process(x, rate, p):
     target = number(p, "seconds", 10., .25, 3600.)
     inside = target*rate - (x.shape[1]-b[-1]+b[0])
     count = round(inside/np.mean(np.diff(b)))
-    if not 2 <= count <= 512 or target*rate*x.shape[0]>16777216:
+    count=max(2,min(count,512))
+    if inside<=0 or target*rate*x.shape[0]>16777216:
         raise ValueError("Choose a target within the page with room for two bars and the tail")
     bars = [x[:,a:z] for a,z in zip(b,b[1:])]
     features = np.stack([profile(v,rate) for v in bars])
@@ -60,6 +61,16 @@ def process(x, rate, p):
     if not 2<=len(order)<=512 or min(order)<0 or max(order)>=n:
         raise ValueError("Invalid bar numbers")
     length = sum(len(bars[i][0]) for i in order)+x.shape[1]-b[-1]+b[0]
+    if not manual and (length*x.shape[0]>16777216 or not .72<target*rate/length<1.38):
+        # Try nearby counts, then estimate from the observed route, not the global mean.
+        estimate=round(count*inside/max(1,length-x.shape[1]+b[-1]-b[0]))
+        for candidate in dict.fromkeys(k+d for d in (0,-1,1,-2,2,-3,3) for k in (estimate,count)):
+            if candidate==count or not 2<=candidate<=512:
+                continue
+            order=plan(cost,candidate,int(number(p,"variant",0,0,9)))
+            length=sum(len(bars[j][0]) for j in order)+x.shape[1]-b[-1]+b[0]
+            if length*x.shape[0]<=16777216 and .72<target*rate/length<1.38:
+                break
     if length*x.shape[0]>16777216 or not .72<target*rate/length<1.38:
         raise ValueError("Adjust bar order or duration to limit stretching")
     parts = [x[:,:b[0]]]

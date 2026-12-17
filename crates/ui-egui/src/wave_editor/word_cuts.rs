@@ -15,6 +15,7 @@ fn captions(words: &[Value], vtt: bool) -> String {
         let a = stamp(w["start"].as_f64().unwrap_or_default(), vtt);
         let b = stamp(w["end"].as_f64().unwrap_or_default(), vtt);
         let word = w["text"].as_str().unwrap_or_default().replace(['\n', '\r'], " ");
+        let word = if vtt { word.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") } else { word };
         s.push_str(&format!("{}\n{a} --> {b}\n{word}\n\n", i + 1));
     }
     s
@@ -27,6 +28,7 @@ impl Editor {
             lab.config["word_cuts"] = json!({"key":key});
             lab.reports["word_cuts"] = Value::Null;
         }
+        let busy = lab.running() || soundcraft_engine::file_access::current().is_some();
         let p = &mut lab.config["word_cuts"];
         ui.horizontal(|ui| {
             for (code, name) in [("", "Auto"), ("de", "German"), ("en", "English")] {
@@ -36,7 +38,10 @@ impl Editor {
             }
         });
         check(ui, p, "speakers", "Estimate two speakers", false);
-        if ui.button(text("Transcribe selection")).clicked() {
+        if ui.add_enabled(!busy, egui::Button::new(text("Transcribe selection"))).clicked() {
+            for k in ["fillers", "repeats", "pauses"] {
+                p[k] = json!(false);
+            }
             p["words"] = Value::Null;
             lab.reports["word_cuts"] = Value::Null;
             self.launch(ui, app, "word_cuts", Action::Analyze);
@@ -44,7 +49,7 @@ impl Editor {
         }
         let report = &lab.reports["word_cuts"];
         if p["words"].is_null() {
-            p["words"] = report["words"].clone();
+            p["words"] = report["source_words"].clone();
         }
         if p["words"].is_null() {
             return;
@@ -100,6 +105,7 @@ mod tests {
     use super::*;
     #[test]
     fn waveform_caption_clock() {
+        assert!(captions(&[json!({"start":0,"end":1,"text":"<a&b>"})], true).contains("&lt;a&amp;b&gt;"));
         let v = [json!({"start":59.9998,"end":61.010,"text":"Word"})];
         assert!(captions(&v, false).contains("00:01:00,000 --> 00:01:01,010"));
         assert!(captions(&v, true).starts_with("WEBVTT\n\n1\n00:01:00.000"));

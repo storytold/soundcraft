@@ -4,7 +4,7 @@ def process(x, rate, p):
     from scipy.ndimage import median_filter
     if not 16000 <= rate <= 96000 or not .1 <= x.shape[1]/rate <= 45:
         raise ValueError("Select 0.1 to 45 seconds of solo voice at 16 to 96 kHz")
-    mono = x.mean(axis=0).astype(float)
+    mono = x[np.argmax(np.mean(x.astype(float)**2,axis=1))].astype(float)
     f0,t = pw.dio(mono, rate, f0_floor=70., f0_ceil=1100.)
     f0 = pw.stonemask(mono, f0, t, rate)
     midi = 69+12*np.log2(np.maximum(1,f0)/440)

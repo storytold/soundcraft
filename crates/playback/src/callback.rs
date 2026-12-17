@@ -136,6 +136,9 @@ pub(crate) struct AudioState {
     pub(crate) shared: Arc<Shared>,
     pub(crate) session: Arc<Session>,
     pub(crate) mix: MixEngine,
+    other_mix: Box<MixEngine>,
+    audition: bool,
+    audition_channel: Option<usize>,
     pos: Samples,
     playing: bool,
     end: Option<Samples>,
@@ -247,6 +250,9 @@ impl AudioState {
             rx,
             shared,
             mix: new_engine(sr),
+            other_mix: Box::new(new_engine(sr)),
+            audition: false,
+            audition_channel: None,
             session,
             pos: 0,
             playing: false,
@@ -285,6 +291,7 @@ impl AudioState {
     fn drain(&mut self) {
         let mut changed = false;
         while let Ok(c) = self.rx.try_recv() {
+            let preview = matches!(c, Cmd::Audition(..));
             match c {
                 Cmd::Input(r) => self.input = Some(r),
                 Cmd::Midi(f) => {
@@ -333,7 +340,13 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Session(s, instances) => {
+                Cmd::Session(s, instances) | Cmd::Audition(s, instances) => {
+                    // Keep the document mixer and its plugin instances parked during audition.
+                    if preview != self.audition {
+                        std::mem::swap(&mut self.mix, &mut *self.other_mix);
+                        self.audition = preview;
+                    }
+                    self.audition_channel = if preview { s.edit.values.get("wave_monitor_channel").map(|v| *v as usize) } else { None };
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
@@ -726,6 +739,15 @@ impl AudioState {
         self.mix.recording = self.recording;
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
+        if let Some(selected) = self.audition_channel
+            && let [l, r, ..] = self.pending.as_mut_slice()
+        {
+            if selected == 0 {
+                r[..n].copy_from_slice(&l[..n]);
+            } else {
+                l[..n].copy_from_slice(&r[..n]);
+            }
+        }
         self.send_garbage();
         self.pending_len = n;
         self.publish_meters();
