@@ -407,3 +407,68 @@ fn a_one_frame_velocity_click_takes_place_and_shift_from_its_press_event() {
     h.step();
     assert_eq!(selected_notes(h.state(), clip), [(66, 500)], "Shift after the press does not add");
 }
+
+/// The velocities of the clip's notes and the Undo history, to check a gesture left both alone.
+fn velocities_and_history(h: &Harness<'_, SoundApp>, clip: ClipId) -> (Vec<u8>, Vec<String>) {
+    (notes(h.state(), clip).iter().map(|n| n.velocity).collect(), h.state().engine.undo_history())
+}
+
+#[test]
+fn a_velocity_click_that_drifts_off_the_top_of_the_lane_changes_no_velocity() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let stem = rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0;
+    // Pressed just inside the lane's top edge, then drifting up out of it by less than a drag.
+    let press = pos2(stem, rect.bottom() - 63.0);
+    let before = velocities_and_history(&h, clip);
+    h.event(Event::PointerMoved(press));
+    h.event(button(press, true));
+    h.step();
+    let release = press - vec2(0.0, 5.0);
+    h.event(Event::PointerMoved(release));
+    h.step();
+    h.event(button(release, false));
+    h.step();
+    assert_eq!(velocities_and_history(&h, clip), before, "a click that leaves the lane edits nothing");
+}
+
+#[test]
+fn a_velocity_click_uses_up_its_press() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![0];
+    h.step();
+    let rect = panel(&h.ctx);
+    let at = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    h.event(Event::PointerMoved(at));
+    h.event(button(at, true));
+    h.step();
+    h.event(button(at, false));
+    h.step();
+    assert_eq!(selected_notes(h.state(), clip), [(62, 300)]);
+    // Nothing is left for a later activation of the lane without a press of its own (Enter or
+    // Space on the focused lane, an accessibility click) to snap the selection back to.
+    assert!(h.state().midi.vel_press.is_none(), "the click used up its press");
+}
+
+#[test]
+fn a_secondary_button_drag_on_the_velocity_lane_changes_nothing() {
+    let (mut h, clip) = midi_history_harness();
+    h.state_mut().midi.selected = vec![1];
+    h.step();
+    let rect = panel(&h.ctx);
+    let press = pos2(rect.left() + 48.0 + 300.0 / 1920.0 * (rect.width() - 52.0) + 1.0, rect.bottom() - 20.0);
+    let before = velocities_and_history(&h, clip);
+    let right = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Secondary, pressed, modifiers: Modifiers::NONE };
+    h.event(Event::PointerMoved(press));
+    h.event(right(press, true));
+    h.step();
+    for dy in [10.0, 20.0, 30.0] {
+        h.event(Event::PointerMoved(press - vec2(0.0, dy)));
+        h.step();
+    }
+    h.event(right(press - vec2(0.0, 30.0), false));
+    h.step();
+    assert_eq!(velocities_and_history(&h, clip), before, "only the primary button edits velocity");
+}

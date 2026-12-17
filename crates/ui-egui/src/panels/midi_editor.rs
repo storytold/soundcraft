@@ -739,15 +739,23 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     if let Some(down) = ui.input(|i| primary_press(&i.events)) {
         app.midi.vel_press = Some(down).filter(|(p, _)| vel.contains(*p));
     }
-    let held = vresp.dragged();
-    let released = vresp.drag_stopped();
-    let click = vresp.clicked() && !released;
+    // Only the primary button edits, and only once the gesture can no longer be a click: egui marks
+    // the lane dragged as soon as the pointer leaves it, even a few points past its top edge, so a
+    // click that drifts out of it is still a click and only selects. A keyboard activation of the
+    // focused lane is not a click on a stem.
+    let primary = egui::PointerButton::Primary;
+    let could_click = ui.input(|i| i.pointer.could_any_button_be_click());
+    let click = vresp.clicked_by(primary) || (vresp.drag_stopped_by(primary) && could_click);
+    let held = vresp.dragged_by(primary) && !could_click;
+    let released = vresp.drag_stopped_by(primary) && !click;
     if !(held || released || click) {
         app.midi.vel_drag = None;
         return;
     }
     let Some(at) = vresp.interact_pointer_pos() else { return };
-    let (press, add) = match app.midi.vel_press {
+    // A click or the end of a drag uses up the press, so nothing later reuses it.
+    let down = if click || released { app.midi.vel_press.take() } else { app.midi.vel_press };
+    let (press, add) = match down {
         Some(down) => down,
         // A click only acts where the button went down; without that there is nothing to pick.
         None if click => return,
