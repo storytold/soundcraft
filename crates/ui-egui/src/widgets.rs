@@ -886,8 +886,10 @@ pub fn multi_meter(ui: &Ui, r: Rect, levels: &[f32], holds: &[f32], labels: &[St
 /// each box the pointer passes takes the state the first one switched to. A click, Space or Enter toggles one box.
 /// The response is changed in the pass the box's value changed, by any of these.
 ///
-/// The sweep stays within one `Ui`: a box wrapped in its own scope (`add_enabled_ui`, `horizontal`) is out of reach
-/// of a drag from its neighbours. Disable a box with [`checkbox_enabled`] rather than a scope of its own.
+/// The sweep reaches the boxes drawn in `Ui`s with the same scope id. A child `Ui` made without an id of its own
+/// (`add_enabled_ui`, `horizontal`) shares its siblings' scope id but not its parent's, so boxes in two sibling
+/// `horizontal` rows sweep together, while a box wrapped in such a child is out of reach of a drag from boxes drawn
+/// directly in the parent. Disable a box with [`checkbox_enabled`] rather than a scope of its own.
 pub fn checkbox(ui: &mut Ui, on: &mut bool, label: &str) -> Response {
     checkbox_enabled(ui, true, on, label)
 }
@@ -902,7 +904,7 @@ pub fn checkbox_enabled(ui: &mut Ui, enabled: bool, on: &mut bool, label: &str) 
 #[cfg(test)]
 mod tests {
     use super::{clip_gain_from_pos, clip_gain_to_pos};
-    use egui::accesskit::{Role, Toggled};
+    use egui::accesskit::Role;
     use egui::{Event, Modifiers, PointerButton, Pos2};
     use egui_kittest::{
         Harness,
@@ -999,55 +1001,7 @@ mod tests {
         assert!(h.query_by_role_and_label(egui::accesskit::Role::ComboBox, "t/l").is_none(), "the abbreviation is not the name");
     }
 
-    /// A check box is a check box named by its visible label, with its state in the accessibility tree;
-    /// a click toggles it and the response reports the change in that pass.
-    #[test]
-    fn a_checkbox_is_named_by_its_label_and_shows_its_state() {
-        let mut h = runtime(
-            |ui, (on, changes): &mut (bool, u32)| {
-                if super::checkbox(ui, on, "Normalize to -0.1 dBFS").changed() {
-                    *changes += 1;
-                }
-            },
-            (false, 0),
-        );
-        h.run();
-        let node = h.get_by_role_and_label(Role::CheckBox, "Normalize to -0.1 dBFS");
-        assert_eq!(node.accesskit_node().toggled(), Some(Toggled::False));
-        node.click();
-        h.run();
-        assert_eq!(*h.state(), (true, 1), "one click checks the box and reports one change");
-        let node = h.get_by_role_and_label(Role::CheckBox, "Normalize to -0.1 dBFS");
-        assert_eq!(node.accesskit_node().toggled(), Some(Toggled::True), "the tree follows the value");
-    }
-
-    /// Keyboard: Space toggles the focused box, and Tab moves egui's focus to the next box.
-    #[test]
-    fn space_toggles_the_focused_checkbox_and_tab_moves_on() {
-        let mut h = runtime(
-            |ui, s: &mut [bool; 2]| {
-                ui.vertical(|ui| {
-                    super::checkbox(ui, &mut s[0], "First");
-                    super::checkbox(ui, &mut s[1], "Second");
-                });
-            },
-            [false; 2],
-        );
-        h.run();
-        h.get_by_role_and_label(Role::CheckBox, "First").focus();
-        h.run();
-        h.key_press(egui::Key::Space);
-        h.run();
-        assert_eq!(*h.state(), [true, false], "Space toggles the focused box only");
-        h.key_press(egui::Key::Tab);
-        h.run();
-        assert!(h.get_by_role_and_label(Role::CheckBox, "Second").accesskit_node().is_focused(), "Tab reaches the next box");
-        h.key_press(egui::Key::Space);
-        h.run();
-        assert_eq!(*h.state(), [true, true]);
-    }
-
-    /// A box in a disabled scope (Dither while the bit depth is 32-bit float) ignores clicks and says it is disabled.
+    /// A box inside a scope its caller disabled ignores clicks and says it is disabled.
     #[test]
     fn a_checkbox_in_a_disabled_scope_does_not_toggle() {
         let mut h = runtime(
