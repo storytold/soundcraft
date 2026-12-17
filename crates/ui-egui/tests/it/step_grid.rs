@@ -195,6 +195,34 @@ fn escape_closes_from_a_button_and_gives_focus_back_to_where_it_was() {
     assert!(h.get_all_by_role_and_label(Role::Button, &label).any(|n| n.is_focused()), "focus is back on {label}");
 }
 
+/// With no MIDI clip there is no grid to focus; Escape still closes the window, as the help text says.
+#[test]
+fn escape_closes_the_window_when_there_is_no_clip() {
+    let mut h = harness();
+    h.state_mut().run("edit.select", json!({"clips": [], "tracks": []})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Select a MIDI clip.").is_some(), "the window shows its empty state");
+    press(&mut h, Key::Escape);
+    assert!(!h.state().ui.show_step_grid);
+}
+
+/// A step edit that moves notes leaves the piano roll's selection on the same note, so a later Delete removes that one.
+#[test]
+fn a_step_edit_keeps_the_piano_roll_selection_on_its_note() {
+    let mut h = harness();
+    let clip = soundcraft_ui_egui::midi_editor::target_clip(h.state()).unwrap();
+    for step in [0, 4] {
+        h.state_mut().run("midi.step_set", json!({"clip": clip.0, "pitch": 36, "step": step, "on": true})).unwrap();
+    }
+    let later = notes(&h)[1];
+    h.state_mut().midi.clip = Some(clip);
+    h.state_mut().midi.selected = vec![1];
+    h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 1")).click();
+    h.run_steps(3);
+    assert_eq!(notes(&h), [later], "the step edit removed the first note");
+    assert_eq!(h.state().midi.selected, [0], "the selection follows its note to the new index");
+}
+
 #[test]
 fn many_rows_scroll_and_the_focused_row_stays_in_view() {
     let mut h = harness();

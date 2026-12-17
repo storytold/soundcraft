@@ -85,20 +85,20 @@ fn setting_a_step_twice_does_not_stack_notes() {
 }
 
 #[test]
-fn a_step_with_extra_notes_of_one_pitch_keeps_the_first_and_sets_its_velocity() {
+fn a_velocity_change_on_a_step_with_extra_notes_of_one_pitch_changes_only_the_first() {
     let (mut e, clip) = fixture();
     e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 50})).unwrap();
     for ticks in [2 * SIXTEENTH + 20, 2 * SIXTEENTH + 10] {
         e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": ticks, "velocity": 70})).unwrap();
     }
-    assert_eq!(notes(&mut e, clip).len(), 3);
     let r = e.execute("midi.step_set", &json!({"clip": clip, "pitch": 60, "step": 2, "on": true, "velocity": 90})).unwrap();
-    assert_eq!((&r["added"], &r["removed"], &r["updated"]), (&json!(0), &json!(2), &json!(1)));
+    assert_eq!((&r["added"], &r["removed"], &r["updated"]), (&json!(0), &json!(0), &json!(1)));
     let n = notes(&mut e, clip);
+    let velocities: Vec<_> = n.iter().map(|n| (n["start"].clone(), n["velocity"].clone())).collect();
     assert_eq!(
-        (n.len(), &n[0]["start"], &n[0]["velocity"]),
-        (1, &json!(2 * SIXTEENTH), &json!(90)),
-        "the earliest note stays, with the new velocity"
+        velocities,
+        [(json!(2 * SIXTEENTH), json!(90)), (json!(2 * SIXTEENTH + 10), json!(70)), (json!(2 * SIXTEENTH + 20), json!(70))],
+        "the earliest note gets the new velocity, the hand-placed notes stay as they were"
     );
 }
 

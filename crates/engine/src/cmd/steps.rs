@@ -78,7 +78,7 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
     let (added, removed, updated) = match (on, first) {
         (false, _) => (0, held.len(), 0),
         (true, None) => (1, 0, 0),
-        (true, Some(f)) => (0, held.len() - 1, usize::from(velocity.is_some_and(|v| v != f.velocity))),
+        (true, Some(f)) => (0, 0, usize::from(velocity.is_some_and(|v| v != f.velocity))),
     };
     let changes = added + removed + updated > 0;
     let mut total = seq_ref(e, id, CMD)?.notes.len();
@@ -90,19 +90,10 @@ fn step_set(e: &mut Engine, p: &Value) -> Result<Value> {
                 seq.notes.push(Note { pitch, velocity: velocity.unwrap_or(100), release_velocity: 64, channel: 0, start: from, length: l.len })
             }
             (true, Some(f)) => {
-                // Keep the first note as it is (its length too), drop extras a hand edit left behind.
-                let mut kept = false;
-                seq.notes.retain_mut(|n| {
-                    if !in_step(n) {
-                        return true;
-                    }
-                    if *n == f && !kept {
-                        kept = true;
-                        n.velocity = velocity.unwrap_or(n.velocity);
-                        return true;
-                    }
-                    false
-                });
+                // Only the first note's velocity changes; extra notes a hand edit placed in the step stay.
+                if let Some(n) = seq.notes.iter_mut().find(|n| **n == f) {
+                    n.velocity = velocity.unwrap_or(n.velocity);
+                }
             }
         }
         seq.sort();

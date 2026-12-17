@@ -127,14 +127,14 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
     let t = Tokens::current();
     let Some(clip) = crate::midi_editor::target_clip(app) else {
         ui.label(crate::localization::text("Select a MIDI clip."));
-        return false;
+        return escape_with_nothing_to_focus(ui);
     };
     let ctx = ui.ctx().clone();
     let Grid { steps, on, .. } = match grid(app, &ctx, clip.0) {
         Ok(g) => g,
         Err(e) => {
             ui.label(crate::localization::error_text(&e));
-            return false;
+            return escape_with_nothing_to_focus(ui);
         }
     };
     let (cursor_key, page_key, want_key) = (Id::unique("step_grid_cursor"), Id::unique("step_grid_page"), Id::unique("step_grid_want_focus"));
@@ -344,12 +344,21 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
     close
 }
 
+/// With no grid there is nothing in the window to focus, so Escape closes it as it closes the Output window:
+/// with nothing focused the runtime delivers it as the window's cancel, not as a key.
+fn escape_with_nothing_to_focus(ui: &egui::Ui) -> bool {
+    !egui::Popup::is_any_open(ui.ctx()) && crate::framework::escape_pressed(ui.ctx())
+}
+
 fn set_step(app: &mut SoundApp, clip: u64, c: Cursor, on: bool, velocity: Option<i64>) {
     let mut p = json!({"clip": clip, "pitch": c.pitch, "step": c.step, "on": on});
     if let Some(v) = velocity {
         p["velocity"] = Value::from(v);
     }
+    let before = app.engine.session_arc();
     let _ = app.run("midi.step_set", p);
+    // The piano roll selects notes by index, and a step edit can move them, as an undo can.
+    crate::midi_editor::reconcile_note_history(app, &before);
 }
 
 fn paint_cell(ui: &egui::Ui, rect: Rect, velocity: Option<u8>, playing: bool, alt_beat: bool, t: &Tokens) {
