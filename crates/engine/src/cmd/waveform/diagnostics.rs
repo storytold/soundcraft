@@ -58,7 +58,7 @@ pub(super) fn declip(x: &mut [f32]) {
     // full scale with a smooth local headroom adjustment.
     let mut i = 0;
     while i < x.len() {
-        if x[i].abs() < 0.999 {
+        if !x[i].is_finite() || x[i].abs() < 0.999 {
             i += 1;
             continue;
         }

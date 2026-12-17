@@ -76,12 +76,16 @@ fn trace(x: &[f32], fps: f64, peak: &[usize]) -> Vec<usize> {
     while let [.., a, b] = hits.as_slice() {
         let period = b - a;
         let predicted = b + period;
-        let Some(&next) =
-            peak.iter().skip(peak.partition_point(|p| *p <= *b)).take_while(|p| **p <= predicted + period / 16).min_by_key(|p| p.abs_diff(predicted))
+        let Some(&next) = peak
+            .iter()
+            .skip(peak.partition_point(|p| *p <= *b))
+            .take_while(|p| **p <= predicted + period / 16)
+            .filter(|p| (0.29..=1.015).contains(&((**p - b) as f64 / fps)))
+            .min_by_key(|p| p.abs_diff(predicted))
         else {
             break;
         };
-        if next.abs_diff(predicted) > period / 16 || !(0.29..=1.015).contains(&((next - b) as f64 / fps)) {
+        if next.abs_diff(predicted) > period / 16 {
             break;
         }
         hits.push(next);

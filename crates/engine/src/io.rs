@@ -39,6 +39,9 @@ pub fn save_subtitles(path: &Path, cues: &str) -> Result<()> {
 }
 mod bundle;
 mod import;
+pub(crate) fn adopt_wave_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>) -> SourceId {
+    import::add_source_audio(s, name, audio, None, FileFormat::Wav)
+}
 #[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;
