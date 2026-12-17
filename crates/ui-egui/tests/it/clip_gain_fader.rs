@@ -6,15 +6,18 @@ fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
     frame_with_modifiers(ctx, app, events, Default::default());
 }
 
-fn frame_with_modifiers(ctx: &egui::Context, app: &mut SoundApp, mut events: Vec<Event>, modifiers: egui::Modifiers) {
+fn frame_with_modifiers(ctx: &egui::Context, app: &mut SoundApp, mut events: Vec<Event>, modifiers: egui::Modifiers) -> (bool, Option<Pos2>) {
     events.insert(0, Event::ModifiersChanged(modifiers));
     let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
+    let mut pointer = (false, None);
     ctx.run_ui(raw, |ui| {
+        pointer = ui.input(|i| (i.pointer.primary_clicked(), i.pointer.interact_pos()));
         app.logic(ui.ctx());
         app.ui(ui);
     })
     .textures_delta
     .clear();
+    pointer
 }
 fn button(pos: Pos2, pressed: bool) -> Event {
     Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Default::default() }
@@ -149,26 +152,36 @@ fn alt_click_must_start_on_the_same_gain_icon_even_when_events_are_queued() {
         let modifiers = egui::Modifiers { alt: true, ..Default::default() };
         let button_at = |pos, pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers };
         frame_with_modifiers(&ctx, &mut app, vec![Event::PointerMoved(outside)], modifiers);
-        if queued {
-            frame_with_modifiers(&ctx, &mut app, vec![button_at(outside, true), Event::PointerMoved(inside), button_at(inside, false)], modifiers);
+        let crossing = if queued {
+            frame_with_modifiers(&ctx, &mut app, vec![button_at(outside, true), Event::PointerMoved(inside), button_at(inside, false)], modifiers)
         } else {
             frame_with_modifiers(&ctx, &mut app, vec![button_at(outside, true)], modifiers);
             frame_with_modifiers(&ctx, &mut app, vec![Event::PointerMoved(inside)], modifiers);
-            frame_with_modifiers(&ctx, &mut app, vec![button_at(inside, false)], modifiers);
-        }
-        assert!(ctx.input(|i| i.pointer.primary_clicked()), "the crossing must still qualify as a click");
+            frame_with_modifiers(&ctx, &mut app, vec![button_at(inside, false)], modifiers)
+        };
+        assert!(crossing.0, "the crossing must still qualify as a click");
         assert_eq!(app.engine.session().find_clip(clip.id).unwrap().1.gain_db, -6.0);
 
         // The same event route with both endpoints inside still resets.
         if queued {
             // A later move inside must not turn an outside release into a reset.
-            frame_with_modifiers(&ctx, &mut app, vec![button_at(outside, true), button_at(outside, false), Event::PointerMoved(inside)], modifiers);
-            assert!(ctx.input(|i| i.pointer.primary_clicked()));
+            let outside_release = frame_with_modifiers(
+                &ctx,
+                &mut app,
+                vec![button_at(outside, true), button_at(outside, false), Event::PointerMoved(inside)],
+                modifiers,
+            );
+            assert!(outside_release.0);
             assert_eq!(app.engine.session().find_clip(clip.id).unwrap().1.gain_db, -6.0);
             // A later move outside must not hide the valid release.
-            frame_with_modifiers(&ctx, &mut app, vec![button_at(inside, true), button_at(inside, false), Event::PointerMoved(outside)], modifiers);
-            assert!(ctx.input(|i| i.pointer.primary_clicked()));
-            assert_eq!(ctx.input(|i| i.pointer.interact_pos()), Some(outside));
+            let inside_release = frame_with_modifiers(
+                &ctx,
+                &mut app,
+                vec![button_at(inside, true), button_at(inside, false), Event::PointerMoved(outside)],
+                modifiers,
+            );
+            assert!(inside_release.0);
+            assert_eq!(inside_release.1, Some(outside));
         } else {
             alt_click(&ctx, &mut app, inside);
         }
