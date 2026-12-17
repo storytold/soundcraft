@@ -51,7 +51,8 @@ fn accent(strength: &[f32]) -> Option<(usize, usize)> {
         for (i, &v) in avg.iter().enumerate() {
             let next = avg.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| *x).fold(0., f32::max);
             let score = (v - next) / (v + 1e-8);
-            if score > best {
+            let repeated = strength[i..].iter().step_by(m).filter(|x| **x > next * 1.1).count();
+            if repeated >= 2 && score > best {
                 best = score;
                 result = Some((i, m));
             }
@@ -75,6 +76,8 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     let scores: Vec<_> = (0..=(fps * 1.04) as usize).map(correlation).collect();
     let weight = |i: usize| scores[i] + 0.85 * (scores[i - 1] + scores[i + 1]) + 0.45 * (scores[i - 2] + scores[i + 2]);
     let lag = ((fps * 0.30) as usize..=fps as usize).max_by(|&a, &b| weight(a).total_cmp(&weight(b)))?;
+    let half = lag / 2;
+    let lag = if (half as f64) >= fps * 0.30 && weight(half) > 0.62 * weight(lag) { half } else { lag };
     let confidence = weight(lag).min(1.);
     if confidence < 0.24 {
         return None;
@@ -88,6 +91,10 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     // A peak a few bins before the phase wraps can represent an attack
     // at sample zero when the period is a fractional number of hops.
     let mut pos = if lag - start <= lag / 8 && x.iter().take(lag / 8 + 1).any(|v| *v > 0.) { 0 } else { start };
+    let first = x.iter().position(|v| *v > 0.)?;
+    while pos + lag / 8 < first {
+        pos += lag;
+    }
     let mut hits = Vec::new();
     let mut strength = Vec::new();
     let radius = lag / 8;
@@ -99,7 +106,9 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
             hits.push((strength.len() as f64, i as f64));
             pos = i;
         }
-        strength.push(x[i]);
+        if !hits.is_empty() {
+            strength.push(x[i]);
+        }
         pos += lag;
     }
     if hits.len() < 5 || hits.len() * 2 < strength.len() {
@@ -109,12 +118,33 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     let mean = hits.iter().map(|p| p.0).sum::<f64>() / count;
     let step = hits.iter().map(|(i, t)| (i - mean) * t).sum::<f64>() / hits.iter().map(|(i, _)| (i - mean).powi(2)).sum::<f64>();
     let offset = hits.iter().map(|(i, t)| t - step * i).sum::<f64>() / count;
-    let beats = (0..strength.len()).map(|i| ((offset + i as f64 * step) * hop as f64).round() as usize).take_while(|i| *i < n).collect();
+    let mut beats: Vec<_> = (0..strength.len()).map(|i| ((offset + i as f64 * step) * hop as f64).round() as usize).take_while(|i| *i < n).collect();
+    let boundary = ((offset + strength.len() as f64 * step) * hop as f64).round() as usize;
+    if boundary.abs_diff(n) <= hop / 2 {
+        beats.push(n);
+    }
     Some(Grid { bpm: 60. * fps / step, confidence, beats, meter: accent(&strength) })
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waveform_leading_silence_and_exclusive_bar_end() {
+        let mut x = vec![0.; 480000 + 192000];
+        for i in 0..8 {
+            x[480000 + i * 24000] = if i % 4 == 0 { 1. } else { 0.6 };
+        }
+        let grid = detect(&[&x], 48000).unwrap();
+        assert_eq!(grid.beats[0], 480000);
+        assert_eq!(grid.beats.last(), Some(&x.len()));
+        assert_eq!(grid.meter, Some((0, 4)));
+        assert_eq!(accent(&[1., 0.4, 0.4, 0.4, 0.4, 0.4, 0.4, 0.4]), None);
+        let mut x = vec![0.; 20 * 19200];
+        for i in 0..20 {
+            x[i * 19200] = if i % 2 == 0 { 1. } else { 0.4 };
+        }
+        assert!((detect(&[&x], 48000).unwrap().bpm - 150.).abs() < 1.);
+    }
     #[test]
     fn fractional_period_preserves_first_downbeat() {
         let mut x = vec![0.; 270000];

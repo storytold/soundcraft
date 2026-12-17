@@ -81,6 +81,7 @@ impl SoundApp {
             ops: ops_windows::OpsState::default(),
             extra: extra_windows::ExtraState::default(),
             wave_editor: None,
+            wave_origin: None,
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             focus_mix: false,
@@ -267,7 +268,7 @@ impl SoundApp {
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
         if self.engine.revision != self.last_rev {
-            if self.live_rack.is_some() {
+            if self.wave_origin.is_some() {
                 self.stop_play();
             }
             self.last_rev = self.engine.revision;
@@ -431,6 +432,9 @@ impl SoundApp {
         ops_windows::show(self, &ctx);
         extra_windows::show(self, &ctx);
         crate::wave_editor::show(self, &ctx);
+        if self.wave_editor.is_none() && self.wave_origin.is_some() {
+            self.stop_play();
+        }
         recovery::show(self, &ctx);
         score_editor::show(self, &ctx);
         palette::show(self, ui);

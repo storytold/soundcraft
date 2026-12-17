@@ -60,6 +60,25 @@ pub enum Shape {
 }
 
 impl Shape {
+    // When a narrow gesture falls between analysis centers, take its own
+    // midpoint in both overlapping windows. Treat each stored polygon independently.
+    fn window_spans(&self, at: usize) -> Vec<(f32, f32)> {
+        let points = match self {
+            Self::Union(v) => return v.iter().flat_map(|x| x.window_spans(at)).collect(),
+            Self::Band(..) => return self.spans(at),
+            Self::Lasso(p) | Self::Brush { points: p, .. } => p,
+        };
+        let spans = self.spans(at);
+        if !spans.is_empty() || points.is_empty() {
+            return spans;
+        }
+        let (lo, hi) = points.iter().fold((usize::MAX, 0), |(l, h), p| (l.min(p.0), h.max(p.0)));
+        if hi - lo < HOP && at.abs_diff(lo + (hi - lo) / 2) < HOP {
+            return self.spans(lo + (hi - lo) / 2);
+        }
+        spans
+    }
+
     /// Disjoint vertical spans at a sample, shared by preview and processing.
     pub fn spans(&self, x: usize) -> Vec<(f32, f32)> {
         let mut spans = Vec::new();
@@ -154,7 +173,17 @@ fn replacement(refs: &[Reference], k: usize, at: usize, old: Complex32) -> Compl
         }
     }
     let mag = old.norm();
-    if mag > (level * 1e-4).max(1e-6) { old * (level / mag) } else { near.predict(k, at) }
+    if mag > (level * 1e-4).max(1e-6) {
+        old * (level / mag)
+    } else {
+        let phase = near.predict(k, at);
+        let seed = if phase.norm() > 1e-12 {
+            phase
+        } else {
+            refs.iter().map(|r| r.predict(k, at)).max_by(|a, b| a.norm().total_cmp(&b.norm())).unwrap_or_default()
+        };
+        seed * (level / seed.norm().max(1e-12))
+    }
 }
 
 pub fn band_gain(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, hz: (f32, f32), gain: f32) {
@@ -163,6 +192,16 @@ pub fn band_gain(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, hz
 
 /// Process only the selected interval. No writes occur on validation failure.
 pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shape: &Shape, change: Change) -> Result<(), &'static str> {
+    process_padded(input, range, rate, shape, change, 0)
+}
+pub fn process_padded(
+    input: &mut [f32],
+    range: std::ops::Range<usize>,
+    rate: u32,
+    shape: &Shape,
+    change: Change,
+    pad: usize,
+) -> Result<(), &'static str> {
     if range.is_empty() || range.end > input.len() || rate == 0 {
         return Err("Invalid spectral range");
     }
@@ -196,7 +235,7 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
         analysis.frame(input, center);
         let at = center.clamp(range.start, range.end - 1);
         let mut mask = [0.0_f32; HOP + 1];
-        for (lo, hi) in shape.spans(at) {
+        for (lo, hi) in shape.window_spans(at.saturating_sub(pad)) {
             let first = (lo / bin).floor() as usize;
             let last = ((hi / bin).ceil() as usize).min(HOP);
             if first > last {
@@ -264,6 +303,14 @@ mod tests {
         assert_eq!(c.spans(5), vec![(0.0, 4.0), (16.0, 25.0)]);
     }
 
+    #[test]
+    fn waveform_dab_between_hops() {
+        let mut x = vec![0.2; SIZE * 6];
+        let at = SIZE * 2 + HOP / 2;
+        let shape = Shape::Brush { points: vec![(at, 0.)], samples: 12, hz: 120. };
+        process(&mut x, SIZE..SIZE * 4, 48000, &shape, Change::Gain(0.)).unwrap();
+        assert!(x[at] < 0.15);
+    }
     #[test]
     fn brush_rebuilds_a_missing_partial_and_removes_a_burst() {
         let sine = |k: usize, i: usize| (std::f32::consts::TAU * ((i * k) % SIZE) as f32 / SIZE as f32).sin();

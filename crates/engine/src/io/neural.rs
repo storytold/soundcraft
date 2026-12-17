@@ -81,7 +81,11 @@ fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
                 hold.send(sink).map_err(|_| io::ErrorKind::BrokenPipe)?;
                 receive(input, source)
             })
-            .map_err(|_| failure())?;
+            .map_err(|_| {
+                let _ = child.kill();
+                let _ = child.wait();
+                failure()
+            })?;
         let now = std::time::Instant::now();
         while !task.is_finished() {
             if cancel() || now.elapsed() > Duration::from_secs(3600) {
@@ -92,7 +96,11 @@ fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
             }
             std::thread::sleep(Duration::from_millis(50));
         }
-        let result = task.join().map_err(|_| failure())?;
+        let result = task.join().map_err(|_| {
+            let _ = child.kill();
+            let _ = child.wait();
+            failure()
+        })?;
         if result.is_err() {
             let _ = child.kill();
         }
