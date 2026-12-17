@@ -86,7 +86,10 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
             if let (Some(a), Some(b)) = (row_of(*track), to_track.and_then(row_of)) {
                 let spanned = a.min(b)..=a.max(b);
                 // Session order, as edit.select stores it; a kept track without a row (hidden) stays selected.
-                *tracks = s.tracks.iter().map(|t| t.id).filter(|t| kept.contains(t) || row_of(*t).is_some_and(|k| spanned.contains(&k))).collect();
+                // One set per update, so a long session is not searched once per track.
+                let wanted: std::collections::HashSet<u64> =
+                    rows.get(spanned).into_iter().flatten().map(|(i, _)| *i).chain(kept.iter().map(|t| t.0)).collect();
+                *tracks = s.tracks.iter().map(|t| t.id).filter(|t| wanted.contains(&t.0)).collect();
             }
         }
         Some(Gesture::MoveClips(drag)) => {
