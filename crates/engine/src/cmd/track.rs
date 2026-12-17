@@ -566,8 +566,10 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"group": id, "name": name, "letter": letter.to_string()}))
 }
 
-/// Show a track where the Edit and Mix windows can reach it: un-hide it, and un-hide and open
-/// every folder it sits in. A track already shown is left alone, so the call adds no undo step.
+/// Show a track where the Edit and Mix windows can reach it: un-hide it, and open every folder it
+/// sits in. A folder's own row stays as it is: a hidden folder row (Show Only Tracks in Group hides
+/// the rows of the folders holding the group) doesn't stop its members showing. A track already
+/// shown is left alone, so the call adds no undo step.
 /// Refused, changing nothing, whenever the model still wouldn't show the track
 /// (`Session::track_shown`), as when it sits deeper than the model shows a track.
 fn reveal_track(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -586,7 +588,7 @@ fn reveal_track(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let too_deep = || bad(CMD, "the track is in folders nested too deeply to show");
     let s = e.session();
-    let changes = chain.iter().enumerate().any(|(i, id)| s.track(*id).is_some_and(|tr| tr.hidden || (i > 0 && !tr.folder_open)));
+    let changes = chain.iter().enumerate().any(|(i, id)| s.track(*id).is_some_and(|tr| if i == 0 { tr.hidden } else { !tr.folder_open }));
     if !changes {
         // No flag stands in the way, but the model may still not show the track (past its depth
         // limit): that is no reveal to report.
@@ -598,8 +600,9 @@ fn reveal_track(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     for (i, id) in chain.iter().enumerate() {
         if let Some(tr) = s.track_mut(*id) {
-            tr.hidden = false;
-            if i > 0 {
+            if i == 0 {
+                tr.hidden = false;
+            } else {
                 tr.folder_open = true;
             }
         }
@@ -1645,6 +1648,24 @@ mod tests {
         e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
         assert!(shown(&e), "the track and its folder are shown, and the folder is open");
         assert!(e.execute("track.reveal", &json!({"track": "Nope"})).is_err());
+    }
+
+    /// Show Only Tracks in Group hides the row of a folder holding the group's track and leaves the folder open, so
+    /// the track is still shown: revealing it changes nothing, keeps the folder row hidden and adds no undo step.
+    #[test]
+    fn reveal_leaves_a_hidden_folder_row_above_a_shown_track_alone() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["Kick"], "name": "F"})).unwrap();
+        let g = e.execute("track.group", &json!({"tracks": ["Kick"], "name": "Drums"})).unwrap()["group"].as_u64().unwrap();
+        e.execute("track.group_show_only", &json!({"group": g})).unwrap();
+        let folder_hidden = |e: &Engine| e.session().track_by_name("F").unwrap().hidden;
+        assert!(folder_hidden(&e), "Show Only hides the folder's row");
+        assert!(e.session().track_shown(e.session().track_by_name("Kick").unwrap()), "and still shows Kick");
+        let before = e.undo_label().map(str::to_string);
+        let r = e.execute("track.reveal", &json!({"track": "Kick"})).unwrap();
+        assert_eq!(r["changed"], json!(false), "Kick was already shown");
+        assert!(folder_hidden(&e), "the folder row stays hidden");
+        assert_eq!(e.undo_label().map(str::to_string), before, "the reveal added no undo step");
     }
 
     #[test]
