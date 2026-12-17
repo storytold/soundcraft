@@ -301,6 +301,13 @@ pub fn names_no_file(name: &std::ffi::OsStr) -> bool {
     cfg!(windows) && (is_device_name(&name.to_string_lossy()) || has_trimmed_name(Path::new(name)))
 }
 
+/// Whether `error`, from [`check_read`] or [`check_write`], says the path couldn't be looked up
+/// (a name the system refuses, a missing drive) or is a link that leads nowhere, rather than that
+/// it lies outside the roots: for a file named in a document, it names no file there.
+pub fn is_unresolvable(error: &str) -> bool {
+    ["automation path rejected: cannot resolve ", "automation path rejected: a link that leads nowhere: "].iter().any(|p| error.starts_with(p))
+}
+
 /// May `path` be written here? Always, without roots in force.
 pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Write))

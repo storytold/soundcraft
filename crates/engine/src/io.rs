@@ -1395,13 +1395,19 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
                 let name =
                     locator_file_name(locator).ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?;
                 let chosen = dir.join(name);
-                // A Windows device name such as `CON.wav` names no file in the folder: missing,
-                // like any other. Any other refusal keeps its reason. Both come before links are
-                // followed below.
+                // A Windows device name such as `CON.wav`, a name the system can't look up or a link
+                // that leads nowhere names no file in the folder: missing, like any other. Any other
+                // refusal by the roots keeps its reason. Both come before links are followed below.
                 if crate::file_access::names_no_file(name) {
                     return Err(MediaError::Missing(chosen.display().to_string()));
                 }
-                crate::file_access::check_read(&chosen).map_err(MediaError::Invalid)?;
+                if let Err(why) = crate::file_access::check_read(&chosen) {
+                    return Err(if crate::file_access::is_unresolvable(&why) {
+                        MediaError::Missing(chosen.display().to_string())
+                    } else {
+                        MediaError::Invalid(why)
+                    });
+                }
                 let resolved = lenient_canonical(&chosen);
                 if resolved.parent() != Some(dir.as_path()) {
                     return Err(MediaError::Invalid(format!("Relink escapes media directory: {}", chosen.display())));
@@ -1421,8 +1427,9 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
 }
 
 /// The last name in an AAF locator, split at both `/` and `\` on every platform: an AAF written on
-/// Windows names `\\server\share\take.wav` or `C:\me\take.wav`, which elsewhere is one name with no
-/// separator in it. `None` for a locator ending in no name.
+/// Windows names `\\server\share\take.wav`, a relative `Audio\take.wav` or `file:///C:/me/take.wav`
+/// (read as `/C:/me/take.wav`), and the backslashed ones are one name with no separator elsewhere.
+/// `None` for a locator ending in no name.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
     let last = locator.to_str().map_or(locator, |text| Path::new(text.rsplit(['/', '\\']).next().unwrap_or(text)));
@@ -1450,6 +1457,32 @@ fn locator_names(locator: &Path, chosen: &Path, found: &Path) -> bool {
     crate::file_access::refuse_network_and_device(&locator).is_ok()
         && crate::file_access::check_read(&locator).is_ok()
         && lenient_canonical(&locator) == found
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod locator_tests {
+    use super::*;
+
+    /// A locator that is the media-folder file as written names it, with no lookup: a relative
+    /// locator of an AAF on a share is joined onto its `\\?\UNC\` folder, whose prefix would
+    /// otherwise count it as moved.
+    #[test]
+    fn a_locator_that_is_the_chosen_file_is_not_a_relink() {
+        let chosen = Path::new(r"\\?\UNC\server\share\media\a.wav");
+        assert!(locator_names(chosen, chosen, Path::new("/elsewhere/a.wav")));
+        let found = Path::new(r"\\?\UNC\server\share\real\a.wav");
+        assert!(locator_names(found, chosen, found));
+        let other = Path::new(r"\\?\UNC\server\share\other\a.wav");
+        assert!(!locator_names(other, chosen, found));
+    }
+
+    #[test]
+    fn locator_names_split_at_both_separators() {
+        assert_eq!(locator_file_name(Path::new(r"\\server\share\take.wav")), Some(std::ffi::OsStr::new("take.wav")));
+        assert_eq!(locator_file_name(Path::new("/base/Audio/take.wav")), Some(std::ffi::OsStr::new("take.wav")));
+        assert_eq!(locator_file_name(Path::new(r"/base/Audio\take.wav")), Some(std::ffi::OsStr::new("take.wav")));
+        assert_eq!(locator_file_name(Path::new(r"/base/Audio\..")), None);
+    }
 }
 
 /// `realpath` without requiring the path to exist: the longest existing prefix is canonical

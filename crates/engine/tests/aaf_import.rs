@@ -342,7 +342,9 @@ fn a_locator_on_another_computer_is_relinked_by_its_file_name() {
         let f = AafFolder::new();
         let preview = with_locator(&f, url).unwrap();
         let warnings: Vec<_> = preview["plan"]["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
-        assert!(warnings.iter().any(|w| w.starts_with("Missing media") && w.contains("aa.wav")), "{url}: {warnings:?}");
+        // Looked for by its file name alone in the media folder.
+        let missing = format!("Missing media: {}; ", std::fs::canonicalize(&f.dir).unwrap().join("aa.wav").display());
+        assert!(warnings.iter().any(|w| w.starts_with(&missing)), "{url}: {warnings:?}");
     }
 }
 
@@ -643,6 +645,22 @@ fn relative_locators_of_an_aaf_on_a_mapped_drive_are_found() {
     assert!(!warnings.iter().any(|w| w.starts_with("Missing media")), "{warnings:?}");
     assert!(!warnings.iter().any(|w| w.starts_with("Relinked")), "{warnings:?}");
     assert_eq!(plan["sources"].as_array().unwrap().len(), 2, "{warnings:?}");
+}
+
+/// A WAV in the media folder that is a link leading nowhere is missing media under roots, as it
+/// is without them, and the rest of the composition still previews.
+#[cfg(unix)]
+#[test]
+fn a_media_folder_link_that_leads_nowhere_is_missing() {
+    let f = AafFolder::new();
+    let name = "Diálogo á #1.wav";
+    std::fs::remove_file(f.dir.join(name)).unwrap();
+    std::os::unix::fs::symlink(f.dir.join("gone.wav"), f.dir.join(name)).unwrap();
+    let roots = file_access::AutomationRoots::new(&[&f.dir], &[]).unwrap();
+    let preview = file_access::confine(roots.as_ref(), || f.preview()).unwrap();
+    let warnings: Vec<_> = preview["plan"]["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("Missing media") && w.contains(name)), "{warnings:?}");
+    assert_eq!(preview["plan"]["sources"].as_array().unwrap().len(), 1, "{warnings:?}");
 }
 
 /// A WAV in the media folder that is a link to a file outside the read roots fails the preview
