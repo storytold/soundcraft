@@ -114,7 +114,8 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!("edit.trim_to_file_boundaries", "To File Boundaries", ["Edit", "Trim"], None, "{clips?}", has_selection, trim_to_file),
         cmd!("edit.trim_to_fill_selection", "To Fill Selection", ["Edit", "Trim"], None, "{}", has_range, trim_to_fill),
-        cmd!("edit.mute_clips", "Mute", ["Edit"], Some("Cmd+M"), "{clips?}", has_selection, mute_clips),
+        cmd!("edit.mute_clips", "Mute", ["Edit"], None, "{clips?}", has_selection, mute_clips),
+        cmd!("edit.invert_clip_mute", "Invert Clip Mute", ["Edit"], Some("Cmd+M"), "{clips?}", has_selection, invert_clip_mute),
         cmd!(
             "edit.copy_to_new_playlist",
             "New Playlist",
@@ -834,6 +835,22 @@ fn mute_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"muted": any_unmuted, "clips": ids.len()}))
+}
+
+/// Invert each clip independently so a second invocation restores a mixed selection.
+fn invert_clip_mute(e: &mut Engine, p: &Value) -> Result<Value> {
+    let mut seen = std::collections::HashSet::new();
+    let ids: Vec<_> = clip_ids_param(e, p).into_iter().filter(|id| seen.insert(*id) && e.session().find_clip(*id).is_some()).collect();
+    if ids.is_empty() {
+        return Ok(json!({"clips": 0}));
+    }
+    let s = e.session_mut();
+    for id in &ids {
+        if let Some(c) = s.find_clip_mut(*id) {
+            c.muted = !c.muted;
+        }
+    }
+    Ok(json!({"clips": ids.len()}))
 }
 
 fn copy_to_new_playlist(e: &mut Engine, p: &Value) -> Result<Value> {

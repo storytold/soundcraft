@@ -41,3 +41,32 @@ fn cmd_ctrl_equals_opens_the_score_editor_on_a_mac() {
     press(&ctx, &mut app, Key::Equals, MAC_CMD);
     assert_eq!(app.ui.window, MainWindow::Mix);
 }
+
+#[test]
+fn command_m_inverts_selected_clips_once_per_press() {
+    use serde_json::json;
+
+    let pc_ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+    for (os, cmd) in [(OperatingSystem::Mac, MAC_CMD), (OperatingSystem::Windows, pc_ctrl), (OperatingSystem::Nix, pc_ctrl)] {
+        let mut engine = soundcraft_engine::demo::demo_engine();
+        let ids: Vec<_> = engine.session().tracks.iter().flat_map(|t| t.clips()).take(3).map(|c| c.id).collect();
+        assert_eq!(ids.len(), 3);
+        for (id, muted) in ids.iter().zip([false, true, false]) {
+            engine.session_mut().find_clip_mut(*id).unwrap().muted = muted;
+        }
+        let mut app = SoundApp::new(engine, None, Services::default());
+        app.run("edit.select", json!({"clips": [ids[0].0, ids[1].0]})).unwrap();
+        let selected = app.engine.session().edit.selected_clips.clone();
+        let depth = app.engine.undo_history().len();
+        let states = |app: &SoundApp| ids.iter().map(|id| app.engine.session().find_clip(*id).unwrap().1.muted).collect::<Vec<_>>();
+        let ctx = egui::Context::default();
+        ctx.set_os(os);
+        press(&ctx, &mut app, Key::M, cmd);
+        assert_eq!(states(&app), [true, false, false], "{os:?}");
+        assert_eq!(app.engine.undo_history().len(), depth + 1);
+        press(&ctx, &mut app, Key::M, cmd);
+        assert_eq!(states(&app), [false, true, false], "{os:?}");
+        assert_eq!(app.engine.session().edit.selected_clips, selected);
+        assert_eq!(app.engine.undo_history().len(), depth + 2);
+    }
+}

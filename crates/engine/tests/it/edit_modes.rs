@@ -1252,3 +1252,43 @@ fn shuffle_clear_holds_only_the_track_with_a_locked_clip_in_the_range() {
     assert_eq!(clips(&e, a), [(0, 20_000), (50_000, 2_000)]);
     assert_eq!(clips(&e, b), [(0, 10_000), (30_000, 2_000)]);
 }
+
+#[test]
+fn individual_clip_mute_inversion_restores_mixed_states_and_undoes_once() {
+    let (mut e, track, [a, b]) = engine("slip");
+    let other = {
+        let s = e.session_mut();
+        let id = s.new_clip_id();
+        let mut clip = s.find_clip(a).unwrap().1.clone();
+        clip.id = id;
+        clip.start = 5000;
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+        s.find_clip_mut(b).unwrap().muted = true;
+        id
+    };
+    run(&mut e, "edit.select", json!({"clips": [a.0, b.0]}));
+    let selected = e.session().edit.selected_clips.clone();
+    let span = e.session().edit.selection;
+    let depth = e.undo_history().len();
+    let muted = |e: &Engine| [a, b, other].map(|id| e.session().find_clip(id).unwrap().1.muted);
+    assert_eq!(muted(&e), [false, true, false]);
+    run(&mut e, "edit.invert_clip_mute", json!({}));
+    assert_eq!(muted(&e), [true, false, false]);
+    assert_eq!(e.session().edit.selected_clips, selected);
+    assert_eq!(e.session().edit.selection, span);
+    assert_eq!(e.undo_history().len(), depth + 1);
+    run(&mut e, "edit.invert_clip_mute", json!({}));
+    assert_eq!(muted(&e), [false, true, false]);
+    assert_eq!(e.undo_history().len(), depth + 2);
+    assert!(e.undo());
+    assert_eq!(muted(&e), [true, false, false]);
+    assert!(e.undo());
+    assert_eq!(muted(&e), [false, true, false]);
+
+    run(&mut e, "edit.invert_clip_mute", json!({"clips": [a.0, a.0, b.0]}));
+    assert_eq!(muted(&e), [true, false, false]);
+    run(&mut e, "edit.invert_clip_mute", json!({"clip": other.0}));
+    assert_eq!(muted(&e), [true, false, true]);
+    run(&mut e, "edit.mute_clips", json!({"clips": [a.0, b.0]}));
+    assert_eq!(muted(&e), [true, true, true]); // Uniform menu action remains available.
+}
