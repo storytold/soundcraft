@@ -148,6 +148,9 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
 /// The frame at which timecode second `k` (counted from timecode zero, negative before it) begins:
 /// its label with zero frames, or the first label of a drop-frame minute that skips frames 0 and 1
 /// (0 to 3 at 59.94).
+///
+/// This and [`timecode_second_at`] repeat craft-time's drop-frame second rule, which is private
+/// there; they should move into craft-time once it offers a public second-to-line mapping.
 fn timecode_second_frame(k: i64, rate: FrameRate) -> i64 {
     let seconds = k.unsigned_abs();
     let minutes = seconds / 60;
