@@ -11,6 +11,36 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Same-directory staging keeps encoding and sync off the UI thread.
+/// Only publish after the caller has validated the original document.
+pub(crate) struct StagedWave {
+    temp: PathBuf,
+    destination: PathBuf,
+}
+impl StagedWave {
+    pub(crate) fn create(path: &Path, data: &AudioBuffer) -> Result<Self> {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_file_name(format!(".soundcraft-{}-{seq}.wav", std::process::id()));
+        save_new_wave(&temp, data)?;
+        Ok(Self { temp, destination: path.to_owned() })
+    }
+    pub(crate) fn publish(&self, path: &Path) -> Result<()> {
+        if path != self.destination {
+            return Err(EngineError::Io("Export destination changed".into()));
+        }
+        crate::file_access::check_write(path).map_err(EngineError::Io)?;
+        crate::file_access::check_write(&self.temp).map_err(EngineError::Io)?;
+        std::fs::hard_link(&self.temp, path).map_err(|e| EngineError::Io(e.to_string()))
+    }
+}
+impl Drop for StagedWave {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.temp);
+    }
+}
+
 /// Write a new waveform export, refusing to replace any existing file.
 pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<()> {
     use std::io::Write;

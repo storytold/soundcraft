@@ -550,6 +550,7 @@ impl Engine {
         let Some(h) = self.undo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
+        cmd::waveform::carry_clipboard(self, &cur);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
@@ -564,6 +565,7 @@ impl Engine {
         let Some(h) = self.redo.pop() else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
+        cmd::waveform::carry_clipboard(self, &cur);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);

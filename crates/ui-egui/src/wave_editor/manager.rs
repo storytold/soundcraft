@@ -184,8 +184,13 @@ impl Editor {
             let (tx, result) = mpsc::channel();
             let id = p["clip"].as_u64().unwrap_or_default();
             let output = (!folder.trim().is_empty()).then(|| std::path::Path::new(&folder).join(format!("karaoke-{id}.wav")));
+            let destination = output.clone();
             match std::thread::Builder::new().spawn(move || {
                 let res = stems::extended(source, p, || cancel.load(Ordering::Relaxed), |v| progress.store(v, Ordering::Relaxed));
+                let res = res.and_then(|data| match destination {
+                    Some(path) if !cancel.load(Ordering::Relaxed) => data.stage_karaoke(&path),
+                    _ => Ok(data),
+                });
                 let _ = tx.send(res.map_err(|e| e.to_string()));
             }) {
                 Ok(_) => {

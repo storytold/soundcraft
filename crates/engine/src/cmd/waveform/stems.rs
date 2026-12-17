@@ -3,12 +3,14 @@ use soundcraft_model::{ChannelFormat, Clip, TrackKind};
 use std::sync::Arc;
 const ID: &str = "clip.wave_stems";
 
+use crate::io::StagedWave as Staged;
 pub struct Prepared {
     source: Arc<Session>,
     params: Value,
     start: i64,
     parts: Vec<Vec<Vec<f32>>>,
     device: String,
+    staged: Option<Staged>,
 }
 
 pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
@@ -27,7 +29,7 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
         Some(Some("demucs")) => crate::io::neural::separate(&data, cancel)?,
         _ => return Err(bad(ID, "Unavailable separation backend")),
     };
-    Ok(Prepared { source, params, start, parts: Vec::from(parts), device: "cpu".into() })
+    Ok(Prepared { staged: None, source, params, start, parts: Vec::from(parts), device: "cpu".into() })
 }
 impl Prepared {
     pub fn install(self, e: &mut Engine) -> Result<Value> {
@@ -39,7 +41,8 @@ impl Prepared {
             return Err(bad(ID, "Session changed during separation"));
         }
         if let Some(path) = output {
-            self.karaoke(path)?;
+            let temp = self.staged.as_ref().ok_or_else(|| bad(ID, "Missing staged karaoke"))?;
+            temp.publish(path)?;
         }
 
         e.prepared_stems = Some(self);
@@ -177,16 +180,17 @@ pub fn extended(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool, 
         pos = end;
         progress(100 * pos / (b - a));
     }
-    Ok(Prepared { source, params, start, parts, device })
+    Ok(Prepared { staged: None, source, params, start, parts, device })
 }
 impl Prepared {
-    pub fn karaoke(&self, path: &std::path::Path) -> Result<()> {
+    pub fn stage_karaoke(mut self, path: &std::path::Path) -> Result<Self> {
         let mut mix = self.parts[1].clone();
         for part in self.parts.iter().skip(2) {
             for (a, b) in mix.iter_mut().flatten().zip(part.iter().flatten()) {
                 *a += b;
             }
         }
-        files::write_new(path, &AudioBuffer { channels: mix, sample_rate: self.source.sample_rate.hz() })
+        self.staged = Some(Staged::create(path, &AudioBuffer { channels: mix, sample_rate: self.source.sample_rate.hz() })?);
+        Ok(self)
     }
 }
