@@ -329,17 +329,34 @@ impl Cfb {
     }
 }
 
-/// A locator naming a file on another computer, plain or percent-encoded, is refused from its text
-/// before anything looks it up, even with a media folder that would only take its file name.
-/// `127.0.0.1` is this computer: the test reaches no other host even where the check is missing.
+/// A locator naming a file on another computer, plain or percent-encoded, is relinked by its file
+/// name from the media folder, as any other locator is: the preview doesn't fail. `127.0.0.1` is
+/// this computer, so the test reaches no other host.
 #[cfg(windows)]
 #[test]
-fn a_locator_on_another_computer_is_refused_before_it_is_looked_up() {
-    for url in [r"\\127.0.0.1\no-such-share\aa.wav", "%5C%5C127.0.0.1%5Cshare%5Caa.wav", "%2F%2F127.0.0.1%2Fshare%2Faa.wav"] {
+fn a_locator_on_another_computer_is_relinked_by_its_file_name() {
+    let f = AafFolder::new();
+    let preview = with_locator(&f, r"\\127.0.0.1\s\Diálogo á %231.wav").unwrap();
+    found_in_media_folder(&f, &preview);
+    for url in ["%5C%5C127.0.0.1%5Cshare%5Caa.wav", "%2F%2F127.0.0.1%2Fshare%2Faa.wav"] {
         let f = AafFolder::new();
-        let err = with_locator(&f, url).unwrap_err().to_string();
-        assert!(err.contains("another computer"), "{url}: {err}");
+        let preview = with_locator(&f, url).unwrap();
+        let warnings: Vec<_> = preview["plan"]["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+        assert!(warnings.iter().any(|w| w.starts_with("Missing media") && w.contains("aa.wav")), "{url}: {warnings:?}");
     }
+}
+
+/// A locator whose file name the roots refuse (a device name) is reported as missing media, and
+/// the rest of the composition still previews.
+#[cfg(windows)]
+#[test]
+fn a_locator_whose_name_the_roots_refuse_is_reported_missing() {
+    let f = AafFolder::new();
+    let roots = file_access::AutomationRoots::new(&[&f.dir], &[]).unwrap();
+    let preview = file_access::confine(roots.as_ref(), || with_locator(&f, "abcd/x/x/x/x/x/x/x/x/x/x/CON.wav")).unwrap();
+    let warnings: Vec<_> = preview["plan"]["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+    assert!(warnings.iter().any(|w| w.starts_with("Missing media") && w.contains("CON.wav")), "{warnings:?}");
+    assert_eq!(preview["plan"]["sources"].as_array().unwrap().len(), 1, "{warnings:?}");
 }
 
 /// Whether the preview found the dialogue file in the media folder, relinked from `locator`.
@@ -578,11 +595,21 @@ fn separate_mono_pcm_wav_aaf_imports_one_mono_track_per_file() {
     assert_ne!(sources[0], sources[1], "each channel file is its own source");
 }
 
+/// A folder link, removed when dropped, also when the test using it panics.
+#[cfg(windows)]
+struct FolderLink(PathBuf);
+#[cfg(windows)]
+impl Drop for FolderLink {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir(&self.0);
+    }
+}
+
 /// `dir` reached the way a mapped drive reaches a share: through a folder link to this computer's
 /// own administrative share, so its real path is `\\?\UNC\localhost\…` while the path given
 /// is a local one. `None` where links or that share aren't available.
 #[cfg(windows)]
-fn through_a_share(dir: &std::path::Path) -> Option<PathBuf> {
+fn through_a_share(dir: &std::path::Path) -> Option<FolderLink> {
     let text = dir.to_string_lossy().into_owned();
     let share = PathBuf::from(format!(r"\\localhost\{}$\{}", &text[..1], &text[3..]));
     let link = dir.with_extension("mapped");
@@ -590,32 +617,53 @@ fn through_a_share(dir: &std::path::Path) -> Option<PathBuf> {
         eprintln!("skipped: cannot link {} to {}: {e}", link.display(), share.display());
         return None;
     }
-    match std::fs::canonicalize(&link) {
+    let link = FolderLink(link);
+    match std::fs::canonicalize(&link.0) {
         Ok(real) if real.to_string_lossy().starts_with(r"\\?\UNC\") => Some(link),
         other => {
-            eprintln!("skipped: {} does not reach a share: {other:?}", link.display());
-            let _ = std::fs::remove_dir(&link);
+            eprintln!("skipped: {} does not reach a share: {other:?}", link.0.display());
             None
         }
     }
 }
 
 /// An AAF on a mapped drive opens at its real path, `\\?\UNC\…`, so its relative WAV locators
-/// are joined onto that share. They name no other host and are found in the media folder.
+/// are joined onto that share. They are found in the media folder.
 #[cfg(windows)]
 #[test]
 fn relative_locators_of_an_aaf_on_a_mapped_drive_are_found() {
     let f = AafFolder::new();
-    let Some(mapped) = through_a_share(&f.dir) else { return };
-    let roots = file_access::AutomationRoots::new(&[&mapped], &[]).unwrap();
+    let Some(link) = through_a_share(&f.dir) else { return };
+    let mapped = &link.0;
+    let roots = file_access::AutomationRoots::new(&[mapped], &[]).unwrap();
     let params = json!({"path": mapped.join("Montaje sintético.aaf"), "media_dir": mapped});
-    let preview = file_access::confine(roots.as_ref(), || Engine::default().execute("file.preview_aaf", &params));
-    let _ = std::fs::remove_dir(&mapped);
-    let preview = preview.unwrap();
+    let preview = file_access::confine(roots.as_ref(), || Engine::default().execute("file.preview_aaf", &params)).unwrap();
     let plan = &preview["plan"];
     let warnings: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
     assert!(!warnings.iter().any(|w| w.starts_with("Missing media")), "{warnings:?}");
     assert_eq!(plan["sources"].as_array().unwrap().len(), 2, "{warnings:?}");
+}
+
+/// A WAV whose locator names the very file in the media folder, spelt another way than its real
+/// path (`file:///C:/…` on Windows; through a folder link elsewhere), isn't reported as relinked.
+#[test]
+fn a_wav_already_in_the_media_folder_is_not_reported_as_relinked() {
+    use craft_aaf::model::Document;
+    use craft_aaf::time::FrameRate;
+    let f = DocAaf::new();
+    let source = f.source("Sound.wav", 48000, false);
+    #[cfg(unix)]
+    let source = {
+        let link = f.dir.join("link");
+        std::os::unix::fs::symlink(&f.dir, &link).unwrap();
+        craft_aaf::model::Source { path: Some(link.join("Sound.wav").display().to_string()), ..source }
+    };
+    let c = sound_composition("One", FrameRate::FPS_25, vec![cut(0, 0, 10)]);
+    f.write(&Document { compositions: vec![c], sources: vec![source], ..Default::default() });
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let warnings: Vec<_> = p["plan"]["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).collect();
+    assert_eq!(p["plan"]["sources"].as_array().unwrap().len(), 1, "{warnings:?}");
+    assert!(!warnings.iter().any(|w| w.starts_with("Relinked")), "{warnings:?}");
 }
 
 #[test]
