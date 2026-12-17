@@ -85,6 +85,7 @@ pub(super) fn process(
         if channel.is_some_and(|c| c != i) {
             continue;
         }
+        let dry = ch[range.clone()].to_vec();
         for (x, g) in ch[range.clone()].iter_mut().zip(&gains) {
             *x *= g;
             if !duck {
@@ -92,6 +93,8 @@ pub(super) fn process(
                 *x = x.signum() * (x.abs().min(0.85) + 0.13 * (excess / 0.13).tanh());
             }
         }
+        let right = range.end < ch.len();
+        super::blend_edges(&mut ch[range.clone()], &dry, range.start > 0, right, s.sample_rate.hz());
     }
     Ok(())
 }
