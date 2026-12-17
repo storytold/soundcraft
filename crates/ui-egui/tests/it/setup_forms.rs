@@ -357,7 +357,9 @@ fn a_host_clients_ok_right_after_new_session_is_opened_again_creates_it() {
     // Between passes: a menu opens New Session again, which keeps the open form, and a host client names it and presses OK.
     menus::invoke_menu(h.state_mut(), "session.new", "File > New Session...");
     h.state_mut().framework_dialogs.set_json_field(&ctx, id, "name", json!("From the host")).unwrap();
-    assert!(h.state_mut().framework_dialogs.confirm_by_id(&ctx, id), "the host presses Create");
+    // New Session holds its Create, so the press files the answer rather than closing the form: `session.new` answers it
+    // in the next pass, and the form closes only once the session is made.
+    assert!(!h.state_mut().framework_dialogs.confirm_by_id(&ctx, id), "the host presses Create, which waits for `session.new`");
     h.run_steps(4);
     assert_eq!(h.state().dialogs.open_name(), None, "Create closes New Session");
     assert_eq!(h.state().engine.session().name, "From the host", "and makes the session the client named");
