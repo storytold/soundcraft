@@ -1,7 +1,7 @@
 # 0002. Unsafe code
 
 - **Status:** Proposed
-- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, and on 2026-12-16)
+- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, and on 2026-12-16 and 2026-12-17)
 - **Cites:** [0001](0001-decision-records.md)
 
 ## Context
@@ -95,12 +95,27 @@ questions.
    and changed only by amending this record. An amendment that adds one names the module and
    function, gives its interface contract (decision 4), and says why safe Rust does not meet
    the need there.
-3. **Permitted locations.** An excepted crate sets `unsafe_code = "deny"`, keeps the workspace
-   clippy lints, and allows `unsafe` only in the modules and named functions the table below
-   lists for it, test helpers included, and only for the operations listed. Any lint-level
-   override of `unsafe_code` anywhere else (`allow`, `expect`, `warn`, an inner `#![...]`
-   attribute, a `cfg_attr` that produces one, or a `[lints]` setting), even inside an excepted
-   crate and even if the number of exceptions stays the same, breaks this record.
+3. **Permitted settings and locations.** Two kinds of `unsafe_code` setting are permitted, and
+   they are kept apart:
+   - **Baseline manifest entries.** The workspace `forbid`, and in each excepted crate's
+     `Cargo.toml` exactly `unsafe_code = "deny"` under `[lints.rust]`, in place of
+     `[lints] workspace = true`, with the workspace clippy lints copied alongside. These are
+     listed under "Baseline manifest entries" below. They are baseline configuration, not
+     exceptions: they grant no `unsafe` by themselves, since `deny` still makes any `unsafe`
+     without a source-level exception a compile error.
+   - **Source-level exceptions.** Inside an excepted crate, an `allow(unsafe_code)` attribute only
+     on the modules and named functions the "Current exceptions" table lists for it, test
+     helpers included, and only for the operations listed.
+
+   Any other lint-level setting of `unsafe_code` breaks this record, even inside an excepted
+   crate and even if the number of exceptions stays the same: an `allow`, `expect` or `warn`
+   attribute anywhere else, an inner `#![...]` attribute, a `cfg_attr` that produces one, or a
+   `[lints]` setting in any other manifest. A manifest change that weakens the lint (a baseline
+   entry set to `allow` or `warn`, a baseline `deny` removed without inheriting the workspace
+   `forbid` instead, a `[lints]` override added to another crate, or the workspace `forbid`
+   lowered) is a change to this record: it needs an amendment through the decision process in
+   0001, like a new exception. A host crate that drops its override and inherits the workspace
+   `forbid` strengthens the lint and needs no amendment beyond removing its rows below.
 4. **Interface contract.** Each exception documents, in its crate (for example in the `ffi`
    module's documentation):
    - the safety invariants the crate relies on;
@@ -132,6 +147,18 @@ questions.
 | `soundcraft-vst3-host` | Load and run VST3 plugins; scan them out of process | VST3's COM-style ABI: vtables, reference counting, host interfaces, native editor windows | `src/ffi` tree; in `src/isolated.rs`: `wait_readable` (`poll` on Unix, `PeekNamedPipe` on Windows) and `reaped` (`waitpid` on Unix); in `tests/common/mod.rs`: `set_fixture_activation_mode`, `set_fixture_echo_memory` and `take_fixture_calls` (loading the fixture library and calling its test symbols) |
 | `soundcraft-au-host` | List, load and run Audio Units (macOS only) | Audio Unit and CoreAudio C APIs, render callbacks, hand-declared `#[repr(C)]` structs | `src/ffi.rs` |
 
+### Baseline manifest entries
+
+Configuration, not exceptions (decision 3). These are the only `unsafe_code` settings permitted
+in any `Cargo.toml`:
+
+| Manifest | Table | Entry |
+|---|---|---|
+| `Cargo.toml` (workspace root) | `[workspace.lints.rust]` | `unsafe_code = "forbid"` |
+| `crates/clap-host/Cargo.toml` | `[lints.rust]` | `unsafe_code = "deny"` |
+| `crates/vst3-host/Cargo.toml` | `[lints.rust]` | `unsafe_code = "deny"` |
+| `crates/au-host/Cargo.toml` | `[lints.rust]` | `unsafe_code = "deny"` |
+
 ## Alternatives considered
 
 - **Allow `unsafe` per crate wherever convenient.** Spreads the audit surface into crates that
@@ -153,14 +180,16 @@ Enforced today:
 
 Required by this record (tooling may follow in later PRs, each citing this record):
 
-- **Location check.** A check that every lint-level override of `unsafe_code` (`allow`,
-  `expect`, `warn`, inner `#![...]` attributes, overrides produced by `cfg_attr`, and `[lints]`
-  settings in a `Cargo.toml`) and every crate that does not inherit the workspace `unsafe_code`
-  setting is at a location listed above, test code included. It has negative controls, each of
-  which must make the check fail: an `allow` on an unlisted function in a file that has listed
-  ones (for example a new function in `src/isolated.rs`), an `allow` on an unlisted module, an
-  `expect(unsafe_code)` on an unlisted function, a `cfg_attr` that produces an unlisted
-  override, and a crate that overrides the setting without a listing.
+- **Location check.** A check with two parts, matching decision 3. In source, every lint-level
+  override of `unsafe_code` (`allow`, `expect`, `warn`, inner `#![...]` attributes and overrides
+  produced by `cfg_attr`) is at a location in the "Current exceptions" table, test code
+  included. In manifests, every `unsafe_code` setting, and every crate that does not inherit
+  the workspace setting, matches a row of "Baseline manifest entries" exactly. The baseline
+  entries as they stand must pass. It has negative controls, each of which must make the check
+  fail: an `allow` on an unlisted function in a file that has listed ones (for example a new
+  function in `src/isolated.rs`), an `allow` on an unlisted module, an `expect(unsafe_code)` on
+  an unlisted function, a `cfg_attr` that produces an unlisted override, a crate that overrides
+  the setting without a baseline row, and a baseline entry changed to `allow` or `warn`.
 - **`// SAFETY:` comments.** `clippy::undocumented_unsafe_blocks = "deny"` in the three crates.
 - **Layouts.** Compile-time size, alignment and field-offset assertions for the Audio Unit
   structs, replacing or extending the macOS test.

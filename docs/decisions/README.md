@@ -30,7 +30,8 @@ Write a record before implementing:
 - a cross-cutting change: one that alters a rule several crates follow, or a layer boundary;
 - a change to a realtime path (the audio callback and what it calls);
 - a new file format, or a change to how a saved file is read or written;
-- new `unsafe` code outside the places [0002](0002-unsafe-code.md) allows;
+- new `unsafe` code outside the places [0002](0002-unsafe-code.md) allows, or a manifest change
+  that weakens the `unsafe_code` lint;
 - an alpha or beta gate, or a change to one.
 
 Bug fixes, small features and refactors that keep behaviour do not need a record, unless they
