@@ -36,6 +36,9 @@ impl Render {
 }
 
 pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Render> {
+    if crate::file_access::current().is_some() {
+        return Err(bad(EDIT, "Start the local processor outside automation"));
+    }
     let input = files::interval(&source, &params)?;
     if input.sample_rate < 8000 || input.sample_rate > 192000 || input.channels[0].len() < 128 {
         return Err(bad(EDIT, "Select at least 128 samples at 8 to 192 kHz"));
