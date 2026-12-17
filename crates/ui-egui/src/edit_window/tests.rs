@@ -2376,14 +2376,28 @@ fn the_clip_name_is_a_pill_over_the_waveform_not_a_bar() {
         let s = h.state().engine.session();
         let (xs, xe) = (x_of(s, tl, clip.start), x_of(s, tl, clip.end()));
         let clip_rect = Rect::from_min_max(pos2(xs, lane.min.y), pos2(xe, lane.max.y));
+        let gain_icon = clip_gain_icon(s, tl, lane, &clip).expect("the demo audio clip shows its gain control");
+        let name_anchor = pos2(xs + PILL_INSET, lane.min.y + 1.0 + PILL_INSET);
         let shapes = &h.output().shapes;
         let pills: Vec<Rect> = shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                Shape::Rect(r) if r.fill == PILL_BG && clip_rect.contains_rect(r.rect) => Some(r.rect),
+                Shape::Rect(r) if r.fill == PILL_BG && r.rect.min == name_anchor && clip_rect.contains_rect(r.rect) => Some(r.rect),
                 _ => None,
             })
             .collect();
+        let gain_backings = shapes
+            .iter()
+            .filter(|shape| {
+                matches!(&shape.shape, Shape::Rect(r) if r.fill == PILL_BG
+                && (r.rect.min.x - (gain_icon.max.x + 1.0)).abs() < 0.01
+                && (r.rect.center().y - gain_icon.center().y).abs() < 0.01
+                && clip_rect.contains_rect(r.rect))
+            })
+            .count();
+        assert_eq!(gain_backings, 1, "the separate gain label has one backing");
+        assert!(!texts(&h, &format!("{:+.1} dB", clip.gain_db)).is_empty(), "the gain value is painted");
+        assert!(contrast(Color32::WHITE, PILL_BG) >= 4.5, "the name backing has sufficient contrast");
         if !show_name {
             assert!(pills.is_empty(), "names are off");
             continue;
