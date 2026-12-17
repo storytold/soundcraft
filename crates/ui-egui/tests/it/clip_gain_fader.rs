@@ -11,7 +11,10 @@ fn frame_with_modifiers(ctx: &egui::Context, app: &mut SoundApp, mut events: Vec
     let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
     let mut pointer = (false, None);
     ctx.run_ui(raw, |ui| {
-        pointer = ui.input(|i| (i.pointer.primary_clicked(), i.pointer.interact_pos()));
+        let click = ui.input(|i| (i.pointer.primary_clicked(), i.pointer.interact_pos()));
+        if click.0 {
+            pointer = click;
+        }
         app.logic(ui.ctx());
         app.ui(ui);
     })
