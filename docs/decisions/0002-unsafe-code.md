@@ -1,7 +1,7 @@
 # 0002. Unsafe code
 
 - **Status:** Proposed
-- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, and on 2026-12-16 and 2026-12-17)
+- **Date:** 2026-12-14 (revised after review on 2026-12-15, twice, on 2026-12-16 and twice on 2026-12-17)
 - **Cites:** [0001](0001-decision-records.md)
 
 ## Context
@@ -32,10 +32,11 @@ None of these can be called from safe Rust.
   `unsafe_code = "deny"` and copy the workspace clippy lints. Each `lib.rs` puts
   `#[allow(unsafe_code)]` on `mod ffi`, so the whole `ffi` module tree may use `unsafe`.
 - `crates/clap-host/src/isolated.rs` and `crates/vst3-host/src/isolated.rs` also allow
-  `unsafe` on three functions each, outside `ffi`: `poll` and `waitpid` (Unix) and
-  `PeekNamedPipe` (Windows), used to supervise the out-of-process plugin scanner. The
-  `Cargo.toml` comments in both crates say `unsafe` is allowed "solely on the FFI module",
-  which is no longer accurate.
+  `unsafe` outside `ffi`, each with `#[allow(unsafe_code)]` on the single `let` statement that
+  makes the call, inside two functions: `wait_readable` (`poll` on Unix, `PeekNamedPipe` on
+  Windows) and `reaped` (`waitpid` on Unix), used to supervise the out-of-process plugin
+  scanner. The `Cargo.toml` comments in both crates say `unsafe` is allowed "solely on the FFI
+  module", which is no longer accurate.
 - `crates/vst3-host/tests/common/mod.rs` allows `unsafe` on three test helpers that look up
   symbols in the test fixture plugin.
 - The test fixture plugins (`crates/clap-host/tests/fixture`, `crates/vst3-host/tests/fixture`)
@@ -101,16 +102,23 @@ questions.
      `Cargo.toml` exactly `unsafe_code = "deny"` under `[lints.rust]`, in place of
      `[lints] workspace = true`, with the workspace clippy lints copied alongside. These are
      listed under "Baseline manifest entries" below. They are baseline configuration, not
-     exceptions: they grant no `unsafe` by themselves, since `deny` still makes any `unsafe`
-     without a source-level exception a compile error.
-   - **Source-level exceptions.** Inside an excepted crate, an `allow(unsafe_code)` attribute only
-     on the modules and named functions the "Current exceptions" table lists for it, test
-     helpers included, and only for the operations listed.
+     exceptions: they grant no `unsafe` by themselves. Under `deny`, `unsafe` is a compile error
+     unless a lint-level attribute in the source lowers or suppresses the lint there, which is
+     what the next item restricts.
+   - **Source-level exceptions.** Inside an excepted crate, an outer `#[allow(unsafe_code)]`
+     attribute (alone or with other lints in the same `allow`) placed within a module or named
+     function the "Current exceptions" table lists for it, test helpers included, and only for
+     the operations listed. "Within" means on the listed item itself or on a statement or
+     expression inside it: today the `mod ffi` items and the three test helpers carry it on the
+     item, and the scanner helpers in `isolated.rs` carry it on the `let` statement that makes
+     the OS call. `allow` is the only permitted form: `expect(unsafe_code)` also suppresses the
+     lint and `warn(unsafe_code)` lowers it to a warning, so neither is permitted anywhere.
 
    Any other lint-level setting of `unsafe_code` breaks this record, even inside an excepted
-   crate and even if the number of exceptions stays the same: an `allow`, `expect` or `warn`
-   attribute anywhere else, an inner `#![...]` attribute, a `cfg_attr` that produces one, or a
-   `[lints]` setting in any other manifest. A manifest change that weakens the lint (a baseline
+   crate and even if the number of exceptions stays the same: an `allow` outside a listed
+   location, an `expect` or `warn` anywhere (a listed location included), an inner `#![...]`
+   attribute, a `cfg_attr` that produces any of these, or a `[lints]` setting in any other
+   manifest. A manifest change that weakens the lint (a baseline
    entry set to `allow` or `warn`, a baseline `deny` removed without inheriting the workspace
    `forbid` instead, a `[lints]` override added to another crate, or the workspace `forbid`
    lowered) is a change to this record: it needs an amendment through the decision process in
@@ -174,22 +182,30 @@ in any `Cargo.toml`:
 Enforced today:
 
 - The workspace `forbid` makes any `unsafe` in an inheriting crate a compile error.
-- In the three host crates, `deny` makes `unsafe` without an `allow` a compile error.
+- In the three host crates, `deny` makes `unsafe` a compile error wherever no lint-level
+  attribute (`allow` or `expect`, or a `warn` that lowers the level) covers it.
 - `cargo xtask layers` keeps the host crates at L1, below the engine and UI.
 - On macOS, `struct_layouts_match_the_c_headers` checks part of the Audio Unit layouts.
 
 Required by this record (tooling may follow in later PRs, each citing this record):
 
-- **Location check.** A check with two parts, matching decision 3. In source, every lint-level
-  override of `unsafe_code` (`allow`, `expect`, `warn`, inner `#![...]` attributes and overrides
-  produced by `cfg_attr`) is at a location in the "Current exceptions" table, test code
-  included. In manifests, every `unsafe_code` setting, and every crate that does not inherit
-  the workspace setting, matches a row of "Baseline manifest entries" exactly. The baseline
-  entries as they stand must pass. It has negative controls, each of which must make the check
-  fail: an `allow` on an unlisted function in a file that has listed ones (for example a new
+- **Location check.** A check with two parts, matching decision 3, over the crates that are
+  members of the SoundCraft workspace (`members` in the root `Cargo.toml`). The fixture plugins
+  `crates/clap-host/tests/fixture` and `crates/vst3-host/tests/fixture` each declare their own
+  `[workspace]`, are not members, and are out of its scope (decision 8). In source, every
+  lint-level attribute naming `unsafe_code` (outer or inner `#![...]`, and any produced by
+  `cfg_attr`) must be an outer `allow` within a location in the "Current exceptions" table,
+  test code included. In manifests, every `unsafe_code` setting, and every member crate that
+  does not inherit the workspace setting, must match a row of "Baseline manifest entries"
+  exactly. The source and manifests as they stand must pass, including the statement-level
+  `allow`s in `isolated.rs`. It has negative controls, each of which must make the check fail:
+  an `allow` on an unlisted function in a file that has listed ones (for example a new
   function in `src/isolated.rs`), an `allow` on an unlisted module, an `expect(unsafe_code)` on
-  an unlisted function, a `cfg_attr` that produces an unlisted override, a crate that overrides
-  the setting without a baseline row, and a baseline entry changed to `allow` or `warn`.
+  an unlisted function, the `allow` on `mod ffi` in `crates/au-host/src/lib.rs` replaced by
+  `warn(unsafe_code)` and, separately, by `expect(unsafe_code)`, an inner
+  `#![allow(unsafe_code)]` in a listed module, a `cfg_attr` that produces an unlisted
+  override, a member crate that overrides the setting without a baseline row, and a baseline
+  entry changed to `allow` or `warn`.
 - **`// SAFETY:` comments.** `clippy::undocumented_unsafe_blocks = "deny"` in the three crates.
 - **Layouts.** Compile-time size, alignment and field-offset assertions for the Audio Unit
   structs, replacing or extending the macOS test.
