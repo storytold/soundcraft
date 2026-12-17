@@ -112,6 +112,14 @@ impl Plugin for AuPlugin {
                 self.tail = 0;
             }
         }
+        // A unit may only report its values once initialized: read the ones it could not report
+        // at creation, so the re-send below does not push reported defaults onto it.
+        for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
+            if !*k && let Some(v) = self.inst.get_param(id) {
+                *slot = p.clamp(v);
+                *k = true;
+            }
+        }
         // Re-send every value so a re-initialized unit matches the session.
         for (&id, &v) in self.ids.iter().zip(&self.values) {
             self.inst.set_param(id, v);

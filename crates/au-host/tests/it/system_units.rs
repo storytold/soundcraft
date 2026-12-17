@@ -168,6 +168,12 @@ fn dls_synth_plays_a_note() {
     };
     assert!(p.info().is_instrument);
     p.prepare(48_000.0, 512, 2);
+    // DLSMusicDevice reports no parameter values until it is initialized. After `prepare` every
+    // value comes from the unit, so none is a reported default passed off as its own. (Checked
+    // here rather than in a test of its own: two DLS units on parallel test threads crash.)
+    let missing: Vec<&str> = p.info().params.iter().filter(|pi| p.param(pi.id).is_none()).map(|pi| pi.id).collect();
+    assert!(!p.info().params.is_empty());
+    assert!(missing.is_empty(), "no value of its own after prepare: {missing:?}");
     let mut silent = vec![vec![1.0f32; 512]; 2];
     p.process(&mut silent, 512);
     assert!(silent.iter().flatten().all(|v| v.is_finite() && v.abs() < 1e-3), "instruments replace the buffer");
