@@ -336,11 +336,16 @@ fn walk(fixed: &[PathBuf], dirs: &[PathBuf]) -> Walk {
     let mut seen: HashSet<PathBuf> = found.iter().cloned().collect();
     let (loadable, closed) = user_bundles(dirs, &may_read);
     found.extend(loadable.into_iter().filter(|p| seen.insert(p.clone())));
-    let loaded = found.iter().filter(|p| Bundle::is_loaded(p)).cloned().collect();
+    // Each file's loaded state is read after its stamp, as the plan used to: code loaded before
+    // the stamp was taken then still counts against a file changed since.
+    let mut loaded = HashSet::new();
     let found = found
         .into_iter()
         .map(|p| {
             let s = stamp(&p);
+            if Bundle::is_loaded(&p) {
+                loaded.insert(p.clone());
+            }
             (p, s)
         })
         .collect();
