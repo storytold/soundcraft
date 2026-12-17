@@ -1404,7 +1404,8 @@ impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
                 // A Windows device name such as `CON.wav`, a name the system can't look up or a link
                 // that leads nowhere names no file in the folder: missing, like any other. Any other
                 // refusal by the roots keeps its reason. Both come before links are followed below.
-                if crate::file_access::names_no_file(name) {
+                // So does a file there that is a link to another computer: it isn't looked up.
+                if crate::file_access::names_no_file(name) || !may_look_up_in(&chosen, &[dir.as_path()]) {
                     return Err(MediaError::Missing(chosen.display().to_string()));
                 }
                 if let Err(why) = crate::file_access::check_read(&chosen) {
@@ -1503,7 +1504,16 @@ pub(crate) fn local_spelling(locator: &Path) -> std::borrow::Cow<'_, Path> {
 /// the import contact a share; one that fails is treated as missing or moved, not read.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn may_look_up(path: &Path) -> bool {
-    crate::file_access::refuse_network_and_device(path).is_ok() && !has_inner_prefix(path) && crate::file_access::links_stay_on_disk(path)
+    crate::file_access::refuse_network_and_device(path).is_ok() && !has_inner_prefix(path) && crate::file_access::links_stay_on_disk(path, &[])
+}
+
+/// Whether `file`, a name taken from a file's contents joined onto `folder`, a folder the person
+/// chose (`folders`: its spellings), may be looked up: none of its links leads off this computer's
+/// disks, except to the share or prefix the folder itself stands on. Checked before anything
+/// follows it, like [`may_look_up`]; the folder itself may well be on a share.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_look_up_in(file: &Path, folders: &[&Path]) -> bool {
+    crate::file_access::links_stay_on_disk(file, folders)
 }
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
@@ -1594,6 +1604,29 @@ mod locator_tests {
         let got = LocalMedia { media_dir: None }.resolve(&link.join("a.wav"));
         let elapsed = started.elapsed();
         let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
+    }
+
+    /// On Windows a WAV in the media folder that is a link to another computer is missing media,
+    /// decided from the link's text: the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_media_folder_file_linking_to_a_share_is_missing() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let dir = std::env::temp_dir().join(format!("sc-media-file-share-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_file(r"\\203.0.113.5\s\take.wav", dir.join("take.wav")) {
+            eprintln!("skipped: cannot make a file link: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut media = LocalMedia { media_dir: Some(std::fs::canonicalize(&dir).unwrap()) };
+        let started = std::time::Instant::now();
+        let got = media.resolve(Path::new("/elsewhere/take.wav"));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_file(dir.join("take.wav"));
         let _ = std::fs::remove_dir_all(&dir);
         assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
         assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
