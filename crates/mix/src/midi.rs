@@ -222,10 +222,10 @@ pub(crate) fn sync_impulse(slot: &mut PluginSlot, want: &soundcraft_model::Inser
     if same {
         return;
     }
-    // A realtime host makes the instance that plays a response, with the response worked out,
-    // off the audio thread (`create_spec_instance`), and `sync` adopts it: nothing is worked out
-    // here. Until that instance arrives the slot plays what it has.
-    if external && audio.is_some() {
+    // A realtime host makes the instance for each response, and for none, off the audio thread
+    // (`create_spec_instance`), and `sync` adopts it: nothing is worked out or freed here. Until
+    // that instance arrives the slot plays what it has.
+    if external {
         slot.impulse = audio.cloned();
         return;
     }

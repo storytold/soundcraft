@@ -29,8 +29,9 @@ const BLOCK: usize = 64;
 /// (the stage before it covers the response up to there), and how far into a block its count of
 /// samples begins on the first channel. But for the first, which answers within the block, a
 /// stage begins two of its blocks in. The counts differ from stage to stage, and from channel to
-/// channel by a quarter of a block, so that no two of the long transforms fall in one short block.
-const STAGES: [(usize, usize, usize); 4] = [(BLOCK, BLOCK, 0), (512, 1024, 0), (4096, 8192, 128), (16_384, 32_768, 1600)];
+/// channel by a quarter of a block, so that on a mono or stereo track no two of the long
+/// transforms fall in one short block (see [`phase`]). Beyond two channels some do.
+const STAGES: [(usize, usize, usize); 4] = [(BLOCK, BLOCK, 0), (512, 1024, 0), (4096, 8192, 3968), (16_384, 32_768, 16_128)];
 /// What the stages give is added here, each sample where it is due. Longer than the furthest a
 /// stage writes ahead (the start of the last stage), and a power of two.
 const RING: usize = 65_536;
@@ -341,8 +342,9 @@ impl ConvolutionReverb {
         if loudest <= 0.0 || !loudest.is_finite() {
             return Vec::new();
         }
-        let scale = (1.0 / loudest.sqrt()) as f32;
-        taps.iter_mut().flatten().for_each(|v| *v *= scale);
+        // In double precision: the scale of a very quiet response is beyond what a single holds.
+        let scale = 1.0 / loudest.sqrt();
+        taps.iter_mut().flatten().for_each(|v| *v = (f64::from(*v) * scale) as f32);
         taps
     }
 
@@ -380,11 +382,21 @@ fn tap(response: &[f32], k: usize) -> f32 {
     response.get(k).copied().filter(|v| v.is_finite()).unwrap_or(0.0)
 }
 
+/// How far into one of its blocks stage `index` begins counting samples on channel `lane`, in
+/// whole short blocks. A stage transforms forward in the short block that completes one of its
+/// blocks and back in the one before that (the last of the steps `advance` spreads), so two
+/// stages keep clear of each other when those two short blocks of the one are never those of the
+/// other. The table's counts and the quarter block between channels do that for two channels.
+fn phase(index: usize, lane: usize) -> usize {
+    let (size, _, first) = STAGES.get(index).copied().unwrap_or((BLOCK, BLOCK, 0));
+    (first + lane * (size / 4)) % size / BLOCK * BLOCK
+}
+
 /// Stage `index` of `response` for channel `lane`, or `None` when the response ends before it begins. Allocates and
 /// transforms.
 fn stage(response: &[f32], index: usize, lane: usize, t: &mut Transform) -> Option<Stage> {
-    let (size, start, first) = *STAGES.get(index)?;
-    let phase = (first + lane * (size / 4)) % size / BLOCK * BLOCK;
+    let (size, start, _) = *STAGES.get(index)?;
+    let phase = phase(index, lane);
     let end = STAGES.get(index + 1).map_or(usize::MAX, |next| next.1).min(response.len());
     let covered = response.get(start..end).filter(|part| !part.is_empty())?;
     let mut work = vec![Complex32::default(); 2 * size];
@@ -709,6 +721,39 @@ mod tests {
             assert_eq!(r.tail_samples(), 150_000);
             close(&run(&mut r, std::slice::from_ref(&x), block).remove(0), &want, 2e-3);
         }
+    }
+
+    /// On two channels no short block holds a long transform of two stages, or of one stage on
+    /// both channels, through the whole period after which the stages' blocks line up again.
+    #[test]
+    fn no_two_long_transforms_fall_in_one_short_block_on_two_channels() {
+        let period = STAGES[3].0 / BLOCK;
+        let mut busy = vec![0usize; period];
+        for (index, (size, ..)) in STAGES.iter().enumerate().skip(1) {
+            let slots = size / BLOCK;
+            for lane in 0..2 {
+                // The short block that completes a block of the stage (the forward transform),
+                // and the one before it (the inverse of the block before).
+                let completes = (slots - phase(index, lane) / BLOCK) % slots;
+                for tick in (0..period).filter(|tick| tick % slots == completes || (tick + 1) % slots == completes) {
+                    busy[tick] += 1;
+                }
+            }
+        }
+        assert_eq!(busy.iter().copied().max(), Some(1), "{busy:?}");
+    }
+
+    /// A response so quiet that the scale to bring it to unit energy is beyond single precision
+    /// still plays: at full mix the track comes out as it went in.
+    #[test]
+    fn a_very_quiet_response_is_brought_to_level() {
+        let mut r = reverb(vec![vec![f32::from_bits(0x200)]], 48_000.0, 1);
+        let mut io = vec![vec![0.5_f32; 64]];
+        for _ in 0..200 {
+            io[0].fill(0.5);
+            r.process(&mut io, 64);
+        }
+        assert!((io[0][63] - 0.5).abs() < 1e-3, "{}", io[0][63]);
     }
 
     #[test]

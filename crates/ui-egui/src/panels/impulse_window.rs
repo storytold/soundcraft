@@ -96,8 +96,9 @@ fn response_picture(app: &SoundApp, ui: &mut Ui, ins: &Insert) {
 
 /// Remembers `r` as a place where a dropped audio file becomes the response of the IR Reverb in
 /// `slot` of track `t`, and outlines it while files are dragged over it.
-pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, r: Rect, t: TrackId, slot: usize) {
+pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId, r: Rect, t: TrackId, slot: usize) {
     app.impulse_drop_targets.push((r, t, slot));
+    app.impulse_drop_fronts.push(crate::sampler_window::front(ctx, layer));
     let over = ctx.input(|i| !i.raw.hovered_files.is_empty() && i.pointer.latest_pos().is_some_and(|p| r.contains(p)));
     if over {
         ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("impulse_drop", t.0, slot)))).rect_stroke(
@@ -112,13 +113,16 @@ pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, r: Rect, t: TrackId,
 impl SoundApp {
     /// The IR Reverb a drop at `pos` loads into: the window under the pointer. Without a position
     /// (some platforms report none during a drag), a single open IR Reverb window takes it.
-    pub(crate) fn drop_reverb(&self, pos: Option<egui::Pos2>) -> Option<(TrackId, usize)> {
+    /// With it, how far to the front its window is drawn (0 without a position): of windows
+    /// that overlap under the pointer, the one in front is taken.
+    pub(crate) fn drop_reverb_in_front(&self, pos: Option<egui::Pos2>) -> Option<(TrackId, usize, usize)> {
         if let Some(p) = pos {
-            return self.impulse_drop_targets.iter().rev().find(|(r, ..)| r.contains(p)).map(|(_, t, slot)| (*t, *slot));
+            let under = self.impulse_drop_targets.iter().zip(&self.impulse_drop_fronts).filter(|((r, ..), _)| r.contains(p));
+            return under.max_by_key(|(_, front)| **front).map(|((_, t, slot), front)| (*t, *slot, *front));
         }
         let mut open = self.impulse_drop_targets.iter();
         match (open.next(), open.next()) {
-            (Some((_, t, slot)), None) => Some((*t, *slot)),
+            (Some((_, t, slot)), None) => Some((*t, *slot, 0)),
             _ => None,
         }
     }

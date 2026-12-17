@@ -766,12 +766,24 @@ fn a_realtime_engine_is_handed_a_reverb_with_its_response_worked_out() {
     eng.adopt(prepared(&s));
     let wet = settled(&mut eng, &s, 41);
     assert!((wet / dry - 2f32.sqrt()).abs() < 1e-3, "{wet}");
-    assert_eq!(loads.load(Relaxed), 0, "no response is worked out while rendering");
-    assert_eq!(eng.take_retired().len(), 1);
-    // Offline the engine works the response out itself.
+    // Cleared: the engine frees nothing itself and plays what it has until the reverb without a
+    // response arrives, which passes the track.
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = None;
+    let wet = settled(&mut eng, &s, 61);
+    assert!((wet / dry - 2f32.sqrt()).abs() < 1e-3, "{wet}");
+    eng.adopt(prepared(&s));
+    let wet = settled(&mut eng, &s, 81);
+    assert!((wet / dry - 1.0).abs() < 1e-3, "{wet}");
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(SourceId(911));
+    assert_eq!(loads.load(Relaxed), 0, "no response is worked out or freed while rendering");
+    assert_eq!(eng.take_retired().len(), 2);
+    // Offline the engine works the response out itself, and again when only the response changes.
     let mut offline = MixEngine::new(48_000.0, 512);
     let wet = settled(&mut offline, &s, 0);
     assert!((wet / dry - 2f32.sqrt()).abs() < 1e-3, "{wet}");
+    s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = Some(SourceId(910));
+    let wet = settled(&mut offline, &s, 21);
+    assert!((wet / dry - 2.0).abs() < 1e-3, "{wet}");
 }
 
 struct Nan(Box<dyn Plugin>);

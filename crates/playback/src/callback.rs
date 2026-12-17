@@ -1142,8 +1142,9 @@ fn out_sample(v: f32) -> f32 {
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
-    /// The impulse response each of those was made with, for built-ins that play one.
-    impulses: HashMap<(TrackId, usize), soundcraft_model::SourceId>,
+    /// The impulse response each of those was made with, for built-ins that play one: the decoded
+    /// audio itself, since another session can have other audio under the same source id.
+    impulses: HashMap<(TrackId, usize), std::sync::Weak<soundcraft_model::SourceAudio>>,
     /// Session sample rate the instances were prepared for.
     rate: f32,
     /// Editor handles of the live instances.
@@ -1284,13 +1285,19 @@ impl Side {
         let mut out = Vec::new();
         for spec in specs {
             let key = (spec.track, spec.slot);
-            if self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch) && self.impulses.get(&key).copied() == spec.impulse {
+            let impulse = spec.impulse.and_then(|id| s.pool.get(id));
+            let same_impulse = match (self.impulses.get(&key), impulse) {
+                (Some(had), Some(now)) => std::ptr::eq(had.as_ptr(), Arc::as_ptr(now)),
+                (None, None) => true,
+                _ => false,
+            };
+            if self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch) && same_impulse {
                 continue;
             }
             self.forget(key);
             let made = soundcraft_mix::create_spec_instance(&spec, s, sr, BLOCK);
-            if let Some(impulse) = spec.impulse {
-                self.impulses.insert(key, impulse);
+            if let Some(impulse) = impulse {
+                self.impulses.insert(key, Arc::downgrade(impulse));
             }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));

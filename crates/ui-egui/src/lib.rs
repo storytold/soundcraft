@@ -539,6 +539,10 @@ pub struct SoundApp {
     pub impulse_drop_targets: Vec<(egui::Rect, TrackId, usize)>,
     /// Where a dropped audio file loads into a track's sampler (last frame's rects).
     pub sample_drop_targets: Vec<(egui::Rect, TrackId)>,
+    /// How far to the front each of `sample_drop_targets` and `impulse_drop_targets` is drawn, in
+    /// their order: of targets that overlap, the one in front takes a drop.
+    pub(crate) sample_drop_fronts: Vec<usize>,
+    pub(crate) impulse_drop_fronts: Vec<usize>,
     /// Files dropped on the window, captured at the start of the UI pass before the font gate.
     pending_drops: Vec<(egui::DroppedFileHandle, Option<egui::Pos2>)>,
     /// Dropped files the side panels did not claim, for the native/browser shell to open or import.

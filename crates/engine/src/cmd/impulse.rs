@@ -8,6 +8,7 @@ use super::{CommandSpec, bad, has_selection, str_param};
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
+use soundcraft_dsp::plugins::convolution::MAX_IMPULSE_SECONDS;
 use soundcraft_model::{INSERT_SLOTS, Insert, TrackId};
 use std::path::Path;
 
@@ -68,7 +69,13 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
     if buf.frames() == 0 || buf.num_channels() == 0 {
         return Err(EngineError::Io(format!("{name}: no audio")));
     }
-    if buf.channels.iter().flatten().all(|v| *v == 0.0) {
+    if buf.num_channels() > 2 {
+        let n = buf.num_channels();
+        return Err(EngineError::Io(format!("{name}: {n} channels; the IR Reverb plays a mono or a stereo impulse response")));
+    }
+    // Only what the reverb plays counts: it cuts a response at its longest.
+    let played = (f64::from(MAX_IMPULSE_SECONDS) * f64::from(buf.sample_rate)) as usize;
+    if buf.channels.iter().flat_map(|c| c.iter().take(played)).all(|v| *v == 0.0) {
         return Err(EngineError::Io(format!("{name}: the file is silent, so it is no impulse response")));
     }
     let buf = crate::io::at_rate(buf, e.session().sample_rate.hz(), MAX_IMPULSE_VALUES)
@@ -83,6 +90,11 @@ fn load(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     let (t, slot) = reverb_slot(e, CLEAR, p)?;
+    // Nothing to clear: the session is not touched, so no undo step is made and Redo stays.
+    let holds = e.session().track(t).and_then(|tr| tr.mixer.inserts.get(slot)).and_then(Option::as_ref).is_some_and(|i| i.sample.is_some());
+    if !holds {
+        return Ok(json!({"track": t, "slot": slot, "cleared": null}));
+    }
     let had = reverb_mut(e, CLEAR, t, slot)?.sample.take();
     Ok(json!({"track": t, "slot": slot, "cleared": had}))
 }
@@ -190,12 +202,38 @@ mod tests {
         let load = |e: &mut Engine, p: serde_json::Value| e.execute("mix.impulse_load", &p).unwrap_err().to_string();
         assert!(load(&mut e, json!({"track": t, "slot": 0, "path": silent.to_string_lossy()})).contains("silent"));
         assert!(load(&mut e, json!({"track": t, "slot": 0, "path": text.to_string_lossy()})).contains("notes.wav"));
+        // Silent in the thirty seconds the reverb plays: the click at 31 s would never sound.
+        let late = d.join("late.wav");
+        wav(&late, 8_000, vec![click(8_000 * 32, 8_000 * 31, 0.5)]);
+        assert!(load(&mut e, json!({"track": t, "slot": 0, "path": late.to_string_lossy()})).contains("silent"));
+        // More than two channels: the reverb would play the first two only.
+        let quad = d.join("quad.wav");
+        wav(&quad, 48_000, vec![vec![0.0; 480], vec![0.0; 480], click(480, 10, 0.5), vec![0.0; 480]]);
+        assert!(load(&mut e, json!({"track": t, "slot": 0, "path": quad.to_string_lossy()})).contains("4 channels"));
         assert!(load(&mut e, json!({"track": t, "slot": 0})).contains("`path` required"));
         assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("empty slot"));
         e.execute("mix.insert", &json!({"track": t, "plugin": "gain", "slot": 1})).unwrap();
         assert!(load(&mut e, json!({"track": t, "slot": 1, "path": silent.to_string_lossy()})).contains("not the IR Reverb"));
         assert!(e.execute("mix.impulse_clear", &json!({"track": t, "slot": 1})).is_err());
         assert_eq!(e.session().sources.len(), sources, "no source was added by a refused load");
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    /// Clearing a reverb that has no response does nothing: after a load is undone, it can still
+    /// be redone.
+    #[test]
+    fn clearing_a_reverb_without_a_response_leaves_redo_as_it_is() {
+        let d = dir("clear-noop");
+        let (mut e, t) = clicked(&d);
+        let ir = d.join("ir.wav");
+        wav(&ir, 48_000, vec![click(4800, 480, 1.0)]);
+        e.execute("mix.impulse_load", &json!({"track": t, "slot": 0, "path": ir.to_string_lossy()})).unwrap();
+        e.execute("edit.undo", &json!({})).unwrap();
+        let cleared = e.execute("mix.impulse_clear", &json!({"track": t, "slot": 0})).unwrap();
+        assert!(cleared["cleared"].is_null(), "{cleared}");
+        e.execute("edit.redo", &json!({})).unwrap();
+        let held = e.session().tracks.last().unwrap().mixer.inserts[0].as_ref().unwrap().sample;
+        assert!(held.is_some(), "the load is redone");
         std::fs::remove_dir_all(&d).unwrap();
     }
 

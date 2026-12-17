@@ -15,10 +15,10 @@ pub fn is_third_party(id: &str) -> bool {
 }
 
 /// Whether an insert's instance is made off the audio thread in realtime use: a hosted third-party
-/// plugin, or a built-in that works out an impulse response when it is given one (the IR Reverb
-/// with a response), which takes far longer than an audio block.
+/// plugin, or the IR Reverb, which plans its transforms when it is made and works a response out
+/// when it is given one (far longer than an audio block), and frees all of that when it goes.
 pub fn made_outside(ins: &Insert) -> bool {
-    is_third_party(&ins.plugin) || ins.sample.is_some()
+    is_third_party(&ins.plugin) || ins.plugin == soundcraft_dsp::plugins::convolution::INFO.id
 }
 
 /// A plugin instance a session needs that is made off the audio thread in realtime use: which
@@ -33,7 +33,7 @@ pub struct InstanceSpec {
     pub ch: usize,
     /// Decoded [`Insert::state`](soundcraft_model::Insert::state).
     pub state: Option<Vec<u8>>,
-    /// The source a built-in insert plays as its impulse response.
+    /// The source a built-in insert plays as its impulse response, when its audio is there.
     pub impulse: Option<SourceId>,
 }
 

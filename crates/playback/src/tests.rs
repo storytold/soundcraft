@@ -648,28 +648,40 @@ fn side_makes_a_reverb_again_for_each_response_it_is_given() {
     let mut side = Side::new(48_000.0, channel().1);
     let mut s = soundcraft_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
-    for id in [SourceId(1), SourceId(2)] {
-        let audio = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![1.0; 8]] };
-        s.pool.insert(id, std::sync::Arc::new(SourceAudio::new(audio)));
-    }
+    let audio = || std::sync::Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![1.0; 8]] }));
+    s.pool.insert(SourceId(1), audio());
+    s.pool.insert(SourceId(2), audio());
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("ir_reverb"));
-    assert!(side.prepare(&s).is_empty(), "without a response the reverb stays with the engine");
+    let made = side.prepare(&s);
+    assert_eq!(
+        made.iter().map(|p| (p.track, p.slot, p.id.as_str())).collect::<Vec<_>>(),
+        vec![(t, 0, "ir_reverb")],
+        "made here even without a response"
+    );
+    assert!(side.prepare(&s).is_empty());
     let respond = |s: &mut soundcraft_model::Session, id| s.track_mut(t).unwrap().mixer.inserts[0].as_mut().unwrap().sample = id;
     respond(&mut s, Some(SourceId(1)));
-    let made = side.prepare(&s);
-    assert_eq!(made.iter().map(|p| (p.track, p.slot, p.id.as_str())).collect::<Vec<_>>(), vec![(t, 0, "ir_reverb")]);
+    assert_eq!(side.prepare(&s).len(), 1);
     assert!(side.prepare(&s).is_empty(), "the same response is not worked out twice");
     respond(&mut s, Some(SourceId(2)));
     assert_eq!(side.prepare(&s).len(), 1);
+    // Other audio under the same source id (another session opened): made again.
+    s.pool.insert(SourceId(2), audio());
+    assert_eq!(side.prepare(&s).len(), 1);
+    assert!(side.prepare(&s).is_empty());
     // A response whose audio is not there: a reverb with none, which passes the track.
     respond(&mut s, Some(SourceId(3)));
     assert_eq!(side.prepare(&s).len(), 1);
     assert!(side.prepare(&s).is_empty());
     respond(&mut s, Some(SourceId(2)));
     assert_eq!(side.prepare(&s).len(), 1, "given a response again, it is made again");
+    // Cleared: a reverb without a response is made here too, so the one that goes is freed here.
     respond(&mut s, None);
+    assert_eq!(side.prepare(&s).len(), 1);
     assert!(side.prepare(&s).is_empty());
-    assert!(side.shadow.is_empty(), "cleared, the reverb is the engine's again");
+    s.track_mut(t).unwrap().mixer.inserts[0] = None;
+    side.prepare(&s);
+    assert!(side.shadow.is_empty());
 }
 
 #[test]

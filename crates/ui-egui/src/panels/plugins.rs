@@ -226,9 +226,9 @@ pub(super) fn plugin_windows(app: &mut SoundApp, ctx: &egui::Context) {
         let body_drawn = shown.as_ref().is_some_and(|w| w.inner.is_some());
         if let Some(w) = shown {
             if instrument && ins.plugin == crate::sampler_window::SAMPLER {
-                crate::sampler_window::drop_target(app, ctx, w.response.rect, tid);
+                crate::sampler_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid);
             } else if !instrument && ins.plugin == super::impulse_window::REVERB {
-                super::impulse_window::drop_target(app, ctx, w.response.rect, tid, slot);
+                super::impulse_window::drop_target(app, ctx, w.response.layer_id, w.response.rect, tid, slot);
             }
         }
         if focus_into && body_drawn {

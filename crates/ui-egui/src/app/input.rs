@@ -142,10 +142,15 @@ impl SoundApp {
             // As before, one dropped audio file goes to the window or track under the pointer;
             // the rest are left to the shell.
             let claim = !claimed && sampler_window::is_audio_name(file.path());
-            let sampler = self.drop_track(pos).filter(|_| claim);
+            let sampler = self.drop_track_in_front(pos).filter(|_| claim);
             // A response is read from its path, so a browser's drop (bytes, no path) is the shell's.
-            let reverb = self.drop_reverb(pos).filter(|_| claim && sampler.is_none() && file.path().is_absolute());
-            if let Some((track, slot)) = reverb {
+            // Where an IR Reverb window and a sampler target are both under the pointer, the one
+            // drawn in front takes the drop.
+            let reverb = self
+                .drop_reverb_in_front(pos)
+                .filter(|(.., front)| claim && file.path().is_absolute() && sampler.is_none_or(|(_, sampler_front)| *front > sampler_front));
+            let sampler = sampler.map(|(track, _)| track);
+            if let Some((track, slot, _)) = reverb {
                 claimed = true;
                 self.drop_response(track, slot, file.path());
                 continue;

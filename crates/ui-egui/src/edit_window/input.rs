@@ -158,7 +158,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     }
     // Audio files dropped from outside onto an instrument track load its sampler.
     if track.kind == soundcraft_model::TrackKind::Instrument {
-        crate::sampler_window::drop_target(app, ui.ctx(), lane, track.id);
+        crate::sampler_window::drop_target(app, ui.ctx(), ui.layer_id(), lane, track.id);
     }
     resp
 }

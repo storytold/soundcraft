@@ -46,10 +46,17 @@ fn param(ins: &Insert, id: &str) -> f32 {
     ins.params.get(id).copied().unwrap_or(default)
 }
 
-/// Remembers `r` as a place where a dropped audio file loads into track `t`'s sampler, and
-/// outlines it while files are dragged over it.
-pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, r: Rect, t: TrackId) {
+/// How far to the front `layer` is drawn: of two drop targets under the pointer, the one in
+/// front (the greater) takes the drop.
+pub(crate) fn front(ctx: &egui::Context, layer: egui::LayerId) -> usize {
+    ctx.memory(|m| m.layer_ids().position(|l| l == layer)).unwrap_or(0)
+}
+
+/// Remembers `r`, drawn in `layer`, as a place where a dropped audio file loads into track `t`'s
+/// sampler, and outlines it while files are dragged over it.
+pub fn drop_target(app: &mut SoundApp, ctx: &egui::Context, layer: egui::LayerId, r: Rect, t: TrackId) {
     app.sample_drop_targets.push((r, t));
+    app.sample_drop_fronts.push(front(ctx, layer));
     let over = ctx.input(|i| !i.raw.hovered_files.is_empty() && i.pointer.latest_pos().is_some_and(|p| r.contains(p)));
     if over {
         ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique(("sample_drop", t.0)))).rect_stroke(
@@ -87,10 +94,18 @@ impl SoundApp {
 
     /// The track a drop at `pos` loads into. Without a position (some platforms report none
     /// during a drag), a single open Sampler window takes it.
-    pub(crate) fn drop_track(&self, pos: Option<egui::Pos2>) -> Option<TrackId> {
+    /// With it, how far to the front its target is drawn (0 without a position): of several
+    /// targets under the pointer the one in front is taken; of several in one layer, the last
+    /// drawn.
+    pub(crate) fn drop_track_in_front(&self, pos: Option<egui::Pos2>) -> Option<(TrackId, usize)> {
         if let Some(p) = pos {
-            return self.sample_drop_targets.iter().rev().find(|(r, _)| r.contains(p)).map(|(_, t)| *t);
+            let under = self.sample_drop_targets.iter().zip(&self.sample_drop_fronts).filter(|((r, _), _)| r.contains(p));
+            return under.max_by_key(|(_, front)| **front).map(|((_, t), front)| (*t, *front));
         }
+        self.drop_track_unplaced().map(|t| (t, 0))
+    }
+
+    fn drop_track_unplaced(&self) -> Option<TrackId> {
         let s = self.engine.session();
         let mut open = self.ui.plugin_windows.iter().filter(|(t, slot)| {
             *slot == soundcraft_mix::INSTRUMENT_SLOT && s.track(*t).and_then(|x| x.instrument.as_ref()).is_some_and(|i| i.plugin == SAMPLER)
