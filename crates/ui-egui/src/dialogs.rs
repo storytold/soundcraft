@@ -692,9 +692,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         });
     }
     if let Dialog::BatchRenameTracks(mut dialog) = d {
-        if dialog.modal(app, ctx, first_frame) {
-            app.dialogs.open = Some(Dialog::BatchRenameTracks(dialog));
-        }
+        let keep_open = dialog.modal(app, ctx, first_frame);
+        app.dialogs.open = keep_open.then_some(Dialog::BatchRenameTracks(dialog));
         return;
     }
     let mut keep = true;
