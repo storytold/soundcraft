@@ -887,6 +887,50 @@ fn a_sweep_never_restores_a_solo_onto_a_band_added_after_its_band_was_freed() {
     assert_eq!(params(&h, track)["solo"], 0.0, "not the new band 1");
 }
 
+/// The same, with the band freed and its slot filled again by two commands before the editor draws
+/// a frame: the insert then looks as it did, but the saved solo was the removed band's.
+#[test]
+fn a_sweep_never_restores_a_solo_onto_a_band_refilled_between_frames() {
+    let (mut h, track) = harness();
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"solo": 1.0, "b02_on": 2.0, "b02_freq": 3000.0}})).unwrap();
+    h.run_steps(1);
+    let at = node(&h, 2).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    assert_eq!(params(&h, track)["solo"], 2.0);
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_on": 0.0}})).unwrap();
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_on": 2.0, "b01_freq": 200.0}})).unwrap();
+    h.run_steps(1);
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b02_q": 3.0}})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Cut it").is_none(), "the sweep ended");
+    assert_eq!(params(&h, track)["solo"], 0.0, "not the band that took band 1's slot");
+}
+
+/// A band turned off and on again is still the same band: the sweep puts its solo back.
+#[test]
+fn a_sweep_restores_a_solo_on_a_band_switched_off_and_on() {
+    let (mut h, track) = harness();
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"solo": 1.0, "b02_on": 2.0, "b02_freq": 3000.0}})).unwrap();
+    h.run_steps(1);
+    let at = node(&h, 2).center();
+    click_at(&mut h, at, PointerButton::Primary);
+    h.get_by_label("Sweep").click();
+    h.run_steps(3);
+    let e = &mut h.state_mut().engine;
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_on": 1.0}})).unwrap();
+    e.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b01_on": 2.0}})).unwrap();
+    h.run_steps(1);
+    h.state_mut().engine.execute("mix.insert_params", &json!({"track": track.0, "slot": SLOT, "params": {"b02_q": 3.0}})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Cut it").is_none(), "the sweep ended");
+    assert_eq!(params(&h, track)["solo"], 1.0, "band 1's solo back");
+}
+
 /// CleanQ's window is its editor alone: the generic parameter rows other plugins show (Output,
 /// Phase Invert, Solo Band, the per-band list) are not drawn under it. Another plugin keeps them.
 #[test]

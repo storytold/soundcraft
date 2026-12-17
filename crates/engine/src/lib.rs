@@ -255,6 +255,11 @@ pub struct Engine {
     /// (see [`Engine::inserts_retaken`]).
     inserts_retaken: u64,
     slots_retaken: HashMap<(TrackId, usize), u64>,
+    /// The values in-place parameter commands set, newest last (see [`Engine::insert_edits_since`]).
+    insert_edits: std::collections::VecDeque<InsertEdit>,
+    insert_edit_seq: u64,
+    /// The number of the newest edit dropped from `insert_edits`.
+    insert_edits_dropped: u64,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
@@ -374,6 +379,9 @@ impl Engine {
             next_audition: 0,
             inserts_retaken: 0,
             slots_retaken: HashMap::new(),
+            insert_edits: std::collections::VecDeque::new(),
+            insert_edit_seq: 0,
+            insert_edits_dropped: 0,
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
@@ -698,8 +706,10 @@ impl Engine {
                     // auditioned slot may have replaced it.
                     let in_place = matches!(id, "mix.insert_param" | "mix.insert_params" | "mix.insert_bypass");
                     self.follow_auditions(&before, in_place);
-                    if !in_place {
-                        for at in inserts_changed(&before, &self.doc) {
+                    for at in inserts_changed(&before, &self.doc) {
+                        if in_place {
+                            self.note_insert_edits(&before, at.0, at.1);
+                        } else {
                             self.retake_insert(at.0, at.1);
                         }
                     }
@@ -800,6 +810,41 @@ impl Engine {
         *self.slots_retaken.entry((track, slot)).or_default() += 1;
     }
 
+    /// The parameters `mix.insert_param` and `mix.insert_params` set on `track`'s insert `slot`
+    /// after edit number `after`, each with the value it took, oldest first, and the newest edit's
+    /// number to pass next time. The list is `None` when some of those edits were already dropped
+    /// (the last [`MAX_INSERT_EDITS`] are kept). The insert as it stands can't show a value it only
+    /// passed through: a band freed and filled again between two frames looks unchanged.
+    pub fn insert_edits_since(&self, track: TrackId, slot: usize, after: u64) -> (u64, Option<Vec<(&str, f32)>>) {
+        if self.insert_edits_dropped > after {
+            return (self.insert_edit_seq, None);
+        }
+        let list =
+            self.insert_edits.iter().filter(|x| x.seq > after && x.track == track && x.slot == slot).map(|x| (x.param.as_str(), x.value)).collect();
+        (self.insert_edit_seq, Some(list))
+    }
+
+    /// Logs each parameter of `track`'s insert `slot` that an in-place command changed from `before`.
+    fn note_insert_edits(&mut self, before: &Session, track: TrackId, slot: usize) {
+        fn at(s: &Session, t: TrackId, k: usize) -> Option<&soundcraft_model::Insert> {
+            s.track(t)?.mixer.inserts.get(k)?.as_ref()
+        }
+        let doc = Arc::clone(&self.doc);
+        let (Some(was), Some(now)) = (at(before, track, slot), at(&doc, track, slot)) else { return };
+        for (id, v) in &now.params {
+            if was.params.get(id) == Some(v) {
+                continue;
+            }
+            if self.insert_edits.len() >= MAX_INSERT_EDITS
+                && let Some(old) = self.insert_edits.pop_front()
+            {
+                self.insert_edits_dropped = old.seq;
+            }
+            self.insert_edit_seq += 1;
+            self.insert_edits.push_back(InsertEdit { seq: self.insert_edit_seq, track, slot, param: id.clone(), value: *v });
+        }
+    }
+
     /// Append a journaled command, clamping its params to [`MAX_JOURNAL_ENTRY_BYTES`] and the
     /// buffer to [`MAX_JOURNAL_ENTRIES`] entries (oldest are dropped).
     fn journal_append(&mut self, id: &str, params: &Value) {
@@ -833,6 +878,19 @@ impl Engine {
             s.tracks.iter().filter(|t| s.edit.selected_tracks.contains(&t.id)).map(|t| t.id).collect()
         }
     }
+}
+
+/// How many in-place parameter edits [`Engine::insert_edits_since`] keeps.
+pub const MAX_INSERT_EDITS: usize = 1024;
+
+/// One parameter value an in-place command set (see [`Engine::insert_edits_since`]).
+#[derive(Clone, Debug)]
+struct InsertEdit {
+    seq: u64,
+    track: TrackId,
+    slot: usize,
+    param: String,
+    value: f32,
 }
 
 /// The track and slot of every insert that differs between `a` and `b`, a track's removal

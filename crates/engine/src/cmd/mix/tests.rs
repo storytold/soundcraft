@@ -581,6 +581,25 @@ fn cleanq_bands_are_set_through_the_parameter_commands() {
     assert!((boosted - 12.0).abs() < 1.0, "a +12 dB bell on the tone: {boosted} dB");
 }
 
+/// A value an insert only passed through between two reads is still listed, and once the oldest
+/// unread edit has been dropped the list says it can't tell.
+#[test]
+fn insert_edits_keep_values_passed_through_and_say_when_some_were_dropped() {
+    let (mut e, t) = tone_session(&[]);
+    e.execute("mix.insert", &json!({"track": t.0, "slot": 0, "plugin": "cleanq"})).unwrap();
+    let (seen, _) = e.insert_edits_since(t, 0, 0);
+    e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"b01_on": 2.0}})).unwrap();
+    e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"b01_on": 0.0}})).unwrap();
+    e.execute("mix.insert_params", &json!({"track": t.0, "slot": 0, "params": {"b01_on": 2.0}})).unwrap();
+    let (newest, list) = e.insert_edits_since(t, 0, seen);
+    assert!(list.unwrap().contains(&("b01_on", 0.0)), "the freed band is listed");
+    assert!(e.insert_edits_since(t, 1, seen).1.unwrap().is_empty(), "another slot's edits are not");
+    for i in 0..=crate::MAX_INSERT_EDITS {
+        e.execute("mix.insert_param", &json!({"track": t.0, "slot": 0, "param": "output_gain", "value": -(i as f64 % 7.0) - 1.0})).unwrap();
+    }
+    assert!(e.insert_edits_since(t, 0, newest).1.is_none(), "too many to tell");
+}
+
 /// Three tracks; `used[t]` lists the slots that hold a plugin on track `t`.
 fn bypass_session(used: [&[usize]; 3]) -> (Engine, Vec<TrackId>) {
     let mut s = Session::default();

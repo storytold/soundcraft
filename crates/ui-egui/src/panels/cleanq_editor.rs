@@ -220,6 +220,8 @@ struct Editor {
     wheel_rest: f32,
     /// The engine's count of inserts retaken as of last frame (see `Engine::inserts_retaken`).
     moves: u64,
+    /// The newest parameter edit read as of last frame (see `Engine::insert_edits_since`).
+    edits: u64,
     curves: Vec<BandCurve>,
     total: Vec<f32>,
     /// A node to give the keyboard focus to on the next frame.
@@ -244,6 +246,7 @@ impl Default for Editor {
             wheel_run: 0,
             wheel_rest: 0.0,
             moves: 0,
+            edits: 0,
             curves: Vec::new(),
             total: Vec::new(),
             focus_node: None,
@@ -501,16 +504,21 @@ pub(super) fn editor(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize,
     let moves = app.engine.inserts_retaken(cx.tid, cx.slot);
     let moved = moves != st.moves;
     st.moves = moves;
+    // The bands freed since last frame, also those filled again since: a saved solo names the
+    // band that was there, not whatever took its slot. `None`: too many edits to tell.
+    let (seen, edits) = app.engine.insert_edits_since(cx.tid, cx.slot, st.edits);
+    st.edits = seen;
+    let freed = |band: usize| edits.as_ref().is_none_or(|list| list.iter().any(|&(id, v)| id == bp(band, cq::F_ON) && choice(v) == q::ON_FREE));
     let solo = pv(cx.ins, "solo");
     let mut restore = None;
     for (slot, sw) in st.sweeps.iter_mut().enumerate() {
         if !sw.active {
             continue;
         }
-        // A saved solo on a band freed since (by any path) is no solo: dropped now, before an
-        // added band can take that slot and be soloed by the restore.
+        // A saved solo on a band freed since (by any path, even when a band took its slot again
+        // before this frame) is no solo: dropped now, before the restore can solo the new band.
         if let Some(saved) = usize::try_from(choice(sw.solo) - 1).ok()
-            && cx.band(saved).is_none()
+            && (cx.band(saved).is_none() || freed(saved))
         {
             sw.solo = 0.0;
         }
