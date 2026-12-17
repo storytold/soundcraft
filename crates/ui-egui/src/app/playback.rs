@@ -736,6 +736,37 @@ mod tests {
         let _ = std::fs::remove_file(&take);
     }
 
+    /// A pass with pre-roll from an insertion point writes only what follows the insertion point
+    /// into its take file. A long take (2^23 samples) then plays from that file after Stop: its
+    /// length comes from the file's header, and its clip starts at the file's first frame, at the
+    /// insertion point, and ends at the Stop.
+    #[test]
+    fn a_long_take_from_an_insertion_point_with_pre_roll_streams_from_its_first_frame() {
+        use soundcraft_playback::midi::MidiInputs;
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"name": "Mic", "format": "mono"})).unwrap();
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        let (mic, keys) = (app.engine.session().tracks[0].id, app.engine.session().tracks[1].id);
+        app.run("mix.record_arm", json!({"tracks": [keys.0], "value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.pre_roll = 48_000;
+        let (insertion, stop) = (144_000, 336_000);
+        app.run("edit.select", json!({"start": insertion, "end": insertion})).unwrap();
+        let take = take_file("preroll-long-take", 1 << 23);
+        record_pass(&mut app, mic, &take, &[], stop);
+        let s = app.engine.session();
+        let src = s.sources.last().expect("the take is placed");
+        assert!(soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).is_some(), "the take plays from its file");
+        assert_eq!(src.frames, 1 << 23, "its length is the file's");
+        let clips: Vec<_> = s.track(mic).unwrap().clips().iter().map(|c| (c.start, c.end(), c.content.clone())).collect();
+        assert_eq!(clips.len(), 1, "{clips:?}");
+        assert_eq!(clips[0].0, insertion, "the take starts at the insertion point");
+        assert!(clips[0].1.abs_diff(stop) <= 1, "and ends at the Stop: {}", clips[0].1);
+        assert!(matches!(clips[0].2, soundcraft_model::ClipContent::Audio { offset: 0, .. }), "from the file's first frame");
+        let _ = std::fs::remove_file(&take);
+    }
+
     /// A Record press while recording but not playing (a player that died mid-take, say)
     /// still stops everything, from where it was.
     #[test]
