@@ -31,6 +31,9 @@ impl Editor {
                 }
             }
         }
+        if cfg!(target_arch = "wasm32") {
+            ui.label(text("The browser chooses where to save each download."));
+        }
         let label = ui.label(text("Existing output folder"));
         ui.text_edit_singleline(&mut batch.dir).labelled_by(label.id);
         ui.add(egui::Slider::new(&mut batch.target, -36.0..=-8.0).text("LUFS"));
@@ -81,7 +84,11 @@ impl Editor {
                             loud,
                             r["true_peak_db"].as_f64().unwrap_or_default(),
                             crate::localized_format!("Clipped samples: {}", r["input_clipped"]),
-                            r["path"].as_str().map_or(String::new(), |x| format!("  |  {x}"))
+                            if r["download_requested"] == true {
+                                text("Download requested").to_owned()
+                            } else {
+                                r["path"].as_str().map_or(String::new(), |x| format!("  |  {x}"))
+                            }
                         )
                     }
                 }
