@@ -130,6 +130,7 @@ enum Cmd {
     /// A new snapshot plus the third-party instances it needs (created on the UI thread).
     Session(Arc<Session>, Vec<PreparedInstance>),
     Audition(Arc<Session>, Vec<PreparedInstance>),
+    StartAudition(Arc<Session>, Range, Option<Range>, u64, Vec<PreparedInstance>),
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
     Input(Arc<record::InputRing>),
@@ -152,6 +153,8 @@ enum Cmd {
 
 struct Shared {
     position: AtomicI64,
+    requested: AtomicU64,
+    acknowledged: AtomicU64,
     playing: AtomicBool,
     /// Speed × 1000.
     speed: AtomicU32,
@@ -295,6 +298,8 @@ impl Player {
     fn open(session: Arc<Session>, cfg: &AudioConfig) -> Player {
         let shared = Arc::new(Shared {
             position: AtomicI64::new(0),
+            requested: AtomicU64::new(0),
+            acknowledged: AtomicU64::new(0),
             playing: AtomicBool::new(false),
             speed: AtomicU32::new(1000),
             meters: Mutex::new(MeterSnapshot::default()),
@@ -483,6 +488,16 @@ impl Player {
     }
 
     /// Send an isolated built-in-only mix without reconciling the project's hosted editors.
+    pub fn start_audition(&self, s: Arc<Session>, range: Range, looped: Option<Range>) {
+        let id = self.shared.requested.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+        self.shared.position.store(range.start, Ordering::Relaxed);
+        if self.tx.send(Cmd::StartAudition(s, range, looped, id, Vec::new())).is_err() {
+            self.shared.acknowledged.store(id, Ordering::Release);
+        }
+    }
+    pub fn audition_pending(&self) -> bool {
+        self.shared.requested.load(Ordering::Relaxed) != self.shared.acknowledged.load(Ordering::Acquire)
+    }
     pub fn audition(&self, s: Arc<Session>) {
         let _ = self.tx.send(Cmd::Audition(s, Vec::new()));
     }
