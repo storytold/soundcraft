@@ -221,6 +221,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     for id in &ids {
         let Some((t, c)) = s.find_clip(*id).map(|(t, c)| (t, c.clone())) else { continue };
         let elastic = s.track(t).and_then(|x| x.elastic.clone()).filter(|a| a != "varispeed");
+        detach_baked_warp(s, *id);
         // Start from the unwarped original if this clip was warped before.
         let key = |k: &str| format!("elastic.{}.{k}", id.0);
         let orig = warp_original(s, *id)?;
@@ -287,6 +288,26 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         clear_warp(s, *id);
     }
     Ok(json!({"restored": n}))
+}
+
+// Older builds could leave a complete mapping pointing to the pre-bake
+// render. Only detach a demonstrable mismatch, never infer a missing origin.
+pub(super) fn detach_baked_warp(s: &mut soundcraft_model::Session, id: ClipId) {
+    let Some(actual) = s.find_clip(id).and_then(|(_, c)| c.source()) else { return };
+    let read = |k: &str| {
+        s.edit
+            .values
+            .get(&format!("elastic.{}.{k}", id.0))
+            .copied()
+            .filter(|v| v.is_finite() && *v >= 0. && v.fract() == 0. && *v <= (1_u64 << 53) as f64)
+    };
+    if let (Some(render), Some(src)) = (read("render"), read("src"))
+        && render != actual.0 as f64
+        && s.pool.get(actual).is_some()
+    {
+        clear_warp(s, id);
+        s.edit.values.remove(&format!("wave_private.{}", src as u64));
+    }
 }
 
 pub(super) fn clear_warp(s: &mut soundcraft_model::Session, id: ClipId) {
@@ -686,6 +707,23 @@ mod tests {
             assert_eq!(clip.length, original.length);
             assert_eq!(clip.content, original.content);
         }
+    }
+    #[test]
+    fn waveform_legacy_bake_keeps_audio_on_trim_and_rewarp() {
+        let (mut e, _, id) = elastic_clip(12000, 500, 12000);
+        let args = json!({"clips":[id.0],"ratio":2.});
+        e.execute("clip.elastic_properties", &args).unwrap();
+        let old = e.session().edit.values.clone();
+        e.execute("clip.gain_render", &args).unwrap();
+        let baked = e.session().find_clip(id).unwrap().1.source();
+        e.session_mut().edit.values.extend(old);
+        e.execute("clip.waveform_edit", &json!({"clip":id.0,"operation":"trim","start":5,"end":5000})).unwrap();
+        assert_eq!(e.session().find_clip(id).unwrap().1.source(), baked);
+        assert!(!e.session().edit.values.contains_key(&format!("elastic.{}.src", id.0)));
+        assert!(e.undo());
+        e.execute("clip.elastic_properties", &args).unwrap();
+        e.execute("clip.remove_warp", &args).unwrap();
+        assert_eq!(e.session().find_clip(id).unwrap().1.source(), baked);
     }
     #[test]
     fn waveform_baked_gain_can_warp_again_and_undo_restores_mapping() {
