@@ -4,9 +4,11 @@ use soundcraft_dsp::spectral_edit::profile::Profile;
 pub(super) fn separate(s: &Session, p: &Value, channels: &mut [Vec<f32>], range: std::ops::Range<usize>, channel: Option<usize>) -> Result<()> {
     let source = files::interval(s, &p["reference"])?;
     let strength = p["amount"].as_f64().filter(|v| (0.0..=1.0).contains(v)).ok_or_else(|| bad(EDIT, "Set amount between 0 and 1"))?;
-    let profile = Profile::learn(&source.channels).map_err(|m| bad(EDIT, m))?;
+    let stereo = channels.len() == 2 && source.channels.len() == 2;
     for (i, ch) in channels.iter_mut().enumerate() {
         if channel.is_none_or(|c| c == i) {
+            let example = if stereo { &source.channels[i..=i] } else { &source.channels[..] };
+            let profile = Profile::learn(example).map_err(|m| bad(EDIT, m))?;
             profile.extract(&mut ch[range.clone()], p["operation"] == "extract", strength as f32);
         }
     }

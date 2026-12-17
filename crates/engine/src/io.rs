@@ -16,8 +16,16 @@ pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<()> {
     use std::io::Write;
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     let bytes = craft_audio::encode(data, &EncodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
+    if cfg!(target_arch = "wasm32") {
+        return write_file(&path.to_string_lossy(), &bytes);
+    }
     let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| EngineError::Io(e.to_string()))?;
-    file.write_all(&bytes).and_then(|_| file.sync_all()).map_err(|e| EngineError::Io(e.to_string()))
+    if let Err(err) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+        drop(file);
+        let _ = std::fs::remove_file(path);
+        return Err(EngineError::Io(err.to_string()));
+    }
+    Ok(())
 }
 
 mod bundle;
