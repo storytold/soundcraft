@@ -361,7 +361,7 @@ pub fn import_video_bytes(e: &mut Engine, path: &str, bytes: Vec<u8>, at: Sample
 /// unfinished, leaves any older file there alone.
 pub struct Bounce {
     session: Arc<Session>,
-    path: PathBuf,
+    destination: PathBuf,
     requested_path: PathBuf,
     replace: bool,
     write_roots: Option<Arc<crate::file_access::AutomationRoots>>,
@@ -452,7 +452,7 @@ impl Bounce {
         let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
         Ok(Bounce {
             session: s,
-            path,
+            destination: path,
             requested_path,
             replace: false,
             write_roots: crate::file_access::current(),
@@ -513,7 +513,7 @@ impl Bounce {
                     // Over what was rendered, not only the range: a plugin's latency flush reads past
                     // its end, and those samples shape the audio inside it.
                     if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
-                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
+                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.destination.display())));
                     }
                     self.done += n;
                     if !self.measuring {
@@ -533,7 +533,7 @@ impl Bounce {
                     if !self.measuring {
                         self.meter.process(&self.block, n);
                         if let Some(enc) = &mut self.enc {
-                            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?;
+                            enc.write(&self.block, n).map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?;
                         }
                     }
                 }
@@ -570,10 +570,12 @@ impl Bounce {
     fn finish(&mut self) -> Result<Bounced> {
         let bytes = match self.enc.take() {
             Some(enc) => {
-                crate::file_access::check_write(&self.path).map_err(EngineError::Io)?;
+                crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
                 crate::file_access::confine(self.write_roots.as_ref(), || {
-                    crate::file_access::check_write(&self.path).map_err(EngineError::Io)?;
-                    enc.finish().map_err(|err| EngineError::Io(format!("{}: {err}", self.path.display())))?.complete(&self.path, self.replace)
+                    crate::file_access::check_write(&self.destination).map_err(EngineError::Io)?;
+                    enc.finish()
+                        .map_err(|err| EngineError::Io(format!("{}: {err}", self.destination.display())))?
+                        .complete(&self.destination, self.replace)
                 })?
             }
             None => 0,
