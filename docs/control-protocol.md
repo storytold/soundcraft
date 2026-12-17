@@ -91,11 +91,16 @@ computer's own disks:
 - **A check of how a path is written, not of where it lives.** On Windows, a path written as a path
   on another computer (`\\server\share\...`, `\\?\UNC\...`), a device path, or a path through a
   link whose own text leads to one, is refused before anything opens it (opening a network path
-  connects to that computer). Redirection that Windows does without it showing in any link's text
-  isn't caught, so requests can still read and write on another computer through:
-  - a drive letter mapped to a network folder, and any file reached through one;
-  - a mount point or junction whose target the app can't read;
-  - a link inside a folder the app can't look into.
+  connects to that computer). Redirection that Windows does without a link showing it isn't
+  caught: a drive letter Windows points at a network folder (a mapped drive, or a substituted
+  letter for one) is allowed, and so is any file reached through it, so requests can still read
+  and write on another computer that way.
+
+  Where a link can't be judged from its text, the check refuses rather than follows it: a link
+  whose target can't be read or leads nowhere, more than 40 links in a row, a link to a name
+  Windows trims (one ending in a dot or a space, which a `\\?\` spelling can hold), and a folder
+  the app isn't allowed to look into. A request naming such a path fails, and media an imported
+  document names that way isn't read (it's reported missing or refused).
 
   On macOS, Linux and FreeBSD paths aren't checked at all: a network mount is an ordinary folder
   there.
