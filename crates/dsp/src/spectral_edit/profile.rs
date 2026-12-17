@@ -34,21 +34,19 @@ impl Profile {
         }
         let mut a = Analysis::default();
         let mut data = Vec::new();
-        for at in (HOP..=n - HOP).step_by(HOP.max(n / 128)).chain([n - HOP, n]) {
+        // Choose from active hops so isolated events survive long silent gaps.
+        let mut active: Vec<_> = (0..n)
+            .step_by(HOP)
+            .filter(|&i| audio.iter().any(|ch| ch[i..(i + HOP).min(n)].iter().any(|v| *v != 0.)))
+            .map(|i| (i + HOP / 2).min(n))
+            .collect();
+        if active.len() > 128 {
+            active = (0..128).map(|i| active[i * (active.len() - 1) / 127]).collect();
+        }
+        for at in active.into_iter().chain([0, n - HOP, n]) {
             let mut v = a.magnitudes(audio, at).to_vec();
             if normalize(&mut v) {
                 data.push(v);
-            }
-        }
-        if data.is_empty() {
-            for at in (0..n).step_by(HOP) {
-                let mut v = a.magnitudes(audio, at).to_vec();
-                if normalize(&mut v) {
-                    data.push(v);
-                    if data.len() == 128 {
-                        break;
-                    }
-                }
             }
         }
         if data.is_empty() {

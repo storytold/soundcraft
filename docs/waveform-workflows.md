@@ -27,7 +27,7 @@ Batch and quality checks whole mono/stereo clips up to one page each. Choose cli
 
 Mark at least 2048 samples of isolated noise or speech, choose Use selection as reference, then select the mixture. Operations extract and restore accept reference {clip, page, start, end} and amount (0 to 1). A small local spherical k-means model learns spectral templates from the reference at apply time. It separates matching and residual components. Shared frequencies can bleed. This is experimental reference-guided separation, not a pretrained four-stem model. Operation remix takes frames for the new selection duration and searches one matching splice with a 40 ms crossfade. It supports cuts or repeats below twice the length with room for the transition, without beat tracking.
 
-Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit that would split a fade is refused.
+Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit is refused if splitting the clip at a page boundary would cut through a fade.
 
 Scan positions are offsets from the beginning of the scanned interval.
 
