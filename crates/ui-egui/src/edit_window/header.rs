@@ -100,7 +100,7 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     }
 }
 
-/// The strip's round options/folder button and the automation-lane toggle.
+/// The strip's round options button and the automation-lane toggle.
 fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) {
     let id = track.id;
     let h = strip_r.height();
@@ -495,7 +495,8 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
     }
 }
 
-/// Width of a folder's open/close button, left of its name.
+/// How far a folder's name moves right for its open/close button: the button, one less wide, and a
+/// point of space after it.
 const FOLDER_BUTTON_W: f32 = 17.0;
 
 /// A folder's open/close button: a folder icon in the folder's colour, drawn open while the
@@ -512,15 +513,15 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, head_b
         node.set_description(track.name.clone());
         node.set_expanded(open);
     });
-    // The outline is whichever text token stands out more on this header, so the icon reads on any
-    // track colour and tint; hover and focus lift the fill.
+    // The button sits on the folder's tab, a shade lighter than the header, and may reach the body,
+    // so the outline is whichever of the text and panel tokens stands out more on both, and the icon
+    // reads on any track colour and tint; hover and focus lift the fill.
+    let tab = shade(head_bg, FOLDER_TAB_LIGHTEN);
     let fill = if resp.hovered() || resp.has_focus() { shade(rgb(track.color), 0.25) } else { rgb(track.color) };
     // Edges inside an open folder sit between its own fills, so they take the ink that stands
     // out on the folder colour rather than on the header.
-    folder_icon(ui.painter(), r.center(), open, fill, outline_on(head_bg, &t), outline_on(fill, &t));
+    folder_icon(ui.painter(), r.center(), open, fill, outline_on(&[head_bg, tab], &t), outline_on(&[fill], &t));
     if resp.has_focus() {
-        // The button sits on the folder's tab, a shade lighter than the header, and may reach the body.
-        let tab = shade(head_bg, FOLDER_TAB_LIGHTEN);
         ui.painter().rect_stroke(r, 2.0, Stroke::new(1.5, focus_ring_on(&[head_bg, tab], &t)), StrokeKind::Inside);
     }
     if resp.on_hover_text(what).clicked() {
@@ -528,42 +529,34 @@ fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, head_b
     }
 }
 
-/// Of the text tokens and the light panel token, the one with the most contrast against `bg`.
-/// Each theme has a near-black and a near-white among them (the light theme's text tokens are
-/// both dark, its panels light), and one of those always reaches 3:1 on an opaque background.
-pub(super) fn outline_on(bg: Color32, t: &Tokens) -> Color32 {
-    [t.text, t.text_dark, t.panel_bg2].into_iter().max_by(|a, b| contrast(*a, bg).total_cmp(&contrast(*b, bg))).unwrap_or(t.text)
+/// Of the text tokens and the light panel token, the one whose least contrast against `bgs` is the
+/// most. Each theme has a near-black and a near-white among them (the light theme's text tokens are
+/// both dark, its panels light), and one of those always reaches 3:1 on one opaque background, and
+/// on a header and the folder tab a shade lighter than it.
+pub(super) fn outline_on(bgs: &[Color32], t: &Tokens) -> Color32 {
+    let least = |c: Color32| bgs.iter().map(|bg| contrast(c, *bg)).fold(f64::INFINITY, f64::min);
+    [t.text, t.text_dark, t.panel_bg2].into_iter().max_by(|a, b| least(*a).total_cmp(&least(*b))).unwrap_or(t.text)
 }
 
 /// The focus ring's colour where it crosses each of `bgs`: the accent where it reaches 3:1 on all of
 /// them, otherwise the outline colour that stands out most on the least contrasting one, so a track
 /// coloured like the accent doesn't hide the ring.
 pub(super) fn focus_ring_on(bgs: &[Color32], t: &Tokens) -> Color32 {
-    let least = |c: Color32| bgs.iter().map(|bg| contrast(c, *bg)).fold(f32::INFINITY, f32::min);
-    if least(t.accent) >= 3.0 {
+    if bgs.iter().all(|bg| contrast(t.accent, *bg) >= 3.0) {
         return t.accent;
     }
-    [t.text, t.text_dark, t.panel_bg2].into_iter().max_by(|a, b| least(*a).total_cmp(&least(*b))).unwrap_or(t.text)
+    outline_on(bgs, t)
 }
 
-/// WCAG relative luminance of an opaque colour (0 = black, 1 = white).
-fn luminance(c: Color32) -> f32 {
-    let lin = |v: u8| {
-        let v = f32::from(v) / 255.0;
-        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-    };
-    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-}
-
-/// WCAG contrast ratio between two opaque colours (1 = identical, 21 = black on white).
-pub(super) fn contrast(a: Color32, b: Color32) -> f32 {
-    let (hi, lo) = (luminance(a).max(luminance(b)), luminance(a).min(luminance(b)));
-    (hi + 0.05) / (lo + 0.05)
+/// WCAG contrast ratio between two opaque colours (1 = identical, 21 = black on white), as craft-theme measures it.
+pub(super) fn contrast(a: Color32, b: Color32) -> f64 {
+    craft_theme::contrast_ratio(a.into(), b.into())
 }
 
 /// The back of an open folder: its colour shaded away from the `inner` ink, darker under a light
 /// ink and lighter under a dark one, so the ink stands out on the back as well as on the front.
 pub(super) fn open_folder_back(fill: Color32, inner: Color32) -> Color32 {
+    let luminance = |c: Color32| craft_theme::relative_luminance(c.into());
     shade(fill, if luminance(inner) > luminance(fill) { -0.45 } else { 0.45 })
 }
 
