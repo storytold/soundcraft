@@ -19,7 +19,17 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     let (fresh, written, p) = write_session(e.session(), path, false)?;
     // Keep the in-memory document in sync (paths, unsaved flags) without an undo step.
     *e.session_mut() = fresh;
+    let saved = e.session_arc();
     rebind_streams(e.session_mut(), &p);
+    // Save As reopened managed takes. Only follow the exact handle that was saved.
+    let rebound = e.session_arc();
+    for (id, media) in &mut e.clipboard.retained_audio {
+        if saved.pool.get(*id).is_some_and(|a| Arc::ptr_eq(a, &media.1))
+            && let Some(audio) = rebound.pool.get(*id)
+        {
+            media.1 = Arc::clone(audio);
+        }
+    }
     e.path = Some(p.to_string_lossy().into_owned());
     e.mark_clean();
     Ok(written)
@@ -611,7 +621,17 @@ mod save_tests {
         let _threshold = StreamThreshold::set(1 << 20);
         let mut e = reopen(&path);
         let moved = dir.0.join("Moved/Moved.scraft").to_string_lossy().into_owned();
+        let track = e.session().tracks[0].id;
+        let src = e.session().sources[0].id;
+        e.execute("edit.copy", &serde_json::json!({"tracks":[track.0],"start":0,"end":64})).unwrap();
         save_session(&mut e, &moved).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&e.clipboard.retained_audio[&src].1, e.session().pool.get(src).unwrap()));
+        let mut again = reopen(&moved);
+        again.clipboard = e.clipboard.clone();
+        again.clipboard.audio_detached = true;
+        let count = again.session().sources.len();
+        again.execute("edit.paste", &serde_json::json!({"tracks":[track.0],"at":frames})).unwrap();
+        assert_eq!(again.session().sources.len(), count);
         let st = soundcraft_mix::streamed(e.session().pool.get(e.session().sources[0].id).unwrap()).unwrap();
         assert!(st.path().starts_with(dir.0.join("Moved")), "{}", st.path().display());
         std::fs::remove_dir_all(dir.0.join("Long")).unwrap();

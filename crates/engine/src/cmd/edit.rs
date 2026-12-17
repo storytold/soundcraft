@@ -331,15 +331,30 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
 /// ([`Clipboard::adopt_auto_names`]). A paste that succeeds stores it back in `e.clipboard`, so later
 /// pastes find its schemes under their session keys; a refused paste leaves the clipboard as it was.
 pub(super) fn clipboard_for_paste(e: &mut Engine, lanes: usize) -> Result<Clipboard> {
-    let mut cb = e.clipboard.clone();
+    prepare_paste(e, lanes, None)
+}
 
-    if cb.tracks.iter().flatten().any(|c| c.auto_name.is_some()) {
-        cb.adopt_auto_names(e.session_mut());
-        e.clipboard = cb.clone();
-    }
-    // Resolve only the destination lanes, leaving clipboard identities intact.
+fn prepare_paste(e: &mut Engine, lanes: usize, limit: Option<i64>) -> Result<Clipboard> {
+    let mut cb = e.clipboard.clone();
     cb.tracks.truncate(lanes);
+    if let Some(end) = limit {
+        for row in &mut cb.tracks {
+            row.retain(|c| c.start < end);
+        }
+    }
     super::waveform::adopt_clipboard(e, &mut cb)?;
+    if cb.tracks.iter().flatten().any(|c| c.auto_name.is_some()) {
+        let mut names = e.clipboard.clone();
+        names.adopt_auto_names(e.session_mut());
+        // Keep the clipboard's source IDs independent from this paste's remapping.
+        for (row, original) in cb.tracks.iter_mut().zip(&names.tracks) {
+            for (clip, reference) in row.iter_mut().zip(original.iter().filter(|c| limit.is_none_or(|end| c.start < end))) {
+                clip.auto_name = reference.auto_name;
+            }
+        }
+        cb.auto_names = names.auto_names.clone();
+        e.clipboard = names;
+    }
     Ok(cb)
 }
 
@@ -459,7 +474,17 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let range = range_param(e, "edit.paste_repeat_to_fill", p)?;
     let len = e.clipboard.length.max(1);
     let tracks = tracks_required(e, "edit.paste_repeat_to_fill", p)?;
-    let cb = clipboard_for_paste(e, tracks.len())?;
+    for (i, t) in tracks.iter().enumerate() {
+        if e.clipboard
+            .tracks
+            .get(i % e.clipboard.tracks.len().max(1))
+            .is_some_and(|row| row.iter().any(|c| c.start < range.end.saturating_sub(range.start)))
+            && e.session().track(*t).and_then(|tr| tr.playlist()).is_none()
+        {
+            return Err(bad("edit.paste_repeat_to_fill", "Choose a track with an active playlist"));
+        }
+    }
+    let cb = prepare_paste(e, tracks.len(), Some(range.end.saturating_sub(range.start)))?;
     let s = e.session_mut();
     let mut at = range.start;
     let mut n = 0;
@@ -468,10 +493,10 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
             if let Some(clips) = cb.tracks.get(i % cb.tracks.len().max(1)) {
                 let trimmed: Vec<_> = clips
                     .iter()
-                    .filter(|c| at + c.start < range.end)
+                    .filter(|c| c.start < range.end.saturating_sub(at))
                     .map(|c| {
                         let mut c = c.clone();
-                        if at + c.end() > range.end {
+                        if c.end() > range.end.saturating_sub(at) {
                             c.trim_end_to(range.end - at);
                         }
                         c
@@ -480,7 +505,7 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
                 let _ = ops::paste(s, *t, at, &trimmed, (range.end - at).min(len), false);
             }
         }
-        at += len;
+        at = at.saturating_add(len);
         n += 1;
     }
     super::waveform::collect_private(e);
