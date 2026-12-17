@@ -37,29 +37,45 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
         if s.edit.flag(&format!("clip_fx.bypass.{}", id.0)) {
             out.edit.set_flag(&format!("clip_fx.bypass.{}", piece.id.0), true);
         }
-        let value = |part: &str| s.edit.values.get(&format!("elastic.{}.{part}", id.0)).copied();
-        if let (Some(src), Some(off), Some(len)) = (value("src"), value("off"), value("len")) {
-            let map = |x: i64| ((x - c.start) as f64 * len / c.length as f64).round();
-            let start = map(piece.start);
-            let stop = map(piece.end());
-            if stop > start {
-                for (part, val) in [("src", src), ("off", off + start), ("len", stop - start), ("ratio", value("ratio").unwrap_or(1.))] {
-                    out.edit.values.insert(format!("elastic.{}.{part}", piece.id.0), val);
-                }
-            }
-        }
+        map_warp(&mut out, id, piece, c.length);
         for (k, v) in &s.edit.values {
             if let Some(name) = k.strip_prefix(&prefix) {
                 out.edit.values.insert(format!("clip_fx.{}.{name}", piece.id.0), *v);
             }
         }
     }
+    map_warp(&mut out, id, &center, c.length);
     let pl = out.track_mut(track).and_then(|t| t.playlist_mut()).ok_or_else(|| bad(EDIT, "No playlist"))?;
     pl.clips.retain(|v| v.id != id);
     pl.clips.extend(pieces);
     pl.clips.push(center);
     pl.sort();
     Ok(out)
+}
+
+// Map rendered source coordinates, including trims before this edit. The
+// anchor prevents a second page split from applying the same offset twice.
+pub(super) fn map_warp(s: &mut Session, id: ClipId, piece: &soundcraft_model::Clip, render_length: i64) {
+    let soundcraft_model::ClipContent::Audio { source, offset } = piece.content else { return };
+    let read = |part: &str| s.edit.values.get(&format!("elastic.{}.{part}", id.0)).copied();
+    let (Some(src), Some(off), Some(len)) = (read("src"), read("off"), read("len")) else { return };
+    let ratio = read("ratio").filter(|v| v.is_finite() && *v > 0.).unwrap_or(render_length as f64 / len);
+    if !ratio.is_finite() || ratio <= 0. || len < 1. {
+        return;
+    }
+    let anchor = if read("render") == Some(source.0 as f64) { read("anchor").unwrap_or(0.) } else { 0. };
+    let start = offset as f64 - anchor;
+    let map = |x: f64| (x / ratio).round().clamp(0., len);
+    let a = map(start);
+    let b = map(start + piece.length as f64);
+    for (part, val) in [("src", src), ("off", off + a), ("len", b - a), ("ratio", ratio), ("anchor", offset as f64), ("render", source.0 as f64)] {
+        let k = format!("elastic.{}.{part}", piece.id.0);
+        if b > a {
+            s.edit.values.insert(k, val);
+        } else {
+            s.edit.values.remove(&k);
+        }
+    }
 }
 
 pub(super) fn interval(s: &Session, p: &Value) -> Result<AudioBuffer> {
