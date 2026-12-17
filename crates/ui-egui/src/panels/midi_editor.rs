@@ -371,6 +371,21 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     note_pointer(app, ui, &g, cid, tool, s.edit.tool == Tool::Pencil);
     note_keys(app, ui, &g, cid);
     velocity_lane(app, ui, &g, cid, base, full.min.x + 6.0);
+    // The playhead, over the roll and the velocity lane, while it is inside the clip.
+    if app.is_playing()
+        && let Some(tick) = playhead_tick(s.tempo.samples_to_ticks(app.position(), sr), base_tick, len_ticks)
+    {
+        let x = g.x_of(tick);
+        let colour = crate::edit_window::playhead_colour(&t, app.engine.transport.recording);
+        ui.painter().with_clip_rect(roll.union(vel)).line_segment([pos2(x, roll.min.y), pos2(x, vel.max.y)], Stroke::new(1.5, colour));
+    }
+}
+
+/// The playhead's tick from the start of the clip shown, or `None` while it is outside the clip.
+/// `position` and `base` are ticks from the session start; `len` is the clip's length in ticks.
+fn playhead_tick(position: i64, base: i64, len: i64) -> Option<i64> {
+    let tick = position.checked_sub(base)?;
+    (0..=len).contains(&tick).then_some(tick)
 }
 
 /// The height of the editor's header, and of each line of the toolbar when it has a row of its own.
@@ -1195,6 +1210,15 @@ mod tests {
             assert!(2.0 * trim_zone(width) < width, "a {width} pt note has a middle outside its trim zones");
         }
         assert!(trim_zone(400.0) > trim_zone(3.0), "wide notes get a larger zone than narrow ones");
+    }
+
+    #[test]
+    fn the_playhead_shows_only_inside_the_clip() {
+        let (base, len) = (1_920, 960);
+        assert!(playhead_tick(base - 1, base, len).is_none(), "before the clip");
+        let mid = playhead_tick(base + len / 2, base, len).expect("inside the clip");
+        assert!(mid > 0 && mid < len);
+        assert!(playhead_tick(base + len + 1, base, len).is_none(), "after the clip");
     }
 
     #[test]
