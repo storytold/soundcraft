@@ -131,6 +131,10 @@ pub fn step(app: &mut SoundApp, ctx: &egui::Context) {
 
 #[cfg(not(target_arch = "wasm32"))]
 fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
+    if expired(app, &job.params) {
+        ctx.request_repaint();
+        return;
+    }
     let params = &job.params;
     let roots = job.roots.clone();
     let path = params.get("path").and_then(Value::as_str).unwrap_or_default().to_string();
@@ -173,6 +177,9 @@ fn finish(app: &mut SoundApp) {
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
     let Some(Running { job, name, rate, cancelled: false, .. }) = app.imports.running.take() else { return };
+    if expired(app, &job.params) {
+        return;
+    }
     // The session changed rate meanwhile (another session was opened): decode again for it.
     if rate != app.engine.session().sample_rate.hz() {
         app.imports.queue.push_front(job);
@@ -181,6 +188,7 @@ fn finish(app: &mut SoundApp) {
     match done {
         Ok(decoded) => {
             app.engine.offer_import(decoded);
+            let editor = job.params.get("wave_editor_epoch").is_some();
             let linking = linking(&job.params);
             if let ImportResult::Placed = file_access::confine(job.roots.as_ref(), || run_now(app, job.params)) {
                 app.ui.status = if linking {
@@ -188,6 +196,9 @@ fn finish(app: &mut SoundApp) {
                 } else {
                     crate::localized_format!("Imported {name}", name = name)
                 };
+                if editor {
+                    announce_import(app);
+                }
             }
             app.engine.drop_offered_imports();
         }
@@ -218,14 +229,24 @@ fn announce_import(app: &mut SoundApp) {
 fn run_now(app: &mut SoundApp, params: Value) -> ImportResult {
     let editor = params.get("wave_editor_epoch").is_some();
     let result = place_import(app, params);
-    if editor && !matches!(result, ImportResult::Placed) {
+    if editor {
+        if matches!(result, ImportResult::Placed) {
+            app.ui.status = crate::localization::text("Import complete").to_owned();
+        }
         announce_import(app);
     }
     result
 }
-fn place_import(app: &mut SoundApp, params: Value) -> ImportResult {
+fn expired(app: &mut SoundApp, params: &Value) -> bool {
     if params.get("wave_editor_epoch").is_some() && params["wave_editor_epoch"].as_u64() != Some(app.doc_epoch) {
         app.ui.status = crate::localization::text("Import cancelled").to_owned();
+        announce_import(app);
+        return true;
+    }
+    false
+}
+fn place_import(app: &mut SoundApp, params: Value) -> ImportResult {
+    if expired(app, &params) {
         return ImportResult::Failed;
     }
     let generation = app.wave_generation;
