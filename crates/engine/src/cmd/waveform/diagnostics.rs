@@ -29,10 +29,11 @@ pub(super) fn stats(x: &[f32], rate: u32) -> Value {
         let step = std::f64::consts::TAU * f / rate as f64;
         let (mut a, mut b) = (0.0, 0.0);
         let n = x.len().min(rate as usize * 4);
+        let mean = x[..n].iter().map(|v| *v as f64).sum::<f64>() / n.max(1) as f64;
         for (i, &v) in x[..n].iter().enumerate() {
             let (s, c) = (i as f64 * step).sin_cos();
-            a += s * v as f64;
-            b += c * v as f64;
+            a += s * (v as f64 - mean);
+            b += c * (v as f64 - mean);
         }
         2.0 * a.hypot(b) / n.max(1) as f64
     };
@@ -91,16 +92,33 @@ pub(super) fn dehum(x: &mut [f32], rate: u32, f: f32) {
     }
     for harmonic in 1..=4 {
         let w = std::f64::consts::TAU * f64::from(f) * harmonic as f64 / rate as f64;
-        let (mut a, mut b) = (0.0, 0.0);
+        let n = x.len() as f64;
+        let (mut ss, mut cc, mut sc, mut sx, mut cx, mut sm, mut cm, mut sum) = (0., 0., 0., 0., 0., 0., 0., 0.);
         for (i, &v) in x.iter().enumerate() {
             let (s, c) = (w * i as f64).sin_cos();
-            a += s * v as f64;
-            b += c * v as f64;
+            ss += s * s;
+            cc += c * c;
+            sc += s * c;
+            sx += s * v as f64;
+            cx += c * v as f64;
+            sm += s;
+            cm += c;
+            sum += v as f64;
         }
-        let scale = 2.0 / x.len() as f64;
+        ss -= sm * sm / n;
+        cc -= cm * cm / n;
+        sc -= sm * cm / n;
+        sx -= sm * sum / n;
+        cx -= cm * sum / n;
+        let det = ss * cc - sc * sc;
+        if det <= 1e-10 {
+            continue;
+        }
+        let a = (sx * cc - cx * sc) / det;
+        let b = (cx * ss - sx * sc) / det;
         for (i, v) in x.iter_mut().enumerate() {
             let (s, c) = (w * i as f64).sin_cos();
-            *v -= ((a * s + b * c) * scale) as f32;
+            *v -= (a * s + b * c) as f32;
         }
     }
 }
@@ -108,6 +126,12 @@ pub(super) fn dehum(x: &mut [f32], rate: u32, f: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn waveform_hum_preserves_dc() {
+        let mut x = vec![0.31; 5033];
+        dehum(&mut x, 48000, 60.);
+        assert!(x.iter().all(|v| (*v - 0.31).abs() < 1e-6));
+    }
     #[test]
     fn waveform_repairs_are_selective() {
         let mut x = vec![0.0; 48000];

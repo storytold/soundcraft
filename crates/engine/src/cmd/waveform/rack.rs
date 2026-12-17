@@ -39,7 +39,10 @@ pub(super) fn run(audio: &mut [Vec<f32>], rate: u32, slots: &[Slot]) -> Result<(
         for (k, &v) in &slot.params {
             pl.set_param(k, v);
         }
-        soundcraft_dsp::offline::apply_plugin(audio, pl.as_mut(), rate as f32);
+        let output = soundcraft_dsp::offline::render_checked(audio, pl.as_mut(), rate as f32);
+        for (dst, src) in audio.iter_mut().zip(output) {
+            *dst = src;
+        }
         if audio.iter().flatten().any(|v| !v.is_finite()) {
             return Err(bad(EDIT, "Invalid effect output"));
         }
@@ -88,6 +91,12 @@ pub fn live(session: &mut soundcraft_model::Session, value: &Value) -> Result<()
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test]
+    fn waveform_rack_rejects_nonfinite_output() {
+        let mut audio = vec![vec![1e38; 32]];
+        assert!(apply(&mut audio, 0..32, None, 48000, &json!({"rack":[{"id":"gain","params":{"gain":24}}]})).is_err());
+        assert_eq!(audio[0][0], 1e38);
+    }
     #[test]
     fn waveform_rack_honors_bypass_range_and_channel() {
         let mut data = vec![vec![0.4; 10]; 2];

@@ -17,6 +17,10 @@ impl Drop for Job {
 }
 impl Editor {
     pub(super) fn stems_panel(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        if cfg!(target_arch = "wasm32") || soundcraft_engine::file_access::current().is_some() {
+            ui.label(text("Start separation locally on the desktop"));
+            return;
+        }
         ui.add_enabled_ui(self.studio.job.is_none(), |ui| {
             #[cfg(any(windows, unix))]
             ui.checkbox(&mut self.studio.neural, text("AI separation (Hybrid Demucs)"));

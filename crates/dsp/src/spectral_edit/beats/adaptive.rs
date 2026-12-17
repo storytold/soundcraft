@@ -72,6 +72,20 @@ fn trace(x: &[f32], fps: f64, peak: &[usize]) -> Vec<usize> {
         }
     }
     hits.reverse();
+    // Carry a coherent pulse through a quiet ending without rewarding off-beats.
+    while let [.., a, b] = hits.as_slice() {
+        let period = b - a;
+        let predicted = b + period;
+        let Some(&next) =
+            peak.iter().skip(peak.partition_point(|p| *p <= *b)).take_while(|p| **p <= predicted + period / 16).min_by_key(|p| p.abs_diff(predicted))
+        else {
+            break;
+        };
+        if next.abs_diff(predicted) > period / 16 {
+            break;
+        }
+        hits.push(next);
+    }
     hits
 }
 
