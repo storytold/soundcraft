@@ -35,13 +35,13 @@ impl Prepared {
     pub fn install(self, e: &mut Engine) -> Result<Value> {
         self.install_with_export(e, None)
     }
-    pub fn install_with_export(self, e: &mut Engine, output: Option<&std::path::Path>) -> Result<Value> {
+    pub fn install_with_export(mut self, e: &mut Engine, output: Option<&std::path::Path>) -> Result<Value> {
         let p = self.params.clone();
         if !Arc::ptr_eq(&self.source, &e.session_arc()) || e.transport.recording {
             return Err(bad(ID, "Session changed during separation"));
         }
         if let Some(path) = output {
-            let temp = self.staged.as_ref().ok_or_else(|| bad(ID, "Missing staged karaoke"))?;
+            let temp = self.staged.take().ok_or_else(|| bad(ID, "Missing staged karaoke"))?;
             temp.publish(path)?;
         }
 

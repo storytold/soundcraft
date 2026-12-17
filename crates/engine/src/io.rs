@@ -14,30 +14,27 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// Same-directory staging keeps encoding and sync off the UI thread.
 /// Only publish after the caller has validated the original document.
 pub(crate) struct StagedWave {
-    temp: PathBuf,
+    temp: tempfile::TempPath,
     destination: PathBuf,
 }
 impl StagedWave {
     pub(crate) fn create(path: &Path, data: &AudioBuffer) -> Result<Self> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        use std::io::Write;
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
-        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let temp = path.with_file_name(format!(".soundcraft-{}-{seq}.wav", std::process::id()));
-        save_new_wave(&temp, data)?;
-        Ok(Self { temp, destination: path.to_owned() })
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let err = |e: std::io::Error| EngineError::Io(e.to_string());
+        let bytes = craft_audio::encode(data, &EncodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
+        let mut file = tempfile::Builder::new().prefix(".soundcraft-").tempfile_in(dir).map_err(err)?;
+        file.write_all(&bytes).and_then(|_| file.as_file().sync_all()).map_err(err)?;
+        Ok(Self { temp: file.into_temp_path(), destination: path.to_owned() })
     }
-    pub(crate) fn publish(&self, path: &Path) -> Result<()> {
+    pub(crate) fn publish(self, path: &Path) -> Result<()> {
         if path != self.destination {
             return Err(EngineError::Io("Export destination changed".into()));
         }
         crate::file_access::check_write(path).map_err(EngineError::Io)?;
         crate::file_access::check_write(&self.temp).map_err(EngineError::Io)?;
-        std::fs::hard_link(&self.temp, path).map_err(|e| EngineError::Io(e.to_string()))
-    }
-}
-impl Drop for StagedWave {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.temp);
+        self.temp.persist_noclobber(path).map_err(|e| EngineError::Io(e.to_string()))
     }
 }
 
@@ -69,6 +66,9 @@ pub fn save_subtitles(path: &Path, cues: &str) -> Result<()> {
 }
 mod bundle;
 mod import;
+pub(crate) fn adopt_wave_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>) -> SourceId {
+    import::add_source_audio(s, name, audio, None, FileFormat::Wav)
+}
 #[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;

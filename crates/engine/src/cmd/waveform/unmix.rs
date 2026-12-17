@@ -10,7 +10,7 @@ pub(super) fn separate(s: &Session, p: &Value, channels: &mut [Vec<f32>], range:
             let example = if stereo { &source.channels[i..=i] } else { &source.channels[..] };
             let profile = match Profile::learn(example) {
                 Ok(profile) => profile,
-                Err("The reference is silent") if stereo && source.channels[1 - i].iter().any(|x| *x != 0.) => {
+                Err("The reference is silent") if stereo && Profile::learn(&source.channels[1 - i..=1 - i]).is_ok() => {
                     if p["operation"] == "extract" {
                         ch[range.clone()].fill(0.);
                     }
