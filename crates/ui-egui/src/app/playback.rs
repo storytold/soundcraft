@@ -63,6 +63,9 @@ impl SoundApp {
             return Err(crate::localization::text("Stop recording first").to_owned());
         }
         self.live_rack = None;
+        if self.player.as_ref().is_some_and(|p| !p.audition_available()) {
+            return Err(crate::localization::text("Reconnect audio output before starting a preview").to_owned());
+        }
         // Finish a running document pass at its own position before audition owns transport.
         if self.wave_origin.is_none() {
             self.engine.transport.playing = false;
@@ -600,7 +603,8 @@ impl SoundApp {
         }
         // Read back the position.
         if let Some(p) = &self.player {
-            let playing = (self.wave_origin.is_some() && p.audition_pending()) || p.is_playing();
+            let playing =
+                if self.wave_origin.is_some() { p.audition_available() && (p.audition_pending() || p.is_playing()) } else { p.is_playing() };
             let ended = self.engine.transport.playing && !playing;
             if ended {
                 p.set_speed(1.0);

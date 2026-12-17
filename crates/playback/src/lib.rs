@@ -267,7 +267,7 @@ impl Player {
     pub fn trouble(&self) -> Option<OutputTrouble> {
         #[cfg(not(target_arch = "wasm32"))]
         let stalled = {
-            let playing = self.shared.playing.load(Ordering::Relaxed) && !self.silent;
+            let playing = (self.shared.playing.load(Ordering::Relaxed) || self.audition_pending()) && !self.silent;
             stalled(&mut self.watch.lock().unwrap_or_else(PoisonError::into_inner), self.fault.beats.load(Ordering::Relaxed), playing)
         };
         #[cfg(target_arch = "wasm32")]
@@ -495,8 +495,11 @@ impl Player {
             self.shared.acknowledged.store(id, Ordering::Release);
         }
     }
+    pub fn audition_available(&self) -> bool {
+        !self.fault.failed.load(Ordering::Acquire) && !self.fault.gone.load(Ordering::Acquire)
+    }
     pub fn audition_pending(&self) -> bool {
-        self.shared.requested.load(Ordering::Relaxed) != self.shared.acknowledged.load(Ordering::Acquire)
+        self.audition_available() && self.shared.requested.load(Ordering::Relaxed) != self.shared.acknowledged.load(Ordering::Acquire)
     }
     pub fn audition(&self, s: Arc<Session>) {
         let _ = self.tx.send(Cmd::Audition(s, Vec::new()));
