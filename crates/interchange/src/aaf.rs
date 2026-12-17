@@ -6,6 +6,11 @@
 //! through MasterMobs to SourceMobs with a WAVE or PCM descriptor and one external NetworkLocator.
 //! Anything else in an audio slot aborts instead of producing a misleading montage.
 //!
+//! [`read_turnover_from`] is a second, more permissive reader (craft-libs' turnover reader) that
+//! the engine tries first. For linked WAV and OP-Atom MXF edits it bypasses clip gain, pan and
+//! inserts, turns dissolves into hard cuts at their cut points and keeps selected silence, and
+//! says so in a per-track warning; only when it refuses a file does [`read_aaf`] get a turn.
+//!
 //! No filesystem access happens here: the caller passes the opened AAF and a [`MediaResolver`]
 //! that turns a decoded locator path into checked media properties.
 //!
@@ -31,6 +36,12 @@
 //! - locator URLs are data: only local `file:` or scheme-less paths, never `..`, and a relative
 //!   locator resolves under the AAF's folder (see `locator_path`). A file that cannot be found
 //!   is reported and its edits skipped; it does not abort the import.
+//!
+//! These caps are [`read_aaf`]'s. [`read_turnover_from`] parses with craft-libs' own bounds:
+//! at most 400,000 directory entries, 32 MiB per stream and 100,000 audio components, with the
+//! file length measured once on open and no read past it. Its mob walk is bounded by the
+//! directory cap. The locator rules above apply to both readers, as both resolve through
+//! `locator_path` and the caller's [`MediaResolver`].
 use crate::{ImportClip, ImportError, ImportTrack, Media, Plan, Rational, TimecodeRate};
 use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
 use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
@@ -1027,10 +1038,13 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             let path = locator.and_then(Result::ok).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_default();
             (path, 1, Some(identity))
         } else {
-            if wav_only && src.physical_track.unwrap_or(0) > 1 {
-                return Err(fail(format!("Physical channel selection / split stereo unsupported: {}", src.name)));
-            }
             let locator = locator.ok_or_else(|| fail(format!("{}: no file locator", src.name)))??;
+            if wav_only && src.physical_track.unwrap_or(0) > 1 {
+                // Name the linked file, which an unnamed source still has, as the checks below do.
+                let file = locator.display().to_string();
+                let file = if src.name.is_empty() { file } else { format!("{file} ({})", src.name) };
+                return Err(fail(format!("Physical channel selection / split stereo unsupported: {file}")));
+            }
             let info = match media.resolve(&locator) {
                 Ok(info) => info,
                 Err(MediaError::Missing(path)) => {

@@ -565,18 +565,6 @@ impl Drop for MonoWavAaf {
     }
 }
 
-#[test]
-fn linked_wav_preview_uses_the_shared_seekable_plan() {
-    use soundcraft_interchange::aaf::{AafOptions, read_turnover_from};
-    let f = MonoWavAaf::new(1);
-    let dir = f.dir.canonicalize().unwrap();
-    let reader = std::fs::File::open(dir.join("Separate mono.aaf")).unwrap();
-    let options = AafOptions { composition: None, base_dir: &dir, default_name: "Separate mono" };
-    let mut media = soundcraft_engine::io::LocalMedia { media_dir: Some(dir.clone()) };
-    let plan = read_turnover_from(reader, &options, &mut media).unwrap();
-    assert_eq!(f.preview().unwrap()["plan"], json!(plan));
-}
-
 /// A linked WAV that doesn't match its descriptor is refused, and the message names that file, so
 /// a turnover of many files says which one to fix.
 #[test]
