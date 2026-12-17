@@ -7,7 +7,7 @@
 //! are re-pointed before each render.
 
 use soundcraft_dsp::Transport;
-use std::ffi::{CStr, c_char, c_void};
+use std::ffi::{CStr, OsStr, c_char, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
 
@@ -408,9 +408,15 @@ pub struct RawComponent {
     pub version: u32,
 }
 
-/// Every component of type `ty` that can be instantiated synchronously.
+fn component_query(ty: u32, apple_only: Option<&OsStr>) -> AudioComponentDescription {
+    let manufacturer = if apple_only == Some(OsStr::new("1")) { u32::from_be_bytes(*b"appl") } else { 0 };
+    AudioComponentDescription { component_type: ty, component_manufacturer: manufacturer, ..Default::default() }
+}
+
+/// Every synchronous component of type `ty` admitted by the process's discovery policy.
 pub fn components(ty: u32) -> Vec<RawComponent> {
-    let desc = AudioComponentDescription { component_type: ty, ..Default::default() };
+    let apple_only = std::env::var_os("SOUNDCRAFT_AU_APPLE_ONLY");
+    let desc = component_query(ty, apple_only.as_deref());
     let mut out = Vec::new();
     let mut comp: AudioComponent = ptr::null_mut();
     for _ in 0..MAX_COMPONENTS {
@@ -432,7 +438,11 @@ pub fn components(ty: u32) -> Vec<RawComponent> {
         };
         let full = if ns == 0 { cf_string(name) } else { String::new() };
         release(name);
-        if ds != 0 || d.component_type != ty || d.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC != 0 {
+        if ds != 0
+            || d.component_type != ty
+            || (desc.component_manufacturer != 0 && d.component_manufacturer != desc.component_manufacturer)
+            || d.component_flags & K_AUDIO_COMPONENT_FLAG_REQUIRES_ASYNC != 0
+        {
             continue;
         }
         out.push(RawComponent { ty, subtype: d.component_sub_type, manufacturer: d.component_manufacturer, name: full, version });
@@ -1002,5 +1012,26 @@ mod tests {
         assert_eq!(std::mem::offset_of!(AudioUnitParameterInfo, cf_name_string), 72);
         assert_eq!(std::mem::offset_of!(AudioUnitParameterInfo, flags), 96);
         assert_eq!(std::mem::size_of::<AudioUnitParameterInfo>(), 104);
+    }
+}
+
+#[cfg(test)]
+mod discovery_tests {
+    use super::component_query;
+    use std::ffi::OsStr;
+
+    #[test]
+    fn apple_only_is_selected_before_catalog_lookup() {
+        const APPLE: u32 = u32::from_be_bytes(*b"appl");
+        // These are sample descriptions, not installed components. No AudioToolbox calls are needed.
+        let fixture_manufacturers = [APPLE, u32::from_be_bytes(*b"TEST")];
+        for ty in crate::SUPPORTED_TYPES {
+            let default = component_query(ty, None);
+            assert_eq!((default.component_type, default.component_manufacturer), (ty, 0));
+            let isolated = component_query(ty, Some(OsStr::new("1")));
+            let admitted = fixture_manufacturers.map(|m| isolated.component_manufacturer == m);
+            assert_eq!((isolated.component_type, admitted), (ty, [true, false]));
+            assert_eq!(component_query(ty, Some(OsStr::new("0"))).component_manufacturer, 0);
+        }
     }
 }
