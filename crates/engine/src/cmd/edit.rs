@@ -309,7 +309,11 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     }
     let n: usize = cb.tracks.iter().map(Vec::len).sum();
     e.clipboard = cb;
-    super::waveform::collect_private(e);
+    let snapshot = e.session_arc();
+    super::waveform::carry_clipboard(e, &snapshot);
+    if cut {
+        super::waveform::collect_private(e);
+    }
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
@@ -326,12 +330,16 @@ fn cut_track(s: &mut Session, t: TrackId, r: soundcraft_time::Range, sh: bool, f
 /// The clipboard for a paste, with the Auto Rename schemes of its clips put into the session first
 /// ([`Clipboard::adopt_auto_names`]). A paste that succeeds stores it back in `e.clipboard`, so later
 /// pastes find its schemes under their session keys; a refused paste leaves the clipboard as it was.
-pub(super) fn clipboard_for_paste(e: &mut Engine) -> Result<Clipboard> {
+pub(super) fn clipboard_for_paste(e: &mut Engine, lanes: usize) -> Result<Clipboard> {
     let mut cb = e.clipboard.clone();
-    super::waveform::adopt_clipboard(e, &mut cb)?;
+
     if cb.tracks.iter().flatten().any(|c| c.auto_name.is_some()) {
         cb.adopt_auto_names(e.session_mut());
+        e.clipboard = cb.clone();
     }
+    // Resolve only the destination lanes, leaving clipboard identities intact.
+    cb.tracks.truncate(lanes);
+    super::waveform::adopt_clipboard(e, &mut cb)?;
     Ok(cb)
 }
 
@@ -339,7 +347,7 @@ pub(super) fn clipboard_for_paste(e: &mut Engine) -> Result<Clipboard> {
 fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.paste", p)?;
     let given = position_param(e, "edit.paste", p, "at")?;
-    let cb = clipboard_for_paste(e)?;
+    let cb = clipboard_for_paste(e, tracks.len())?;
     let s = e.session();
     let at = match given {
         Some(at) => at,
@@ -377,7 +385,6 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         retain_existing_clip_selection(s);
     }
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
-    e.clipboard = cb;
     super::waveform::collect_private(e);
     Ok(json!({"pasted": pasted}))
 }
@@ -452,7 +459,7 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
     let range = range_param(e, "edit.paste_repeat_to_fill", p)?;
     let len = e.clipboard.length.max(1);
     let tracks = tracks_required(e, "edit.paste_repeat_to_fill", p)?;
-    let cb = clipboard_for_paste(e)?;
+    let cb = clipboard_for_paste(e, tracks.len())?;
     let s = e.session_mut();
     let mut at = range.start;
     let mut n = 0;
@@ -476,7 +483,6 @@ fn repeat_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
         at += len;
         n += 1;
     }
-    e.clipboard = cb;
     super::waveform::collect_private(e);
     Ok(json!({"repeats": n}))
 }
