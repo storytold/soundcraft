@@ -75,6 +75,11 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
+    // Defer the whole editor, including local completions, to an unscoped pass.
+    if app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some() {
+        ctx.request_repaint();
+        return;
+    }
     let Some(mut ed) = app.wave_editor.take() else { return };
     let Some(current) = key(app, ed.clip) else { return };
     if current != ed.key {
