@@ -7,6 +7,9 @@
 use crate::{MainWindow, SoundApp};
 use serde_json::{Value, json};
 use soundcraft_engine::catalog;
+use soundcraft_model::{Session, TrackId};
+
+pub mod dynamic;
 
 /// UI-layer commands: (id, label, catalog path or "", shortcut).
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
@@ -591,7 +594,16 @@ pub fn shortcut_for(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map_or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
 }
 
-/// Undo and Redo name the step they would undo or redo; other items keep their catalog label.
+pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterator<Item = TrackId>) -> &'static str {
+    let mut states = targets.into_iter().filter_map(|id| session.track(id)).map(|track| track.inactive);
+    if states.next() == Some(true) && states.all(|inactive| inactive) {
+        crate::localization::text("Make Active")
+    } else {
+        crate::localization::text("Make Inactive")
+    }
+}
+
+/// Labels for commands whose action depends on the current state.
 pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     let e = &app.engine;
     match id? {
@@ -603,6 +615,7 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
             || crate::localization::text("Can't Redo").into(),
             |l| crate::localized_format!("Redo {l}", l = crate::localization::text(l)),
         )),
+        "track.make_inactive" => Some(track_activation_label(e.session(), e.target_tracks()).into()),
         _ => None,
     }
 }
@@ -683,6 +696,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
     if matches!(id, "setup.playback_engine" | "setup.hardware") {
         return Some(crate::windows::setup_audio_command(app, id, p));
+    }
+    // The devices themselves, not only the session's list (#1753).
+    if id == "setup.midi_input_devices" {
+        return Some(app.midi_input_devices_command(p));
     }
     let toggle = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);
@@ -770,7 +787,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "setup.preferences" => {
             let result = toggle(&mut app.ui.show_preferences);
             if !app.ui.show_preferences {
-                app.preferences.discard_draft();
+                crate::preferences::discard_drafts(app);
             }
             result
         }
@@ -828,7 +845,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
             app.ui.show_preferences = false;
-            app.preferences.discard_draft();
+            crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
             app.close_all_plugin_windows();
             app.ui.output_window = None;
@@ -927,6 +944,14 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
+                        #[cfg(any(unix, windows))]
+                        if ns.media_catalog != app.engine.media_catalog {
+                            if let Err(error) = ns.media_catalog.validate() {
+                                return Some(Err(error.to_string()));
+                            }
+                            app.engine.media_catalog = ns.media_catalog.clone();
+                            app.media.forget();
+                        }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
                         app.ui = ns;
@@ -935,7 +960,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
                         app.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
                         if closed_preferences {
-                            app.preferences.discard_draft();
+                            crate::preferences::discard_drafts(app);
                         }
                         json!({"ui": app.ui})
                     }

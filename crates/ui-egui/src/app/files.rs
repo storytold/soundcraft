@@ -6,6 +6,7 @@ impl SoundApp {
     /// one's pixels, so every replacement path bumps the epoch.
     pub(crate) fn document_replaced(&mut self) {
         self.doc_epoch = self.doc_epoch.wrapping_add(1);
+        self.pending_send_pre_fader.clear();
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
@@ -13,6 +14,11 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
+        #[cfg(any(unix, windows))]
+        {
+            self.media.search_after_load();
+            self.imports.cancel_links();
+        }
     }
 
     /// The session is modified, or a plugin editor gesture still holds a state the session hasn't
