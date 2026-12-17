@@ -835,7 +835,8 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
         press = Some(p);
     }
     ui.data_mut(|d| d.insert_temp(key, press));
-    // Keyboard and accessibility activation retain the editable, persistent popup.
+    // Keyboard, accessibility and double-click activation retain the editable popup.
+    let double = resp.double_clicked() && !alt;
     let activate = resp.clicked() && !resp.clicked_by(egui::PointerButton::Primary) && !alt;
     if press.is_some() {
         egui::Popup::from_response(resp)
@@ -845,7 +846,12 @@ fn volume_readout_fader(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, trac
             .gap(2.0)
             .show(|ui| volume_fader(app, ui, track, false));
     } else {
-        readout_popup(resp, activate).show(|ui| volume_fader(app, ui, track, true));
+        let popup = if double {
+            readout_popup(resp, false).open_memory(Some(egui::SetOpenCommand::Bool(true))).close_behavior(egui::PopupCloseBehavior::IgnoreClicks)
+        } else {
+            readout_popup(resp, activate)
+        };
+        popup.show(|ui| volume_fader(app, ui, track, true));
     }
 }
 

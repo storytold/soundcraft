@@ -201,12 +201,27 @@ fn small_edit_io_keeps_routes_and_readouts_usable() {
         assert_eq!(output.y_range(), window.y_range());
         assert!(output.max.x <= window.min.x && output.max.y < volume.min.y && volume.max.y < pan.min.y);
 
-        for readout in [volume, pan] {
-            click(&mut h, readout.center());
-            assert!(egui::Popup::is_any_open(&h.ctx), "the {height} readout did not open");
-            click(&mut h, pos2(800.0, 990.0));
-            assert!(!egui::Popup::is_any_open(&h.ctx));
+        // The volume fader is visible while the primary button is held.
+        let pos = volume.center();
+        let modifiers = Modifiers::NONE;
+        h.state_mut()
+            .synthetic
+            .extend([Event::PointerMoved(pos), Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers }]);
+        for _ in 0..6 {
+            step(&mut h);
         }
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_some(), "the {height} volume readout did not open");
+        assert_eq!(kick(&h).mixer.volume_db, -3.0);
+        h.state_mut().synthetic.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers });
+        for _ in 0..6 {
+            step(&mut h);
+        }
+        assert!(h.query_by_role_and_label(egui::accesskit::Role::Slider, "Kick level").is_none());
+
+        click(&mut h, pan.center());
+        assert!(egui::Popup::is_any_open(&h.ctx), "the {height} pan readout did not open");
+        click(&mut h, pos2(800.0, 990.0));
+        assert!(!egui::Popup::is_any_open(&h.ctx));
 
         assert_ne!(kick(&h).mixer.input, Route::None);
         assert_ne!(kick(&h).mixer.output, Route::None);
@@ -562,6 +577,26 @@ fn queued_pointer_or_focus_loss_cancels_even_if_the_pointer_returns_in_the_same_
         h.input_mut().events.push(Event::PointerButton { pos: to, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
         step(&mut h);
     }
+}
+
+#[test]
+fn double_clicking_volume_opens_the_editable_popup() {
+    let (mut h, _, row) = harness("Kick", "medium", "view.edit_io");
+    let db = kick(&h).mixer.volume_db;
+    let pos = vol_at(row);
+    let modifiers = Modifiers::NONE;
+    h.input_mut().events.push(Event::PointerMoved(pos));
+    for _ in 0..2 {
+        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: true, modifiers });
+        step(&mut h);
+        h.input_mut().events.push(Event::PointerButton { pos, button: PointerButton::Primary, pressed: false, modifiers });
+        step(&mut h);
+    }
+    for _ in 0..3 {
+        step(&mut h);
+    }
+    assert!(egui::Popup::is_any_open(&h.ctx));
+    assert_eq!(kick(&h).mixer.volume_db, db);
 }
 
 /// Keyboard activation keeps the value editor available independently of a pointer hold.
