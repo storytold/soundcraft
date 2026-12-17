@@ -47,11 +47,15 @@ pub struct FocusRequests {
     /// The slot whose menu was open last, so a window opened from that menu returns focus there.
     pub menu_slot: Option<(Slot, egui::Id)>,
     /// A change to another window than the one with focus, spoken from the window that has it:
-    /// (the window showing it, the words).
-    pub announce: Option<(Slot, String)>,
+    /// (the window showing it, the words, when it was made in app uptime seconds).
+    pub announce: Option<(Slot, String, f64)>,
     /// The window keyboard focus was in when the windows were last drawn.
     pub holder: Option<Slot>,
 }
+
+/// How long a window's announcement stays in its control row: long enough for a screen reader to
+/// speak it and for a sighted user to read it (#2635).
+pub(crate) const ANNOUNCEMENT_SECS: f64 = 6.0;
 
 /// The egui id of a slot's plugin window. It stays with the slot, whatever the window's role.
 pub fn window_id(at: Slot) -> egui::Id {
@@ -173,7 +177,7 @@ impl SoundApp {
         } else {
             if let Some(old) = self.reusable_plugin_window().filter(|old| *old != at) {
                 let words = crate::localized_format!("{place} is now a kept window", place = self.slot_place(old));
-                self.ui.plugin_window_focus.announce = Some((at, words));
+                self.ui.plugin_window_focus.announce = Some((at, words, self.last_frame.unwrap_or_default()));
             }
             self.ui.reusable_plugin_window = Some(at);
         }
@@ -196,7 +200,7 @@ impl SoundApp {
     fn slot_left_window(&mut self, at: Slot) {
         let focus = &mut self.ui.plugin_window_focus;
         focus.openers.retain(|(s, _)| *s != at);
-        if focus.announce.as_ref().is_some_and(|(s, _)| *s == at) {
+        if focus.announce.as_ref().is_some_and(|(s, ..)| *s == at) {
             focus.announce = None;
         }
         if focus.holder == Some(at) {

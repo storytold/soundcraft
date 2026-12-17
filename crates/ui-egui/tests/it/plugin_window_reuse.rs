@@ -345,6 +345,25 @@ fn the_window_that_loses_reuse_is_announced() {
     assert!(h.query_by_label_contains("is now a kept window").is_none(), "no announcement outlives the roles it spoke of");
 }
 
+/// #2635: the note is said once. It does not stay in the title row until another window changes.
+#[test]
+fn the_announcement_goes_after_it_has_been_said() {
+    let mut h = harness();
+    // Freeze the app clock, so only the time the test asks for passes.
+    h.state_mut().advance_test_clock(std::time::Duration::ZERO);
+    click(&mut h, "Insert A for Vox", Modifiers::NONE);
+    click(&mut h, "Insert A for Gtr", Modifiers::SHIFT);
+    h.get_by_label("Keep this window, Gtr · Insert A").click();
+    h.run_steps(4);
+    assert!(h.query_by_label_contains("is now a kept window").is_some(), "it is said when the roles change");
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(1));
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("is now a kept window").is_some(), "it stays long enough to be heard");
+    h.state_mut().advance_test_clock(std::time::Duration::from_secs(60));
+    h.run_steps(2);
+    assert!(h.query_by_label_contains("is now a kept window").is_none(), "it went once it had been said");
+}
+
 /// A slot whose plugin isn't installed has no window to show: the command says so, and the
 /// reusable window keeps showing what it showed.
 #[test]
