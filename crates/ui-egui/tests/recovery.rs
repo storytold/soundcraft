@@ -180,3 +180,43 @@ fn a_panic_in_a_frame_autosaves_and_the_app_carries_on() {
     assert!(next.engine.session().track_by_name("Vocal").is_some());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn earlier_version_opens_as_a_copy_and_keeps_newer_work() {
+    let _one = one_at_a_time();
+    let dir = folder("recover-earlier-version");
+    let root = dir.join("Autosave");
+    let mut first = launch(&root);
+    first.run("session.save_as", json!({"path":dir.join("song.scraft")})).unwrap();
+    let writer = soundcraft_engine::autosave::Autosaver::new(root.clone());
+    for name in ["Vocal", "Bass"] {
+        first.run("track.new", json!({"name":name})).unwrap();
+        writer.write(first.engine.session_arc(), first.engine.path.clone(), None);
+        writer.flush().unwrap();
+    }
+    drop(writer);
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            launch(&root),
+        );
+    h.run_steps(3);
+    h.get_by_label("Earlier versions").click();
+    h.run_steps(5);
+    h.get_by_label_contains("Open version 1").click();
+    h.run_steps(3);
+    let engine = &h.state().engine;
+    assert!(engine.session().track_by_name("Vocal").is_some());
+    assert!(engine.session().track_by_name("Bass").is_none());
+    assert!(engine.path.is_none());
+    let latest = leftovers(&root).remove(0);
+    let mut restored = soundcraft_engine::Engine::default();
+    soundcraft_engine::autosave::recover(&mut restored, &latest).unwrap();
+    assert!(restored.session().track_by_name("Bass").is_some());
+    drop(h);
+    drop(first);
+    let _ = std::fs::remove_dir_all(&dir);
+}
