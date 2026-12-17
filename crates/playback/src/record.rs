@@ -420,17 +420,16 @@ struct TakeWriter {
     live: Arc<Mutex<LiveTake>>,
 }
 
-/// A new take file at `path`; never one that's there already.
-fn create_take_file(path: &Path) -> Result<File, String> {
-    File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))
+/// A new take file at `path`, its folder made if needed when `files` may create it
+/// ([`TakeFiles::create_parent`]); never one that's there already.
+fn create_take_file(path: &Path, files: &TakeFiles) -> Result<File, String> {
+    let made = if files.create_parent { path.parent().map_or(Ok(()), std::fs::create_dir_all) } else { Ok(()) };
+    made.and_then(|()| File::create_new(path)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl TakeWriter {
     fn create(id: TrackId, inputs: Vec<usize>, path: PathBuf, rate: u32, files: TakeFiles) -> Result<TakeWriter, String> {
-        if files.create_parent {
-            path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        let file = create_take_file(&path)?;
+        let file = create_take_file(&path, &files)?;
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
         let mut take = TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, live };
@@ -472,7 +471,7 @@ impl TakeWriter {
         }
         let first = self.full.first().unwrap_or(&self.path);
         let next = (self.files.part)(first, self.full.len() + 2);
-        match create_take_file(&next) {
+        match create_take_file(&next, &self.files) {
             Ok(file) => {
                 self.file = file;
                 self.full.push(std::mem::replace(&mut self.path, next));
@@ -547,6 +546,25 @@ mod tests {
         drop(TakeWriter::create(TrackId(1), vec![0], path.clone(), 48_000, ONE_FILE).unwrap());
         std::fs::remove_file(path).unwrap();
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    /// A session take whose folder goes away while it records makes the folder again for its next
+    /// file, as it did for its first; a take in a Media Folder stops there instead.
+    #[cfg(unix)]
+    #[test]
+    fn a_session_take_makes_its_folder_again_for_its_next_file() {
+        for create_parent in [true, false] {
+            let dir = std::env::temp_dir().join(format!("soundcraft-take-folder-gone-{create_parent}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let files = TakeFiles { create_parent, samples: 100, ..ONE_FILE };
+            let mut take = TakeWriter::create(TrackId(1), vec![0], dir.join("Gtr_01.wav"), 48_000, files).unwrap();
+            std::fs::remove_dir_all(&dir).unwrap();
+            take.write(&[0.5; 300], 1);
+            assert_eq!(part(&dir.join("Gtr_01.wav"), 2).exists(), create_parent);
+            assert_eq!(take.error.is_none(), create_parent, "{:?}", take.error);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     #[test]
