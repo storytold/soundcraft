@@ -3081,8 +3081,8 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
 /// Zoomed far out a Grid stays drawn, stepping to a coarser spacing rather than disappearing. No two
 /// lines are closer than the spacing at which a Grid is drawn at all (including the uneven gaps of
 /// dotted and triplet values, which restart at each bar), and every line is a line of the Grid's
-/// kind, counted from the same origin as its ruler: once lines are a foot, a second or a bar apart,
-/// they fall on whole feet, timecode seconds or bars.
+/// kind, counted from the same origin as the ruler's labels (not necessarily on its ticks): once
+/// lines are a foot, a second or a bar apart, they fall on whole feet, timecode seconds or bars.
 #[test]
 fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
     use soundcraft_time::{FeetFramesValue, FrameRate, TimecodeValue};
@@ -3105,7 +3105,7 @@ fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
         GridValue::Timecode(TimecodeValue::SubFrame),
         GridValue::FeetFrames(FeetFramesValue::Frame),
     ];
-    // Timecode also at fractional rates, where real seconds drift off the timecode ruler.
+    // Timecode also at fractional rates, where real seconds drift off the timecode seconds.
     let fractional = [FrameRate::Fps23_976, FrameRate::Fps29_97Drop].map(|rate| (GridValue::Timecode(TimecodeValue::SubFrame), rate));
     for (grid, rate) in grids.map(|g| (g, Session::default().frame_rate)).into_iter().chain(fractional) {
         // Includes 4,600-9,100 samples/pt, where a dotted or triplet Bar-sized value is nominally wide enough.

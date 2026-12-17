@@ -122,7 +122,8 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
             every_nth(view, max, spp, map.bar_beat_at_tick(0).bar, at_start, bar_start)
         }
         GridValue::FeetFrames(_) => {
-            // Foot `i` starts at frame 16 i less the counter's frame origin, as the ruler counts it.
+            // Foot `i` starts at frame 16 i less the counter's frame origin, so the feet count from
+            // the same origin as the ruler's labels (the lines need not sit on the ruler's ticks).
             let ff_origin = s.feet_frames_start();
             let (num, den) = rate.rational();
             let frame = (i128::from(view.start) * i128::from(num)).div_euclid((i128::from(sr.hz()) * i128::from(den)).max(1));
@@ -132,10 +133,11 @@ pub(super) fn visible_grid(s: &Session, view: Range, max: usize) -> Vec<Samples>
             every_nth(view, max, spp, 0, at_start, foot_start)
         }
         GridValue::Timecode(_) | GridValue::Frames(_) => {
-            // Whole timecode seconds, every 2nd, 4th… counted from timecode zero as the ruler counts
-            // them. Second `k` is the label k seconds after zero, mapped to its frame and sample
-            // exactly, and the index at the view's start is read from the label there, so nothing
-            // is divided by a rounded second and late positions do not drift at fractional rates.
+            // Whole timecode seconds, every 2nd, 4th… counted from timecode zero, the same origin as
+            // the ruler's labels (the lines need not sit on the ruler's ticks).
+            // Second `k` is the label k seconds after zero, mapped to its frame and sample exactly,
+            // and the index at the view's start is read from the label there, so nothing is divided
+            // by a rounded second and late positions do not drift at fractional rates.
             let line = |k: i64| rate.samples_at_frame(timecode_second_frame(k, rate), sr).saturating_sub(origin);
             every_nth(view, max, spp, 0, timecode_second_at(view.start, line, rate, sr, origin), line)
         }
