@@ -164,10 +164,12 @@ fn a_scrub_on_a_value_field_is_one_undo_step() {
     assert_eq!(undo_steps(&h), steps + 1, "a scrub on the value field is not one undo step");
 }
 
+/// Escape during a scrub puts the value back and leaves no undo step, which would change nothing.
 #[test]
 fn escape_during_a_scrub_puts_the_value_back() {
     let (mut h, kick) = kick_eq();
     let from = h.get_by_role_and_label(Role::SpinButton, "Input").rect().center();
+    let steps = undo_steps(&h);
     h.event(Event::PointerMoved(from));
     h.run_steps(1);
     h.event(Event::PointerButton { pos: from, button: egui::PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE });
@@ -182,6 +184,7 @@ fn escape_during_a_scrub_puts_the_value_back() {
     h.event(Event::PointerButton { pos: to, button: egui::PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE });
     h.run_steps(2);
     assert_eq!(value(&h, kick, "input_gain"), 6.0, "Escape kept the scrubbed value");
+    assert_eq!(undo_steps(&h), steps, "the cancelled scrub left an undo step");
 }
 
 /// A parameter shown in whole numbers (semitones) moves by a whole one per arrow press, so each

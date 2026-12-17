@@ -754,6 +754,19 @@ impl Engine {
         self.merge_key = None;
     }
 
+    /// End the gesture `key`, which was cancelled. When it left the document as it was before it,
+    /// its undo step would change nothing, so the step is dropped too. A gesture joined into a
+    /// held step (see `hold_merge`) leaves that step alone.
+    pub fn cancel_merge(&mut self, key: &str) {
+        if self.merge_hold.is_some() || self.merge_key.as_deref() != Some(key) {
+            return;
+        }
+        self.merge_key = None;
+        if self.undo.last().is_some_and(|h| *h.doc == *self.doc) {
+            self.undo.pop();
+        }
+    }
+
     /// Append a journaled command, clamping its params to [`MAX_JOURNAL_ENTRY_BYTES`] and the
     /// buffer to [`MAX_JOURNAL_ENTRIES`] entries (oldest are dropped).
     fn journal_append(&mut self, id: &str, params: &Value) {
@@ -905,6 +918,33 @@ mod merge_tests {
         assert_eq!(e.undo_history().len(), 1);
         e.undo();
         assert_eq!(e.session().track(t).unwrap().mixer.volume_db, 0.0);
+    }
+
+    /// A cancelled gesture that put the document back leaves no undo step behind; one that did
+    /// not, or one in a held step, keeps its step.
+    #[test]
+    fn a_cancelled_gesture_back_where_it_began_leaves_no_undo_step() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
+        let steps = e.undo_history().len();
+        for db in [-2.0, -3.0, -1.0] {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+        }
+        e.cancel_merge("fader");
+        assert_eq!(e.undo_history().len(), steps, "the cancelled gesture left an undo step");
+        assert!(e.merge_key().is_none());
+        for db in [-2.0, -3.0] {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+        }
+        e.cancel_merge("fader");
+        assert_eq!(e.undo_history().len(), steps + 1, "a gesture that changed the document lost its step");
+        e.hold_merge(Some("pass"));
+        for db in [-4.0, -3.0] {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+        }
+        e.cancel_merge("fader");
+        assert_eq!(e.undo_history().len(), steps + 2, "a held step was dropped");
     }
 
     #[test]
