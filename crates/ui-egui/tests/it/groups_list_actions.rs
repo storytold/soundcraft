@@ -288,26 +288,33 @@ fn escape_from_a_groups_menu_gives_the_focus_back_to_its_row() {
 
 #[test]
 fn closing_the_dialog_from_a_track_menu_gives_the_focus_back_to_the_track() {
-    let mut h = harness(session(5));
-    let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id(&h, "T03")).unwrap().1;
-    let at = egui::pos2(row[0] + 60.0, row[1] + 10.0);
-    right_click(&mut h, at);
-    h.get_by_label("Group...").click();
-    h.run_steps(3);
-    assert!(h.state().dialogs.open.is_some());
-    // Work in the dialog, so the focus has left the track, then close it.
-    h.get_by_role_and_label(Role::TextInput, "Name").click();
-    h.run_steps(2);
-    assert!(h.get_by_role_and_label(Role::TextInput, "Name").is_focused());
-    h.key_press(Key::Escape);
-    h.run_steps(4);
-    let focused = h.ctx.memory(|m| m.focused()).expect("a control has the focus");
-    let rect = h.ctx.read_response(focused).expect("the focused control is drawn").rect;
-    // Not just any control under the point (the whole Session view takes a lost focus): one on the track's row.
-    assert!(
-        rect.contains(at) && rect.height() <= row[3] - row[1] + 1.0,
-        "the focus is on the control the menu was opened from: {rect:?}, row {row:?}"
-    );
+    for item in ["Group...", "Delete"] {
+        let mut h = harness(session(5));
+        let row = h.state().edit_layout.rows.iter().find(|(t, _)| *t == id(&h, "T03")).unwrap().1;
+        let at = egui::pos2(row[0] + 60.0, row[1] + 10.0);
+        right_click(&mut h, at);
+        h.get_by_label(item).click();
+        h.run_steps(3);
+        assert!(h.state().dialogs.open.is_some(), "{item} opens its dialog");
+        // Work in the dialog, so the focus has left the track, then close it. Delete's question opens on its Delete button.
+        if item == "Group..." {
+            h.get_by_role_and_label(Role::TextInput, "Name").click();
+            h.run_steps(2);
+            assert!(h.get_by_role_and_label(Role::TextInput, "Name").is_focused());
+        } else {
+            assert!(h.get_by_role_and_label(Role::Button, "Delete").is_focused());
+        }
+        h.key_press(Key::Escape);
+        h.run_steps(4);
+        assert!(h.state().dialogs.open.is_none(), "Escape closes {item}'s dialog");
+        let focused = h.ctx.memory(|m| m.focused()).expect("a control has the focus");
+        let rect = h.ctx.read_response(focused).expect("the focused control is drawn").rect;
+        // Not just any control under the point (the whole Session view takes a lost focus): one on the track's row.
+        assert!(
+            rect.contains(at) && rect.height() <= row[3] - row[1] + 1.0,
+            "after {item}, the focus is on the control the menu was opened from: {rect:?}, row {row:?}"
+        );
+    }
 }
 
 #[test]
