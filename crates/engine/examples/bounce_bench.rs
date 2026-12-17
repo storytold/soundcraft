@@ -29,6 +29,7 @@ fn main() {
             Ok(v) => last = v,
             Err(err) => {
                 eprintln!("bounce failed: {err}");
+                drop(stage);
                 std::process::exit(1);
             }
         }
