@@ -420,17 +420,16 @@ struct TakeWriter {
     live: Arc<Mutex<LiveTake>>,
 }
 
-/// A new take file at `path`; never one that's there already.
-fn create_take_file(path: &Path) -> Result<File, String> {
-    File::create_new(path).map_err(|e| format!("{}: {e}", path.display()))
+/// A new take file at `path`; never one that's there already. Its folder is made if missing only
+/// when the take may do so ([`TakeFiles::create_parent`]), for each of its files.
+fn create_take_file(path: &Path, files: &TakeFiles) -> Result<File, String> {
+    let made = if files.create_parent { path.parent().map_or(Ok(()), std::fs::create_dir_all) } else { Ok(()) };
+    made.and_then(|()| File::create_new(path)).map_err(|e| format!("{}: {e}", path.display()))
 }
 
 impl TakeWriter {
     fn create(id: TrackId, inputs: Vec<usize>, path: PathBuf, rate: u32, files: TakeFiles) -> Result<TakeWriter, String> {
-        if files.create_parent {
-            path.parent().map_or(Ok(()), std::fs::create_dir_all).map_err(|e| format!("{}: {e}", path.display()))?;
-        }
-        let file = create_take_file(&path)?;
+        let file = create_take_file(&path, &files)?;
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
         let mut take = TakeWriter { id, inputs, path, file, full: Vec::new(), rate, frames: 0, before: 0, limit, files, error: None, live };
@@ -472,7 +471,7 @@ impl TakeWriter {
         }
         let first = self.full.first().unwrap_or(&self.path);
         let next = (self.files.part)(first, self.full.len() + 2);
-        match create_take_file(&next) {
+        match create_take_file(&next, &self.files) {
             Ok(file) => {
                 self.file = file;
                 self.full.push(std::mem::replace(&mut self.path, next));
@@ -774,6 +773,44 @@ mod tests {
         assert_eq!(decode(&dir.join("Vox_01.wav")), [vec![0.25; 100]]);
         assert_eq!(std::fs::read(dir.join("Vox_01-2.wav")).unwrap(), b"someone else's");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The `n`-th file of a take, in a `parts` folder beside the first file's, so that folder can
+    /// go away while the first file stays open (which some systems don't allow for its own).
+    fn part_beside(first: &Path, n: usize) -> PathBuf {
+        let parts = first.parent().unwrap().with_file_name("parts");
+        parts.join(part(first, n).file_name().unwrap())
+    }
+
+    /// A folder that goes away between a take's files: an ordinary session take makes it again
+    /// for its next file, a Media Folder take never does and stops with the error instead.
+    #[test]
+    fn only_a_session_take_makes_its_folder_again_for_its_next_file() {
+        let root = std::env::temp_dir().join(format!("soundcraft-take-folder-gone-{}", std::process::id()));
+        for create_parent in [true, false] {
+            let _ = std::fs::remove_dir_all(&root);
+            let (first, parts) = (root.join("take").join("Vox_01.wav"), root.join("parts"));
+            std::fs::create_dir_all(first.parent().unwrap()).unwrap();
+            std::fs::create_dir_all(&parts).unwrap();
+            let files = TakeFiles { create_parent, samples: 100, part: part_beside, header };
+            let mut take = TakeWriter::create(TrackId(1), vec![0], first.clone(), 48_000, files).unwrap();
+            take.write(&[0.25; 100], 1);
+            std::fs::remove_dir(&parts).unwrap();
+            take.write(&[0.5; 50], 1);
+            take.write_header();
+            let next = part_beside(&first, 2);
+            assert_eq!(decode(&first), [vec![0.25; 100]], "the full first file is kept either way");
+            if create_parent {
+                assert!(take.error.is_none(), "{:?}", take.error);
+                assert_eq!((take.full.as_slice(), &take.path), ([first.clone()].as_slice(), &next));
+                assert_eq!(decode(&next), [vec![0.5; 50]]);
+            } else {
+                assert!(take.error.as_deref().is_some_and(|e| e.contains("Vox_01-2.wav")), "{:?}", take.error);
+                assert!(!parts.exists(), "a missing Media Folder is never made again");
+            }
+            drop(take);
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
