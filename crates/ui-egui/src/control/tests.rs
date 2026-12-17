@@ -961,6 +961,13 @@ fn shared_base64_retains_control_wire_bytes() {
 /// A request on the person's own channel may write anywhere on this computer, but a path on
 /// another computer is refused from its text before anything opens it: an export command's and a
 /// screenshot's alike. `127.0.0.1` is this computer, so the test reaches no other host.
+/// Whether `error` is the roots' refusal of a network path from its text, rather than an error from looking the
+/// share up (which would have contacted that computer).
+#[cfg(windows)]
+fn refused_as_a_network_path(error: &str) -> bool {
+    error.starts_with("automation path rejected: UNC paths are refused")
+}
+
 #[cfg(windows)]
 #[test]
 fn the_control_channel_refuses_paths_on_another_computer() {
@@ -972,7 +979,7 @@ fn the_control_channel_refuses_paths_on_another_computer() {
     let (req, reply) = ControlRequest::new("engine.execute", params);
     run_request(&mut a, &ctx, &req);
     let v = reply.try_recv().expect("the export replies at once");
-    assert!(v["error"].as_str().is_some_and(|e| e.contains("another computer")), "{v}");
+    assert!(v["error"].as_str().is_some_and(refused_as_a_network_path), "{v}");
 
     let reply = request(&mut a, Some(&PathBuf::from(format!(r"{remote}\shot.png"))));
     let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
@@ -980,5 +987,5 @@ fn the_control_channel_refuses_paths_on_another_computer() {
     callback.complete(Arc::new(ColorImage::filled([800, 600], Color32::BLUE)));
     let _ = ctx.run_logic(&raw_input(800.0, 600.0, 8192), |ctx| a.logic(ctx));
     let v = reply.try_recv().expect("one screenshot reply");
-    assert!(v["error"].as_str().is_some_and(|e| e.contains("another computer")), "{v}");
+    assert!(v["error"].as_str().is_some_and(refused_as_a_network_path), "{v}");
 }
