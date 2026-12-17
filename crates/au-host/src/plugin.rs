@@ -25,6 +25,10 @@ pub struct AuPlugin {
     /// Audio Unit id of each `info.params` entry (same order).
     ids: Vec<u32>,
     values: Vec<f32>,
+    /// Whether each of `values` came from the plugin (read at creation or after a state load, or
+    /// set by us). One the plugin could not report holds the reported default for display, and
+    /// `param` does not pass it off as the plugin's own value.
+    known: Vec<bool>,
     /// Pending MIDI, kept sorted by time. Never grows past `EVENT_CAP`.
     events: Vec<MidiEvent>,
     held: [bool; 128],
@@ -49,12 +53,15 @@ impl AuPlugin {
                 })
             })
             .collect();
-        let values = info.params.iter().zip(&ids).map(|(p, &id)| inst.get_param(id).map_or(p.default, |v| p.clamp(v))).collect();
+        let read: Vec<Option<f32>> = info.params.iter().zip(&ids).map(|(p, &id)| inst.get_param(id).map(|v| p.clamp(v))).collect();
+        let known = read.iter().map(Option::is_some).collect();
+        let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         AuPlugin {
             inst,
             info,
             ids,
             values,
+            known,
             events: Vec::with_capacity(EVENT_CAP),
             held: [false; 128],
             has_input,
@@ -67,9 +74,10 @@ impl AuPlugin {
 
     /// Re-reads every parameter value from the unit (after a state load).
     fn refresh_values(&mut self) {
-        for ((slot, p), &id) in self.values.iter_mut().zip(self.info.params).zip(&self.ids) {
+        for (((slot, k), p), &id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
             if let Some(v) = self.inst.get_param(id) {
                 *slot = p.clamp(v);
+                *k = true;
             }
         }
     }
@@ -123,13 +131,16 @@ impl Plugin for AuPlugin {
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
+        if let Some(k) = self.known.get_mut(i) {
+            *k = true;
+        }
         self.inst.set_param(aid, v);
         true
     }
 
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
-        self.values.get(i).copied()
+        self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {

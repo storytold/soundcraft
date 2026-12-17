@@ -35,6 +35,10 @@ pub struct Vst3Plugin {
     ids: Vec<u32>,
     maps: Vec<Mapping>,
     values: Vec<f32>,
+    /// Whether each of `values` came from the plugin (read at creation or after a state load, or
+    /// set by us). One the plugin could not report holds the reported default for display, and
+    /// `param` does not pass it off as the plugin's own value.
+    known: Vec<bool>,
     /// Normalized values waiting for the next block (coalesced per id; bounded).
     pending: Vec<(u32, f64)>,
     /// Host-set normalized values the controller has not seen yet (same order as `ids`; the bits
@@ -88,6 +92,7 @@ impl Vst3Plugin {
         let mut p = Vst3Plugin {
             info,
             values: Vec::with_capacity(ids.len()),
+            known: Vec::with_capacity(ids.len()),
             pending: Vec::with_capacity(ids.len().min(PARAM_QUEUE_CAP)),
             unsynced: ids.iter().map(|_| AtomicU64::new(SYNCED)).collect(),
             notes: Vec::with_capacity(EVENT_CAP),
@@ -109,13 +114,14 @@ impl Vst3Plugin {
             maps,
             inst,
         };
-        let values: Vec<f32> = (0..p.ids.len())
+        let read: Vec<Option<f32>> = (0..p.ids.len())
             .map(|i| {
-                let (Some(pi), Some(&id)) = (p.info.params.get(i), p.ids.get(i)) else { return 0.0 };
-                p.inst.normalized_value(id).and_then(|n| p.plain_from_normalized(i, n)).map_or(pi.default, |v| pi.clamp(v))
+                let (Some(pi), Some(&id)) = (p.info.params.get(i), p.ids.get(i)) else { return None };
+                p.inst.normalized_value(id).and_then(|n| p.plain_from_normalized(i, n)).map(|v| pi.clamp(v))
             })
             .collect();
-        p.values = values;
+        p.known = read.iter().map(Option::is_some).collect();
+        p.values = read.iter().zip(p.info.params).map(|(r, pi)| r.unwrap_or(pi.default)).collect();
         p
     }
 
@@ -183,6 +189,9 @@ impl Vst3Plugin {
                 && let Some(slot) = self.values.get_mut(i)
             {
                 *slot = pi.clamp(v);
+                if let Some(k) = self.known.get_mut(i) {
+                    *k = true;
+                }
             }
         }
         self.pending.clear();
@@ -314,6 +323,9 @@ impl Plugin for Vst3Plugin {
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
+        if let Some(k) = self.known.get_mut(i) {
+            *k = true;
+        }
         let Some(n) = self.normalized_from_plain(i, v) else { return true };
         if let Some(u) = self.unsynced.get(i) {
             u.store(n.to_bits(), Ordering::Relaxed);
@@ -328,7 +340,7 @@ impl Plugin for Vst3Plugin {
 
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
-        self.values.get(i).copied()
+        self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
