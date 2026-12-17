@@ -300,6 +300,7 @@ impl AudioState {
                 Cmd::Input(r) => self.input = Some(r),
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
+                    self.other_mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
                     // Another feed: releases of what is held now would never come.
                     self.midi_pending.clear();

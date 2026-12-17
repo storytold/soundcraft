@@ -275,7 +275,9 @@ impl SoundApp {
                 p.update_session(self.engine.session_arc());
             }
         }
-        self.open_inserted();
+        if self.wave_origin.is_none() {
+            self.open_inserted();
+        }
         self.autosave_changes();
         self.write_automation();
         self.autosave();
