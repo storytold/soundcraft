@@ -45,10 +45,13 @@ fn scaled(i: usize, len: usize, steps: usize) -> usize {
 fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
     let (_, clip) = app.engine.session().find_clip(id)?;
     let ClipContent::Audio { source, offset } = clip.content else { return None };
-    Some((source, offset, clip.length))
+    (clip.stretch == 1.0).then_some((source, offset, clip.length))
 }
 
 pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    if app.wave_origin.is_some() {
+        app.stop_play();
+    }
     if p["value"] == false {
         app.wave_editor = None;
         return Ok(json!({"value":false}));
@@ -93,6 +96,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
+    let before = (ed.selection.clone(), ed.band, ed.message.clone(), ed.tools.more.len(), ed.tools.points.len());
     let mut visible = true;
     egui::Window::new(text("Waveform Editor"))
         .id(egui::Id::unique("waveform_editor"))
@@ -102,6 +106,20 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(true)
         .show(ctx, |ui| ed.draw(ui, app));
     if visible {
+        if before.2 != ed.message && !ed.message.is_empty() {
+            app.ui.announcement = ed.message.clone();
+            app.ui.announcements += 1;
+        } else if before.0 != ed.selection || before.1 != ed.band || before.3 != ed.tools.more.len() || before.4 != ed.tools.points.len() {
+            let mut msg = crate::localized_format!("Waveform and spectrogram, samples {} to {}", ed.selection.start, ed.selection.end);
+            if let Some((lo, hi)) = ed.band {
+                msg.push_str(&format!(", {lo:.0} - {hi:.0} Hz"));
+            }
+            if !ed.tools.more.is_empty() || !ed.tools.points.is_empty() {
+                msg.push_str(&crate::localized_format!(" Kept areas {}, active points {}", ed.tools.more.len(), ed.tools.points.len()));
+            }
+            app.ui.announcement = msg;
+            app.ui.announcements += 1;
+        }
         app.wave_editor = Some(ed);
     }
 }
@@ -251,7 +269,7 @@ impl Editor {
         let mut op = None;
         let ready = match self.tools.mode {
             Mode::Rectangle => true,
-            Mode::Lasso => self.tools.points.len() >= 3,
+            Mode::Lasso => self.tools.points.len() >= 3 || (self.tools.points.is_empty() && !self.tools.more.is_empty()),
             Mode::Brush => !self.tools.points.is_empty(),
         };
         self.monitor_controls(ui, app, ready && !busy, shaped || self.band.is_some(), brush);
@@ -339,10 +357,8 @@ impl Editor {
                 let r=ui.label(text("File path"));
                 ui.text_edit_singleline(&mut self.path).labelled_by(r.id);
                 if ui.button(text("Import file")).clicked(){
-                    match app.run("file.import_audio",json!({"path":self.path})){
-                        Ok(v)=>if let Some(id)=v["imported"][0]["clip"].as_u64(){switch=Some((ClipId(id),0));},
-                        Err(e)=>self.message=e,
-                    }
+                    crate::import::start(app,json!({"path":self.path,"wave_editor_epoch":app.doc_epoch}));
+                    self.message=text("Import queued").to_string();
                 }
                 ui.add_enabled_ui(self.band.is_none() && self.tools.mode==Mode::Rectangle && !app.engine.transport.recording,|ui|{
                     ui.horizontal_wrapped(|ui|{
@@ -401,7 +417,7 @@ impl Editor {
     }
 
     fn listen(&mut self, app: &mut SoundApp, p: &Value, mode: &str) {
-        self.message = soundcraft_engine::cmd::waveform::monitor(app.engine.session(), p, mode)
+        self.message = soundcraft_engine::cmd::waveform::audition(&app.engine, p, mode)
             .map_err(|e| e.to_string())
             .and_then(|(session, r)| app.monitor_wave(session, r))
             .err()
@@ -518,6 +534,9 @@ impl Editor {
     fn plot(&mut self, ui: &mut Ui, rate: f32, position: i64, height: f32, scripted_drag: bool) {
         let t = Tokens::current();
         let (rect, res) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::click_and_drag());
+        if res.drag_started() || res.clicked() {
+            res.request_focus();
+        }
         res.widget_info(|| {
             egui::WidgetInfo::labeled(
                 egui::Role::Canvas,

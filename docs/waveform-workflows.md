@@ -1,8 +1,10 @@
 
 ### Monitor spectral selections, compare edits and target individual channels
 
-Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
+Use Keep area between freehand strokes to combine up to nine polygons. A plays the original, B previews the current gain (or repair in brush mode or with Preview repair checked). Difference plays original minus processed. Solo spectrum extracts the mask. Stop ends playback. Previews render into an isolated temporary session. In clip.waveform_edit use channel (both, left, right) and additional (an array of point arrays). Structural edits such as trimming affect both channels.
 
 ### Edit long clips in sections, switch clips and save waveform selections
 
 Files and clipboard lists session audio clips as tabs. Import a path, copy, cut, delete or replace a time selection, or save it to a new WAV without overwriting existing files. clip.wave_copy and file.wave_save take clip, start, end and optional zero-based page (8,388,608 frames). For large clips, browsing is read-only. Editing separates the current page on the timeline in the same undo step. Time values are page-relative. Structural edits affect both channels and leave later clips in place. This is a session workflow, not an external file overwrite editor.
+
+Page numbers start at zero. Frame ranges are relative to the page and exclude the end. Repair can read 2,048 unselected samples from either side across a page boundary. An edit that would split a fade is refused.
