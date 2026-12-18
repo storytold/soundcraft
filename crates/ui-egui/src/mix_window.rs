@@ -269,8 +269,10 @@ fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], col
     placed_runs(ids, chains, folders, levels)
         .into_iter()
         .filter_map(|PlacedRun { run, level, left, right }| {
-            // On the bands, a frame's line runs along the row of its folder's colour, see [`band_line`].
-            let ends = if bands { band_line(level) } else { slot_inset(level) };
+            // Every frame's top and bottom lines have a row of their own, one step in per level: the room past the
+            // margin is kept over and under the controls. On the bands, a frame's line runs along the row of its
+            // folder's colour, see [`band_line`].
+            let ends = if bands { band_line(level) } else { FRAME_INSET + FRAME_STEP * level as f32 };
             let (first, last) = (columns.get(run.start)?, columns.get(run.end - 1)?);
             let rect = Rect::from_min_max(
                 pos2(first.min.x + slot_inset(left), first.min.y + ends),

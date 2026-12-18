@@ -354,7 +354,8 @@ fn nested(depth: usize, folders: bool) -> Harness<'static, SoundApp> {
 
 /// Framing folders never moves a strip or widens the Mix, however deep they nest: with one, three and six folders
 /// nested in one another, every strip's column, and so the strips' whole reach, is where it is when the same strips
-/// sit in no folder, with Track Color shown and hidden, wide and narrow.
+/// sit in no folder, with Track Color shown and hidden, wide and narrow; and every frame's top and bottom lines
+/// still keep a row of their own inside its parent's.
 #[test]
 fn nested_folders_never_move_the_strips_or_widen_the_mix() {
     for depth in [1, 3, 6] {
@@ -371,7 +372,18 @@ fn nested_folders_never_move_the_strips_or_widen_the_mix() {
                     }
                 }
                 let what = format!("depth {depth}, colour {color}, narrow {narrow}");
-                assert_eq!(frame_outlines(&framed).len(), depth, "{what}: one frame a folder");
+                // Each frame round the next, outermost (widest) first: every top and bottom line keeps a row of its own.
+                let mut frames = frame_outlines(&framed);
+                assert_eq!(frames.len(), depth, "{what}: one frame a folder");
+                frames.sort_by(|a, b| b.rect.width().total_cmp(&a.rect.width()));
+                for pair in frames.windows(2) {
+                    let (o, i) = (pair[0].rect, pair[1].rect);
+                    let gap = (pair[0].stroke.width + pair[1].stroke.width) / 2.0;
+                    assert!(o.contains_rect(i), "{what}: the frame {i:?} isn't inside its parent's {o:?}");
+                    for (side, inside) in [("top", i.min.y - o.min.y), ("bottom", o.max.y - i.max.y)] {
+                        assert!(inside >= gap, "{what}: a nested frame's {side} line is {inside} pt in from its parent's, under {gap} pt");
+                    }
+                }
                 for track in strips(&plain) {
                     let (f, p) = (column(&framed, &track), column(&plain, &track));
                     assert!(
