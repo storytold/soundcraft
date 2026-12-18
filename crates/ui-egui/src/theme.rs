@@ -127,6 +127,8 @@ pub struct Tokens {
     pub counter_label: Color32,
     pub accent: Color32,
     pub accent_dark: Color32,
+    /// Text and marks on a selected item filled with `accent`: a picked row, chip, tile or list line.
+    pub on_selection: Color32,
     pub mode_on: Color32,
     pub mode_on_text: Color32,
     pub mode_off_text: Color32,
@@ -256,6 +258,7 @@ impl Tokens {
         counter_label: Color32::from_rgb(200, 200, 200),
         accent: Color32::from_rgb(64, 132, 196),
         accent_dark: Color32::from_rgb(40, 92, 146),
+        on_selection: Color32::from_rgb(16, 16, 16),
         mode_on: Color32::from_rgb(92, 196, 108),
         mode_on_text: Color32::from_rgb(10, 30, 12),
         mode_off_text: Color32::from_rgb(98, 196, 112),
@@ -350,6 +353,7 @@ impl Tokens {
         counter_label: Color32::from_rgb(54, 57, 63),
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
+        on_selection: Color32::from_rgb(255, 255, 255),
         mode_on: Color32::from_rgb(75, 158, 88),
         mode_on_text: Color32::from_rgb(255, 255, 255),
         mode_off_text: Color32::from_rgb(38, 106, 52),
@@ -701,6 +705,19 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
+}
+
+/// The WCAG contrast ratio of two colours.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let l = |c: Color32| {
+        let lin = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (x, y) = (l(a), l(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 #[cfg(test)]
@@ -1141,5 +1158,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A selected item's text reads on the accent fill in both themes, and in Light it is the light text, not the dark.
+    #[test]
+    fn selected_item_text_reads_on_the_accent() {
+        for t in [Tokens::DARK, Tokens::LIGHT] {
+            let ratio = contrast_ratio(t.on_selection, t.accent);
+            assert!(ratio >= 4.5, "selected text on the accent: {ratio:.2}");
+        }
+        let light = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+        assert!(light(Tokens::LIGHT.on_selection) > light(Tokens::LIGHT.accent), "Light puts light text on the accent, not dark");
     }
 }

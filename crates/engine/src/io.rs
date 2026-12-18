@@ -392,8 +392,9 @@ pub(crate) struct FileLock {
 
 /// Reads the file at `path`, inside the automation read root when there is one, but never more
 /// than `limit` + 1 bytes: a result longer than `limit` means the file is larger, however it grew.
-/// Only a regular file is read: the open doesn't wait for a FIFO's writer, and the type is checked
-/// on the opened handle, so nothing swapped in after a check by name can make the read hang.
+/// Only a regular file is read: the type is checked on the opened handle, so nothing swapped in after a check by name
+/// is read. On the unix targets whose `O_NONBLOCK` this file knows, the open doesn't wait for a FIFO's writer either;
+/// on other unix targets it can.
 pub(crate) fn read_file_capped(path: impl AsRef<Path>, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let path = path.as_ref();
@@ -1713,6 +1714,17 @@ pub fn set_deliver(h: DeliverHook) {
 pub(crate) fn remove_file(path: &Path) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
+/// Removes the regular files in `dir` (not below it) whose names `is_named` accepts, each as [`remove_file`] does (inside
+/// the automation write root when there is one). What can't be listed or removed is left where it is.
+pub(crate) fn remove_files_named(dir: &Path, is_named: impl Fn(&str) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(&is_named) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = remove_file(&entry.path());
+        }
+    }
 }
 
 /// `path` resolved (`..`, links and, where the file system ignores case, its spelling on disk), or
