@@ -364,7 +364,8 @@ pub(crate) fn file_stamp(path: impl AsRef<Path>) -> Result<Option<(u64, std::tim
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => Ok(Some((m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))),
         Ok(_) => Err(EngineError::Io(format!("{}: not a file", path.display()))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // A path that runs through a file names no file either (Windows says not found; Unix, not a directory).
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
         Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
     }
 }

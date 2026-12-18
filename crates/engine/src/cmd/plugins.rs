@@ -142,14 +142,20 @@ fn warned(e: &mut Engine, p: &Value, f: impl FnOnce(&mut Engine, &Value) -> Resu
 
 /// The settings marks in force, after taking the file's (and noting why it couldn't be read).
 fn marks_now(e: &mut Engine) -> plugin_catalog::SavedMarks {
-    if let Some(note) = e.plugin_marks.refresh(false) {
+    marks_for_call(e).0
+}
+
+/// [`marks_now`] for this call, and whether it could read the settings folder. A call the automation roots keep out
+/// of it sees no saved marks, while the engine keeps (and the hosts keep using) the marks it holds for everyone else.
+fn marks_for_call(e: &mut Engine) -> (plugin_catalog::SavedMarks, bool) {
+    let (note, readable) = e.plugin_marks.refresh(false);
+    if let Some(note) = note {
         e.message(note);
     }
-    let marks = e.plugin_marks.current();
     // The hosts search the folders last read, even when this call can't read the file: a folder list out of its reach
     // isn't an empty one (each folder is still walked only where the caller's roots allow).
     plugin_catalog::sync_hosts(&e.plugin_marks.in_force());
-    marks
+    (e.plugin_marks.current_as(readable), readable)
 }
 
 fn format_param(id: &str, p: &Value, allowed: &[Format]) -> Result<Format> {
@@ -188,8 +194,9 @@ fn note_unsaved(e: &mut Engine, saved: &std::result::Result<(), String>) -> bool
 }
 
 fn settings(e: &mut Engine, _p: &Value) -> Result<Value> {
-    let marks = marks_now(e);
-    let saved = e.plugin_marks.saved();
+    // As this call may read them: one kept out of the settings folder never hears the file's settings are saved.
+    let (marks, readable) = marks_for_call(e);
+    let saved = e.plugin_marks.saved_as(readable);
     let formats: Vec<Value> = FORMATS
         .into_iter()
         .map(|f| {
@@ -271,7 +278,7 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
             return Err(bad(id, format!("`{given}` is a standard {} folder, searched already", format.id())));
         }
     }
-    let marks = marks_now(e);
+    let (marks, readable) = marks_for_call(e);
     // Removed by the path as kept, whether it was given as kept or as the folder it names (gone or not).
     let path = if !add && marks.folders(format).iter().any(|f| f.as_os_str() == given) { given.to_string() } else { absolute };
     let key = format!("{}:{path}", format.id());
@@ -280,7 +287,6 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
         SetOutcome::Refused => return Err(bad(id, "refused")),
     };
     let saved = note_unsaved(e, &saved);
-    let marks = e.plugin_marks.current();
     let policy = e.plugin_marks.in_force();
     plugin_catalog::sync_hosts(&policy);
     // Folder settings alone never read or load a plugin file: an added folder's plugins come in at the next scan, and
@@ -292,7 +298,8 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
         }
         e.plugin_marks.touch();
     }
-    let folders: Vec<String> = marks.folders(format).iter().map(|p| p.display().to_string()).collect();
+    // The reply lists the folders as this call may see them, as `plugins.settings` would: never saved ones it can't read.
+    let folders: Vec<String> = e.plugin_marks.current_as(readable).folders(format).iter().map(|p| p.display().to_string()).collect();
     Ok(json!({"format": format.id(), "folders": folders, "saved": saved}))
 }
 
@@ -424,12 +431,34 @@ fn rescan_one(format: Format, path: &std::path::Path) -> Value {
     }
 }
 
-/// The files the switched-on hosts couldn't load.
-fn failures(marks: &plugin_catalog::SavedMarks) -> Vec<Value> {
+/// The folders the user added that this call may not be told about: those in force for scans that the settings
+/// replies leave out for it (a call kept out of the settings folder lists only the folders it added itself).
+fn hidden_folders(e: &Engine, readable: bool) -> Vec<(Format, std::path::PathBuf)> {
+    let (policy, visible) = (e.plugin_marks.in_force(), e.plugin_marks.current_as(readable));
+    [Format::Clap, Format::Vst3]
+        .into_iter()
+        .flat_map(|f| {
+            let shown = visible.folders(f);
+            policy.folders(f).into_iter().filter(move |d| !shown.contains(d)).map(move |d| (f, d))
+        })
+        .collect()
+}
+
+/// Whether `path` of a `format` plugin file lies in one of the `hidden` folders.
+fn in_hidden_folder(hidden: &[(Format, std::path::PathBuf)], format: Format, path: &std::path::Path) -> bool {
+    hidden.iter().any(|(f, d)| *f == format && path.starts_with(d))
+}
+
+/// The files the switched-on hosts couldn't load, leaving out those in the `hidden` folders.
+fn failures(marks: &plugin_catalog::SavedMarks, hidden: &[(Format, std::path::PathBuf)]) -> Vec<Value> {
     let mut out = Vec::new();
     for (format, list) in [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())] {
         if marks.format_on(format) {
-            out.extend(list.into_iter().map(|(path, reason)| json!({"format": format.id(), "path": path.display().to_string(), "reason": reason})));
+            out.extend(
+                list.into_iter()
+                    .filter(|(path, _)| !in_hidden_folder(hidden, format, path))
+                    .map(|(path, reason)| json!({"format": format.id(), "path": path.display().to_string(), "reason": reason})),
+            );
         }
     }
     out
@@ -459,10 +488,11 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let (favorites_only, hidden_only, every, scan) = (flag("favorites")?, flag("hidden")?, flag("all")?, flag("scan")?);
     let recent_only = flag("recent")?;
-    let marks = &marks_now(e);
-    let saved = e.plugin_marks.saved();
+    let (marks, readable) = &marks_for_call(e);
+    let saved = e.plugin_marks.saved_as(*readable);
     let policy = e.plugin_marks.in_force();
-    let entries = plugin_catalog::entries_with(scan, |f| policy.format_on(f));
+    let hidden_folders = hidden_folders(e, *readable);
+    let entries = plugin_catalog::entries_with(scan, every, |f| policy.format_on(f));
     if scan {
         // What a scan found shows in open windows too.
         e.plugin_marks.touch();
@@ -498,6 +528,8 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
             } else {
                 "scanned"
             };
+            // A file in a folder the user added that this call isn't told about keeps its plugin listed, not its path.
+            let x = PluginEntry { path: x.path.filter(|p| !in_hidden_folder(&hidden_folders, x.format, std::path::Path::new(p))), ..x };
             let mut v = json!(x);
             v["status"] = json!(status);
             v["favorite"] = json!(favorite);
@@ -505,7 +537,7 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
             v
         })
         .collect();
-    Ok(json!({"plugins": plugins, "total": total, "failures": failures(marks), "saved": saved}))
+    Ok(json!({"plugins": plugins, "total": total, "failures": failures(marks, &hidden_folders), "saved": saved}))
 }
 
 /// Sets or toggles one mark and saves the marks when there is a settings folder. Marking needs a
@@ -517,7 +549,12 @@ fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(v.as_bool().ok_or_else(|| bad(id, "`value` must be true or false"))?),
     };
-    marks_now(e);
+    let (_, readable) = marks_for_call(e);
+    // A toggle is decided from the saved mark, which a call kept out of the settings folder may not see: it says
+    // which way instead, so its answer reveals nothing and it never overrides a mark it can't read.
+    if value.is_none() && !readable && e.plugin_marks.has_dir() {
+        return Err(bad(id, "`value` (true or false) required: this call can't read the saved marks to toggle them"));
+    }
     // Checked against the built-in plugins and the hosts' last scans only: marking never scans
     // or loads a plugin. A hosted plugin no scan has seen yet is taken by its id, and says so.
     let known = plugin_catalog::known(&plugin);
@@ -784,6 +821,52 @@ mod tests {
     }
 
     #[test]
+    fn a_list_kept_out_of_the_settings_folder_leaves_the_engines_marks_as_they_were() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("shared");
+        let agent = settings_dir("shared-agent");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, r#"{"favorites": ["compressor"], "hidden": ["room_reverb"]}"#).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        // The open window reads them.
+        assert_eq!(list(&mut e, json!({"favorites": true})), vec!["compressor".to_string()]);
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        confine(Some(&roots), || {
+            let v = e.execute("plugins.list", &json!({"favorites": true})).unwrap();
+            assert!(ids(&v).is_empty(), "the agent's call can't see them");
+            assert_eq!(v["saved"], false, "and says so");
+        });
+        let marks = e.plugin_marks();
+        assert!(marks.is_favorite("compressor") && marks.is_hidden("room_reverb"), "the engine still holds them for the window");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    /// A file that can't be used right now (another save holds the lock, so it isn't moved aside) leaves the settings
+    /// last read in force for scans: a format the user switched off isn't scanned meanwhile.
+    #[test]
+    fn an_unusable_file_left_in_place_keeps_the_scan_settings() {
+        use crate::plugin_catalog::{Format, PREFS_FILE};
+        let dir = settings_dir("keep-scan-settings");
+        let file = dir.join(PREFS_FILE);
+        std::fs::write(&file, r#"{"formats_off": ["clap"]}"#).unwrap();
+        let mut marks = crate::plugin_catalog::PluginMarks::new(&dir);
+        let (note, readable) = marks.refresh(false);
+        assert!(note.is_none() && readable);
+        assert!(!marks.in_force().format_on(Format::Clap));
+        std::fs::write(&file, "{broken").unwrap();
+        let held = crate::io::try_lock_file(dir.join(crate::plugin_catalog::LOCK_FILE)).unwrap();
+        assert!(held.is_some());
+        let (note, readable) = marks.refresh(true);
+        drop(held);
+        assert!(note.is_some() && !readable, "the file is reported");
+        assert!(file.exists(), "and left in place");
+        assert!(!marks.in_force().format_on(Format::Clap), "the settings last read still steer scans");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn a_folder_that_refuses_writes_reports_unsaved_marks() {
         use crate::file_access::{AutomationRoots, confine};
         let dir = settings_dir("read-only");
@@ -905,10 +988,10 @@ mod tests {
         let file = dir.join(crate::plugin_catalog::PREFS_FILE);
         std::fs::write(&file, r#"{"formats_off": ["clap"]}"#).unwrap();
         let mut marks = PluginMarks::new(&dir);
-        assert!(marks.refresh(false).is_none());
+        assert!(marks.refresh(false).0.is_none());
         assert!(!marks.in_force().format_on(Format::Clap));
         std::fs::write(&file, "{broken").unwrap();
-        assert!(marks.refresh(true).is_some());
+        assert!(marks.refresh(true).0.is_some());
         assert!(!marks.in_force().format_on(Format::Clap), "a turned-off format stays off while the file can't be read");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -1171,8 +1254,95 @@ mod tests {
         e.set_settings_dir(&dir);
         // Read once unconfined, so the engine holds the file's marks.
         assert_eq!(list(&mut e, json!({"favorites": true})), vec!["compressor".to_string()]);
-        let r = confine(Some(&roots), || e.execute("plugins.set_favorite", &json!({"plugin": "compressor"})).unwrap());
-        assert_eq!(r["favorite"], true, "toggled from what this call may see, not from the saved favorite: {r}");
+        let refused = confine(Some(&roots), || e.execute("plugins.set_favorite", &json!({"plugin": "compressor"})));
+        let why = refused.expect_err("a toggle needs the saved mark this call can't read").to_string();
+        assert!(why.contains("`value`"), "it asks for a value, revealing nothing: {why}");
+        assert_eq!(list(&mut e, json!({"favorites": true})), vec!["compressor".to_string()], "and the window's favorite stands");
+        let r = confine(Some(&roots), || e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": false})).unwrap());
+        assert_eq!(r["favorite"], false, "a stated value still works: {r}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    #[test]
+    fn a_call_that_may_write_but_not_read_the_settings_never_saves_over_a_newer_file() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("write-not-read");
+        let agent = settings_dir("write-not-read-agent");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, r#"{"favorites": ["compressor"]}"#).unwrap();
+        let roots = AutomationRoots::new(&[agent.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        // Read once unconfined, so the engine holds the file's marks; then another window saves a newer file.
+        assert_eq!(list(&mut e, json!({"favorites": true})), vec!["compressor".to_string()]);
+        std::fs::write(&file, r#"{"favorites": ["compressor", "gate"]}"#).unwrap();
+        let view = confine(Some(&roots), || e.execute("plugins.set_view", &json!({"setting": "slot_view", "value": "grid"})).unwrap());
+        assert_eq!(view["saved"], false, "{view}");
+        let recent = confine(Some(&roots), || e.plugin_marks.note_recent("compressor"));
+        assert!(recent.is_err(), "the insert's Recent entry waits too");
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("gate"), "the newer file was not replaced by the marks held before it: {text}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    #[test]
+    fn a_settings_file_removed_elsewhere_counts_as_a_change() {
+        let dir = settings_dir("removed-elsewhere");
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        let before = e.plugin_changes();
+        std::fs::remove_file(dir.join(crate::plugin_catalog::PREFS_FILE)).unwrap();
+        let listed = e.execute("plugins.list", &json!({"favorites": true})).unwrap();
+        assert!(e.plugin_changes() > before, "the favorite another window removed is a change open windows read again: {listed}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn settings_and_folder_replies_follow_what_the_call_may_read() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("settings-per-call");
+        let agent = settings_dir("settings-per-call-agent");
+        let saved = agent.join("saved-folder");
+        std::fs::create_dir_all(&saved).unwrap();
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, serde_json::to_string(&json!({"folders": [format!("clap:{}", saved.display())]})).unwrap()).unwrap();
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        // Read once unconfined, so the engine holds the file's settings.
+        let open = e.execute("plugins.settings", &json!({})).unwrap();
+        assert_eq!(open["saved"], true, "{open}");
+        let s = confine(Some(&roots), || e.execute("plugins.settings", &json!({})).unwrap());
+        assert_eq!(s["saved"], false, "a call that can't read the file isn't told its settings are saved: {s}");
+        assert!(!s.to_string().contains("saved-folder"), "the reply leaves out saved folders it can't read: {s}");
+        // Adding a folder is for the person at the keyboard: a confined call is refused, whatever it may read.
+        let extra = agent.join("extra");
+        std::fs::create_dir_all(&extra).unwrap();
+        let r = confine(Some(&roots), || e.execute("plugins.add_folder", &json!({"format": "clap", "path": extra.display().to_string()})));
+        assert!(r.is_err(), "{r:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    #[test]
+    fn paths_in_folders_a_call_is_not_told_about_are_left_out_of_its_list() {
+        let dir = settings_dir("list-paths");
+        let agent = settings_dir("list-paths-agent");
+        let saved = agent.join("saved-folder");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, serde_json::to_string(&json!({"folders": [format!("clap:{}", saved.display())]})).unwrap()).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        e.execute("plugins.settings", &json!({})).unwrap();
+        let inside = saved.join("P.clap");
+        assert!(super::hidden_folders(&e, true).is_empty(), "a call that reads the settings is told every folder");
+        let hidden = super::hidden_folders(&e, false);
+        assert!(super::in_hidden_folder(&hidden, super::Format::Clap, &inside), "{hidden:?}");
+        assert!(!super::in_hidden_folder(&hidden, super::Format::Vst3, &inside), "another format's folders are not these");
+        assert!(!super::in_hidden_folder(&hidden, super::Format::Clap, &agent.join("other").join("P.clap")));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&agent);
     }
@@ -1676,8 +1846,9 @@ mod tests {
         e.set_settings_dir(&dir);
         e.execute("plugins.list", &json!({})).unwrap();
         confine(Some(&roots), || {
-            assert!(e.plugin_marks.refresh(false).is_none());
-            assert!(e.plugin_marks.current().folders(Format::Clap).is_empty(), "not shown to the confined call");
+            let (note, readable) = e.plugin_marks.refresh(false);
+            assert!(note.is_none() && !readable, "{note:?}");
+            assert!(e.plugin_marks.current_as(readable).folders(Format::Clap).is_empty(), "not shown to the confined call");
             let policy = e.plugin_marks.in_force();
             assert_eq!(policy.folders(Format::Clap), vec![agent.clone()], "still searched");
             assert!(!policy.format_on(Format::Vst3), "still switched off");

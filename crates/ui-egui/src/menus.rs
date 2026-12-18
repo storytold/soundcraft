@@ -737,14 +737,15 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         app.ui.show_plugin_slot = false;
         return Ok(json!({"value": false}));
     }
-    if p.get("slot").is_none_or(Value::is_null) && p.get("track").is_none_or(Value::is_null) {
+    if p.get("slot").is_none_or(Value::is_null) && p.get("track").is_none() {
         // No slot: the docked panel comes forward aimed at none, inserting on the selected track's first free slot.
         crate::plugin_slot::SlotPanel::open(app, None);
         return Ok(json!({"value": true, "slot": null}));
     }
-    // Left out, the selected track; given, it must be a track id, never taken as "the selected one".
-    let track = match p.get("track").filter(|t| !t.is_null()) {
-        Some(t) => soundcraft_model::TrackId(t.as_u64().ok_or_else(|| format!("ui.plugin_slot: `track` must be a track id, not {t}"))?),
+    // A track named or numbered is that track or an error, never the selection instead.
+    let named = soundcraft_engine::cmd::track_param(&app.engine, "ui.plugin_slot", p, "track").map_err(|e| e.to_string())?;
+    let track = match named {
+        Some(t) => t,
         None => *app.engine.target_tracks().first().ok_or("ui.plugin_slot: `track` required (no track is selected)")?,
     };
     let slot = p.get("slot").and_then(Value::as_u64).and_then(|s| usize::try_from(s).ok()).ok_or("ui.plugin_slot: `slot` required")?;

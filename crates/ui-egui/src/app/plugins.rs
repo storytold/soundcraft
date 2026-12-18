@@ -188,3 +188,25 @@ pub(crate) fn failed_plugin_status(s: &soundcraft_model::Session, track: TrackId
         track = t.name
     ))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    #[test]
+    fn a_pick_replaced_before_the_next_update_doesnt_open_the_replacement() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        let effects: Vec<&str> = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).map(|p| p.id).take(2).collect();
+        // Picked the first; a command replaced it with the second before the update that opens it.
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": effects[0]})).unwrap();
+        app.defer_open((track, 0), true, false);
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": effects[1]})).unwrap();
+        app.open_inserted();
+        assert!(!app.ui.plugin_windows.contains(&(track, 0)), "the replacement isn't opened as if it were the pick");
+        app.defer_open((track, 0), true, false);
+        app.open_inserted();
+        assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
+    }
+}

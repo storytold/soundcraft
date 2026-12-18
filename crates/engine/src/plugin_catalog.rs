@@ -102,13 +102,14 @@ pub struct PluginEntry {
 /// come from the hosts' last scan; with `scan` a host that hasn't scanned yet scans (the first scan loads every
 /// plugin binary, so it can take a while), and one that has keeps its list.
 pub fn entries(scan: bool) -> Vec<PluginEntry> {
-    entries_with(scan, |_| true)
+    entries_with(scan, true, |_| true)
 }
 
 /// [`entries`], scanning only the formats `on` lets scan (a CLAP or VST3 format switched off is never scanned, and
-/// what an earlier scan found is still listed, for the caller to leave out). Audio Units are always listed: listing
-/// them reads the system's list and loads no plugin.
-pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
+/// what an earlier scan found is still listed, for the caller to leave out). Audio Units are listed while `on` lets
+/// them, or with `every` (a list of switched-off formats too) even when it doesn't: listing them reads the system's
+/// list and loads no plugin.
+pub fn entries_with(scan: bool, every: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
     let scan_clap = scan && on(Format::Clap);
     let scan_vst3 = scan && on(Format::Vst3);
     let kind = |instrument: bool| if instrument { Kind::Instrument } else { Kind::Effect };
@@ -150,8 +151,10 @@ pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry>
         version: d.version,
         path: Some(d.path.display().to_string()),
     }));
-    // Listing Audio Units only reads the system's component list; no plugin code is loaded.
-    out.extend(soundcraft_au_host::scan().into_iter().map(|d| PluginEntry {
+    // Listing Audio Units only reads the system's component list; no plugin code is loaded. Not read while the format
+    // is switched off, unless the caller lists switched-off formats too.
+    let au = if every || on(Format::Au) { soundcraft_au_host::scan() } else { Vec::new() };
+    out.extend(au.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
         vendor: d.vendor,
@@ -322,28 +325,42 @@ impl PluginMarks {
     /// reason comes back to tell them. While another save holds the lock it is left in place, for a later read. A
     /// file that can't be read keeps the settings last read in force ([`Self::in_force`]), and so does its absence
     /// after this run moved it aside, until a file is there again.
-    pub fn refresh(&mut self, force: bool) -> Option<String> {
+    ///
+    /// Also returns whether this call could read the folder. A call the automation roots keep out
+    /// of it reads nothing and changes nothing here: the marks last read stay in force for
+    /// everyone else (the open window), and only that call is told it could not read them.
+    pub fn refresh(&mut self, force: bool) -> (Option<String>, bool) {
         // Counted when what this engine shows changed, whatever the cause: another window's save, a file that went
         // away, or a file the caller can (or no longer can) read.
         let before = self.current();
-        let note = self.read(force, false);
+        let read = self.read(force, false);
         if self.current() != before {
             self.changes += 1;
         }
-        note
+        read
     }
 
     /// `held` says the caller holds the save lock.
-    fn read(&mut self, force: bool, held: bool) -> Option<String> {
-        self.readable = false;
-        let dir = self.dir.clone()?;
+    fn read(&mut self, force: bool, held: bool) -> (Option<String>, bool) {
+        let (note, readable) = self.read_inner(force, held);
+        (note, readable && self.readable)
+    }
+
+    fn read_inner(&mut self, force: bool, held: bool) -> (Option<String>, bool) {
+        let Some(dir) = self.dir.clone() else {
+            self.readable = false;
+            return (None, false);
+        };
         let path = dir.join(PREFS_FILE);
         let stamp = match crate::io::file_stamp(&path) {
             Ok(s) => s,
             // Outside the automation roots: not read, nothing shown. Any other path that can't be checked (one that
             // isn't a plain file) is reported.
-            Err(_) if crate::file_access::check_read(&path).is_err() => return None,
-            Err(e) => return Some(format!("plugin favorites not read: {e}")),
+            Err(_) if crate::file_access::check_read(&path).is_err() => return (None, false),
+            Err(e) => {
+                self.readable = false;
+                return (Some(format!("plugin favorites not read: {e}")), false);
+            }
         };
         let Some((len, _)) = stamp else {
             // Gone because this run moved it aside: the settings last read stay (the next save writes them back).
@@ -352,14 +369,14 @@ impl PluginMarks {
                 self.disk = SavedMarks::default();
             }
             (self.content, self.readable) = (None, true);
-            return None;
+            return (None, true);
         };
         // The size skips a file already known to be too large; the bounded read catches one that grew.
         let bytes = if len > MAX_PREFS_BYTES { Err(too_large()) } else { read_capped(&path) };
         let content = bytes.as_ref().ok().map(|b| hash(b));
         if !force && content.is_some() && self.content == content {
             self.readable = true;
-            return None;
+            return (None, true);
         }
         // Whether the file itself is the problem (too large, not the marks' JSON), as against a read that failed now
         // (a permission or sharing error): that one keeps the marks last read, as a file that can't be opened does.
@@ -373,19 +390,19 @@ impl PluginMarks {
         match parsed {
             Ok(marks) => {
                 (self.disk, self.content, self.readable, self.moved_aside) = (marks, content, true, false);
-                None
+                (None, true)
             }
             // A read that failed now (a permission or sharing error): the file stays where it is, and the settings last
             // read stay in force.
             Err((e, false)) => {
-                self.content = None;
-                Some(format!("plugin favorites not read: {}: {e}", path.display()))
+                (self.content, self.readable) = (None, false);
+                (Some(format!("plugin favorites not read: {}: {e}", path.display())), false)
             }
             // The file itself is unusable. The settings last read stay in force (the formats switched off, the folders
             // added): a file that can't be used now is no reason to scan what the user switched off. Nothing of it is
             // shown.
             Err((e, true)) => {
-                self.content = None;
+                (self.content, self.readable) = (None, false);
                 // Moved aside under the save lock, and only if it is still unusable then: a save
                 // that replaced it meanwhile is never moved out of the way.
                 // Never waiting for it: while another save holds the lock the file is left, and read again next time.
@@ -402,14 +419,19 @@ impl PluginMarks {
                     _ => String::new(),
                 };
                 drop(lock);
-                Some(format!("plugin favorites not read: {}: {e}{kept}", path.display()))
+                (Some(format!("plugin favorites not read: {}: {e}{kept}", path.display())), false)
             }
         }
     }
 
     /// The marks in force: the file's when it could be read, then this run's unsaved changes.
     pub fn current(&self) -> SavedMarks {
-        let mut marks = if self.readable { self.disk.clone() } else { SavedMarks::default() };
+        self.current_as(true)
+    }
+
+    /// The marks in force for a call that could (`readable`) or could not read the folder.
+    pub fn current_as(&self, readable: bool) -> SavedMarks {
+        let mut marks = if readable && self.readable { self.disk.clone() } else { SavedMarks::default() };
         for change in &self.unsaved {
             marks.apply(change);
         }
@@ -462,7 +484,12 @@ impl PluginMarks {
 
     /// Are the marks in force all in the file?
     pub fn saved(&self) -> bool {
-        self.dir.is_some() && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_empty() && self.denied_recent.is_empty()
+        self.saved_as(true)
+    }
+
+    /// [`Self::saved`], for a call that could (`readable`) or could not read the folder.
+    pub fn saved_as(&self, readable: bool) -> bool {
+        self.dir.is_some() && readable && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_empty() && self.denied_recent.is_empty()
     }
 
     /// Puts a plugin first in the recent list and saves it, holding the lock file but never waiting for it (an
@@ -481,10 +508,11 @@ impl PluginMarks {
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::try_take(&dir)?;
-            if let Some(note) = self.read(true, true) {
+            let (note, readable) = self.read(true, true);
+            if let Some(note) = note {
                 return Err(note);
             }
-            if !self.readable {
+            if !readable {
                 return Err(format!("{} is outside the folders this session may use", dir.display()));
             }
             let mut next = self.disk.clone();
@@ -526,9 +554,10 @@ impl PluginMarks {
                 return SetOutcome::Refused;
             }
             Err(Refusal::NotSaved(why)) => {
-                // Decided from the marks in force this run: the file's, if read, and this run's.
+                // Decided from the marks in force for this call: the file's, if it may read them, and this run's.
                 self.unsaved.extend(pending);
-                let now = self.current().has(mark, id);
+                let readable = self.dir.as_ref().is_some_and(|d| crate::file_access::check_read(d.join(PREFS_FILE)).is_ok());
+                let now = self.current_as(readable).has(mark, id);
                 let value = value.unwrap_or(!now);
                 if value && !may_mark {
                     return SetOutcome::Refused;
@@ -546,10 +575,11 @@ impl PluginMarks {
     fn write_through(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> Result<bool, Refusal> {
         let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
         let _lock = SaveLock::take(&dir).map_err(Refusal::NotSaved)?;
-        if let Some(note) = self.read(true, true) {
+        let (note, readable) = self.read(true, true);
+        if let Some(note) = note {
             return Err(Refusal::NotSaved(note));
         }
-        if !self.readable {
+        if !readable {
             return Err(Refusal::NotSaved(format!("{} is outside the folders this session may use", dir.display())));
         }
         let value = value.unwrap_or(!self.disk.has(mark, id));
@@ -578,10 +608,13 @@ impl PluginMarks {
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::take(&dir)?;
-            if let Some(note) = self.read(true, true) {
+            // Whether this call read the file under the lock, not whether an earlier call could: a call that may
+            // write the folder but not read it would otherwise save over a newer file from the marks it last held.
+            let (note, readable) = self.read(true, true);
+            if let Some(note) = note {
                 return Err(note);
             }
-            if !self.readable {
+            if !readable {
                 return Err(format!("{} is outside the folders this session may use", dir.display()));
             }
             let mut next = self.disk.clone();
