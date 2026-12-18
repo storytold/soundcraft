@@ -377,18 +377,17 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
         app.midi.switch_clip(cid);
     }
-    if ui.rect_contains_pointer(roll) && !ui.input(|i| i.modifiers.shift) {
-        app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
+    app.midi.horizontal_zoom = app.midi.horizontal_zoom.clamp(1.0, 16.0);
+    let visible_ticks = (len_ticks as f32 / app.midi.horizontal_zoom).max(1.0);
+    let px_per_tick = roll.width() / visible_ticks;
+    let (wheel, shift_wheel) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers.shift));
+    if ui.rect_contains_pointer(roll) {
+        let (horizontal, vertical) = midi_scroll_deltas(wheel, shift_wheel);
+        app.midi.scroll -= vertical;
+        app.midi.horizontal_scroll -= horizontal / px_per_tick;
     }
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
-    app.midi.horizontal_zoom = app.midi.horizontal_zoom.clamp(1.0, 16.0);
-    let visible_ticks = (len_ticks as f32 / app.midi.horizontal_zoom).max(1.0);
-    app.midi.horizontal_scroll = app.midi.horizontal_scroll.clamp(0.0, len_ticks as f32 - visible_ticks);
-    let px_per_tick = roll.width() / visible_ticks;
-    if ui.rect_contains_pointer(roll) {
-        app.midi.horizontal_scroll -= ui.input(|i| i.smooth_scroll_delta.x) / px_per_tick;
-    }
     app.midi.horizontal_scroll = app.midi.horizontal_scroll.clamp(0.0, len_ticks as f32 - visible_ticks);
     let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, start_tick: app.midi.horizontal_scroll, scroll, grid_ticks, rows };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
@@ -790,6 +789,12 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
 /// Closest lines the grid draws, in points.
 const MIN_GRID_PX: f32 = 4.0;
 
+/// Preserve native horizontal wheel input, map a shifted vertical wheel to horizontal motion,
+/// and keep that shifted gesture out of pitch scrolling.
+fn midi_scroll_deltas(delta: egui::Vec2, shift: bool) -> (f32, f32) {
+    if shift { (if delta.x != 0.0 { delta.x } else { delta.y }, 0.0) } else { (delta.x, delta.y) }
+}
+
 /// Ticks between grid lines: the grid when its lines are more than [`MIN_GRID_PX`] apart, else
 /// as few common multiples of the grid and a bar as keep that spacing (so every line is a snap
 /// position and falls on a bar). The lines drawn are then bounded by the roll's width, however long
@@ -1165,6 +1170,14 @@ mod tests {
         view.zoom_horizontal(4_800, true);
         assert!(view.horizontal_scroll >= 0.0);
         assert!(view.horizontal_scroll + 4_800.0 / view.horizontal_zoom <= 4_800.0);
+    }
+
+    #[test]
+    fn midi_scroll_keeps_native_horizontal_and_separates_shifted_wheel_from_pitch() {
+        assert_eq!(midi_scroll_deltas(vec2(12.0, 0.0), false), (12.0, 0.0));
+        assert_eq!(midi_scroll_deltas(vec2(0.0, 12.0), true), (12.0, 0.0));
+        assert_eq!(midi_scroll_deltas(vec2(12.0, 4.0), true), (12.0, 0.0));
+        assert_eq!(midi_scroll_deltas(vec2(0.0, 12.0), false), (0.0, 12.0));
     }
 
     #[test]
