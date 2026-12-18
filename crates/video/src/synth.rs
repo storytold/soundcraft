@@ -1,7 +1,7 @@
 //! Tiny synthetic movies, generated in code (for tests, demos and screenshots; nothing binary is
 //! committed). H.264 pictures are made of I_PCM macroblocks, so their decoded samples are known
-//! exactly; ProRes comes from the bundled encoder and Motion JPEG from craft-video's `mjpeg` encoder. All
-//! are muxed with the bundled MP4/MOV writer.
+//! exactly; ProRes comes from the bundled encoder and Motion JPEG from craft-video's `mjpeg` encoder.
+//! The bundled MP4/MOV and Matroska writers wrap the pictures.
 
 use crate::bitstream::{BitWriter, escape_rbsp};
 use crate::isobmff::{AvcConfig, Brand, FourCc, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
@@ -133,6 +133,35 @@ pub fn h264_mp4_with(n: usize, gop: usize, mb_w: usize, mb_h: usize, fps: u32, c
 /// 64x48 H.264 MP4, `n` solid frames ([`frame_color`]) at 24 fps, an IDR every `gop` frames.
 pub fn h264_mp4(n: usize, gop: usize) -> Result<Vec<u8>> {
     h264_mp4_with(n, gop, MB_W, MB_H, 24, &|i, _, _| frame_color(i))
+}
+
+/// Three distinct Matroska H.264 pictures at 25 fps, optionally with 120 ms of mono 48 kHz PCM.
+pub fn h264_mkv(picture_start_ns: i64, audio_start_ns: Option<i64>) -> Result<Vec<u8>> {
+    use craft_media::matroska::{MkvWriter, MuxOptions, TrackKind, TrackSpec};
+
+    const FRAME_NS: i64 = 40_000_000;
+    let mut video = TrackSpec::new(TrackKind::Video, "V_MPEG4/ISO/AVC");
+    video.video_size = Some(((MB_W * 16) as u32, (MB_H * 16) as u32));
+    video.codec_private = AvcConfig::new(vec![sps(MB_W, MB_H)], vec![pps()], 4).to_bytes();
+    video.default_duration_ns = Some(FRAME_NS as u64);
+    let mut tracks = vec![video];
+    if audio_start_ns.is_some() {
+        let mut audio = TrackSpec::new(TrackKind::Audio, "A_PCM/INT/LIT");
+        audio.audio = Some((48_000.0, 1, Some(16)));
+        tracks.push(audio);
+    }
+
+    let mut writer = MkvWriter::new(Cursor::new(Vec::new()), tracks, MuxOptions::default()).map_err(err)?;
+    for index in 0..3 {
+        let picture = pcm_picture(true, 0, MB_W, MB_H, &|_, _| frame_color(index));
+        let picture_time = picture_start_ns + index as i64 * FRAME_NS;
+        writer.write_frame(0, picture_time, true, &length_prefixed(&picture), None).map_err(err)?;
+    }
+    if let Some(audio_start_ns) = audio_start_ns {
+        let pcm = 1000i16.to_le_bytes().repeat(5_760);
+        writer.write_frame(1, audio_start_ns, true, &pcm, Some(3 * FRAME_NS as u64)).map_err(err)?;
+    }
+    Ok(writer.finish().map_err(err)?.into_inner())
 }
 
 /// A colour-bar test movie for demos and screenshots: `secs` seconds at 24 fps, 320x192, bars with

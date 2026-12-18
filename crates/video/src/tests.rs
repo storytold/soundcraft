@@ -48,6 +48,30 @@ fn h264_info_and_exact_frames() {
 }
 
 #[test]
+fn matroska_avc_pictures_seek_and_generate_thumbnails() {
+    let bytes = crate::synth::h264_mkv(0, Some(0)).unwrap();
+    let mut movie = Movie::open(bytes).unwrap();
+    assert!(movie.info().decodable && movie.info().has_audio);
+    assert_eq!(movie.info().frame_count, 3);
+    assert!((movie.info().duration - 0.12).abs() < 1e-9);
+    assert!((movie.info().frame_rate - 25.0).abs() < 1e-9);
+    for (time, index) in [(0.001, 0), (0.041, 1), (0.081, 2), (0.001, 0)] {
+        let frame = movie.frame_at(time).unwrap();
+        assert_eq!(frame.index, index);
+        assert_solid(&frame, expected_rgb(index), 1);
+    }
+    let thumb = movie.thumbnail_at(0.081, 24).unwrap();
+    assert_eq!((thumb.index, thumb.width, thumb.height), (2, 32, 24));
+    assert_solid(&thumb, expected_rgb(2), 1);
+    assert!(movie.frame_at(0.121).is_err());
+
+    let picture_only = Movie::open(crate::synth::h264_mkv(20_000_000, None).unwrap()).unwrap();
+    assert!(!picture_only.info().has_audio);
+    assert_eq!(picture_only.frame_index_at(0.019), None);
+    assert_eq!(picture_only.frame_index_at(0.021), Some(0));
+}
+
+#[test]
 fn h264_random_seeks_decode_from_the_keyframe() {
     let mut m = Movie::open(h264_mp4(40, 20).unwrap()).unwrap();
     m.set_cache_frames(1);
