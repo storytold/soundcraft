@@ -188,6 +188,46 @@ fn a_soloed_vcas_member_feeds_its_send_return() {
 }
 
 #[test]
+fn soloing_a_nested_folder_keeps_descendants_and_their_return_audible() {
+    let (mut s, child) = session_with_dc(0.5, 4800);
+    let other = add_dc_track(&mut s, 0.5, 4800);
+    let outer = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Outer"));
+    let inner = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Inner"));
+    let bus = s.add_bus("Verb", ChannelFormat::Stereo);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let outer_track = s.track_mut(outer).unwrap();
+    outer_track.mixer.solo = true;
+    let inner_track = s.track_mut(inner).unwrap();
+    inner_track.folder = Some(outer);
+    s.track_mut(child).unwrap().folder = Some(inner);
+    let child_track = s.track_mut(child).unwrap();
+    child_track.mixer.output = Route::None;
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(bus));
+    send.level_db = 0.0;
+    child_track.mixer.sends[0] = Some(send);
+
+    assert_eq!(shaded(&s), [false, true, false, false, false], "child, other, outer, inner, return");
+    let out = render_range(&s, Range::new(0, 4800), 512);
+    assert!(out[0][2000].abs() > 0.1, "folder descendants and their return should sound");
+
+    s.track_mut(child).unwrap().mixer.mute = true;
+    let muted = render_range(&s, Range::new(0, 4800), 512);
+    assert!(muted[0][2000].abs() < 1e-6, "manual child mute must remain effective");
+}
+
+#[test]
+fn soloing_a_folder_does_not_make_it_solo_safe() {
+    let (mut s, child) = session_with_dc(0.5, 4800);
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Folder"));
+    s.track_mut(child).unwrap().folder = Some(folder);
+    let t = s.track_mut(folder).unwrap();
+    t.mixer.solo = true;
+    assert!(!t.mixer.solo_safe);
+    assert!(!solo_mutes(&s, s.track(child).unwrap()));
+}
+
+#[test]
 fn an_inactive_track_does_not_solo_its_aux() {
     // An inactive track plays nothing, so it is no solo source for an aux, whether soloed itself or through its VCA.
     // `other` keeps the solo on.

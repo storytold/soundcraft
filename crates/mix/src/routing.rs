@@ -160,7 +160,24 @@ pub(crate) fn receives_solo(s: &Session, t: &Track) -> bool {
 
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
 fn soloed(s: &Session, t: &Track) -> bool {
-    t.mixer.solo || t.mixer.vca.is_some_and(|vid| s.tracks.iter().any(|v| v.id.0 == vid && v.kind == TrackKind::Vca && !v.inactive && v.mixer.solo))
+    t.mixer.solo
+        || t.mixer.vca.is_some_and(|vid| s.tracks.iter().any(|v| v.id.0 == vid && v.kind == TrackKind::Vca && !v.inactive && v.mixer.solo))
+        || folder_soloed(s, t)
+}
+
+/// A soloed folder keeps each descendant in the solo path, including through nested folders.
+fn folder_soloed(s: &Session, t: &Track) -> bool {
+    let mut parent = t.folder;
+    // The cap prevents malformed cyclic folder references from looping forever.
+    for _ in 0..64 {
+        let Some(id) = parent else { return false };
+        let Some(folder) = s.track(id) else { return false };
+        if folder.kind == TrackKind::Folder && !folder.inactive && folder.mixer.solo {
+            return true;
+        }
+        parent = folder.folder;
+    }
+    false
 }
 
 /// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA passes no audio, so it is no source.
