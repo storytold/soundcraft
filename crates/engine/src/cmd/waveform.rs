@@ -281,7 +281,7 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let id = clip_id(p, EDIT)?;
     let page = files::page_number(p)?;
-    if p["operation"] == "cut" && crate::file_access::current().is_some() {
+    if p["operation"] == "cut" && crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(bad(EDIT, "Cut waveform samples locally"));
     }
     if e.session().find_clip(id).is_some_and(|(_, c)| c.length <= files::PAGE as i64) && page == 0 {
