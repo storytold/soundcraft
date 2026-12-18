@@ -1391,3 +1391,19 @@ fn the_reply_reports_the_width_the_strip_processes() {
     assert_eq!(format("Synth"), ChannelFormat::Stereo.label());
     assert_eq!(format("Vox"), ChannelFormat::Mono.label());
 }
+
+/// Inserting on many tracks takes parameter text like a single insert, and refuses `params` that
+/// is not an object instead of ignoring it.
+#[test]
+fn inserting_on_many_tracks_takes_parameter_text() {
+    let mut e = many_track_session();
+    e.execute("mix.insert", &json!({"tracks": ["A", "C"], "slot": 0, "plugin": "eq_7band", "params": {"hpf_on": "On"}})).unwrap();
+    for name in ["A", "C"] {
+        let on = e.session().track_by_name(name).and_then(|t| t.mixer.inserts[0].as_ref()).and_then(|i| i.params.get("hpf_on").copied());
+        assert_eq!(on, Some(1.0), "{name}");
+    }
+    let undo_before = e.undo_history().len();
+    assert!(e.execute("mix.insert", &json!({"tracks": "all", "slot": 1, "plugin": "eq_7band", "params": {"hpf_on": "maybe"}})).is_err());
+    assert!(e.execute("mix.insert", &json!({"tracks": "all", "slot": 1, "plugin": "eq_7band", "params": [1]})).is_err());
+    assert_eq!(e.undo_history().len(), undo_before, "a refused call changes nothing");
+}
