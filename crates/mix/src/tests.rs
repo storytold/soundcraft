@@ -1447,6 +1447,77 @@ fn delay_compensation_lines_paths_on_the_main_channels_up_with_master_inserts() 
     assert_eq!(impulse_at(&physical[3]), vec![1000], "a path apart from the main mix does not wait");
 }
 
+/// Tracks carrying an impulse at frame 1000 with no output of their own, each sending at 0 dB to
+/// one of `sends`; `pre` makes the sends pre-fader.
+fn impulse_senders(s: &mut Session, n: usize, src: u64, sends: Vec<(Route, bool)>) {
+    let before: Vec<TrackId> = s.tracks.iter().map(|t| t.id).collect();
+    impulse_tracks(s, n, src, vec![Route::None; sends.len()]);
+    let added = s.tracks.iter_mut().filter(|t| !before.contains(&t.id));
+    for (t, (target, pre)) in added.zip(sends) {
+        let mut send = soundcraft_model::SendSlot::new(target);
+        send.level_db = 0.0;
+        send.pre_fader = pre;
+        t.mixer.sends[0] = Some(send);
+    }
+}
+
+/// A send to an output path waits as a track output to that path does: dry sends to a cue path,
+/// pre- and post-fader, stay in step with a latent aux returning onto it and with a track output
+/// there. With no aux latency nothing waits.
+#[test]
+fn sends_to_an_output_path_line_up_with_an_aux_returning_there() {
+    let mut s = Session::default();
+    let n = 4096;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Phones".into(), first_channel: 2, format: ChannelFormat::Mono });
+    let bus = s.add_bus("Verb Bus", ChannelFormat::Mono);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Mono, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    s.track_mut(aux).unwrap().mixer.output = Route::Hardware("Phones".into());
+    let phones = Route::Hardware("phones".into());
+    impulse_senders(&mut s, n, 907, vec![(phones.clone(), false), (phones.clone(), true), (Route::Bus(bus), false)]);
+    impulse_tracks(&mut s, n, 907, vec![phones]);
+
+    let (_, physical) = render_device(&s, n, 4);
+    assert_eq!(impulse_at(&physical[2]), vec![1000], "no aux latency: no extra delay");
+    let together = physical[2][1000];
+
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
+    let (_, physical) = render_device(&s, n, 4);
+    let at = impulse_at(&physical[2]);
+    assert_eq!(at.len(), 1, "the sends, the aux return and the track output must arrive together: {at:?}");
+    assert!(at[0] > 1000);
+    assert!((physical[2][at[0]] - together).abs() < 1e-3, "all four sum at one frame: {} vs {together}", physical[2][at[0]]);
+}
+
+/// A send to a path that shares the main mix's channels waits for the master faders' inserts as
+/// the main mix does, and a send to the main path waits for the aux returns as a track output to
+/// it does.
+#[test]
+fn sends_to_the_main_channels_line_up_with_the_main_mix() {
+    let mut s = Session::default();
+    let n = 4096;
+    s.outputs.push(soundcraft_model::OutputPath { name: "Cue".into(), first_channel: 0, format: ChannelFormat::Mono });
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(lookahead());
+    impulse_tracks(&mut s, n, 908, vec![Route::Main]);
+    impulse_senders(&mut s, n, 908, vec![(Route::Hardware("Cue".into()), false)]);
+    let (main, physical) = render_device(&s, n, 4);
+    let at = impulse_at(&main);
+    assert_eq!(at.len(), 1, "{at:?}");
+    assert!(at[0] > 1000);
+    assert_eq!(impulse_at(&physical[0]), at, "the send to the cue path lines up with the main mix");
+
+    let mut s = Session::default();
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
+    s.track_mut(aux).unwrap().mixer.inserts[0] = Some(lookahead());
+    impulse_tracks(&mut s, n, 909, vec![Route::Main]);
+    impulse_senders(&mut s, n, 909, vec![(Route::Main, false)]);
+    let (main, _) = render_device(&s, n, 2);
+    let at = impulse_at(&main);
+    assert_eq!(at.len(), 1, "the send and the track output reach the main mix together: {at:?}");
+    assert!(at[0] > 1000);
+}
+
 #[test]
 fn offline_renders_line_up_with_the_timeline_in_any_block_size() {
     let mut s = Session::default();

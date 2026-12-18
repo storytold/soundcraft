@@ -394,6 +394,7 @@ impl MixEngine {
             s.align.clear();
             s.align_pre.clear();
             s.out_extra.clear();
+            s.send_extra.iter_mut().for_each(strip::DelayLine::clear);
             for fx in s.clip_fx.values_mut() {
                 fx.reset();
             }
@@ -478,6 +479,9 @@ impl MixEngine {
             let strip = self.strips.entry(t.id).or_insert_with(Strip::new);
             if strip.buf.len() != ch || strip.buf.first().map_or(0, Vec::len) != mb {
                 strip.buf = vec![vec![0.0; mb]; ch];
+            }
+            if strip.send_extra.len() != t.mixer.sends.len() {
+                strip.send_extra.resize_with(t.mixer.sends.len(), strip::DelayLine::default);
             }
             while strip.plugins.len() > t.mixer.inserts.len() {
                 let p = strip.plugins.pop().flatten();
@@ -710,14 +714,7 @@ impl MixEngine {
                 st.align_pre.process(&mut st.pre, frames);
                 st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
             }
-            let waits = match &t.mixer.output {
-                Route::Main => true,
-                Route::Bus(b) => self.aux_fed.contains(b),
-                Route::Hardware(name) => output_index(s, name).is_some_and(|path| self.aux_fed_outputs.contains(&path)),
-                _ => false,
-            };
-            let extra = if waits { lmax_a } else { 0 } + self.master_wait(s, t);
-            st.out_extra.set(extra, ch);
+            st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
         }
         for (i, st) in work.iter_mut() {
             if let Some(t) = s.tracks.get(*i) {
@@ -748,7 +745,7 @@ impl MixEngine {
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
-            st.out_extra.set(self.master_wait(s, t), ch);
+            st.out_extra.set(self.route_wait(s, t, &t.mixer.output), ch);
             self.route_strip(s, t, &mut st, pos, frames);
             self.strips.insert(t.id, st);
         }
@@ -836,13 +833,25 @@ impl MixEngine {
         }
     }
 
-    /// Delay that lines a strip routed to a path sharing the main mix's channels up with the main
-    /// mix, which the master faders' inserts delay.
-    fn master_wait(&self, s: &Session, t: &Track) -> usize {
-        match &t.mixer.output {
-            Route::Hardware(name) if output_index(s, name).is_some_and(|path| self.main_outputs.contains(&path)) => self.master_latency,
-            _ => 0,
-        }
+    /// The extra delay that track `t`'s output or send to `route` waits, on top of the alignment of
+    /// its strip, so it lines up with what else reaches the same channels: the slowest aux return
+    /// on the main mix, on a bus an aux returns onto and on a path that shares channels with either
+    /// (an aux is aligned with the other auxes already), and the master faders' inserts on a path
+    /// that shares the main mix's channels.
+    fn route_wait(&self, s: &Session, t: &Track, route: &Route) -> usize {
+        let path = match route {
+            Route::Hardware(name) => output_index(s, name),
+            _ => None,
+        };
+        let aux_wait = !is_aux(t)
+            && match route {
+                Route::Main => true,
+                Route::Bus(b) => self.aux_fed.contains(b),
+                Route::Hardware(_) => path.is_some_and(|path| self.aux_fed_outputs.contains(&path)),
+                _ => false,
+            };
+        let master_wait = path.is_some_and(|path| self.main_outputs.contains(&path));
+        (if aux_wait { self.aux_latency } else { 0 }) + if master_wait { self.master_latency } else { 0 }
     }
 
     /// Send, meter and pan a processed strip into its output path.
@@ -856,11 +865,34 @@ impl MixEngine {
             let Some(snd) = snd else { continue };
             // Mute, a muted VCA master and solo-in-place silence what comes after the fader: a
             // pre-fader send taps the signal before them and keeps sending.
+            let tap = if snd.pre_fader { &strip.pre } else { &strip.buf };
+            let mut age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
+            // A send to the main mix or an output path waits as a track output there does, so it
+            // stays in step with the aux returns and master inserts that reach those channels. Its
+            // line is fed while the send is silent too, so it never plays out older audio. The
+            // copy goes through `outbuf`, which the track output below refills.
+            let wait = match &snd.target {
+                Route::Main | Route::Hardware(_) => self.route_wait(s, t, &snd.target),
+                _ => 0,
+            };
+            let delayed = match strip.send_extra.get_mut(i) {
+                Some(line) if wait > 0 => {
+                    line.set(wait, tap.len());
+                    fill_from(&mut strip.outbuf, tap, frames);
+                    line.process(&mut strip.outbuf, frames);
+                    age = age.delayed(line.len);
+                    true
+                }
+                Some(line) => {
+                    line.set(0, tap.len());
+                    false
+                }
+                None => false,
+            };
             if strip.muted && !snd.pre_fader {
                 continue;
             }
-            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
-            let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
+            let src = if delayed { &strip.outbuf } else { tap };
             let clock = age.clock(pos);
             // A send goes to a bus or to an output path, in that path's width.
             let Some((dst, dst_fmt, dst_age)) = destination(s, &snd.target, &mut self.main, self.main_fmt, &mut self.busses, &mut self.physical)
@@ -901,13 +933,7 @@ impl MixEngine {
         }
         let src: &[Vec<f32>] = match &t.mixer.output {
             Route::Main | Route::Bus(_) | Route::Hardware(_) if strip.out_extra.len > 0 => {
-                if strip.outbuf.len() != strip.buf.len() {
-                    strip.outbuf = vec![Vec::new(); strip.buf.len()];
-                }
-                for (d, src) in strip.outbuf.iter_mut().zip(strip.buf.iter()) {
-                    d.clear();
-                    d.extend_from_slice(src.get(..frames).unwrap_or(&[]));
-                }
+                fill_from(&mut strip.outbuf, &strip.buf, frames);
                 strip.out_extra.process(&mut strip.outbuf, frames);
                 &strip.outbuf
             }
@@ -965,6 +991,18 @@ fn destination<'a>(
             Some((&mut physical[channels], path.format, None))
         }
         _ => None,
+    }
+}
+
+/// Copy the first `frames` samples of every channel of `src` into `dst`, which takes `src`'s
+/// channel count. It allocates only to grow, so in the callback once at most.
+fn fill_from(dst: &mut Vec<Vec<f32>>, src: &[Vec<f32>], frames: usize) {
+    if dst.len() != src.len() {
+        dst.resize_with(src.len(), Vec::new);
+    }
+    for (d, c) in dst.iter_mut().zip(src) {
+        d.clear();
+        d.extend_from_slice(c.get(..frames).unwrap_or(c));
     }
 }
 

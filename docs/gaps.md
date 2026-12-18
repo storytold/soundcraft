@@ -73,7 +73,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 - **Done (2026-11-27):** Sends go to output paths as well as busses: the send
   selector lists the output paths in I/O Setup as the track output selector does, then the
   busses, and `mix.send` takes `output` (a path's name; no path is made). A send to a path plays on that path's
-  hardware channels in the path's width (a mono path's send has no panner). I/O Setup's Default
+  hardware channels in the path's width (a mono path's send has no panner). It waits for delay
+  compensation as a track output to that path does. I/O Setup's Default
   deletes unused output paths, restores default names and the main path on channels 1-2, and makes
   a path for every pair of the device's outputs.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
@@ -325,7 +326,7 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-12-18 | minor | G-01: Setup › I/O routes named output paths to hardware channels (verified on Core Audio with an RME UFX); Core Audio opens every output of an interface; output selectors list the output paths in I/O Setup; input selectors follow the device's recording width; sends go to output paths as well as busses; I/O Setup's Default restores the default output paths |
+| 2026-12-18 | minor | G-01: Setup › I/O routes named output paths to hardware channels (verified on Core Audio with an RME UFX); Core Audio opens every output of an interface; output selectors list the output paths in I/O Setup; input selectors follow the device's recording width; sends go to output paths as well as busses and wait for delay compensation as track outputs to them do; I/O Setup's Default restores the default output paths |
 | 2026-12-15 | trivial | G-01: record-enable no longer turns on input monitoring (only I does, or Options > Monitor Input on Record-Enabled Tracks), so the #42 evidence no longer cites forced monitoring; estimates unchanged |
 | 2026-12-11 | minor | G-02: `setup.midi_input_devices` switches the devices in the app (#1753); estimates unchanged |
 | 2026-12-09 | minor | G-19: add the shared craft-libs UI layer (menus, keymap, dialogs, theme tokens, generic widgets) in six phases, ≈ 70–115 h, none an alpha blocker; what is shared already is listed; Phases 0–2 (≈ 25–35 h) are inside G-19's estimate, Phases 3–5 (≈ 50–80 h) come on top. G-19 estimate unchanged |
