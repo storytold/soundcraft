@@ -358,7 +358,7 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     if vst3_on {
         scanned += if all { soundcraft_vst3_host::rescan() } else { soundcraft_vst3_host::scan_new() }.len();
     }
-    let failures = failures(&marks).len();
+    let failures = failures(&marks, &[]).len();
     Ok(json!({"scanned": scanned, "failures": failures}))
 }
 
@@ -394,11 +394,34 @@ fn rescan_one(format: Format, path: &std::path::Path) -> Value {
     }
 }
 
-fn failures(marks: &plugin_catalog::SavedMarks) -> Vec<Value> {
+/// The folders the user added that this call may not be told about: those in force for scans that the settings
+/// replies leave out for it (a call kept out of the settings folder lists only the folders it added itself).
+fn hidden_folders(e: &Engine, readable: bool) -> Vec<(Format, std::path::PathBuf)> {
+    let (policy, visible) = (e.plugin_marks.in_force(), e.plugin_marks.current_as(readable));
+    [Format::Clap, Format::Vst3]
+        .into_iter()
+        .flat_map(|f| {
+            let shown = visible.folders(f);
+            policy.folders(f).into_iter().filter(move |d| !shown.contains(d)).map(move |d| (f, d))
+        })
+        .collect()
+}
+
+/// Whether `path` of a `format` plugin file lies in one of the `hidden` folders.
+fn in_hidden_folder(hidden: &[(Format, std::path::PathBuf)], format: Format, path: &std::path::Path) -> bool {
+    hidden.iter().any(|(f, d)| *f == format && path.starts_with(d))
+}
+
+/// The files the switched-on hosts couldn't load, leaving out those in the `hidden` folders.
+fn failures(marks: &plugin_catalog::SavedMarks, hidden: &[(Format, std::path::PathBuf)]) -> Vec<Value> {
     let mut out = Vec::new();
     for (format, list) in [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())] {
         if marks.format_on(format) {
-            out.extend(list.into_iter().map(|(path, reason)| json!({"format": format.id(), "path": path.display().to_string(), "reason": reason})));
+            out.extend(
+                list.into_iter()
+                    .filter(|(path, _)| !in_hidden_folder(hidden, format, path))
+                    .map(|(path, reason)| json!({"format": format.id(), "path": path.display().to_string(), "reason": reason})),
+            );
         }
     }
     out
@@ -431,6 +454,7 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
     let (marks, readable) = &marks_for_call(e);
     let saved = e.plugin_marks.saved_as(*readable);
     let policy = e.plugin_marks.in_force();
+    let hidden_folders = hidden_folders(e, *readable);
     let entries = plugin_catalog::entries_with(scan, every, |f| policy.format_on(f));
     if scan {
         // What a scan found shows in open windows too.
@@ -467,6 +491,8 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
             } else {
                 "scanned"
             };
+            // A file in a folder the user added that this call isn't told about keeps its plugin listed, not its path.
+            let x = PluginEntry { path: x.path.filter(|p| !in_hidden_folder(&hidden_folders, x.format, std::path::Path::new(p))), ..x };
             let mut v = json!(x);
             v["status"] = json!(status);
             v["favorite"] = json!(favorite);
@@ -474,7 +500,7 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
             v
         })
         .collect();
-    Ok(json!({"plugins": plugins, "total": total, "failures": failures(marks), "saved": saved}))
+    Ok(json!({"plugins": plugins, "total": total, "failures": failures(marks, &hidden_folders), "saved": saved}))
 }
 
 /// Sets or toggles one mark and saves the marks when there is a settings folder. Marking needs a
@@ -1218,6 +1244,37 @@ mod tests {
         let listed: Vec<String> = r["folders"].as_array().unwrap().iter().filter_map(|f| f.as_str().map(str::to_string)).collect();
         assert!(!listed.iter().any(|f| f.contains("saved-folder")), "the reply leaves out saved folders it can't read: {r}");
         assert!(listed.iter().any(|f| f.contains("extra")), "and lists its own: {r}");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    #[test]
+    fn paths_in_folders_a_call_is_not_told_about_are_left_out_of_its_list() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("list-paths");
+        let agent = settings_dir("list-paths-agent");
+        let saved = agent.join("saved-folder");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, serde_json::to_string(&json!({"folders": [format!("clap:{}", saved.display())]})).unwrap()).unwrap();
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        e.execute("plugins.settings", &json!({})).unwrap();
+        let inside = saved.join("P.clap");
+        assert!(super::hidden_folders(&e, true).is_empty(), "a call that reads the settings is told every folder");
+        let hidden = super::hidden_folders(&e, false);
+        assert!(super::in_hidden_folder(&hidden, super::Format::Clap, &inside), "{hidden:?}");
+        assert!(!super::in_hidden_folder(&hidden, super::Format::Vst3, &inside), "another format's folders are not these");
+        assert!(!super::in_hidden_folder(&hidden, super::Format::Clap, &agent.join("other").join("P.clap")));
+        // Through the command: a confined call lists the folder to nobody, and its own folder's files stay shown.
+        let own = agent.join("own");
+        std::fs::create_dir_all(&own).unwrap();
+        confine(Some(&roots), || {
+            e.execute("plugins.add_folder", &json!({"format": "clap", "path": own.display().to_string()})).unwrap();
+            let hidden = super::hidden_folders(&e, false);
+            assert!(!super::in_hidden_folder(&hidden, super::Format::Clap, &own.join("P.clap")), "its own folder is not hidden from it");
+            assert!(super::in_hidden_folder(&hidden, super::Format::Clap, &inside));
+        });
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&agent);
     }
