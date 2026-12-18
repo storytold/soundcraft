@@ -534,7 +534,11 @@ fn run_inserts(t: &Track, strip: &mut Strip, blk: Block, transport: &Transport, 
         apply_params(slot, ins, t, i, pos);
         slot.plugin.set_transport(transport);
         slot.plugin.process(&mut strip.buf, frames);
-        if contain_failure(slot, &mut strip.buf, frames) {
+        let processing_failed = slot.plugin.processing_failed();
+        if processing_failed {
+            slot.failed = true;
+        }
+        if contain_failure(slot, &mut strip.buf, frames) || processing_failed {
             strip.failures.record(i);
             continue;
         }

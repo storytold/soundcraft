@@ -3869,11 +3869,16 @@ fn an_inactive_master_insert_tail_is_reset_on_the_quiet_transition() {
 struct StartFail {
     inner: Box<dyn Plugin>,
     failed: bool,
+    latency: usize,
 }
 
 impl StartFail {
     fn new() -> Self {
-        StartFail { inner: soundcraft_dsp::create("gain").unwrap(), failed: false }
+        Self::with_latency(0)
+    }
+
+    fn with_latency(latency: usize) -> Self {
+        StartFail { inner: soundcraft_dsp::create("gain").unwrap(), failed: false, latency }
     }
 }
 
@@ -3900,11 +3905,12 @@ impl Plugin for StartFail {
     fn param(&self, id: &str) -> Option<f32> {
         self.inner.param(id)
     }
-    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+    fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {
+        // A CLAP whose start_processing refuses returns before writing the output buffer.
         self.failed = true;
-        for c in io.iter_mut() {
-            c.iter_mut().take(frames).for_each(|x| *x = 0.0);
-        }
+    }
+    fn latency(&self) -> usize {
+        self.latency
     }
 }
 
@@ -3920,6 +3926,24 @@ fn an_instrument_that_cannot_start_processing_does_not_leave_its_inserts_to_emit
     assert!(peak_out(&out) <= 1e-6, "an insert emitted on the block where processing failed to start");
     eng.render(&s, 0, 512, &mut out);
     assert!(peak_out(&out) <= 1e-6, "the refused processor kept its route alive");
+}
+
+#[test]
+fn an_insert_that_cannot_start_processing_is_recorded_and_drops_its_latency() {
+    // The processor refuses before writing the buffer, so the input is finite and `contain_failure`
+    // does not fire. Its sticky refusal still retires the slot, and the bypassed insert no longer
+    // contributes its declared latency.
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.startfail"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.startfail".into(), ch: 1, plugin: Box::new(StartFail::with_latency(240)) }]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert_eq!(eng.meters[&t].plugin_failures, PluginFailures { count: 1, last: 0 });
+    assert_eq!(eng.strips[&t].latency, 0, "a refused insert still delayed the strip");
+    eng.render(&s, 512, 512, &mut out);
+    assert_eq!(eng.meters[&t].plugin_failures.count, 1, "the retired insert ran again");
 }
 
 #[test]

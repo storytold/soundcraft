@@ -215,7 +215,7 @@ fn stopping_zeroes_meters_in_place_and_removed_tracks_are_pruned() {
     let empty = soundcraft_model::Session::default();
     let gone = side.gone_tracks(&empty);
     assert_eq!(gone, vec![t]);
-    tx.send(Cmd::Session(Arc::new(empty), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(empty), Vec::new(), Vec::new())).unwrap();
     tx.send(Cmd::Forget(gone)).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
@@ -516,24 +516,26 @@ fn instances_arrive_with_the_session_and_leave_through_the_return_channel() {
     let (gtx, grx) = channel();
     let mut st = AudioState::new(rx, Arc::clone(&shared), Arc::new(soundcraft_model::Session::default()), 48_000.0, gtx);
     let plugin = soundcraft_dsp::create("gain").unwrap();
-    tx.send(Cmd::Session(Arc::clone(&s), vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin }])).unwrap();
+    tx.send(Cmd::Session(Arc::clone(&s), vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin }], Vec::new()))
+        .unwrap();
     let mut out = vec![0.0f32; 256];
     st.fill(&mut out, 2);
     assert!(grx.try_recv().is_err(), "nothing retired yet");
     // A session without the insert retires the instance to the return channel.
-    tx.send(Cmd::Session(Arc::new(soundcraft_model::Session::default()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(soundcraft_model::Session::default()), Vec::new(), Vec::new())).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(grx.try_recv().unwrap().len(), 1);
     // A sample-rate change rebuilds the engine without dropping plugins on this thread.
     tx.send(Cmd::Session(
         Arc::clone(&s),
         vec![PreparedInstance { track: t, slot: 1, id: "clap:test.fake".into(), ch: 2, plugin: soundcraft_dsp::create("gain").unwrap() }],
+        Vec::new(),
     ))
     .unwrap();
     st.fill(&mut out, 2);
     let mut s44 = (*s).clone();
     s44.sample_rate = soundcraft_time::SampleRate::new(44_100).unwrap();
-    tx.send(Cmd::Session(Arc::new(s44), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s44), Vec::new(), Vec::new())).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(grx.try_recv().unwrap().len(), 1);
 }
@@ -707,10 +709,10 @@ fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
     // An instance of this plugin is live there (as one would be before it went missing).
     side.shadow.insert((t, 0), (id.to_string(), 2, true));
     side.prepare(&s, &StateGenerations::from([((t, 0), 1)]));
-    assert_eq!(side.take_failed(), vec![(t, 0)]);
+    assert_eq!(side.take_retired(), vec![(t, 0)]);
     // Never made, nothing to unload.
     side.prepare(&s, &StateGenerations::from([((t, 0), 2)]));
-    assert!(side.take_failed().is_empty());
+    assert!(side.take_retired().is_empty());
 }
 
 #[test]
@@ -733,7 +735,7 @@ fn replaced_sessions_are_freed_on_the_ui_thread() {
         let s = Arc::new(soundcraft_model::Session::default());
         watched.push(Arc::downgrade(&s));
         side.collect_garbage();
-        tx.send(Cmd::Session(s, Vec::new())).unwrap();
+        tx.send(Cmd::Session(s, Vec::new(), Vec::new())).unwrap();
         st.fill(&mut out, 2);
         let replaced = watched.len().checked_sub(2).and_then(|i| watched.get(i));
         assert!(replaced.is_none_or(|w| w.strong_count() == 1), "freed on the audio thread");
@@ -831,6 +833,44 @@ impl Plugin for Counting {
     }
 }
 
+/// An instrument that sounds on its first two processed blocks and is silent after that.
+struct TwoBlocks {
+    inner: Box<dyn Plugin>,
+    blocks: usize,
+}
+
+impl TwoBlocks {
+    fn new() -> Self {
+        TwoBlocks { inner: soundcraft_dsp::create("signal_generator").unwrap(), blocks: 0 }
+    }
+}
+
+impl Plugin for TwoBlocks {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        if self.blocks < 2 {
+            self.inner.process(io, frames);
+        } else {
+            io.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = 0.0));
+        }
+        self.blocks += 1;
+    }
+}
+
 /// A stopped engine, no input device. Its session has an instrument track playing `instrument`
 /// and, when `generator`, an audio track whose only insert is a signal generator, which sounds
 /// whenever that track is processed. With `instance`, a working instance of the instrument comes
@@ -873,7 +913,7 @@ fn stopped_with_instrument(instrument: &str, generator: bool, instance: Option<&
             vec![PreparedInstance { track: t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: instrument.into(), ch: 2, plugin }]
         })
         .unwrap_or_default();
-    tx.send(Cmd::Session(Arc::new(s.clone()), instances)).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), instances, Vec::new())).unwrap();
     Stopped { st, tx, s, t, generator, blocks }
 }
 
@@ -915,7 +955,7 @@ fn a_stopped_hosted_instrument_is_heard_and_unrelated_sources_stay_quiet() {
     // Monitoring that track brings its generator back, as it did before (live monitoring is
     // unchanged by the instrument).
     x.s.track_mut(g).unwrap().mixer.input_monitor = true;
-    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new(), Vec::new())).unwrap();
     x.tx.send(Cmd::Input(record::InputRing::new(1, 48_000))).unwrap();
     sounds(&mut x.st, 4);
     assert!(peak(&x.st, g) > 0.01, "a monitored track's generator went quiet");
@@ -935,7 +975,7 @@ fn only_a_working_hosted_instrument_keeps_the_stopped_callback_live() {
     let mut x = stopped_with_instrument("clap:test.live", true, Some("signal_generator"));
     assert!(!idle(&mut x.st, 1), "the working instrument does not keep the mixer running");
     x.s.track_mut(x.t).unwrap().inactive = true;
-    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new(), Vec::new())).unwrap();
     assert!(idle(&mut x.st, 4), "an inactive instrument kept the mixer running");
 }
 
@@ -970,6 +1010,7 @@ fn a_hosted_instrument_that_fails_stops_keeping_the_stopped_callback_live() {
     x.tx.send(Cmd::Session(
         Arc::new(x.s.clone()),
         vec![PreparedInstance { track: x.t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.nan".into(), ch: 2, plugin }],
+        Vec::new(),
     ))
     .unwrap();
     // The first blocks run the instrument, which fails; after that nothing keeps the mixer running.
@@ -986,13 +1027,14 @@ fn audio_queued_for_a_live_instrument_is_not_heard_after_a_silent_stretch() {
     // The instrument goes: the stopped callback is silent.
     let mut gone = x.s.clone();
     gone.track_mut(x.t).unwrap().instrument = None;
-    x.tx.send(Cmd::Session(Arc::new(gone), Vec::new())).unwrap();
+    x.tx.send(Cmd::Session(Arc::new(gone), Vec::new(), Vec::new())).unwrap();
     assert!(idle(&mut x.st, 1));
     // It comes back as one that makes no sound: nothing may sound, the old queue included.
     let plugin = Box::new(Counting { inner: soundcraft_dsp::create("gain").unwrap(), blocks: Default::default() });
     x.tx.send(Cmd::Session(
         Arc::new(x.s.clone()),
         vec![PreparedInstance { track: x.t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }],
+        vec![(x.t, soundcraft_mix::INSTRUMENT_SLOT)],
     ))
     .unwrap();
     let mut out = vec![0.0f32; 2 * 64];
@@ -1011,7 +1053,7 @@ fn stopping_discards_unread_playback_frames() {
     s.pool.insert(SourceId(5), Arc::new(SourceAudio::new(craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.5f32; 48_000]] })));
     let id = s.new_clip_id();
     s.track_mut(a).unwrap().playlist_mut().unwrap().clips.push(Clip::audio(id, "x", SourceId(5), 0, 0, 48_000));
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), Vec::new())).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
     st.fill(&mut out, 2);
@@ -1111,7 +1153,7 @@ fn only_input_monitored_tracks_are_heard_and_metered_after_playback_stops() {
     assert!(shared.meters.lock().unwrap().tracks.get(&t).is_none_or(|m| m.peak[0] < 1e-6), "nor metered");
     let mut s = (*st.session).clone();
     s.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), Vec::new())).unwrap();
     ring.push(&[0.1; 4096]);
     st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 0.05), "input-monitored: the input is heard");
@@ -1174,11 +1216,11 @@ fn monitoring_turned_off_while_stopped_does_not_replay_rendered_input() {
     assert!(out.iter().any(|x| x.abs() > 0.3), "monitored: the input is heard");
     let mut off = (*st.session).clone();
     off.track_mut(t).unwrap().mixer.input_monitor = false;
-    tx.send(Cmd::Session(Arc::new(off.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(off.clone()), Vec::new(), Vec::new())).unwrap();
     st.fill(&mut out, 2);
     assert!(out.iter().all(|x| x.abs() < 1e-6), "unmonitored: silence");
     off.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(off), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(off), Vec::new(), Vec::new())).unwrap();
     ring.push(&[0.1; 4096]);
     st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 0.05), "monitored again: the input is heard");
@@ -1213,7 +1255,7 @@ fn monitoring_turned_on_while_stopped_starts_with_the_newest_input() {
     ring.push(&[0.1; 2048]);
     let mut on = (*st.session).clone();
     on.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(on), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(on), Vec::new(), Vec::new())).unwrap();
     st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 0.05), "monitored: the input is heard");
     assert!(out.iter().all(|x| x.abs() < 0.2), "only the newest input, not the 0.5 queued before it");
@@ -1254,7 +1296,7 @@ fn monitoring_turned_on_in_a_mixed_rate_session_keeps_a_whole_callback_of_input(
     ring.push(&[0.5; 4096]);
     ring.push(&[0.1; 1024]);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), Vec::new())).unwrap();
     st.fill(&mut out, 2);
     let left: Vec<f32> = out.iter().step_by(2).copied().collect();
     assert!(left.iter().all(|x| *x < 0.2), "only the newest input, not the 0.5 queued before it");
@@ -1271,7 +1313,7 @@ fn monitor_input_is_silent_until_stale_input_is_trimmed() {
     st.fill(&mut out, 2);
     ring.push(&[0.5; 4096]);
     s.track_mut(t).unwrap().mixer.input_monitor = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), Vec::new())).unwrap();
     ring.busy.store(true, Ordering::Relaxed);
     st.fill(&mut out, 2);
     assert!(out.iter().all(|x| x.abs() < 1e-6), "trimming failed: silence, not the stale input");
@@ -1295,7 +1337,7 @@ fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
     comp.params.insert("lookahead".into(), 10.0);
     s.track_mut(latent).unwrap().mixer.inserts[0] = Some(comp);
     s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
-    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), Vec::new())).unwrap();
     let mut out = vec![0.0f32; 512 * 2];
     for _ in 0..4 {
         ring.push(&[0.5; 512]);
@@ -1303,14 +1345,14 @@ fn the_armed_input_option_turned_on_again_does_not_replay_delayed_input() {
     }
     assert!(out.iter().any(|x| x.abs() > 0.3), "on: the input is heard");
     s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, false);
-    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), Vec::new())).unwrap();
     for _ in 0..4 {
         ring.push(&[0.0; 512]);
         st.fill(&mut out, 2);
         assert!(out.iter().all(|x| x.abs() < 1e-6), "off: silence");
     }
     s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, true);
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), Vec::new())).unwrap();
     for _ in 0..3 {
         ring.push(&[0.0; 512]);
         st.fill(&mut out, 2);
@@ -1407,11 +1449,11 @@ fn a_midi_keyboard_plays_and_records_through_a_record_enabled_instrument() {
     feed.set_clock(1);
     // Not record-enabled: the engine stays idle and the key press is not kept for later.
     s.track_mut(t).unwrap().mixer.record_arm = false;
-    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), Vec::new())).unwrap();
     feed.receive(0, &[0x90, 60, 100]);
     assert!(!heard(&mut st, 4));
     s.track_mut(t).unwrap().mixer.record_arm = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), Vec::new())).unwrap();
     assert!(!heard(&mut st, 4), "the earlier key press is gone");
     feed.receive(0, &[0x90, 60, 100]);
     assert!(heard(&mut st, 4), "stopped, a record-enabled instrument plays the keyboard");
@@ -1483,12 +1525,12 @@ fn keys_held_while_nothing_listens_or_the_port_closes_do_not_stay_on() {
     assert!(heard(&mut st, 4));
     // The track leaves record with the key down; its note-off comes while nothing listens.
     s.track_mut(t).unwrap().mixer.record_arm = false;
-    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s.clone()), Vec::new(), Vec::new())).unwrap();
     heard(&mut st, 2);
     feed.receive(0, &[0x80, 60, 0]);
     heard(&mut st, 2);
     s.track_mut(t).unwrap().mixer.record_arm = true;
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), Vec::new())).unwrap();
     assert!(!heard(&mut st, 60), "the note does not come back");
     // The device is unplugged with a key down: no note-off will come.
     feed.receive(0, &[0x90, 62, 100]);
@@ -2214,7 +2256,7 @@ fn a_session_at_another_sample_rate_is_rendered_at_that_rate_from_the_callback_t
     st.fill(&mut out, 2);
     // The device runs at 48 kHz. A 96 kHz session takes two session frames to a device frame.
     let s = soundcraft_model::Session::new("t", soundcraft_time::SampleRate::new(96_000).unwrap());
-    tx.send(Cmd::Session(Arc::new(s), Vec::new())).unwrap();
+    tx.send(Cmd::Session(Arc::new(s), Vec::new(), Vec::new())).unwrap();
     tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
     st.fill(&mut out, 2);
     assert_eq!(st.shared.position.load(Ordering::Relaxed), 2048, "1024 device frames");
@@ -3009,7 +3051,8 @@ fn a_new_sample_rate_read_with_the_end_of_a_pass_does_not_change_how_far_back_it
     // age and the latency in frames of the new rate.
     let mut s = soundcraft_model::Session::clone(&st.session);
     s.sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
-    let (rec, _) = a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Session(Arc::new(s), Vec::new()));
+    let (rec, _) =
+        a_key_then_a_command_and_the_end_of_the_pass_in_one_callback(&mut st, &tx, &feed, Cmd::Session(Arc::new(s), Vec::new(), Vec::new()));
     assert_eq!(rec.iter().map(|e| (e.status, e.at)).collect::<Vec<_>>(), [(0x90, 1024 - 144 - 480)]);
 }
 
@@ -3223,27 +3266,25 @@ fn a_hosted_instrument_whose_processor_is_not_ready_does_not_keep_the_callback_l
     x.tx.send(Cmd::Session(
         Arc::new(x.s.clone()),
         vec![PreparedInstance { track: x.t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }],
+        Vec::new(),
     ))
     .unwrap();
     assert!(idle(&mut x.st, 4), "an unready hosted processor kept the stopped callback running");
 }
 
 #[test]
-fn a_pending_unload_is_applied_before_stopped_instrument_eligibility() {
-    // A same-id replacement failed: the session command and the unload reach separate callbacks.
-    // Unread audio from the old instance must not keep the output awake after the unload arrives.
+fn a_failed_instrument_replacement_retires_the_old_instance_with_its_session() {
+    // A same-id replacement failed. The retirement is in the session handoff itself, so no
+    // callback can install the new snapshot and still render the old instance first.
     let mut x = stopped_with_instrument("clap:test.live", false, Some("signal_generator"));
     let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
     x.st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 1e-4), "the instrument is heard while installed");
-    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
-    let mut little = vec![0.0f32; 2 * 64];
-    x.st.fill(&mut little, 2);
     assert!(x.st.pending_len > 0, "test setup left no unread frames");
-    x.tx.send(Cmd::Unload(vec![(x.t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap();
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new(), vec![(x.t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap();
     let mut after = vec![0.0f32; 2 * 256];
     x.st.fill(&mut after, 2);
-    assert!(after.iter().all(|x| x.abs() <= 1e-6), "audio from the unloaded instance played after the unload");
+    assert!(after.iter().all(|x| x.abs() <= 1e-6), "audio from the retired instance played with the new session");
 }
 
 #[test]
@@ -3256,7 +3297,7 @@ fn entering_instruments_only_discards_unread_monitor_audio() {
     let tr = x.s.track_mut(a).unwrap();
     tr.mixer.input_monitor = true;
     tr.mixer.input = soundcraft_model::Route::Hardware("In 1".into());
-    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new(), Vec::new())).unwrap();
     let ring = record::InputRing::new(1, 48_000);
     x.tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
     ring.push(&[0.5; 4096]);
@@ -3265,17 +3306,83 @@ fn entering_instruments_only_discards_unread_monitor_audio() {
     assert!(out.iter().any(|x| x.abs() > 0.3), "the monitored input is heard");
     assert!(x.st.pending_len > 0, "test setup left no unread monitor frames");
     x.s.track_mut(a).unwrap().mixer.input_monitor = false;
-    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new(), Vec::new())).unwrap();
     let mut after = vec![0.0f32; 2 * 256];
     x.st.fill(&mut after, 2);
     assert!(after.iter().all(|x| x.abs() <= 1e-6), "monitor audio rendered before the mode change played in instruments-only mode");
 }
 
 #[test]
-fn unloading_one_stopped_instrument_discards_its_queued_audio_while_another_stays_live() {
-    // The audible instrument is unloaded while a silent hosted instrument remains. Output stays in
-    // instruments-only mode, so neither mode-transition clear runs; the unload itself invalidates
-    // frames the removed instance already rendered.
+fn leaving_instruments_only_discards_unread_instrument_audio() {
+    // A callback one frame longer than BLOCK leaves most of the instrument's second block
+    // queued. Monitoring starts: the mode changes out of instruments-only output, and those queued
+    // instrument-only frames are not played ahead of the fresh monitor mix.
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut x = stopped_with_instrument("clap:test.live", false, None);
+    x.tx.send(Cmd::Session(
+        Arc::new(x.s.clone()),
+        vec![PreparedInstance {
+            track: x.t,
+            slot: soundcraft_mix::INSTRUMENT_SLOT,
+            id: "clap:test.live".into(),
+            ch: 2,
+            plugin: Box::new(TwoBlocks::new()),
+        }],
+        Vec::new(),
+    ))
+    .unwrap();
+    let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
+    x.st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| x.abs() > 1e-4), "the two-block instrument did not sound");
+    assert!(x.st.pending_len > 0, "test setup left no unread instrument frames");
+    let a = x.s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    x.s.track_mut(a).unwrap().mixer.input_monitor = true;
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new(), Vec::new())).unwrap();
+    x.tx.send(Cmd::Input(record::InputRing::new(1, 48_000))).unwrap();
+    let mut after = vec![0.0f32; 2 * 256];
+    x.st.fill(&mut after, 2);
+    assert!(after.iter().all(|x| x.abs() <= 1e-6), "instrument-only frames rendered before monitoring started played in the monitor mix");
+}
+
+#[test]
+fn replacing_a_stopped_instrument_discards_its_queued_audio() {
+    // The replacement is a working but silent hosted instrument, so instruments-only output stays
+    // active. The frames the replaced instance already rendered are still not part of it.
+    let mut x = stopped_with_instrument("clap:test.live", false, Some("signal_generator"));
+    let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
+    x.st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| x.abs() > 1e-4), "the instrument is audible before the replacement");
+    assert!(x.st.pending_len > 0, "test setup left no unread frames");
+    let plugin = Box::new(Counting { inner: soundcraft_dsp::create("gain").unwrap(), blocks: Default::default() });
+    x.tx.send(Cmd::Session(
+        Arc::new(x.s.clone()),
+        vec![PreparedInstance { track: x.t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }],
+        vec![(x.t, soundcraft_mix::INSTRUMENT_SLOT)],
+    ))
+    .unwrap();
+    let mut after = vec![0.0f32; 2 * 256];
+    x.st.fill(&mut after, 2);
+    assert!(after.iter().all(|x| x.abs() <= 1e-6), "queued audio from the replaced instrument played");
+}
+
+#[test]
+fn an_unchanged_instrument_session_keeps_its_queued_audio() {
+    // An unrelated document edit does not invalidate the stopped output queue.
+    let mut x = stopped_with_instrument("clap:test.live", false, Some("signal_generator"));
+    let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
+    x.st.fill(&mut out, 2);
+    let pending = x.st.pending_len;
+    assert!(pending > 0, "test setup left no unread frames");
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new(), Vec::new())).unwrap();
+    x.st.fill(&mut [], 2);
+    assert_eq!(x.st.pending_len, pending, "an unchanged instrument configuration invalidated queued audio");
+}
+
+#[test]
+fn removing_one_stopped_instrument_discards_its_queued_audio_while_another_stays_live() {
+    // The audible instrument is removed by an ordinary session edit while a silent hosted
+    // instrument remains. Output stays in instruments-only mode, so the mode-transition clear
+    // does not run; the session handoff itself invalidates frames the removed instance rendered.
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
     let mut x = stopped_with_instrument("clap:test.live", false, Some("signal_generator"));
     let mut out = vec![0.0f32; 2 * 64];
@@ -3286,6 +3393,7 @@ fn unloading_one_stopped_instrument_discards_its_queued_audio_while_another_stay
     x.tx.send(Cmd::Session(
         Arc::new(x.s.clone()),
         vec![PreparedInstance { track: keeper, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.keeper".into(), ch: 2, plugin }],
+        Vec::new(),
     ))
     .unwrap();
     x.st.fill(&mut out, 2);
@@ -3294,10 +3402,12 @@ fn unloading_one_stopped_instrument_discards_its_queued_audio_while_another_stay
     x.st.fill(&mut out, 2);
     assert!(out.iter().any(|x| x.abs() > 1e-4), "the unloaded instrument is audible before the unload");
     assert!(x.st.pending_len > 0, "test setup left no unread frames");
-    x.tx.send(Cmd::Unload(vec![(x.t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap();
+    let mut gone = x.s.clone();
+    gone.track_mut(x.t).unwrap().instrument = None;
+    x.tx.send(Cmd::Session(Arc::new(gone), Vec::new(), Vec::new())).unwrap();
     let mut after = vec![0.0f32; 2 * 256];
     x.st.fill(&mut after, 2);
-    assert!(after.iter().all(|x| x.abs() <= 1e-6), "queued audio from the unloaded instrument played while another instrument stayed live");
+    assert!(after.iter().all(|x| x.abs() <= 1e-6), "queued audio from the removed instrument played while another instrument stayed live");
 }
 
 /// A stable one-pole echo for route-state tests: input stops, its output decays, and `reset`
@@ -3365,7 +3475,7 @@ fn replayed_tail_after_idle(master: bool) -> f32 {
         tr.mixer.inserts[0] = Some(Insert::new("clap:test.echo"));
         aux
     };
-    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), vec![echo_instance(echo_track)])).unwrap();
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), vec![echo_instance(echo_track)], Vec::new())).unwrap();
     let mut out = vec![0.0f32; 2 * BLOCK];
     x.st.fill(&mut out, 2);
     x.st.fill(&mut out, 2);
@@ -3375,7 +3485,7 @@ fn replayed_tail_after_idle(master: bool) -> f32 {
     // so only the explicit close can clear the echo's frozen state.
     let mut gone = x.s.clone();
     gone.track_mut(x.t).unwrap().instrument = None;
-    x.tx.send(Cmd::Session(Arc::new(gone), Vec::new())).unwrap();
+    x.tx.send(Cmd::Session(Arc::new(gone), Vec::new(), Vec::new())).unwrap();
     x.st.fill(&mut out, 2);
 
     // A silent hosted instrument reopens the same route. Old echo output must not come back with it.
@@ -3383,6 +3493,7 @@ fn replayed_tail_after_idle(master: bool) -> f32 {
     x.tx.send(Cmd::Session(
         Arc::new(x.s.clone()),
         vec![PreparedInstance { track: x.t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }],
+        Vec::new(),
     ))
     .unwrap();
     let mut after = vec![0.0f32; 2 * BLOCK];
