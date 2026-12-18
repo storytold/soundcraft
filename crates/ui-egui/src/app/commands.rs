@@ -6,6 +6,25 @@ impl SoundApp {
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
+        // Menu/shortcut and MIDI Operations use the piano-roll selection when present.
+        let quant_selection = if id == "event.quantize"
+            && params.get("clip").is_none()
+            && params.get("clips").is_none()
+            && self.ui.show_midi_editor
+            && midi_editor::target_clip(self) == self.midi.clip
+            && !self.midi.selected.is_empty()
+        {
+            self.midi.clip.and_then(|clip| {
+                let (_, c) = self.engine.session().find_clip(clip)?;
+                let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { return None };
+                let untouched: Vec<_> = sequence.notes.iter().enumerate().filter(|(i, _)| !self.midi.selected.contains(i)).map(|(_, n)| *n).collect();
+                params["clip"] = serde_json::json!(clip.0);
+                params["indices"] = serde_json::json!(self.midi.selected);
+                Some((clip, untouched))
+            })
+        } else {
+            None
+        };
         self.add_timeline_width(id, &mut params);
         if matches!(id, "session.new" | "session.open" | "session.close" | "session.revert") && bounce::refuses_session_switch(self) {
             return Err(self.ui.status.clone());
@@ -29,6 +48,24 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(v) => {
+                if let Some((clip, mut untouched)) = quant_selection
+                    && let Some((_, c)) = self.engine.session().find_clip(clip)
+                    && let soundcraft_model::ClipContent::Midi { sequence } = &c.content
+                {
+                    self.midi.selected = sequence
+                        .notes
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(i, note)| {
+                            if let Some(at) = untouched.iter().position(|n| n == note) {
+                                untouched.swap_remove(at);
+                                None
+                            } else {
+                                Some(i)
+                            }
+                        })
+                        .collect();
+                }
                 self.dialogs.session_changed(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);

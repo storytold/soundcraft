@@ -642,6 +642,20 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
     let run = op.map(|(label, id, p)| (label.to_string(), id, p)).or(picked.map(|(label, p)| (label, "event.quantize", p)));
     if let Some((label, id, mut p)) = run {
         p["clips"] = json!([cid.0]);
+        let untouched: Vec<_> = if id == "event.quantize" && app.midi.clip == Some(cid) && !app.midi.selected.is_empty() {
+            p["clip"] = json!(cid.0);
+            p["indices"] = json!(app.midi.selected);
+            clip_notes(app.engine.session(), cid)
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .filter(|(i, _)| !app.midi.selected.contains(i))
+                .map(|(_, n)| *n)
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let selected_quantize = p.get("indices").is_some();
         let before = clip_notes(app.engine.session(), cid).map(<[Note]>::to_vec);
         match app.run(id, p) {
             Ok(_) => {
@@ -651,7 +665,23 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
                 let only_velocity = before
                     .zip(clip_notes(app.engine.session(), cid))
                     .is_some_and(|(old, new)| old.len() == new.len() && old.iter().zip(new).all(|(a, b)| Note { velocity: b.velocity, ..*a } == *b));
-                if !only_velocity {
+                if selected_quantize {
+                    if let Some(notes) = clip_notes(app.engine.session(), cid) {
+                        let mut remaining = untouched;
+                        app.midi.selected = notes
+                            .iter()
+                            .enumerate()
+                            .filter_map(|(i, note)| {
+                                if let Some(at) = remaining.iter().position(|n| n == note) {
+                                    remaining.swap_remove(at);
+                                    None
+                                } else {
+                                    Some(i)
+                                }
+                            })
+                            .collect();
+                    }
+                } else if !only_velocity {
                     app.midi.selected.clear();
                 }
                 announce(app, crate::localized_format!("Done: {action}", action = label));

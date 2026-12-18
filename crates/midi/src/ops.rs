@@ -20,6 +20,10 @@ fn round_i64(x: f64) -> i64 {
 /// Options for [`quantize`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QuantizeOptions {
+    /// Quantize starts (disable for end-only quantization).
+    pub quantize_starts: bool,
+    /// Signed displacement of the grid origin in ticks.
+    pub offset_ticks: i64,
     /// Grid spacing in ticks (e.g. 240 = 1/16 note at 960 PPQ). Values <= 0 make quantize a no-op.
     pub grid_ticks: i64,
     /// How far notes move towards the grid line, 0..=1 (1 = all the way).
@@ -45,6 +49,8 @@ pub struct QuantizeOptions {
 impl Default for QuantizeOptions {
     fn default() -> Self {
         Self {
+            quantize_starts: true,
+            offset_ticks: 0,
             grid_ticks: 240,
             strength: 1.0,
             swing: 0.0,
@@ -96,25 +102,29 @@ pub fn quantize_with_seed(notes: &mut [Note], opts: &QuantizeOptions, seed: u64)
     for n in notes.iter_mut() {
         let old_start = n.start;
         let old_end = n.end();
-        let target = nearest_line(old_start, grid, swing);
+        let target = nearest_line(old_start.saturating_sub(opts.offset_ticks), grid, swing).saturating_add(opts.offset_ticks);
         let d = target.saturating_sub(old_start);
-        let dist = d.unsigned_abs() as f64;
+        let end_target = nearest_line(old_end.saturating_sub(opts.offset_ticks), grid, swing).saturating_add(opts.offset_ticks);
+        let dist = if opts.quantize_starts { d.unsigned_abs() } else { end_target.abs_diff(old_end) } as f64;
         if include < 1.0 && dist > include * half {
             continue;
         }
         if dist < exclude * half {
             continue;
         }
-        let mut new_start = old_start.saturating_add(round_i64(d as f64 * strength));
-        if random > 0.0 {
-            new_start = new_start.saturating_add(round_i64(rng.next_signed() * random * half));
+        let mut new_start = if opts.quantize_starts { old_start.saturating_add(round_i64(d as f64 * strength)) } else { old_start };
+        let jitter = if random > 0.0 { round_i64(rng.next_signed() * random * half) } else { 0 };
+        if opts.quantize_starts {
+            new_start = new_start.saturating_add(jitter);
+        }
+        if opts.quantize_starts {
+            new_start = new_start.max(0);
         }
         n.start = new_start;
         n.length = if opts.quantize_ends {
-            let end_target = nearest_line(old_end, grid, swing);
-            let new_end = old_end.saturating_add(round_i64(end_target.saturating_sub(old_end) as f64 * strength));
+            let new_end = old_end.saturating_add(round_i64(end_target.saturating_sub(old_end) as f64 * strength)).saturating_add(jitter);
             new_end.saturating_sub(new_start)
-        } else if opts.preserve_duration {
+        } else if opts.preserve_duration || !opts.quantize_starts {
             n.length
         } else {
             old_end.saturating_sub(new_start)
