@@ -706,6 +706,32 @@ impl SoundApp {
 
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
+    /// `transport.play {from}`: record from there in Record Ready, play on from there while
+    /// playing, otherwise start there (after the count-off, if one is on).
+    fn play_from(&mut self, at: Samples) {
+        if self.record_ready() {
+            self.start_recording(Some(at));
+        } else if self.is_playing() {
+            // Playing on from `at` drops the end and loop of the earlier selection.
+            if let Some(p) = &self.player {
+                soundcraft_mix::cue_streams(self.engine.session(), &[at]);
+                p.play(at, None, None);
+            }
+            if let Some(sim) = &mut self.sim {
+                *sim = (at, None, None);
+            }
+            // Playing on from elsewhere starts the transport there at once.
+            self.sim_countoff = 0;
+            self.end_countoff();
+            self.play_loop = None;
+            self.last_write_at = i64::MIN;
+            self.engine.transport.position = at;
+        } else {
+            let countoff = self.countoff_for(at, false);
+            self.start_play_counted(at, None, None, countoff);
+        }
+    }
+
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
@@ -739,29 +765,7 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::PlayFrom(at) => {
-                    if self.record_ready() {
-                        self.start_recording(Some(at));
-                    } else if self.is_playing() {
-                        // Playing on from `at` drops the end and loop of the earlier selection.
-                        if let Some(p) = &self.player {
-                            soundcraft_mix::cue_streams(self.engine.session(), &[at]);
-                            p.play(at, None, None);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            *sim = (at, None, None);
-                        }
-                        // Playing on from elsewhere starts the transport there at once.
-                        self.sim_countoff = 0;
-                        self.end_countoff();
-                        self.play_loop = None;
-                        self.last_write_at = i64::MIN;
-                        self.engine.transport.position = at;
-                    } else {
-                        let countoff = self.countoff_for(at, false);
-                        self.start_play_counted(at, None, None, countoff);
-                    }
-                }
+                TransportRequest::PlayFrom(at) => self.play_from(at),
                 TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
