@@ -60,10 +60,17 @@ impl Settings {
     }
 }
 
+/// Whether automation confined to folders is in force. The local scope of the person's own
+/// control channel only refuses network paths by their text; it is not confinement, and its
+/// requests keep using and updating the saved catalog.
+fn confined() -> bool {
+    file_access::current().is_some_and(|r| !r.is_local())
+}
+
 /// The catalog kept at `index`, or one in memory when there is no such file to keep: a host
 /// without a profile, or automation confined to folders. The flag is whether it was kept.
 fn open_catalog(index: Option<&Path>) -> Result<(Catalog, bool)> {
-    match index.filter(|_| file_access::current().is_none()) {
+    match index.filter(|_| !confined()) {
         Some(path) => {
             if let Some(parent) = path.parent() {
                 super::make_dir(parent)?;
@@ -265,7 +272,7 @@ impl Finder {
                 Ok(catalog)
             };
             self.catalog = Some(open().map_err(|err| err.to_string()));
-            self.scanned = unverified || self.index.is_none() || file_access::current().is_some();
+            self.scanned = unverified || self.index.is_none() || confined();
         }
         let catalog = self.catalog.as_ref().ok_or_else(|| error("media catalog unavailable"))?;
         let catalog = catalog.as_ref().map_err(|err| error(format!("the media catalog can't be read: {err}")))?;

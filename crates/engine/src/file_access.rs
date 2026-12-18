@@ -423,6 +423,12 @@ pub fn check_write(path: impl AsRef<Path>) -> Result<(), String> {
     current().map_or(Ok(()), |r| r.check(path.as_ref(), Access::Write))
 }
 
+/// [`check_write`] for a path `std::fs::canonicalize` returned for a path that passed it
+/// ([`AutomationRoots::check_canonical`]). Always, without roots in force.
+pub fn check_write_canonical(path: impl AsRef<Path>) -> Result<(), String> {
+    current().map_or(Ok(()), |r| r.check_canonical(path.as_ref(), Access::Write))
+}
+
 /// `path` made absolute with its links followed; for a path that doesn't exist (yet), its nearest
 /// existing folder's links followed and the rest appended.
 ///

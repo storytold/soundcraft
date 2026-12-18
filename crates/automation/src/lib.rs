@@ -223,6 +223,10 @@ pub struct Remote {
     /// The file that holds that token, when the person named one (`--token-file`).
     #[cfg(not(target_arch = "wasm32"))]
     control_token_file: Option<std::path::PathBuf>,
+    /// When the app last answered on the open connection: a `--control` connection idle for long
+    /// enough is dropped, as the app closes it without telling us.
+    #[cfg(not(target_arch = "wasm32"))]
+    last_reply: Option<std::time::Instant>,
 }
 
 /// The app answers within 90 s (it replies `timeout` itself after that), so a longer silence
@@ -243,6 +247,8 @@ impl Remote {
             control_port: None,
             #[cfg(not(target_arch = "wasm32"))]
             control_token_file: None,
+            #[cfg(not(target_arch = "wasm32"))]
+            last_reply: None,
         }
     }
 
@@ -268,6 +274,7 @@ impl Remote {
             max_request: Some(craft_automation::security::MAX_REQUEST_BYTES),
             control_port: None,
             control_token_file: None,
+            last_reply: None,
         };
         r.connection()?;
         Ok(r)
@@ -276,24 +283,35 @@ impl Remote {
     /// The open connection, connecting (and signing in, on a channel with a token) first when
     /// there is none.
     fn connection(&mut self) -> Result<&mut Connection, RemoteError> {
+        // The app closes a `--control` connection that has been idle for `IDLE_CLOSE`, without a
+        // reply, and a write to it still succeeds: so it is not used after half that, and the
+        // call goes out on a new connection, never lost with the old one.
+        #[cfg(not(target_arch = "wasm32"))]
+        if self.control_port.is_some() && self.last_reply.is_some_and(|at| at.elapsed() >= control_token::IDLE_CLOSE / 2) {
+            self.conn = None;
+        }
         if self.conn.is_none() {
             // The token files are read before connecting, so reading them doesn't use up the
             // app's sign-in deadline; a missing one is reported after the connection, so an app
             // that isn't running still says so first.
             #[cfg(not(target_arch = "wasm32"))]
             let tokens = match (&self.token, self.control_port) {
-                (Some(token), _) => Ok(vec![token.clone()]),
+                (Some(token), _) => Ok(control_token::Candidates { tokens: vec![token.clone()], unread: vec![] }),
                 (None, Some(port)) => control_token::candidates(self.control_token_file.as_deref(), profile::config_dir().as_deref(), port),
-                (None, None) => Ok(vec![]),
+                (None, None) => Ok(control_token::Candidates { tokens: vec![], unread: vec![] }),
             };
             #[cfg_attr(target_arch = "wasm32", allow(unused_mut))]
             let mut conn = connect(&self.addr, self.read_timeout)?;
             #[cfg(not(target_arch = "wasm32"))]
             {
-                let tokens = tokens.map_err(RemoteError::SignIn)?;
-                if !tokens.is_empty() {
-                    let hint = if self.control_port.is_some() { control_token::WHERE_THE_TOKEN_IS } else { "" };
-                    conn = sign_in_with_any(conn, &self.addr, self.read_timeout, &tokens, hint)?;
+                let found = tokens.map_err(RemoteError::SignIn)?;
+                if !found.tokens.is_empty() {
+                    let mut hint = if self.control_port.is_some() { control_token::WHERE_THE_TOKEN_IS.to_owned() } else { String::new() };
+                    if !found.unread.is_empty() {
+                        // A token file that couldn't be read may have been the current one.
+                        hint = format!("{hint}. Token files that could not be read: {}", found.unread.join("; "));
+                    }
+                    conn = sign_in_with_any(conn, &self.addr, self.read_timeout, &found.tokens, &hint)?;
                 }
             }
             self.conn = Some(conn);
@@ -314,6 +332,10 @@ impl Remote {
         writeln!(w, "{line}").map_err(|e| (e.into(), false))?;
         let mut buf = String::new();
         r.read_line(&mut buf).map_err(|e| (e.into(), true))?;
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            self.last_reply = Some(std::time::Instant::now());
+        }
         if buf.is_empty() {
             return Err((RemoteError::Closed, true));
         }

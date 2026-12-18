@@ -50,7 +50,7 @@ Errors: `{"id": 1, "ok": false, "error": "bad parameters for `mix.volume`: no tr
 
 Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only
 your user account can read: `control-<port>.token` in the settings folder (see
-`SOUNDCRAFT_CONFIG_DIR` below), or `soundcraft-control-<port>.token` in the temp folder when the
+`SOUNDCRAFT_CONFIG_DIR` above), or `soundcraft-control-<port>.token` in the temp folder when the
 run has no settings folder. The app prints the file's path as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`;
 the token itself is never printed or logged. If the token can't be made, no control server starts.
 The file is removed when the app quits; one a crash left behind is replaced by the next run on that
@@ -67,7 +67,8 @@ or use the challenge handshake, which never sends the token and lets the client 
 app holds it before revealing anything: `auth.challenge {clientNonce}` is answered with
 `{serverNonce, serverProof}`, then `auth {proof}` signs in (the same handshake as the agents
 channel; `soundcraft-cli app` and `mcp --connect` use it, reading the token file themselves).
-Anything else before signing in is answered `authentication required` and the connection closes.
+Anything else before signing in is answered `authentication required` and the connection closes,
+except a line over 1 MiB, which is answered with a line-length error and the same close.
 A connection has 10 seconds to sign in, with lines of at most 1 MiB until it has; after that, a
 connection that sends nothing for 10 minutes is closed, without a reply line.
 

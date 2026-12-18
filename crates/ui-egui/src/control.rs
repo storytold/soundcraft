@@ -74,7 +74,7 @@ fn unrestricted_folders() -> Value {
         "read_folder": null,
         "write_folder": null,
         "unrestricted": true,
-        "note": "This channel was opened with --control: its file commands open and save wherever the user can.",
+        "note": "This channel was opened with --control: its file commands open and save anywhere the user can, except that on Windows a network or device path is refused from its text.",
     })
 }
 

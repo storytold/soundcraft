@@ -191,8 +191,11 @@ fn external(engine: &Engine, plan_value: &Value, params: &Value) -> Result<(Impo
     plan.sources.retain(|s| used.contains(&s.key));
     // Each WAV must be a file in the media folder; preview hands back the folder's real path, which
     // on a mapped drive names the share.
-    for src in plan.sources.iter_mut().filter(|m| m.file_reference.is_none()) {
-        src.path = crate::io::media_file_path(&src.path, media_dir)?;
+    if plan.sources.iter().any(|m| m.file_reference.is_none()) {
+        let folder = crate::io::MediaFolder::new(media_dir)?;
+        for src in plan.sources.iter_mut().filter(|m| m.file_reference.is_none()) {
+            src.path = crate::io::media_file_path(&src.path, &folder)?;
+        }
     }
     #[cfg(any(unix, windows))]
     for media in plan.sources.iter_mut().filter(|m| m.file_reference.is_some()) {

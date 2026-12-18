@@ -762,8 +762,9 @@ fn a_plan_previewed_on_a_mapped_drive_imports() {
     }
 }
 
-/// An AAF on a mapped drive opens at its real path, `\\?\UNC\…`, so its relative WAV locators
-/// are joined onto that share. They are found in the media folder.
+/// An AAF on a mapped drive opens at the path given (made absolute), not at its `\\?\UNC\…` real
+/// path, so its relative WAV locators are joined onto the folder as given, whose real path is the
+/// media folder's `\\?\UNC\…`. They are found in the media folder and not reported as relinked.
 #[cfg(windows)]
 #[test]
 fn relative_locators_of_an_aaf_on_a_mapped_drive_are_found() {

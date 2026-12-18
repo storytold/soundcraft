@@ -44,7 +44,7 @@ const AUTH_DEADLINE: Duration = security::AUTH_DEADLINE;
 const MAX_AUTH_LINE: usize = security::MAX_REQUEST_BYTES;
 /// A signed-in connection that sends nothing for this long is closed, giving back its slot. Long,
 /// because `mcp --connect` keeps its connection between an agent's tool calls.
-const IDLE_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const IDLE_TIMEOUT: Duration = soundcraft_automation::control_token::IDLE_CLOSE;
 
 /// How long a connection may take to sign in, and stay idle after.
 #[derive(Clone, Copy)]
@@ -92,12 +92,18 @@ pub fn start(port: u16, ctx: egui::Context, settings: Option<&Path>) -> Receiver
         *file = Some(token_file.clone());
     }
     log::info!("control server listening on 127.0.0.1:{actual}; token in {}", token_file.display());
-    println!("SOUNDCRAFT_CONTROL_PORT={actual}");
-    println!("SOUNDCRAFT_CONTROL_TOKEN_FILE={}", token_file.display());
     let token: Arc<str> = token.into();
     let spawned = std::thread::Builder::new().name("soundcraft-control".into()).spawn(move || accept_loop(listener, tx, ctx, token, LIMITS));
-    if let Err(e) = spawned {
-        log::error!("control thread failed: {e}");
+    // Only a server that is running is announced; the listener went with the thread that failed.
+    match spawned {
+        Ok(_) => {
+            println!("SOUNDCRAFT_CONTROL_PORT={actual}");
+            println!("SOUNDCRAFT_CONTROL_TOKEN_FILE={}", token_file.display());
+        }
+        Err(e) => {
+            log::error!("control thread failed: {e}");
+            remove_token();
+        }
     }
     rx
 }
@@ -427,10 +433,8 @@ mod tests {
         let addr = serve_echo_with(Limits { idle: Duration::from_millis(200), ..LIMITS });
         let c = signed_in(addr);
         std::thread::sleep(Duration::from_millis(500));
-        let mut r = BufReader::new(c);
-        let mut line = String::new();
-        let got = r.read_line(&mut line);
-        assert!(line.is_empty() && !got.as_ref().is_err_and(|e| e.kind() == std::io::ErrorKind::TimedOut), "{got:?}: {line}");
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        assert!(closed(&mut BufReader::new(c)), "the idle connection stays open, or was answered");
     }
 
     #[test]

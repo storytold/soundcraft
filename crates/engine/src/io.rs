@@ -1100,13 +1100,19 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     // Follow existing symlinks, and refuse dangling links even without automation roots.
     let named = Path::new(path);
-    let path = match std::fs::symlink_metadata(named) {
-        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?,
-        Ok(_) => named.to_path_buf(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => named.to_path_buf(),
+    let (path, followed) = match std::fs::symlink_metadata(named) {
+        Ok(m) if m.file_type().is_symlink() => (std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?, true),
+        Ok(_) => (named.to_path_buf(), false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (named.to_path_buf(), false),
         Err(err) => return Err(EngineError::Io(format!("{path}: {err}"))),
     };
-    crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+    // A followed link's real path: on a mapped drive that names the share, which the local scope
+    // allows from here.
+    if followed {
+        crate::file_access::check_write_canonical(&path).map_err(EngineError::Io)?;
+    } else {
+        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+    }
     let metadata = match std::fs::metadata(&path) {
         Ok(m) if m.is_file() => Some(m),
         Ok(_) => return Err(EngineError::Io(format!("{}: not a regular file", path.display()))),
@@ -1271,21 +1277,36 @@ pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The media folder of an AAF import, checked and resolved once for all the plan's sources: on a
+/// network folder each lookup is a round trip.
+pub(crate) struct MediaFolder {
+    text: String,
+    given: PathBuf,
+    real: PathBuf,
+}
+
+impl MediaFolder {
+    pub(crate) fn new(media_dir: &str) -> Result<Self> {
+        crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
+        let given = std::path::absolute(media_dir).map_err(|e| EngineError::Io(format!("media folder {media_dir}: {e}")))?;
+        let real = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {media_dir}: {e}")))?;
+        Ok(Self { text: media_dir.to_owned(), given, real })
+    }
+}
+
 /// `path`, a file in `media_dir` as a caller's plan names it, rebuilt from the folder as given
 /// (made absolute) and the file's name. The plan may name the folder another way: as its real path
 /// (which preview hands back, and which on a mapped drive names the share the local scope refuses
 /// as text), in another case, or through a link. A folder that names another computer or a device
 /// is refused from its text; any other is looked up and must be the media folder itself.
 /// [`check_in_media_dir`] still checks the rebuilt path's real folder.
-pub(crate) fn media_file_path(path: &str, media_dir: &str) -> Result<String> {
-    crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
-    let outside = || EngineError::Io(format!("{path} is outside the media folder {media_dir}"));
-    let given = std::path::absolute(media_dir).map_err(|e| EngineError::Io(format!("media folder {media_dir}: {e}")))?;
-    let real = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {media_dir}: {e}")))?;
+pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<String> {
+    let MediaFolder { text, given, real } = media_dir;
+    let outside = || EngineError::Io(format!("{path} is outside the media folder {text}"));
     let (Some(folder), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name()) else { return Err(outside()) };
     if folder != given && folder != real {
         crate::file_access::refuse_network_and_device(folder).map_err(|_| outside())?;
-        if std::fs::canonicalize(folder).ok().as_ref() != Some(&real) {
+        if std::fs::canonicalize(folder).ok().as_ref() != Some(real) {
             return Err(outside());
         }
     }
