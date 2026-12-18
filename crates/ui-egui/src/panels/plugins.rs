@@ -496,7 +496,20 @@ fn refused(ui: &Ui, name: &str) -> Entry {
 }
 
 /// Folder for a plugin's user presets.
-fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
+/// The settings of a built-in plugin's preset that recall applies: the ones the plugin still has, with a number for a
+/// value. Old presets can carry others; the rest still apply without them.
+pub(crate) fn recallable(
+    info: &soundcraft_dsp::PluginInfo,
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    params
+        .iter()
+        .filter(|(k, val)| info.params.iter().any(|pi| pi.id == k.as_str()) && val.as_f64().is_some_and(f64::is_finite))
+        .map(|(k, val)| (k.clone(), val.clone()))
+        .collect()
+}
+
+pub(crate) fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
     app.preset_dir.as_ref().map(|d| d.join(crate::preset_folder_name(plugin)))
 }
 
@@ -504,13 +517,53 @@ fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
 /// plugin's folder must be a real directory and the preset file a real file (or absent). The body is
 /// staged in the same folder and renamed over the name, which replaces a link there instead of
 /// writing through it.
-fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> std::io::Result<()> {
+/// Checks a preset folder before presets in it are listed, read, written, renamed or deleted: a real folder (not a
+/// link to somewhere else) that the automation roots in force let this caller read, or with `write` change.
+pub(crate) fn preset_folder_ok(dir: &std::path::Path, write: bool) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::other("the preset folder is not a directory"));
+    }
+    let allowed = if write { soundcraft_engine::file_access::check_write(dir) } else { soundcraft_engine::file_access::check_read(dir) };
+    allowed.map_err(std::io::Error::other)
+}
+
+/// An existing preset's file, checked as [`preset_folder_ok`] does and to be a regular file, not a link.
+/// The presets in a plugin's folder: its regular `.json` files (not a folder or link of that name, which no pick
+/// could load), by name, unsorted. None from a folder [`preset_folder_ok`] refuses.
+pub(crate) fn preset_names(dir: &std::path::Path) -> Vec<String> {
+    if preset_folder_ok(dir, false).is_err() {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| p.file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string))
+        .filter(|n| !n.starts_with('.'))
+        .collect()
+}
+
+pub(crate) fn preset_file(dir: &std::path::Path, name: &str, write: bool) -> std::io::Result<std::path::PathBuf> {
+    preset_folder_ok(dir, write)?;
+    let file = dir.join(format!("{name}.json"));
+    if !std::fs::symlink_metadata(&file)?.file_type().is_file() {
+        return Err(std::io::Error::other("the preset is not a regular file"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Err(std::io::Error::other("the preset folder is not a directory")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            soundcraft_engine::file_access::check_write(dir).map_err(std::io::Error::other)?;
+            std::fs::create_dir_all(dir)?;
+        }
         Err(error) => return Err(error),
     }
+    preset_folder_ok(dir, true)?;
     let target = dir.join(format!("{name}.json"));
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err(std::io::Error::other("the preset is not a regular file"));
@@ -544,24 +597,17 @@ fn preset_menu(
         ui.label(crate::localization::text("User presets need the desktop app."));
         return;
     };
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().filter_map(|e| e.path().file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string)).collect())
-        .unwrap_or_default();
+    // Listed only from a real folder the automation roots in force allow.
+    let mut names = preset_names(&dir);
     names.sort();
     for n in &names {
         if ui.button(n).clicked() {
-            if let Ok(text) = std::fs::read_to_string(dir.join(format!("{n}.json")))
+            if let Ok(file) = preset_file(&dir, n, false)
+                && let Ok(text) = std::fs::read_to_string(file)
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
             {
                 // Old presets may carry parameters the plugin no longer exposes; drop them so recall succeeds.
-                let params: serde_json::Map<String, serde_json::Value> = v
-                    .get("params")
-                    .and_then(serde_json::Value::as_object)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(k, val)| info.params.iter().any(|pi| pi.id == k.as_str()) && val.as_f64().is_some_and(f64::is_finite))
-                    .map(|(k, val)| (k.clone(), val.clone()))
-                    .collect();
+                let params = v.get("params").and_then(serde_json::Value::as_object).map(|p| recallable(info, p)).unwrap_or_default();
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": n}));
             }
             ui.close();

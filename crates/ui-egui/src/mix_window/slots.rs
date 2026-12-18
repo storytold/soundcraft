@@ -1,5 +1,5 @@
 use super::modifiers::{self, BypassClick, BypassDrag, OPEN_EXTRA_WINDOW};
-use super::plugin_menu::{instrument_menu, many_tracks_hint, plugin_info, plugin_menu, plugin_menu_with_search};
+use super::plugin_menu::{instrument_menu, plugin_info, plugin_menu, plugin_menu_with_search, quick_menu_many_tracks_hint};
 use super::{Align2, Color32, Rect, Sense, SoundApp, Stroke, StrokeKind, Tokens, Track, Ui, bold, groove, json, pos2, raised_key, shade, vec2};
 use egui::Pos2;
 use soundcraft_model::{INSERT_SLOTS, TrackId};
@@ -181,38 +181,38 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
                     run_bypass_click(app, ui.ctx(), id, slot, g.click);
                 }
                 _ if used => crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id),
-                _ => {}
+                // An empty slot opens the plugin browser for it.
+                _ => crate::plugin_slot::SlotPanel::open_for(app, id, slot),
             }
         }
         Some(true) if mouse_gesture_owns_press(ui.ctx()) => bypass_owns_click = true,
         // A non-bypass press follows the standard plugin window click behavior.
         Some(true) if used => crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id),
-        _ => {}
+        Some(true) => crate::plugin_slot::SlotPanel::open_for(app, id, slot),
+        None => {}
     }
     // Built only when asked for: the description while an accessibility client listens, the tooltip
     // on hover. Every strip draws ten of these slots each pass.
     let mac = ui.ctx().os().is_mac();
-    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(many_tracks_hint(mac)));
+    let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_description(quick_menu_many_tracks_hint(mac)));
     let menu_resp = resp.clone().on_hover_ui(|ui| {
-        let many = many_tracks_hint(mac);
+        let many = quick_menu_many_tracks_hint(mac);
         let tip = match &ins {
-            None => crate::localized_format!("Click to choose a plugin. {many}", many = many),
+            None => crate::localized_format!("Click to choose a plugin. Right-click for the quick menu. {many}", many = many),
             Some(_) => slot_tip(name, mac, &many),
         };
         ui.label(tip);
     });
-    // A used slot's menu is a right-click away; Shift+F10 on the focused slot opens it from the keyboard,
-    // under the slot, as the platforms' context-menu shortcut does.
+    // A slot's menu is a right-click away (a click on an empty slot opens the plugin browser); Shift+F10 on the
+    // focused slot opens it from the keyboard, under the slot, as the platforms' context-menu shortcut does.
     let popup_id = egui::Popup::default_response_id(&menu_resp);
     let keyed = popup_id.with("keyboard");
-    let by_keyboard = ins.is_some() && resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    let by_keyboard = resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
     if by_keyboard || resp.secondary_clicked() || dot_secondary {
         ui.data_mut(|d| d.insert_temp(keyed, by_keyboard));
     }
     let keyboard_menu = by_keyboard || (egui::Popup::is_id_open(ui.ctx(), popup_id) && ui.data(|d| d.get_temp(keyed).unwrap_or(false)));
-    let mut popup = if ins.is_none() {
-        egui::Popup::menu(&menu_resp)
-    } else if keyboard_menu {
+    let mut popup = if keyboard_menu {
         egui::Popup::menu(&menu_resp).open_memory(by_keyboard.then_some(egui::SetOpenCommand::Bool(true)))
     } else {
         let popup = egui::Popup::context_menu(&menu_resp);

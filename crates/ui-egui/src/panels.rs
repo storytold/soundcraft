@@ -13,6 +13,7 @@ mod history;
 mod memory;
 mod plugin_view;
 mod plugins;
+pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, save_preset};
 mod tracks;
 mod transport;
 

@@ -20,6 +20,12 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         }
         return;
     }
+    // The full browser, aimed at this slot: what is picked there goes here.
+    if ui.button(crate::localization::text("Plugin Browser…")).clicked() {
+        app.plugin_browser.open_for(crate::plugin_browser::Target::Insert(id, slot));
+        app.ui.show_plugin_browser = true;
+        ui.close();
+    }
     if occupied {
         if ui.button(crate::localization::text("Bypass")).clicked() {
             run_pick(app, ui, "mix.insert_bypass", json!({"track": id.0, "slot": slot}));
@@ -186,6 +192,15 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
 pub(super) fn many_tracks_hint(mac: bool) -> String {
     crate::localized_format!(
         "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+        selected = SELECTED_TRACKS.label(mac),
+        all = ALL_TRACKS.label(mac)
+    )
+}
+
+/// The same hint for a slot, which a click doesn't honour: only the quick menu it opens with a right-click does.
+pub(super) fn quick_menu_many_tracks_hint(mac: bool) -> String {
+    crate::localized_format!(
+        "In the quick menu, hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
         selected = SELECTED_TRACKS.label(mac),
         all = ALL_TRACKS.label(mac)
     )

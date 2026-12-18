@@ -114,8 +114,15 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     click(&mut h, remove);
     assert_eq!(insert(&h, 1), None);
 
-    let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    // A click on an empty slot opens the slot panel for it; the quick menu is on right-click.
     click(&mut h, slot(2));
+    assert!(h.state().ui.show_plugin_slot);
+    assert_eq!(h.state().plugin_slot.slot, Some((kick, 2)));
+    h.state_mut().ui.show_plugin_slot = false;
+    step(&mut h);
+
+    let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
+    press(&mut h, slot(2), PointerButton::Secondary, Modifiers::NONE);
     let category = h.get_by_label(&format!("{:?}", plugin.category)).rect().center();
     h.state_mut().synthetic.push(Event::PointerMoved(category));
     for _ in 0..10 {
@@ -126,7 +133,7 @@ fn edit_window_insert_slots_open_change_and_add_plugins() {
     assert_eq!(insert(&h, 2).as_deref(), Some(plugin.id));
 }
 
-/// Short tracks draw insert slots as squares that still open, bypass and open the add-plugin menu.
+/// Short tracks draw insert slots as squares that still open, bypass, open the slot panel and the quick menu.
 #[test]
 fn short_tracks_show_insert_slots_as_squares() {
     let (mut h, kick, row) = harness("Kick", "small", "view.edit_inserts_ae");
@@ -139,6 +146,10 @@ fn short_tracks_show_insert_slots_as_squares() {
     assert!(bypassed(&h, 0));
 
     click(&mut h, square(4));
+    assert_eq!(h.state().plugin_slot.slot, Some((kick, 4)), "a click opens the slot panel for the square");
+    h.state_mut().ui.show_plugin_slot = false;
+    step(&mut h);
+    press(&mut h, square(4), PointerButton::Secondary, Modifiers::NONE);
     let plugin = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     assert!(h.query_by_label(&format!("{:?}", plugin.category)).is_some());
 }
