@@ -105,8 +105,9 @@ pub fn entries(scan: bool) -> Vec<PluginEntry> {
     entries_with(scan, |_| true)
 }
 
-/// [`entries`], scanning only the formats `on` lets scan (a format switched off is never scanned; what an earlier
-/// scan found is still listed, for the caller to leave out).
+/// [`entries`], scanning only the formats `on` lets scan (a CLAP or VST3 format switched off is never scanned, and
+/// what an earlier scan found is still listed, for the caller to leave out). Audio Units are always listed: listing
+/// them reads the system's list and loads no plugin.
 pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry> {
     let scan_clap = scan && on(Format::Clap);
     let scan_vst3 = scan && on(Format::Vst3);
@@ -315,7 +316,8 @@ impl PluginMarks {
     /// since they were last read (always, with `force`). A missing file has no marks. A file that
     /// can't be used (too large, not JSON) is moved aside as `plugins.json.unreadable` (or the next
     /// free name), unread when too large, so the next save doesn't lose what the user had; the
-    /// reason comes back to tell them.
+    /// reason comes back to tell them. While another save holds the lock it is left in place, for a later read. A
+    /// file that can't be read keeps the settings last read in force ([`Self::in_force`]).
     pub fn refresh(&mut self, force: bool) -> Option<String> {
         // Counted when what this engine shows changed, whatever the cause: another window's save, a file that went
         // away, or a file the caller can (or no longer can) read.
@@ -334,7 +336,8 @@ impl PluginMarks {
         let path = dir.join(PREFS_FILE);
         let stamp = match crate::io::file_stamp(&path) {
             Ok(s) => s,
-            // Outside the automation roots (or not a plain file): not read, nothing shown.
+            // Outside the automation roots: not read, nothing shown. Any other path that can't be checked (one that
+            // isn't a plain file) is reported.
             Err(_) if crate::file_access::check_read(&path).is_err() => return None,
             Err(e) => return Some(format!("plugin favorites not read: {e}")),
         };
@@ -355,7 +358,9 @@ impl PluginMarks {
                 None
             }
             Err(e) => {
-                (self.disk, self.content) = (SavedMarks::default(), None);
+                // The settings last read stay in force (the formats switched off, the folders added): a file that
+                // can't be read now is no reason to scan what the user switched off. Nothing of it is shown.
+                self.content = None;
                 // Moved aside under the save lock, and only if it is still unusable then: a save
                 // that replaced it meanwhile is never moved out of the way.
                 let lock = if held { None } else { SaveLock::take(&dir).ok() };
@@ -417,7 +422,8 @@ impl PluginMarks {
 
     /// Puts a plugin first in the recent list and saves it, holding the lock file but never waiting for it (an
     /// insert doesn't wait on another window's save); when the file can't be written now the insert still holds for
-    /// this run, is saved with the next one, and the reason comes back.
+    /// this run, is saved with the next save, and the reason comes back. An insert by a call that may not write the
+    /// file is listed for the run but never saved on its behalf.
     pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
         self.changes += 1;
         // A call that may not write the file: its insert is never saved later on its behalf.
@@ -459,8 +465,9 @@ impl PluginMarks {
     }
 
     /// Sets one mark (`None` toggles it), then, holding the lock file, writes the file as it is
-    /// now plus this change, beside its final name and moved over it. A toggle is decided from
-    /// the file as read under the lock, so two toggles at once cancel out. Without `may_mark` the
+    /// now plus this change, beside its final name and moved over it. A toggle of a mark this run
+    /// couldn't save flips that mark; any other toggle is decided from the file as read under the
+    /// lock, so two toggles at once cancel out. Without `may_mark` the
     /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
     /// written the change still holds for this run, and the reason comes back.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
