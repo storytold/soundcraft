@@ -100,11 +100,12 @@ pub struct NoteDrag {
     pub index: usize,
     /// The end being trimmed, or `None` when the drag moves the notes.
     pub trim: Option<NoteEnd>,
-    pub start: egui::Pos2,
     /// Note edge or start under the pointer when the gesture began.
     pub anchor_tick: i64,
     /// Pointer offset from the anchor in timeline ticks, preserved as the view scrolls or zooms.
     pub pointer_tick_offset: f32,
+    /// Pitch under the pointer when the gesture began, used to track vertical view changes.
+    pub pointer_pitch: i32,
     pub dx_ticks: i64,
     pub dy_semi: i64,
 }
@@ -123,6 +124,7 @@ struct PendingNoteTarget {
     trim: Option<NoteEnd>,
     anchor_tick: i64,
     pointer_tick_offset: f32,
+    pointer_pitch: i32,
 }
 
 enum NoteDragStart {
@@ -844,6 +846,10 @@ fn drag_delta(current_pointer_tick: f32, pointer_tick_offset: f32, anchor_tick: 
     snap_delta(current_pointer_tick - pointer_tick_offset - anchor_tick as f32, grid_ticks)
 }
 
+fn drag_pitch_delta(current_pointer_pitch: i32, pointer_pitch_at_start: i32) -> i64 {
+    i64::from(current_pointer_pitch - pointer_pitch_at_start)
+}
+
 fn pointer_pos_in_layer(ctx: &egui::Context, layer: egui::LayerId, global_pos: egui::Pos2) -> egui::Pos2 {
     ctx.layer_transform_from_global(layer).map_or(global_pos, |from_global| from_global * global_pos)
 }
@@ -865,6 +871,22 @@ fn drag_pointer_pos(ui: &Ui, response: &egui::Response) -> Option<egui::Pos2> {
     response.interact_pointer_pos()
 }
 
+fn primary_press_after_release(events: &[egui::Event]) -> (bool, Option<egui::Pos2>) {
+    let mut released = false;
+    let mut press_after_release = None;
+    for event in events {
+        match event {
+            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => press_after_release = Some(*pos),
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
+                released = true;
+                press_after_release = None;
+            }
+            _ => {}
+        }
+    }
+    (released, press_after_release)
+}
+
 fn note_press_at(g: &Roll<'_>, clip: ClipId, pos: egui::Pos2) -> PendingNotePress {
     let target = g.hit(pos).and_then(|(index, trim)| {
         let note = *g.sequence.notes.get(index)?;
@@ -873,22 +895,35 @@ fn note_press_at(g: &Roll<'_>, clip: ClipId, pos: egui::Pos2) -> PendingNotePres
             Some(NoteEnd::End) => note.start.saturating_add(note.length),
             None => note.start,
         };
-        Some(PendingNoteTarget { index, note, trim, anchor_tick, pointer_tick_offset: g.tick_at(pos.x) - anchor_tick as f32 })
+        Some(PendingNoteTarget {
+            index,
+            note,
+            trim,
+            anchor_tick,
+            pointer_tick_offset: g.tick_at(pos.x) - anchor_tick as f32,
+            pointer_pitch: g.pitch_at(pos.y),
+        })
     });
     PendingNotePress { clip, start: pos, target }
 }
 
-fn pending_note_press(ui: &Ui, g: &Roll<'_>, clip: ClipId, response: &egui::Response) -> Option<PendingNotePress> {
-    if !response.is_pointer_button_down_on() {
+fn pending_note_press(
+    g: &Roll<'_>,
+    clip: ClipId,
+    response: &egui::Response,
+    global_pos: Option<egui::Pos2>,
+    released: bool,
+) -> Option<PendingNotePress> {
+    let global_pos = global_pos?;
+    let local_pos = pointer_pos_in_layer(&response.ctx, response.layer_id, global_pos);
+    if released {
+        if !response.enabled() || !response.interact_rect.contains(local_pos) || response.ctx.layer_id_at(global_pos) != Some(response.layer_id) {
+            return None;
+        }
+    } else if !response.is_pointer_button_down_on() {
         return None;
     }
-    let pressed_at = ui.input(|input| {
-        input.events.iter().find_map(|event| match event {
-            egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: true, .. } => Some(*pos),
-            _ => None,
-        })
-    });
-    pressed_at.map(|global_pos| note_press_at(g, clip, pointer_pos_in_layer(&response.ctx, response.layer_id, global_pos)))
+    Some(note_press_at(g, clip, local_pos))
 }
 
 fn note_drag_start(g: &Roll<'_>, clip: ClipId, pos: egui::Pos2, pending: Option<PendingNotePress>) -> Option<NoteDragStart> {
@@ -903,9 +938,9 @@ fn note_drag_start(g: &Roll<'_>, clip: ClipId, pos: egui::Pos2, pending: Option<
             drag: NoteDrag {
                 index: target.index,
                 trim: target.trim,
-                start: press.start,
                 anchor_tick: target.anchor_tick,
                 pointer_tick_offset: target.pointer_tick_offset,
+                pointer_pitch: target.pointer_pitch,
                 dx_ticks: 0,
                 dy_semi: 0,
             },
@@ -991,7 +1026,11 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
     let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
-    if let Some(press) = pending_note_press(ui, g, cid, &resp) {
+    let (primary_released, primary_press) = ui.input(|input| primary_press_after_release(&input.events));
+    if primary_released {
+        app.midi.pending_drag = None;
+    }
+    if let Some(press) = pending_note_press(g, cid, &resp, primary_press, primary_released) {
         app.midi.pending_drag = Some(press);
     }
     if tool == MidiEditorTool::Erase {
@@ -1007,11 +1046,14 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
     let pencil = edit_pencil || tool == MidiEditorTool::Draw;
     // A drag starts only once the pointer has moved past egui's drag threshold, by when it may have
     // left a narrow note or its trim zone: hit-test where the button went down, not where it is now.
-    if resp.drag_started() {
+    // A release and the next press can share one input pass. The next press has no post-press
+    // motion in this pass under H0, so any drag-start flag belongs to the gesture being released.
+    if resp.drag_started() && !primary_released {
         begin_note_drag(app, ui, g, cid, &resp);
     }
+    let pointer_pos = drag_pointer_pos(ui, &resp);
     // Rubber-band selection on empty space.
-    if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_latest_pos()) {
+    if let (Some(a), Some(b)) = (app.midi.band, pointer_pos) {
         let band = Rect::from_two_pos(a, b);
         ui.painter().with_clip_rect(roll).rect(
             band,
@@ -1036,10 +1078,13 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
                 .collect();
             app.midi.band = None;
         }
+    } else if resp.drag_stopped() {
+        // Cancellation without a surviving release coordinate ends the box but keeps selection.
+        app.midi.band = None;
     }
-    if let (Some(d), Some(p)) = (&mut app.midi.drag, drag_pointer_pos(ui, &resp)) {
+    if let (Some(d), Some(p)) = (&mut app.midi.drag, pointer_pos) {
         d.dx_ticks = drag_delta(g.tick_at(p.x), d.pointer_tick_offset, d.anchor_tick, grid_ticks);
-        d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
+        d.dy_semi = drag_pitch_delta(g.pitch_at(p.y), d.pointer_pitch);
     }
     if resp.drag_stopped()
         && let Some(d) = app.midi.drag.take()
@@ -1336,6 +1381,111 @@ mod tests {
     }
 
     #[test]
+    fn primary_release_then_press_discards_the_old_press_target() {
+        let released_at = pos2(20.0, 20.0);
+        let pressed_at = pos2(80.0, 20.0);
+        let events = [
+            egui::Event::PointerButton { pos: released_at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+            egui::Event::PointerMoved(pressed_at),
+            egui::Event::PointerButton { pos: pressed_at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ];
+        assert_eq!(primary_press_after_release(&events), (true, Some(pressed_at)));
+
+        let cancelled =
+            [egui::Event::PointerButton { pos: released_at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE }];
+        assert_eq!(primary_press_after_release(&cancelled), (true, None));
+    }
+
+    #[test]
+    fn egui_release_then_press_keeps_the_new_note_target_when_down_flag_is_cleared() {
+        let sequence = soundcraft_midi::Sequence {
+            notes: vec![
+                Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 10, length: 20 },
+                Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 100, length: 20 },
+            ],
+            ..Default::default()
+        };
+        let roll_rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(180.0, 720.0));
+        let roll = Roll {
+            sequence: &sequence,
+            roll: roll_rect,
+            keys: Rect::NOTHING,
+            vel: Rect::NOTHING,
+            px_per_tick: 1.0,
+            start_tick: 0.0,
+            scroll: 0.0,
+            grid_ticks: 120,
+            rows: 80,
+        };
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 740.0));
+        let id = egui::Id::unique("release_then_press_midi");
+        let mut target = None;
+        let pass = |events, target: &mut Option<usize>| {
+            let mut flags = (false, false);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let response = ui.interact(roll_rect, id, Sense::click_and_drag());
+                flags = (response.is_pointer_button_down_on(), ui.input(|input| input.pointer.button_down(egui::PointerButton::Primary)));
+                let (released, pressed) = ui.input(|input| primary_press_after_release(&input.events));
+                if released {
+                    *target = None;
+                }
+                if let Some(pending) = pending_note_press(&roll, ClipId(1), &response, pressed, released) {
+                    *target = pending.target.map(|target| target.index);
+                }
+            });
+            output.textures_delta.clear();
+            flags
+        };
+        let _ = pass(Vec::new(), &mut target);
+
+        let a = pos2(20.0, 607.0);
+        let b = pos2(110.0, 607.0);
+        let _ = pass(
+            vec![
+                egui::Event::PointerMoved(a),
+                egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            &mut target,
+        );
+        assert_eq!(target, Some(0));
+
+        let flags = pass(
+            vec![
+                egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::PointerMoved(b),
+                egui::Event::PointerButton { pos: b, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            &mut target,
+        );
+        assert_eq!(flags, (false, true), "the release clears egui's down-on response flag while the new press remains down");
+        assert_eq!(target, Some(1), "the release invalidates note A and the new press captures note B");
+    }
+
+    #[test]
+    fn a_note_drag_tracks_the_pitch_under_the_pointer_after_vertical_scroll() {
+        let sequence = soundcraft_midi::Sequence::default();
+        let rect = Rect::from_min_size(egui::Pos2::ZERO, vec2(180.0, 720.0));
+        let initial = Roll {
+            sequence: &sequence,
+            roll: rect,
+            keys: rect,
+            vel: rect,
+            px_per_tick: 1.0,
+            start_tick: 0.0,
+            scroll: 0.0,
+            grid_ticks: 120,
+            rows: 80,
+        };
+        let scrolled = Roll { scroll: ROW_H, ..initial };
+        let y = initial.y_of(60);
+        let pointer_pitch_at_start = initial.pitch_at(y);
+        assert_eq!(pointer_pitch_at_start, 60);
+        assert_eq!(scrolled.pitch_at(y), 59);
+        assert_eq!(drag_pitch_delta(scrolled.pitch_at(y), pointer_pitch_at_start), -1);
+    }
+
+    #[test]
     fn a_note_drag_uses_the_release_pass_pointer_after_a_view_change() {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 120.0));
@@ -1430,7 +1580,8 @@ mod tests {
             },
             |ui| {
                 let response = ui.interact(old_view.roll, id, Sense::click_and_drag());
-                pending = pending_note_press(ui, &old_view, clip, &response);
+                let (released, pressed) = ui.input(|input| primary_press_after_release(&input.events));
+                pending = pending_note_press(&old_view, clip, &response, pressed, released);
             },
         );
         output.textures_delta.clear();
