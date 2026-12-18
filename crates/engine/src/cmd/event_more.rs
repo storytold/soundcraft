@@ -136,6 +136,15 @@ pub fn specs() -> Vec<CommandSpec> {
             beat_detective
         ),
         cmd!(
+            "event.beat_detective_apply",
+            "Apply Beat Analysis",
+            [],
+            None,
+            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample], preview_context?: object} — Analyze without either apply flag and echo the returned preview_context unchanged with edited cuts. It binds the running host, session revision, resolved tracks, sample range and sensitivity. Refuses more than 2000 cuts; tempo still comes from detection.",
+            has_range,
+            beat_detective_apply
+        ),
+        cmd!(
             "event.identify_beat",
             "Identify Beat...",
             ["Event"],
@@ -668,10 +677,83 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"chords": chords, "markers": marks.len()}))
 }
 
+fn beat_separation_points(id: &str, range: Range, separate: bool, points: Option<&Value>) -> Result<Option<Vec<Samples>>> {
+    let Some(points) = points else { return Ok(None) };
+    if !separate {
+        return Err(bad(id, "`separation_points` requires `separate: true`"));
+    }
+    let points = points.as_array().ok_or_else(|| bad(id, "`separation_points` must be an array of sample positions"))?;
+    if points.len() > BEAT_ANALYSIS_PREVIEW_LIMIT {
+        return Err(bad(id, "too many separation points"));
+    }
+    let mut cuts = points
+        .iter()
+        .map(|point| {
+            point
+                .as_i64()
+                .filter(|at| range.start <= *at && *at < range.end)
+                .ok_or_else(|| bad(id, "separation points must be whole sample positions inside the analysis range"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    cuts.sort_unstable();
+    cuts.dedup();
+    Ok(Some(cuts))
+}
+
 pub const BEAT_ANALYSIS_MAX_MINUTES: u32 = 20;
+pub const BEAT_ANALYSIS_PREVIEW_LIMIT: usize = 2000;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeatAnalysisCommand {
+    Legacy,
+    PreviewApply,
+}
+
+impl BeatAnalysisCommand {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Legacy => "event.beat_detective",
+            Self::PreviewApply => "event.beat_detective_apply",
+        }
+    }
+}
 
 fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
-    let id = "event.beat_detective";
+    if p.get("separation_points").is_some() || p.get("limit_separation_to_preview").is_some() {
+        return Err(bad(BeatAnalysisCommand::Legacy.id(), "use `event.beat_detective_apply` for preview-limited separation"));
+    }
+    run_beat_analysis(e, p, BeatAnalysisCommand::Legacy)
+}
+
+fn beat_detective_apply(e: &mut Engine, p: &Value) -> Result<Value> {
+    run_beat_analysis(e, p, BeatAnalysisCommand::PreviewApply)
+}
+
+fn beat_preview_context(e: &Engine, id: &str, tracks: &[TrackId], range: Range, sensitivity: f32) -> Result<Value> {
+    // A fresh process can reuse the same session serial and revision.
+    static RUNTIME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let runtime = if let Some(runtime) = RUNTIME.get() {
+        runtime
+    } else {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| bad(id, "could not identify this running host for an editable Beat Analysis preview"))?;
+        RUNTIME.get_or_init(|| format!("{:032x}", u128::from_ne_bytes(bytes)))
+    };
+    let mut track_ids: Vec<_> = tracks.iter().map(|track| track.0).collect();
+    track_ids.sort_unstable();
+    Ok(json!({
+        "runtime": runtime,
+        "session_serial": e.session_serial(),
+        "revision": e.revision,
+        "tracks": track_ids,
+        "start": range.start,
+        "end": range.end,
+        "sensitivity": sensitivity.abs().to_bits(),
+    }))
+}
+
+fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) -> Result<Value> {
+    let id = command.id();
     let tracks = tracks_required(e, id, p)?;
     let r = range_param(e, id, p)?;
     if r.is_empty() {
@@ -680,14 +762,30 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     if r.len() > e.session().sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0) {
         return Err(bad(id, "analyse at most 20 minutes at a time"));
     }
+    let separate = bool_or(p, "separate", false);
+    let edited = beat_separation_points(id, r, separate, p.get("separation_points"))?;
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
+    let previewing = command == BeatAnalysisCommand::PreviewApply && !separate && !bool_or(p, "set_tempo", false);
+    let context = if edited.is_some() {
+        let supplied = p.get("preview_context").ok_or_else(|| bad(id, "edited cuts require `preview_context` from analysis"))?;
+        if *supplied != beat_preview_context(e, id, &tracks, r, sens)? {
+            return Err(bad(id, "the Beat Analysis preview is stale; analyze again with the current session, range, tracks and sensitivity"));
+        }
+        None
+    } else if previewing {
+        Some(beat_preview_context(e, id, &tracks, r, sens)?)
+    } else {
+        None
+    };
     let s = e.session();
     let sr = s.sample_rate;
+    let audio_tracks = tracks.iter().filter_map(|id| s.track(*id)).filter(|t| t.kind.has_playlist() && !t.kind.is_midi());
+    for track in audio_tracks.clone() {
+        check_beat_analysis_render(s, id, track, r)?;
+    }
     let mut hits: Vec<Samples> = Vec::new();
-    for t in &tracks {
-        if s.track(*t).is_some_and(|x| x.kind.has_playlist() && !x.kind.is_midi()) {
-            hits.extend(crate::io::transients_in(s, *t, r, sens)?);
-        }
+    for track in audio_tracks {
+        hits.extend(crate::io::transients_in(s, track.id, r, sens)?);
     }
     hits.sort_unstable();
     let min_gap = sr.samples(0.03);
@@ -697,6 +795,37 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
             beats.push(h);
         }
     }
+    let mut result = apply_beat_analysis(e, p, command, &tracks, r, &beats, edited.as_deref())?;
+    if let Some(context) = context {
+        result["preview_context"] = context;
+    }
+    Ok(result)
+}
+
+fn check_beat_analysis_render(s: &Session, id: &str, track: &soundcraft_model::Track, range: Range) -> Result<()> {
+    // Check the same material-bounded span that transient detection passes to render_clips.
+    // A full selection may exceed the frame budget even though the track's material fits.
+    let rendered = crate::io::bounded_to_track(s, track.id, range);
+    crate::io::refuse_longer(s, id, &track.name, "analyze", rendered.len(), crate::io::render_limit(track.channels()))
+}
+
+fn apply_beat_analysis(
+    e: &mut Engine,
+    p: &Value,
+    command: BeatAnalysisCommand,
+    tracks: &[TrackId],
+    range: Range,
+    beats: &[Samples],
+    edited: Option<&[Samples]>,
+) -> Result<Value> {
+    let id = command.id();
+    let separate = bool_or(p, "separate", false);
+    let split_points = edited.unwrap_or(beats);
+    if separate && command == BeatAnalysisCommand::PreviewApply && split_points.len() > BEAT_ANALYSIS_PREVIEW_LIMIT {
+        return Err(bad(id, "Too many edit points to separate. Analyze a shorter range."));
+    }
+    let set_tempo = bool_or(p, "set_tempo", false);
+    let sr = e.session().sample_rate;
     let mut iois: Vec<f64> = beats.windows(2).filter_map(|w| Some((w.get(1)? - w.first()?) as f64)).filter(|d| *d > 0.0).collect();
     iois.sort_by(f64::total_cmp);
     let bpm = iois.get(iois.len() / 2).map(|d| {
@@ -712,22 +841,21 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         (b * 100.0).round() / 100.0
     });
-    let separate = bool_or(p, "separate", false);
-    let set_tempo = bool_or(p, "set_tempo", false);
-    let s = e.session_mut();
     let mut separated = 0;
-    if separate {
-        for t in &tracks {
-            for b in &beats {
-                separated += crate::edit::separate_at(s, *t, *b);
+    if separate && !split_points.is_empty() {
+        let session = e.session_mut();
+        for t in tracks {
+            for b in split_points {
+                separated += crate::edit::separate_at(session, *t, *b);
             }
         }
     }
     if set_tempo && let Some(b) = bpm {
-        let tick = s.tempo.samples_to_ticks(r.start, sr);
-        s.tempo.set_tempo(tick, b).map_err(|err| bad(id, err.to_string()))?;
+        let session = e.session_mut();
+        let tick = session.tempo.samples_to_ticks(range.start, sr);
+        session.tempo.set_tempo(tick, b).map_err(|err| bad(id, err.to_string()))?;
     }
-    let shown: Vec<Samples> = beats.iter().take(2000).copied().collect();
+    let shown = &beats[..beats.len().min(BEAT_ANALYSIS_PREVIEW_LIMIT)];
     Ok(json!({"beats": shown, "count": beats.len(), "bpm": bpm, "separated": separated}))
 }
 
@@ -1037,6 +1165,213 @@ mod tests {
         let r = e.execute("event.beat_detective", &json!({"tracks": [kick.id.0], "start": c.start, "end": c.start + 48_000 * 8})).unwrap();
         assert!(r["count"].as_u64().unwrap() > 4, "{r}");
         assert!(r["bpm"].as_f64().is_some());
+    }
+
+    #[test]
+    fn beat_analysis_refuses_only_ranges_truncated_by_the_clip_renderer() {
+        let mut session = Session { sample_rate: soundcraft_time::SampleRate::new(96_000).unwrap(), ..Session::default() };
+        let wide = session.add_track(TrackKind::Audio, ChannelFormat::Surround71, Some("Wide"));
+        let short = session.add_track(TrackKind::Audio, ChannelFormat::Surround71, Some("Short"));
+        let source = crate::io::add_source(
+            &mut session,
+            "Synthetic sample",
+            craft_audio::AudioBuffer { sample_rate: 96_000, channels: vec![vec![0.0]] },
+            None,
+            soundcraft_model::FileFormat::Wav,
+        );
+        let cap = (soundcraft_mix::MAX_RENDER_SAMPLES / 8) as Samples;
+        for (track, length) in [(wide, cap + 1), (short, 1)] {
+            let id = session.new_clip_id();
+            crate::edit::place_clip(&mut session, track, Clip::audio(id, "Synthetic clip", source, 0, 0, length));
+        }
+        assert!(cap + 1 < session.sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0));
+        let at_limit = Range::new(0, cap);
+        let over_limit = Range::new(0, cap + 1);
+        // Validate the exact boundary without allocating either full render.
+        assert!(check_beat_analysis_render(&session, "event.beat_detective", session.track(wide).unwrap(), at_limit).is_ok());
+        assert!(check_beat_analysis_render(&session, "event.beat_detective", session.track(short).unwrap(), over_limit).is_ok());
+
+        let mut engine = Engine::new(session);
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        for (id, apply) in [("event.beat_detective", false), ("event.beat_detective_apply", true)] {
+            let params = json!({"tracks": [short.0, wide.0], "start": 0, "end": cap + 1, "separate": apply, "set_tempo": apply});
+            let error = engine.execute(id, &params).unwrap_err();
+            assert!(error.to_string().contains("`Wide` is too long to analyze"), "{error}");
+            assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+            assert_eq!(engine.revision, revision);
+            assert!(!engine.can_undo());
+        }
+    }
+
+    #[test]
+    fn beat_analysis_applies_edited_cuts_without_changing_the_tempo_estimate() {
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let track = kick.id;
+        let clip = kick.clips()[0].range();
+        let cut = clip.start + 12_345;
+        assert!(cut < clip.end);
+        let bounds = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + 48_000 * 8});
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        let history = engine.undo_history();
+        let analysis = engine.execute("event.beat_detective", &bounds).unwrap();
+        assert!(analysis["bpm"].as_f64().is_some());
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        assert_eq!(engine.revision, revision);
+        assert_eq!(engine.undo_history(), history);
+
+        let preview = engine.execute("event.beat_detective_apply", &bounds).unwrap();
+        assert_eq!(preview["beats"], analysis["beats"]);
+        assert!(analysis.get("preview_context").is_none());
+        let mut params = bounds.clone();
+        params["separate"] = json!(true);
+        params["set_tempo"] = json!(true);
+        params["preview_context"] = preview["preview_context"].clone();
+        params["separation_points"] = json!([cut, bounds["end"]]);
+        assert!(engine.execute("event.beat_detective_apply", &params).is_err());
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        assert_eq!(engine.undo_history(), history);
+
+        params["separation_points"] = json!([cut]);
+        assert!(engine.execute("event.beat_detective", &params).unwrap_err().to_string().contains("event.beat_detective_apply"));
+        let mut obsolete_limit = bounds;
+        obsolete_limit["separate"] = json!(true);
+        obsolete_limit["limit_separation_to_preview"] = json!(true);
+        assert!(engine.execute("event.beat_detective", &obsolete_limit).unwrap_err().to_string().contains("event.beat_detective_apply"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        let applied = engine.execute("event.beat_detective_apply", &params).unwrap();
+        assert_eq!(applied["separated"], 1);
+        assert_eq!(applied["bpm"], analysis["bpm"]);
+        assert_eq!(applied["beats"], analysis["beats"]);
+        assert!(engine.session().track(track).unwrap().clips().iter().any(|c| c.start == cut));
+        assert_eq!(engine.undo_history().len(), history.len() + 1);
+        assert!(engine.undo());
+        assert!(!engine.session().track(track).unwrap().clips().iter().any(|c| c.start == cut));
+    }
+
+    #[test]
+    fn edited_beat_cuts_require_the_preview_session_and_revision() {
+        let id = "event.beat_detective_apply";
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let track = kick.id;
+        let clip = kick.clips()[0].range();
+        let cut = clip.start + 12_345;
+        assert!(cut < clip.end);
+        let bounds = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + 48_000 * 8});
+        let mut params = bounds.clone();
+        params["separate"] = json!(true);
+        params["separation_points"] = json!([cut]);
+        assert!(engine.execute(id, &params).unwrap_err().to_string().contains("require `preview_context`"));
+
+        let preview = engine.execute(id, &bounds).unwrap();
+        params["preview_context"] = preview["preview_context"].clone();
+        engine.session_mut().name.push_str(" edited");
+        let after_edit = engine.session_arc();
+        assert!(engine.execute(id, &params).unwrap_err().to_string().contains("preview is stale"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &after_edit));
+        assert!(!engine.can_undo());
+
+        let preview = engine.execute(id, &bounds).unwrap();
+        let mut replacement = engine.session().clone();
+        replacement.name.push_str(" reopened");
+        engine.replace_session(replacement);
+        let after_open = engine.session_arc();
+        assert_eq!(after_open.track(track).unwrap().clips()[0].range(), clip);
+        params["preview_context"] = preview["preview_context"].clone();
+        // Use today's revision with the old serial to verify document identity independently.
+        params["preview_context"]["revision"] = json!(engine.revision);
+        assert!(engine.execute(id, &params).unwrap_err().to_string().contains("preview is stale"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &after_open));
+        assert!(!engine.can_undo());
+
+        let preview = engine.execute(id, &bounds).unwrap();
+        params["preview_context"] = preview["preview_context"].clone();
+        assert_eq!(engine.execute(id, &params).unwrap()["separated"], 1);
+        assert!(engine.undo());
+    }
+
+    #[test]
+    fn edited_beat_cuts_require_the_preview_host_and_resolved_target() {
+        let id = "event.beat_detective_apply";
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let kick_id = kick.id;
+        let snare_id = engine.session().track_by_name("Snare").unwrap().id;
+        let clip = kick.clips()[0].range();
+        let cut = clip.start + 12_345;
+        assert!(cut < clip.end);
+        let bounds = json!({"tracks": [kick_id.0, snare_id.0], "start": clip.start, "end": clip.end});
+        let preview = engine.execute(id, &bounds).unwrap();
+
+        let mut apply = bounds;
+        apply["separate"] = json!(true);
+        apply["separation_points"] = json!([cut]);
+        apply["preview_context"] = preview["preview_context"].clone();
+        let mut prior_host = apply.clone();
+        let runtime = preview["preview_context"]["runtime"].as_str().unwrap();
+        let other_prefix = if runtime.starts_with('0') { '1' } else { '0' };
+        prior_host["preview_context"]["runtime"] = json!(format!("{other_prefix}{}", &runtime[1..]));
+        let mut different_tracks = apply.clone();
+        different_tracks["tracks"] = json!([kick_id.0]);
+        let mut different_bounds = apply.clone();
+        different_bounds["start"] = json!(clip.start + 1);
+        let mut different_sensitivity = apply.clone();
+        different_sensitivity["sensitivity"] = json!(0.7);
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        for changed in [prior_host, different_tracks, different_bounds, different_sensitivity] {
+            assert!(engine.execute(id, &changed).unwrap_err().to_string().contains("preview is stale"));
+            assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+            assert_eq!(engine.revision, revision);
+            assert!(!engine.can_undo());
+        }
+
+        apply["tracks"] = json!(["Snare", "Kick", "Snare"]);
+        assert!(engine.execute(id, &apply).unwrap()["separated"].as_u64().unwrap() > 0);
+        assert!(engine.session().track(kick_id).unwrap().clips().iter().any(|c| c.start == cut));
+        assert!(engine.undo());
+    }
+
+    #[test]
+    fn beat_analysis_preview_limit_refuses_before_cutting_or_setting_tempo() {
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let track = kick.id;
+        let clip = kick.clips()[0].range();
+        let sr = engine.session().sample_rate;
+        let step = sr.samples(0.04);
+        assert!(clip.start + step < clip.end);
+        // Supply a deterministic detector result directly to the production apply path.
+        let beats: Vec<_> = (1..=BEAT_ANALYSIS_PREVIEW_LIMIT + 1).map(|i| clip.start + i as Samples * step).collect();
+        let range = Range::new(clip.start, beats[beats.len() - 1] + 1);
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        let switches = json!({"separate": true, "set_tempo": true});
+        let error = apply_beat_analysis(&mut engine, &switches, BeatAnalysisCommand::PreviewApply, &[track], range, &beats, None).unwrap_err();
+        assert!(error.to_string().contains("Analyze a shorter range"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        assert_eq!(engine.revision, revision);
+
+        let small = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + sr.samples(8.0), "separate": true});
+        let applied = engine.execute("event.beat_detective_apply", &small).unwrap();
+        assert!(applied["separated"].as_u64().unwrap() > 0, "a small direct Apply still separates its detections");
+        assert!(engine.undo());
+        assert_eq!(engine.execute("event.beat_detective", &small).unwrap(), applied, "legacy Apply keeps the same small-range results");
+    }
+
+    #[test]
+    fn beat_analysis_apply_has_its_own_discoverable_contract() {
+        let mut engine = Engine::default();
+        let commands = engine.execute("engine.commands", &json!({"filter": "event.beat_detective"})).unwrap();
+        let commands = commands.as_array().unwrap();
+        let analysis = commands.iter().find(|command| command["id"] == "event.beat_detective").unwrap();
+        let apply = commands.iter().find(|command| command["id"] == "event.beat_detective_apply").unwrap();
+        assert!(!analysis["params"].as_str().unwrap().contains("separation_points"));
+        assert!(apply["params"].as_str().unwrap().contains("separation_points"));
+        assert_eq!(apply["menu"], json!([]));
     }
 
     #[test]

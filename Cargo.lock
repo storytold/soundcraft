@@ -6717,6 +6717,7 @@ dependencies = [
  "craft-score",
  "craft-scraft-format",
  "craft-xml",
+ "getrandom 0.4.3",
  "log",
  "proptest",
  "same-file",

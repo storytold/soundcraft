@@ -1,0 +1,328 @@
+//! The Beat Analysis form's transient edit-point preview.
+
+use crate::{SoundApp, localization::text};
+use serde_json::{Value, json};
+use soundcraft_engine::cmd::BEAT_ANALYSIS_PREVIEW_LIMIT;
+use soundcraft_model::TrackId;
+use soundcraft_time::Samples;
+use std::collections::BTreeSet;
+
+type Bounds = (Samples, Samples);
+const PAGE_LEN: usize = 12;
+const KEYBOARD_QUIET_SECONDS: f64 = 0.15;
+
+#[derive(PartialEq, Eq)]
+enum Refresh {
+    None,
+    Immediate,
+    AfterWindow,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewSource {
+    bounds: Bounds,
+    tracks: Vec<TrackId>,
+    session_serial: u64,
+    revision: u64,
+    capture: u32,
+}
+
+impl PreviewSource {
+    fn current(app: &SoundApp, bounds: Bounds) -> Self {
+        Self {
+            bounds,
+            tracks: app.engine.target_tracks(),
+            session_serial: app.engine.session_serial(),
+            revision: app.engine.revision,
+            capture: app.ops.beat_capture_count,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct BeatPreview {
+    source: PreviewSource,
+    sensitivity: f32,
+    detected: BTreeSet<Samples>,
+    added: BTreeSet<Samples>,
+    removed: BTreeSet<Samples>,
+    points: Vec<Samples>,
+    detected_count: usize,
+    context: Option<Value>,
+    keyboard_refresh_at: Option<f64>,
+    page: usize,
+    selected: Option<Samples>,
+    draft: Samples,
+}
+
+impl BeatPreview {
+    fn new(source: PreviewSource, sensitivity: f32) -> Self {
+        let draft = source.bounds.0;
+        Self {
+            source,
+            sensitivity,
+            detected: BTreeSet::new(),
+            added: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            points: Vec::new(),
+            detected_count: 0,
+            context: None,
+            keyboard_refresh_at: None,
+            page: 0,
+            selected: None,
+            draft,
+        }
+    }
+
+    fn read(&mut self, sensitivity: f32, result: &Value) {
+        self.sensitivity = sensitivity;
+        self.detected = result["beats"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+        self.detected_count = result["count"].as_u64().unwrap_or_default() as usize;
+        self.update_points();
+    }
+
+    pub(super) fn cancel_keyboard_refresh(&mut self) {
+        self.keyboard_refresh_at = None;
+    }
+
+    fn sensitivity_refresh(&mut self, ui: &egui::Ui, slider: &egui::Response, adjusting: bool, arrow_released: bool) -> Refresh {
+        if adjusting {
+            return Refresh::None;
+        }
+        if slider.drag_stopped() || !arrow_released && (slider.changed() || slider.lost_focus() && self.keyboard_refresh_at.is_none()) {
+            return Refresh::Immediate;
+        }
+        let now = ui.input(|input| input.time);
+        if arrow_released {
+            // A later release extends the quiet period without running another analysis.
+            self.keyboard_refresh_at = Some(now + KEYBOARD_QUIET_SECONDS);
+        }
+        let Some(deadline) = self.keyboard_refresh_at else { return Refresh::None };
+        if now >= deadline {
+            return Refresh::AfterWindow;
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(deadline - now));
+        Refresh::None
+    }
+
+    fn complete(&self) -> bool {
+        self.all_detected_points_listed() && self.points.len() <= BEAT_ANALYSIS_PREVIEW_LIMIT
+    }
+
+    fn all_detected_points_listed(&self) -> bool {
+        self.detected_count == self.detected.len()
+    }
+
+    fn update_points(&mut self) {
+        self.points = self.detected.union(&self.added).filter(|&at| !self.removed.contains(at)).copied().collect();
+        self.page = self.page.min(self.points.len().saturating_sub(1) / PAGE_LEN);
+        if self.selected.is_some_and(|at| self.points.binary_search(&at).is_err()) {
+            self.selected = None;
+        }
+    }
+
+    fn remove(&mut self, at: Samples) {
+        self.added.remove(&at);
+        self.removed.insert(at);
+    }
+
+    fn add(&mut self, at: Samples) {
+        self.removed.remove(&at);
+        self.added.insert(at);
+        self.selected = Some(at);
+        self.update_points();
+        if let Ok(index) = self.points.binary_search(&at) {
+            self.page = index / PAGE_LEN;
+        }
+    }
+}
+
+pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Bounds>) -> bool {
+    let sensitivity = ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(text("Sensitivity")));
+    crate::widgets::checkbox(ui, &mut app.ops.beat_separate, text("Separate clips at detected beats"));
+    crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, text("Set the session tempo from the beats"));
+
+    if let Some(bounds) = range {
+        let source = PreviewSource::current(app, bounds);
+        let value = app.ops.beat_sensitivity;
+        let (arrow_down, arrow_released) = ui.input(|input| {
+            let arrows = [egui::Key::ArrowLeft, egui::Key::ArrowRight];
+            (arrows.iter().any(|&key| input.key_down(key)), arrows.iter().any(|&key| input.key_released(key)))
+        });
+        let focused = sensitivity.has_focus();
+        let adjusting = sensitivity.dragged() || focused && arrow_down;
+        let refresh = app.ops.beat_preview.as_mut().map_or(Refresh::None, |preview| {
+            if preview.source != source || preview.sensitivity == value {
+                preview.cancel_keyboard_refresh();
+                return Refresh::None;
+            }
+            preview.sensitivity_refresh(ui, &sensitivity, adjusting, focused && arrow_released)
+        });
+        let current = |preview: &BeatPreview| preview.context.is_some() && preview.source == source && preview.sensitivity == value;
+        let mut analyze = false;
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            analyze = ui.button(text("Analyze")).clicked();
+            let can_apply =
+                app.ops.beat_preview.as_ref().is_none_or(|preview| !adjusting && current(preview) && (!app.ops.beat_separate || preview.complete()));
+            apply = ui.add_enabled(can_apply, egui::Button::new(egui::RichText::new(text("Apply")).strong())).clicked();
+        });
+        if analyze || refresh == Refresh::Immediate {
+            run_analysis(app, &source, value);
+        } else if apply {
+            let mut params = params(&source, value);
+            params["separate"] = json!(app.ops.beat_separate);
+            params["set_tempo"] = json!(app.ops.beat_set_tempo);
+            if app.ops.beat_separate
+                && let Some(preview) = &app.ops.beat_preview
+            {
+                params["separation_points"] = json!(preview.points);
+                params["preview_context"] = json!(preview.context);
+            }
+            let command = if app.ops.beat_set_tempo && !app.ops.beat_separate { "event.beat_detective" } else { "event.beat_detective_apply" };
+            app.ops.beat_result = app.run(command, params).map_or_else(|e| e, |v| v.to_string());
+        }
+        if let Some(preview) = &mut app.ops.beat_preview {
+            if adjusting && preview.source == source {
+                ui.label(text("Release the sensitivity control to refresh edit points."));
+            } else if current(preview) {
+                edit_points(ui, preview);
+            } else if preview.keyboard_refresh_at.is_none() {
+                ui.label(text("Analyze again to edit or apply points for the current range and tracks."));
+            }
+        }
+        refresh == Refresh::AfterWindow && !analyze
+    } else {
+        app.ops.cancel_beat_preview_refresh();
+        ui.horizontal(|ui| {
+            ui.add_enabled(false, egui::Button::new(text("Analyze")));
+            ui.add_enabled(false, egui::Button::new(egui::RichText::new(text("Apply")).strong()));
+        });
+        false
+    }
+}
+
+pub(super) fn refresh_keyboard(app: &mut SoundApp) {
+    let Some(preview) = &app.ops.beat_preview else { return };
+    let source = PreviewSource::current(app, preview.source.bounds);
+    if preview.source == source {
+        let value = app.ops.beat_sensitivity;
+        run_analysis(app, &source, value);
+    } else {
+        app.ops.cancel_beat_preview_refresh();
+    }
+}
+
+fn run_analysis(app: &mut SoundApp, source: &PreviewSource, value: f32) {
+    app.ops.cancel_beat_preview_refresh();
+    let previous = app.ops.beat_preview.take();
+    match app.run("event.beat_detective_apply", params(source, value)) {
+        Ok(mut result) => {
+            let mut preview = previous.filter(|preview| &preview.source == source).unwrap_or_else(|| BeatPreview::new(source.clone(), value));
+            preview.context = result.as_object_mut().and_then(|result| result.remove("preview_context"));
+            preview.read(value, &result);
+            let count = preview.detected_count;
+            app.ops.beat_preview = Some(preview);
+            app.ops.beat_result = result.to_string();
+            app.ui.status = crate::localized_format!("Detected edit points: {count}", count = count);
+            app.ui.announce_status();
+        }
+        Err(error) => {
+            let mut preview = previous.unwrap_or_else(|| BeatPreview::new(source.clone(), value));
+            preview.context = None;
+            app.ops.beat_preview = Some(preview);
+            app.ops.beat_result = error;
+        }
+    }
+}
+
+fn params(source: &PreviewSource, sensitivity: f32) -> Value {
+    json!({"start": source.bounds.0, "end": source.bounds.1, "tracks": source.tracks.iter().map(|track| track.0).collect::<Vec<_>>(), "sensitivity": sensitivity})
+}
+
+fn edit_points(ui: &mut egui::Ui, preview: &mut BeatPreview) {
+    let count = preview.points.len();
+    ui.label(crate::localized_format!("Edit points: {count}", count = count));
+    let complete_detection = preview.all_detected_points_listed();
+    if !complete_detection {
+        ui.label(text("The edit-point list is incomplete. Analyze a shorter range before editing or separating these points."));
+    } else if !preview.complete() {
+        ui.label(text("Remove edit points or analyze a shorter range before separating."));
+    }
+    let pages = count.div_ceil(PAGE_LEN).max(1);
+    if pages > 1 {
+        ui.horizontal(|ui| {
+            if ui.add_enabled(preview.page > 0, egui::Button::new(text("Previous edit-point page"))).clicked() {
+                preview.page -= 1;
+            }
+            let page = preview.page + 1;
+            ui.label(crate::localized_format!("Page {page} of {pages}", page = page, pages = pages));
+            if ui.add_enabled(page < pages, egui::Button::new(text("Next edit-point page"))).clicked() {
+                preview.page += 1;
+            }
+        });
+    }
+    for &at in preview.points.iter().skip(preview.page * PAGE_LEN).take(PAGE_LEN) {
+        let label = crate::localized_format!("Edit point at sample {at}", at = at);
+        if ui.selectable_label(preview.selected == Some(at), label).clicked() {
+            preview.selected = Some(at);
+            preview.draft = at;
+        }
+    }
+    if !complete_detection {
+        return;
+    }
+    let (start, end) = preview.source.bounds;
+    ui.horizontal(|ui| {
+        let label = ui.label(text("Edit point sample"));
+        ui.add(egui::DragValue::new(&mut preview.draft).range(start..=end - 1)).labelled_by(label.id);
+    });
+    ui.horizontal(|ui| {
+        let draft = preview.draft;
+        let new_point = preview.points.binary_search(&draft).is_err();
+        if ui.add_enabled(new_point && count < BEAT_ANALYSIS_PREVIEW_LIMIT, egui::Button::new(text("Add edit point"))).clicked() {
+            preview.add(draft);
+        }
+        if ui.add_enabled(new_point && preview.selected.is_some(), egui::Button::new(text("Move edit point"))).clicked()
+            && let Some(selected) = preview.selected
+        {
+            preview.remove(selected);
+            preview.add(draft);
+        }
+        if ui.add_enabled(preview.selected.is_some(), egui::Button::new(text("Remove edit point"))).clicked()
+            && let Some(selected) = preview.selected
+        {
+            preview.remove(selected);
+            preview.update_points();
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitivity_refresh_preserves_a_point_moved_to_a_removed_detection() {
+        let source = PreviewSource { bounds: (0, 12_000), tracks: vec![TrackId(1)], session_serial: 1, revision: 0, capture: 0 };
+        let mut preview = BeatPreview::new(source, 0.7);
+        let (p, q, retained) = (2_000, 4_000, 6_000);
+        preview.read(0.7, &json!({"beats": [p, q, retained], "count": 3}));
+
+        preview.remove(p);
+        preview.update_points();
+        assert_eq!(preview.points, [q, retained]);
+        preview.remove(q);
+        preview.add(p);
+        assert_eq!(preview.points, [p, retained]);
+
+        preview.read(0.4, &json!({"beats": [q, retained], "count": 2}));
+        assert_eq!(preview.points, [p, retained], "both the explicit destination and the removed origin survive refresh");
+
+        preview.remove(p);
+        preview.update_points();
+        assert_eq!(preview.points, [retained]);
+        preview.read(0.7, &json!({"beats": [p, q, retained], "count": 3}));
+        assert_eq!(preview.points, [retained], "removal also survives a detection reappearing");
+    }
+}
