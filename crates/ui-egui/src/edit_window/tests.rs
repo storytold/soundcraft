@@ -2013,6 +2013,104 @@ fn alt_click_on_a_breakpoint_deletes_it() {
     }
 }
 
+#[test]
+fn alt_click_removes_a_negative_breakpoint_at_its_stored_position() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let track = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    engine.execute("track.view", &json!({"track": track.0, "view": "volume"})).unwrap();
+    engine.session_mut().edit.zoom.samples_per_px = 100.0;
+    engine.session_mut().edit.zoom.scroll = 0;
+    engine.execute("automation.write_range", &json!({"track": track.0, "param": "volume", "start": -1, "end": 10_000, "value": -40.0})).unwrap();
+    engine.execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": 0, "value": 0.0})).unwrap();
+
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let tl = timeline(&h);
+    let session = h.state().engine.session_arc();
+    let track_ref = session.track(track).unwrap();
+    let row_index = h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap();
+    let lane = lane_rect(track_ref, row(&h, row_index), tl);
+    let param = AutoParam::Volume;
+    let (lo, hi) = super::automation::lane_range(track_ref, &param);
+    let value_fraction = (-40.0 - lo) / (hi - lo);
+    let at = pos2(x_of(&session, tl, 0), lane.max.y - 4.0 - value_fraction * (lane.height() - 8.0));
+
+    assert_eq!(super::automation::breakpoint_at(&session, tl, lane, track_ref, &param, at), Some(-1));
+    click_with(&mut h, at, egui::Modifiers::ALT);
+
+    let remaining = volume_points(&h, track);
+    assert!(remaining.iter().all(|(at, _)| *at != -1), "the hit breakpoint at -1 is removed");
+    assert!(remaining.iter().any(|(at, _)| *at == 0), "the distinct point at zero remains");
+}
+
+#[test]
+fn alt_click_removes_a_recovery_anchor_beyond_max_position() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    let track = engine.session().track_by_name("Kick").unwrap().id;
+    engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
+    engine.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+    engine.execute("track.view", &json!({"track": track.0, "view": "volume"})).unwrap();
+    engine.session_mut().edit.zoom.samples_per_px = 100.0;
+    let max = soundcraft_time::MAX_POSITION;
+    engine
+        .execute("automation.write_range", &json!({"track": track.0, "param": "volume", "start": max - 10_000, "end": max, "value": -40.0}))
+        .unwrap();
+    engine.execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": max, "value": 10.0})).unwrap();
+
+    let mut h = harness_with(engine);
+    h.run_steps(2);
+    let before = volume_points(&h, track);
+    let anchor_at = max + 1;
+    let anchor_value =
+        before.iter().find(|(at, _)| *at == anchor_at).map(|(_, value)| *value).expect("write_range creates a recovery anchor beyond MAX_POSITION");
+    assert!(before.iter().any(|(at, _)| *at == max), "a neighboring breakpoint exists at MAX_POSITION");
+
+    let tl = timeline(&h);
+    let samples_per_px = h.state().engine.session().edit.zoom.samples_per_px;
+    let scroll = max - ((tl.width() - 80.0) as f64 * samples_per_px) as i64;
+    h.state_mut().engine.execute("view.scroll", &json!({"to": scroll})).unwrap();
+    h.run_steps(2);
+
+    let session = h.state().engine.session_arc();
+    let track_ref = session.track(track).unwrap();
+    let row_index = h.state().edit_layout.rows.iter().position(|(id, _)| *id == track.0).unwrap();
+    let lane = lane_rect(track_ref, row(&h, row_index), timeline(&h));
+    let param = AutoParam::Volume;
+    let (lo, hi) = super::automation::lane_range(track_ref, &param);
+    let value_fraction = (anchor_value - lo) / (hi - lo);
+    let at = pos2(x_of(&session, timeline(&h), anchor_at), lane.max.y - 4.0 - value_fraction * (lane.height() - 8.0));
+
+    assert_eq!(super::automation::breakpoint_at(&session, timeline(&h), lane, track_ref, &param, at), Some(anchor_at));
+    click_with(&mut h, at, egui::Modifiers::ALT);
+
+    let remaining = before.iter().copied().filter(|(at, _)| *at != anchor_at).collect::<Vec<_>>();
+    assert_eq!(volume_points(&h, track), remaining, "only the clicked recovery anchor is removed");
+}
+
+#[test]
+fn alt_click_on_the_last_possible_breakpoint_keeps_the_rest_of_the_lane() {
+    let (mut h, track, [_, b], _) = breakpoints_over_a_clip("grabber");
+    h.state_mut()
+        .engine
+        .execute("automation.set_point", &json!({"track": track.0, "param": "volume", "at": soundcraft_time::MAX_POSITION, "value": -40.0}))
+        .unwrap();
+    let before = volume_points(&h, track);
+    let tl = timeline(&h);
+    let samples_per_px = h.state().engine.session().edit.zoom.samples_per_px;
+    let scroll = soundcraft_time::MAX_POSITION - ((tl.width() - 80.0) as f64 * samples_per_px) as i64;
+    h.state_mut().engine.execute("view.scroll", &json!({"to": scroll})).unwrap();
+    h.run_steps(2);
+    let session = h.state().engine.session_arc();
+    let at = pos2(x_of(&session, timeline(&h), soundcraft_time::MAX_POSITION), b.y);
+
+    click_with(&mut h, at, egui::Modifiers::ALT);
+
+    let remaining = before.iter().copied().filter(|(at, _)| *at != soundcraft_time::MAX_POSITION).collect::<Vec<_>>();
+    assert_eq!(volume_points(&h, track), remaining);
+}
+
 /// Modifier clicks insert an undoable point with the existing tools; plain clicks leave the curve alone.
 #[test]
 fn command_click_adds_an_automation_point_without_changing_clips_and_undoes() {
