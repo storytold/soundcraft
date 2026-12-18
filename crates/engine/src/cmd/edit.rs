@@ -1009,9 +1009,8 @@ fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> 
         // The clips and pieces land in one pass, so overlapping ones (a crossfade) keep each other.
         for (_, part) in &mut parts {
             part.id = s.new_clip_id();
-            part.start = part.start.saturating_add(step);
         }
-        ops::move_clips_with_pieces(s, &ids, step, parts)
+        ops::move_clips_with_pieces(s, &ids, step, &[], parts)
     };
     s.edit.selection = range.shifted(step);
     if s.edit.selection.start < 0 {
