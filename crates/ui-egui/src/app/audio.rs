@@ -31,6 +31,7 @@ impl SoundApp {
         self.recorder = None;
         self.recorder_failed = false;
         let player = reopen(&mut self.player, &self.ui.audio, || soundcraft_playback::Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        player.set_mono_listen(self.mono_listen);
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
@@ -131,6 +132,7 @@ impl SoundApp {
         self.recorder = None;
         self.recorder_failed = false;
         let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
+        player.set_mono_listen(self.mono_listen);
         self.attach_midi(&player);
         self.player = Some(player);
     }

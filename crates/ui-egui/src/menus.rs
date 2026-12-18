@@ -78,6 +78,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.import_aaf", "Import Session Data (AAF)", "", None),
     ("window.playback_engine", "Playback Engine", "", None),
     ("ui.audio_device", "Audio Device", "", None),
+    ("ui.mono_listen", "Mono Listen", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
     ("view.mix_section", "Mix Window View", "", None),
@@ -631,6 +632,16 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    if id == "ui.mono_listen" {
+        if let Ok(result) = app.run(id, json!({"value": !app.mono_listen}))
+            && let Some(enabled) = result["value"].as_bool()
+        {
+            app.ui.status = app.ui.language.text(if enabled { "Mono Listen on" } else { "Mono Listen off" }).to_owned();
+            app.ui.announcement = app.ui.status.clone();
+            app.ui.announcements += 1;
+        }
+        return;
+    }
     if id == "file.import_aaf" || path == "File > Import > Session Data..." {
         let _ = crate::aaf_import::command(app, &json!({}));
         return;
@@ -715,6 +726,16 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         json!({"value": *v})
     };
     let r = match id {
+        "ui.mono_listen" => {
+            if let Some(value) = p.get("value") {
+                let Some(enabled) = value.as_bool() else { return Some(Err("`value` must be a boolean".into())) };
+                app.mono_listen = enabled;
+                if let Some(player) = &app.player {
+                    player.set_mono_listen(enabled);
+                }
+            }
+            json!({"value": app.mono_listen})
+        }
         "ui.language" => {
             let Some(tag) = p.get("language").and_then(Value::as_str) else {
                 return Some(Ok(json!({"language": app.ui.language.id()})));
@@ -1040,6 +1061,39 @@ mod tests {
         assert!(message.contains("ArtCraft Launcher"), "unexpected refusal: {message}");
         assert_eq!(app.ui.status, message);
         assert!(app.run("help.checkForUpdates", json!({})).is_err());
+    }
+
+    #[test]
+    fn mono_listen_toggles_from_the_palette_but_queries_only_read_it() {
+        use egui::accesskit::{Live, Role};
+        use egui_kittest::{
+            Harness,
+            kittest::{NodeT, Queryable},
+        };
+
+        let app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let mut h = Harness::new_ui_state(|ui, app: &mut SoundApp| crate::app::status_live_region(ui, &app.ui, false), app);
+        for (enabled, label) in [(true, "Mono Listen on"), (false, "Mono Listen off")] {
+            let before = h.state().ui.announcements;
+            invoke_menu(h.state_mut(), "ui.mono_listen", "");
+            h.step();
+            assert_eq!(h.state().ui.announcements, before + 1);
+            assert_eq!(h.get_by_role_and_label(Role::Status, label).accesskit_node().live(), Live::Polite);
+            let app = h.state_mut();
+            assert_eq!(app.run("ui.mono_listen", json!({})).unwrap()["value"], enabled);
+            assert_eq!(app.mono_listen, enabled);
+            assert_eq!(app.ui.announcements, before + 1);
+        }
+    }
+
+    #[test]
+    fn mono_listen_checkbox_changes_do_not_add_a_second_announcement() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let before = app.ui.announcements;
+        app.run("ui.mono_listen", json!({"value": true})).unwrap();
+        assert!(app.mono_listen);
+        assert_eq!(app.ui.announcements, before);
+        assert!(app.ui.announcement.is_empty());
     }
 
     /// Re-selecting Preferences through either menu keeps its modal window open.

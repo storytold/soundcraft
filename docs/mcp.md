@@ -193,6 +193,11 @@ files it was given rather than guarding against other software on the computer.
 
 Resources: `soundcraft://session` (full session JSON), `soundcraft://commands`.
 
+The **Mono Listen** switch beside the main-output meter folds live audio to the front
+monitor pair. Other device outputs are silent while it is on. In the app, call
+`execute` with `ui.mono_listen` and `{"value":true}` to enable it, or omit `value`
+to read the switch. Mono Listen leaves the session and the selected bounce layout unchanged.
+
 ## Conventions
 
 - Programmatic calls never open dialogs; empty params act on the current selection.
