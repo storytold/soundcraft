@@ -219,6 +219,26 @@ fn named_import_audio_uses_existing_destinations_and_checks_read_roots() {
     }
     refused(&mut srv, "file.import_audio", json!({"paths": paths, "track": explicit}), single_target);
     assert_eq!(inspect(&mut srv), before);
+    // A null `track` is not an existing track: the engine's own message is given, not the one-file limit.
+    let (failed, text) = call_tool(&mut srv, "import_audio", json!({"paths": paths, "track": null}));
+    assert!(failed && text.contains("`track` must be a track id or name") && !text.contains(single_target), "{text}");
+    assert_eq!(inspect(&mut srv), before);
+    // Null and empty optional arguments are omitted ones.
+    let nulls = import(&mut srv, json!({"paths": paths, "new_tracks": null, "at": 1920}));
+    assert_eq!(nulls.len(), 2);
+    let after_nulls = inspect(&mut srv);
+    assert_eq!(after_nulls["tracks"].as_array().unwrap().len(), 6);
+    for args in [
+        json!({"path": s(&first), "paths": null, "at": 2400}),
+        json!({"path": s(&first), "paths": [], "at": 2400}),
+        json!({"path": null, "paths": [s(&first)], "at": 2400}),
+    ] {
+        assert_eq!(import(&mut srv, args).len(), 1);
+    }
+    assert_eq!(inspect(&mut srv)["tracks"].as_array().unwrap().len(), 9);
+    let (failed, text) = call_tool(&mut srv, "import_audio", json!({"path": null, "paths": []}));
+    assert!(failed && text.contains("`path` or `paths` required"), "{text}");
+    let before = inspect(&mut srv);
 
     let (failed, denied) = call_tool(&mut srv, "import_audio", json!({"paths": [s(f.outside.join("secret.wav"))]}));
     assert!(failed && denied.contains("outside the read root") && !denied.contains(SECRET), "{denied}");

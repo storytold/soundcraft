@@ -177,23 +177,31 @@ fn error_result(e: &str) -> Value {
 
 /// The engine places each import at the same position, overwriting earlier clips on a shared destination.
 fn check_import_audio_args(args: &Value) -> Result<(), String> {
-    let count = match (args.get("path"), args.get("paths")) {
-        (Some(_), Some(_)) => return Err("supply either `path` or `paths`, not both".into()),
-        (Some(path), None) if path.is_string() => 1,
-        (Some(_), None) => return Err("`path` must be a string".into()),
-        (None, Some(paths)) => {
+    // A null argument is an omitted one, as in the engine.
+    let present = |key: &str| args.get(key).filter(|value| !value.is_null());
+    let path = present("path");
+    if path.is_some_and(|path| !path.is_string()) {
+        return Err("`path` must be a string".into());
+    }
+    let paths = match present("paths") {
+        Some(paths) => {
             let paths = paths.as_array().ok_or("`paths` must be an array of strings")?;
             if let Some(index) = paths.iter().position(|path| !path.is_string()) {
                 return Err(format!("entry {} in `paths` must be a string", index + 1));
             }
             paths.len()
         }
-        (None, None) => 0,
+        None => 0,
     };
+    // An empty list beside a `path` names no source.
+    if path.is_some() && paths > 0 {
+        return Err("supply either `path` or `paths`, not both".into());
+    }
+    let count = usize::from(path.is_some()) + paths;
     if count == 0 {
         return Err("`path` or `paths` required".into());
     }
-    if count > 1 && (args.get("track").is_some() || args.get("new_tracks").and_then(Value::as_bool) == Some(false)) {
+    if count > 1 && (present("track").is_some() || args.get("new_tracks").and_then(Value::as_bool) == Some(false)) {
         return Err("import one file at a time onto an existing track".into());
     }
     Ok(())
