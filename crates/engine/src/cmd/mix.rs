@@ -1,11 +1,12 @@
 //! Mixer, insert, send and automation commands.
 use super::{
-    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param, str_param, tracks_required,
+    CommandSpec, always, bad, bool_or, f32_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param, str_param, track_param,
+    tracks_required,
 };
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId};
+use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -129,6 +130,15 @@ pub fn specs() -> Vec<CommandSpec> {
             insert_params
         ),
         cmd!("mix.insert_move", "Move Insert", [], None, "{track?, from, to}", has_selection, insert_move),
+        cmd!(
+            "mix.insert_transfer",
+            "Move or Copy Insert",
+            [],
+            None,
+            "{track?, slot, to_track?, to_slot, copy?: false}: moves (or copies) an insert with its settings, plugin state and automation, replacing whatever `to_slot` holds",
+            has_selection,
+            insert_transfer
+        ),
         cmd!(
             "mix.send",
             "Assign Send",
@@ -497,13 +507,19 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         InsertTargets::One(t) => {
             let s = e.session_mut();
             let tr = s.track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
+            // As for many tracks: a track that can't take the plugin is refused, not given an insert that does nothing.
+            if let Some(reason) = insert_unsuitable(tr, info) {
+                return Err(bad("mix.insert", reason));
+            }
             let slot = explicit
                 .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
                 .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?;
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
                 *sl = Some(ins);
             }
-            return Ok(json!({"track": t, "slot": slot, "plugin": info.id}));
+            // A new insert is a new instance, even of the plugin the slot held.
+            e.replace_plugin_state(t, slot);
+            return Ok(with_recent(e, info.id, json!({"track": t, "slot": slot, "plugin": info.id})));
         }
         InsertTargets::Many(ids) => ids,
     };
@@ -531,14 +547,27 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     if let (false, Some(slot)) = (fill.is_empty(), slot) {
-        let s = e.session_mut();
         for t in fill {
-            if let Some(sl) = s.track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)) {
+            if let Some(sl) = e.session_mut().track_mut(t).and_then(|tr| tr.mixer.inserts.get_mut(slot)) {
                 *sl = Some(ins.clone());
+                // As on one track: each new insert is a new instance.
+                e.replace_plugin_state(t, slot);
             }
         }
     }
-    Ok(json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped}))
+    let took = !inserted.is_empty();
+    let reply = json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped});
+    // Recent only when a track took it.
+    Ok(if took { with_recent(e, info.id, reply) } else { reply })
+}
+
+/// Notes an inserted plugin in the plugin windows' Recent list; a save that fails keeps it for this run and says so
+/// in the reply's `warnings`.
+fn with_recent(e: &mut Engine, plugin: &str, mut reply: Value) -> Value {
+    if let Some(warning) = super::plugins::note_recent(e, plugin) {
+        reply["warnings"] = json!([warning]);
+    }
+    reply
 }
 
 fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -687,20 +716,133 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"set": n}))
 }
 
+/// The used insert slots `mix.insert_transfer` or `mix.insert_move` would take plugins from or
+/// replace (both slots of either; see [`Engine::plugin_slots_moved`]). A replaced plugin's live
+/// state is what Undo brings back, so it must be stored first too. A move the command would refuse
+/// for its destination (a bad slot, the slot it is already in) names none.
+pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    let slots = match id {
+        "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, dst, _)| vec![src, dst]).unwrap_or_default(),
+        "mix.insert_move" => {
+            match (tracks_required(e, id, p).ok().and_then(|t| t.first().copied()), slot_of(p, "from", INSERT_SLOTS), slot_of(p, "to", INSERT_SLOTS))
+            {
+                (Some(t), Some(from), Some(to)) if from != to => vec![(t, from), (t, to)],
+                _ => Vec::new(),
+            }
+        }
+        _ => Vec::new(),
+    };
+    let used = |&(t, k): &(TrackId, usize)| e.session().track(t).is_some_and(|tr| tr.mixer.inserts.get(k).is_some_and(Option::is_some));
+    slots.into_iter().filter(used).collect()
+}
+
 fn insert_move(e: &mut Engine, p: &Value) -> Result<Value> {
     let t = tracks_required(e, "mix.insert_move", p)?.first().copied().ok_or_else(|| bad("mix.insert_move", "no track"))?;
     let from = slot_of(p, "from", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`from` slot"))?;
     let to = slot_of(p, "to", INSERT_SLOTS).ok_or_else(|| bad("mix.insert_move", "`to` slot"))?;
+    if from == to {
+        return Ok(json!({}));
+    }
     if let Some(tr) = e.session_mut().track_mut(t) {
         tr.mixer.inserts.swap(from, to);
     }
+    // Two instances of one plugin swapped must swap their live settings too.
+    e.replace_plugin_state(t, from);
+    e.replace_plugin_state(t, to);
     Ok(json!({}))
+}
+
+/// Drag (or Option-drag) of an insert onto another slot. Plugin automation lanes are keyed by
+/// slot, so they go with the insert, and the replaced plugin's lanes go with it. The destination's
+/// state is replaced on purpose, so its live instance takes the stored one even when the plugin
+/// there once held the same bytes.
+/// Every refusal of `mix.insert_transfer`, checked before anything changes: its source and
+/// destination slots and whether it copies. [`plugin_slots_moved`] names slots only when this
+/// passes, so a host never reads a plugin's state for a transfer the command would refuse.
+fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (TrackId, usize), bool)> {
+    const CMD: &str = "mix.insert_transfer";
+    let (t, from) = track_slot(e, p, CMD, INSERT_SLOTS)?;
+    let to_t = track_param(e, CMD, p, "to_track")?.unwrap_or(t);
+    let to = slot_of(p, "to_slot", INSERT_SLOTS).ok_or_else(|| bad(CMD, "`to_slot` must be 0..9 or a..j"))?;
+    let copy = super::flag_param(p, CMD, "copy")?;
+    if (t, from) == (to_t, to) {
+        return Err(bad(CMD, "the insert is already in that slot"));
+    }
+    let s = e.session();
+    let ins = s.track(t).ok_or_else(|| bad(CMD, "no track"))?.mixer.inserts.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
+    let to_track = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    // The same rule as `mix.insert`: only audio-path tracks have inserts, and those get audio only,
+    // so an instrument plugin there would play nothing.
+    let reason = match super::clap::plugin_info(&ins.plugin) {
+        Some(info) => insert_unsuitable(to_track, info),
+        None => (!to_track.kind.is_audio_path()).then_some("no inserts on this kind of track"),
+    };
+    if let Some(reason) = reason {
+        return Err(bad(CMD, reason));
+    }
+    Ok(((t, from), (to_t, to), copy))
+}
+
+fn insert_transfer(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "mix.insert_transfer";
+    let ((t, from), (to_t, to), copy) = insert_transfer_checked(e, p)?;
+    let (from8, to8) = (u8::try_from(from).map_err(|_| bad(CMD, "slot"))?, u8::try_from(to).map_err(|_| bad(CMD, "slot"))?);
+    let is_slot = |l: &AutomationLane, k: u8| matches!(&l.param, AutoParam::Plugin { slot, .. } if *slot == k);
+    let s = e.session();
+    let src = s.track(t).ok_or_else(|| bad(CMD, "no track"))?;
+    let ins = src.mixer.inserts.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
+    let lanes: Vec<AutomationLane> = src.automation.iter().filter(|l| is_slot(l, from8)).cloned().collect();
+    // A lane left on show for the emptied slot would take Pencil points for whatever goes there next.
+    let shown = match AutoParam::parse(&src.view) {
+        Some(AutoParam::Plugin { slot, param }) if slot == from8 && !copy => Some(param),
+        _ => None,
+    };
+    // Whether the plugin moved in has a parameter (a hosted plugin's are known only while it runs).
+    let info = super::clap::plugin_info(&ins.plugin);
+    let new_has = |param: &str| info.is_some_and(|i| i.param(param).is_some());
+    let s = e.session_mut();
+    if !copy && let Some(tr) = s.track_mut(t) {
+        if let Some(sl) = tr.mixer.inserts.get_mut(from) {
+            *sl = None;
+        }
+        tr.automation.retain(|l| !is_slot(l, from8));
+        if shown.is_some() {
+            tr.view = "volume".into();
+        }
+    }
+    let tr = s.track_mut(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    if let Some(sl) = tr.mixer.inserts.get_mut(to) {
+        *sl = Some(ins);
+    }
+    tr.automation.retain(|l| !is_slot(l, to8));
+    for mut l in lanes {
+        if let AutoParam::Plugin { slot, .. } = &mut l.param {
+            *slot = to8;
+        }
+        tr.automation.push(l);
+    }
+    if let Some(param) = shown {
+        tr.view = format!("plugin:{}:{param}", char::from(b'a' + to8));
+    } else if let Some(AutoParam::Plugin { slot, param }) = AutoParam::parse(&tr.view)
+        && slot == to8
+        && !new_has(&param)
+    {
+        // The replaced plugin's lane was on show: the plugin now there may not have it.
+        tr.view = "volume".into();
+    }
+    e.replace_plugin_state(to_t, to);
+    Ok(json!({"track": to_t, "slot": to}))
+}
+
+/// Resolve the track and optional explicit slot used by `mix.send`. No slot means first free.
+pub fn send_slot_target(e: &Engine, p: &Value) -> Result<(TrackId, Option<usize>)> {
+    let t = tracks_required(e, "mix.send", p)?.first().copied().ok_or_else(|| bad("mix.send", "no track"))?;
+    Ok((t, optional_slot(p, "mix.send", SEND_SLOTS)?))
 }
 
 fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let bus = str_param(p, "bus").ok_or_else(|| bad("mix.send", "`bus` required"))?.to_string();
-    let t = tracks_required(e, "mix.send", p)?.first().copied().ok_or_else(|| bad("mix.send", "no track"))?;
-    let explicit = optional_slot(p, "mix.send", SEND_SLOTS)?;
+    let (t, explicit) = send_slot_target(e, p)?;
     let s = e.session_mut();
     let bid = s.bus_by_name(&bus).map(|b| b.id).ok_or_else(|| bad("mix.send", format!("no bus named \"{bus}\"")))?;
     let tr = s.track_mut(t).ok_or_else(|| bad("mix.send", "no track"))?;
@@ -718,8 +860,13 @@ fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"slot": slot, "bus": bid}))
 }
 
+/// Resolve the exact destination used by `mix.send_level`.
+pub fn send_level_target(e: &Engine, p: &Value) -> Result<(TrackId, usize)> {
+    track_slot(e, p, "mix.send_level", SEND_SLOTS)
+}
+
 fn send_level(e: &mut Engine, p: &Value) -> Result<Value> {
-    let (t, slot) = track_slot(e, p, "mix.send_level", SEND_SLOTS)?;
+    let (t, slot) = send_level_target(e, p)?;
     let s = e.session_mut();
     let sl = s
         .track_mut(t)
