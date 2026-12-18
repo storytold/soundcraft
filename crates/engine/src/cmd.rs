@@ -6,6 +6,8 @@ use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
+pub use track_paths::{PathRef, PathView, path_view, tracks_using_path};
+
 mod aaf;
 mod audio_midi;
 mod audiosuite;
@@ -26,6 +28,7 @@ mod mix;
 mod more_util;
 mod options;
 mod plugin_state;
+mod plugins;
 mod query;
 mod room_tone;
 pub(crate) mod sampler;
@@ -35,6 +38,7 @@ mod surround;
 mod tab;
 pub(crate) mod track;
 mod track_more;
+mod track_paths;
 mod transport;
 mod video;
 mod view;
@@ -71,6 +75,7 @@ mod panic_probe {
 }
 
 pub use clip_more::is_looped;
+pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub use midi::{MidiEditorTool, MidiEditorView};
@@ -78,6 +83,7 @@ pub use midi::{MidiEditorTool, MidiEditorView};
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
+pub use track::{duplicate_group_name, group_show_only_available, group_show_only_changes};
 
 pub type Run = fn(&mut Engine, &Value) -> Result<Value>;
 /// `Err(reason)` = disabled.
@@ -162,6 +168,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(midi::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
+        v.extend(track_paths::specs());
         v.extend(clip_more::specs());
         v.extend(clip_list::specs());
         v.extend(auto_rename::specs());
@@ -171,6 +178,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(vst3::specs());
         v.extend(surround::specs());
         v.extend(plugin_state::specs());
+        v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
         v.extend(video::specs());
