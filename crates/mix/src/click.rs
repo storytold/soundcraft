@@ -15,20 +15,46 @@ pub fn render(s: &Session, pos: Samples, frames: usize, main: &mut [Vec<f32>]) {
     let normal = (note_hz(s.edit.value("click.normal_note", 72.0)), s.edit.value("click.normal_velocity", 100.0));
     // Start one blip length early so a click that began in an earlier block still rings into this one.
     let t0 = s.tempo.samples_to_ticks(pos.saturating_sub(len), sr).max(0).saturating_sub(1);
-    let mut tick = t0.saturating_sub(s.tempo.bar_beat_at_tick(t0).tick);
-    // Blocks hold a few beats at most; the guard only protects against a malformed tempo map.
+    let configured = s.edit.values.get("click.note_value").copied().filter(|v| [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0].contains(v));
+    // Start at the event immediately before this block, rather than rescanning from the bar start
+    // for every audio callback. Keep the preceding event so its blip can ring into this block.
+    let start = bar_start_tick(s, t0);
+    let interval = click_interval(s, start, configured);
+    let offset = t0.saturating_sub(start).max(0);
+    let mut tick = start.saturating_add(offset / interval * interval);
+    // Blocks hold a few clicks at most; the guard only protects against a malformed tempo map.
     for _ in 0..4096 {
         let at = s.tempo.tick_to_samples(tick, sr);
         if at >= end {
             break;
         }
         if at.saturating_add(len) > pos {
-            let (hz, vel) = if s.tempo.bar_beat_at_tick(tick).beat == 1 { accent } else { normal };
+            let bb = s.tempo.bar_beat_at_tick(tick);
+            let (hz, vel) = if bb.beat == 1 && bb.tick == 0 { accent } else { normal };
             let amp = gain * (vel.clamp(1.0, 127.0) / 127.0);
             blip(main, at - pos, frames, hz, amp as f32, rate);
         }
-        tick = tick.saturating_add(s.tempo.meter_at_tick(tick).ticks_per_beat());
+        let interval = click_interval(s, tick, configured);
+        let next = tick.saturating_add(interval);
+        let bb = s.tempo.bar_beat_at_tick(tick);
+        let next_bar = s.tempo.tick_at_bar_beat(soundcraft_time::BarBeat { bar: bb.bar.saturating_add(1), beat: 1, tick: 0 });
+        tick = if next >= next_bar { next_bar } else { next };
     }
+}
+
+fn click_interval(s: &Session, tick: i64, configured: Option<f64>) -> i64 {
+    if let Some(denominator) = configured {
+        let base = (960.0 * 4.0 / denominator).round() as i64;
+        if s.edit.flag("click.dotted") { base.saturating_mul(3) / 2 } else { base }
+    } else {
+        s.tempo.meter_at_tick(tick).ticks_per_beat()
+    }
+    .max(1)
+}
+
+fn bar_start_tick(s: &Session, tick: i64) -> i64 {
+    let bb = s.tempo.bar_beat_at_tick(tick);
+    s.tempo.tick_at_bar_beat(soundcraft_time::BarBeat { bar: bb.bar, beat: 1, tick: 0 }).max(0)
 }
 
 /// Adds one decaying sine blip whose first sample sits `rel` frames into the block (negative

@@ -83,7 +83,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!(noundo "setup.current_feet_frames", "Current Feet+Frames Position...", ["Setup"], None, "{feet_frames: 'F+FF'} — the feet+frames reading at the insertion point", always, current_feet_frames),
         cmd!(noundo "setup.external_timecode_offset", "External Timecode Offset...", ["Setup"], None, "{frames?: ±, samples?: ±} — offset applied to incoming timecode", always, |e, p| offset_setting(e, p, "sync.external_offset")),
         cmd!(noundo "setup.video_sync_offset", "Video Sync Offset...", ["Setup"], None, "{frames?: ±, samples?: ±} — offset between audio and video playback", always, |e, p| offset_setting(e, p, "video.sync_offset")),
-        cmd!(noundo "setup.click_countoff", "Click/Countoff...", ["Setup"], None, "{volume_db?: -60..12, accent_note?: 0..127, normal_note?: 0..127, accent_velocity?, normal_velocity?, countoff?: bool, countoff_bars?: 1..16, only_during_record?: bool}", always, click_countoff),
+        cmd!(noundo "setup.click_countoff", "Click/Countoff...", ["Setup"], None, "{volume_db?: -60..12, accent_note?: 0..127, normal_note?: 0..127, accent_velocity?, normal_velocity?, note_value?: null|1|2|4|8|16|32|64, dotted?: bool, countoff?: bool, countoff_bars?: 1..16, only_during_record?: bool}", always, click_countoff),
         cmd!(query "setup.keyboard_shortcuts", "Keyboard Shortcuts...", ["Setup"], None, "{filter?} — every command shortcut", always, |_, p| {
             let f = str_param(p, "filter").map(str::to_ascii_lowercase);
             let rows: Vec<Value> = command_specs()
@@ -442,6 +442,14 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
     store_value(&mut s.edit, p, "normal_note", "click.normal_note", 0.0, 127.0);
     store_value(&mut s.edit, p, "accent_velocity", "click.accent_velocity", 1.0, 127.0);
     store_value(&mut s.edit, p, "normal_velocity", "click.normal_velocity", 1.0, 127.0);
+    if p.get("note_value").is_some_and(Value::is_null) {
+        s.edit.values.remove("click.note_value");
+    } else if let Some(value) = p.get("note_value").and_then(Value::as_u64).filter(|v| [1, 2, 4, 8, 16, 32, 64].contains(v)) {
+        s.edit.values.insert("click.note_value".to_string(), value as f64);
+    }
+    if let Some(dotted) = p.get("dotted").and_then(Value::as_bool) {
+        s.edit.set_flag("click.dotted", dotted);
+    }
     if let Some(v) = p.get("countoff").and_then(Value::as_bool) {
         s.edit.countoff = v;
     }
@@ -457,6 +465,8 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
         "normal_note": s.edit.value("click.normal_note", 72.0),
         "accent_velocity": s.edit.value("click.accent_velocity", 127.0),
         "normal_velocity": s.edit.value("click.normal_velocity", 100.0),
+        "note_value": s.edit.values.get("click.note_value").copied(),
+        "dotted": s.edit.flag("click.dotted"),
         "countoff": s.edit.countoff,
         "countoff_bars": s.edit.countoff_bars,
         "only_during_record": s.edit.flag("click.only_during_record"),
@@ -731,6 +741,23 @@ mod tests {
         assert_eq!(r["volume_db"], -12.0);
         assert_eq!(e.session().edit.countoff_bars, 4);
         assert!(e.session().edit.countoff);
+    }
+
+    #[test]
+    fn click_note_value_settings_round_trip_and_reject_invalid_denominators() {
+        let mut e = Engine::default();
+        let configured = e.execute("setup.click_countoff", &json!({"note_value": 4, "dotted": true})).unwrap();
+        assert_eq!(configured["note_value"].as_f64(), Some(4.0));
+        assert_eq!(configured["dotted"], true);
+        let saved = e.session().to_json().unwrap();
+        let mut restored = Engine::new(soundcraft_model::Session::from_json(&saved).unwrap());
+        let readback = restored.execute("setup.click_countoff", &json!({})).unwrap();
+        assert_eq!(readback["note_value"].as_f64(), Some(4.0));
+        assert_eq!(readback["dotted"], true);
+        let unchanged = restored.execute("setup.click_countoff", &json!({"note_value": 3})).unwrap();
+        assert_eq!(unchanged["note_value"].as_f64(), Some(4.0));
+        let reset = restored.execute("setup.click_countoff", &json!({"note_value": null})).unwrap();
+        assert!(reset["note_value"].is_null());
     }
 
     #[test]
