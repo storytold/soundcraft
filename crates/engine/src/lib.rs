@@ -23,6 +23,7 @@ pub mod io;
 pub use io::managed;
 pub mod no_input;
 pub mod score;
+mod selection_repeat;
 
 use serde_json::{Value, json};
 use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};

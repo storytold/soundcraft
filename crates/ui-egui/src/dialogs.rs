@@ -1045,6 +1045,21 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     setup_forms::close_stale(app);
 }
 
+/// The whole-number range a number dialog's command takes, if it takes only whole numbers.
+fn whole_count(cmd: &str) -> Option<(f64, f64)> {
+    (cmd == "edit.repeat").then_some((1.0, 999.0))
+}
+
+/// The parameters a number dialog sends: a whole-number command gets its value rounded into range.
+fn number_params(cmd: &str, key: &str, value: f64) -> Value {
+    let value = match whole_count(cmd) {
+        Some((low, high)) if value.is_finite() => value.round().clamp(low, high),
+        Some((low, _)) => low,
+        None => value,
+    };
+    if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key: value}) }
+}
+
 /// Runs a dialog's command, or what `SaveChanges` carries on with.
 fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
@@ -1202,6 +1217,16 @@ fn loop_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, sta
 mod tests {
     use super::*;
     use crate::dialogs::new_tracks::set_new_track_kind;
+
+    #[test]
+    fn the_repeat_dialog_sends_a_whole_count_in_range() {
+        for (typed, sent) in [(2.5, 3.0), (2.4, 2.0), (0.2, 1.0), (-4.0, 1.0), (1500.0, 999.0), (f64::NAN, 1.0)] {
+            assert_eq!(number_params("edit.repeat", "count", typed), json!({"count": sent}), "typed {typed}");
+        }
+        // Other number dialogs keep their fractions.
+        assert_eq!(number_params("midi.transpose", "semitones", 2.5), json!({"semitones": 2.5}));
+        assert_eq!(number_params("edit.shift", "by_seconds", 0.25), json!({"by": {"seconds": 0.25}}));
+    }
 
     /// Opens and settles the dialog for a chosen desktop operating system.
     fn tracks_dialog(os: egui::os::OperatingSystem) -> (egui::Context, SoundApp) {
