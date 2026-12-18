@@ -159,10 +159,13 @@ impl SoundApp {
             self.ui.status.clear();
         }
         // The audio input records from now, which is about this far past the start point on the
-        // playhead: the audio takes go where the audio engine says it was, or, in a loop pass,
-        // open with that much silence.
-        let since = self.engine.session().sample_rate.samples(feed.now_micros().saturating_sub(at).max(0) as f64 / 1e6);
-        self.place_audio_after(since.max(0) as Samples);
+        // playhead (the audio engine adds the output latency, see `play_from_event`): the audio
+        // takes go where the audio engine says it was, or, in a loop pass, open with that much
+        // silence.
+        let rate = self.engine.session().sample_rate;
+        let lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate.hz()));
+        let since = rate.samples(feed.now_micros().saturating_sub(at).max(0) as f64 / 1e6);
+        self.place_audio_after((since.max(0) as Samples).saturating_add(lag));
     }
 
     /// The audio takes of the pass start `since` frames after its start point, as measured

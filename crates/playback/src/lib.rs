@@ -584,9 +584,10 @@ impl Player {
 
     /// [`Self::play`] for a record pass that Wait for Note started: the MIDI event that arrived
     /// at `at` ([`midi::MidiFeed::waited_event`]) is at `from`. The playhead starts as far past
-    /// `from` as the time since then, so what was played after that event keeps its place
-    /// relative to it, and the events that arrived before this command are written into the take
-    /// at their places from `from` on. Recording has to be on already.
+    /// `from` as the time since then plus the output latency ([`Self::heard_lag`]), so what the
+    /// player hears and what was played after that event keep their places relative to it, and
+    /// the events that arrived before this command are written into the take at their places from
+    /// `from` on. Recording has to be on already.
     pub fn play_from_event(&self, from: Samples, end: Option<Samples>, looped: Option<Range>, at: i64) {
         self.shared.event_start.store(i64::MIN, Ordering::Relaxed);
         self.shared.position.store(from, Ordering::Relaxed);
@@ -648,8 +649,8 @@ impl Player {
     }
 
     /// How far past `from` the audio engine started the playhead of the last
-    /// [`Self::play_from_event`] (the time from the event to the block it started in), once it
-    /// has.
+    /// [`Self::play_from_event`] (the time from the event to the block it started in, plus the
+    /// output latency), once it has.
     pub fn event_start(&self) -> Option<Samples> {
         Some(self.shared.event_start.load(Ordering::Relaxed)).filter(|s| *s != i64::MIN)
     }

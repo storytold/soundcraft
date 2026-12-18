@@ -383,12 +383,22 @@ impl AudioState {
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::PlayFromEvent { from, end, looped, at } => {
                     let looped = looped.filter(|r| super::loops(*r));
-                    // The playhead is where it would be had it started with the event, inside
-                    // what is to be played.
+                    // The event is at `from`, and the player hears the timeline go on from it:
+                    // the playhead is where it would be had it started with the event, plus the
+                    // output latency, since what is rendered now is heard that much later. The
+                    // held events are placed by their time after the event and the live ones by
+                    // the heard playhead (`TakeWriter::at`), which both count from the event, so
+                    // the first live events never land before the held ones. Inside what is to
+                    // be played.
                     let room = looped.map(|l| l.end).or(end).map_or(i64::MAX, |e| e.saturating_sub(from).saturating_sub(1).max(0));
-                    let since = self.midi.as_ref().map_or(0, |f| self.frames_since(f.clock(), at)).min(room);
+                    let lag = self.heard_lag(self.session.sample_rate.as_f64(), self.speed());
+                    let since = self.midi.as_ref().map_or(0, |f| self.frames_since(f.clock(), at)).saturating_add(lag).min(room);
                     self.pos = from.saturating_add(since);
                     self.shared.event_start.store(since, Ordering::Relaxed);
+                    // Nothing before the event was heard in this pass, and its take starts empty:
+                    // `write_held` says how far the held events reach.
+                    self.heard_from = from;
+                    self.midi_reach = Samples::MIN;
                     self.end = end;
                     self.looped = looped;
                     self.midi_wraps = 0;
@@ -455,7 +465,9 @@ impl AudioState {
     }
 
     /// Wait for Note: write the events held since the one that arrived at `at` into the take, at
-    /// their places from `from` on (never past the playhead), and let the rest go.
+    /// their places from `from` on (never past the playhead), and let the rest go. The take's
+    /// reach (`midi_reach`) moves to the last of them, so a live event read later is never placed
+    /// before what was held.
     fn write_held(&mut self, from: Samples, at: i64) {
         let held = std::mem::take(&mut self.midi_held);
         let overflow = self.midi_held_lost.take();
@@ -464,17 +476,23 @@ impl AudioState {
         {
             let kept = |stamp: i64| stamp >= at && stamp <= feed.record_until();
             let place = |stamp: i64| from.saturating_add(self.frames_since(stamp, at)).min(self.pos.saturating_sub(1).max(from));
+            let mut reach = self.midi_reach;
             for (stamp, e) in held.iter().filter(|(stamp, _)| kept(*stamp)) {
+                let at = place(*stamp);
                 if e.status == midi::RecordedMidi::LOST {
-                    feed.record_lost(place(*stamp), midi_port_bit(e.port));
+                    feed.record_lost(at, midi_port_bit(e.port));
                 } else {
-                    feed.record(place(*stamp), e);
+                    feed.record(at, e);
                 }
+                reach = reach.max(at);
             }
             // What did not fit came after all of it.
             if let Some((stamp, ports)) = overflow.filter(|(stamp, _)| kept(*stamp)) {
-                feed.record_lost(place(stamp), ports);
+                let at = place(stamp);
+                feed.record_lost(at, ports);
+                reach = reach.max(at);
             }
+            self.midi_reach = reach;
         }
         self.midi_held = held;
         self.midi_held.clear();

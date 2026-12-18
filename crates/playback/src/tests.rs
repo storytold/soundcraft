@@ -2323,6 +2323,56 @@ fn wait_for_note_puts_the_first_event_at_the_start_and_keeps_what_follows_in_its
     assert!(got[3].2 > got[2].2, "and on from there: {got:?}");
 }
 
+/// With an output latency, the first live events after a pass that a note started land after
+/// what was held for it, also when the callback that reads them runs late. The playhead starts
+/// the output latency further on, so what the player hears lines up with the note, and the live
+/// events (placed where they were heard) count from the note as the held ones do.
+#[test]
+fn wait_for_note_places_the_first_live_events_after_the_held_ones_with_an_output_latency() {
+    for late in [0i64, 5_000] {
+        let (mut st, tx, feed, ..) = keyboard_session();
+        // 5 ms: 240 frames at 48 kHz.
+        st.shared.output_latency.observe(Some(std::time::Duration::from_millis(5)));
+        let mut out = vec![0.0f32; 2048];
+        let mut ports = [0u64; 16];
+        ports[0] = u64::MAX;
+        st.fill(&mut out, 2); // the audio thread has the feed
+        feed.wait_for_event(ports, 1 << (0x9 & 7));
+        feed.set_clock(1_000);
+        feed.receive(0, &[0x90, 60, 100]);
+        st.fill(&mut out, 2);
+        // Held: a key just before the UI starts the pass, 19.9 ms after the first.
+        feed.set_clock(20_900);
+        feed.receive(0, &[0x90, 64, 100]);
+        st.fill(&mut out, 2);
+        let at = feed.waited_event().unwrap();
+        feed.set_clock(21_000);
+        feed.begin_pass_at(at);
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::PlayFromEvent { from: 48_000, end: None, looped: None, at }).unwrap();
+        feed.stop_waiting();
+        st.fill(&mut out, 2);
+        assert_eq!(st.shared.event_start.load(Ordering::Relaxed), 960 + 240, "20 ms after the note, plus the output latency");
+        // Live: a key 0.1 ms after the start, read by the next callback (1024 frames later, and
+        // `late` µs more).
+        feed.set_clock(21_100);
+        feed.receive(0, &[0x90, 67, 100]);
+        feed.set_clock(21_000 + 21_333 + late);
+        st.fill(&mut out, 2);
+        let mut rec = Vec::new();
+        feed.take_recorded(&mut rec);
+        let got: Vec<(u8, i64)> = rec.iter().map(|e| (e.data1, e.at)).collect();
+        assert_eq!(got.iter().map(|e| e.0).collect::<Vec<_>>(), [60, 64, 67], "late {late}: {got:?}");
+        assert_eq!(got[0].1, 48_000, "late {late}: the note that started the pass is at its start");
+        assert_eq!(got[1].1, 48_000 + 955, "late {late}: 19.9 ms later");
+        assert!(got[2].1 >= got[1].1, "late {late}: the live key is not before the held one: {got:?}");
+        if late == 0 {
+            // 20.1 ms after the note, to within a frame.
+            assert!((48_000 + 964..=48_000 + 966).contains(&got[2].1), "{got:?}");
+        }
+    }
+}
+
 /// Waiting, then started: the take of the held events, at 48 000 from the first.
 fn start_waited_pass(st: &mut AudioState, tx: &std::sync::mpsc::Sender<Cmd>, feed: &midi::MidiFeed) -> Vec<midi::RecordedMidi> {
     let mut out = vec![0.0f32; 2048];
