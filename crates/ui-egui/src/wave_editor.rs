@@ -54,7 +54,7 @@ impl Editor {
     }
 }
 pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
-    if soundcraft_engine::file_access::current().is_some() {
+    if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(text("Open the waveform editor locally").to_owned());
     }
     if p["value"] == false {
@@ -87,7 +87,7 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 
 pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     // Defer the whole editor, including local completions, to an unscoped pass.
-    if app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some() {
+    if app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
         ctx.request_repaint();
         return;
     }
