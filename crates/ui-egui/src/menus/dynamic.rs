@@ -124,10 +124,10 @@ pub fn run(app: &mut SoundApp, action: &Action) {
             }
         }
         Action::ScanClap => {
-            soundcraft_clap_host::scan();
+            let _ = soundcraft_clap_host::scan_in_background();
         }
         Action::ScanVst3 => {
-            soundcraft_vst3_host::scan();
+            let _ = soundcraft_vst3_host::scan_in_background();
         }
     }
 }
