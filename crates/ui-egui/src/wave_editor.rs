@@ -60,7 +60,10 @@ impl Editor {
         app.engine.session().pool.get(self.key.0).is_some_and(|a| std::ptr::eq(std::sync::Arc::as_ptr(a), self.displayed.as_ptr()))
     }
 }
-pub(crate) fn import_finished(app: &mut SoundApp) {
+pub(crate) fn import_finished(app: &mut SoundApp, owner: Option<u64>) {
+    if owner != Some(app.wave_generation) {
+        return;
+    }
     if let Some(ed) = app.wave_editor.as_mut()
         && ed.message == text("Import queued")
     {
@@ -122,7 +125,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     if current != ed.key || replaced {
         match Editor::at_page(app, ed.clip, if current.2 == ed.key.2 { ed.page } else { 0 }) {
             Ok(mut fresh) => {
-                if current.2 == ed.key.2 {
+                if current.2 == ed.key.2 || fresh.audio[0].len() == ed.audio[0].len() {
                     fresh.selection = ed.selection;
                     fresh.view = ed.view;
                     fresh.band = ed.band;
@@ -189,8 +192,14 @@ impl Editor {
         if soundcraft_engine::file_access::current().is_some() {
             return Err(text("Open the waveform editor locally").to_owned());
         }
-        let key = key(app, clip).ok_or_else(|| text("Select one audio clip").to_owned())?;
-        let view = files::page(app.engine.session(), clip, page).map_err(|e| e.to_string())?;
+        let key = key(app, clip).ok_or_else(|| {
+            if app.engine.session().find_clip(clip).is_some_and(|(_, c)| c.is_audio() && c.stretch != 1.) {
+                text("Consolidate stretched audio before editing its samples").to_owned()
+            } else {
+                text("Select one audio clip").to_owned()
+            }
+        })?;
+        let view = files::browse(app.engine.session(), clip, page).map_err(|e| e.to_string())?;
         let audio = soundcraft_engine::cmd::waveform::samples(&view, clip).map_err(|e| e.to_string())?;
         let n = audio[0].len();
         Ok(Self {
@@ -338,12 +347,13 @@ impl Editor {
             Mode::Brush => !self.tools.points.is_empty(),
         };
         self.monitor_controls(ui, app, ready && !busy, shaped || self.band.is_some(), brush);
-        ui.add_enabled_ui(ready && !busy && !soundcraft_engine::edit::locked(c), |ui| {
+        let editable = !soundcraft_engine::edit::locked(c);
+        ui.add_enabled_ui(ready && !busy, |ui| {
             ui.horizontal_wrapped(|ui| {
                 if shaped || self.band.is_some() {
                     let r = ui.label(text("Repair strength"));
                     ui.add(egui::DragValue::new(&mut self.tools.strength).range(1.0..=100.0).suffix(" %")).labelled_by(r.id);
-                    if ui.button(text("Repair selection")).clicked() {
+                    if ui.add_enabled(editable, egui::Button::new(text("Repair selection"))).clicked() {
                         op = Some("repair");
                     }
                     ui.separator();
@@ -353,6 +363,9 @@ impl Editor {
                 }
                 let label = ui.label(text("Gain"));
                 ui.add(egui::DragValue::new(&mut self.db).speed(0.25).range(-96.0..=24.0).suffix(" dB")).labelled_by(label.id);
+                if !editable {
+                    return;
+                }
                 if ui.button(text(if shaped || self.band.is_some() { "Apply band gain" } else { "Apply gain" })).clicked() {
                     op = Some(if shaped || self.band.is_some() { "band" } else { "gain" });
                 }
@@ -362,7 +375,7 @@ impl Editor {
                         ("fade_in", "Fade In"),
                         ("fade_out", "Fade Out"),
                         ("reverse", "Reverse"),
-                        ("trim", "Trim to selection"),
+                        ("trim", "Trim to selection (all channels)"),
                     ] {
                         if ui.button(text(name)).clicked() {
                             op = Some(id);
@@ -422,7 +435,11 @@ impl Editor {
             ui.horizontal_wrapped(|ui|{
                 let r=ui.label(text("File path"));
                 ui.text_edit_singleline(&mut self.path).labelled_by(r.id);
+                #[cfg(target_arch="wasm32")]
+                if ui.button(text("Import file")).clicked(){crate::menus::invoke_menu(app,"file.import_audio","");}
+                #[cfg(not(target_arch="wasm32"))]
                 if ui.button(text("Import file")).clicked(){
+                    app.wave_generation=app.wave_generation.wrapping_add(1);
                     crate::import::queue_wave(app,json!({"path":self.path,"wave_editor_epoch":app.doc_epoch,"wave_generation":app.wave_generation}));
                     self.message=text("Import queued").to_string();
                 }
@@ -430,7 +447,7 @@ impl Editor {
                     ui.horizontal_wrapped(|ui|{
                         ui.label(text("Sample clipboard and splices use both channels"));for (action,label) in [("file.wave_save","Save selection as WAV"),("clip.wave_copy","Copy samples"),("cut","Cut samples"),("delete","Delete samples"),("paste","Replace with paste")]{
                             if ui.button(text(label)).clicked(){
-                                let id=if action.contains('.') {action}else{"clip.waveform_edit"};
+                                self.attempts=self.attempts.wrapping_add(1);let id=if action.contains('.') {action}else{"clip.waveform_edit"};
                                 let p=json!({"clip":self.clip.0,"start":self.selection.start,"page":self.page,"end":self.selection.end,"operation":action,"path":self.path});
                                 self.message=match app.run(id,p){Ok(v) if v["download_requested"]==true=>text("Download requested").to_owned(),Ok(v)=>v["export_warning"].as_str().map_or_else(||text("Done").to_owned(),str::to_owned),Err(e)=>e};
                             }
@@ -553,7 +570,7 @@ impl Editor {
     fn select(
         &mut self,
         res: &egui::Response,
-        spec: Rect,
+        (wave, spec): (Rect, Rect),
         sample: impl Fn(f32) -> usize,
         frequency: impl Fn(f32) -> f32,
         nyquist: f32,
@@ -565,7 +582,7 @@ impl Editor {
         // Keep the anchor until the control channel completes or cancels its drag.
         let down = down || scripted_drag;
         if pressed {
-            self.anchor = point.filter(|p| res.contains_pointer() && res.rect.contains(*p));
+            self.anchor = point.filter(|p| res.contains_pointer() && (wave.contains(*p) || spec.contains(*p)));
             if let Some(pt) = self.anchor {
                 self.anchor_sample = sample(pt.x);
             }
@@ -592,8 +609,9 @@ impl Editor {
             && origin.distance(pt) > 2.0
         {
             let (a, b) = (self.anchor_sample, sample(pt.x));
-            let start = a.min(b).min(end - 1);
-            self.selection = start..a.max(b).max(start + 1).min(end);
+            let limit = self.audio[0].len();
+            let start = a.min(b).min(limit - 1);
+            self.selection = start..a.max(b).max(start + 1).min(limit);
             self.band = spec.contains(origin).then(|| {
                 let (f, v) = (frequency(origin.y), frequency(pt.y));
                 let lo = f.min(v).min(nyquist - 1.0);
@@ -601,6 +619,7 @@ impl Editor {
             });
         } else if res.clicked()
             && let Some(pt) = point
+            && (wave.contains(pt) || spec.contains(pt))
         {
             self.selection = sample(pt.x).min(end - 1)..end;
             self.band = None;
@@ -644,7 +663,7 @@ impl Editor {
         let sample = |x: f32| view.start + (fraction(x) * view.len() as f32).round() as usize;
         let time_x = |i: usize| left + area.width() * ((i as f64 - view.start as f64) / view.len() as f64) as f32;
         let freq_y = |f: f32| spec.bottom() - (f / nyquist).sqrt() * spec.height();
-        self.select(&res, spec, sample, frequency, nyquist, scripted_drag);
+        self.select(&res, (wave, spec), sample, frequency, nyquist, scripted_drag);
         self.envelopes();
         self.analyse(ui.ctx());
         let bg = Color32::from_rgb(10, 21, 30);

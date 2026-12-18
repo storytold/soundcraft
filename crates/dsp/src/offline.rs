@@ -815,6 +815,9 @@ fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: u
 }
 /// Rack edits must reject invalid samples before the general renderer sanitizes them.
 pub fn render_checked(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32) -> Vec<Vec<f32>> {
+    if max_len(ch) > MAX_OFFLINE_SAMPLES {
+        return Vec::new();
+    }
     render_inner(ch, plugin, sample_rate, max_len(ch), false)
 }
 fn render_inner(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: usize, sanitize: bool) -> Vec<Vec<f32>> {
@@ -836,6 +839,7 @@ fn render_inner(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_
             }
         }
         plugin.process(&mut scratch, n);
+        plugin.idle();
         for (s, o) in scratch.iter().zip(out.iter_mut()) {
             for (i, v) in s.iter().take(n).enumerate() {
                 let idx = done + i;
