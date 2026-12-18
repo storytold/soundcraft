@@ -2,8 +2,8 @@
 
 use crate::{Engine, EngineError, Result};
 use serde_json::Value;
-use soundcraft_model::{ClipId, TrackId};
-use soundcraft_time::{Range, Samples};
+use soundcraft_model::{ClipId, Session, TrackId};
+use soundcraft_time::{BarBeat, Range, Samples, TICKS_PER_QUARTER, to_samples};
 use std::sync::OnceLock;
 
 mod aaf;
@@ -302,13 +302,83 @@ pub fn tracks_required(e: &Engine, cmd: &str, p: &Value) -> Result<Vec<TrackId>>
 
 pub use soundcraft_time::MAX_POSITION;
 
-/// Position from `key`: a number of samples, or `{"seconds": x}`, or a string in the main counter format.
-/// Values are clamped to ±[`MAX_POSITION`].
-pub fn position_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
-    Ok(position_param_raw(e, cmd, p, key)?.map(|v| v.clamp(-MAX_POSITION, MAX_POSITION)))
+enum MusicalTime {
+    Beats(i64),
+    Bar(BarBeat),
 }
 
-fn position_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+fn musical_time(cmd: &str, p: &Value, key: &str) -> Result<Option<MusicalTime>> {
+    let Some(unit) = p.get(key).and_then(Value::as_object) else { return Ok(None) };
+    let (beats, bars) = (unit.get("beats"), unit.get("bars"));
+    if beats.is_none() && bars.is_none() {
+        return Ok(None);
+    }
+    if unit.len() != 1 {
+        return Err(bad(cmd, format!("`{key}` must contain just one time unit")));
+    }
+    if let Some(beats) = beats {
+        let beats = beats.as_f64().ok_or_else(|| bad(cmd, format!("`{key}.beats` must be a number of quarter notes")))?;
+        return Ok(Some(MusicalTime::Beats(to_samples(beats * TICKS_PER_QUARTER as f64))));
+    }
+    let bar_beat = bars
+        .and_then(Value::as_str)
+        .and_then(|text| text.trim().split_once(':'))
+        .and_then(|(bar, beat)| Some(BarBeat { bar: bar.trim().parse().ok()?, beat: beat.trim().parse().ok()?, tick: 0 }))
+        .filter(|bb| bb.beat > 0)
+        .ok_or_else(|| bad(cmd, format!(r#"`{key}.bars` must be a "bar:beat" string with a positive beat"#)))?;
+    Ok(Some(MusicalTime::Bar(bar_beat)))
+}
+
+/// Timeline position from samples, a time string, or a seconds, quarter-note, or bar:beat object.
+/// Values are clamped to ±[`MAX_POSITION`].
+pub fn position_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+    let s = e.session();
+    let ticks = match musical_time(cmd, p, key)? {
+        Some(MusicalTime::Beats(ticks)) => ticks,
+        Some(MusicalTime::Bar(bb)) => {
+            let meter = s.tempo.meter_at_tick(s.tempo.bar_start_tick(bb.bar));
+            if bb.beat > i64::from(meter.numerator) {
+                return Err(bad(cmd, format!("`{key}.bars` specifies beat {} in a bar with {} beats", bb.beat, meter.numerator)));
+            }
+            s.tempo.tick_at_bar_beat(bb)
+        }
+        None => return sample_time_param(e, cmd, p, key),
+    };
+    Ok(Some(samples_at_tick(s, ticks).clamp(-MAX_POSITION, MAX_POSITION)))
+}
+
+fn samples_at_tick(s: &Session, tick: i64) -> Samples {
+    // Leave headroom for the tempo map's segment subtraction, even for huge input values.
+    s.tempo.tick_to_samples(tick.clamp(i64::MIN / 2, i64::MAX / 2), s.sample_rate)
+}
+
+/// A fixed sample amount with no single musical origin. Preserve its legacy input formats.
+pub(super) fn sample_amount_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+    if musical_time(cmd, p, key)?.is_some() {
+        return Err(bad(cmd, format!("`{key}` requires a fixed sample or time amount")));
+    }
+    sample_time_param(e, cmd, p, key)
+}
+
+fn range_length_param(e: &Engine, cmd: &str, p: &Value, start: Samples) -> Result<Option<Samples>> {
+    let s = e.session();
+    match musical_time(cmd, p, "length")? {
+        Some(MusicalTime::Beats(ticks)) => {
+            let start_tick = s.tempo.samples_to_ticks(start, s.sample_rate);
+            let end_tick = start_tick.saturating_add(ticks);
+            let length = samples_at_tick(s, end_tick).saturating_sub(samples_at_tick(s, start_tick));
+            Ok(Some(length.clamp(-MAX_POSITION, MAX_POSITION)))
+        }
+        Some(MusicalTime::Bar(_)) => Err(bad(cmd, "`length.bars` is a timeline position. Use `end.bars` or `length.beats`.")),
+        None => sample_time_param(e, cmd, p, "length"),
+    }
+}
+
+fn sample_time_param(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
+    Ok(sample_time_param_raw(e, cmd, p, key)?.map(|v| v.clamp(-MAX_POSITION, MAX_POSITION)))
+}
+
+fn sample_time_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Option<Samples>> {
     let Some(v) = p.get(key) else { return Ok(None) };
     let s = e.session();
     if let Some(n) = v.as_i64() {
@@ -349,7 +419,7 @@ fn position_param_raw(e: &Engine, cmd: &str, p: &Value, key: &str) -> Result<Opt
 pub fn range_param(e: &Engine, cmd: &str, p: &Value) -> Result<Range> {
     let mut st = if p.get("start").is_some_and(Value::is_null) { None } else { position_param(e, cmd, p, "start")? };
     let en = position_param(e, cmd, p, "end")?;
-    let len = position_param(e, cmd, p, "length")?;
+    let len = range_length_param(e, cmd, p, st.unwrap_or(e.session().edit.selection.start))?;
     if st.is_none() && (en.is_some() || len.is_some()) {
         st = Some(e.session().edit.selection.start);
     }
@@ -391,6 +461,59 @@ pub fn clip_ids_param(e: &Engine, p: &Value) -> Vec<ClipId> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn changing_tempo_and_meter() -> Engine {
+        let mut e = Engine::default();
+        let tempo = &mut e.session_mut().tempo;
+        tempo.set_tempo(0, 120.0).unwrap();
+        tempo.set_tempo(4 * TICKS_PER_QUARTER, 60.0).unwrap();
+        tempo.set_meter(4 * TICKS_PER_QUARTER, 3, 4).unwrap();
+        e
+    }
+
+    #[test]
+    fn timeline_positions_accept_musical_unit_objects() {
+        use serde_json::json;
+        let mut e = changing_tempo_and_meter();
+        for at in [json!({"beats": 6.0}), json!({"bars": "2:3"}), json!({"seconds": 4.0}), json!(192_000), json!("bars_beats:2|3|0")] {
+            let result = e.execute("transport.locate", &json!({"at": at})).unwrap();
+            assert_eq!(result["at"], 192_000);
+        }
+        // Bar three begins after the shorter three-beat bar, not after eight quarter notes.
+        assert_eq!(e.execute("transport.locate", &json!({"at": {"bars": "3:1"}})).unwrap()["at"], 240_000);
+        assert_eq!(position_param(&e, "transport.locate", &json!({"at": {"beats": 1e300}}), "at").unwrap(), Some(MAX_POSITION));
+    }
+
+    #[test]
+    fn range_beats_use_the_starting_tempo_and_preserve_the_sample_origin() {
+        use serde_json::json;
+        let mut e = changing_tempo_and_meter();
+        e.session_mut().edit.selection = Range::point(72_007);
+        let length = json!({"length": {"beats": 2}});
+        let across_tempo_change = range_param(&e, "edit.copy", &length).unwrap();
+        assert_eq!(across_tempo_change, Range::new(72_007, 144_007));
+        let from_zero = range_param(&e, "edit.copy", &json!({"start": 0, "length": {"beats": 2}})).unwrap();
+        assert_eq!(from_zero, Range::new(0, 48_000));
+        let with_end = range_param(&e, "edit.copy", &json!({"start": 72_000, "end": {"bars": "2:2"}})).unwrap();
+        assert_eq!(with_end, Range::new(72_000, 144_000));
+        let zero_length = range_param(&e, "edit.copy", &json!({"length": {"beats": 0}})).unwrap();
+        assert_eq!(zero_length, Range::point(72_007));
+    }
+
+    #[test]
+    fn rejects_ambiguous_musical_units_before_changing_the_session() {
+        use serde_json::json;
+        let mut e = changing_tempo_and_meter();
+        for at in
+            [json!({"seconds": 1.0, "beats": 2}), json!({"beats": "six"}), json!({"bars": "1:0"}), json!({"bars": "1:2:3"}), json!({"bars": "2:4"})]
+        {
+            assert!(e.execute("transport.locate", &json!({"at": at})).is_err());
+        }
+        assert!(range_param(&e, "edit.copy", &json!({"length": {"bars": "2:3"}})).is_err());
+        assert!(e.execute("options.pre_roll", &json!({"length": {"beats": 2}})).is_err());
+        assert_eq!(e.session().edit.selection, Range::point(0));
+        assert!(e.transport_requests.is_empty());
+    }
 
     #[test]
     fn ids_are_unique_and_documented() {
