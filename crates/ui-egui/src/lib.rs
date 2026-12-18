@@ -24,6 +24,7 @@ pub mod credits;
 pub mod dialogs;
 pub mod docking;
 pub mod edit_window;
+mod export;
 pub mod fonts;
 pub mod framework;
 pub mod icons;
@@ -648,6 +649,8 @@ pub struct SoundApp {
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]
     _palette_lock: theme::TestPaletteGuard,
+    #[cfg(test)]
+    captured_states_for_test: Option<soundcraft_playback::PluginStates>,
     /// Test-only count of synthetic batches acknowledged by a pass that received their events.
     #[cfg(test)]
     synthetic_applied_batches: u32,

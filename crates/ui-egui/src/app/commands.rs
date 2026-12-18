@@ -13,6 +13,14 @@ impl SoundApp {
         if let Some(r) = menus::run_ui_command(self, id, &params) {
             return r;
         }
+        if crate::export::is_detached(id) {
+            let result = self.export_engine().and_then(|mut copy| copy.execute(id, &params).map_err(|error| error.to_string()));
+            if let Err(error) = &result {
+                self.ui.status = crate::localization::error_text(error);
+                log::warn!("{id}: {error}");
+            }
+            return result;
+        }
         if id.starts_with("session.save") || id.starts_with("file.bounce") || id == "track.save_preset" {
             // Third-party plugins keep state the session can't see: store it first.
             self.capture_plugin_states();
