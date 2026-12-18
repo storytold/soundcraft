@@ -9,7 +9,11 @@ use soundcraft_ui_egui::{Services, SoundApp, edit_window};
 const SEC: i64 = 48_000;
 
 fn frame(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>) {
-    let raw = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
+    frame_after(ctx, app, events, 1.0 / 60.0);
+}
+fn frame_after(ctx: &egui::Context, app: &mut SoundApp, events: Vec<Event>, seconds: f64) {
+    let time = ctx.input(|i| i.time) + seconds;
+    let raw = RawInput { time: Some(time), screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1600.0, 1000.0))), events, ..Default::default() };
     ctx.run_ui(raw, |ui| {
         app.logic(ui.ctx());
         app.ui(ui);
@@ -132,7 +136,7 @@ fn spot_clicks_open_the_spot_dialog() {
     let (mut app, ctx, t, ids) = app("spot", "grabber", &[(SEC, SEC)]);
     let at = point(&app, t, SEC * 3 / 2);
     click(&ctx, &mut app, at);
-    frame(&ctx, &mut app, vec![]);
+    frame_after(&ctx, &mut app, vec![], 0.41);
     assert_eq!(app.dialogs.open_name(), Some("spot"));
     frame(&ctx, &mut app, vec![Event::Text("4.5".into())]);
     frame(&ctx, &mut app, key(Key::Enter));
@@ -180,7 +184,12 @@ fn a_spot_dialog_that_a_click_opens_over_an_open_dialog_ignores_the_enter_of_its
         let at = point(&app, t, at);
         frame(&ctx, &mut app, vec![Event::PointerMoved(at)]);
         frame(&ctx, &mut app, vec![button(at, true)]);
-        frame(&ctx, &mut app, vec![button(at, false), key_event(Key::Enter, true, Modifiers::NONE)]);
+        if tool == "grabber" {
+            frame(&ctx, &mut app, vec![button(at, false)]);
+            frame_after(&ctx, &mut app, vec![key_event(Key::Enter, true, Modifiers::NONE)], 0.41);
+        } else {
+            frame(&ctx, &mut app, vec![button(at, false), key_event(Key::Enter, true, Modifiers::NONE)]);
+        }
         assert_eq!(app.dialogs.open_name(), Some("spot"), "{tool}: the Enter of the Spot dialog's first frame leaves it open");
         assert_eq!(starts(&app, &ids), vec![SEC], "{tool}");
     }
