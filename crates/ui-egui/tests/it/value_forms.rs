@@ -210,9 +210,11 @@ fn quantize_strength_moves_an_off_grid_note_by_the_typed_share_from_the_keyboard
 }
 
 #[test]
-fn quantize_dialog_keeps_its_opening_note_target_after_editor_selection_changes() {
+fn quantize_dialog_keeps_its_opening_note_target_after_hide_and_selection_changes() {
     let grid = soundcraft_time::TICKS_PER_QUARTER / 4;
     let mut clip = None;
+    let mut target = None;
+    let mut live_index = None;
     let mut h = harness(|app| {
         let id = app
             .engine
@@ -223,25 +225,42 @@ fn quantize_dialog_keeps_its_opening_note_target_after_editor_selection_changes(
             .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if sequence.notes.len() > 1))
             .map(|c| c.id)
             .expect("the demo has a MIDI clip with multiple notes");
-        let start = notes(app, id)[0].1 / grid * grid + 40;
+        let original = notes(app, id)[0];
+        let start = original.1 / grid * grid + 40;
         app.run("midi.note_edit", serde_json::json!({"clip": id.0, "index": 0, "start_ticks": start})).unwrap();
+        let current = notes(app, id);
+        let target_index = current
+            .iter()
+            .position(|note| *note == (original.0, start))
+            .expect("the edited off-grid note is located after note_edit sorts the sequence");
+        let other_index = current.iter().position(|note| *note != (original.0, start)).expect("a distinct note remains available");
         app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
         app.ui.show_midi_editor = true;
         app.midi.clip = Some(id);
-        app.midi.selected = vec![0];
+        app.midi.selected = vec![target_index];
         menus::invoke_menu(app, "event.quantize", "Event > Quantize");
         clip = Some(id);
+        target = Some((original.0, start));
+        live_index = Some(other_index);
     });
     let id = clip.unwrap();
+    let target = target.unwrap();
+    let live_index = live_index.unwrap();
     let before = notes(h.state(), id);
-    let original = before[0];
-    let other = before[1];
+    assert_eq!(target.1 % grid, 40, "the captured target starts off-grid");
+    assert_ne!(before[live_index], target, "the post-open live selection is distinct from the captured target");
     assert_eq!(focused_name(&h).as_deref(), Some("Strength %"));
-    h.state_mut().midi.selected = vec![1];
-    press(&mut h, Key::Enter);
+    h.state_mut().midi.selected = vec![live_index];
+    h.state_mut().ui.show_midi_editor = false;
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::Button, "Apply").click();
+    h.run_steps(2);
     assert_eq!(h.state().dialogs.open_name(), None);
+    h.state_mut().ui.show_midi_editor = true;
+    h.run_steps(2);
     let after = notes(h.state(), id);
-    assert!(after.contains(&(original.0, original.1 - 40)), "the captured note is quantized");
+    assert!(after.contains(&(target.0, target.1 - 40)), "the captured off-grid note is quantized");
+    let other = before[live_index];
     assert!(after.contains(&other), "the newly selected note is untouched");
     let other_index = after.iter().position(|note| *note == other).expect("the unaffected note remains after sorting");
     assert_eq!(h.state().midi.selected, [other_index], "the unrelated current note selection follows its note after sorting");
@@ -250,6 +269,9 @@ fn quantize_dialog_keeps_its_opening_note_target_after_editor_selection_changes(
 #[test]
 fn quantize_dialog_remaps_mixed_live_selection_after_sort() {
     let mut clip = None;
+    let mut target = None;
+    let mut target_index = None;
+    let mut other_index = None;
     let mut h = harness(|app| {
         let id = app
             .engine
@@ -260,24 +282,45 @@ fn quantize_dialog_remaps_mixed_live_selection_after_sort() {
             .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if sequence.notes.len() > 1))
             .map(|c| c.id)
             .expect("the demo has a MIDI clip with multiple notes");
-        let start = notes(app, id)[0].1 / 240 * 240 + 40;
+        let original = notes(app, id)[0];
+        let start = original.1 / 240 * 240 + 40;
         app.run("midi.note_edit", serde_json::json!({"clip": id.0, "index": 0, "start_ticks": start})).unwrap();
+        let current = notes(app, id);
+        let captured_index = current
+            .iter()
+            .position(|note| *note == (original.0, start))
+            .expect("the edited off-grid note is located after note_edit sorts the sequence");
+        let unrelated_index = current.iter().position(|note| *note != (original.0, start)).expect("a distinct note remains available");
         app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
         app.ui.show_midi_editor = true;
         app.midi.clip = Some(id);
-        app.midi.selected = vec![0];
+        app.midi.selected = vec![captured_index];
         menus::invoke_menu(app, "event.quantize", "Event > Quantize");
         clip = Some(id);
+        target = Some((original.0, start));
+        target_index = Some(captured_index);
+        other_index = Some(unrelated_index);
     });
     let id = clip.unwrap();
+    let target = target.unwrap();
+    let target_index = target_index.unwrap();
+    let other_index = other_index.unwrap();
     let before = notes(h.state(), id);
-    h.state_mut().midi.selected = vec![0, 1];
+    assert_eq!(target.1 % 240, 40, "the captured target starts off-grid");
+    assert!(before.len() > 2, "the fixture leaves unselected notes outside the mixed selection");
+    assert_ne!(target_index, other_index, "the fixture has separate captured and unrelated notes");
+    assert_ne!(before[target_index], before[other_index], "the fixture notes have distinct visible identities");
+    h.state_mut().midi.selected = vec![target_index, other_index];
     press(&mut h, Key::Enter);
     let after = notes(h.state(), id);
     assert_ne!(after, before, "the captured target is applied");
-    let first = after.iter().position(|note| note.0 == before[0].0 && note.1 == before[0].1 - 40).unwrap();
-    let second = after.iter().position(|note| *note == before[1]).unwrap();
-    assert_eq!(h.state().midi.selected, [first, second], "captured and unrelated selected notes follow their values after sorting");
+    let first = after.iter().position(|note| *note == (target.0, target.1 - 40)).expect("captured target quantizes");
+    let second = after.iter().position(|note| *note == before[other_index]).expect("unrelated selected note remains unchanged");
+    let mut expected_selection = vec![first, second];
+    expected_selection.sort_unstable();
+    assert_eq!(h.state().midi.selected, expected_selection, "captured and unrelated selected notes follow their values after sorting");
+    h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    assert_eq!(notes(h.state(), id), before, "one Undo restores the sequence before Quantize");
 }
 
 #[test]
@@ -333,6 +376,36 @@ fn quantize_index_bookkeeping_does_not_change_other_explicit_midi_commands() {
     let before = h.state().midi.selected.clone();
     h.state_mut().run("midi.notes_move", serde_json::json!({"clip": id.0, "indices": [0], "ticks": 0})).unwrap();
     assert_eq!(h.state().midi.selected, before, "non-Quantize command selection is unchanged");
+}
+
+#[test]
+fn undo_closes_quantize_dialog_without_applying_its_captured_target() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let id = app
+            .engine
+            .session()
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips())
+            .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if !sequence.notes.is_empty()))
+            .map(|c| c.id)
+            .expect("the demo has a MIDI clip");
+        app.run("track.new", serde_json::json!({"kind": "audio", "name": "Undo probe"})).unwrap();
+        app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        app.midi.clip = Some(id);
+        app.midi.selected = vec![0];
+        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
+        clip = Some(id);
+    });
+    let id = clip.unwrap();
+    let before = notes(h.state(), id);
+    assert_eq!(h.state().dialogs.open_name(), Some("quantize"));
+    let undo = h.state_mut().run("edit.undo", serde_json::json!({})).unwrap();
+    assert_eq!(undo["undone"], true, "the control Undo really ran");
+    assert_eq!(h.state().dialogs.open_name(), None, "history movement closes the ID-bound Quantize dialog");
+    assert_eq!(notes(h.state(), id), before, "Undo did not also apply the open Quantize operation");
 }
 
 #[test]

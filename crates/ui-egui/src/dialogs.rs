@@ -83,7 +83,6 @@ fn run_quantize_dialog(app: &mut SoundApp, params: Value) -> Result<Value, Strin
             .and_then(|clips| clips.iter().filter_map(Value::as_u64).map(ClipId).find(|id| Some(*id) == app.midi.clip))
     });
     let selection = if let Some(clip) = clip
-        && app.ui.show_midi_editor
         && app.midi.clip == Some(clip)
         && crate::midi_editor::target_clip(app) == Some(clip)
         && !app.midi.selected.is_empty()
@@ -413,10 +412,10 @@ impl Dialogs {
         true
     }
 
-    /// Undo or Redo ran. They roll the session's id counter back, so a track made afterwards can take the id of one
-    /// an open Delete Track question names: close the question rather than let it delete the wrong track.
+    /// Undo or Redo can restore ids referenced by an open dialog. Close ID-bound dialogs rather than let a later
+    /// action apply to a replacement track or clip.
     pub(crate) fn history_moved(&mut self) {
-        if matches!(self.open, Some(Dialog::DeleteTracks { .. })) {
+        if matches!(self.open, Some(Dialog::DeleteTracks { .. } | Dialog::Quantize(_))) {
             self.open = None;
         }
     }

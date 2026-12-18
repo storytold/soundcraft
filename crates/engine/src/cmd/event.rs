@@ -266,7 +266,11 @@ fn grid_ticks(p: &Value) -> i64 {
 }
 
 fn quantize_options(p: &Value) -> Result<QuantizeOptions> {
-    let target = str_param(p, "target").unwrap_or("start");
+    let target = match p.get("target") {
+        None | Some(Value::Null) => "start",
+        Some(Value::String(target)) => target.as_str(),
+        Some(_) => return Err(bad("event.quantize", "target must be a string: start, end or both")),
+    };
     if !matches!(target, "start" | "end" | "both") {
         return Err(bad("event.quantize", "target must be start, end or both"));
     }
@@ -606,6 +610,34 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
 mod tests {
     use crate::demo::demo_engine;
     use serde_json::json;
+
+    #[test]
+    fn quantize_target_defaults_only_when_absent_or_null() {
+        use super::quantize_options;
+
+        let start = quantize_options(&json!({"target": "start"})).unwrap();
+        assert!(start.quantize_starts && !start.quantize_ends);
+        assert_eq!(quantize_options(&json!({})).unwrap(), start);
+        assert_eq!(quantize_options(&json!({"target": null})).unwrap(), start);
+        let end = quantize_options(&json!({"target": "end"})).unwrap();
+        assert!(!end.quantize_starts && end.quantize_ends);
+        let both = quantize_options(&json!({"target": "both"})).unwrap();
+        assert!(both.quantize_starts && both.quantize_ends);
+        assert!(quantize_options(&json!({"target": 1})).is_err(), "numeric targets are rejected");
+        assert!(quantize_options(&json!({"target": false})).is_err(), "boolean targets are rejected");
+
+        let mut e = demo_engine();
+        let track =
+            e.execute("track.new", &json!({"kind": "instrument", "name": "Target", "instrument": "subtractive_synth"})).unwrap()["tracks"][0].clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": 96_000})).unwrap()["clip"].clone();
+        e.execute("midi.note_add", &json!({"clip": clip, "pitch": 60, "start_ticks": 15})).unwrap();
+        e.execute("edit.select", &json!({"clips": [clip]})).unwrap();
+        let before = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        let undo_before = e.undo_label().map(str::to_owned);
+        assert!(e.execute("event.quantize", &json!({"clip": clip, "indices": [0], "target": 1})).is_err());
+        assert_eq!(before, e.execute("midi.notes", &json!({"clip": clip})).unwrap());
+        assert_eq!(undo_before, e.undo_label().map(str::to_owned));
+    }
 
     #[test]
     fn quantize_selected_notes_leaves_neighbors_and_undo_restores() {
