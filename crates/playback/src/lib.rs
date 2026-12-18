@@ -504,24 +504,31 @@ impl Player {
 
     /// Send an isolated built-in-only mix without reconciling the project's hosted editors.
     pub fn start_audition(&self, s: Arc<Session>, range: Range, looped: Option<Range>) -> Result<(), String> {
-        self.requested_position.store(range.start, Ordering::Relaxed);
+        if !self.audition_available() {
+            return Err("Audio output unavailable".to_owned());
+        }
+        let previous = self.requested_position.swap(range.start, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Release);
         self.project_start.store(false, Ordering::Release);
         let id = self.shared.requested.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-        self.shared.position.store(range.start, Ordering::Relaxed);
+
         if self.tx.send(Cmd::StartAudition(s, range, looped, id, Vec::new())).is_err() {
             self.shared.acknowledged.store(id, Ordering::Release);
             self.cancelled.store(true, Ordering::Release);
+            self.requested_position.store(previous, Ordering::Relaxed);
             return Err("Audio callback disconnected".to_owned());
         }
         Ok(())
     }
     pub fn audition_available(&self) -> bool {
-        !self.fault.failed.load(Ordering::Acquire) && !self.fault.gone.load(Ordering::Acquire) && !self.fault.inactive.load(Ordering::Acquire)
+        !self.silent
+            && !self.fault.failed.load(Ordering::Acquire)
+            && !self.fault.gone.load(Ordering::Acquire)
+            && !self.fault.inactive.load(Ordering::Acquire)
     }
     pub fn audition_pending(&self) -> bool {
         !self.cancelled.load(Ordering::Acquire)
-            && self.audition_available()
+            && (self.project_start.load(Ordering::Acquire) || self.audition_available())
             && self.shared.requested.load(Ordering::Relaxed) != self.shared.acknowledged.load(Ordering::Acquire)
     }
     pub fn audition(&self, s: Arc<Session>) {
@@ -612,6 +619,7 @@ impl Player {
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.fault.inactive.store(false, Ordering::Release);
         self.requested_position.store(from, Ordering::Relaxed);
         self.cancelled.store(false, Ordering::Release);
         self.shared.position.store(from, Ordering::Relaxed);
@@ -661,6 +669,7 @@ impl Player {
     }
 
     pub fn locate(&self, at: Samples) {
+        self.requested_position.store(at, Ordering::Relaxed);
         self.shared.position.store(at, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Locate(at));
     }
@@ -683,6 +692,9 @@ impl Player {
     }
 
     pub fn is_playing(&self) -> bool {
+        if self.cancelled.load(Ordering::Acquire) {
+            return false;
+        }
         // An old audition may finish between Record and the next callback.
         (self.project_start.load(Ordering::Acquire) && self.audition_pending()) || self.shared.playing.load(Ordering::Relaxed)
     }

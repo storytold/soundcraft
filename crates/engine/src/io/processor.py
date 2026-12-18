@@ -48,7 +48,7 @@ def convert(x, rate, target):
 
 
 def reply(meta, audio=None):
-    raw = json.dumps(meta, allow_nan=False).encode()
+    raw = json.dumps(meta, allow_nan=False, ensure_ascii=False).encode("utf-8")
     out = sys.stdout.buffer
     out.write(struct.pack("<II", len(raw), 0 if audio is None else audio.shape[1]))
     out.write(raw)

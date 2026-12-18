@@ -63,7 +63,7 @@ fn worker(needs_model: bool) -> Result<Command> {
 fn finish_worker(child: &mut std::process::Child, started: std::time::Instant, cancel: impl Fn() -> bool) -> Result<bool> {
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.success()),
+            Ok(Some(status)) => return Ok(status.success() && !cancel() && started.elapsed() < Duration::from_secs(3600)),
             Ok(None) if !cancel() && started.elapsed() < Duration::from_secs(3600) => {
                 std::thread::sleep(Duration::from_millis(50));
             }
@@ -185,7 +185,12 @@ pub(crate) fn render(
     if config.len() > 8 * 1024 * 1024 {
         return Err(fail("Settings too large"));
     }
-    let mut cmd = worker(!(p["tool"] == "studio_voice" && p["ai"] == false))?;
+    let needs_model = match p["tool"].as_str() {
+        Some("studio_voice") => p["ai"] != false,
+        Some("arrange") => p["protect"] == true,
+        _ => false,
+    };
+    let mut cmd = worker(needs_model)?;
     let code = format!("{}\n{}\nrun()\n", include_str!("processor.py"), script);
     cmd.args(["-I", "-B", "-c", &code]).arg(input.len().to_string()).arg(input[0].len().to_string()).arg(data.sample_rate.to_string());
     let mut child =
