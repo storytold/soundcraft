@@ -6869,8 +6869,12 @@ dependencies = [
  "soundcraft-dsp",
  "thiserror 2.0.21",
  "vst3",
+ "wayland-backend",
+ "wayland-client",
+ "wayland-protocols",
  "windows-sys 0.61.2",
  "x11rb",
+ "xkbcommon-dl",
 ]
 
 [[package]]

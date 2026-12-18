@@ -27,10 +27,12 @@
 //! Plugin editors (`IPlugView`): on macOS the view is attached to the content `NSView` of a host
 //! `NSWindow` (titled and closable, floating above the app, resized on `IPlugFrame::resizeView`);
 //! on Windows it is attached to a host `HWND` owned by the app's window (no taskbar button,
-//! closing it hides it until the link tears it down); on Linux and the BSDs it is embedded into
-//! an X11 window of ours (`kPlatformTypeX11EmbedWindowID`, through XWayland on Wayland desktops),
-//! and the frame is also the view's `Linux::IRunLoop`, whose descriptors and timers the handle's
-//! `idle` services.
+//! closing it hides it until the link tears it down); on Linux a view that supports VST3 3.8's
+//! `kPlatformTypeWaylandSurfaceID` puts its editor under the surface of a Wayland window of ours
+//! while a compositor runs (the host context is its `IWaylandHost`, the frame its
+//! `IWaylandFrame`), and otherwise, as on the BSDs, it is embedded into an X11 window of ours
+//! (`kPlatformTypeX11EmbedWindowID`, through XWayland on Wayland desktops). The frame is also the
+//! view's `Linux::IRunLoop`, whose descriptors and timers the handle's `idle` services.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! main thread while the instance processes on the audio thread (VST3's own threading model:
 //! the controller and its views live on the UI thread). Parameter edits made in the editor

@@ -36,8 +36,28 @@ impl HostContext {
     }
 }
 
+#[cfg(not(target_os = "linux"))]
 impl Class for HostContext {
     type Interfaces = (sv::IHostApplication, sv::IComponentHandler);
+}
+
+/// On Linux the host context is also the plugin's `IWaylandHost` (VST3 3.8): Wayland editors draw
+/// on the connection it hands out, the one SoundCraft's editor windows are on.
+#[cfg(target_os = "linux")]
+impl Class for HostContext {
+    type Interfaces = (sv::IHostApplication, sv::IComponentHandler, sb::IWaylandHost);
+}
+
+#[cfg(target_os = "linux")]
+impl sb::IWaylandHostTrait for HostContext {
+    unsafe fn openWaylandConnection(&self) -> *mut vst3::wl_display {
+        super::window::wayland_display().cast::<vst3::wl_display>()
+    }
+
+    /// The connection is shared and stays open for the process.
+    unsafe fn closeWaylandConnection(&self, _display: *mut vst3::wl_display) -> sb::tresult {
+        sb::kResultOk
+    }
 }
 
 impl IHostApplicationTrait for HostContext {
