@@ -2709,7 +2709,7 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
 #[test]
 fn soloing_a_nested_folder_keeps_descendants_and_a_solo_safe_return_audible() {
     let (mut s, child) = session_with_dc(0.5, 4800);
-    let other = add_dc_track(&mut s, 0.5, 4800);
+    add_dc_track(&mut s, 0.5, 4800);
     let outer = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Outer"));
     let inner = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Inner"));
     let bus = s.add_bus("Verb", ChannelFormat::Stereo);
