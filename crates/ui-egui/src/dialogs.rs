@@ -146,18 +146,16 @@ impl QuantizeDialog {
     fn capture(&mut self, e: &Engine, midi_clip: Option<ClipId>, editor_target: Option<ClipId>, selected: &[usize], editor_visible: bool) {
         let clips = soundcraft_engine::cmd::clip_ids_param(e, &json!({}));
         let note_target = if editor_visible {
-            midi_clip
-                .filter(|clip| editor_target == Some(*clip))
-                .and_then(|clip| {
-                    let (_, c) = e.session().find_clip(clip)?;
-                    let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { return None };
-                    if selected.is_empty() {
-                        None
-                    } else {
-                        Some((selected.iter().all(|&i| i < sequence.notes.len()).then(|| selected.to_vec()), sequence.notes.clone()))
-                    }
-                })
-                .map(|notes| (midi_clip.unwrap(), notes))
+            midi_clip.filter(|clip| editor_target == Some(*clip)).and_then(|clip| {
+                let (_, c) = e.session().find_clip(clip)?;
+                let soundcraft_model::ClipContent::Midi { sequence } = &c.content else { return None };
+                let notes = if selected.is_empty() {
+                    None
+                } else {
+                    Some((selected.iter().all(|&i| i < sequence.notes.len()).then(|| selected.to_vec()), sequence.notes.clone()))
+                }?;
+                Some((clip, notes))
+            })
         } else {
             None
         };
@@ -1187,7 +1185,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             // Decoded in the background so a long file doesn't freeze the app (#597).
             crate::import::start(app, params);
         } else {
-            match if cmd == "event.quantize" { run_quantize_dialog(app, params) } else { run_then(app, &cmd, params) } {
+            match run_dialog_action(app, &cmd, params) {
                 Ok(v) if cmd == "file.export_clips" => {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
@@ -1216,6 +1214,10 @@ fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, Strin
         return Ok(Value::Null);
     }
     app.run(cmd, params)
+}
+
+fn run_dialog_action(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
+    if cmd == "event.quantize" { run_quantize_dialog(app, params) } else { run_then(app, cmd, params) }
 }
 
 /// Cancel/OK row; returns true when OK was pressed (or Enter).
