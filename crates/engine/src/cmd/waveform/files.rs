@@ -8,7 +8,7 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
     let (track, c) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
     let n = usize::try_from(c.length).unwrap_or_default();
     let a = index.checked_mul(PAGE).filter(|a| *a < n).ok_or_else(|| bad(EDIT, "Invalid page"))?;
-    let b = (a + PAGE).min(n);
+    let b = a.saturating_add(PAGE).min(n);
     let mut out = s.clone();
     if a == 0 && b == n {
         return Ok(out);
@@ -34,6 +34,9 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
     }
     let prefix = format!("clip_fx.{}.", id.0);
     for piece in &pieces {
+        if let Some(&bpm) = s.edit.values.get(&format!("clip.bpm.{}", id.0)) {
+            out.edit.values.insert(format!("clip.bpm.{}", piece.id.0), bpm);
+        }
         if s.edit.flag(&format!("clip_fx.bypass.{}", id.0)) {
             out.edit.set_flag(&format!("clip_fx.bypass.{}", piece.id.0), true);
         }
