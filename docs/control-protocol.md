@@ -222,3 +222,9 @@ existing destinations and checks file identity around publication. The
 portable publication step uses filenames and assumes that no other process
 can substitute entries in the directory. Inspect any unverified output
 before retrying. An uncertain destination is never deleted automatically.
+
+
+Open-window agents cannot open or close the waveform editor or start local audio processors.
+Personal clients should include the inspected revision for deferred edits and exports.
+After admission, the server can report an unknown outcome if the second reply interval expires.
+Check the session and destination before retrying.

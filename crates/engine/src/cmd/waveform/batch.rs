@@ -88,7 +88,12 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(EDIT, "Submit one batch clip at a time through automation"));
     }
     if crate::file_access::current().is_some()
-        && ids.iter().filter_map(|v| e.session().find_clip(ClipId(v.as_u64()?))).map(|(_, c)| c.length.clamp(0, files::PAGE as i64)).sum::<i64>()
+        && ids
+            .iter()
+            .filter_map(|v| e.session().find_clip(ClipId(v.as_u64()?)))
+            .map(|(_, c)| c.length)
+            .filter(|n| (1..=files::PAGE as i64).contains(n))
+            .sum::<i64>()
             > files::PAGE as i64
     {
         return Err(bad(EDIT, "Submit smaller groups of clips for analysis"));

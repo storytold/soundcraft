@@ -67,7 +67,26 @@ impl Shape {
                 }
             }
             Self::Band(..) => out.push((self, 0, usize::MAX)),
-            Self::Brush { points, .. } | Self::Lasso(points) => {
+            Self::Lasso(points) => {
+                // Split the write envelope at empty lobes once per selection.
+                let mut cuts: Vec<_> = points.iter().map(|p| p.0).collect();
+                cuts.sort_unstable();
+                cuts.dedup();
+                let mut span = None;
+                for pair in cuts.windows(2) {
+                    let (l, r) = (pair[0], pair[1]);
+                    let mid = l + (r - l) / 2;
+                    if !self.spans(mid).is_empty() || (mid > l && !self.spans(mid - 1).is_empty()) {
+                        span.get_or_insert(l);
+                    } else if let Some(start) = span.take() {
+                        out.push((self, start, l));
+                    }
+                }
+                if let (Some(start), Some(end)) = (span, cuts.last()) {
+                    out.push((self, start, *end));
+                }
+            }
+            Self::Brush { points, .. } => {
                 let radius = if let Self::Brush { samples, .. } = self { *samples } else { 0 };
                 if !points.is_empty() {
                     let (lo, hi) = points.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.0)));
@@ -89,28 +108,31 @@ impl Shape {
         } else {
             last
         };
-        let at = if matches!(self, Shape::Lasso(_)) && end - start < HOP && !(start..end).contains(&center_sample) {
+        let at = if matches!(self, Shape::Lasso(_)) && end - start <= HOP && !(start..end).contains(&center_sample) {
             (start + (end - start) / 2).clamp(first, stop)
         } else {
             center_sample.clamp(first, stop)
         };
-        let mut bands = self.window_spans(at);
+        let mut bands = if matches!(self, Shape::Lasso(_)) { self.spans(at) } else { self.window_spans(at) };
         // A pointed tip can have zero width at the clamped endpoint.
         if bands.is_empty() && matches!(self, Shape::Lasso(_)) {
             let mid = first + (stop - first) / 2;
             bands = self.spans(mid);
-            // A self crossing can pinch at the midpoint. Probe either side,
-            // staying inside this frame and the half-open polygon.
-            if bands.is_empty() {
-                for x in [
-                    mid.saturating_sub(1).max(first),
-                    mid.saturating_add(1).min(stop),
-                    first,
-                    first + (mid - first) / 2,
-                    mid + (stop - mid) / 2,
-                    stop,
-                ] {
+            if bands.is_empty()
+                && let Shape::Lasso(points) = self
+            {
+                // Between vertex events a simple polygon has linear boundaries.
+                // Probe interiors rather than stepping through audio samples.
+                let mut cuts: Vec<_> = points.iter().map(|p| p.0).filter(|x| *x > first && *x <= stop).collect();
+                cuts.extend([first, stop.saturating_add(1)]);
+                cuts.sort_unstable();
+                cuts.dedup();
+                for pair in cuts.windows(2) {
+                    let x = pair[0] + (pair[1] - pair[0]) / 2;
                     bands = self.spans(x);
+                    if bands.is_empty() && x > pair[0] {
+                        bands = self.spans(x - 1);
+                    }
                     if !bands.is_empty() {
                         break;
                     }
@@ -140,7 +162,21 @@ impl Shape {
     pub fn spans(&self, x: usize) -> Vec<(f32, f32)> {
         let mut spans = Vec::new();
         match self {
-            Self::Union(areas) => return areas.iter().flat_map(|area| area.spans(x)).collect(),
+            Self::Union(areas) => {
+                let mut bands: Vec<_> = areas.iter().flat_map(|area| area.spans(x)).collect();
+                bands.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut merged: Vec<(f32, f32)> = Vec::new();
+                for (lo, hi) in bands {
+                    if let Some(last) = merged.last_mut()
+                        && lo <= last.1
+                    {
+                        last.1 = last.1.max(hi);
+                    } else {
+                        merged.push((lo, hi));
+                    }
+                }
+                return merged;
+            }
             Self::Band(lo, hi) => spans.push((*lo, *hi)),
             Self::Lasso(points) => {
                 let mut hits = Vec::new();
@@ -182,6 +218,9 @@ impl Shape {
 }
 
 fn edge(a: (usize, f32), b: (usize, f32), x: usize) -> f32 {
+    if a.1 == b.1 {
+        return a.1;
+    }
     let t = (x as f64 - a.0 as f64) / (b.0 as f64 - a.0 as f64);
     (a.1.sqrt() + (b.1.sqrt() - a.1.sqrt()) * t as f32).powi(2)
 }
@@ -426,6 +465,12 @@ mod tests {
         assert_eq!(c.spans(5), vec![(0.0, 4.0), (16.0, 25.0)]);
     }
 
+    #[test]
+    fn waveform_lobe_between_regular_probes() {
+        let area = Shape::Lasso(vec![(0, 0.), (3080, 0.), (3080, 6000.), (3580, 6000.), (3580, 0.), (8192, 0.)]);
+        assert_eq!(area.analysis_spans(4096, 2048, 6143, 0, 8192), vec![(0., 6000.)]);
+        assert!(area.analysis_spans(1024, 0, 2047, 0, 8192).is_empty());
+    }
     #[test]
     fn waveform_pinched_lasso_has_a_cross_section() {
         let shape = Shape::Lasso(vec![(100, 100.), (200, 500.), (200, 100.), (100, 500.)]);

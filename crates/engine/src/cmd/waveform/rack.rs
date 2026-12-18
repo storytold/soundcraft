@@ -40,6 +40,9 @@ pub(super) fn run(audio: &mut [Vec<f32>], rate: u32, slots: &[Slot]) -> Result<(
             pl.set_param(k, v);
         }
         let output = soundcraft_dsp::offline::render_checked(audio, pl.as_mut(), rate as f32);
+        if output.len() != audio.len() {
+            return Err(bad(EDIT, "Effect output exceeds the offline limit"));
+        }
         for (dst, src) in audio.iter_mut().zip(output) {
             *dst = src;
         }

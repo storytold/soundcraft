@@ -137,10 +137,19 @@ fn stage_bytes(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
     #[cfg(target_os = "linux")]
     if crate::file_access::current().is_some() {
         use std::os::fd::AsRawFd;
-        let actual = std::fs::read_link(format!("/proc/self/fd/{}", file.as_file().as_raw_fd())).map_err(err)?;
-        crate::file_access::check_write(&actual).map_err(EngineError::Io)?;
-        if actual != file.path() {
-            return Err(EngineError::Io("Staging location changed".into()));
+        let checked = (|| -> Result<()> {
+            let actual = std::fs::read_link(format!("/proc/self/fd/{}", file.as_file().as_raw_fd())).map_err(err)?;
+            crate::file_access::check_write(&actual).map_err(EngineError::Io)?;
+            if actual != file.path() {
+                return Err(EngineError::Io("Staging location changed".into()));
+            }
+            Ok(())
+        })();
+        if let Err(e) = checked {
+            if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
+                file.disable_cleanup(false);
+            }
+            return Err(e);
         }
     }
     let written = file.write_all(bytes).and_then(|_| file.as_file().sync_all());
@@ -157,14 +166,30 @@ fn publish_staged(mut file: tempfile::NamedTempFile, path: &Path) -> Result<Opti
         file.disable_cleanup(true);
         return Err(EngineError::Io("Export file changed during publication".into()));
     }
-    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-    check_export_slot(path, dir)?;
-    crate::file_access::check_write(file.path()).map_err(EngineError::Io)?;
     file.disable_cleanup(true);
+    let checked = (|| -> Result<()> {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        check_export_slot(path, dir)?;
+        let parent = std::fs::canonicalize(dir).map_err(|e| EngineError::Io(e.to_string()))?;
+        if file.path().parent() != Some(parent.as_path()) {
+            return Err(EngineError::Io("Export folder changed during staging".into()));
+        }
+        crate::file_access::check_write(file.path()).map_err(EngineError::Io)
+    })();
+    if let Err(err) = checked {
+        if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
+            file.disable_cleanup(false);
+        }
+        return Err(err);
+    }
     if !verify_export(file.as_file(), file.path())? {
         return Err(EngineError::Io("Export destination changed".into()));
     }
-    let published = file.persist_noclobber(path).map_err(|mut e| {
+    let staging = file.path().to_owned();
+    // Publish beside the verified staging entry, even for an aliased parent.
+    let target = staging.with_file_name(path.file_name().ok_or_else(|| EngineError::Io("Invalid export name".into()))?);
+    crate::file_access::check_write(&target).map_err(EngineError::Io)?;
+    let published = file.persist_noclobber(&target).map_err(|mut e| {
         if matches!(verify_export(e.file.as_file(), e.file.path()), Ok(true)) {
             e.file.disable_cleanup(false);
         }
@@ -172,7 +197,10 @@ fn publish_staged(mut file: tempfile::NamedTempFile, path: &Path) -> Result<Opti
     })?;
     // Publication cannot be rolled back safely. Never unlink the public path.
     Ok(match verify_export(&published, path) {
-        Ok(true) => None,
+        Ok(true) => match std::fs::symlink_metadata(&staging) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => Some("Export published. Check the destination folder for a leftover staging file.".into()),
+        },
         Ok(false) => return Err(EngineError::Io("Export name occupied but destination changed. Inspect it before using it.".into())),
         Err(err) => Some(format!("Export published but could not verify destination identity: {err}")),
     })
@@ -205,7 +233,7 @@ fn publish_new(path: &Path, bytes: &[u8]) -> Result<Option<String>> {
     let warning = publish_staged(tmp, path)?;
     #[cfg(unix)]
     if let Err(e) = std::fs::File::open(dir).and_then(|f| f.sync_all()) {
-        log::warn!("Export published but directory sync failed: {e}");
+        return Ok(Some(format!("{} Export published but directory sync failed: {e}", warning.unwrap_or_default())));
     }
     Ok(warning)
 }

@@ -108,9 +108,16 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "import_audio",
             "Import Audio",
-            "Import an audio file (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF) onto a new or existing track (link: true to play it from where it is instead of copying it).",
-            json!({"path": {"type": "string"}, "track": {"type": ["string", "integer"]}, "at": {}, "link": {"type": "boolean"}}),
-            &["path"],
+            "Import audio (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF). Supply either path or paths. Several files require new tracks, one per file. link: true plays the files from where they are instead of copying them.",
+            json!({
+                "path": {"type": "string"},
+                "paths": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "track": {"type": ["string", "integer"]},
+                "at": {},
+                "new_tracks": {"type": "boolean", "description": "Create new tracks by default; false uses the selected audio track unless track is supplied. An existing track accepts one file."},
+                "link": {"type": "boolean"},
+            }),
+            &[],
             Effect::Files,
         ),
         tool(
@@ -195,8 +202,43 @@ fn error_result(e: &str) -> Value {
     json!({"content": [{"type": "text", "text": e}], "isError": true})
 }
 
+/// The engine places each import at the same position, overwriting earlier clips on a shared destination.
+fn check_import_audio_args(args: &Value) -> Result<(), String> {
+    // A null argument is an omitted one, as in the engine.
+    let present = |key: &str| args.get(key).filter(|value| !value.is_null());
+    let path = present("path");
+    if path.is_some_and(|path| !path.is_string()) {
+        return Err("`path` must be a string".into());
+    }
+    let paths = match present("paths") {
+        Some(paths) => {
+            let paths = paths.as_array().ok_or("`paths` must be an array of strings")?;
+            if let Some(index) = paths.iter().position(|path| !path.is_string()) {
+                return Err(format!("entry {} in `paths` must be a string", index + 1));
+            }
+            paths.len()
+        }
+        None => 0,
+    };
+    // An empty list beside a `path` names no source.
+    if path.is_some() && paths > 0 {
+        return Err("supply either `path` or `paths`, not both".into());
+    }
+    let count = usize::from(path.is_some()) + paths;
+    if count == 0 {
+        return Err("`path` or `paths` required".into());
+    }
+    if count > 1 && (present("track").is_some() || args.get("new_tracks").and_then(Value::as_bool) == Some(false)) {
+        return Err("import one file at a time onto an existing track".into());
+    }
+    Ok(())
+}
+
 impl<B: Backend> SoundcraftTools<B> {
     fn exec(&mut self, cmd: &str, params: Value) -> Result<Value, String> {
+        if cmd == "file.import_audio" {
+            check_import_audio_args(&params).map_err(|err| format!("bad parameters for `{cmd}`: {err}"))?;
+        }
         self.backend.call("engine.execute", json!({"command": cmd, "params": params}))
     }
 
