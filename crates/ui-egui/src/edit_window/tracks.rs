@@ -82,6 +82,8 @@ fn paint_strip(ui: &Ui, s: &Session, track: &Track, head: Rect) {
 /// How far a folder header's body sits below its tab: the height of the name row, so the tab holds
 /// the name. A short header keeps the same proportion.
 const FOLDER_TAB_H: f32 = 16.0;
+/// How much lighter a folder's tab is than its header.
+pub(super) const FOLDER_TAB_LIGHTEN: f32 = 0.12;
 
 /// How wide the slanted end of a folder header's tab is.
 const FOLDER_TAB_SLANT: f32 = 5.0;
@@ -107,7 +109,7 @@ fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Colo
     let outline = folder_outline(head);
     let (tab_end, body) = (outline[2].x, outline[4].y);
     let tab = vec![pos2(strip_right, head.min.y), pos2(tab_end, head.min.y), outline[3], pos2(strip_right, body)];
-    ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, 0.12), Stroke::NONE));
+    ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, FOLDER_TAB_LIGHTEN), Stroke::NONE));
     let corner = vec![pos2(tab_end, head.min.y), pos2(head.max.x, head.min.y), pos2(head.max.x, body), outline[3]];
     ui.painter().add(egui::Shape::convex_polygon(corner, t.border, Stroke::NONE));
     let ink = t.text.lerp_to_gamma(t.text_dim, 0.4);

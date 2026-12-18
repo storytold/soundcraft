@@ -1427,7 +1427,7 @@ fn strip_description(s: &Session, track: &Track, chain: &[TrackId]) -> String {
 const FOLDER_BUTTON_W: f32 = 15.0;
 
 /// A folder strip's button: opens and closes the folder, so its members' strips show or hide, through the command
-/// the Edit window's folder arrow and the Tracks list run, so all three agree. Its name says the folder's state.
+/// the Edit window's folder button and the Tracks list run, so all three agree. Its name says the folder's state.
 /// Returns its focus ring, while it has focus, for the caller to paint once the readout beside it is down.
 fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip_bg: Color32) -> Option<egui::Shape> {
     let t = Tokens::current();
