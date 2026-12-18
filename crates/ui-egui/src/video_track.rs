@@ -37,8 +37,16 @@ impl MovieKey {
 type ThumbKey = (MovieKey, i64, u32);
 
 enum Job {
-    Frame { key: MovieKey, path: String, secs: f64 },
-    Thumb { key: MovieKey, path: String, secs: f64, h: u32, tk: ThumbKey },
+    Frame { key: MovieKey, path: String, secs: f64, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>> },
+    Thumb { key: MovieKey, path: String, secs: f64, h: u32, tk: ThumbKey, roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>> },
+}
+
+impl Job {
+    fn roots(&self) -> Option<&Arc<soundcraft_engine::file_access::AutomationRoots>> {
+        match self {
+            Job::Frame { roots, .. } | Job::Thumb { roots, .. } => roots.as_ref(),
+        }
+    }
 }
 
 enum Done {
@@ -55,6 +63,11 @@ struct Worker {
 
 impl Worker {
     fn open(&mut self, key: MovieKey, path: &str, out: &mut Vec<Done>) -> Option<&mut Movie> {
+        // Check every request, including cache hits, under that request's captured roots.
+        if let Err(error) = soundcraft_engine::file_access::check_read(path) {
+            out.push(Done::Info(key, Err(error)));
+            return None;
+        }
         if !self.movies.contains_key(&key) {
             let m = open_movie(path);
             out.push(Done::Info(key, m.as_ref().map(|m| m.info().clone()).map_err(Clone::clone)));
@@ -68,16 +81,21 @@ impl Worker {
     }
 
     fn run(&mut self, job: Job) -> Vec<Done> {
+        let roots = job.roots().cloned();
+        soundcraft_engine::file_access::confine(roots.as_ref(), || self.run_confined(job))
+    }
+
+    fn run_confined(&mut self, job: Job) -> Vec<Done> {
         let mut out = Vec::new();
         match job {
-            Job::Frame { key, path, secs } => {
+            Job::Frame { key, path, secs, .. } => {
                 let r = match self.open(key, &path, &mut out) {
                     Some(m) => m.frame_at(secs).map_err(|e| e.to_string()),
                     None => Err("movie offline".to_string()),
                 };
                 out.push(Done::Frame(key, secs, r));
             }
-            Job::Thumb { key, path, secs, h, tk } => {
+            Job::Thumb { key, path, secs, h, tk, .. } => {
                 let r = match self.open(key, &path, &mut out) {
                     Some(m) => m.thumbnail_at(secs, h).map_err(|e| e.to_string()),
                     None => Err("movie offline".to_string()),
@@ -375,7 +393,8 @@ impl VideoPool {
         self.last_req = Some((key, q));
         let path = path.to_string();
         if let Some(b) = self.backend(ctx) {
-            b.submit(Job::Frame { key, path, secs });
+            let roots = soundcraft_engine::file_access::current();
+            b.submit(Job::Frame { key, path, secs, roots });
         }
     }
 
@@ -402,7 +421,8 @@ impl VideoPool {
         self.thumbs.insert(tk, Slot::Pending(ctx.input(|i| i.time)));
         let path = path.to_string();
         if let Some(b) = self.backend(ctx) {
-            b.submit(Job::Thumb { key, path, secs, h, tk });
+            let roots = soundcraft_engine::file_access::current();
+            b.submit(Job::Thumb { key, path, secs, h, tk, roots });
         }
         None
     }
@@ -549,7 +569,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{Arc, Color32, Frame, MovieKey, SourceId, VideoPool, open_movie};
+    use super::{Arc, Color32, Done, Frame, Job, MovieKey, SourceId, VideoPool, Worker, open_movie};
 
     fn picture(index: usize, pixel: Color32) -> Arc<Frame> {
         Arc::new(Frame { width: 1, height: 1, rgba: pixel.to_array().to_vec(), index, time: index as f64 / 30.0 })
@@ -640,6 +660,45 @@ mod tests {
         assert!(!err.is_empty() && !err.contains("not a regular file"), "{err}");
         std::fs::write(&movie, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
         assert!(open_movie(&movie.to_string_lossy()).is_ok());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn video_worker_reapplies_captured_roots_on_each_request() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-video-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("movie.mp4");
+        std::fs::write(&path, soundcraft_video::synth::h264_mp4(2, 2).unwrap()).unwrap();
+        let roots = soundcraft_engine::file_access::AutomationRoots::new(&[dir.as_path()], &[]).unwrap().unwrap();
+        let denied = soundcraft_engine::file_access::AutomationRoots::none();
+        let key = MovieKey::new(SourceId(1), &path.to_string_lossy());
+        let make_job = |roots: &std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>| {
+            soundcraft_engine::file_access::confine(Some(roots), || Job::Frame {
+                key,
+                path: path.to_string_lossy().into_owned(),
+                secs: 0.0,
+                roots: soundcraft_engine::file_access::current(),
+            })
+        };
+        let allowed_job = make_job(&roots);
+        let denied_job = make_job(&denied);
+
+        // The worker thread starts without inheriting the UI thread's thread-local scope.
+        let (allowed, denied) = std::thread::spawn(move || {
+            let mut worker = Worker::default();
+            (worker.run(allowed_job), worker.run(denied_job))
+        })
+        .join()
+        .unwrap();
+
+        assert!(matches!(allowed.first(), Some(Done::Info(_, Ok(_)))));
+        let denial = denied.iter().find_map(|done| match done {
+            Done::Info(_, Err(error)) => Some(error),
+            _ => None,
+        });
+        let expected_denial = format!("automation filesystem access is not granted: read authority is absent: {}", path.display());
+        assert_eq!(denial.map(String::as_str), Some(expected_denial.as_str()));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
