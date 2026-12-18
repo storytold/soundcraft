@@ -41,15 +41,37 @@ impl SoundApp {
     /// Reads every live third-party plugin's state and stores it on its insert
     /// (`mix.insert_state`), so saves and bounces include it.
     pub fn capture_plugin_states(&mut self) {
-        let Some(p) = &self.player else { return };
-        let states = p.capture_states();
-        self.store_plugin_states(states);
+        let _ = self.capture_plugin_states_checked();
     }
 
-    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) {
+    /// As [`Self::capture_plugin_states`], returning the slots whose live state the session doesn't
+    /// now hold: their instance failed to give it, or it couldn't be stored (too large, say). A
+    /// state not stored because the slot was given another since isn't a failure.
+    pub(crate) fn capture_plugin_states_checked(&mut self) -> Vec<(soundcraft_model::TrackId, usize)> {
+        let Some(p) = &self.player else { return Vec::new() };
+        let (states, mut failed) = p.capture_states_checked();
+        // An instance the slot has since been given another state for holds nothing the session
+        // needs: a failed read of it doesn't hold the slot's move back.
+        failed.retain(|&(t, slot)| p.state_generation(t, slot).is_none_or(|g| g == self.engine.state_generation(t, slot)));
+        failed.extend(self.store_plugin_states(states));
+        failed
+    }
+
+    /// Stores states read from live instances, returning the slots whose state couldn't be stored.
+    pub(crate) fn store_plugin_states(&mut self, states: soundcraft_playback::PluginStates) -> Vec<(TrackId, usize)> {
+        let mut failed = Vec::new();
         for (t, slot, data) in states {
+            let key = (t, slot);
+            // A state read from an instance the slot has since been given another state for isn't
+            // the session's to keep: it is dropped unsent, so it can't fail the slot (by its size,
+            // say). Each other state is stored as its instance's.
+            let generation = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
+            if generation.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
+                continue;
+            }
+            let generation = generation.unwrap_or_else(|| self.engine.state_generation(t, slot));
             let slot = if slot == soundcraft_mix::INSTRUMENT_SLOT { json!("instrument") } else { json!(slot) };
-            let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data)});
+            let params = json!({"track": t.0, "slot": slot, "state": soundcraft_model::b64::encode(&data), "generation": generation});
             // A state read while a knob is dragged (or a pass recorded) joins that gesture, so it
             // stays one undo step.
             let stored = match self.engine.merge_key().map(str::to_string) {
@@ -58,32 +80,52 @@ impl SoundApp {
             };
             if let Err(e) = stored {
                 log::warn!("storing plugin state: {e}");
+                failed.push(key);
             }
         }
+        failed
     }
 
-    /// Opens the insert just picked from its menu: a hosted plugin's own editor, else (a built-in
-    /// plugin, no audio engine, or an editor that can't open here) its plugin window.
-    pub(super) fn open_inserted(&mut self) {
-        let Some((track, slot)) = self.pending_open.take() else { return };
-        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).cloned().flatten()).map(|i| i.plugin) else {
+    /// Opens `key`'s window (a kept one when `kept`), or with `window` false only its hosted
+    /// plugin's own editor, once the audio engine has the instance the command just run gave the
+    /// slot; dropped if the slot is given another first (see [`crate::DeferredOpen`]).
+    pub(crate) fn defer_open(&mut self, key: (TrackId, usize), window: bool, kept: bool) {
+        let (epoch, generation) = (self.doc_epoch, self.engine.state_generation(key.0, key.1));
+        self.pending_open = Some(crate::DeferredOpen { key, window, kept, epoch, generation });
+    }
+
+    /// Opens the insert just picked from its menu in the reusable plugin window, and a hosted
+    /// plugin's own editor with it. The editor belongs to that window (#2242): it closes when the
+    /// window moves on to another insert or closes.
+    pub(crate) fn open_inserted(&mut self) {
+        let Some(d) = self.pending_open.take() else { return };
+        if (d.epoch, d.generation) != (self.doc_epoch, self.engine.state_generation(d.key.0, d.key.1)) {
+            return;
+        }
+        let ((track, slot), keep) = (d.key, d.kept);
+        if !d.window {
+            if let Some(p) = &self.player
+                && p.has_editor(track, slot)
+                && !p.editor_open(track, slot)
+                && let Err(e) = p.open_editor(track, slot)
+            {
+                self.ui.status = crate::localization::error_text(&e);
+            }
+            return;
+        }
+        let Some(plugin) = self.engine.session().track(track).and_then(|t| t.mixer.inserts.get(slot).as_ref()?.as_ref().map(|i| i.plugin.clone()))
+        else {
             return;
         };
+        self.show_plugin_window((track, slot), keep);
         if soundcraft_mix::is_third_party(&plugin)
             && let Some(p) = &self.player
             && p.has_editor(track, slot)
+            && let Err(e) = p.open_editor(track, slot)
         {
-            match p.open_editor(track, slot) {
-                Ok(()) => return,
-                Err(e) => {
-                    let name = mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
-                    let reason = crate::localization::error_text(&e.to_string());
-                    self.ui.status = format!("{name}: {reason}");
-                }
-            }
-        }
-        if !self.ui.plugin_windows.contains(&(track, slot)) {
-            self.ui.plugin_windows.push((track, slot));
+            let name = mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |i| i.name);
+            let reason = crate::localization::error_text(&e.to_string());
+            self.ui.status = format!("{name}: {reason}");
         }
     }
 
@@ -121,10 +163,16 @@ impl SoundApp {
             if slot == soundcraft_mix::INSTRUMENT_SLOT {
                 continue;
             }
+            // Made in the editor of an instance the slot has since been given a new one for (the
+            // player not yet told): the value belongs to the plugin that was there, not this one.
+            let live = self.player.as_ref().and_then(|p| p.state_generation(t, slot));
+            if live.is_some_and(|g| g != self.engine.state_generation(t, slot)) {
+                continue;
+            }
             let key = format!("param:{}:{slot}:{param}", t.0);
             let _ = self.engine.execute_merged("mix.insert_param", &json!({"track": t.0, "slot": slot, "param": param, "value": value}), &key);
         }
-        self.store_plugin_states(states);
+        let _ = self.store_plugin_states(states);
     }
 }
 
