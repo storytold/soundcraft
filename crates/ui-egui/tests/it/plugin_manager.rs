@@ -61,8 +61,9 @@ fn hiding_a_plugin_puts_the_result_in_the_status_line_too() {
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, &format!("Hide {name}")).click();
     h.run_steps(4);
     let note = h.state().plugin_manager.note.clone();
-    assert!(note.starts_with(&format!("{name} hidden")), "{note}");
-    assert_eq!(h.state().ui.status, note, "the status line has the result, not an older one");
+    assert_eq!(h.state().ui.status, format!("{name} hidden"), "the status line has the result, not an older one");
+    // The live region says the result, then how many rows match after it.
+    assert!(note.starts_with(&h.state().ui.status) && note.ends_with("1 match"), "{note}");
 }
 
 #[test]
