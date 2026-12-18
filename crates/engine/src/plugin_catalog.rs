@@ -729,7 +729,7 @@ impl PluginMarks {
         // Keep the last explicit value for each key, represented once. Repeated input ids
         // must not multiply pending overlays or their retry authority.
         let mut normalized: Vec<(String, bool)> = Vec::new();
-        let mut positions = std::collections::HashMap::new();
+        let mut positions: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for (id, value) in changes {
             if let Some(position) = positions.get(id.as_str()).copied() {
                 normalized[position].1 = *value;
@@ -1149,50 +1149,48 @@ mod retry_order_tests {
 
     #[test]
     fn cap_fallback_preserves_an_eligible_retry_for_a_later_smaller_save() {
-        let lengths = |recent_len: usize| {
-            let mut baseline = versioned_settings();
-            baseline.recent = vec!["x".repeat(recent_len)];
-            let mut current_only = baseline.clone();
-            current_only.apply(&(Mark::Hidden, "room_reverb".into(), true));
-            advance_revisions(&mut current_only, &[PluginMarks::revision_key(Mark::Hidden, "room_reverb")]);
-            let mut with_retry = baseline.clone();
-            with_retry.apply(&(Mark::Hidden, "room_reverb".into(), true));
-            with_retry.apply(&(Mark::Favorite, "compressor".into(), true));
-            advance_revisions(
-                &mut with_retry,
-                &[PluginMarks::revision_key(Mark::Hidden, "room_reverb"), PluginMarks::revision_key(Mark::Favorite, "compressor")],
-            );
-            (baseline, serde_json::to_vec(&current_only).unwrap().len(), serde_json::to_vec(&with_retry).unwrap().len())
-        };
-        let (mut low, mut high) = (0, MAX_PREFS_BYTES as usize);
-        while low < high {
-            let mid = low + (high - low + 1) / 2;
-            if lengths(mid).1 as u64 <= MAX_PREFS_BYTES {
-                low = mid;
-            } else {
-                high = mid - 1;
-            }
-        }
-        let (baseline, current_size, combined_size) = lengths(low);
-        assert!((current_size as u64) <= MAX_PREFS_BYTES);
-        assert!((combined_size as u64) > MAX_PREFS_BYTES, "retry changes the fallback branch");
+        let size = |marks: &SavedMarks| serde_json::to_vec(marks).unwrap().len();
+        let mut baseline = versioned_settings();
+        baseline.recent = (0..RECENT_CAP - 1).map(|i| format!("recent-{i}")).collect();
+        baseline.recent.push(String::new());
+        let mut favorite = baseline.clone();
+        favorite.apply(&(Mark::Favorite, "compressor".into(), true));
+        advance_revisions(&mut favorite, &[PluginMarks::revision_key(Mark::Favorite, "compressor")]);
+        let mut current_only = baseline.clone();
+        current_only.apply(&(Mark::Hidden, "room_reverb".into(), true));
+        advance_revisions(&mut current_only, &[PluginMarks::revision_key(Mark::Hidden, "room_reverb")]);
+        let mut unversioned = current_only.clone();
+        unversioned.lineage = None;
+        unversioned.revision_seq = 0;
+        unversioned.revision_floor = 0;
+        unversioned.mark_revisions.clear();
+        // ASCII adds one serialized byte per character to the oldest recent entry.
+        let padding = MAX_PREFS_BYTES as usize - size(&baseline).max(size(&favorite)).max(size(&unversioned));
+        assert!(size(&current_only) + padding > MAX_PREFS_BYTES as usize, "even current-only metadata exceeds the cap");
+        baseline.recent.last_mut().unwrap().push_str(&"x".repeat(padding));
+        assert!(size(&baseline) <= MAX_PREFS_BYTES as usize);
+        assert!(size(&favorite) + padding <= MAX_PREFS_BYTES as usize, "the initial retry fits before the failed write");
+        assert!(size(&unversioned) + padding <= MAX_PREFS_BYTES as usize, "the unversioned payload alone fits");
         let dir = settings_dir("cap-pending-retention");
-        std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&baseline).unwrap()).unwrap();
+        let original = serde_json::to_vec(&baseline).unwrap();
+        std::fs::write(dir.join(PREFS_FILE), &original).unwrap();
         let mut marks = PluginMarks::new(&dir);
         assert!(marks.read(true, false).is_none());
         defer_favorite(&mut marks, &dir);
-        save(&mut marks, &dir, &[(Mark::Hidden, "room_reverb", true)]);
-        assert_eq!(marks.unsaved.len(), 1, "current-only cap fallback leaves eligible retry queued");
+        assert!(matches!(marks.set(Mark::Hidden, "room_reverb", Some(true), true), SetOutcome::Done { saved: Err(_), .. }));
+        assert_eq!(std::fs::read(dir.join(PREFS_FILE)).unwrap(), original, "failed fallback leaves the file unchanged");
+        assert_eq!(marks.unsaved.len(), 1, "eligible retry remains queued");
         assert!(marks.unsaved[0].retryable);
+        assert!(marks.current().is_hidden("room_reverb"), "the refused save remains visible in this run");
 
-        assert!(marks.note_recent("delay").is_ok(), "smaller later save can serialize the pending retry");
+        assert!(marks.note_recent("delay").is_ok(), "the new recent evicts the huge oldest entry and allows retry");
         assert!(marks.unsaved.is_empty());
         let mut fresh = PluginMarks::new(&dir);
         assert!(fresh.read(true, false).is_none());
         assert!(fresh.current().is_favorite("compressor"));
-        assert!(fresh.current().is_hidden("room_reverb"));
+        assert!(!fresh.current().is_hidden("room_reverb"), "the refused current-only value was not saved");
         assert_eq!(fresh.current().recent().first().map(String::as_str), Some("delay"));
-        assert!(fresh.current().recent().len() <= RECENT_CAP);
+        assert_eq!(fresh.current().recent().len(), RECENT_CAP);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1241,11 +1239,7 @@ mod retry_order_tests {
 /// The file's bytes, read no further than one byte past [`MAX_PREFS_BYTES`].
 fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = crate::io::read_file_capped(path, MAX_PREFS_BYTES).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_PREFS_BYTES {
-        Err(too_large())
-    } else {
-        Ok(bytes)
-    }
+    if bytes.len() as u64 > MAX_PREFS_BYTES { Err(too_large()) } else { Ok(bytes) }
 }
 
 /// Tells one file's contents from another's within this run.
