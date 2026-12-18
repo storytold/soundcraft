@@ -165,7 +165,28 @@ fn matroska_avc_codec(track: &matroska::Track) -> Result<(Codec, String)> {
         return Err(VideoError::Unsupported(reason));
     }
     crate::h264::Decoder::from_avcc(avcc).map_err(|error| VideoError::Unsupported(format!("unusable Matroska H.264 configuration: {error}")))?;
+    // Configuring the decoder parses SPS/PPS but only checks picture support at the first slice.
+    for nal in &config.sps {
+        check_matroska_sps(nal)?;
+    }
     Ok((codec, detail))
+}
+
+pub(crate) fn check_matroska_sps(nal: &[u8]) -> Result<()> {
+    let payload = nal.get(1..).ok_or_else(|| VideoError::Container("empty Matroska H.264 parameter set".into()))?;
+    let rbsp = crate::bitstream::unescape_rbsp(payload);
+    let sps = crate::h264::params::Sps::parse(&rbsp).map_err(|error| VideoError::Container(error.to_string()))?;
+    // The shared public capability check uses a lower default dimension cap than Movie's decoder.
+    if u64::from(sps.width()) * u64::from(sps.height()) > MAX_PIXELS {
+        return Err(VideoError::Unsupported("Matroska H.264 picture dimensions exceed SoundCraft's decoder limit".into()));
+    }
+    if !sps.frame_mbs_only {
+        return Err(VideoError::Unsupported("interlaced Matroska H.264 pictures are not supported".into()));
+    }
+    if sps.chroma_array_type() != 1 || sps.bit_depth_luma != 8 || sps.bit_depth_chroma != 8 || sps.qpprime_y_zero_transform_bypass {
+        return Err(VideoError::Unsupported("Matroska pictures require 8-bit 4:2:0 H.264 without lossless transform bypass".into()));
+    }
+    Ok(())
 }
 
 enum MovieIndex {

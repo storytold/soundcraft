@@ -72,6 +72,22 @@ fn matroska_avc_pictures_seek_and_generate_thumbnails() {
 }
 
 #[test]
+fn matroska_rejects_field_capable_avc_at_open() {
+    // Both fixtures use ordinary AVC frame pictures. The second SPS also allows field coding,
+    // which the pinned 8-bit playback decoder rejects even without container interlace metadata.
+    let progressive = crate::synth::h264_mkv_with_frame_coding(0, Some(0), true).unwrap();
+    assert!(Movie::open(progressive).unwrap().info().decodable);
+    let field_capable = crate::synth::h264_mkv_with_frame_coding(0, Some(0), false).unwrap();
+    assert!(matches!(Movie::open(field_capable), Err(VideoError::Unsupported(why)) if why.contains("interlaced")));
+
+    // 8192×4320 exceeds the provider's default cap but fits Movie's configured decoder cap.
+    // Check the level 6.2 parameter set without allocating a picture.
+    let mut large = crate::synth::sps(512, 270, true);
+    large[3] = 62;
+    assert!(crate::movie::check_matroska_sps(&large).is_ok());
+}
+
+#[test]
 fn h264_random_seeks_decode_from_the_keyframe() {
     let mut m = Movie::open(h264_mp4(40, 20).unwrap()).unwrap();
     m.set_cache_frames(1);
