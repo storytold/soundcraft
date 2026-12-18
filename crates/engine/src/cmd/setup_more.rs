@@ -317,7 +317,10 @@ fn io_setup(e: &mut Engine, p: &Value) -> Result<Value> {
     if action == "list" {
         return Ok(io_state(e.session()));
     }
-    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).ok_or_else(|| bad(id, "`name` required"))?.to_string();
+    let requested_name = str_param(p, "name").filter(|n| !n.trim().is_empty()).ok_or_else(|| bad(id, "`name` required"))?;
+    let name = requested_name.trim().to_string();
+    let name =
+        if action == "rename_bus" { e.session().busses.iter().find(|b| b.name == requested_name).map_or(name, |b| b.name.clone()) } else { name };
     let new_name = str_param(p, "new_name").map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
     let format = match str_param(p, "format") {
         Some(f) => ChannelFormat::from_id(f).ok_or_else(|| bad(id, format!("unknown format `{f}`")))?,
@@ -647,6 +650,37 @@ mod tests {
         assert_eq!(e.session().outputs.len(), 2);
         assert!(e.execute("setup.io", &json!({"action": "nope", "name": "x"})).is_err());
         assert!(e.can_undo());
+    }
+
+    #[test]
+    fn io_rename_bus_keeps_whitespace_identity_and_undo() {
+        let mut e = crate::demo::demo_engine();
+        let spaced = e.session().bus_by_name("Verb").unwrap().id;
+        e.execute("setup.io", &json!({"action": "create_bus", "name": "Delay"})).unwrap();
+        let unspaced = e.session().bus_by_name("Delay").unwrap().id;
+        {
+            let s = e.session_mut();
+            s.busses.iter_mut().find(|b| b.id == spaced).unwrap().name = " Verb ".into();
+            s.busses.iter_mut().find(|b| b.id == unspaced).unwrap().name = "Verb".into();
+        }
+
+        let err = e.execute("setup.io", &json!({"action": "rename_bus", "name": " Verb ", "new_name": "Verb"})).unwrap_err().to_string();
+        assert!(err.contains("a bus named `Verb` exists"));
+        assert_eq!(e.session().bus(spaced).unwrap().name, " Verb ");
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Verb");
+
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": " Verb ", "new_name": "Hall"})).unwrap();
+        assert_eq!(e.session().bus(spaced).unwrap().name, "Hall");
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Verb");
+        assert!(e.undo());
+        assert_eq!(e.session().bus(spaced).unwrap().name, " Verb ");
+
+        // With no exact padded bus, a legacy padded request still falls back to the canonical name.
+        e.session_mut().busses.iter_mut().find(|b| b.id == spaced).unwrap().name = "Delay".into();
+        e.execute("setup.io", &json!({"action": "rename_bus", "name": " Verb ", "new_name": "Hall"})).unwrap();
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Hall");
+        assert!(e.undo());
+        assert_eq!(e.session().bus(unspaced).unwrap().name, "Verb");
     }
 
     #[test]
