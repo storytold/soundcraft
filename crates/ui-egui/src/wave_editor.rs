@@ -28,6 +28,8 @@ pub(crate) struct Editor {
     view: Range<usize>,
     band: Option<(f32, f32)>,
     db: f32,
+    attempts: u64,
+    anchor_sample: usize,
     anchor: Option<egui::Pos2>,
     spectrum: Option<egui::TextureHandle>,
     analysis: Analysis,
@@ -55,10 +57,10 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if soundcraft_engine::file_access::current().is_some() {
         return Err(text("Open the waveform editor locally").to_owned());
     }
-    if app.wave_origin.is_some() {
-        app.stop_play();
-    }
     if p["value"] == false {
+        if app.wave_origin.is_some() {
+            app.stop_play();
+        }
         app.wave_editor = None;
         return Ok(json!({"value":false}));
     }
@@ -75,6 +77,9 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         only.id
     };
     let editor = Editor::new(app, id)?;
+    if app.wave_origin.is_some() {
+        app.stop_play();
+    }
     let n = editor.view.end;
     app.wave_editor = Some(editor);
     Ok(json!({"value":true,"clip":id.0,"frames":n}))
@@ -87,7 +92,12 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let Some(mut ed) = app.wave_editor.take() else { return };
-    let Some(current) = key(app, ed.clip) else { return };
+    let Some(current) = key(app, ed.clip) else {
+        app.ui.status = text("Waveform clip is missing or stretched").to_owned();
+        app.ui.announcement.clone_from(&app.ui.status);
+        app.ui.announcements += 1;
+        return;
+    };
     let replaced = current == ed.key && !ed.matches_audio(app);
     if current != ed.key || replaced {
         match Editor::new(app, ed.clip) {
@@ -107,12 +117,15 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             }
             Err(msg) => {
+                app.ui.announcement = msg.clone();
+                app.ui.announcements += 1;
                 app.ui.status = msg;
                 return;
             }
         }
     }
-    let before = (ed.selection.clone(), ed.band, ed.message.clone(), ed.tools.more.len(), ed.tools.points.len());
+    let attempts = ed.attempts;
+    let before = (ed.selection.clone(), ed.band, ed.message.clone(), ed.tools.more.len(), ed.tools.points.clone());
     let mut visible = true;
     egui::Window::new(text("Waveform Editor"))
         .id(egui::Id::unique("waveform_editor"))
@@ -122,11 +135,11 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(true)
         .show(ctx, |ui| ed.draw(ui, app));
     if visible {
-        if before.2 != ed.message && !ed.message.is_empty() {
+        if (attempts != ed.attempts || before.2 != ed.message) && !ed.message.is_empty() {
             app.ui.status.clone_from(&ed.message);
             app.ui.announcement = ed.message.clone();
             app.ui.announcements += 1;
-        } else if before.0 != ed.selection || before.1 != ed.band || before.3 != ed.tools.more.len() || before.4 != ed.tools.points.len() {
+        } else if before.0 != ed.selection || before.1 != ed.band || before.3 != ed.tools.more.len() || before.4 != ed.tools.points {
             let mut msg = crate::localized_format!("Waveform and spectrogram, samples {} to {}", ed.selection.start, ed.selection.end);
             if let Some((lo, hi)) = ed.band {
                 msg.push_str(&format!(", {lo:.0} - {hi:.0} Hz"));
@@ -157,6 +170,8 @@ impl Editor {
             view: 0..n,
             band: None,
             db: -12.0,
+            attempts: 0,
+            anchor_sample: 0,
             anchor: None,
             spectrum: None,
             analysis: Analysis::default(),
@@ -322,6 +337,7 @@ impl Editor {
                 p["high_hz"] = json!(hi);
             }
             self.tools.params(&mut p);
+            self.attempts = self.attempts.wrapping_add(1);
             self.message = app.run("clip.waveform_edit", p).err().unwrap_or_default();
             ui.ctx().request_repaint();
         }
@@ -443,6 +459,9 @@ impl Editor {
         let down = down || scripted_drag;
         if pressed {
             self.anchor = point.filter(|p| res.contains_pointer() && res.rect.contains(*p));
+            if let Some(pt) = self.anchor {
+                self.anchor_sample = sample(pt.x);
+            }
         }
         if self.tools.mode != Mode::Rectangle {
             if pressed && self.anchor.is_some_and(|p| spec.contains(p)) {
@@ -465,7 +484,7 @@ impl Editor {
             && (down || released)
             && origin.distance(pt) > 2.0
         {
-            let (a, b) = (sample(origin.x), sample(pt.x));
+            let (a, b) = (self.anchor_sample, sample(pt.x));
             let start = a.min(b).min(end - 1);
             self.selection = start..a.max(b).max(start + 1).min(end);
             self.band = spec.contains(origin).then(|| {

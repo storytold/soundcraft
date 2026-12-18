@@ -125,6 +125,7 @@ impl SoundApp {
             fonts_installed: false,
             system_fonts: true,
             theme_applied: None,
+            frame_os_theme: None,
             docking_context: None,
             docks: crate::docking::LiveDocks::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
@@ -214,7 +215,15 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
-        let light = theme::wants_light(ctx, self.ui.theme);
+        // The OS theme `before_input` read for this frame, so craft-ui's root and this palette agree; a frame without
+        // that hook (an offscreen render), or one whose hook ran in Dark or Light, reads it here, and only for Follow
+        // System.
+        let os = match self.frame_os_theme {
+            Some((frame, os)) if frame == ctx.cumulative_frame_nr() => os,
+            _ if self.ui.theme == theme::ThemeMode::System => theme::os_theme(ctx, ctx.system_theme()),
+            _ => None,
+        };
+        let light = theme::wants_light(self.ui.theme, os);
         if self.theme_applied != Some(light) || theme::is_light() != light {
             theme::apply(ctx, light);
             self.theme_applied = Some(light);
@@ -306,6 +315,9 @@ impl SoundApp {
         if self.synthetic_batch.is_some() || !self.synthetic.is_empty() {
             ctx.request_repaint();
         }
+        if self.control_rx.is_some() {
+            crate::control::publish_revision(self, ctx);
+        }
     }
 
     /// Monotonic seconds since the previous tick, clamped to a sane frame step.
@@ -322,13 +334,6 @@ impl SoundApp {
         let roots = self.agent_input_roots.clone();
         soundcraft_engine::file_access::confine(roots.as_ref(), || {
             self.ui_pass(ui);
-            // After every insert slot is drawn: the mouse bypass gesture's path and release. A
-            // cancelled synthetic press's events are not read: like `ui_pass`, wait for the next
-            // input hook to cancel it, so its release is not taken for a click.
-            if !self.cancel_synthetic_pointer {
-                let _language = crate::localization::enter(self.ui.language);
-                crate::mix_window::finish_bypass_gesture(self, &ui.ctx().clone());
-            }
         });
         self.release_agent_input();
     }
@@ -457,6 +462,9 @@ impl SoundApp {
                     !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_) | egui::OutputCommand::TextSelectionSettled(_))
                 });
             });
+        }
+        if !self.cancel_synthetic_pointer {
+            crate::mix_window::finish_bypass_gesture(self, &ctx);
         }
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
         if self.control_rx.is_some() {
