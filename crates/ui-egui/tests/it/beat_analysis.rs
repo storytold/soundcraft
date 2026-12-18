@@ -234,15 +234,19 @@ fn beat_analysis_refreshes_and_applies_the_edited_preview() {
     let old = h.state().ops.beat_sensitivity;
     let previous_result = h.state().ops.beat_result.clone();
     h.get_by_role_and_label(Role::Slider, "Sensitivity").focus();
-    h.step();
+    // AccessKit gives the rail focus first. The next pass installs its horizontal-arrow focus lock.
+    h.run_steps(2);
+    assert!(h.get_by_role_and_label(Role::Slider, "Sensitivity").is_focused());
     let arrow = |pressed, repeat| Event::Key { key: Key::ArrowRight, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE };
     h.event(arrow(true, false));
     h.step();
+    assert!(h.get_by_role_and_label(Role::Slider, "Sensitivity").is_focused());
     assert!(h.state().ops.beat_sensitivity > old);
     assert_eq!(h.state().ops.beat_result, previous_result, "holding the slider key does not analyze");
     let first_step = h.state().ops.beat_sensitivity;
     h.event(arrow(true, true));
     h.step();
+    assert!(h.get_by_role_and_label(Role::Slider, "Sensitivity").is_focused());
     assert!(h.state().ops.beat_sensitivity > first_step);
     assert_eq!(h.state().ops.beat_result, previous_result, "a repeat does not analyze either");
     assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().data().is_disabled());
