@@ -290,6 +290,8 @@ pub struct PluginMarks {
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
     /// laid over the file's marks for the rest of the run.
     unsaved: Vec<PendingMark>,
+    /// Newer in-run values from calls that could not write; these never inherit retry authority.
+    run_only: Vec<PendingMark>,
     /// The inserts this run couldn't save to the recent list, newest first: laid over the file's list, and merged
     /// into it at the next save (only these, never a stale copy of the whole list).
     unsaved_recent: Vec<String>,
@@ -406,6 +408,9 @@ impl PluginMarks {
         for change in &self.unsaved {
             marks.apply(&(change.mark, change.id.clone(), change.value));
         }
+        for change in &self.run_only {
+            marks.apply(&(change.mark, change.id.clone(), change.value));
+        }
         merge_recent(&mut marks.recent, &self.unsaved_recent);
         place_denied(&mut marks.recent, &self.denied_recent, &self.run_recent);
         marks
@@ -417,6 +422,9 @@ impl PluginMarks {
     pub fn in_force(&self) -> SavedMarks {
         let mut marks = self.disk.clone();
         for change in &self.unsaved {
+            marks.apply(&(change.mark, change.id.clone(), change.value));
+        }
+        for change in &self.run_only {
             marks.apply(&(change.mark, change.id.clone(), change.value));
         }
         marks
@@ -466,7 +474,12 @@ impl PluginMarks {
 
     /// Are the marks in force all in the file?
     pub fn saved(&self) -> bool {
-        self.dir.is_some() && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_empty() && self.denied_recent.is_empty()
+        self.dir.is_some()
+            && self.readable
+            && self.unsaved.is_empty()
+            && self.run_only.is_empty()
+            && self.unsaved_recent.is_empty()
+            && self.denied_recent.is_empty()
     }
 
     /// Puts a plugin first in the recent list and saves it, holding the lock file but never waiting for it (an
@@ -520,15 +533,19 @@ impl PluginMarks {
     /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
     /// written the change still holds for this run, and the reason comes back.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
-        let pending = self.unsaved.iter().position(|p| p.mark == mark && p.id == id).map(|at| self.unsaved.remove(at));
-        // A toggle of a mark this run couldn't save flips that mark, not the file's.
-        let value = value.or_else(|| pending.as_ref().map(|p| !p.value));
+        // A toggle uses the latest in-run value, including a run-only override.
+        let value = value.or_else(|| Some(!self.current().has(mark, id)));
+        let pending: Vec<_> = self.unsaved.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
+        let run_only: Vec<_> = self.run_only.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
+        self.unsaved.retain(|p| !(p.mark == mark && p.id == id));
+        self.run_only.retain(|p| !(p.mark == mark && p.id == id));
         let temp = self.dir.as_ref().map(|dir| Self::temp_path(dir));
         let retryable = temp.as_deref().is_some_and(|tmp| self.may_retry(tmp));
         let (value, saved) = match self.write_through(mark, id, value, may_mark, temp.as_deref()) {
             Ok(v) => (v, Ok(())),
             Err(Refusal::Refused) => {
                 self.unsaved.extend(pending);
+                self.run_only.extend(run_only);
                 return SetOutcome::Refused;
             }
             Err(Refusal::NotSaved(why)) => {
@@ -537,10 +554,16 @@ impl PluginMarks {
                 let value = value.unwrap_or(!now);
                 if value && !may_mark {
                     self.unsaved.extend(pending);
+                    self.run_only.extend(run_only);
                     return SetOutcome::Refused;
                 }
-                self.unsaved.retain(|p| !(p.mark == mark && p.id == id));
-                self.unsaved.push(PendingMark { mark, id: id.to_string(), value, retryable });
+                if retryable {
+                    self.unsaved.push(PendingMark { mark, id: id.to_string(), value, retryable: true });
+                } else {
+                    self.unsaved.extend(pending);
+                    self.run_only.extend(run_only);
+                    self.run_only.push(PendingMark { mark, id: id.to_string(), value, retryable: false });
+                }
                 (value, Err(why))
             }
             Err(Refusal::TooLarge(why)) => {
@@ -548,10 +571,12 @@ impl PluginMarks {
                 let value = value.unwrap_or(!now);
                 if value && !may_mark {
                     self.unsaved.extend(pending);
+                    self.run_only.extend(run_only);
                     return SetOutcome::Refused;
                 }
-                self.unsaved.retain(|p| !(p.mark == mark && p.id == id));
-                self.unsaved.push(PendingMark { mark, id: id.to_string(), value, retryable: false });
+                self.unsaved.extend(pending);
+                self.run_only.extend(run_only);
+                self.run_only.push(PendingMark { mark, id: id.to_string(), value, retryable: false });
                 (value, Err(why))
             }
         };
@@ -594,7 +619,10 @@ impl PluginMarks {
         let temp = self.dir.as_ref().map(|dir| Self::temp_path(dir));
         let retryable = temp.as_deref().is_some_and(|tmp| self.may_retry(tmp));
         let ids: std::collections::HashSet<&str> = changes.iter().map(|(id, _)| id.as_str()).collect();
+        let previous: Vec<_> = self.unsaved.iter().filter(|p| p.mark == mark && ids.contains(p.id.as_str())).cloned().collect();
+        let previous_run_only: Vec<_> = self.run_only.iter().filter(|p| p.mark == mark && ids.contains(p.id.as_str())).cloned().collect();
         self.unsaved.retain(|p| !(p.mark == mark && ids.contains(p.id.as_str())));
+        self.run_only.retain(|p| !(p.mark == mark && ids.contains(p.id.as_str())));
         let saved = (|| -> Result<(), Refusal> {
             let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
             let _lock = SaveLock::take(&dir).map_err(Refusal::NotSaved)?;
@@ -613,10 +641,16 @@ impl PluginMarks {
         })();
         if let Err(ref why) = saved {
             let can_retry = retryable && !matches!(why, Refusal::TooLarge(_));
-            // Failed calls still affect this run. A current attempted value replaces an older
-            // overlay unless the prior value was already authoritative and this call lacked access.
+            // Failed calls still affect this run. Keep retry authority separate from this newer
+            // display value when this call could not write.
             for (id, value) in changes {
-                self.unsaved.push(PendingMark { mark, id: id.clone(), value: *value, retryable: can_retry });
+                if can_retry {
+                    self.unsaved.push(PendingMark { mark, id: id.clone(), value: *value, retryable: true });
+                } else {
+                    self.unsaved.extend(previous.iter().filter(|p| p.id == *id).cloned());
+                    self.run_only.extend(previous_run_only.iter().filter(|p| p.id == *id).cloned());
+                    self.run_only.push(PendingMark { mark, id: id.clone(), value: *value, retryable: false });
+                }
             }
         }
         saved.map_err(|why| match why {

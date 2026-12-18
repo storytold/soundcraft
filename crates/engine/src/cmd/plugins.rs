@@ -778,6 +778,7 @@ mod tests {
 
     #[test]
     fn a_transient_settings_failure_retries_marks_on_the_next_authorized_save() {
+        use crate::file_access::{AutomationRoots, confine};
         let dir = settings_dir("transient-write");
         let prefs = dir.join(crate::plugin_catalog::PREFS_FILE);
         // A directory at the file path makes the first read/write fail without changing
@@ -791,8 +792,19 @@ mod tests {
         assert!(list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()));
 
         std::fs::remove_dir(&prefs).unwrap();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let read_only = AutomationRoots::denying_writes_in(&roots, &dir);
+        confine(Some(&read_only), || {
+            let override_result = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": false})).unwrap();
+            assert_eq!(override_result["saved"], false);
+            assert!(
+                !list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()),
+                "the denied newer value controls this engine's view"
+            );
+        });
         let second = e.execute("plugins.set_hidden", &json!({"plugin": "room_reverb", "value": true})).unwrap();
         assert_eq!(second["saved"], true);
+        assert!(!list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()), "the run-only override remains visible");
         let mut later = Engine::default();
         later.set_settings_dir(&dir);
         assert!(list(&mut later, json!({"favorites": true})).contains(&"compressor".to_string()));
