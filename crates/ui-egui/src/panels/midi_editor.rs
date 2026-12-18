@@ -238,7 +238,6 @@ struct Roll<'a> {
     keys: Rect,
     vel: Rect,
     px_per_tick: f32,
-    len_ticks: i64,
     start_tick: f32,
     scroll: f32,
     grid_ticks: i64,
@@ -389,7 +388,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
     app.midi.horizontal_scroll = app.midi.horizontal_scroll.clamp(0.0, len_ticks as f32 - visible_ticks);
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, start_tick: app.midi.horizontal_scroll, scroll, grid_ticks, rows };
+    let g = Roll { sequence, roll, keys, vel, px_per_tick, start_tick: app.midi.horizontal_scroll, scroll, grid_ticks, rows };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // Notes.

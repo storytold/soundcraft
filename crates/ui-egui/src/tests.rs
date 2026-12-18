@@ -7,6 +7,8 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
     let ctx = egui::Context::default();
     crate::framework::install_headless(&ctx);
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.ui.show_midi_editor = true;
+    app.run("edit.select", serde_json::json!({"tracks": ["Keys"]})).unwrap();
     let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
     let frame = |app: &mut SoundApp, mut raw: egui::RawInput| {
         app.raw_input_hook(&ctx, &mut raw);
@@ -58,6 +60,12 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
     assert_eq!(app.midi.horizontal_zoom, 2.0, "T zooms the focused piano roll on its first use");
     assert_eq!(app.engine.session().edit.zoom.samples_per_px, edit_zoom, "MIDI zoom leaves the Edit timeline alone");
 
+    let key_event = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::T, false)], ..Default::default() });
+    frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::R, true)], ..Default::default() });
+    assert_eq!(app.midi.horizontal_zoom, 1.0, "R returns to the whole-clip view");
+    frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::R, false)], ..Default::default() });
+
     let before_text_key = app.midi.horizontal_zoom;
     let mut text = String::new();
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
@@ -66,14 +74,7 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
         ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
     });
     out.textures_delta.clear();
-    frame(
-        &mut app,
-        egui::RawInput {
-            screen_rect: Some(rect),
-            events: vec![egui::Event::Key { key: egui::Key::T, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
-            ..Default::default()
-        },
-    );
+    frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::T, true)], ..Default::default() });
     assert_eq!(app.midi.horizontal_zoom, before_text_key, "a focused text field keeps T");
 }
 
