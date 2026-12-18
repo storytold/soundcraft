@@ -282,6 +282,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Which session this is ([`Engine::session_serial`]).
+    serial: u64,
     /// The user's favorite and hidden plugins (`plugins.*`), kept beside the other per-user
     /// settings rather than in the session.
     pub(crate) plugin_marks: plugin_catalog::PluginMarks,
@@ -290,6 +292,13 @@ pub struct Engine {
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
+}
+
+/// The next [`Engine::session_serial`]: unique across engines, so no two sessions share one.
+static NEXT_SESSION_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn next_session_serial() -> u64 {
+    NEXT_SESSION_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Track heights Zoom Toggle shows in place of each track's own height. They are view state, like
@@ -412,6 +421,7 @@ impl Engine {
             messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            serial: next_session_serial(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
             zoom_fit: ZoomFit::default(),
             #[cfg(any(unix, windows))]
@@ -559,6 +569,14 @@ impl Engine {
         self.zoom_fit = ZoomFit::default();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
+        self.serial = next_session_serial();
+    }
+
+    /// A number that changes whenever another session is opened or a new one started (and only
+    /// then; saving keeps it): work begun for one session, such as an import converting into its
+    /// folder, can tell whether that session is still the one open.
+    pub fn session_serial(&self) -> u64 {
+        self.serial
     }
 
     /// Whether the document changed since it was opened or saved. Selecting, locating and zooming
