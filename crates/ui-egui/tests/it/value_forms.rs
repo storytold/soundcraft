@@ -196,13 +196,7 @@ fn quantize_strength_moves_an_off_grid_note_by_the_typed_share_from_the_keyboard
     let id = clip.unwrap();
     assert_eq!(h.state().dialogs.open_name(), Some("quantize"));
     assert!(h.query_by_role_and_label(Role::Slider, "Strength %").is_some(), "the full dialog exposes Strength");
-    for _ in 0..20 {
-        if focused_name(&h).as_deref() == Some("Strength %") {
-            break;
-        }
-        press(&mut h, Key::Tab);
-    }
-    assert_eq!(focused_name(&h).as_deref(), Some("Strength %"), "Tab reaches the strength control");
+    assert_eq!(focused_name(&h).as_deref(), Some("Strength %"), "the modal opens with keyboard focus on Strength");
     let before = notes(h.state(), id);
     let off = *before.iter().find(|(_, s)| s % grid == 40).expect("the off-grid note");
     for _ in 0..50 {

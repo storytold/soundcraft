@@ -256,13 +256,13 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 /// Shared controls for the modal Quantize dialog and MIDI Operations.
-pub(super) fn quantize_fields(ui: &mut egui::Ui, options: &mut OpsState) {
+pub(super) fn quantize_fields(ui: &mut egui::Ui, options: &mut OpsState) -> egui::Response {
     egui::ComboBox::from_label(crate::localization::text("Grid")).selected_text(options.quant_grid.clone()).show_ui(ui, |ui| {
         for g in ["1/4", "1/4.", "1/4t", "1/8", "1/8.", "1/8t", "1/16", "1/16.", "1/16t", "1/32", "1/32t", "1/64"] {
             ui.selectable_value(&mut options.quant_grid, g.to_string(), g);
         }
     });
-    ui.add(egui::Slider::new(&mut options.quant_strength, 0.0..=100.0).step_by(1.0).text(crate::localization::text("Strength %")));
+    let strength = ui.add(egui::Slider::new(&mut options.quant_strength, 0.0..=100.0).step_by(1.0).text(crate::localization::text("Strength %")));
     ui.add(egui::Slider::new(&mut options.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")));
     ui.add(egui::Slider::new(&mut options.quant_include, 0.0..=100.0).text(crate::localization::text("Include within %")));
     ui.add(egui::Slider::new(&mut options.quant_exclude, 0.0..=100.0).text(crate::localization::text("Exclude within %")));
@@ -276,6 +276,7 @@ pub(super) fn quantize_fields(ui: &mut egui::Ui, options: &mut OpsState) {
             }
         },
     );
+    strength
 }
 
 pub(super) fn quantize_params(options: &OpsState) -> Value {

@@ -754,7 +754,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
             match &mut d {
                 Dialog::Quantize(options) => {
-                    ops_windows::quantize_fields(ui, options);
+                    let strength = ops_windows::quantize_fields(ui, options);
+                    if first_frame {
+                        strength.request_focus();
+                    }
                     if buttons(ui, "Apply", enter) {
                         action = Some(("event.quantize".into(), ops_windows::quantize_params(options)));
                     }
