@@ -1063,7 +1063,7 @@ pub fn set_deliver(h: DeliverHook) {
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.
 /// Without this, every export on the web failed with «operation not supported on this platform».
 /// Replacing an existing file leaves either the old contents or the new ones where the file can be
-/// replaced whole (see [`replace`]). Where it can only be written in place (its folder takes no
+/// replaced whole. Where it can only be written in place (its folder takes no
 /// new file, its owner can't be given, another Unix), a write that fails part-way leaves part of
 /// the new contents, as before #2144.
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
@@ -1212,35 +1212,54 @@ mod replace {
         replace_existing_with(path, |file| std::io::Write::write_all(file, bytes))
     }
 
+    /// [`replace_existing_with`] through a temporary file the test names itself.
+    #[cfg(test)]
+    pub(super) fn replace_existing_through(
+        path: &Path,
+        temp: &Path,
+        write: impl FnOnce(&mut File) -> std::io::Result<()>,
+    ) -> std::io::Result<Outcome> {
+        let Some(old) = platform::existing(path)? else { return Ok(Outcome::InPlace) };
+        replace_through(&old, temp, write)
+    }
+
     /// [`replace_existing`] with the writing left to `write`, so a test can make it fail part-way.
     pub(super) fn replace_existing_with(path: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> std::io::Result<Outcome> {
         let Some(old) = platform::existing(path)? else { return Ok(Outcome::InPlace) };
         let Some(temp) = temp_beside(&old.path) else { return Ok(Outcome::InPlace) };
-        if crate::file_access::check_write(&temp).is_err() {
+        replace_through(&old, &temp, write)
+    }
+
+    /// [`replace_existing_with`] once the old file is known, through the temporary file `temp`.
+    fn replace_through(old: &platform::Existing, temp: &Path, write: impl FnOnce(&mut File) -> std::io::Result<()>) -> std::io::Result<Outcome> {
+        if crate::file_access::check_write(temp).is_err() {
             return Ok(Outcome::InPlace);
         }
-        let mut file = match platform::stage(&old, &temp) {
+        let mut file = match platform::stage(old, temp) {
             Ok(Some(file)) => file,
+            // Something has the temporary name already (only making the file answers so): it is
+            // not this export's to remove.
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Err(err),
             // No new file can be made here, or it can't be made to match: write in place instead.
-            Ok(None) => return in_place(&temp),
+            Ok(None) => return in_place(temp),
             Err(err) if matches!(err.kind(), std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::ReadOnlyFilesystem) => {
-                return in_place(&temp);
+                return in_place(temp);
             }
-            Err(err) => return Err(failed(err, &temp)),
+            Err(err) => return Err(failed(err, temp)),
         };
         let written = write(&mut file).and_then(|()| file.sync_all());
         drop(file);
         if let Err(err) = written {
-            return Err(failed(err, &temp));
+            return Err(failed(err, temp));
         }
-        match platform::swap(&old, &temp) {
+        match platform::swap(old, temp) {
             Ok(Outcome::Replaced) => {
                 super::sync_dir(old.path.parent().unwrap_or(Path::new("")));
                 Ok(Outcome::Replaced)
             }
-            Ok(Outcome::InPlace) => in_place(&temp),
+            Ok(Outcome::InPlace) => in_place(temp),
             Err(SwapError { error, keep: true }) => Err(error),
-            Err(SwapError { error, keep: false }) => Err(failed(error, &temp)),
+            Err(SwapError { error, keep: false }) => Err(failed(error, temp)),
         }
     }
 
@@ -1424,8 +1443,14 @@ mod replace {
         /// is replaced unseen.
         pub(super) fn swap(old: &Existing, temp: &Path) -> Result<Outcome, SwapError> {
             let now = std::fs::symlink_metadata(&old.path)?;
+            let changed = || std::io::Error::other("the file changed while it was being exported; nothing was replaced");
             if (now.dev(), now.ino(), now.nlink()) != (old.metadata.dev(), old.metadata.ino(), 1) {
-                return Err(std::io::Error::other("the file changed while it was being exported; nothing was replaced").into());
+                return Err(changed().into());
+            }
+            // The new file has the owner and mode the old one had when the export began: put in
+            // its place now, it would undo a change made to them since (access taken away, say).
+            if (now.mode(), now.uid(), now.gid()) != (old.metadata.mode(), old.metadata.uid(), old.metadata.gid()) {
+                return Err(changed().into());
             }
             std::fs::rename(temp, &old.path)?;
             Ok(Outcome::Replaced)
@@ -2053,6 +2078,41 @@ mod export_replacement_tests {
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
+    /// A file that already has the temporary name is not this export's: the export fails and the
+    /// file stays, as does the one that was to be replaced.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android", windows))]
+    #[test]
+    fn an_export_does_not_remove_a_file_that_has_its_temporary_name() {
+        let dir = scratch("temp-taken");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"old").unwrap();
+        let taken = dir.join("taken.part");
+        std::fs::write(&taken, b"someone else's").unwrap();
+        let result = replace::replace_existing_through(&path, &taken, |file| std::io::Write::write_all(file, b"new"));
+        assert_eq!(result.err().map(|e| e.kind()), Some(std::io::ErrorKind::AlreadyExists));
+        assert_eq!(std::fs::read(&taken).unwrap(), b"someone else's");
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    /// Access taken away from the file while its export is being written is not given back by
+    /// the new file, which was made with the mode the old one had: nothing is replaced.
+    #[cfg(any(target_os = "macos", target_os = "ios", target_os = "linux", target_os = "android"))]
+    #[test]
+    fn an_export_does_not_undo_a_mode_changed_while_it_was_written() {
+        let dir = scratch("mode-changed");
+        let path = dir.join("existing.mid");
+        std::fs::write(&path, b"old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let result = replace::replace_existing_with(&path, |file| {
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;
+            std::io::Write::write_all(file, b"new")
+        });
+        assert!(result.is_err_and(|e| e.to_string().contains("changed while it was being exported")));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file is left");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
     /// A file its owner may not write (mode 0460: the group may) is not replaced by that owner
     /// just because the folder takes new files: the export is refused, as it was when exports
     /// were written in place.
@@ -2081,6 +2141,7 @@ mod export_replacement_tests {
     #[test]
     fn export_replacement_does_not_take_on_the_folders_default_access_control_list() {
         use rustix::fs::{XattrFlags, getxattr, setxattr};
+        use std::os::unix::fs::MetadataExt as _;
         let dir = scratch("default-acl");
         let path = dir.join("existing.mid");
         std::fs::write(&path, b"long old contents").unwrap();
@@ -2103,7 +2164,9 @@ mod export_replacement_tests {
         let mut buf = [0u8; 256];
         assert!(getxattr(&probe, "system.posix_acl_access", &mut buf[..]).is_ok(), "the folder's default list reaches new files");
         std::fs::remove_file(&probe).unwrap();
+        let inode = std::fs::metadata(&path).unwrap().ino();
         write_file(path.to_str().unwrap(), b"new").unwrap();
+        assert_ne!(std::fs::metadata(&path).unwrap().ino(), inode, "the file was replaced by a new one, not written in place");
         assert_eq!(std::fs::read(&path).unwrap(), b"new");
         assert!(getxattr(&path, "system.posix_acl_access", &mut buf[..]).is_err(), "the old file had no list, and neither has the new one");
         assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o660);
