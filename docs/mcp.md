@@ -98,7 +98,8 @@ soundcraft-cli mcp --demo             # headless, starting from the demo session
 ```
 
 `mcp --connect PORT` still works for one release and prints that it is deprecated: it talks to a
-`soundcraft --control` channel, which has no token and isn't confined. Use the open-window setup
+`soundcraft --control` channel, which signs in with that run's token but isn't confined: no agent folders, and no
+promise that files stay on this computer's disks ([the control protocol](control-protocol.md#what-the-token-does-and-what-it-doesnt)). Use the open-window setup
 above instead.
 
 ## Confining file access
@@ -140,7 +141,9 @@ works across the suite) keep the agent to the folders you give it:
   its nearest existing folder's links are followed and the rest must be plain names, so `..` below a
   folder that doesn't exist is refused, as is a link that leads nowhere (writing through it would
   create its target). The result is compared with the root by whole folder names: `/work2/x` is not
-  inside `/work`. On Windows case is ignored, and device names (`CON`, `NUL`, `COM1`...) are refused.
+  inside `/work`. Links are resolved first, so on Windows a differently cased spelling of a folder
+  that is the same folder lands inside its root, while on a case-sensitive directory two folders
+  that differ only in case stay apart. On Windows device names (`CON`, `NUL`, `COM1`...) are refused.
   A network path (`\\server\share\...`, `\\?\UNC\...`, WebDAV's `\\host@SSL\share\...`), a device path (`\\.\...`) or a
   verbatim path that isn't a disk (a volume by its `\\?\Volume{…}` name is local) is refused by its name before anything looks it up, since looking it up would
   contact that host, unless a root is on the same server and share (or the same verbatim prefix). A link whose

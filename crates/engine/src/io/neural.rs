@@ -36,7 +36,7 @@ fn receive(input: &[Vec<f32>], mut source: impl Read) -> io::Result<Parts> {
 }
 
 fn worker(needs_model: bool) -> Result<Command> {
-    if crate::file_access::current().is_some() {
+    if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(fail("Start the local processor outside automation"));
     }
     let unavailable = || fail("Install the local Hybrid Demucs environment first (docs/neural-stems.md)");

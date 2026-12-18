@@ -28,7 +28,7 @@ impl Editor {
             lab.config["word_cuts"] = json!({"key":key});
             lab.reports["word_cuts"] = Value::Null;
         }
-        let busy = lab.running() || soundcraft_engine::file_access::current().is_some();
+        let busy = lab.running() || soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local());
         let p = &mut lab.config["word_cuts"];
         ui.horizontal(|ui| {
             for (code, name) in [("", "Auto"), ("de", "German"), ("en", "English")] {
