@@ -3,6 +3,81 @@ use serde_json::json;
 use soundcraft_model::TrackId;
 
 #[test]
+fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+    let frame = |app: &mut SoundApp, mut raw: egui::RawInput| {
+        app.raw_input_hook(&ctx, &mut raw);
+        let mut out = ctx.run_ui(raw, |ui| {
+            app.logic(ui.ctx());
+            app.ui(ui);
+        });
+        out.textures_delta.clear();
+    };
+    for _ in 0..4 {
+        frame(&mut app, egui::RawInput { screen_rect: Some(rect), ..Default::default() });
+    }
+    assert!(crate::midi_editor::target_clip(&app).is_some(), "the demo provides a MIDI clip");
+    let body = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).expect("the MIDI panel is front and drawn");
+    let at = body.center();
+    frame(
+        &mut app,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(at),
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+            ],
+            ..Default::default()
+        },
+    );
+    frame(
+        &mut app,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![egui::Event::PointerButton {
+                pos: at,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+            ..Default::default()
+        },
+    );
+    let edit_zoom = app.engine.session().edit.zoom.samples_per_px;
+    frame(
+        &mut app,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![egui::Event::Key { key: egui::Key::T, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.midi.horizontal_zoom, 2.0, "T zooms the focused piano roll on its first use");
+    assert_eq!(app.engine.session().edit.zoom.samples_per_px, edit_zoom, "MIDI zoom leaves the Edit timeline alone");
+
+    let before_text_key = app.midi.horizontal_zoom;
+    let mut text = String::new();
+    let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
+        app.logic(ui.ctx());
+        app.ui(ui);
+        ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
+    });
+    out.textures_delta.clear();
+    frame(
+        &mut app,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![egui::Event::Key { key: egui::Key::T, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.midi.horizontal_zoom, before_text_key, "a focused text field keeps T");
+}
+
+#[test]
 fn new_session_stops_playback_and_the_old_clock() {
     for (command, params) in [
         ("session.new", json!({"name": "New project", "sample_rate": 96_000})),

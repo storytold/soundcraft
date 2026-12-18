@@ -257,7 +257,17 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
             continue;
         }
-        let ran = if repeat {
+        let midi_zoom = midi_editor_zoom_key(app, key, mods);
+        let ran = if let Some(zoom_in) = midi_zoom {
+            let Some(cid) = crate::midi_editor::target_clip(app) else { continue };
+            let Some((_, clip)) = app.engine.session().find_clip(cid) else { continue };
+            let session = app.engine.session();
+            let len_ticks = (session.tempo.samples_to_ticks(clip.end(), session.sample_rate)
+                - session.tempo.samples_to_ticks(clip.start, session.sample_rate))
+            .max(1);
+            app.midi.zoom_horizontal_for_clip(cid, len_ticks, zoom_in);
+            true
+        } else if repeat {
             repeating_command(app, key, mods, mac).map(|(id, params)| app.run(id, params)).is_some()
         } else if let Some(id) = legacy_clipboard_command(key, mods, windows) {
             if !crate::menus::invoke_shortcut_dialog(app, id) {
@@ -279,6 +289,38 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if (ran || held_play) && focused {
             take_key(ctx, key, mods);
         }
+    }
+}
+
+/// R/T zoom the MIDI piano roll while its front dock owns keyboard focus. Otherwise the existing
+/// Edit-window shortcut remains unchanged. Widget focus is checked by `handle` before this route.
+fn midi_editor_zoom_key(app: &SoundApp, key: Key, mods: Modifiers) -> Option<bool> {
+    if app.ui.window != crate::MainWindow::Edit || !midi_editor_drawn(app) {
+        return None;
+    }
+    midi_zoom_direction(key, mods, app.midi.keyboard_focus, crate::midi_editor::target_clip(app).is_some())
+}
+
+fn midi_zoom_direction(key: Key, mods: Modifiers, focused: bool, has_clip: bool) -> Option<bool> {
+    (focused && has_clip && mods == Modifiers::NONE && matches!(key, Key::R | Key::T)).then_some(())?;
+    match key {
+        Key::T => Some(true),
+        Key::R => Some(false),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod midi_zoom_tests {
+    use super::*;
+
+    #[test]
+    fn r_and_t_route_only_to_a_focused_midi_clip() {
+        assert_eq!(midi_zoom_direction(Key::T, Modifiers::NONE, true, true), Some(true));
+        assert_eq!(midi_zoom_direction(Key::R, Modifiers::NONE, true, true), Some(false));
+        assert_eq!(midi_zoom_direction(Key::T, Modifiers::NONE, false, true), None);
+        assert_eq!(midi_zoom_direction(Key::T, Modifiers::NONE, true, false), None);
+        assert_eq!(midi_zoom_direction(Key::T, Modifiers::SHIFT, true, true), None);
     }
 }
 

@@ -706,7 +706,11 @@ impl DockPanels<Panel> for Panels<'_> {
             }
             Panel::Clips => crate::panels::clip_list(app, ui),
             Panel::Midi => {
-                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
+                let body = ui.max_rect();
+                if ui.input(|input| input.pointer.any_pressed()) {
+                    app.midi.keyboard_focus = ui.input(|input| input.pointer.press_origin()).is_some_and(|at| body.contains(at));
+                }
+                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
                 minimum_body(ui, vec2(420.0, 260.0), |ui| crate::midi_editor::show(app, ui));
             }
             Panel::Memory => crate::panels::memory_locations(app, ui),

@@ -29,14 +29,35 @@ pub struct MidiEditorState {
     /// The header toolbar's width last frame, so it can be laid out left to right yet end at the
     /// header's right edge.
     pub toolbar_width: f32,
+    /// Horizontal piano-roll magnification and its left edge, in clip ticks.
+    pub horizontal_zoom: f32,
+    pub horizontal_scroll: f32,
+    pub keyboard_focus: bool,
 }
 
 impl MidiEditorState {
+    pub(crate) fn zoom_horizontal(&mut self, len_ticks: i64, zoom_in: bool) {
+        let len = len_ticks.max(1) as f32;
+        let current_zoom = self.horizontal_zoom.clamp(1.0, 16.0);
+        let old_visible = len / current_zoom;
+        let center = self.horizontal_scroll + old_visible / 2.0;
+        self.horizontal_zoom = (current_zoom * if zoom_in { 2.0 } else { 0.5 }).clamp(1.0, 16.0);
+        let new_visible = len / self.horizontal_zoom;
+        self.horizontal_scroll = (center - new_visible / 2.0).clamp(0.0, (len - new_visible).max(0.0));
+    }
+
+    pub(crate) fn zoom_horizontal_for_clip(&mut self, clip: ClipId, len_ticks: i64, zoom_in: bool) {
+        self.switch_clip(clip);
+        self.zoom_horizontal(len_ticks, zoom_in);
+    }
+
     /// Start editing `id`. Note indices only mean something inside one clip, so the selection and
     /// any gesture in progress are dropped when the clip changes.
     fn switch_clip(&mut self, id: ClipId) {
         if self.clip != Some(id) {
             self.clear_note_interaction();
+            self.horizontal_zoom = 1.0;
+            self.horizontal_scroll = 0.0;
         }
         self.clip = Some(id);
     }
@@ -218,6 +239,7 @@ struct Roll<'a> {
     vel: Rect,
     px_per_tick: f32,
     len_ticks: i64,
+    start_tick: f32,
     scroll: f32,
     grid_ticks: i64,
     rows: i32,
@@ -225,7 +247,7 @@ struct Roll<'a> {
 
 impl Roll<'_> {
     fn x_of(&self, tick: i64) -> f32 {
-        self.roll.min.x + tick as f32 * self.px_per_tick
+        self.roll.min.x + (tick as f32 - self.start_tick) * self.px_per_tick
     }
 
     fn y_of(&self, pitch: i32) -> f32 {
@@ -355,13 +377,20 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
         app.midi.switch_clip(cid);
     }
-    if ui.rect_contains_pointer(roll) {
+    if ui.rect_contains_pointer(roll) && !ui.input(|i| i.modifiers.shift) {
         app.midi.scroll -= ui.input(|i| i.smooth_scroll_delta.y);
     }
     app.midi.scroll = app.midi.scroll.clamp(0.0, (128.0 * ROW_H - roll.height()).max(0.0));
     let scroll = app.midi.scroll;
-    let px_per_tick = roll.width() / len_ticks as f32;
-    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, scroll, grid_ticks, rows };
+    app.midi.horizontal_zoom = app.midi.horizontal_zoom.clamp(1.0, 16.0);
+    let visible_ticks = (len_ticks as f32 / app.midi.horizontal_zoom).max(1.0);
+    app.midi.horizontal_scroll = app.midi.horizontal_scroll.clamp(0.0, len_ticks as f32 - visible_ticks);
+    let px_per_tick = roll.width() / visible_ticks;
+    if ui.rect_contains_pointer(roll) {
+        app.midi.horizontal_scroll -= ui.input(|i| i.smooth_scroll_delta.x) / px_per_tick;
+    }
+    app.midi.horizontal_scroll = app.midi.horizontal_scroll.clamp(0.0, len_ticks as f32 - visible_ticks);
+    let g = Roll { sequence, roll, keys, vel, px_per_tick, len_ticks, start_tick: app.midi.horizontal_scroll, scroll, grid_ticks, rows };
     let painter = ui.painter().with_clip_rect(roll.union(keys));
     draw_roll_background(&painter, &g);
     // Notes.
@@ -723,7 +752,7 @@ fn grid_menu(app: &mut SoundApp, ui: &mut Ui) -> f32 {
 
 /// Background rows, piano keys and the grid.
 fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
-    let Roll { roll, keys, px_per_tick, len_ticks, grid_ticks, rows, .. } = *g;
+    let Roll { roll, keys, px_per_tick, grid_ticks, rows, .. } = *g;
     // Background rows and keys.
     let top = g.pitch_at(roll.min.y);
     for r in 0..=rows + 1 {
@@ -746,8 +775,8 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
     }
     // Grid.
     let step = grid_stride(grid_ticks, px_per_tick);
-    let mut tick = 0;
-    while tick <= len_ticks {
+    let mut tick = ((g.start_tick as i64 / step.max(1)) * step.max(1)).max(0);
+    while tick as f32 <= g.start_tick + roll.width() / px_per_tick {
         let bar = tick % (TICKS_PER_QUARTER * 4) == 0;
         let x = g.x_of(tick);
         painter.line_segment(
@@ -917,7 +946,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
             }
             None if pencil => {
                 let pitch = g.pitch_at(p.y).clamp(0, 127);
-                let start = (((p.x - roll.min.x) / px_per_tick) as i64 / grid_ticks) * grid_ticks;
+                let start = ((g.start_tick as i64 + ((p.x - roll.min.x) / px_per_tick) as i64) / grid_ticks) * grid_ticks;
                 let _ = app.run(
                     "midi.note_add",
                     json!({"clip": cid.0, "pitch": pitch, "start_ticks": start.max(0), "length_ticks": grid_ticks, "velocity": 100}),
@@ -1122,6 +1151,30 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn horizontal_zoom_keeps_the_view_center_and_stays_inside_the_clip() {
+        let mut view = MidiEditorState { horizontal_zoom: 2.0, horizontal_scroll: 1_200.0, ..Default::default() };
+        let center = view.horizontal_scroll + 4_800.0 / view.horizontal_zoom / 2.0;
+        view.zoom_horizontal(4_800, true);
+        assert_eq!(view.horizontal_zoom, 4.0);
+        assert!((view.horizontal_scroll + 4_800.0 / view.horizontal_zoom / 2.0 - center).abs() < 0.01);
+        view.zoom_horizontal(4_800, false);
+        assert_eq!(view.horizontal_zoom, 2.0);
+        view.horizontal_scroll = 10_000.0;
+        view.zoom_horizontal(4_800, true);
+        assert!(view.horizontal_scroll >= 0.0);
+        assert!(view.horizontal_scroll + 4_800.0 / view.horizontal_zoom <= 4_800.0);
+    }
+
+    #[test]
+    fn the_first_zoom_after_switching_clips_is_preserved() {
+        let mut view = MidiEditorState { horizontal_zoom: 8.0, horizontal_scroll: 900.0, clip: Some(ClipId(1)), ..Default::default() };
+        view.zoom_horizontal_for_clip(ClipId(2), 4_800, true);
+        assert_eq!(view.clip, Some(ClipId(2)));
+        assert_eq!(view.horizontal_zoom, 2.0);
+        assert_eq!(view.horizontal_scroll, 1_200.0);
+    }
 
     #[test]
     fn an_erase_path_that_clips_a_note_corner_crosses_it() {
