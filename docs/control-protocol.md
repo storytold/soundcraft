@@ -136,6 +136,10 @@ computer's own disks:
 Beat Analysis clients should discover `event.beat_detective_apply` with `engine.commands` (MCP:
 `list_commands`) before sending edited `separation_points` or relying on the 2,000-cut limit.
 Use that command for preview-limited separation. A host without it rejects the command by ID.
+To get a `preview_context`, analyze with `event.beat_detective_apply` without `separate` or
+`set_tempo`, then echo the returned `preview_context` when applying `separation_points` with the
+same explicit `tracks`, `start` and `end`. The context identifies the session and revision in the
+same live engine process. Analyze again after changes to the session, a replacement or a restart.
 The legacy `event.beat_detective` still analyzes and can apply its detected cuts without that limit.
 
 Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.text`, `ui.move`) queues at most 4096 waiting events; a request that would exceed that bound fails with `synthetic input queue full` instead of growing the queue. A gesture's reply is delivered only after a UI pass has applied all of its events. Requests that follow it on the same connection (inspect, engine commands, screenshots) are therefore ordered after the gesture; requests already queued behind an undelivered gesture wait as well. If no UI pass can deliver the gesture within 15 s, it is canceled with `synthetic input was not delivered` and the request chain continues. Scripted input is automation, not a clipboard action: copy/selection commands it triggers are not published to the OS clipboard or PRIMARY selection.

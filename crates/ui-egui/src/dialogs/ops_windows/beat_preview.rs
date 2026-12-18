@@ -14,13 +14,20 @@ const PAGE_LEN: usize = 12;
 struct PreviewSource {
     bounds: Bounds,
     tracks: Vec<TrackId>,
+    session_serial: u64,
     revision: u64,
     capture: u32,
 }
 
 impl PreviewSource {
     fn current(app: &SoundApp, bounds: Bounds) -> Self {
-        Self { bounds, tracks: app.engine.target_tracks(), revision: app.engine.revision, capture: app.ops.beat_capture_count }
+        Self {
+            bounds,
+            tracks: app.engine.target_tracks(),
+            session_serial: app.engine.session_serial(),
+            revision: app.engine.revision,
+            capture: app.ops.beat_capture_count,
+        }
     }
 }
 
@@ -152,6 +159,7 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
                 && let Some(preview) = &app.ops.beat_preview
             {
                 params["separation_points"] = json!(preview.points);
+                params["preview_context"] = json!({"session_serial": preview.source.session_serial, "revision": preview.source.revision});
             }
             app.ops.beat_result = app.run("event.beat_detective_apply", params).map_or_else(|e| e, |v| v.to_string());
         }
@@ -240,7 +248,7 @@ mod tests {
 
     #[test]
     fn sensitivity_refresh_preserves_a_point_moved_to_a_removed_detection() {
-        let source = PreviewSource { bounds: (0, 12_000), tracks: vec![TrackId(1)], revision: 0, capture: 0 };
+        let source = PreviewSource { bounds: (0, 12_000), tracks: vec![TrackId(1)], session_serial: 1, revision: 0, capture: 0 };
         let mut preview = BeatPreview::new(source, 0.7);
         let (p, q, retained) = (2_000, 4_000, 6_000);
         preview.read(0.7, &json!({"beats": [p, q, retained], "count": 3}));

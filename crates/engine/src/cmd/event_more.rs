@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Beat Analysis",
             [],
             None,
-            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample]} — supplied points replace detected cuts when separating; tempo still comes from detection. Refuses more than 2000 cuts.",
+            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample], preview_context?: {session_serial, revision}} — Analyze without either apply flag to get preview_context. Edited cuts require that context from the same live engine. Refuses more than 2000 cuts; tempo still comes from detection.",
             has_range,
             beat_detective_apply
         ),
@@ -726,7 +726,18 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn beat_detective_apply(e: &mut Engine, p: &Value) -> Result<Value> {
-    run_beat_analysis(e, p, BeatAnalysisCommand::PreviewApply)
+    let command = BeatAnalysisCommand::PreviewApply;
+    if p.get("separation_points").is_some() {
+        let context = p.get("preview_context").ok_or_else(|| bad(command.id(), "edited cuts require `preview_context` from analysis"))?;
+        if context["session_serial"].as_u64() != Some(e.session_serial()) || context["revision"].as_u64() != Some(e.revision) {
+            return Err(bad(command.id(), "the Beat Analysis preview is stale; analyze the current session again"));
+        }
+    }
+    let mut result = run_beat_analysis(e, p, command)?;
+    if !bool_or(p, "separate", false) && !bool_or(p, "set_tempo", false) {
+        result["preview_context"] = json!({"session_serial": e.session_serial(), "revision": e.revision});
+    }
+    Ok(result)
 }
 
 fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) -> Result<Value> {
@@ -1183,9 +1194,13 @@ mod tests {
         assert_eq!(engine.revision, revision);
         assert_eq!(engine.undo_history(), history);
 
+        let preview = engine.execute("event.beat_detective_apply", &bounds).unwrap();
+        assert_eq!(preview["beats"], analysis["beats"]);
+        assert!(analysis.get("preview_context").is_none());
         let mut params = bounds.clone();
         params["separate"] = json!(true);
         params["set_tempo"] = json!(true);
+        params["preview_context"] = preview["preview_context"].clone();
         params["separation_points"] = json!([cut, bounds["end"]]);
         assert!(engine.execute("event.beat_detective_apply", &params).is_err());
         assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
@@ -1206,6 +1221,48 @@ mod tests {
         assert_eq!(engine.undo_history().len(), history.len() + 1);
         assert!(engine.undo());
         assert!(!engine.session().track(track).unwrap().clips().iter().any(|c| c.start == cut));
+    }
+
+    #[test]
+    fn edited_beat_cuts_require_the_preview_session_and_revision() {
+        let id = "event.beat_detective_apply";
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let track = kick.id;
+        let clip = kick.clips()[0].range();
+        let cut = clip.start + 12_345;
+        assert!(cut < clip.end);
+        let bounds = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + 48_000 * 8});
+        let mut params = bounds.clone();
+        params["separate"] = json!(true);
+        params["separation_points"] = json!([cut]);
+        assert!(engine.execute(id, &params).unwrap_err().to_string().contains("require `preview_context`"));
+
+        let preview = engine.execute(id, &bounds).unwrap();
+        params["preview_context"] = preview["preview_context"].clone();
+        engine.session_mut().name.push_str(" edited");
+        let after_edit = engine.session_arc();
+        assert!(engine.execute(id, &params).unwrap_err().to_string().contains("preview is stale"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &after_edit));
+        assert!(!engine.can_undo());
+
+        let preview = engine.execute(id, &bounds).unwrap();
+        let mut replacement = engine.session().clone();
+        replacement.name.push_str(" reopened");
+        engine.replace_session(replacement);
+        let after_open = engine.session_arc();
+        assert_eq!(after_open.track(track).unwrap().clips()[0].range(), clip);
+        params["preview_context"] = preview["preview_context"].clone();
+        // Use today's revision with the old serial to verify document identity independently.
+        params["preview_context"]["revision"] = json!(engine.revision);
+        assert!(engine.execute(id, &params).unwrap_err().to_string().contains("preview is stale"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &after_open));
+        assert!(!engine.can_undo());
+
+        let preview = engine.execute(id, &bounds).unwrap();
+        params["preview_context"] = preview["preview_context"].clone();
+        assert_eq!(engine.execute(id, &params).unwrap()["separated"], 1);
+        assert!(engine.undo());
     }
 
     #[test]
