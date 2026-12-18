@@ -10,6 +10,7 @@ mod about;
 mod clips;
 mod color_palette;
 mod history;
+mod keyboard_shortcuts;
 mod memory;
 mod plugins;
 mod tracks;

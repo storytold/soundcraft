@@ -44,8 +44,15 @@ fn current() -> Rc<Rebinds> {
 /// Every command that can have a shortcut: id, label, menu path and default shortcut.
 pub fn commands() -> impl Iterator<Item = (&'static str, &'static str, String, Option<&'static str>)> {
     let engine = soundcraft_engine::command_specs().iter().map(|c| (c.id, c.label, c.menu.join(" > "), c.shortcut));
-    let windows = crate::menus::UI_COMMANDS.iter().map(|c| (c.0, c.1, c.2.to_string(), c.3));
+    let windows = crate::menus::UI_COMMANDS.iter().map(|c| (c.0, c.1, if c.2.is_empty() { window_menu(c.0) } else { c.2.to_string() }, c.3));
     engine.chain(windows)
+}
+
+/// The menu a window command is in when its own entry names none: the path of its menu item
+/// without the item.
+fn window_menu(id: &str) -> String {
+    let item = crate::menus::MENU_WINDOWS.iter().find(|(_, command)| *command == id);
+    item.and_then(|(path, _)| path.rsplit_once(" > ")).map(|(menu, _)| menu.to_owned()).unwrap_or_default()
 }
 
 /// The shortcut a command has before any change.
@@ -194,6 +201,115 @@ pub fn chord_text(mods: Modifiers, key: Key) -> String {
 pub fn pressed_chord(mods: Modifiers, key: Key, mac: bool) -> String {
     let mods = if mac { mods } else { Modifiers { ctrl: false, ..mods } };
     chord_text(Modifiers { mac_cmd: false, ..mods }, key)
+}
+
+/// What the Keyboard Shortcuts window is in the middle of. Not saved.
+#[derive(Debug, Clone, Default)]
+pub struct Editing {
+    /// What the search field holds: part of a command's name, its menu or its keys.
+    pub search: String,
+    /// The command whose next key press becomes its shortcut.
+    pub listening: Option<&'static str>,
+    /// Keys pressed for a command while another command has them, until the person decides.
+    pub conflict: Option<Conflict>,
+    /// The question about a conflict was just put: its first answer takes the keyboard.
+    pub conflict_asked: bool,
+}
+
+/// Keys offered to `command` that `holder` runs now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Conflict {
+    pub command: &'static str,
+    pub chord: String,
+    pub holder: &'static str,
+}
+
+/// The label of a command, in the interface language.
+pub fn label_of(id: &str) -> String {
+    let label = soundcraft_engine::find_command(id).map(|c| c.label).or_else(|| crate::menus::UI_COMMANDS.iter().find(|c| c.0 == id).map(|c| c.1));
+    crate::localization::text(label.unwrap_or(id)).to_owned()
+}
+
+/// Tell the person what a change did: on the status line and to a screen reader.
+fn say(app: &mut crate::SoundApp, words: String) {
+    app.ui.status.clone_from(&words);
+    app.ui.announcement = words;
+    app.ui.announcements += 1;
+}
+
+/// Give `id` the shortcut `chord` (or none) from the window, and say so.
+pub fn give(app: &mut crate::SoundApp, id: &'static str, chord: Option<&str>, mac: bool) {
+    app.ui.shortcut_edit.conflict = None;
+    match app.ui.shortcuts.set(id, chord) {
+        Ok(()) => {
+            let command = label_of(id);
+            let words = match app.ui.shortcuts.shortcut_of(id) {
+                Some(keys) => {
+                    crate::localized_format!("{command}: shortcut {keys}", command = command, keys = crate::shortcuts::display_shortcut(&keys, mac))
+                }
+                None => crate::localized_format!("{command}: no shortcut", command = command),
+            };
+            say(app, words);
+        }
+        Err(e) => app.ui.status = e,
+    }
+    sync(&app.ui.shortcuts);
+}
+
+/// Give `id` its default back from the window, or every command when `id` is `None`.
+pub fn restore(app: &mut crate::SoundApp, id: Option<&'static str>, mac: bool) {
+    app.ui.shortcut_edit.conflict = None;
+    app.ui.shortcuts.reset(id);
+    sync(&app.ui.shortcuts);
+    let words = match id {
+        None => crate::localized_format!("All shortcuts are the defaults again"),
+        Some(id) => match app.ui.shortcuts.shortcut_of(id) {
+            Some(keys) => {
+                crate::localized_format!("{command}: shortcut {keys}", command = label_of(id), keys = crate::shortcuts::display_shortcut(&keys, mac))
+            }
+            None => crate::localized_format!("{command}: no shortcut", command = label_of(id)),
+        },
+    };
+    say(app, words);
+}
+
+/// While the Keyboard Shortcuts window waits for a command's new keys, take this pass's key
+/// presses: the first becomes the shortcut (Escape alone cancels), and none of them reaches a
+/// shortcut or a control. Keys another command has are held as a [`Conflict`] until the person
+/// decides. Returns whether the window was waiting.
+pub fn listen(app: &mut crate::SoundApp, ctx: &egui::Context) -> bool {
+    let Some(id) = app.ui.shortcut_edit.listening else { return false };
+    let mac = ctx.os().is_mac();
+    let press = ctx.input_mut(|i| {
+        let press = i.events.iter().find_map(|e| match e {
+            egui::Event::Key { key, physical_key, pressed: true, repeat: false, modifiers } => Some((*key, *physical_key, *modifiers)),
+            _ => None,
+        });
+        i.events.retain(|e| !matches!(e, egui::Event::Key { .. } | egui::Event::Text(_)));
+        press
+    });
+    let Some((key, physical, mods)) = press else { return true };
+    app.ui.shortcut_edit.listening = None;
+    if key == Key::Escape && !mods.any() {
+        return true;
+    }
+    // Shift+/ arrives as "?": the shortcut is written with the key that was pressed.
+    let key = crate::shortcuts::shifted_symbol_base(key, physical, mods).unwrap_or(key);
+    let chord = pressed_chord(mods, key, mac);
+    match app.ui.shortcuts.holder_of(&chord, id) {
+        Some(holder) => {
+            let words = crate::localized_format!(
+                "{keys} is the shortcut of {holder}",
+                keys = crate::shortcuts::display_shortcut(&chord, mac),
+                holder = label_of(holder)
+            );
+            app.ui.shortcut_edit.conflict = Some(Conflict { command: id, chord, holder });
+            app.ui.shortcut_edit.conflict_asked = true;
+            say(app, words);
+        }
+        None => give(app, id, Some(&chord), mac),
+    }
+    true
 }
 
 /// `ui.shortcut`: `{command}` reads a command's shortcut; with `shortcut` (a chord such as

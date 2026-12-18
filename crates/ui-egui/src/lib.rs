@@ -108,6 +108,9 @@ pub struct UiState {
     pub recent_sessions: Vec<String>,
     /// The shortcuts the person changed, by command id (see `keymap`).
     pub shortcuts: keymap::Rebinds,
+    /// What the Keyboard Shortcuts window is in the middle of.
+    #[serde(skip)]
+    pub shortcut_edit: keymap::Editing,
     pub docking: docking::Workspace,
     #[serde(default = "docking::mix_default")]
     pub mix_docking: docking::Workspace,
@@ -220,6 +223,7 @@ impl Default for UiState {
         UiState {
             recent_sessions: Vec::new(),
             shortcuts: keymap::Rebinds::default(),
+            shortcut_edit: keymap::Editing::default(),
             docking: docking::edit_default(),
             mix_docking: docking::mix_default(),
             docking_version: docking::LAYOUT_VERSION,
