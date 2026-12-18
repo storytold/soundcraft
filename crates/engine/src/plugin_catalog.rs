@@ -618,16 +618,11 @@ fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
 /// one and moving it over the file. The caller holds the save lock and has just saved, so no save is writing one now;
 /// what can't be removed is left for the next save.
 fn sweep_part_files(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
     let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        let middle = name.to_str().and_then(|n| n.strip_prefix(PREFS_FILE)).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(".tmp"));
-        let is_part = middle.and_then(|m| m.split_once('.')).is_some_and(|(process, number)| digits(process) && digits(number));
-        if is_part && entry.file_type().is_ok_and(|t| t.is_file()) {
-            let _ = crate::io::remove_file(&entry.path());
-        }
-    }
+    crate::io::remove_files_named(dir, |name| {
+        let middle = name.strip_prefix(PREFS_FILE).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(".tmp"));
+        middle.and_then(|m| m.split_once('.')).is_some_and(|(process, number)| digits(process) && digits(number))
+    });
 }
 
 /// Tells one file's contents from another's within this run.

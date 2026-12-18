@@ -1183,6 +1183,17 @@ pub(crate) fn remove_file(path: &Path) -> Result<()> {
     std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
 }
 
+/// Removes the regular files in `dir` (not below it) whose names `is_named` accepts, each as [`remove_file`] does (inside
+/// the automation write root when there is one). What can't be listed or removed is left where it is.
+pub(crate) fn remove_files_named(dir: &Path, is_named: impl Fn(&str) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(&is_named) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = remove_file(&entry.path());
+        }
+    }
+}
+
 /// `path` resolved (`..`, links and, where the file system ignores case, its spelling on disk), or
 /// as spelled when it can't be, so that two spellings of one file compare equal.
 pub(crate) fn resolved(path: &Path) -> PathBuf {
