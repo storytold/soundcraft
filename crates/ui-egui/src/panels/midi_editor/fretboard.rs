@@ -44,6 +44,12 @@ const SCROLL_BAR_H: f32 = 10.0;
 const KEYS_H: f32 = 52.0;
 /// The space between the parts of the view.
 const GAP: f32 = 8.0;
+/// The status line's height.
+const STATUS_H: f32 = 14.0;
+/// The neck's view: the strings, the fret numbers under them and the neck's scroll bar.
+const NECK_VIEW_H: f32 = STRING_GAP * STRING_COUNT + FRET_NUMBERS_H + SCROLL_BAR_H;
+/// Everything under the toolbar: the neck, the keyboard and the status line, with gaps between.
+const BODY_H: f32 = GAP + NECK_VIEW_H + GAP + KEYS_H + GAP + STATUS_H + GAP;
 /// The frets marked with an inlay dot; the twelfth and twenty-fourth get two.
 const INLAYS: [u8; 9] = [3, 5, 7, 9, 12, 15, 17, 19, 21];
 const DOUBLE_INLAYS: [u8; 2] = [12, 24];
@@ -212,7 +218,6 @@ const STRING_COUNT: f32 = STANDARD_TUNING.len() as f32;
 
 /// Draw the Fretboard view in `body` and write a fret into `cid` when one is clicked or chosen by keyboard.
 pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (TrackId, ClipId), notes: &[Note], at: i64) {
-    let t = Tokens::current();
     let base = ui.scope_id().with("midi_fretboard");
     keyboard(app, ui, base);
     // "Near" reaches back a bar of the meter at the insertion point.
@@ -221,11 +226,45 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (T
         s.tempo.meter_at_tick(s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate)).ticks_per_bar()
     };
     let marks = marks(notes, (at, bar), cid, &app.midi.fingering);
+    // A short editor scrolls the body up and down, so the keyboard and status line stay reachable;
+    // the neck scrolls sideways inside it.
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(body));
+    let (pressed, chosen) = egui::ScrollArea::vertical()
+        .id_salt(base.with("body"))
+        .auto_shrink([false, false])
+        .show(&mut child, |ui| {
+            let (area, _) = ui.allocate_exact_size(vec2(ui.available_width(), BODY_H), Sense::hover());
+            draw_body(app, ui, area, base, &marks)
+        })
+        .inner;
+    if let Some(at) = pressed {
+        audition::hold(app, track, at.pitch());
+    }
+    if let Some((at, by_keyboard)) = chosen {
+        app.midi.fret = at;
+        ui.memory_mut(|m| m.request_focus(cell_id(base, at)));
+        // A pointer heard the fret while it held it, unless it pressed and let go in one frame;
+        // Enter or Space hears it now.
+        if by_keyboard {
+            audition::tap(app, track, at.pitch(), 100);
+        } else {
+            audition::clicked(app, track, at.pitch());
+        }
+        if MidiEditorTool::current(app.engine.session()).works_in(MidiEditorView::Fretboard) {
+            write(app, cid, at);
+        } else {
+            // Erase, chosen in the piano roll: the neck has no note to erase, and writes nothing.
+            announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
+        }
+    }
+}
+
+/// Draw the neck, the keyboard and the status line in `body`. Returns the fret the pointer holds
+/// down, if any, and the fret chosen, with whether the keyboard chose it.
+fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -> (Option<FretCursor>, Option<(FretCursor, bool)>) {
+    let t = Tokens::current();
     let cursor = app.midi.fret;
-    let view = Rect::from_min_size(
-        pos2(body.min.x + LABEL_W, body.min.y + GAP),
-        vec2((body.width() - LABEL_W - 2.0 * GAP).max(1.0), STRING_GAP * STRING_COUNT + FRET_NUMBERS_H + SCROLL_BAR_H),
-    );
+    let view = Rect::from_min_size(pos2(body.min.x + LABEL_W, body.min.y + GAP), vec2((body.width() - LABEL_W - 2.0 * GAP).max(1.0), NECK_VIEW_H));
     // The open strings' names stay put while the neck scrolls.
     for (string, open) in STANDARD_TUNING.iter().enumerate() {
         let y = view.min.y + (string as f32 + 0.5) * STRING_GAP;
@@ -279,26 +318,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, (track, cid): (T
     let keys = Rect::from_min_size(pos2(view.min.x, view.max.y + GAP), vec2(view.width(), KEYS_H));
     draw_keyboard(ui, keys, shown.pitch(), &marks.pitches);
     status_line(app, ui, pos2(view.min.x, keys.max.y + GAP), shown, marks.frets.get(&shown).copied());
-    if let Some(at) = pressed {
-        audition::hold(app, track, at.pitch());
-    }
-    if let Some((at, by_keyboard)) = chosen {
-        app.midi.fret = at;
-        ui.memory_mut(|m| m.request_focus(cell_id(base, at)));
-        // A pointer heard the fret while it held it, unless it pressed and let go in one frame;
-        // Enter or Space hears it now.
-        if by_keyboard {
-            audition::tap(app, track, at.pitch(), 100);
-        } else {
-            audition::clicked(app, track, at.pitch());
-        }
-        if MidiEditorTool::current(app.engine.session()).works_in(MidiEditorView::Fretboard) {
-            write(app, cid, at);
-        } else {
-            // Erase, chosen in the piano roll: the neck has no note to erase, and writes nothing.
-            announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
-        }
-    }
+    (pressed, chosen)
 }
 
 /// Arrow keys, Home and End on the focused cursor cell move the cursor and the focus with it.
@@ -317,19 +337,13 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
     }
 }
 
-/// Write the note `at` plays into `cid` at the insertion point, remember the string it was written
-/// on so the neck marks it there, and say what happened.
+/// Write the note `at` plays into `cid` at the insertion point and say what happened.
 ///
-/// `SoundApp::run` carries the piano roll's selection over the new note for every caller.
+/// `SoundApp::run` carries the piano roll's selection over the new note and remembers its string,
+/// for every caller.
 fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) {
     let words = match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
-        Ok(v) => {
-            let key = v["index"].as_u64().and_then(|i| super::Fingerings::added_key(app.engine.session(), cid, i));
-            if let Some(key) = key {
-                app.midi.fingering.remember(key, at.string);
-            }
-            crate::localized_format!("Wrote {fret}", fret = fret_name(at, None))
-        }
+        Ok(_) => crate::localized_format!("Wrote {fret}", fret = fret_name(at, None)),
         Err(e) => e,
     };
     announce(app, words);
@@ -494,7 +508,8 @@ fn draw_keyboard(ui: &mut Ui, keys: Rect, lit: u8, written: &BTreeMap<u8, Writte
     });
 }
 
-/// The line under the keyboard: the fret shown, where it writes, and the keys.
+/// The line under the keyboard: the fret shown, where it writes, and the keys. It is a label to
+/// screen readers too.
 fn status_line(app: &SoundApp, ui: &Ui, at: Pos2, shown: FretCursor, written: Option<Written>) {
     let t = Tokens::current();
     let s = app.engine.session();
@@ -506,7 +521,12 @@ fn status_line(app: &SoundApp, ui: &Ui, at: Pos2, shown: FretCursor, written: Op
         beat = bb.beat,
         tick = format!("{:03}", bb.tick)
     );
-    ui.painter().text(at, Align2::LEFT_TOP, words, regular(11.0), t.text_dim);
+    let painted = ui.painter().text(at, Align2::LEFT_TOP, &words, regular(11.0), t.text_dim);
+    let id = ui.scope_id().with("midi_fret_status");
+    let resp = ui.interact(painted.expand2(vec2(0.0, (STATUS_H - painted.height()).max(0.0) / 2.0)), id, Sense::hover());
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &words));
+    // A label's text goes in as its value; the name, as the keyboard has, is what's read first.
+    ui.ctx().accesskit_node_builder(id, |node| node.set_label(words.as_str()));
 }
 
 #[cfg(test)]

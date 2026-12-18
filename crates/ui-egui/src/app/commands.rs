@@ -54,6 +54,15 @@ impl SoundApp {
                 {
                     self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
                 }
+                // A fret write remembers its string for every caller, panel or automation alike; the
+                // parameter counts strings from 1 (high E), the store from 0.
+                if id == "midi.fret_write"
+                    && let (Some(clip), Some(string), Some(index)) = (params["clip"].as_u64(), params["string"].as_u64(), v["index"].as_u64())
+                    && let Some(key) = crate::panels::midi_editor::Fingerings::added_key(self.engine.session(), soundcraft_model::ClipId(clip), index)
+                    && let Some(string) = usize::try_from(string).ok().and_then(|s| s.checked_sub(1))
+                {
+                    self.midi.fingering.remember(key, string);
+                }
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
                 }

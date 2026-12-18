@@ -288,3 +288,46 @@ fn near_the_insertion_point_reaches_back_a_bar_of_the_meter() {
     assert!(near_in(&mut h, 4), "a note started within the last 4/4 bar is near");
     assert!(!near_in(&mut h, 3), "the same note is more than a 3/4 bar back");
 }
+
+#[test]
+fn a_fret_written_through_automation_is_marked_on_its_string() {
+    let (mut h, clip) = harness();
+    // E4 is string 2, fret 5, and also the open high E, where a note written some other way shows.
+    assert_eq!(fret_pitch(2, 5), fret_pitch(1, 0));
+    h.state_mut().run("midi.fret_write", json!({"clip": clip, "string": 2, "fret": 5})).unwrap();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5), "the neck marks the string the command named");
+    assert!(!written(&h, 1, 0), "not the open string that plays the same note");
+}
+
+#[test]
+fn a_short_editor_scrolls_the_fretboard_to_its_status_line() {
+    let (mut h, _) = harness();
+    // The editor at its smallest, floating.
+    h.state_mut().run("ui.dock", json!({"operation": "float", "panel": "midi", "rect": [100, 100, 420, 260]})).unwrap();
+    h.run_steps(4);
+    let editor = h.get_by_role_and_label(Role::TabPanel, "MIDI Editor").rect();
+    let status = |h: &Harness<'_, SoundApp>| {
+        h.query_all_by_role(Role::Label)
+            .find(|n| n.accesskit_node().label().is_some_and(|l| l.contains("writes at")))
+            .map(|n| n.rect())
+            .expect("the status line")
+    };
+    let before = status(&h);
+    assert!(before.bottom() > editor.bottom(), "the status line starts below a short editor: {before:?} in {editor:?}");
+    // The wheel over the neck scrolls the body down to it.
+    h.hover_at(fret_button(&h, 1, 1).rect().center());
+    for _ in 0..10 {
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -3.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(1);
+    }
+    h.run_steps(10);
+    let after = status(&h);
+    assert!(editor.contains_rect(after), "the status line scrolls into the editor: {after:?} in {editor:?}");
+}
