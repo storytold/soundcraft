@@ -214,7 +214,17 @@ mod backend {
     struct Queue {
         frame: Option<Job>,
         thumbs: VecDeque<Job>,
+        running_thumb: Option<(super::ThumbKey, u64)>,
         quit: bool,
+    }
+
+    impl Queue {
+        fn live_thumbs(&self) -> Vec<(super::ThumbKey, u64)> {
+            let mut live: Vec<_> =
+                self.thumbs.iter().filter_map(|j| if let Job::Thumb { tk, request_id, .. } = j { Some((*tk, *request_id)) } else { None }).collect();
+            live.extend(self.running_thumb);
+            live
+        }
     }
 
     /// The decoding thread and its job queue.
@@ -255,14 +265,10 @@ mod backend {
             self.rx.try_iter().collect()
         }
 
-        /// Thumbnail jobs still waiting (pending slots not listed here were dropped or are running).
+        /// Thumbnail requests queued or actively running. Other pending slots were dropped.
         pub fn queued_thumbs(&self) -> Vec<(super::ThumbKey, u64)> {
             let (lock, _) = &*self.shared;
-            lock.lock()
-                .map(|q| {
-                    q.thumbs.iter().filter_map(|j| if let Job::Thumb { tk, request_id, .. } = j { Some((*tk, *request_id)) } else { None }).collect()
-                })
-                .unwrap_or_default()
+            lock.lock().map(|q| q.live_thumbs()).unwrap_or_default()
         }
     }
 
@@ -291,28 +297,76 @@ mod backend {
                 if q.quit {
                     return;
                 }
-                match q.frame.take() {
+                let job = match q.frame.take() {
                     Some(j) => j,
                     None => match q.thumbs.pop_back() {
                         // Newest first: what is on screen now.
                         Some(j) => j,
                         None => continue,
                     },
+                };
+                if let Job::Thumb { tk, request_id, .. } = &job {
+                    q.running_thumb = Some((*tk, *request_id));
                 }
+                job
             };
+            let running_thumb = if let Job::Thumb { tk, request_id, .. } = &job { Some((*tk, *request_id)) } else { None };
             // A decoder bug must not take the app down: contain it to this job.
             let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| worker.run(job)));
+            let mut receiver_closed = false;
             match done {
                 Ok(done) => {
                     for d in done {
                         if tx.send(d).is_err() {
-                            return;
+                            receiver_closed = true;
+                            break;
                         }
                     }
                 }
                 Err(_) => worker = Worker::default(),
             }
+            if let Some(running_thumb) = running_thumb
+                && let Ok(mut q) = shared.0.lock()
+                && q.running_thumb == Some(running_thumb)
+            {
+                q.running_thumb = None;
+            }
+            if receiver_closed {
+                return;
+            }
             ctx.request_repaint();
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{Job, Queue};
+        use std::collections::{HashSet, VecDeque};
+
+        #[test]
+        fn live_thumb_snapshot_keeps_running_and_queued_but_expires_dropped() {
+            let running = ((super::super::MovieKey::new(super::super::SourceId(2), "running.mp4"), 100, 16), 41);
+            let queued = ((super::super::MovieKey::new(super::super::SourceId(3), "queued.mp4"), 200, 16), 42);
+            let dropped = ((super::super::MovieKey::new(super::super::SourceId(4), "dropped.mp4"), 300, 16), 43);
+            let queue = Queue {
+                frame: None,
+                thumbs: VecDeque::from([Job::Thumb {
+                    key: queued.0.0,
+                    path: "queued.mp4".into(),
+                    secs: 0.0,
+                    h: queued.0.2,
+                    tk: queued.0,
+                    request_id: queued.1,
+                    roots: None,
+                }]),
+                running_thumb: Some(running),
+                quit: false,
+            };
+            let live: HashSet<_> = queue.live_thumbs().into_iter().collect();
+
+            assert!(!super::super::pending_thumb_expired(running.0, running.1, 0.0, 3.0, &live));
+            assert!(!super::super::pending_thumb_expired(queued.0, queued.1, 0.0, 3.0, &live));
+            assert!(super::super::pending_thumb_expired(dropped.0, dropped.1, 0.0, 3.0, &live));
         }
     }
 }
@@ -424,8 +478,8 @@ impl VideoPool {
     /// Collect finished work (call once per frame before drawing).
     pub fn poll(&mut self, ctx: &egui::Context) {
         let Some(b) = self.backend.as_mut() else { return };
-        let done = b.poll();
         let queued: std::collections::HashSet<(ThumbKey, u64)> = b.queued_thumbs().into_iter().collect();
+        let done = b.poll();
         for d in done {
             match d {
                 Done::Info(k, info) => {
@@ -436,11 +490,11 @@ impl VideoPool {
                 Done::AccessDenied(denial) => self.record_access_denial(denial),
             }
         }
-        // Pending slots whose job fell off the queue (scrolled away) may be asked for again; the
-        // one being decoded right now is not queued either, so give it a moment.
+        // Pending slots whose jobs were dropped from both the queue and active worker may be
+        // asked for again after a short grace period.
         let now = ctx.input(|i| i.time);
         self.thumbs.retain(|k, slots| {
-            if slots.pending.as_ref().is_some_and(|(since, _, request_id)| now - *since > 2.0 && !queued.contains(&(*k, *request_id))) {
+            if slots.pending.as_ref().is_some_and(|(since, _, request_id)| pending_thumb_expired(*k, *request_id, *since, now, &queued)) {
                 slots.pending = None;
             }
             slots.ready.is_some() || slots.pending.is_some() || slots.failed.is_some()
@@ -662,6 +716,10 @@ impl VideoPool {
         }
         None
     }
+}
+
+fn pending_thumb_expired(key: ThumbKey, request_id: u64, since: f64, now: f64, live: &HashSet<(ThumbKey, u64)>) -> bool {
+    now - since > 2.0 && !live.contains(&(key, request_id))
 }
 
 fn color_image(f: &Frame) -> egui::ColorImage {
