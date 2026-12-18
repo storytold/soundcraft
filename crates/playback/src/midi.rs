@@ -186,7 +186,7 @@ pub struct MidiFeed {
     /// `lost`; `i64::MIN` before the first time. Kept apart from `lost_at`, which a later close
     /// of the port moves on.
     overflow_at: Vec<AtomicI64>,
-    /// Where the audio thread's playhead stood when it finished `stop_pass`.
+    /// Where the playhead the player heard stood when the audio thread finished `stop_pass`.
     stop_at: AtomicI64,
     stop_pass: AtomicU64,
     /// A clock set by a test in place of the real one (`i64::MIN`: the real one).
@@ -500,8 +500,9 @@ impl MidiFeed {
     }
 
     /// Audio thread: recording was switched off for `pass`, and everything played before that is
-    /// recorded. `at` is where the playhead stood then: the positions in the take, and the marks
-    /// of the loop going round, are all from before it.
+    /// recorded. `at` is where the heard playhead stood then (the render position less the
+    /// output latency), and not before anything the take holds in that round: the positions in
+    /// the take, and the marks of the loop going round, are all from before it or at it.
     pub(crate) fn capture_done(&self, pass: u64, at: Samples) {
         self.stop_at.store(at, Ordering::Release);
         self.stop_pass.store(pass, Ordering::Release);
@@ -514,7 +515,7 @@ impl MidiFeed {
     }
 
     /// Where the pass stopped, once the audio thread has confirmed it ([`Self::captured`]): the
-    /// playhead as the take saw it. The player's position may be further on by then (in the
+    /// heard playhead as the take saw it. The player's position may be further on by then (in the
     /// next round of a loop, which the take knows nothing about). `None` while the pass is not
     /// confirmed, or when it was let go without an answer ([`Self::forgive_passes`]).
     pub fn stopped_at(&self, pass: u64) -> Option<Samples> {

@@ -13,6 +13,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
 mod import;
+#[cfg(any(unix, windows))]
+pub mod managed;
 mod midi;
 mod midi_take;
 mod record;
@@ -22,15 +24,22 @@ mod strip;
 
 use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
-pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
+#[cfg(any(unix, windows))]
+pub use import::decode_link;
+pub use import::{DecodedImport, LargeImport, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes, relink_videos};
+#[cfg(test)]
+pub(crate) use import::{ImportLimit, WHOLE_READS};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
 };
-pub use record::{Recording, Take, add_recording, live_span, place_recording, take_file_samples, take_part};
+pub use record::{Recording, Take, add_recording, finish_recording, live_span, place_recording, take_file_samples, take_part};
+pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
-pub(crate) use session::{DecodedFiles, decode_file, open_session_linked};
+#[cfg(test)]
+pub(crate) use session::StreamThreshold;
+pub(crate) use session::{SourceReader, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
 
@@ -85,6 +94,13 @@ const O_NONBLOCK: i32 = if cfg!(all(
     ))
 )) {
     0x800
+} else if cfg!(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6")
+)) {
+    0x80
+} else if cfg!(all(any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64"))) {
+    0x4000
 } else if cfg!(any(
     target_os = "macos",
     target_os = "ios",
@@ -98,6 +114,38 @@ const O_NONBLOCK: i32 = if cfg!(all(
     0
 };
 
+type RegularFile = std::fs::File;
+
+fn open_regular(path: &Path) -> Result<RegularFile> {
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    // opened without waiting for a FIFO's writer (the type is checked on the opened handle, below)
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    Ok(file)
+}
+
+/// The audio file at `path` as its headers describe it ([`craft_audio::Decoder::probe`]), read
+/// through a checked handle ([`read_file`]'s checks): a WAV or AIFF is not read past its headers;
+/// a file whose headers give no length is decoded to count it. (In the browser, which has no
+/// files to read in place, the file is read whole first.)
+pub(crate) fn probe_file(path: &Path) -> Result<craft_audio::AudioInfo> {
+    #[cfg(target_arch = "wasm32")]
+    let info = craft_audio::probe(&read_file(path)?, None);
+    #[cfg(not(target_arch = "wasm32"))]
+    let info = {
+        crate::file_access::check_read(path).map_err(EngineError::Io)?;
+        let file = open_regular(path)?;
+        craft_audio::Decoder::open(file, None, &craft_audio::DecodeOptions::default()).and_then(craft_audio::Decoder::probe)
+    };
+    info.map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
 /// [`read_file`] for a file that must lie inside `root` (a canonical folder): the file is opened
 /// once, and the bytes come from that handle only after the handle is shown to be the file the
 /// path resolves to inside `root`. A file swapped in for the path after a check by name is
@@ -107,15 +155,7 @@ pub(crate) fn read_file_inside(path: &Path, root: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
-    // opened without waiting for a FIFO's writer (the type is checked on the opened handle, below)
-    let mut options = std::fs::OpenOptions::new();
-    options.read(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
-    let mut file = options.open(path).map_err(err)?;
-    if !file.metadata().map_err(err)?.is_file() {
-        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
-    }
+    let mut file = open_regular(path)?;
     let key = canonical_path(path)?;
     #[cfg(unix)]
     {
@@ -209,6 +249,24 @@ pub fn file_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
+/// Is there a folder at `path` the automation read root lets us see? Like [`file_found`], a path outside the root
+/// is reported as not found.
+pub fn folder_found(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    crate::file_access::check_read(path).is_ok() && path.is_dir()
+}
+
+/// A Media Folder may be on a disconnected drive. Reject a known non-directory,
+/// checking the caller's read scope before inspecting the path.
+#[cfg(any(unix, windows))]
+fn check_media_folder(path: &Path) -> Result<()> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    if std::fs::metadata(path).is_ok_and(|m| !m.is_dir()) {
+        return Err(EngineError::Io(format!("{} is not a directory", path.display())));
+    }
+    Ok(())
+}
+
 /// The file a path stored in the session file `session` refers to, or why it is not opened.
 ///
 /// Every path a session names (audio sources, movies) goes through here before it reaches the
@@ -234,6 +292,59 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+/// A file [`open_read`] or [`create_new_file`] opened.
+pub(crate) type OpenFile = std::fs::File;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Opens the file at `path` for reading, once the read roots allow it: for reading it a block at a
+/// time. Only a regular file qualifies, as for [`read_file`]: the type is checked before the open
+/// and again on the opened handle, which never waits for a pipe's writer.
+pub(crate) fn open_read(path: &Path) -> Result<std::fs::File> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let not_regular = || EngineError::Io(format!("{}: not a regular file", path.display()));
+    if !std::fs::metadata(path).map_err(err)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// [`make_dir`] for a folder of unsaved work: owner-only on Unix, as the autosaves are.
+pub(crate) fn make_private_dir(dir: &Path) -> Result<()> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    crate::autosave::create_folder(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Creates `path` as a new file to write, once the write roots allow it; `None` when something
+/// of that name exists already, which is never opened.
+pub(crate) fn create_new_file(path: &Path) -> Result<Option<std::fs::File>> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(f) => Ok(Some(f)),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
+/// Removes a file this engine wrote and no longer wants (a conversion that failed), if the write
+/// roots allow it.
+pub(crate) fn remove_written(path: &Path) {
+    if crate::file_access::check_write(path).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// `path` with its links followed, inside the automation read root when there is one. The root is
 /// checked on the path as named (links followed, a missing tail resolved by its nearest folder)
 /// before anything is resolved, so a name that leads out of the root is refused the same way
@@ -243,6 +354,73 @@ pub(crate) fn canonical_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     let checked = if path.as_os_str().is_empty() { Path::new(".") } else { path };
     crate::file_access::check_read(checked).map_err(EngineError::Io)?;
     std::fs::canonicalize(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
+/// The size and last change of the regular file at `path`, inside the automation read root when
+/// there is one; `None` when nothing is there. A caller can check a file's size before reading it.
+pub(crate) fn file_stamp(path: impl AsRef<Path>) -> Result<Option<(u64, std::time::SystemTime)>> {
+    let path = path.as_ref();
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(Some((m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))),
+        Ok(_) => Err(EngineError::Io(format!("{}: not a file", path.display()))),
+        // A path that runs through a file names no file either (Windows says not found; Unix, not a directory).
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
+        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
+/// Takes the operating system's exclusive lock on the file `path` (created empty if missing,
+/// never truncated), inside the automation write root when there is one, without waiting:
+/// `Ok(None)` when someone else holds it. The lock lasts as long as the returned file and dies
+/// with its process, so a run that stops mid-save leaves no lock behind; the file itself stays.
+pub(crate) fn try_lock_file(path: impl AsRef<Path>) -> Result<Option<FileLock>> {
+    let path = path.as_ref();
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(err)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock { _held: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(err(e)),
+    }
+}
+
+/// A lock [`try_lock_file`] took; let go when dropped.
+pub(crate) struct FileLock {
+    _held: std::fs::File,
+}
+
+/// Reads the file at `path`, inside the automation read root when there is one, but never more
+/// than `limit` + 1 bytes: a result longer than `limit` means the file is larger, however it grew.
+/// Only a regular file is read: the type is checked on the opened handle, so nothing swapped in after a check by name
+/// is read. On the unix targets whose `O_NONBLOCK` this file knows, the open doesn't wait for a FIFO's writer either;
+/// on other unix targets it can.
+pub(crate) fn read_file_capped(path: impl AsRef<Path>, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let path = path.as_ref();
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    let mut data = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(err)?;
+    Ok(data)
+}
+
+/// Moves the file at `from` to `to` (replacing it), both inside the automation write root when
+/// there is one. Nothing is read, so a file of any size moves at once.
+pub(crate) fn rename_path(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    crate::file_access::check_write(from).map_err(EngineError::Io)?;
+    crate::file_access::check_write(to).map_err(EngineError::Io)?;
+    std::fs::rename(from, to).map_err(|err| EngineError::Io(format!("{}: {err}", from.display())))
 }
 
 /// Write `bytes` to the file at `path`, inside the automation write root when there is one.
@@ -335,7 +513,13 @@ pub struct Bounce {
     gain: f32,
     peak: f32,
     meter: soundcraft_dsp::meter::LoudnessMeter,
+    /// The file has an integer bit depth, so the encoder clips to full scale (a float file keeps its headroom).
+    integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
+    reads: Vec<(soundcraft_model::SourceId, u64)>,
+    /// The error that stopped the bounce. A later `step` returns it again instead of finishing a file that is
+    /// missing the block that failed.
+    failed: Option<EngineError>,
 }
 
 /// The Broadcast Wave stamp of timeline position `at`: the session's timecode start plus `at`, in
@@ -392,6 +576,7 @@ impl Bounce {
             EngineError::Io(format!("{}: {err}", path.display()))
         })?;
         let render = soundcraft_mix::RangeRender::new(&s, bus, r, 1024);
+        let reads = soundcraft_mix::read_failures_by_source(&s);
         let meter = soundcraft_dsp::meter::LoudnessMeter::new(s.sample_rate.as_f64() as f32, channels);
         Ok(Bounce {
             session: s,
@@ -409,6 +594,9 @@ impl Bounce {
             peak: 0.0,
             meter,
             enc: Some(enc),
+            integer: opts.bit_depth != craft_audio::BitDepth::Float32,
+            reads,
+            failed: None,
         })
     }
 
@@ -431,13 +619,42 @@ impl Bounce {
     }
 
     /// Renders blocks until `more` returns false (at least one per call). Returns the finished
-    /// bounce once its file is complete.
-    pub fn step(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+    /// bounce once its file is complete. After an error every later call returns that error.
+    pub fn step(&mut self, more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
+        if let Some(err) = &self.failed {
+            return Err(err.clone());
+        }
+        let out = self.render_blocks(more);
+        if let Err(err) = &out {
+            self.failed = Some(err.clone());
+        }
+        out
+    }
+
+    fn render_blocks(&mut self, mut more: impl FnMut() -> bool) -> Result<Option<Bounced>> {
         loop {
             match self.render.next_block(&self.session) {
                 Some((chunk, n)) => {
                     fill(&mut self.block, chunk, n, self.fold, self.gain);
+                    // Over what was rendered, not only the range: a plugin's latency flush reads past
+                    // its end, and those samples shape the audio inside it.
+                    if soundcraft_mix::read_failures_since(&self.session, self.render.rendered(), &self.reads) > 0 {
+                        return Err(EngineError::Io(format!("{}: a streamed source could not be read", self.path.display())));
+                    }
                     self.done += n;
+                    if !self.measuring {
+                        // The encoder clips an integer file to full scale and maps a float file's NaN to 0 and
+                        // infinities to +-1, so the report must describe what it writes.
+                        for v in self.block.iter_mut().flatten() {
+                            *v = if v.is_nan() {
+                                0.0
+                            } else if self.integer || v.is_infinite() {
+                                v.clamp(-1.0, 1.0)
+                            } else {
+                                *v
+                            };
+                        }
+                    }
                     self.peak = self.peak.max(soundcraft_dsp::offline::peak(&self.block));
                     if !self.measuring {
                         self.meter.process(&self.block, n);
@@ -611,6 +828,26 @@ pub fn bounce_stems_with(e: &Engine, dir: &str, r: Range, opts: &EncodeOptions, 
         for t in &mut solo.tracks {
             t.mixer.solo = t.id == id;
         }
+        // A pre-fader send keeps sending when its track is soloed out, so another track's
+        // send would put its signal into this stem through a shared return. Clearing the
+        // slots (rather than muting them) cannot be undone by a send-mute lane. An aux or
+        // folder the solo leaves sounding (fed by the stem's track, or Solo Safe) is the
+        // stem's own effects chain and keeps its sends; one the solo mutes is cleared too,
+        // as it can make sound of its own.
+        let cleared: Vec<TrackId> = solo
+            .tracks
+            .iter()
+            .filter(|t| t.id != id)
+            .filter(|t| match t.kind {
+                TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi => true,
+                TrackKind::Aux | TrackKind::Folder => soundcraft_mix::solo_mutes(&solo, t),
+                _ => false,
+            })
+            .map(|t| t.id)
+            .collect();
+        for t in solo.tracks.iter_mut().filter(|t| cleared.contains(&t.id)) {
+            t.mixer.sends.iter_mut().for_each(|slot| *slot = None);
+        }
         let path = Path::new(dir).join(format!("{} - {}.{ext}", sanitize_name(&s.name), sanitize_name(&name)));
         Bounce::new(Arc::new(solo), &path, r, opts, None, false, fold_stereo)?.run()?;
         out.push(path.to_string_lossy().into_owned());
@@ -632,7 +869,7 @@ pub fn export_clips(e: &Engine, ids: &[soundcraft_model::ClipId], dir: &str) -> 
     let mut names = ClipNames::default();
     for id in ids {
         let Some((t, c)) = s.find_clip(*id) else { continue };
-        let audio = soundcraft_mix::render_clips(s, t, c.range());
+        let audio = render_track_checked(s, t, c.range(), &c.name, soundcraft_mix::render_clips)?;
         let buf = AudioBuffer { sample_rate: s.sample_rate.hz(), channels: audio };
         let bytes = craft_audio::encode(&buf, &EncodeOptions::default()).map_err(|err| EngineError::Io(err.to_string()))?;
         let stem = sanitize_name(&c.name);
@@ -714,6 +951,17 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let mut queued: HashMap<*const SourceAudio, usize> = HashMap::new();
     let mut pending: Vec<(String, Arc<SourceAudio>, Vec<usize>)> = Vec::new();
     for (i, src) in s.sources.iter_mut().enumerate() {
+        if linked(src) {
+            // Its file stays where it is. A path from the session's old folder still names it.
+            if !same_dir
+                && Path::new(&src.path).is_relative()
+                && let Some(f) = &from
+            {
+                let original = stored_path(&src.path, &f.join("session.scraft")).map_err(EngineError::Io)?;
+                src.path = original.into_os_string().into_string().map_err(|_| EngineError::Io("linked file path is not valid Unicode".into()))?;
+            }
+            continue;
+        }
         if !same_dir
             && s.pool.get(src.id).is_none()
             && Path::new(&src.path).is_relative()
@@ -732,6 +980,8 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
             continue;
         }
         let Some(audio) = s.pool.get(src.id) else { continue };
+        // The file written below isn't the one this was the digest of.
+        src.reference.digest = None;
         if let Some(path) = files.get(&Arc::as_ptr(audio)) {
             src.path.clone_from(path);
             src.unsaved = false;
@@ -784,9 +1034,18 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let mut written = 0;
     for (stem, audio, sources) in &pending {
         make_dir(&audio_dir)?;
-        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-        let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-        let (name, new) = store_wav(&audio_dir, stem, &bytes)?;
+        let (name, new) = match soundcraft_mix::streamed(audio) {
+            // A take played from disk (a long import, a long recording) can be larger than memory:
+            // it is copied a block at a time instead of decoded whole.
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz())?,
+            _ => {
+                let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+                let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
+                let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
+                store_wav(&audio_dir, stem, &bytes)?
+            }
+        };
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -883,28 +1142,163 @@ fn back_up(file: &Path) {
     }
     let prefix = format!("{stem} backup ");
     let suffix = format!(".{ext}");
-    let numbers: Vec<u32> = std::fs::read_dir(&backups)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|f| f.file_name().to_str()?.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse().ok())
-        .collect();
-    let Some(next) = numbers.iter().max().map_or(Some(1), |n| n.checked_add(1)) else {
-        log::warn!("no backup of {}: backup numbers are exhausted", file.display());
+    // #917: a symlinked `Backups/` still sends `create_dir_all`, the copy and every prune
+    // through the link, so the backups land wherever the link points. Refuse it outright.
+    if std::fs::symlink_metadata(&backups).is_ok_and(|m| m.file_type().is_symlink()) {
+        log::warn!("no backup of {}: {} is a link", file.display(), backups.display());
         return;
+    }
+    // #917: only names in `1..=BACKUP_RUN_LIMIT` take part. A planted
+    // `Song backup 4294967295.scraft` used to make every save bail out (`checked_add` overflows)
+    // and turn backups off for good, and a planted `Song backup 4294967285.scraft` made every
+    // save prune the real backups, because pruning kept only the ten highest. Names outside the
+    // range are now never numbered from and never pruned.
+    // Only regular files are backups: a folder or link named like one can't be pruned, so it
+    // would hold one of the ten places for good (and at `BACKUP_RUN_LIMIT` make the numbering
+    // look wrapped). Its name is still taken, so the next backup steps past it.
+    // Only the name a save writes counts: `Song backup 010.scraft` or `+10` parses to 10 too, but
+    // is no backup, so it is never numbered from, never takes a name and never pruned. Each backup
+    // keeps its own file name, so a prune deletes exactly the file the plan chose.
+    // The folder is made before it is read, and a folder that can't be made or read stops the
+    // backup here with one message, never the save. A file named `Backups` fails `create_dir_all`
+    // with `AlreadyExists`, which must not be read as a taken backup name; an unreadable folder
+    // would look empty, so each save would add a backup past the ones it can't see and prune none.
+    let entries = match std::fs::create_dir_all(&backups).and_then(|()| std::fs::read_dir(&backups)) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!("no backup of {}: {err}", file.display());
+            return;
+        }
     };
-    let dest = backups.join(format!("{prefix}{next}{suffix}"));
-    if let Err(err) = crate::file_access::check_write(&dest) {
-        log::warn!("no backup of {}: {err}", file.display());
-        return;
+    let mut found = Vec::new();
+    let mut taken = std::collections::BTreeSet::new();
+    for f in entries.flatten() {
+        let name = f.file_name();
+        let Some(n) = name.to_str().and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse::<u32>().ok()) else {
+            continue;
+        };
+        if name.to_str() != Some(format!("{prefix}{n}{suffix}").as_str()) {
+            continue;
+        }
+        if (1..=BACKUP_RUN_LIMIT).contains(&n) {
+            taken.insert(n);
+            if f.file_type().is_ok_and(|t| t.is_file()) {
+                found.push((n, f.metadata().and_then(|m| m.modified()).ok(), name));
+            }
+        }
     }
-    if let Err(err) = std::fs::create_dir_all(&backups).and_then(|()| copy_new(file, &dest)) {
-        log::warn!("no backup of {}: {err}", file.display());
-        return;
+    // A time in the future can't be the real save time: a backup planted with one, or left by a
+    // clock that was later set back, would rank as the newest for good and every real save would
+    // prune the one before it. Such a time is treated as unknown, so the backup ranks below every
+    // backup with a real time and is pruned first. "The future" is past both this machine's clock
+    // and the time of the file being replaced: the last save wrote that file after every backup
+    // before it, and on a shared folder the same file server's clock stamped them all, so a
+    // server clock running ahead of this machine never makes a real backup look planted. (Only
+    // read the clocks when a time was read, so platforms without file times never ask for them.)
+    if found.iter().any(|(_, modified, _)| modified.is_some()) {
+        let replaced = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        // A time so late that the slack can't be added to it sets no bound, rather than panic.
+        if let Some(latest) = std::time::SystemTime::now().max(replaced.unwrap_or(std::time::UNIX_EPOCH)).checked_add(BACKUP_CLOCK_SLACK) {
+            for (_, modified, _) in &mut found {
+                if modified.is_some_and(|t| t > latest) {
+                    *modified = None;
+                }
+            }
+        }
     }
-    for n in numbers.into_iter().filter(|n| n.saturating_add(10) <= next) {
-        let _ = std::fs::remove_file(backups.join(format!("{prefix}{n}{suffix}")));
+    let written = write_backup(&found, &mut taken, |n| {
+        let dest = backups.join(format!("{prefix}{n}{suffix}"));
+        crate::file_access::check_write(&dest).map_err(std::io::Error::other)?;
+        copy_new(file, &dest)
+    });
+    match written {
+        Ok(prune) => {
+            for name in prune {
+                let _ = std::fs::remove_file(backups.join(name));
+            }
+        }
+        Err(err) => log::warn!("no backup of {}: {err}", file.display()),
     }
+}
+
+/// Writes the next backup with `write`, given its number, and returns the backups to prune now that
+/// it is written (see [`backup_plan`]).
+///
+/// A name the scan didn't see can still be taken: on a volume that ignores case, renaming
+/// `song.scraft` to `Song.scraft` leaves `song backup 1.scraft`, which isn't this session's backup
+/// but holds the name `Song backup 1.scraft`. When `write` finds its name taken (`AlreadyExists`),
+/// that name counts as taken and the next free one is tried; each try takes one more number, so
+/// this ends when the numbers run out. Any other failure ends it at once.
+fn write_backup<T: Clone>(
+    found: &[(u32, Option<std::time::SystemTime>, T)],
+    taken: &mut std::collections::BTreeSet<u32>,
+    mut write: impl FnMut(u32) -> std::io::Result<()>,
+) -> std::io::Result<Vec<T>> {
+    loop {
+        let Some((next, prune)) = backup_plan(found, taken) else {
+            return Err(std::io::Error::other("backup numbers are exhausted"));
+        };
+        match write(next) {
+            Ok(()) => return Ok(prune),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                taken.insert(next);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// How many backups of a session are kept (#426).
+const BACKUPS_KEPT: usize = 10;
+/// How far past the clock and the replaced file's time a backup's modification time may be and
+/// still count, for clocks that differ by a little.
+const BACKUP_CLOCK_SLACK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// The highest backup number. Numbering counts up to it and then starts again from 1.
+const BACKUP_RUN_LIMIT: u32 = 1_000_000;
+
+/// The number the next backup takes and the backups to prune once it is written (by their `T`,
+/// the file name), given the backups already in `Backups/` (number, modification time and file name, all within
+/// `1..=BACKUP_RUN_LIMIT`) and every name there in that range a save could write (the canonical
+/// `<name> backup <n>.<ext>`), backup or not. `None` only when
+/// every number is taken.
+///
+/// Recency is the modification time: backups copied in from elsewhere can carry any number, so the
+/// number alone can't say which is newest. A backup without a time (unreadable, or in the future)
+/// ranks below every backup with one. Where times tie or are missing, the numbering
+/// decides: it counts up and wraps only from `BACKUP_RUN_LIMIT` back to 1, so while
+/// `BACKUP_RUN_LIMIT` is there the run from 1 is newer than the rest; otherwise higher is newer.
+/// The run from 1 can have gaps (names the saves stepped over, freed later), so it ends at the
+/// widest gap between backup numbers, counting the step from `BACKUP_RUN_LIMIT` round to the
+/// lowest: ten backups sit in a range of a million, so that gap is the one between the newest and
+/// the oldest.
+/// The next backup takes the first free name after the newest one, wrapping to 1, so it lands past
+/// any names held by something else. The lowest free number would not do: after the first prune
+/// it points back at the start of the run, so a new backup would sort as the oldest on a tie.
+fn backup_plan<T: Clone>(found: &[(u32, Option<std::time::SystemTime>, T)], taken: &std::collections::BTreeSet<u32>) -> Option<(u32, Vec<T>)> {
+    // The numbering has wrapped once `BACKUP_RUN_LIMIT` is taken, by a backup or by anything else
+    // the saves stepped past to get back to 1. Only backups count towards the run, though.
+    let wrapped = taken.contains(&BACKUP_RUN_LIMIT);
+    // The end of the run from 1, while wrapped: the number before the widest gap, or 0 when that
+    // gap is the step round from the highest backup, over `BACKUP_RUN_LIMIT`, to the lowest.
+    let numbers: std::collections::BTreeSet<u32> = found.iter().map(|&(n, ..)| n).collect();
+    let mut run_end = 0;
+    if wrapped && let (Some(&lowest), Some(&highest)) = (numbers.first(), numbers.last()) {
+        let mut widest = lowest + (BACKUP_RUN_LIMIT - highest);
+        for (&low, &high) in numbers.iter().zip(numbers.iter().skip(1)) {
+            if high - low > widest {
+                widest = high - low;
+                run_end = low;
+            }
+        }
+    }
+    let by_number = |n: u32| if n <= run_end { u64::from(n) + u64::from(BACKUP_RUN_LIMIT) } else { u64::from(n) };
+    // Most recent first.
+    let mut by_age = found.to_vec();
+    by_age.sort_by_key(|&(n, modified, _)| std::cmp::Reverse((modified, by_number(n))));
+    let newest = by_age.first().map_or(0, |&(n, ..)| n);
+    let next = (newest + 1..=BACKUP_RUN_LIMIT).chain(1..=newest).find(|n| !taken.contains(n))?;
+    // The new backup makes the tenth.
+    Some((next, by_age.split_off((BACKUPS_KEPT - 1).min(by_age.len())).into_iter().map(|(.., name)| name).collect()))
 }
 
 /// The file a session saved to `path` goes to: `path`, with `.scraft` added when it has no
@@ -966,6 +1360,339 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
     Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
 }
 
+/// Writes the audio of `st`, a take played from disk at `rate`, to a new 32-bit float WAV in
+/// `dir` named as [`store_wav`] names it, a block at a time: no more than a block is held, however
+/// long the take. As in [`store_wav`], a regular file of that name already there that may be read
+/// and holds exactly the bytes the take would be written as is used instead (a copy of the session
+/// saved again into the same folder), under any of the names the take may have and by the spelling
+/// it has on disk, which the name returned keeps. Every such file is
+/// checked before anything is written: the take is encoded again and compared with the file as it
+/// goes, so a match needs no room for another copy. Any other name in use, a link included, is
+/// passed over without being opened or asked about. Only then is the new file made, at the first
+/// free name, through the write roots' check and never over an existing one; a failure removes the
+/// part written. Returns the file's name and whether it is new.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
+    let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+    // A copy already there is reused under the spelling it has on disk, which the session then
+    // records, so the folder still opens on a volume that tells names apart by case. The listing
+    // gives that spelling: every entry that is one of the take's names, its case ignored, is
+    // compared, in name order, and so is every other entry the system finds under one of those
+    // names (by file identity, not by spelling: a volume that ignores Unicode normalization finds
+    // a composed name under its decomposed spelling, which no string comparison here would see).
+    // On a volume that ignores case or normalization these are the very files that block the
+    // names below, so a file passed over for reuse never blocks its name unseen. Case is folded
+    // one character at a time, so a letter folds the same alone in the stem as inside the file
+    // name (a whole-string lowercase turns a capital sigma that ends the stem into a final sigma,
+    // but not one followed by ".wav").
+    let fold = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<String>();
+    let lower = fold(stem);
+    match list_folder(dir) {
+        Some(entries) => {
+            let mut found: Vec<(u32, String)> = entries
+                .into_iter()
+                .filter_map(|file| {
+                    let k = take_number(&fold(&file), &lower).or_else(|| found_under(dir, &file, &fold, &name))?;
+                    Some((k, file))
+                })
+                .collect();
+            found.sort_unstable();
+            if let Some((_, file)) = found.into_iter().find(|(_, file)| holds_streamed(&dir.join(file), st, rate)) {
+                return Ok((file, false));
+            }
+        }
+        // A folder that may not be listed (a Unix folder its owner may enter but not read) has
+        // each name asked of the system, past any gap. A file found is reused only where the
+        // system confirms it is spelt exactly that way; one whose spelling cannot be confirmed is
+        // passed over and the take written again under a free name.
+        None => {
+            for k in 0..10_000u32 {
+                let path = dir.join(name(k));
+                // Only a regular file is looked at: a link is passed over, never followed.
+                if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                    continue;
+                }
+                let spelt = std::fs::canonicalize(&path).is_ok_and(|c| c.file_name() == Some(std::ffi::OsStr::new(&name(k))));
+                if spelt && holds_streamed(&path, st, rate) {
+                    return Ok((name(k), false));
+                }
+            }
+        }
+    }
+    for k in 0..10_000u32 {
+        let path = dir.join(name(k));
+        if std::fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        let Some(f) = create_new_file(&path)? else { continue };
+        #[cfg(test)]
+        STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
+        if let Err(err) = write_streamed(f, st, rate) {
+            remove_written(&path);
+            return Err(EngineError::Io(format!("{}: {err}", path.display())));
+        }
+        return Ok((name(k), true));
+    }
+    Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
+}
+
+/// Which of the names [`store_streamed`] gives a take of `stem` `file` is: `k` for `{stem}.wav`
+/// (0) or `{stem}_{k:02}.wav`, below 10 000.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_number(file: &str, stem: &str) -> Option<u32> {
+    let rest = file.strip_prefix(stem)?.strip_suffix(".wav")?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    let digits = rest.strip_prefix('_')?;
+    let k: u32 = digits.parse().ok()?;
+    (k > 0 && k < 10_000 && digits == format!("{k:02}")).then_some(k)
+}
+
+/// Which of a take's names `file`, a listed entry of `dir` whose spelling is none of them, is
+/// found under by the system: the number its ending gives, `k`, or 0, when `name(k)` is a regular
+/// file (not a link) and the very file `file` is. Only names that exist are opened, and a file
+/// only where it is as long as that name's.
+#[cfg(not(target_arch = "wasm32"))]
+fn found_under(dir: &Path, file: &str, fold: &dyn Fn(&str) -> String, name: &dyn Fn(u32) -> String) -> Option<u32> {
+    let lower = fold(file);
+    let base = lower.strip_suffix(".wav")?;
+    let numbered = base.rsplit_once('_').and_then(|(_, digits)| {
+        let k: u32 = digits.parse().ok()?;
+        (k > 0 && k < 10_000 && digits == format!("{k:02}")).then_some(k)
+    });
+    let path = dir.join(file);
+    let len = std::fs::symlink_metadata(&path).ok().filter(|m| m.file_type().is_file())?.len();
+    numbered.into_iter().chain([0]).find(|&k| {
+        let generated = dir.join(name(k));
+        std::fs::symlink_metadata(&generated).is_ok_and(|m| m.file_type().is_file() && m.len() == len) && one_file(&generated, &path)
+    })
+}
+
+/// Whether two paths that may be read open one file, as the system identifies it.
+#[cfg(any(unix, windows))]
+fn one_file(a: &Path, b: &Path) -> bool {
+    let handle = |p: &Path| open_read(p).ok().and_then(|f| same_file::Handle::from_file(f).ok());
+    matches!((handle(a), handle(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+fn one_file(_: &Path, _: &Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// New files [`store_streamed`] has made on this thread.
+    static STREAMED_OUTPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether [`store_streamed`] on this thread treats every folder as one it may not list.
+    static UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Names [`store_streamed`] on this thread leaves out of a folder's listing.
+    static UNLISTED_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While held, saves on this thread list folders without `name`, as a volume that ignores Unicode
+/// normalization lists a file under its spelling on disk only, though another spelling finds it.
+#[cfg(test)]
+pub(crate) struct ListedWithout;
+
+#[cfg(test)]
+impl ListedWithout {
+    pub(crate) fn set(name: &str) -> ListedWithout {
+        UNLISTED_NAMES.with(|n| n.borrow_mut().push(name.to_string()));
+        ListedWithout
+    }
+}
+
+#[cfg(test)]
+impl Drop for ListedWithout {
+    fn drop(&mut self) {
+        UNLISTED_NAMES.with(|n| n.borrow_mut().clear());
+    }
+}
+
+/// While held, saves on this thread look for a take's files as in a folder that may not be listed,
+/// whatever the process may do.
+#[cfg(test)]
+pub(crate) struct Unlisted;
+
+#[cfg(test)]
+impl Unlisted {
+    pub(crate) fn set() -> Unlisted {
+        UNLISTED.with(|u| u.set(true));
+        Unlisted
+    }
+}
+
+#[cfg(test)]
+impl Drop for Unlisted {
+    fn drop(&mut self) {
+        UNLISTED.with(|u| u.set(false));
+    }
+}
+
+/// The names of the entries of `dir` (those spelt in Unicode), where the read roots and the system allow it to be listed.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_folder(dir: &Path) -> Option<Vec<String>> {
+    #[cfg(test)]
+    if UNLISTED.with(std::cell::Cell::get) {
+        return None;
+    }
+    crate::file_access::check_read(dir).ok()?;
+    let names = std::fs::read_dir(dir).ok()?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+    #[cfg(test)]
+    let names = names.filter(|n| !UNLISTED_NAMES.with(|u| u.borrow().contains(n)));
+    Some(names.collect())
+}
+
+/// New files the saves on this thread have made for takes played from disk.
+#[cfg(test)]
+pub(crate) fn streamed_outputs() -> usize {
+    STREAMED_OUTPUTS.with(std::cell::Cell::get)
+}
+
+/// Whether the file at `path` is a regular file (not a link) that may be read and holds exactly
+/// the bytes [`write_streamed`] would write for `st`. The comparison stops at the first difference.
+#[cfg(not(target_arch = "wasm32"))]
+fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(file) = open_read(path) else { return false };
+    let Ok(meta) = file.metadata() else { return false };
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let mut same = SameBytes { file, len, modified, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false };
+    encode_streamed(&mut same, st, rate).is_ok() && same.matches()
+}
+
+/// How much of the start of a file [`SameBytes`] holds back: the encoder writes its header there
+/// first with a placeholder length and writes it again at the end.
+#[cfg(not(target_arch = "wasm32"))]
+const SAME_HEAD: u64 = 1 << 16;
+
+/// Where an encoder writes when its output is only compared with `file`, a block at a time.
+/// Bytes past [`SAME_HEAD`] must come in order and are compared as they come; the bytes before it
+/// are kept (at most [`SAME_HEAD`] of them) and compared at the end. A write that differs fails,
+/// which stops the encoder.
+#[cfg(not(target_arch = "wasm32"))]
+struct SameBytes {
+    file: OpenFile,
+    len: u64,
+    /// When the file was last changed, as it was opened.
+    modified: Option<std::time::SystemTime>,
+    head: Vec<u8>,
+    pos: u64,
+    end: u64,
+    /// The next byte past the head to be compared.
+    next: u64,
+    chunk: Vec<u8>,
+    differs: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SameBytes {
+    fn compare_tail(&mut self, bytes: &[u8]) -> bool {
+        use std::io::{Read, Seek};
+        let n = bytes.len() as u64;
+        if self.pos != self.next || self.pos.saturating_add(n) > self.len {
+            return false;
+        }
+        if self.next == SAME_HEAD && self.file.seek(std::io::SeekFrom::Start(SAME_HEAD)).is_err() {
+            return false;
+        }
+        self.chunk.resize(bytes.len(), 0);
+        if self.file.read_exact(&mut self.chunk).is_err() || self.chunk != bytes {
+            return false;
+        }
+        self.next += n;
+        true
+    }
+
+    /// Whether everything written matches the whole file.
+    fn matches(mut self) -> bool {
+        use std::io::{Read, Seek};
+        let head = self.end.min(SAME_HEAD) as usize;
+        if self.differs || self.end != self.len || self.head.len() != head || (self.end > SAME_HEAD && self.next != self.end) {
+            return false;
+        }
+        let mut start = vec![0u8; head];
+        self.file.seek(std::io::SeekFrom::Start(0)).is_ok()
+            && self.file.read_exact(&mut start).is_ok()
+            && start == self.head
+            // Still that long and unchanged now it has all been read: a file another program grew
+            // or wrote to meanwhile (as far as the system marks the change) is not it.
+            && self.file.metadata().is_ok_and(|m| m.len() == self.end && m.modified().ok() == self.modified)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Write for SameBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.differs {
+            return Err(std::io::Error::other("differs"));
+        }
+        let split = usize::try_from(SAME_HEAD.saturating_sub(self.pos)).unwrap_or(usize::MAX).min(buf.len());
+        let (head, tail) = buf.split_at(split);
+        if !head.is_empty() {
+            let at = self.pos as usize;
+            if self.head.len() < at {
+                self.head.resize(at, 0);
+            }
+            let keep = (self.head.len() - at).min(head.len());
+            self.head[at..at + keep].copy_from_slice(&head[..keep]);
+            self.head.extend_from_slice(&head[keep..]);
+            self.pos += head.len() as u64;
+        }
+        if !tail.is_empty() {
+            if !self.compare_tail(tail) {
+                self.differs = true;
+                return Err(std::io::Error::other("differs"));
+            }
+            self.pos += tail.len() as u64;
+        }
+        self.end = self.end.max(self.pos);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Seek for SameBytes {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let pos = match to {
+            std::io::SeekFrom::Start(p) => Some(p),
+            std::io::SeekFrom::End(d) => self.end.checked_add_signed(d),
+            std::io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = pos.ok_or_else(|| std::io::Error::other("seek out of range"))?;
+        Ok(self.pos)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
+    let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
+    w.get_ref().sync_all().map_err(|e| e.to_string())
+}
+
+/// Encodes `st` at `rate` into `out` as a 32-bit float WAV, a block at a time.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<W, String> {
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
+    let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
+    let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| e.to_string())?;
+    st.for_each_block(&mut |block| match block.first().map_or(0, Vec::len) {
+        0 => Ok(()),
+        n => enc.write(block, n).map_err(|e| e.to_string()),
+    })?;
+    let mut w = enc.finish().map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(w)
+}
+
 /// Audio files decoded so far, by path: a session may name one file thousands of times.
 /// The one name of the file at `p` (links followed), so the same file named two ways is read once.
 pub(crate) fn file_key(p: &Path) -> PathBuf {
@@ -983,6 +1710,30 @@ pub fn set_deliver(h: DeliverHook) {
     let _ = DELIVER.set(h);
 }
 
+/// Delete the file at `path`, which must be inside the automation write root when there is one.
+/// Errors name the file.
+pub(crate) fn remove_file(path: &Path) -> Result<()> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
+/// Removes the regular files in `dir` (not below it) whose names `is_named` accepts, each as [`remove_file`] does (inside
+/// the automation write root when there is one). What can't be listed or removed is left where it is.
+pub(crate) fn remove_files_named(dir: &Path, is_named: impl Fn(&str) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(&is_named) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = remove_file(&entry.path());
+        }
+    }
+}
+
+/// `path` resolved (`..`, links and, where the file system ignores case, its spelling on disk), or
+/// as spelled when it can't be, so that two spellings of one file compare equal.
+pub(crate) fn resolved(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
 /// Write one output file: to `path` natively; in the browser, delivered under its file name.
 /// Without this, every export on the web failed with «operation not supported on this platform».
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
@@ -994,13 +1745,19 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     // Follow existing symlinks, and refuse dangling links even without automation roots.
     let named = Path::new(path);
-    let path = match std::fs::symlink_metadata(named) {
-        Ok(m) if m.file_type().is_symlink() => std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?,
-        Ok(_) => named.to_path_buf(),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => named.to_path_buf(),
+    let (path, followed) = match std::fs::symlink_metadata(named) {
+        Ok(m) if m.file_type().is_symlink() => (std::fs::canonicalize(named).map_err(|err| EngineError::Io(format!("{path}: {err}")))?, true),
+        Ok(_) => (named.to_path_buf(), false),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (named.to_path_buf(), false),
         Err(err) => return Err(EngineError::Io(format!("{path}: {err}"))),
     };
-    crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+    // A followed link's real path: on a mapped drive that names the share, which the local scope
+    // allows from here.
+    if followed {
+        crate::file_access::check_write_canonical(&path).map_err(EngineError::Io)?;
+    } else {
+        crate::file_access::check_write(&path).map_err(EngineError::Io)?;
+    }
     let metadata = match std::fs::metadata(&path) {
         Ok(m) if m.is_file() => Some(m),
         Ok(_) => return Err(EngineError::Io(format!("{}: not a regular file", path.display()))),
@@ -1100,30 +1857,58 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
 /// `<track>_<NN>.wav` in the `Audio Files` of the session's folder (`unsaved_dir` until it is saved).
-pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Vec<(TrackId, Vec<usize>, PathBuf)> {
+/// A name whose first file or any later part is already there is skipped; an error names the track
+/// when none of the 1,000 names after the session's sources is free.
+pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Result<Vec<(TrackId, Vec<usize>, PathBuf)>> {
     let dir = e.path.as_deref().and_then(|p| Path::new(p).parent()).unwrap_or(unsaved_dir);
     let s = e.session();
     let take_no = s.sources.len() + 1;
-    s.tracks
-        .iter()
-        .filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive)
-        .map(|t| {
-            let first = match &t.mixer.input {
-                soundcraft_model::Route::Hardware(h) => {
-                    h.trim_start_matches("In ").split(['-', ' ']).next().and_then(|n| n.parse::<usize>().ok()).map_or(0, |n| n.saturating_sub(1))
-                }
-                _ => 0,
-            };
-            let inputs = if t.mixer.input == soundcraft_model::Route::None {
-                vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
-            } else {
-                (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
-            };
-            let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
-            let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists()).unwrap_or_else(|| file(take_no));
-            (t.id, inputs, path)
-        })
-        .collect()
+    let existing: Vec<String> = std::fs::read_dir(dir.join("Audio Files"))
+        .map(|entries| entries.filter_map(|e| e.ok()?.file_name().into_string().ok()).collect())
+        .unwrap_or_default();
+    // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
+    let mut chosen: Vec<String> = Vec::new();
+    let mut plan = Vec::new();
+    for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
+        let first = match &t.mixer.input {
+            soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
+            _ => 0,
+        };
+        let inputs = if t.mixer.input == soundcraft_model::Route::None {
+            vec![crate::no_input::NO_INPUT_CHANNEL; t.channels()]
+        } else {
+            (0..t.channels()).map(|k| first.saturating_add(k) % input_channels.max(1)).collect()
+        };
+        let file = |n: usize| dir.join("Audio Files").join(format!("{}_{n:02}.wav", sanitize_name(&t.name)));
+        // A name is free only when neither its first file nor any later part of a take by that
+        // name is there: an unused first file is deleted while a part kept as a clip's source
+        // stays, and the recorder can't go on into a part that exists.
+        let taken = |p: &Path| p.file_name().and_then(OsStr::to_str).is_some_and(|n| chosen.contains(&fold_case(n)));
+        let path = (take_no..take_no + 1_000).map(file).find(|p| !p.exists() && !has_take_parts(&existing, p) && !taken(p)).ok_or_else(|| {
+            EngineError::Io(format!("no free take file name for the track \"{}\" in {}", t.name, dir.join("Audio Files").display()))
+        })?;
+        chosen.extend(path.file_name().and_then(OsStr::to_str).map(fold_case));
+        plan.push((t.id, inputs, path));
+    }
+    Ok(plan)
+}
+
+/// A file name as take names are compared: lowercased on every system, as the folder may be on a
+/// volume that ignores case whatever the system. Where case matters, that only skips a free name.
+fn fold_case(name: &str) -> String {
+    name.to_lowercase()
+}
+
+/// Whether `names` (a folder's file names) hold a later part ([`take_part`]: `Vox_02-2.wav`,
+/// `Vox_02-3.wav`, …) of a take whose first file is `first`.
+fn has_take_parts(names: &[String], first: &Path) -> bool {
+    let Some(stem) = first.file_stem().and_then(OsStr::to_str) else { return false };
+    names.iter().any(|name| {
+        fold_case(name)
+            .strip_suffix(&fold_case(".wav"))
+            .and_then(|n| n.strip_prefix(&format!("{}-", fold_case(stem))))
+            .is_some_and(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+    })
 }
 
 /// Checks that `path` is a file directly inside the media folder `media_dir` once both are
@@ -1135,6 +1920,42 @@ pub(crate) fn check_in_media_dir(path: &Path, media_dir: &Path) -> Result<()> {
         return Err(EngineError::Io(format!("{} is outside the media folder {}", path.display(), dir.display())));
     }
     Ok(())
+}
+
+/// The media folder of an AAF import, checked and resolved once for all the plan's sources: on a
+/// network folder each lookup is a round trip.
+pub(crate) struct MediaFolder {
+    text: String,
+    given: PathBuf,
+    real: PathBuf,
+}
+
+impl MediaFolder {
+    pub(crate) fn new(media_dir: &str) -> Result<Self> {
+        crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
+        let given = std::path::absolute(media_dir).map_err(|e| EngineError::Io(format!("media folder {media_dir}: {e}")))?;
+        let real = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(format!("media folder {media_dir}: {e}")))?;
+        Ok(Self { text: media_dir.to_owned(), given, real })
+    }
+}
+
+/// `path`, a file in `media_dir` as a caller's plan names it, rebuilt from the folder as given
+/// (made absolute) and the file's name. The plan may name the folder another way: as its real path
+/// (which preview hands back, and which on a mapped drive names the share the local scope refuses
+/// as text), in another case, or through a link. A folder that names another computer or a device
+/// is refused from its text; any other is looked up and must be the media folder itself.
+/// [`check_in_media_dir`] still checks the rebuilt path's real folder.
+pub(crate) fn media_file_path(path: &str, media_dir: &MediaFolder) -> Result<String> {
+    let MediaFolder { text, given, real } = media_dir;
+    let outside = || EngineError::Io(format!("{path} is outside the media folder {text}"));
+    let (Some(folder), Some(name)) = (Path::new(path).parent(), Path::new(path).file_name()) else { return Err(outside()) };
+    if folder != given && folder != real {
+        crate::file_access::refuse_network_and_device(folder).map_err(|_| outside())?;
+        if std::fs::canonicalize(folder).ok().as_ref() != Some(real) {
+            return Err(outside());
+        }
+    }
+    Ok(given.join(name).to_string_lossy().into_owned())
 }
 
 /// Bounded, root-checked media read for interchange imports.
@@ -1153,25 +1974,88 @@ pub(crate) fn read_interchange_file(path: &Path, limit: u64) -> Result<Vec<u8>> 
     Ok(bytes)
 }
 
-/// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
-/// are opened; every referenced WAV must be named in that folder (exact name, no search).
+/// Open only the user-selected regular AAF after checking both automation read roots.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
-    use soundcraft_interchange::aaf::{AafOptions, read_aaf};
+pub(crate) fn open_aaf(path: &str, media_dir: &str) -> Result<(std::fs::File, PathBuf)> {
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     crate::file_access::check_read(media_dir).map_err(EngineError::Io)?;
-    let meta = std::fs::metadata(path).map_err(|e| EngineError::Io(e.to_string()))?;
-    if !meta.is_file() || meta.len() > 512 * 1024 * 1024 || !Path::new(media_dir).is_dir() {
+    let real = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    // Its real path: on a mapped drive that names the share, which the local scope allows from here.
+    crate::file_access::check_read_canonical(&real).map_err(EngineError::Io)?;
+    if !real.is_file() || !Path::new(media_dir).is_dir() {
+        return Err(EngineError::Io("choose an AAF file and its media folder".into()));
+    }
+    let file = std::fs::File::open(&real).map_err(|e| EngineError::Io(e.to_string()))?;
+    // The path as given, made absolute, is what an import opens again: on a mapped drive the real
+    // path names the share, which the local scope refuses as text.
+    let given = std::path::absolute(path).map_err(|e| EngineError::Io(e.to_string()))?;
+    Ok((file, given))
+}
+
+/// An opened AAF's size in bytes and modification time (nanoseconds from the Unix epoch, signed),
+/// as the preview token records them, with a second handle on the same open file (not a new open)
+/// to look at them again after the import has read the file's audio.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) struct AafStamp {
+    file: std::fs::File,
+    pub(crate) bytes: u64,
+    pub(crate) modified_ns: String,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl AafStamp {
+    pub(crate) fn new(file: &std::fs::File) -> Result<Self> {
+        let (bytes, modified_ns) = Self::read(file)?;
+        Ok(Self { file: file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?, bytes, modified_ns })
+    }
+
+    fn read(file: &std::fs::File) -> Result<(u64, String)> {
+        let meta = file.metadata().map_err(|e| EngineError::Io(e.to_string()))?;
+        let modified = meta.modified().map_err(|e| EngineError::Io(e.to_string()))?.duration_since(std::time::UNIX_EPOCH);
+        let modified_ns = match modified {
+            Ok(value) => value.as_nanos().to_string(),
+            Err(before_epoch) => format!("-{}", before_epoch.duration().as_nanos()),
+        };
+        Ok((meta.len(), modified_ns))
+    }
+
+    /// Refuses when the open file's size or modification time has changed since it was opened,
+    /// as after a save in place while its audio was read. The message does not name the file.
+    pub(crate) fn check_unchanged(&self) -> Result<()> {
+        if Self::read(&self.file)? != (self.bytes, self.modified_ns.clone()) {
+            return Err(EngineError::Io("The AAF file changed while its audio was read; analyze it again".into()));
+        }
+        Ok(())
+    }
+}
+
+/// Reads an AAF with the pure-Rust interchange reader. Only the user-chosen AAF and media folder
+/// are opened; every referenced WAV must be named in that folder (exact name, no search). MXF
+/// recordings are only named, not looked for.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn read_aaf_plan(path: &str, media_dir: &str, composition: Option<&str>) -> Result<Value> {
+    use soundcraft_interchange::aaf::{AafOptions, read_aaf, read_turnover_from};
+    use std::io::Seek;
+    let (mut file, aaf) = open_aaf(path, media_dir)?;
+    if file.metadata().map_err(|e| EngineError::Io(e.to_string()))?.len() > 512 * 1024 * 1024 {
         return Err(EngineError::Io("choose an AAF file (at most 512 MiB) and its media folder".into()));
     }
-    let aaf = std::fs::canonicalize(path).map_err(|e| EngineError::Io(e.to_string()))?;
     let media_dir = std::fs::canonicalize(media_dir).map_err(|e| EngineError::Io(e.to_string()))?;
     let base = aaf.parent().map(Path::to_path_buf).unwrap_or_default();
     let stem = aaf.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-    let file = std::fs::File::open(&aaf).map_err(|e| EngineError::Io(e.to_string()))?;
     let options = AafOptions { composition, base_dir: &base, default_name: &stem };
-    let plan = read_aaf(std::io::BufReader::new(file), &options, &mut LocalMedia { media_dir: Some(media_dir) })
-        .map_err(|e| EngineError::Io(e.to_string()))?;
+    let mut media = LocalMedia { media_dir: Some(media_dir) };
+    let reader = file.try_clone().map_err(|e| EngineError::Io(e.to_string()))?;
+    let plan = match read_turnover_from(reader, &options, &mut media) {
+        Ok(plan) => Ok(plan),
+        Err(why) => {
+            // The older WAV reader can still accept some files. A clone shares its position
+            // with the authorized handle, so rewind before trying that reader.
+            file.rewind().map_err(|e| EngineError::Io(e.to_string()))?;
+            read_aaf(std::io::BufReader::new(file), &options, &mut media).map_err(|_| why)
+        }
+    };
+    let plan = plan.map_err(|e| EngineError::Io(e.to_string()))?;
     serde_json::to_value(plan).map_err(|e| EngineError::Io(e.to_string()))
 }
 
@@ -1186,35 +2070,387 @@ pub struct LocalMedia {
 impl soundcraft_interchange::aaf::MediaResolver for LocalMedia {
     fn resolve(&mut self, locator: &Path) -> std::result::Result<soundcraft_interchange::aaf::MediaInfo, soundcraft_interchange::aaf::MediaError> {
         use soundcraft_interchange::aaf::{MediaError, MediaInfo, wav_info};
-        let source = lenient_canonical(locator);
         let (path, relinked_from) = match &self.media_dir {
-            None => (source, None),
+            // The locator itself is read: one naming another computer or a device (text from the
+            // AAF file) is refused from its text alone, before anything looks it up. One that only
+            // reaches another computer through a link, or names another drive inside its path, isn't
+            // looked up either: missing.
+            None => {
+                let local = local_spelling(locator);
+                crate::file_access::refuse_network_and_device(&local)
+                    .map_err(|_| MediaError::Invalid(format!("Locator names a file on another computer or a device: {}", locator.display())))?;
+                if !may_look_up(&local) {
+                    return Err(MediaError::Missing(locator.display().to_string()));
+                }
+                crate::file_access::check_read(&local).map_err(MediaError::Invalid)?;
+                (lenient_canonical(&local), None)
+            }
+            // Only a file name is used, whatever computer the locator names: that of the file the
+            // locator leads to when it is on this computer and may be looked up (a link beside the
+            // AAF to a recording relinks by the recording's name), otherwise the locator's own.
             Some(dir) => {
-                let name = source.file_name().ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", source.display())))?;
+                let local = local_spelling(locator);
+                let target = (may_look_up(&local) && crate::file_access::check_read(&local).is_ok() && std::fs::symlink_metadata(&local).is_ok())
+                    .then(|| lenient_canonical(&local))
+                    .filter(|target| target.is_file());
+                let name = match target.as_deref().and_then(Path::file_name) {
+                    Some(name) => name,
+                    None => locator_name_in(locator, dir)
+                        .ok_or_else(|| MediaError::Invalid(format!("Locator has no file name: {}", locator.display())))?,
+                };
                 let chosen = dir.join(name);
+                // A Windows device name such as `CON.wav`, a name the system can't look up or a link
+                // that leads nowhere names no file in the folder: missing, like any other. Any other
+                // refusal by the roots keeps its reason. Both come before links are followed below;
+                // `dir` is a real path (on a mapped drive, the share). So does a file there that is a
+                // link to another computer: it isn't looked up.
+                if crate::file_access::names_no_file(name) || !may_look_up_in(&chosen, &[dir.as_path()]) {
+                    return Err(MediaError::Missing(chosen.display().to_string()));
+                }
+                if let Err(why) = crate::file_access::check_read_canonical(&chosen) {
+                    return Err(if crate::file_access::is_unresolvable(&why) {
+                        MediaError::Missing(chosen.display().to_string())
+                    } else {
+                        MediaError::Invalid(why)
+                    });
+                }
                 let resolved = lenient_canonical(&chosen);
                 if resolved.parent() != Some(dir.as_path()) {
                     return Err(MediaError::Invalid(format!("Relink escapes media directory: {}", chosen.display())));
                 }
-                let from = (chosen != source).then(|| source.display().to_string());
+                let from = (!locator_names(locator, &chosen, &resolved)).then(|| locator.display().to_string());
                 (resolved, from)
             }
         };
         if !path.is_file() {
             return Err(MediaError::Missing(path.display().to_string()));
         }
-        crate::file_access::check_read(&path).map_err(MediaError::Invalid)?;
+        // Its real path (on a mapped drive, the share).
+        crate::file_access::check_read_canonical(&path).map_err(MediaError::Invalid)?;
         let file = std::fs::File::open(&path).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
         let info = wav_info(std::io::BufReader::new(file)).map_err(|e| MediaError::Invalid(format!("{}: {e}", path.display())))?;
         Ok(MediaInfo { path: path.display().to_string(), relinked_from, channels: info.channels, frames: info.frames, sample_rate: info.sample_rate })
     }
 }
 
+/// The last name in an AAF locator, split at both `/` and `\` on every platform: an AAF written on
+/// Windows names `\\server\share\take.wav`, a relative `Audio\take.wav` or `file:///C:/me/take.wav`
+/// (read as `/C:/me/take.wav`), and the backslashed ones are one name with no separator elsewhere.
+/// `None` for a locator ending in no name, `.` or `..`. The name is taken as written, not read as
+/// a path: on Windows `A:take.wav` would read as `take.wav` on drive `A:`, and is a name no file
+/// there has ([`crate::file_access::names_no_file`]).
+#[cfg(not(target_arch = "wasm32"))]
+fn locator_file_name(locator: &Path) -> Option<&std::ffi::OsStr> {
+    let Some(text) = locator.to_str() else { return locator.file_name() };
+    let last = text.rsplit(['/', '\\']).next().unwrap_or(text);
+    (!matches!(last, "" | "." | "..")).then(|| OsStr::new(last))
+}
+
+/// The name an AAF `locator` gives its file in the folder `dir`. Off Windows a backslash is an
+/// ordinary character in a file name, so the locator's own last name (after its last `/`) is taken
+/// when `dir` holds an entry of that name, such as `Room\Take 1.wav`; otherwise the name after its
+/// last `/` or `\`, as [`locator_file_name`] gives it. Only the entry's presence is asked here: the
+/// caller checks the chosen file with the roots as before.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn locator_name_in<'a>(locator: &'a Path, dir: &Path) -> Option<&'a std::ffi::OsStr> {
+    let split = locator_file_name(locator)?;
+    // The name after the last `/` as written: a locator ending in `.` or `..` names no file, as
+    // `split` says, even where reading it as a path would drop the `.`.
+    let Some(text) = locator.to_str() else { return Some(split) };
+    let own = OsStr::new(text.rsplit('/').next().unwrap_or(text));
+    if !cfg!(windows) && own != split && std::fs::symlink_metadata(dir.join(own)).is_ok() { Some(own) } else { Some(split) }
+}
+
+/// Whether a component of `path` after its first holds a drive, share or root of its own, such
+/// as `D:remote` on Windows in `C:\missing\D:remote\take.wav`: joining it onto the components
+/// before would replace them, so the path would be read as one on another drive. Never elsewhere.
+#[cfg(not(target_arch = "wasm32"))]
+fn has_inner_prefix(path: &Path) -> bool {
+    use std::path::Component;
+    path.components().skip(1).any(|c| matches!(c, Component::Normal(n) if !matches!(Path::new(n).components().next(), Some(Component::Normal(_)))))
+}
+
+/// Whether an AAF `locator` names `found`, the file taken from the media folder as `chosen`, so
+/// the import isn't reported as a relink. A locator that is `chosen` or `found` as written is
+/// compared as text (an AAF on a share joins its relative locators onto its `\\?\UNC\` folder).
+/// Otherwise only a locator on this computer's disks that the roots allow, and none of whose links
+/// leads off them, is looked up; one naming another computer, a device or a place outside the
+/// roots, or reached through a link to one other than the share the media folder stands on,
+/// counts as moved. Its links are judged by their own text, so deciding this never contacts a
+/// share the import doesn't already read from.
+#[cfg(not(target_arch = "wasm32"))]
+fn locator_names(locator: &Path, chosen: &Path, found: &Path) -> bool {
+    if locator == chosen || locator == found {
+        return true;
+    }
+    let locator = local_spelling(locator);
+    // A link to the share the media folder stands on contacts no computer the import doesn't
+    // already read from: the AAF's own folder reached through a mapped drive, whose relative
+    // locators are joined onto the folder as given (`open_aaf`).
+    let folder = chosen.parent().unwrap_or(chosen);
+    crate::file_access::refuse_network_and_device(&locator).is_ok()
+        && !has_inner_prefix(&locator)
+        && may_look_up_in(&locator, &[folder])
+        && crate::file_access::check_read(&locator).is_ok()
+        && lenient_canonical(&locator) == found
+}
+
+/// `locator` as a path on this computer: on Windows `file:///C:/me/a.wav` gives `/C:/me/a.wav`,
+/// which stands for the drive path `C:/me/a.wav`. Any other locator as it is.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn local_spelling(locator: &Path) -> std::borrow::Cow<'_, Path> {
+    let drive = locator.to_str().filter(|t| {
+        let b = t.as_bytes();
+        cfg!(windows) && b.len() > 3 && b[0] == b'/' && b[1].is_ascii_alphabetic() && b[2] == b':' && b[3] == b'/'
+    });
+    drive.map_or(std::borrow::Cow::Borrowed(locator), |text| std::borrow::Cow::Owned(PathBuf::from(&text[1..])))
+}
+
+/// Whether a path taken from a file's contents (in its [`local_spelling`]) may be looked up on
+/// this computer at all: it names no other computer or device as written, no other drive inside
+/// its path ([`has_inner_prefix`]), and none of its links leads off this computer's disks, judged
+/// from each link's own text. Checked before anything follows the path, so a locator never makes
+/// the import contact a share; one that fails is treated as missing or moved, not read.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_look_up(path: &Path) -> bool {
+    crate::file_access::refuse_network_and_device(path).is_ok() && !has_inner_prefix(path) && crate::file_access::links_stay_on_disk(path, &[])
+}
+
+/// Whether `file`, a name taken from a file's contents joined onto `folder`, a folder the person
+/// chose (`folders`: its spellings), may be looked up: none of its links leads off this computer's
+/// disks, except to the share or prefix the folder itself stands on. Checked before anything
+/// follows it, like [`may_look_up`]; the folder itself may well be on a share.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn may_look_up_in(file: &Path, folders: &[&Path]) -> bool {
+    crate::file_access::links_stay_on_disk(file, folders)
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod locator_tests {
+    use super::*;
+
+    /// A locator that is the media-folder file as written names it, with no lookup: a relative
+    /// locator of an AAF on a share is joined onto its `\\?\UNC\` folder, whose prefix would
+    /// otherwise count it as moved.
+    #[test]
+    fn a_locator_that_is_the_chosen_file_is_not_a_relink() {
+        let chosen = Path::new(r"\\?\UNC\server\share\media\a.wav");
+        assert!(locator_names(chosen, chosen, Path::new("/elsewhere/a.wav")));
+        let found = Path::new(r"\\?\UNC\server\share\real\a.wav");
+        assert!(locator_names(found, chosen, found));
+        let other = Path::new(r"\\?\UNC\server\share\other\a.wav");
+        assert!(!locator_names(other, chosen, found));
+    }
+
+    #[test]
+    fn locator_names_split_at_both_separators() {
+        assert_eq!(locator_file_name(Path::new(r"\\server\share\take.wav")), Some(std::ffi::OsStr::new("take.wav")));
+        assert_eq!(locator_file_name(Path::new("/base/Audio/take.wav")), Some(std::ffi::OsStr::new("take.wav")));
+        assert_eq!(locator_file_name(Path::new(r"/base/Audio\take.wav")), Some(std::ffi::OsStr::new("take.wav")));
+        assert_eq!(locator_file_name(Path::new(r"/base/Audio\..")), None);
+        // Not a drive prefix: the name as written.
+        assert_eq!(locator_file_name(Path::new("/Audio/A:take.wav")), Some(std::ffi::OsStr::new("A:take.wav")));
+    }
+
+    /// A locator ending in `.` names no file, even where the folder holds the name before it.
+    #[test]
+    fn a_locator_ending_in_a_dot_names_no_file() {
+        let dir = std::env::temp_dir().join(format!("sc-locator-dot-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("take.wav"), b"").unwrap();
+        let got = locator_name_in(Path::new("/elsewhere/take.wav/."), &dir);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got, None);
+    }
+
+    /// On Windows a path with another drive inside it (`D:remote`) is neither rebuilt onto that
+    /// drive nor looked up: as a locator it is refused, and never names the media-folder file.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_with_a_drive_inside_it_is_not_rebuilt_onto_that_drive() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let inner = Path::new(r"C:\sc-missing-folder\D:remote\take.wav");
+        assert!(has_inner_prefix(inner) && !has_inner_prefix(Path::new(r"C:\sc-missing-folder\remote\take.wav")));
+        assert_eq!(lenient_canonical(inner), inner);
+        let found = Path::new(r"D:\remote\take.wav");
+        assert!(!locator_names(Path::new("/C:/sc-missing-folder/D:remote/take.wav"), found, found));
+        let got = LocalMedia { media_dir: None }.resolve(Path::new("/C:/sc-missing-folder/D:remote/take.wav"));
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+    }
+
+    /// On Windows a `file:///C:/…` locator, read as `/C:/…`, names the local file on drive `C:`
+    /// and is read from there.
+    #[cfg(windows)]
+    #[test]
+    fn a_file_url_locator_with_a_drive_reads_its_local_file() {
+        use soundcraft_interchange::aaf::MediaResolver;
+        let dir = std::env::temp_dir().join(format!("sc-locator-drive-url-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = std::fs::canonicalize(&dir).unwrap().join("take.wav");
+        let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 480]] };
+        std::fs::write(&wav, craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()).unwrap();
+        let plain = wav.to_str().unwrap().trim_start_matches(r"\\?\").replace('\\', "/");
+        let got = LocalMedia { media_dir: None }.resolve(Path::new(&format!("/{plain}")));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(got.map(|m| m.frames).ok(), Some(480));
+    }
+
+    /// On Windows a locator reached through a folder link to another computer is missing when read
+    /// directly, decided from the link's text: the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_through_a_link_to_a_share_is_not_read() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let dir = std::env::temp_dir().join(format!("sc-locator-share-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("remote");
+        if let Err(e) = std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s\media", &link) {
+            eprintln!("skipped: cannot make a folder link: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let started = std::time::Instant::now();
+        let got = LocalMedia { media_dir: None }.resolve(&link.join("a.wav"));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
+    }
+
+    /// On Windows a locator that is a link to another computer's file whose name ends in a period,
+    /// which Win32 lookups trim, is missing media with a media folder too: the link is judged for
+    /// where it leads before its name, so the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_linking_to_a_trimmed_name_on_a_share_is_not_looked_up() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let base = std::env::temp_dir().join(format!("sc-locator-share-trimmed-{}", std::process::id()));
+        let media = base.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let link = base.join("take.wav");
+        if let Err(e) = std::os::windows::fs::symlink_file(r"\\?\UNC\203.0.113.5\s\recording.", &link) {
+            eprintln!("skipped: cannot make a file link: {e}");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let started = std::time::Instant::now();
+        let got = LocalMedia { media_dir: Some(std::fs::canonicalize(&media).unwrap()) }.resolve(&link);
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_file(&link);
+        let _ = std::fs::remove_dir_all(&base);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
+    }
+
+    /// A locator that is a link on this computer to a recording relinks by the recording's name, as
+    /// on main: the media folder's file of that name is read, not one named as the link is.
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn a_locator_that_links_to_a_recording_relinks_by_its_name() {
+        use soundcraft_interchange::aaf::MediaResolver;
+        let base = std::env::temp_dir().join(format!("sc-locator-alias-{}", std::process::id()));
+        let media = base.join("media");
+        std::fs::create_dir_all(&media).unwrap();
+        let wav = |frames: usize| {
+            let audio = AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; frames]] };
+            craft_audio::encode(&audio, &EncodeOptions::default()).unwrap()
+        };
+        std::fs::write(media.join("real.wav"), wav(480)).unwrap();
+        let alias = base.join("alias.wav");
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink(media.join("real.wav"), &alias);
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file(media.join("real.wav"), &alias);
+        if let Err(e) = linked {
+            eprintln!("skipped: cannot make a file link: {e}");
+            let _ = std::fs::remove_dir_all(&base);
+            return;
+        }
+        let real = std::fs::canonicalize(media.join("real.wav")).unwrap();
+        let mut resolver = LocalMedia { media_dir: Some(std::fs::canonicalize(&media).unwrap()) };
+        let only = resolver.resolve(&alias).map(|m| (m.path, m.frames));
+        // An unrelated file named as the link is in the folder too.
+        std::fs::write(media.join("alias.wav"), wav(96)).unwrap();
+        let both = resolver.resolve(&alias).map(|m| (m.path, m.frames));
+        let _ = std::fs::remove_file(&alias);
+        let _ = std::fs::remove_dir_all(&base);
+        for got in [only, both] {
+            assert_eq!(got.ok(), Some((real.display().to_string(), 480)));
+        }
+    }
+
+    /// On Windows a WAV in the media folder that is a link to another computer is missing media,
+    /// decided from the link's text: the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_media_folder_file_linking_to_a_share_is_missing() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let dir = std::env::temp_dir().join(format!("sc-media-file-share-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        if let Err(e) = std::os::windows::fs::symlink_file(r"\\203.0.113.5\s\take.wav", dir.join("take.wav")) {
+            eprintln!("skipped: cannot make a file link: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let mut media = LocalMedia { media_dir: Some(std::fs::canonicalize(&dir).unwrap()) };
+        let started = std::time::Instant::now();
+        let got = media.resolve(Path::new("/elsewhere/take.wav"));
+        let elapsed = started.elapsed();
+        let _ = std::fs::remove_file(dir.join("take.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+        assert!(elapsed < std::time::Duration::from_secs(5), "looked up the share: {elapsed:?}");
+    }
+
+    /// On Windows a locator whose name holds a colon is missing media, even when the media folder
+    /// holds a file named as the part after the colon.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_name_with_a_colon_is_missing_on_windows() {
+        use soundcraft_interchange::aaf::{MediaError, MediaResolver};
+        let dir = std::env::temp_dir().join(format!("sc-locator-colon-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("take.wav"), b"").unwrap();
+        let mut media = LocalMedia { media_dir: Some(std::fs::canonicalize(&dir).unwrap()) };
+        let got = media.resolve(Path::new("/Audio/A:take.wav"));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(matches!(got, Err(MediaError::Missing(_))), "{got:?}");
+    }
+
+    /// A locator reached through a folder link to another computer counts as moved, decided from
+    /// the link's own text: the share (a TEST-NET address) is never contacted.
+    #[cfg(windows)]
+    #[test]
+    fn a_locator_through_a_link_to_a_share_is_a_relink() {
+        let dir = std::env::temp_dir().join(format!("sc-locator-share-link-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let link = dir.join("remote");
+        if let Err(e) = std::os::windows::fs::symlink_dir(r"\\203.0.113.5\s\media", &link) {
+            eprintln!("skipped: cannot make a folder link: {e}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+        let found = dir.join("a.wav");
+        let started = std::time::Instant::now();
+        let names = locator_names(&link.join("a.wav"), &found, &found);
+        let _ = std::fs::remove_dir(&link);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!names);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "looked up the share: {:?}", started.elapsed());
+    }
+}
+
 /// `realpath` without requiring the path to exist: the longest existing prefix is canonical
 /// (symlinks resolved) and the remaining components are appended after lexical `.`/`..` handling.
+/// A path with another drive inside it ([`has_inner_prefix`]) is given back as it is, with nothing
+/// looked up: rebuilt, it would name that drive.
 #[cfg(not(target_arch = "wasm32"))]
 fn lenient_canonical(path: &Path) -> PathBuf {
     use std::path::Component;
+    if has_inner_prefix(path) {
+        return path.to_path_buf();
+    }
     let mut lexical = PathBuf::new();
     for c in path.components() {
         match c {
@@ -1253,6 +2489,8 @@ pub(crate) fn read_aaf_plan(_: &str, _: &str, _: Option<&str>) -> Result<Value> 
 mod exclusive_tests {
     use super::*;
 
+    /// A fresh empty folder for one test; only the Unix link tests below use it.
+    #[cfg_attr(not(unix), allow(dead_code))]
     fn scratch(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("soundcraft-io-{name}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1294,6 +2532,31 @@ mod exclusive_tests {
             let err = read_file_inside(&inside.join("pipe.wav"), &root).unwrap_err().to_string();
             assert!(err.contains("not a regular file"), "{err}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A capped read (settings, thumbnails) refuses a FIFO with no writer instead of waiting on it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capped_read_refuses_a_pipe_instead_of_waiting() {
+        let dir = scratch("capped-pipe");
+        let pipe = dir.join("plugins.json");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success());
+        // Every Linux system has `mkfifo`: there the check never goes unrun.
+        assert!(made || !cfg!(target_os = "linux"), "mkfifo failed");
+        if made {
+            // On a worker, so a read that waits for a writer fails the test instead of hanging the suite.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let at = pipe.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_file_capped(&at, 64).map_err(|e| e.to_string()));
+            });
+            let read = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the read waited on the pipe");
+            let err = read.unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
+        std::fs::write(dir.join("ok.json"), b"{}").unwrap();
+        assert_eq!(read_file_capped(dir.join("ok.json"), 64).unwrap(), b"{}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1399,6 +2662,32 @@ mod export_replacement_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+    /// An AAF saved in place after the import opened it (more bytes, or the same bytes with a new
+    /// modification time) is seen through the import's own handle and refused without its path.
+    #[test]
+    fn an_aaf_saved_in_place_after_it_was_opened_is_refused() {
+        use std::io::Write as _;
+        let dir = scratch("aaf-saved-in-place");
+        let path = dir.join("generated.aaf");
+        let mut pcm = craft_audio::pcm_wav_header(4, 1, 48_000, 16);
+        pcm.extend_from_slice(&[0, 0, 1, 0]);
+        std::fs::write(&path, &pcm).unwrap();
+        let stamp = AafStamp::new(&std::fs::File::open(&path).unwrap()).unwrap();
+        assert_eq!(stamp.bytes, pcm.len() as u64);
+        stamp.check_unchanged().unwrap();
+
+        let mut editor = std::fs::OpenOptions::new().append(true).open(&path).unwrap();
+        editor.write_all(&[2, 0]).unwrap();
+        let refused = stamp.check_unchanged().unwrap_err().to_string();
+        assert!(!refused.contains("generated") && !refused.contains("aaf-saved-in-place"), "{refused}");
+
+        let resized = AafStamp::new(&std::fs::File::open(&path).unwrap()).unwrap();
+        resized.check_unchanged().unwrap();
+        editor.set_modified(std::time::UNIX_EPOCH + std::time::Duration::from_secs(1_000_000)).unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), resized.bytes, "only the modification time changed");
+        assert!(resized.check_unchanged().is_err());
+        let _ = std::fs::remove_dir_all(&dir);
     }
     #[test]
     fn export_refuses_hard_links_before_truncating_and_refuses_nonfiles() {
