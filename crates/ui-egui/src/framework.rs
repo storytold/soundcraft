@@ -133,6 +133,7 @@ impl SoundApp {
     /// The framework dialogs open on [`SoundApp::framework_dialogs`], once per pass after SoundCraft's own UI.
     pub(crate) fn run_framework_dialogs(&mut self, ui: &mut egui::Ui) {
         self.framework_dialogs.run(ui);
+        crate::dialogs::setup_forms::release_turned_down(self, ui.ctx());
         // A setup form's OK runs its command in the pass that pressed it.
         crate::dialogs::setup_forms::finish(self);
     }
