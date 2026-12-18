@@ -460,6 +460,7 @@ fn rename_output_routes(s: &mut Session, old: &str, new: Option<&str>) {
 /// The paths are then in channel order, the main path first.
 fn default_outputs(s: &mut Session, channels: usize) {
     let mut kept = Vec::new();
+    let format = s.main_format();
     let paths = std::mem::take(&mut s.outputs);
     for (index, path) in paths.into_iter().enumerate() {
         if index == 0 {
@@ -467,6 +468,11 @@ fn default_outputs(s: &mut Session, channels: usize) {
         } else if output_in_use(s, &path.name) {
             kept.push(path);
         }
+    }
+    // A session saved with no output paths gets its main path back first, on channels 1-2, so
+    // the pairs below start after it and none of them becomes the main path.
+    if kept.is_empty() {
+        kept.push(OutputPath { name: "Out 1-2".into(), first_channel: 0, format });
     }
     s.outputs = kept;
     restore_main_name(s);
@@ -1110,6 +1116,17 @@ mod tests {
         e.session_mut().outputs.clear();
         assert!(e.execute("setup.io", &json!({"action": "create_output", "name": "No Output"})).is_err());
         assert!(e.session().outputs.is_empty());
+    }
+
+    /// Default on a session saved with no output paths makes the main path on channels 1-2
+    /// first; the device's other pairs follow it.
+    #[test]
+    fn default_with_no_output_paths_puts_the_main_path_on_channels_1_2() {
+        let mut e = Engine::default();
+        e.session_mut().outputs.clear();
+        e.execute("setup.io", &json!({"action": "default_outputs", "channels": 4})).unwrap();
+        let paths: Vec<_> = e.session().outputs.iter().map(|path| (path.name.as_str(), path.first_channel)).collect();
+        assert_eq!(paths, [("Out 1-2", 0), ("Out 3-4", 2)]);
     }
 
     #[test]
