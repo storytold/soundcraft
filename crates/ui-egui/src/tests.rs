@@ -1814,3 +1814,120 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
 }
+
+/// A setting changed in a plugin's own editor, not yet taken by the session's (throttled) poll,
+/// goes with the plugin when a command moves it, however the command came.
+#[test]
+fn a_moved_plugin_takes_the_edit_its_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let mut e = soundcraft_engine::Engine::default();
+    for name in ["Vox", "Gtr"] {
+        e.execute("track.new", &json!({"count": 1, "name": name})).unwrap();
+    }
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let reports = Rc::new(RefCell::new(vec![(vox, 0, "threshold".to_string(), -12.0)]));
+    let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+    app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+    app.editor_poll_due = false;
+    app.run("mix.insert_transfer", json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b"})).unwrap();
+    let gtr = app.engine.session().track_by_name("Gtr").unwrap();
+    let threshold = gtr.mixer.inserts[1].as_ref().and_then(|i| i.params.get("threshold").copied());
+    assert_eq!(threshold, Some(-12.0));
+}
+
+/// A window queued to open on a slot once the player has its new plugin opens only for that
+/// plugin: an Undo, or another plugin given the slot, before it opens drops it.
+#[test]
+fn a_deferred_window_opens_only_for_the_plugin_it_was_queued_for() {
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox"})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let pick = |app: &mut SoundApp, plugin: &str| {
+        app.run("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": plugin})).unwrap();
+        app.defer_open((vox, 0), true, false);
+    };
+    pick(&mut app, "compressor");
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_some(), "unchanged, it opens");
+    app.close_plugin_window((vox, 0));
+    pick(&mut app, "chorus");
+    app.run("edit.undo", json!({})).unwrap();
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_none(), "not after an Undo");
+    pick(&mut app, "chorus");
+    app.run("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": "compressor"})).unwrap();
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_none(), "not for a plugin given the slot since");
+}
+
+#[test]
+fn an_idle_main_window_keeps_a_bypass_gesture_one_undo_step() {
+    // A drag in the separate Mix window: the main window's pointer is up all along.
+    let mut app = bypass_app();
+    app.ui.mix_separate = true;
+    let steps = app.engine.undo_history().len();
+    for slot in [0, 1] {
+        bypass_then_logic(&mut app, slot);
+    }
+    assert_eq!(app.engine.undo_history().len(), steps + 1, "both slots are one undo step");
+}
+
+#[test]
+fn closing_the_separate_mix_window_ends_its_bypass_gestures_undo_step() {
+    let mut app = bypass_app();
+    app.ui.mix_separate = true;
+    bypass_then_logic(&mut app, 0);
+    // Closed (by a command) while its button was still down: that window draws no more passes.
+    app.ui.mix_separate = false;
+    let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+    assert_eq!(app.engine.merge_key(), None, "nothing later joins the gesture's undo step");
+}
+
+/// Track "One" with plugins in A and B.
+fn bypass_app() -> SoundApp {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "One"})).unwrap();
+    for slot in [0, 1] {
+        app.run("mix.insert", json!({"track": "One", "slot": slot, "plugin": "gain"})).unwrap();
+    }
+    app
+}
+
+/// Bypass a slot of "One" as a mouse gesture's step does, then run a logic pass with the main
+/// window's pointer up.
+fn bypass_then_logic(app: &mut SoundApp, slot: usize) {
+    let one = app.engine.session().track_by_name("One").unwrap().id;
+    app.engine.execute_merged("mix.insert_bypass", &json!({"track": one.0, "slot": slot}), "insert_bypass:7").unwrap();
+    let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+}
+
+#[test]
+fn a_cancelled_synthetic_release_is_no_bypass_click() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = bypass_app();
+    app.ui.window = crate::MainWindow::Mix;
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let a = h.get_by_label("Insert A for One").rect().center();
+    let mods = egui::Modifiers { shift: true, ..egui::Modifiers::COMMAND };
+    let button = |pressed| egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed, modifiers: mods };
+    h.input_mut().events.extend([egui::Event::ModifiersChanged(mods), egui::Event::PointerMoved(a), button(true)]);
+    h.run_steps(1);
+    // The release reached this pass, and then its request ran out of time.
+    h.input_mut().events.push(button(false));
+    h.state_mut().cancel_synthetic_pointer = true;
+    h.run_steps(1);
+    let bypassed: Vec<bool> = h.state().engine.session().tracks[0].mixer.inserts[..2].iter().flatten().map(|i| i.bypass).collect();
+    assert_eq!(bypassed, [false, false], "the cancelled release did not run the slot-and-below click");
+}
