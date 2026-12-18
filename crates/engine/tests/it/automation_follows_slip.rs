@@ -1,0 +1,220 @@
+//! Automation Follows Edit outside Shuffle: a clip's automation goes where the clip goes, and the
+//! place it leaves keeps a straight line between the values at its edges.
+
+use serde_json::{Value, json};
+use soundcraft_engine::Engine;
+use soundcraft_model::{AutoParam, Clip, ClipId, Source, SourceId, TrackId};
+
+const CLIP: (i64, i64) = (48_000, 96_000);
+/// Volume breakpoints: a dip inside the clip, back up after it.
+const POINTS: [(i64, f64); 4] = [(0, 0.0), (60_000, -20.0), (84_000, -20.0), (120_000, 0.0)];
+/// Where the clip's samples are checked, from its start.
+const OFFSETS: [i64; 4] = [0, 12_000, 24_000, 47_999];
+
+fn source(id: u64, frames: u64) -> Source {
+    Source {
+        id: SourceId(id),
+        name: "src".into(),
+        path: "src.wav".into(),
+        channels: 1,
+        frames,
+        sample_rate: 48_000,
+        format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
+        time_reference: 0,
+        unsaved: false,
+    }
+}
+
+fn run(e: &mut Engine, id: &str, p: Value) {
+    e.execute(id, &p).unwrap();
+}
+
+/// One clip over `CLIP` on a long file, the `POINTS` curve, Slip mode, with Automation Follows Edit `follow`.
+fn setup(follow: bool) -> (Engine, TrackId, ClipId) {
+    let mut e = Engine::default();
+    let t = TrackId(e.execute("track.new", &json!({"count": 1})).unwrap()["tracks"][0].as_u64().unwrap());
+    let s = e.session_mut();
+    s.sources.push(source(8, 10_000_000));
+    let id = s.new_clip_id();
+    s.track_mut(t).and_then(|t| t.playlist_mut()).unwrap().clips = vec![Clip::audio(id, "c", SourceId(8), 0, CLIP.0, CLIP.1 - CLIP.0)];
+    s.edit.automation_follows_edit = follow;
+    run(&mut e, "edit.mode", json!({"mode": "slip"}));
+    for (at, v) in POINTS {
+        run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": v}));
+    }
+    (e, t, id)
+}
+
+fn value(e: &Engine, t: TrackId, at: i64) -> f32 {
+    e.session().track(t).unwrap().lane(&AutoParam::Volume).unwrap().value_at(at, 0.0)
+}
+
+fn points(e: &Engine, t: TrackId) -> Vec<(i64, f32)> {
+    e.session().track(t).unwrap().lane(&AutoParam::Volume).map(|l| l.points.iter().map(|p| (p.at, p.value)).collect()).unwrap_or_default()
+}
+
+fn close(a: f32, b: f32) -> bool {
+    (a - b).abs() < 1e-3
+}
+
+/// The span lost its points and is a straight line between the curve's values at its edges.
+fn assert_flat(e: &Engine, t: TrackId, (start, end): (i64, i64), edges: (f32, f32), what: &str) {
+    assert!(points(e, t).iter().all(|(at, _)| *at <= start || *at >= end), "{what}: points left inside {:?}", points(e, t));
+    assert!(close(value(e, t, start), edges.0) && close(value(e, t, end), edges.1), "{what}: edge values changed");
+    let mid = value(e, t, start + (end - start) / 2);
+    assert!(close(mid, (edges.0 + edges.1) / 2.0), "{what}: {mid} is not halfway between the edge values {edges:?}");
+}
+
+#[test]
+fn a_slip_move_takes_the_clips_automation_and_leaves_a_line_behind() {
+    let (mut e, t, id) = setup(true);
+    let heard: Vec<f32> = OFFSETS.iter().map(|o| value(&e, t, CLIP.0 + o)).collect();
+    let edges = (value(&e, t, CLIP.0), value(&e, t, CLIP.1));
+    let outside: Vec<(i64, f32)> = [10_000, 47_999, 100_000, 150_000, 191_999, 240_000, 300_000].iter().map(|&at| (at, value(&e, t, at))).collect();
+    let before = points(&e, t);
+    let to = 192_000;
+    run(&mut e, "edit.move_clips", json!({"clips": [id.0], "by": to - CLIP.0}));
+    for (o, h) in OFFSETS.iter().zip(&heard) {
+        assert!(close(value(&e, t, to + o), *h), "the moved clip hears {} at offset {o}, it heard {h}", value(&e, t, to + o));
+    }
+    assert_flat(&e, t, CLIP, edges, "old span");
+    for (at, v) in &outside {
+        assert!(close(value(&e, t, *at), *v), "the curve at {at} changed from {v} to {}", value(&e, t, *at));
+    }
+    assert!(e.undo());
+    assert_eq!(points(&e, t), before, "one undo step puts the curve back");
+}
+
+#[test]
+fn a_slip_clear_leaves_a_line_between_the_clip_edges() {
+    for by_id in [true, false] {
+        let (mut e, t, id) = setup(true);
+        let edges = (value(&e, t, CLIP.0), value(&e, t, CLIP.1));
+        let outside: Vec<(i64, f32)> = [10_000, 47_999, 100_000, 150_000].iter().map(|&at| (at, value(&e, t, at))).collect();
+        if by_id {
+            run(&mut e, "edit.clear", json!({"clips": [id.0], "tracks": [t.0], "start": 0}));
+        } else {
+            run(&mut e, "edit.clear", json!({"tracks": [t.0], "start": CLIP.0, "end": CLIP.1}));
+        }
+        assert_flat(&e, t, CLIP, edges, if by_id { "clear by clip" } else { "clear range" });
+        for (at, v) in &outside {
+            assert!(close(value(&e, t, *at), *v), "the curve at {at} changed");
+        }
+    }
+}
+
+#[test]
+fn a_slip_cut_and_paste_carries_the_curve_and_keeps_the_rest() {
+    let (mut e, t, _) = setup(true);
+    let cut = (72_000, 96_000);
+    let heard: Vec<f32> = [0, 12_000, 23_999].iter().map(|o| value(&e, t, cut.0 + o)).collect();
+    let edges = (value(&e, t, cut.0), value(&e, t, cut.1));
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": cut.0, "end": cut.1}));
+    assert_flat(&e, t, cut, edges, "cut range");
+    let at = 200_000;
+    let outside = [(at - 1, value(&e, t, at - 1)), (at + 24_000, value(&e, t, at + 24_000)), (100_000, value(&e, t, 100_000))];
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": at}));
+    for (o, h) in [0, 12_000, 23_999].iter().zip(&heard) {
+        assert!(close(value(&e, t, at + o), *h), "the pasted curve at offset {o} is {}, the cut range had {h}", value(&e, t, at + o));
+    }
+    for (p, v) in outside {
+        assert!(close(value(&e, t, p), v), "the curve at {p} changed from {v} to {}", value(&e, t, p));
+    }
+}
+
+#[test]
+fn without_automation_follows_edit_slip_edits_leave_the_curve() {
+    let (mut e, t, id) = setup(false);
+    let before = points(&e, t);
+    run(&mut e, "edit.move_clips", json!({"clips": [id.0], "by": 144_000}));
+    run(&mut e, "edit.cut", json!({"tracks": [t.0], "start": 190_000, "end": 200_000}));
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 400_000}));
+    run(&mut e, "edit.clear", json!({"clips": [id.0], "tracks": [t.0], "start": 0}));
+    assert_eq!(points(&e, t), before);
+}
+
+#[test]
+fn shuffle_shift_nudge_and_paste_leave_the_curve_as_before() {
+    let (mut e, t, id) = setup(true);
+    run(&mut e, "edit.mode", json!({"mode": "shuffle"}));
+    let before = points(&e, t);
+    run(&mut e, "edit.shift", json!({"clips": [id.0], "by": 144_000}));
+    assert_eq!(points(&e, t), before, "Shift in Shuffle");
+    run(&mut e, "edit.nudge", json!({"clips": [id.0], "direction": 1}));
+    assert_eq!(points(&e, t), before, "Nudge in Shuffle");
+    // No breakpoint inside the copied range, so a Shuffle paste past the curve writes none.
+    run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": 100_000, "end": 110_000}));
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 400_000}));
+    assert_eq!(points(&e, t), before, "Paste in Shuffle");
+    // Copied in Slip, pasted in Shuffle: still only the breakpoints inside the range.
+    run(&mut e, "edit.mode", json!({"mode": "slip"}));
+    run(&mut e, "edit.copy", json!({"tracks": [t.0], "start": 100_000, "end": 110_000}));
+    run(&mut e, "edit.mode", json!({"mode": "shuffle"}));
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 500_000}));
+    assert_eq!(points(&e, t), before, "Paste in Shuffle of a Slip copy");
+}
+
+#[test]
+fn a_slip_paste_of_copied_automation_writes_its_breakpoints_as_before() {
+    let (mut e, t, _) = setup(true);
+    let before = points(&e, t);
+    // Copy All Automation keeps the values at the range edges as breakpoints, and no curve.
+    run(&mut e, "edit.copy_all_automation", json!({"tracks": [t.0], "start": 60_000, "end": 84_000}));
+    run(&mut e, "edit.paste", json!({"tracks": [t.0], "at": 200_000}));
+    let mut expected = before;
+    expected.extend([(200_000, -20.0), (223_999, -20.0)]);
+    assert_eq!(points(&e, t), expected, "only the copied breakpoints are written, with no pins around them");
+}
+
+/// Two overlapping clips, as a crossfaded pair, over a curve with breakpoints in each and in the overlap.
+const PAIR: [(i64, i64); 2] = [(48_000, 120_000), (96_000, 144_000)];
+const PAIR_POINTS: [(i64, f64); 5] = [(0, 0.0), (72_000, -20.0), (108_000, 0.0), (132_000, -20.0), (192_000, 0.0)];
+
+/// The pair on one track, in playlist order `order`, with the `PAIR_POINTS` curve.
+fn setup_pair(order: [usize; 2]) -> (Engine, TrackId, [ClipId; 2]) {
+    let (mut e, t, _) = setup(true);
+    let s = e.session_mut();
+    let ids = [s.new_clip_id(), s.new_clip_id()];
+    let clips = order.map(|i| Clip::audio(ids[i], "c", SourceId(8), 0, PAIR[i].0, PAIR[i].1 - PAIR[i].0));
+    let tr = s.track_mut(t).unwrap();
+    tr.playlist_mut().unwrap().clips = clips.to_vec();
+    tr.lane_mut(&AutoParam::Volume).points.clear();
+    for (at, v) in PAIR_POINTS {
+        run(&mut e, "automation.set_point", json!({"track": t.0, "param": "volume", "at": at, "value": v}));
+    }
+    (e, t, order.map(|i| ids[i]))
+}
+
+#[test]
+fn overlapping_clips_moved_together_leave_one_line_over_both() {
+    let span = (PAIR[0].0, PAIR[1].1);
+    for order in [[0, 1], [1, 0]] {
+        let (mut e, t, ids) = setup_pair(order);
+        let edges = (value(&e, t, span.0), value(&e, t, span.1));
+        let heard: Vec<(i64, f32)> = [48_000, 72_000, 100_000, 108_000, 132_000, 143_999].iter().map(|&at| (at, value(&e, t, at))).collect();
+        let by = 480_000;
+        run(&mut e, "edit.move_clips", json!({"clips": [ids[0].0, ids[1].0], "by": by}));
+        assert_flat(&e, t, span, edges, &format!("moved pair, order {order:?}"));
+        for (at, h) in &heard {
+            assert!(close(value(&e, t, at + by), *h), "order {order:?}: the moved pair hears {} at {}, it heard {h}", value(&e, t, at + by), at + by);
+        }
+    }
+}
+
+#[test]
+fn overlapping_clips_cleared_together_leave_one_line_over_both() {
+    let span = (PAIR[0].0, PAIR[1].1);
+    for order in [[0, 1], [1, 0]] {
+        let (mut e, t, ids) = setup_pair(order);
+        let edges = (value(&e, t, span.0), value(&e, t, span.1));
+        let outside: Vec<(i64, f32)> = [10_000, 47_999, 160_000, 192_000].iter().map(|&at| (at, value(&e, t, at))).collect();
+        run(&mut e, "edit.clear", json!({"clips": [ids[0].0, ids[1].0], "tracks": [t.0], "start": 0}));
+        assert_flat(&e, t, span, edges, &format!("cleared pair, order {order:?}"));
+        for (at, v) in &outside {
+            assert!(close(value(&e, t, *at), *v), "order {order:?}: the curve at {at} changed");
+        }
+    }
+}

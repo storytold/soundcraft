@@ -5,7 +5,7 @@
 //! Placing a clip overwrites whatever is under it (like the incumbent's Slip mode); Shuffle
 //! mode also ripples later clips.
 
-use soundcraft_model::{AutoParam, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, Track, TrackId};
+use soundcraft_model::{AutoParam, AutomationLane, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, Track, TrackId};
 use soundcraft_time::{Range, SampleRate, Samples, TempoMap};
 use std::collections::{HashMap, HashSet};
 
@@ -271,6 +271,11 @@ pub fn remove_clips(s: &mut Session, ids: &[ClipId], shuffle: bool) -> usize {
             n += lift_all(s, track, &ids).len();
         }
         // Locked clips don't lift; they go without closing up, as everything does outside Shuffle.
+        if !shuffle {
+            let spans: Vec<(Samples, Samples)> =
+                s.track(track).map(|t| t.clips().iter().filter(|c| ids.contains(&c.id)).map(|c| (c.start, c.end())).collect()).unwrap_or_default();
+            flatten_spans(s, track, spans);
+        }
         if let Some(pl) = s.track_mut(track).and_then(|t| t.playlist_mut()) {
             let before = pl.clips.len();
             pl.clips.retain(|c| !ids.contains(&c.id));
@@ -480,6 +485,86 @@ fn put_automation(s: &mut Session, track: TrackId, origin: Samples, points: &[(A
         t.lane_mut(param).set_point(origin.saturating_add(p.at), p.value);
     }
 }
+
+/// A lane's curve over `[start, end)`, timed from `start`: its value at `start`, the points inside
+/// and its value on the last sample, so writing it elsewhere plays back the same values.
+pub fn curve_over(l: &AutomationLane, start: Samples, end: Samples) -> Vec<AutomationPoint> {
+    let (_, _, def) = l.param.range();
+    let last = end.saturating_sub(1);
+    let mut out = vec![AutomationPoint { at: 0, value: l.value_at(start, def) }];
+    out.extend(l.points.iter().filter(|p| p.at > start && p.at < last).map(|p| AutomationPoint { at: p.at.saturating_sub(start), value: p.value }));
+    if last > start {
+        out.push(AutomationPoint { at: last.saturating_sub(start), value: l.value_at(last, def) });
+    }
+    out
+}
+
+/// Automation Follows Edit outside Shuffle, for material that leaves `[start, end)` on `track`:
+/// each lane with points inside loses them and keeps its values at the two edges, so the span
+/// becomes a straight line between them and the curve outside stays as it was.
+pub fn flatten_automation(s: &mut Session, track: TrackId, start: Samples, end: Samples) {
+    if !s.edit.automation_follows_edit || end <= start {
+        return;
+    }
+    let Some(t) = s.track_mut(track) else { return };
+    for l in &mut t.automation {
+        if !l.points.iter().any(|p| p.at >= start && p.at < end) {
+            continue;
+        }
+        let (_, _, def) = l.param.range();
+        let (first, last) = (l.value_at(start, def), l.value_at(end, def));
+        l.clear_range(start, end);
+        l.set_point(start, first);
+        if l.points.binary_search_by(|p| p.at.cmp(&end)).is_err() {
+            l.set_point(end, last);
+        }
+    }
+}
+
+/// [`flatten_automation`] over the spans that clips leave on `track`. Overlapping spans, as a
+/// crossfaded pair leaves, merge first and become one straight line over the place they cover, so
+/// every edge value comes from the curve before the edit and the result does not depend on order.
+fn flatten_spans(s: &mut Session, track: TrackId, mut spans: Vec<(Samples, Samples)>) {
+    spans.sort_unstable();
+    let mut merged: Vec<(Samples, Samples)> = Vec::with_capacity(spans.len());
+    for (start, end) in spans {
+        match merged.last_mut() {
+            Some(last) if start < last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    for (start, end) in merged {
+        flatten_automation(s, track, start, end);
+    }
+}
+
+/// Replace the curve of `param` on track `t` over `[at, at + len)` with `curve` (timed from `at`).
+/// The curve just outside the span is pinned first, one sample before it and at its end, so it
+/// plays as it did; a lane with no points yet is pinned at the parameter's static value.
+pub fn write_curve(t: &mut Track, param: &AutoParam, at: Samples, len: Samples, curve: &[AutomationPoint]) {
+    if len <= 0 || curve.is_empty() {
+        return;
+    }
+    let still = crate::cmd::current_value(t, param);
+    let end = at.saturating_add(len);
+    let lane = t.lane_mut(param);
+    let (before, after) = (lane.value_at(at.saturating_sub(1), still), lane.value_at(end, still));
+    let pinned_end = lane.points.binary_search_by(|p| p.at.cmp(&end)).is_ok();
+    lane.clear_range(at, end);
+    if at > 0 {
+        lane.set_point(at - 1, before);
+    }
+    for p in curve.iter().filter(|p| (0..len).contains(&p.at)) {
+        lane.set_point(at.saturating_add(p.at), p.value);
+    }
+    if !pinned_end {
+        lane.set_point(end, after);
+    }
+}
+
+/// Automation Follows Edit for clips that move outside Shuffle: for each clip, its track, the span
+/// it leaves and the curves of that track's lanes over it.
+type MovedCurves = Vec<(TrackId, Samples, Samples, Vec<(AutoParam, Vec<AutomationPoint>)>)>;
 
 /// How far Shuffle mode can push the material from `at` on before it runs into a locked clip
 /// (`Samples::MAX` when none follows).
@@ -825,8 +910,18 @@ pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return 0;
     }
+    // Shuffle leaves automation where it is when Nudge or Shift moves clips without rippling.
+    let follow = s.edit.automation_follows_edit && s.edit.edit_mode != soundcraft_model::EditMode::Shuffle;
+    let mut curves: MovedCurves = Vec::new();
     let mut moving: Vec<(TrackId, Clip)> = Vec::new();
     for t in &mut s.tracks {
+        if follow {
+            for c in t.clips().iter().filter(|c| ids.contains(&c.id) && !locked(c)) {
+                let lanes =
+                    t.automation.iter().filter(|l| !l.points.is_empty()).map(|l| (l.param.clone(), curve_over(l, c.start, c.end()))).collect();
+                curves.push((t.id, c.start, c.end(), lanes));
+            }
+        }
         let tid = t.id;
         if let Some(pl) = t.playlist_mut() {
             pl.clips.retain(|c| {
@@ -845,6 +940,18 @@ pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
         (lands(dest, tid), c)
     });
     put_clips(s, placed.collect());
+    // Every span is left before any is written, so a move that overlaps its old place keeps its curve.
+    let mut left: Vec<TrackId> = curves.iter().map(|(t, ..)| *t).collect();
+    left.dedup();
+    for t in left {
+        flatten_spans(s, t, curves.iter().filter(|(c, ..)| *c == t).map(|(_, start, end, _)| (*start, *end)).collect());
+    }
+    for (t, start, end, lanes) in &curves {
+        let Some(tr) = s.track_mut(lands(dest, *t)) else { continue };
+        for (param, curve) in lanes {
+            write_curve(tr, param, start.saturating_add(delta), end.saturating_sub(*start), curve);
+        }
+    }
     n
 }
 

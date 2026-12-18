@@ -71,6 +71,7 @@ pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub use midi::{MidiEditorTool, MidiEditorView};
 
 pub(crate) use edit::remember_selection;
+pub(crate) use mix::current_value;
 pub use strip_silence::strip_silence_scan;
 pub use tab::tab_stop_ahead;
 
