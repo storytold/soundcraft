@@ -203,6 +203,39 @@ fn beat_analysis_uses_captured_edited_and_recaptured_bounds() {
 }
 
 #[test]
+fn beat_analysis_can_apply_tempo_without_separating_clips() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap();
+    let track = kick.id;
+    let start = kick.clips()[0].start;
+    app.engine.session_mut().tempo.set_tempo(0, 60.0).unwrap();
+    app.run("edit.select", json!({"tracks": [track.0], "start": start, "end": start + 8 * 48_000, "exact": true})).unwrap();
+    let mut h = harness(app);
+    h.run_steps(2);
+    let original_tempo = h.state().engine.session().tempo.tempos().to_vec();
+    let original_clips = clip_starts(&h, track);
+    let original_history = h.state().engine.undo_history();
+    for label in ["Separate clips at detected beats", "Set the session tempo from the beats"] {
+        h.get_by_role_and_label(Role::CheckBox, label).click();
+        h.run_steps(2);
+    }
+    assert!(!h.state().ops.beat_separate && h.state().ops.beat_set_tempo);
+    click(&mut h, "Apply");
+
+    let result: Value = serde_json::from_str(&h.state().ops.beat_result).unwrap();
+    let tempo = h.state().engine.session().tempo.tempos();
+    assert_ne!(tempo, original_tempo);
+    assert_eq!(tempo.last().unwrap().bpm, result["bpm"].as_f64().unwrap());
+    assert_eq!(result["separated"], 0);
+    assert_eq!(clip_starts(&h, track), original_clips);
+    assert_eq!(h.state().engine.undo_history().len(), original_history.len() + 1);
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.state().engine.session().tempo.tempos(), original_tempo);
+    assert_eq!(h.state().engine.undo_history(), original_history);
+}
+
+#[test]
 fn beat_analysis_refreshes_and_applies_the_edited_preview() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let kick = app.engine.session().track_by_name("Kick").unwrap();

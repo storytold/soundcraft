@@ -161,7 +161,8 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
                 params["separation_points"] = json!(preview.points);
                 params["preview_context"] = json!(preview.context);
             }
-            app.ops.beat_result = app.run("event.beat_detective_apply", params).map_or_else(|e| e, |v| v.to_string());
+            let command = if app.ops.beat_set_tempo && !app.ops.beat_separate { "event.beat_detective" } else { "event.beat_detective_apply" };
+            app.ops.beat_result = app.run(command, params).map_or_else(|e| e, |v| v.to_string());
         }
         if let Some(preview) = &mut app.ops.beat_preview {
             if adjusting && preview.source == source {
