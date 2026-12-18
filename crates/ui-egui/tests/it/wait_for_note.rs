@@ -1,7 +1,6 @@
-//! Wait for Note (Pro Tools Reference Guide p. 812–813): with it on, Record from stop waits, and
-//! the first MIDI event a record-enabled MIDI or instrument track listens to starts the pass, in
-//! place of Play (p. 818 step 5, p. 828 step 8), without the pre-roll (p. 812). It cannot be on
-//! with Count Off (p. 812). F11 turns it on and off when the MIDI preference says so (p. 175).
+//! Wait for Note: with it on, Record from stop waits, and the first MIDI event a record-enabled
+//! MIDI or instrument track listens to starts the pass, in place of Play, without the pre-roll.
+//! It cannot be on with Count Off. F11 turns it on and off when the MIDI preference says so.
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{
     Harness,
@@ -73,7 +72,7 @@ fn the_wait_for_note_buttons_switch_it_and_count_off_off() {
     h.query_all_by_label("Wait for Note").next().unwrap().click();
     h.run_steps(3);
     assert!(wait_for_note(&h));
-    assert!(!h.state().engine.session().edit.countoff, "Count Off is switched off (p. 812)");
+    assert!(!h.state().engine.session().edit.countoff, "Count Off is switched off");
     for node in h.query_all_by_label("Wait for Note") {
         assert_eq!(node.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "it says that it is on");
     }
@@ -90,7 +89,7 @@ fn the_wait_for_note_buttons_switch_it_and_count_off_off() {
 fn record_waits_and_the_first_note_starts_the_pass_at_the_start_without_pre_roll() {
     let (mut h, _) = armed();
     h.state_mut().run("options.wait_for_note", json!({"value": true})).unwrap();
-    // A pre-roll of a second: Wait for Note ignores it (p. 812).
+    // A pre-roll of a second: Wait for Note ignores it.
     h.state_mut().run("options.pre_roll", json!({"length": RATE})).unwrap();
     h.state_mut().run("options.pre_post_roll", json!({"value": true})).unwrap();
     h.state_mut().run("transport.locate", json!({"at": 2 * RATE})).unwrap();
@@ -124,7 +123,7 @@ fn only_what_the_track_would_record_starts_the_pass() {
     play(&mut h, "Keys", &[0x90, 60, 100]);
     play(&mut h, "Keys", &[0xB1, 1, 64]);
     assert_eq!(state(&mut h), (true, true, false), "another device, another channel, a filtered kind");
-    // Other data than notes counts (p. 812: "the first note, or other MIDI data").
+    // Not only a note: a controller, pitch bend or other recorded message starts the pass too.
     play(&mut h, "Keys", &[0xE1, 0, 70]);
     assert_eq!(state(&mut h), (false, false, true), "{}", h.state().ui.status);
 }
@@ -283,7 +282,7 @@ fn while_waiting_the_transport_reports_the_start_point_the_pass_will_start_at() 
     click(&mut h, "transport.record_ready");
     let s = h.state_mut().run("transport.status", json!({})).unwrap();
     assert_eq!(s["waiting_for_note"], true);
-    assert_eq!(s["position"], 3 * RATE, "the counter and the status stand where the note will land (p. 828 step 7)");
+    assert_eq!(s["position"], 3 * RATE, "the counter and the status stand where the note will land");
     play(&mut h, "Keys", &[0x90, 60, 100]);
     let at = h.state().position();
     assert!((3 * RATE..3 * RATE + RATE / 2).contains(&at), "{at}");

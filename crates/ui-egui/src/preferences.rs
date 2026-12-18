@@ -1171,7 +1171,7 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
             );
         }
         Control::F11WaitForNote => {
-            // macOS gives F11 to Show Desktop unless the user frees it (p. 813).
+            // macOS gives F11 to Show Desktop unless the user frees it.
             let hint = if cfg!(target_os = "macos") {
                 "F11 turns Wait for Note on and off. On a Mac, F11 is the system's Show Desktop key first: free it in System Settings › Keyboard › Keyboard Shortcuts."
             } else {

@@ -482,7 +482,7 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(v) = p.get("countoff").and_then(Value::as_bool) {
         s.edit.countoff = v;
         if v {
-            // Not both (p. 812).
+            // Not both: see `options::countoff`.
             s.edit.set_flag(super::options::WAIT_FOR_NOTE, false);
         }
     }

@@ -1,6 +1,6 @@
 //! Record Ready: from stop, the Record button arms the transport (it flashes) and nothing rolls;
-//! Play or Space then starts the pass, and Record again or Stop disarms (Pro Tools Reference Guide
-//! p. 788 steps 7 and 9, p. 269). F12 and Cmd+Space (Ctrl+Space) still record at once (p. 789).
+//! Play or Space then starts the pass, and Record again or Stop disarms. F12 and Cmd+Space
+//! (Ctrl+Space) still record at once.
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{
     Harness,

@@ -1,6 +1,5 @@
-//! Wait for Note (Pro Tools Reference Guide p. 812–813): in Record Ready, the record pass starts
-//! with the first MIDI event played, in place of Play (p. 818 step 5, p. 828 step 8), and that
-//! event is at the start point.
+//! Wait for Note: in Record Ready, the record pass starts with the first MIDI event played, in
+//! place of Play, and that event is at the start point.
 //!
 //! The MIDI feed notes when that event arrives, on its device thread ([`MidiFeed::wait_for_event`]);
 //! this frame loop then starts the pass through [`SoundApp::start_recording`], the one place a
@@ -37,7 +36,7 @@ impl SoundApp {
     }
 
     /// Record Ready, waiting for the MIDI event that starts the pass. Record, Play and Wait for
-    /// Note flash (p. 828 step 8).
+    /// Note flash.
     pub fn waiting_for_note(&self) -> bool {
         self.record_ready() && self.pass_waits_for_note()
     }
@@ -97,7 +96,7 @@ impl SoundApp {
         };
         feed.wait_for_event(ports, kinds);
         // The transport stands where the pass will start, and says so (`transport.status`): the
-        // insertion point or the start of the selection, without a pre-roll (p. 812). A selection
+        // insertion point or the start of the selection, without a pre-roll. A selection
         // made without locating leaves the transport's own position elsewhere until then.
         self.engine.transport.position = self.engine.session().edit.selection.start;
         if !was {
@@ -142,9 +141,8 @@ impl SoundApp {
         (kinds != 0 && ports.iter().any(|p| *p != 0)).then_some((ports, kinds))
     }
 
-    /// The event that arrived at `at` starts the pass, as Play would (p. 818 step 5), without
-    /// the pre-roll (p. 812: "Wait for Note starts recording immediately, ignoring any specified
-    /// Pre-roll").
+    /// The event that arrived at `at` starts the pass, as Play would. The pre-roll is skipped:
+    /// the player's note is the start, so there is nothing to count in.
     fn start_on_note(&mut self, feed: Arc<MidiFeed>, at: i64) {
         self.note_start = Some(at);
         self.start_recording(None);
@@ -174,7 +172,7 @@ impl SoundApp {
     /// as it was. A loop pass keeps the loop's own layout, which places every pass from the
     /// start of the take: its takes open with that much silence instead (the recorder was armed
     /// to wait for it), so each pass's audio is where it was played in the loop. Nothing from
-    /// before the event is kept, as in Pro Tools, where recording starts with it (p. 812).
+    /// before the event is kept: recording starts with it.
     fn place_audio_after(&mut self, since: Samples) {
         if self.take_plan.as_ref().is_none_or(|plan| plan.takes.is_empty()) {
             return;

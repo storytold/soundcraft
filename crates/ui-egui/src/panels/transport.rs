@@ -26,7 +26,7 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
                 ] {
                     let record = cmd == "transport.record_ready";
                     let lit = record && crate::toolbar::record_lit(app, ui.ctx());
-                    // Waiting for a note, Play flashes with Record (p. 828 step 8).
+                    // Waiting for a note, Play flashes with Record.
                     let play = cmd == "transport.play" && (app.is_playing() || crate::toolbar::note_wait_lit(app, ui.ctx()) == Some(true));
                     let resp = crate::widgets::icon_button(ui, vec2(34.0, 26.0), icon, play || lit, cmd);
                     if record {

@@ -635,7 +635,7 @@ fn menu_modifier(ui: &mut Ui, app: &mut SoundApp, cmd: &str, selected: bool, lab
 }
 
 /// Whether a Record button is lit this frame: steadily while recording, and in Record Ready on
-/// and off twice a second, the flashing Record button of Pro Tools (Reference Guide p. 788 step 7).
+/// and off twice a second, so an armed transport is told apart from one that records.
 pub(crate) fn record_lit(app: &SoundApp, ctx: &egui::Context) -> bool {
     if app.engine.transport.recording {
         return true;
@@ -649,7 +649,7 @@ pub(crate) fn record_lit(app: &SoundApp, ctx: &egui::Context) -> bool {
 }
 
 /// Play and Wait for Note while the transport waits for a MIDI event: they flash with the Record
-/// button (Pro Tools Reference Guide p. 828 step 8). `None` while not waiting.
+/// button. `None` while not waiting.
 pub(crate) fn note_wait_lit(app: &SoundApp, ctx: &egui::Context) -> Option<bool> {
     app.waiting_for_note().then(|| record_lit(app, ctx))
 }

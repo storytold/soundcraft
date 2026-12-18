@@ -95,8 +95,8 @@ pub fn specs() -> Vec<CommandSpec> {
 /// record-enabled MIDI or instrument track listens to, and starts with it at the start point.
 pub const WAIT_FOR_NOTE: &str = "options.wait_for_note";
 
-/// Count Off and Wait for Note cannot both be on: turning one on turns the other off (Pro Tools
-/// Reference Guide p. 812).
+/// Count Off and Wait for Note cannot both be on: turning one on turns the other off, since a
+/// pass that starts with the player's first note has no count-in to wait for.
 fn countoff(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     s.edit.countoff = p.get("value").and_then(Value::as_bool).unwrap_or(!s.edit.countoff);
@@ -161,7 +161,7 @@ mod tests {
     use serde_json::json;
 
     /// Count Off and Wait for Note are never both on, whichever is turned on last and by which
-    /// command (Pro Tools Reference Guide p. 812).
+    /// command.
     #[test]
     fn wait_for_note_and_count_off_turn_each_other_off() {
         let mut e = Engine::default();

@@ -120,7 +120,7 @@ impl SoundApp {
 
     /// Record Ready: the Record button was pressed with the transport stopped. The Record buttons
     /// flash and nothing moves; Play, Space or `transport.play` start the pass, Record again or
-    /// Stop leave it (Pro Tools Reference Guide p. 788 steps 7 and 9).
+    /// Stop leave it.
     pub fn record_ready(&self) -> bool {
         self.engine.transport.record_ready
     }
@@ -255,7 +255,7 @@ impl SoundApp {
             return;
         }
         let mut e = self.engine.session().edit.clone();
-        // Wait for Note starts recording at once, without the pre-roll (p. 812).
+        // Wait for Note starts recording at once, without the pre-roll.
         if self.note_start.is_some() {
             e.pre_roll = 0;
         }
@@ -548,8 +548,8 @@ impl SoundApp {
                 self.stop_play();
             }
         } else if (!button && !self.pass_waits_for_note()) || self.is_playing() {
-            // With Wait for Note on, the keys wait for the note as the buttons do (p. 812: it
-            // "determines how Pro Tools begins recording").
+            // With Wait for Note on, the keys wait for the note as the buttons do: the option
+            // decides how every record pass from stop begins, whichever control starts it.
             self.start_recording(None);
         } else if self.record_ready() {
             self.disarm_record_ready("Record Ready off: Record was pressed again.");
