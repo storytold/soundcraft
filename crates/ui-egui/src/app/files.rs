@@ -136,6 +136,7 @@ impl SoundApp {
         self.close_autosave();
         match soundcraft_engine::autosave::recover(&mut self.engine, left) {
             Ok(missing) => {
+                let prior = self.ui.announcements;
                 self.document_replaced();
                 if self.write_autosave() {
                     soundcraft_engine::autosave::discard(left);
@@ -148,6 +149,10 @@ impl SoundApp {
                         n = n
                     ),
                 };
+                if prior != self.ui.announcements {
+                    self.ui.status.push(' ');
+                    self.ui.status.push_str(&self.ui.announcement);
+                }
             }
             Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),
         }
