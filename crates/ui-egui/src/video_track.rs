@@ -523,10 +523,11 @@ impl VideoPool {
                 if remove_entry {
                     self.thumbs.remove(&key);
                 }
-                if !self.thumb_denials.contains(&(key, scope.clone())) && self.thumb_denials.len() >= MAX_THUMBS {
-                    if let Some(evicted) = self.thumb_denials.iter().next().cloned() {
-                        self.thumb_denials.remove(&evicted);
-                    }
+                if !self.thumb_denials.contains(&(key, scope.clone()))
+                    && self.thumb_denials.len() >= MAX_THUMBS
+                    && let Some(evicted) = self.thumb_denials.iter().next().cloned()
+                {
+                    self.thumb_denials.remove(&evicted);
                 }
                 self.thumb_denials.insert((key, scope));
             }
@@ -539,12 +540,12 @@ impl VideoPool {
             *previous = error;
             return;
         }
-        if self.access_denials.len() >= MAX_THUMBS {
-            // The bounded status cache evicts an arbitrary entry, plus its matching thumbnail block.
-            if let Some(evicted) = self.access_denials.keys().next().cloned() {
-                self.access_denials.remove(&evicted);
-                self.thumb_denials.retain(|(thumb, denied_scope)| thumb.0 != evicted.0 || denied_scope != &evicted.1);
-            }
+        // The bounded status cache evicts an arbitrary entry, plus its matching thumbnail block.
+        if self.access_denials.len() >= MAX_THUMBS
+            && let Some(evicted) = self.access_denials.keys().next().cloned()
+        {
+            self.access_denials.remove(&evicted);
+            self.thumb_denials.retain(|(thumb, denied_scope)| thumb.0 != evicted.0 || denied_scope != &evicted.1);
         }
         self.access_denials.insert(entry, error);
     }
@@ -564,10 +565,10 @@ impl VideoPool {
             return ThumbAdmission::Denied;
         }
         if let Some(slots) = self.thumbs.get(&key) {
-            if let Some((texture, ready_scope)) = &slots.ready {
-                if ready_scope == scope {
-                    return ThumbAdmission::Ready(texture.clone());
-                }
+            if let Some((texture, ready_scope)) = &slots.ready
+                && ready_scope == scope
+            {
+                return ThumbAdmission::Ready(texture.clone());
             }
             if slots.pending.as_ref().is_some_and(|(_, pending_scope)| pending_scope == scope) {
                 return ThumbAdmission::Pending;
@@ -577,11 +578,11 @@ impl VideoPool {
             }
         } else if self.thumbs.len() >= MAX_THUMBS {
             self.thumbs.retain(|_, slots| slots.pending.is_some());
-            if self.thumbs.len() >= MAX_THUMBS {
-                // Keep the cache bounded when every retained slot is pending.
-                if let Some(evict) = self.thumbs.keys().next().copied() {
-                    self.thumbs.remove(&evict);
-                }
+            // Keep the cache bounded when every retained slot is pending.
+            if self.thumbs.len() >= MAX_THUMBS
+                && let Some(evicted) = self.thumbs.keys().next().copied()
+            {
+                self.thumbs.remove(&evicted);
             }
         }
         let slots = self.thumbs.entry(key).or_default();
