@@ -14,6 +14,7 @@ impl SoundApp {
         // the same id.
         self.ui.output_window = None;
         self.dialogs.session_replaced();
+        self.file_drops.forget_times();
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();
