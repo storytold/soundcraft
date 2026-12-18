@@ -1056,7 +1056,8 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// [`trim_clip`], then the clips of edit group partners whose trimmed edge was at the same place
 /// get the same edge, unless `exact`; with both edges given, each partner gets the edges it shares
-/// with the named clip. An edge goes only as far as every clip it moves can go, so they stay aligned.
+/// with the named clip. An edge goes only as far as every clip it moves can go, so they stay
+/// aligned; when no place suits them all, nothing changes and the trim is refused.
 fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "edit.trim_clip")?;
     let start = position_param(e, "edit.trim_clip", p, "start")?;
@@ -1076,7 +1077,13 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => Vec::new(),
     };
     let sh = shuffle(e.session());
-    let (start, end) = if partners.is_empty() { (start, end) } else { common_trim(e.session(), id, &partners, start, end, sh) };
+    let (start, end) = if partners.is_empty() {
+        (start, end)
+    } else {
+        grouped_trim_plan(e.session(), id, &partners, start, end, sh).ok_or_else(|| {
+            bad("edit.trim_clip", "the Edit group's clips can't all reach the same edge here; pass `exact: true` to trim this clip alone")
+        })?
+    };
     let mut q = p.clone();
     for (key, at) in [("start", start), ("end", end)] {
         if let (Some(at), Some(o)) = (at, q.as_object_mut()) {
@@ -1084,6 +1091,7 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     let mut out = trim_clip(e, &q)?;
+    // The same steps the plan checked, in the same order, so the edges land as it found.
     let grouped: Vec<ClipId> = partners
         .into_iter()
         .filter(|&(x, st, en)| ops::trim_clip(e.session_mut(), x, start.filter(|_| st), end.filter(|_| en), sh).is_some())
@@ -1097,40 +1105,57 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
 /// clip's (for the edges the trim moves).
 type Aligned = (ClipId, bool, bool);
 
-/// The `start` and `end` that the clip `id` and the `partners` aligned on that edge can all reach:
-/// of the places each one's own limits (neighbours, file) let its edge go, the one furthest from
-/// the requested place. A partner that also gets the start has its end limit worked out after that
-/// start trim. Partners that can't be trimmed (edit-locked) don't count.
-fn common_trim(
+/// The `start` and `end` at which a grouped trim of clip `id` leaves every clip it moves aligned
+/// with it, found by running the trims on a copy of the session (Shuffle ripples included):
+/// where a clip's limits (neighbours, file, or a ripple from another member's trim) stop an edge
+/// short, the edge is brought back to that place for all and the run repeated. None when no
+/// place works for all of them. Partners that can't be trimmed (edit-locked) don't count.
+fn grouped_trim_plan(
     s: &Session,
     id: ClipId,
     partners: &[Aligned],
     start: Option<Samples>,
     end: Option<Samples>,
     sh: bool,
-) -> (Option<Samples>, Option<Samples>) {
-    let named = (id, true, true);
-    let clips = || std::iter::once(named).chain(partners.iter().copied());
-    let reach = |at: Samples, limits: Vec<Samples>| limits.into_iter().chain(std::iter::once(at)).max_by_key(|x| x.abs_diff(at)).unwrap_or(at);
-    // In Shuffle a start trim keeps the clip's start and changes its length, so compare where
-    // the start would be with the end held.
-    let start = start.map(|at| {
-        let limits = clips()
-            .filter(|(_, st, _)| *st)
-            .filter_map(|(x, ..)| {
-                s.find_clip(x).and_then(|(_, c)| ops::trimmed_clip(s, x, Some(at), None, sh).map(|n| c.end().saturating_sub(n.length)))
-            })
+) -> Option<(Option<Samples>, Option<Samples>)> {
+    let before = |x: ClipId| s.find_clip(x).map(|(_, c)| c.clone());
+    let old = before(id)?;
+    let (mut start, mut end) = (start, end);
+    for _ in 0..8 {
+        let mut scratch = s.clone();
+        ops::trim_clip(&mut scratch, id, start, end, sh)?;
+        let moved: Vec<Aligned> = partners
+            .iter()
+            .copied()
+            .filter(|&(x, st, en)| ops::trim_clip(&mut scratch, x, start.filter(|_| st), end.filter(|_| en), sh).is_some())
             .collect();
-        reach(at, limits)
-    });
-    let end = end.map(|at| {
-        let limits = clips()
-            .filter(|(_, _, en)| *en)
-            .filter_map(|(x, st, _)| ops::trimmed_clip(s, x, start.filter(|_| st), Some(at), sh).map(|n| n.end()))
-            .collect();
-        reach(at, limits)
-    });
-    (start, end)
+        let clips = std::iter::once((id, true, true)).chain(moved);
+        // Where each clip's start and end edges ended up. In Shuffle a start trim keeps the clip's
+        // start and takes the material off its head, so there the edge is the old start plus that.
+        let mut starts = Vec::new();
+        let mut ends = Vec::new();
+        for (x, st, en) in clips {
+            let (Some(was), Some((_, now))) = (before(x), scratch.find_clip(x)) else { return None };
+            if st {
+                starts.push(if sh { old.start.saturating_add(now.source_offset().saturating_sub(was.source_offset())) } else { now.start });
+            }
+            if en {
+                ends.push(now.end());
+            }
+        }
+        let settle = |at: Option<Samples>, got: &[Samples]| match at {
+            Some(at) if got.iter().any(|g| *g != got[0]) => Err(Some(got.iter().copied().max_by_key(|g| g.abs_diff(at)).unwrap_or(at))),
+            _ => Ok(at),
+        };
+        match (settle(start, &starts), settle(end, &ends)) {
+            (Ok(_), Ok(_)) => return Some((start, end)),
+            (a, b) => {
+                start = a.unwrap_or_else(|x| x);
+                end = b.unwrap_or_else(|x| x);
+            }
+        }
+    }
+    None
 }
 
 fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1585,6 +1610,128 @@ mod tests {
         let edge = |e: &Engine, id: ClipId| e.session().find_clip(id).map(|(_, c)| (c.start, c.end())).unwrap();
         assert_eq!([edge(&e, ids[0]), edge(&e, ids[2])], [(0, 26_000); 2]);
         assert_eq!(r["grouped"], json!([ids[2].0]));
+    }
+
+    /// Tracks in one active Edit group, each with its clips `(start, length, offset, file frames)`.
+    fn group_of(tracks: &[&[(Samples, Samples, Samples, usize)]]) -> (Engine, Vec<TrackId>, Vec<Vec<ClipId>>) {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+        let mut s = Session::default();
+        let (mut ts, mut ids) = (Vec::new(), Vec::new());
+        for clips in tracks {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            let mut on = Vec::new();
+            for &(start, len, off, frames) in clips.iter() {
+                let buf = craft_audio::AudioBuffer { sample_rate: s.sample_rate.hz(), channels: vec![vec![0.25; frames]] };
+                let src = crate::io::add_source(&mut s, "src", buf, None, soundcraft_model::FileFormat::Wav);
+                let id = s.new_clip_id();
+                ops::place_clip(&mut s, t, Clip::audio(id, "c", src, off, start, len));
+                on.push(id);
+            }
+            ts.push(t);
+            ids.push(on);
+        }
+        let mut e = Engine::new(s);
+        e.execute("track.group", &json!({"tracks": ts.iter().map(|t| t.0).collect::<Vec<_>>(), "mix": false})).unwrap();
+        (e, ts, ids)
+    }
+
+    /// In Shuffle a member's start trim pushes its later clips back, and the shared end is worked out
+    /// after that: here the carried clip can only reach 16,000, so every end stops there.
+    #[test]
+    fn a_grouped_shuffle_trim_stops_where_a_rippled_member_can_reach() {
+        let (mut e, _, ids) = group_of(&[&[(0, 24_000, 0, 60_000)], &[(0, 12_000, 0, 60_000), (12_000, 12_000, 12_000, 24_000)]]);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "start": 8_000, "end": 22_000})).unwrap();
+        let edge = |e: &Engine, id: ClipId| e.session().find_clip(id).map(|(_, c)| (c.start, c.end())).unwrap();
+        assert_eq!([edge(&e, ids[0][0]), edge(&e, ids[1][0]), edge(&e, ids[1][1])], [(0, 16_000), (0, 4_000), (4_000, 16_000)]);
+        assert_eq!(r["grouped"], json!([ids[1][0].0, ids[1][1].0]));
+    }
+
+    /// When no edge suits every clip the trim moves, the grouped trim is refused and nothing changes.
+    #[test]
+    fn a_grouped_trim_no_edge_suits_is_refused_whole() {
+        let (mut e, _, ids) = group_of(&[&[(0, 24_000, 0, 24_000)], &[(20_000, 4_000, 20_000, 24_000)]]);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        let before = e.session().tracks.clone();
+        let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "start": 20_000, "end": 22_000}));
+        assert!(r.is_err_and(|m| m.to_string().contains("exact")));
+        assert_eq!(e.session().tracks, before);
+    }
+
+    /// Over many layouts, modes and edges: a grouped trim either is refused and changes nothing, or
+    /// leaves every clip it lists in `grouped` with its moved edges where the named clip's are.
+    #[test]
+    fn grouped_trims_leave_every_listed_clip_aligned() {
+        let seed = std::cell::Cell::new(0x2723_u64);
+        let rnd = |n: u64| {
+            seed.set(seed.get().wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407));
+            (seed.get() >> 33) % n
+        };
+        let mut checked = 0;
+        for _ in 0..1_000 {
+            let mut cuts: Vec<Samples> = (0..5).map(|_| rnd(60) as Samples * 1_000).collect();
+            cuts.sort_unstable();
+            cuts.dedup();
+            // Each track's clips run between shared cut points, over one or two spans, so members
+            // share starts and ends in different ways. Files have little to spare, so the trims
+            // run into their limits.
+            let layout: Vec<Vec<(Samples, Samples, Samples, usize)>> = (0..3)
+                .map(|_| {
+                    let mut clips = Vec::new();
+                    let mut i = 0;
+                    while i + 1 < cuts.len() {
+                        let j = (i + 1 + rnd(2) as usize).min(cuts.len() - 1);
+                        if rnd(10) < 7 {
+                            let (start, len, off) = (cuts[i], cuts[j] - cuts[i], rnd(20) as Samples * 1_000);
+                            clips.push((start, len, off, (off + len) as usize + rnd(10) as usize * 1_000));
+                        }
+                        i = j;
+                    }
+                    clips
+                })
+                .collect();
+            let refs: Vec<&[(Samples, Samples, Samples, usize)]> = layout.iter().map(Vec::as_slice).collect();
+            let (mut e, _, ids) = group_of(&refs);
+            let Some(&named) = ids[0].first() else { continue };
+            let sh = rnd(2) == 0;
+            e.execute("edit.mode", &json!({"mode": if sh { "shuffle" } else { "slip" }})).unwrap();
+            let pick = || rnd(70) as Samples * 1_000;
+            let (start, end) = match rnd(3) {
+                0 => (Some(pick()), None),
+                1 => (None, Some(pick())),
+                _ => (Some(pick()), Some(pick())),
+            };
+            let was = e.session().clone();
+            let clip = |s: &Session, id: ClipId| s.find_clip(id).map(|(_, c)| c.clone()).unwrap();
+            let mut p = json!({"clip": named.0});
+            if let Some(at) = start {
+                p["start"] = json!(at);
+            }
+            if let Some(at) = end {
+                p["end"] = json!(at);
+            }
+            let Ok(r) = e.execute("edit.trim_clip", &p) else {
+                assert_eq!(e.session().tracks, was.tracks, "a refused trim changes nothing");
+                continue;
+            };
+            let (n0, n1) = (clip(&was, named), clip(e.session(), named));
+            for g in r["grouped"].as_array().unwrap().iter().map(|v| ClipId(v.as_u64().unwrap())) {
+                let (g0, g1) = (clip(&was, g), clip(e.session(), g));
+                if start.is_some() && g0.start == n0.start {
+                    if sh {
+                        let shift = |a: &Clip, b: &Clip| b.source_offset() - a.source_offset();
+                        assert_eq!(shift(&g0, &g1), shift(&n0, &n1), "start material {p}");
+                    } else {
+                        assert_eq!(g1.start, n1.start, "start {p}");
+                    }
+                }
+                if end.is_some() && g0.end() == n0.end() {
+                    assert_eq!(g1.end(), n1.end(), "end {p}");
+                }
+                checked += 1;
+            }
+        }
+        assert!(checked > 50, "too few grouped clips checked: {checked}");
     }
 
     /// A trim of both edges moves each member's edge that is aligned with the named clip's, even
