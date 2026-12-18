@@ -8,6 +8,9 @@ pub(super) struct Batch {
     rack: bool,
     pending: VecDeque<Value>,
     job: Option<std::sync::mpsc::Receiver<Result<soundcraft_engine::cmd::waveform::batch::Ready, String>>>,
+    pub(super) invalidation_sent: bool,
+    active: u64,
+    stopping: bool,
     rows: Vec<String>,
     revision: u64,
 }
@@ -20,6 +23,9 @@ impl Default for Batch {
             rack: false,
             pending: VecDeque::new(),
             job: None,
+            invalidation_sent: false,
+            active: 0,
+            stopping: false,
             rows: Vec::new(),
             revision: 0,
         }
@@ -63,6 +69,7 @@ impl Editor {
                     )
                     .clicked()
                 {
+                    batch.stopping = false;
                     batch.rows.clear();
                     batch.revision = app.engine.revision;
                     for &id in &batch.ids {
@@ -93,15 +100,24 @@ impl Editor {
             ui.label(crate::localized_format!("Remaining: {}", batch.pending.len() + usize::from(batch.job.is_some())));
             cancel |= ui.button(text("Cancel batch")).clicked();
         });
-        if cancel {
-            batch.pending.clear();
-            batch.job = None;
-            batch.rows.push(announce_stop(app));
+        if cancel || batch.stopping {
+            if !batch.stopping {
+                batch.stopping = true;
+                batch.pending.clear();
+                batch.rows.push(announce_stop(app));
+            }
+            if let Some(rx) = batch.job.take()
+                && matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+            {
+                batch.job = Some(rx);
+                ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            }
             return;
         }
         if batch.job.is_none()
             && let Some(p) = batch.pending.pop_front()
         {
+            batch.active = p["clips"][0].as_u64().unwrap_or_default();
             let (tx, rx) = std::sync::mpsc::channel();
             let source = app.engine.session_arc();
             let work = move || {
@@ -109,7 +125,7 @@ impl Editor {
             };
             #[cfg(not(target_arch = "wasm32"))]
             if let Err(e) = std::thread::Builder::new().spawn(work) {
-                batch.rows.push(e.to_string());
+                batch.finish(app, format!("#{}  {e}", batch.active));
                 ctx.request_repaint();
                 return;
             }
@@ -156,15 +172,22 @@ impl Editor {
                         )
                     }
                 }
-                Err(e) => e,
+                Err(e) => format!("#{}  {e}", batch.active),
             };
-            batch.rows.push(row);
+            batch.finish(app, row);
             ctx.request_repaint();
         }
     }
 }
 
 impl Batch {
+    fn finish(&mut self, app: &mut SoundApp, row: String) {
+        let msg = if self.pending.is_empty() { format!("{} · {row}", text("Batch complete")) } else { row.clone() };
+        app.ui.status.clone_from(&msg);
+        app.ui.announcement = msg;
+        app.ui.announcements += 1;
+        self.rows.push(row);
+    }
     pub(super) fn summary(&self) -> Option<String> {
         let remaining = self.pending.len() + usize::from(self.job.is_some());
         (remaining > 0)
@@ -173,13 +196,14 @@ impl Batch {
     pub(super) fn invalidated(&mut self, ctx: &egui::Context, app: &mut SoundApp) -> bool {
         if self.job.take().is_some() || !self.pending.is_empty() {
             self.pending.clear();
+            self.stopping = true;
             self.rows.push(announce_stop(app));
         }
         if self.rows.is_empty() {
             return false;
         }
         let mut open = true;
-        egui::Window::new(text("Batch stopped")).open(&mut open).show(ctx, |ui| {
+        egui::Window::new(text(if self.stopping { "Batch stopped" } else { "Batch complete" })).open(&mut open).show(ctx, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for row in &self.rows {
                     ui.label(row);

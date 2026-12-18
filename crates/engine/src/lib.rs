@@ -272,6 +272,7 @@ pub struct Engine {
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
+    defer_wave_limit: bool,
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
@@ -403,6 +404,7 @@ impl Engine {
             revision: 1,
             dirty: false,
             dirty_at: Cell::new((0, false)),
+            defer_wave_limit: false,
             merge_key: None,
             merge_hold: None,
             messages: Vec::new(),
@@ -726,7 +728,9 @@ impl Engine {
             return;
         }
         self.undo.push(HistoryEntry { label: label.to_string(), doc: before });
-        self.limit_wave_history();
+        if !self.defer_wave_limit {
+            self.limit_wave_history();
+        }
         self.redo.clear();
         if self.undo.len() > self.history_limit {
             let excess = self.undo.len() - self.history_limit;
@@ -840,12 +844,18 @@ impl Engine {
         if continuing && before_len > 0 {
             self.history_limit = limit.max(before_len.saturating_add(1));
         }
+        let deferred = self.defer_wave_limit;
+        self.defer_wave_limit = continuing && before_len > 0;
         let r = self.execute(id, params);
+        self.defer_wave_limit = deferred;
         self.history_limit = limit;
         let r = r?;
         if continuing && self.undo.len() == before_len + 1 && before_len > 0 {
             // Drop the step just pushed; the earlier one still holds the pre-gesture document.
             self.undo.pop();
+        }
+        if continuing && !deferred {
+            self.limit_wave_history();
         }
         self.merge_key = Some(key);
         Ok(r)

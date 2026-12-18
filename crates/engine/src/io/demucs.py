@@ -29,9 +29,6 @@ def watch_parent():
 def main():
     channels, frames = map(int, sys.argv[1:])
     path = Path(sys.prefix) / "hdemucs.pt"
-    with path.open("rb") as f:
-        if hashlib.file_digest(f, "sha256").hexdigest() != MODEL_SHA256:
-            sys.exit(3)
     raw = bytearray(sys.stdin.buffer.read(4 * frames * channels))
     if len(raw) != 4 * frames * channels:
         sys.exit(2)
@@ -43,7 +40,14 @@ def main():
     torch.set_num_threads(min(4, os.cpu_count() or 1))
     names = ["drums", "bass", "other", "vocals"]
     model = hdemucs_high(sources=names)
-    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+    import io
+    import hashlib as digest
+    with path.open("rb") as source:
+        weights = source.read(334697255 + 1)
+    if digest.sha256(weights).hexdigest() != MODEL_SHA256:
+        raise ValueError("Check model checksum")
+    model.load_state_dict(torch.load(io.BytesIO(weights), map_location="cpu", weights_only=True))
+    del weights
     model.eval()
     audio = torch.frombuffer(raw, dtype=torch.float32).reshape(channels, frames)
     if channels == 1:

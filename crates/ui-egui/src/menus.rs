@@ -867,10 +867,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.video" => toggle(&mut app.ui.show_video),
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
         "window.close" | "window.hide_floating" => {
-            if app.wave_editor.is_some() {
-                if soundcraft_engine::file_access::current().is_some() {
-                    return Some(Err("Close the waveform editor locally".to_owned()));
-                }
+            let preserve = app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some();
+            if app.wave_editor.is_some() && !preserve {
                 let _ = crate::wave_editor::open(app, &serde_json::json!({"value":false}));
             }
             app.ui.show_transport = false;
@@ -885,6 +883,9 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.close_all_plugin_windows();
             app.ui.output_window = None;
             app.ui.audiosuite = None;
+            if preserve {
+                return Some(Err("Close the waveform editor locally".to_owned()));
+            }
             json!({})
         }
         "view.mix_section" => {
