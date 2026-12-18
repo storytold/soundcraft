@@ -941,14 +941,24 @@ fn send(e: &mut Engine, p: &Value) -> Result<Value> {
     let tr = s.track_mut(t).ok_or_else(|| bad("mix.send", "no track"))?;
     let slot = explicit.or_else(|| tr.mixer.sends.iter().position(Option::is_none)).ok_or_else(|| bad("mix.send", "all send slots are in use"))?;
     // Re-targeting an existing send keeps its level, pan, mute and pre/post setting.
+    let old_level = tr.mixer.sends.get(slot).and_then(Option::as_ref).map(|old| old.level_db);
     let mut sl = match tr.mixer.sends.get(slot).cloned().flatten() {
         Some(old) => SendSlot { target: soundcraft_model::Route::Bus(bid), ..old },
         None => SendSlot::new(soundcraft_model::Route::Bus(bid)),
     };
     sl.level_db = f32_or(p, "level_db", sl.level_db).clamp(-144.0, 12.0);
     sl.pre_fader = bool_or(p, "pre_fader", sl.pre_fader);
+    let level = sl.level_db;
     if let Some(x) = tr.mixer.sends.get_mut(slot) {
         *x = Some(sl);
+    }
+    // A level set on an existing send moves linked sends in the same slot by the same amount, as `mix.send_level` does.
+    if let Some(dl) = old_level.map(|old| level - old).filter(|dl| *dl != 0.0) {
+        set_siblings(s, t, &slot_attribute("send", slot, "level"), |tr| {
+            if let Some(Some(x)) = tr.mixer.sends.get_mut(slot) {
+                x.level_db = (x.level_db + dl).clamp(-144.0, 12.0)
+            }
+        });
     }
     Ok(json!({"slot": slot, "bus": bid}))
 }

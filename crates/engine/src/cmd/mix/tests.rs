@@ -582,6 +582,17 @@ fn linked_pair(attributes: &[&str]) -> Engine {
     e
 }
 
+/// `mix.send` with `level_db` on an existing send moves linked sends in the same slot by the same amount.
+#[test]
+fn mix_send_level_on_an_existing_send_moves_linked_sends() {
+    let mut e = linked_pair(&["send_a_level"]);
+    e.execute("mix.send", &json!({"track": "A", "slot": 0, "bus": "Verb", "level_db": -4.0})).unwrap();
+    let level = |e: &Engine, n: &str, slot: usize| e.session().track_by_name(n).unwrap().mixer.sends[slot].as_ref().unwrap().level_db;
+    assert_eq!(level(&e, "A", 0), -4.0);
+    assert_eq!(level(&e, "B", 0), -4.0, "B moved by the same 6 dB");
+    assert_eq!(level(&e, "B", 1), -10.0, "another slot is not linked");
+}
+
 /// Grouped tracks in one `mix.insert_bypass` call with no `value`: each plugin flips once. A
 /// partner reached through the group must not flip the other back.
 #[test]

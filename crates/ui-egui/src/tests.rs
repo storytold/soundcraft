@@ -1962,6 +1962,22 @@ fn a_small_edit_with_nothing_pending_is_real() {
     assert_eq!(linked_gain(&app, snare), -6.000_01);
 }
 
+/// One link to more parameters than the echo store holds forgets only the oldest, not every pending echo.
+#[test]
+fn a_full_echo_store_drops_only_the_oldest() {
+    let start = web_time::Instant::now();
+    let mut echoes = crate::app::LinkEchoes::default();
+    let key = |i: usize| (TrackId(1), i, "gain".to_string());
+    let count = 400;
+    for i in 0..count {
+        echoes.record(key(i), 1.0, start + std::time::Duration::from_micros(i as u64));
+    }
+    assert!(!echoes.is_echo(&key(0), 1.0), "the oldest parameter's echo went");
+    assert!(echoes.is_echo(&key(count - 1), 1.0), "the newest stays pending");
+    let pending = (0..count).filter(|i| echoes.is_echo(&key(*i), 1.0)).count();
+    assert!(pending > count / 2, "most echoes stay pending: {pending}");
+}
+
 /// A pending echo expires: long after the link, the same value from Snare's editor is an edit.
 #[test]
 fn a_pending_echo_expires() {

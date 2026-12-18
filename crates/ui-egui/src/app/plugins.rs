@@ -189,7 +189,7 @@ type EchoKey = (TrackId, usize, String);
 const ECHO_TTL: std::time::Duration = std::time::Duration::from_millis(1500);
 /// Linked values kept per parameter, oldest dropped first.
 const ECHOES_PER_KEY: usize = 8;
-/// Parameters with pending echoes; past this, the oldest bookkeeping is dropped wholesale.
+/// Parameters with pending echoes; past this, expired echoes go first, then the parameter whose newest echo is oldest.
 const ECHO_KEYS: usize = 256;
 
 /// Values linked plugin-control edits just gave other group members, oldest first, per (track,
@@ -202,9 +202,16 @@ const ECHO_KEYS: usize = 256;
 pub(crate) struct LinkEchoes(std::collections::HashMap<EchoKey, std::collections::VecDeque<(f32, web_time::Instant)>>);
 
 impl LinkEchoes {
-    fn record(&mut self, key: EchoKey, value: f32, now: web_time::Instant) {
+    pub(crate) fn record(&mut self, key: EchoKey, value: f32, now: web_time::Instant) {
         if self.0.len() >= ECHO_KEYS && !self.0.contains_key(&key) {
-            self.0.clear();
+            // Expired echoes go first; if the map is still full, the parameter whose newest echo is oldest.
+            self.0.retain(|_, q| q.back().is_some_and(|(_, at)| now.saturating_duration_since(*at) < ECHO_TTL));
+            if self.0.len() >= ECHO_KEYS {
+                let oldest = self.0.iter().filter_map(|(k, q)| q.back().map(|(_, at)| (*at, k.clone()))).min_by_key(|(at, _)| *at).map(|(_, k)| k);
+                if let Some(oldest) = oldest {
+                    self.0.remove(&oldest);
+                }
+            }
         }
         let q = self.0.entry(key).or_default();
         if q.len() >= ECHOES_PER_KEY {
@@ -225,7 +232,7 @@ impl LinkEchoes {
     /// Whether `value` is the echo of a pending link to `key`. Matching drops nothing: a plugin
     /// may report a value again, and may report an older link's value after a newer one's, so
     /// each pending value stays until it expires or the session moves off the last one linked.
-    fn is_echo(&self, key: &EchoKey, value: f32) -> bool {
+    pub(crate) fn is_echo(&self, key: &EchoKey, value: f32) -> bool {
         self.0.get(key).is_some_and(|q| q.iter().any(|(v, _)| same_value(*v, value)))
     }
 }

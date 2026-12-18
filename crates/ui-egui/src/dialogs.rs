@@ -998,7 +998,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     });
                     let any = members.iter().any(|m| m.2);
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
-                    if buttons_enabled(ui, "OK", enter, any) {
+                    if buttons_enabled(ui, "OK", enter && !preset_name_focused(ctx), any) {
                         action = Some(group_action(*id, name, *edit, *mix, members, attributes, attributes_were));
                     }
                 }
@@ -1227,6 +1227,17 @@ fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
     }
 }
 
+/// Where the group dialog keeps the id of its Preset name field.
+fn attribute_preset_field_key() -> egui::Id {
+    egui::Id::unique("group_attribute_preset_field")
+}
+
+/// Whether the group dialog's Preset name field has the keyboard: Enter there saves the preset, not the group.
+fn preset_name_focused(ctx: &egui::Context) -> bool {
+    let field: Option<egui::Id> = ctx.memory(|m| m.data.get_temp(attribute_preset_field_key()));
+    field.is_some() && ctx.memory(|m| m.focused()) == field
+}
+
 /// Where the group dialog keeps what its last preset save did, while it stays open.
 fn attribute_preset_outcome_key() -> egui::Id {
     egui::Id::unique("group_attribute_preset_outcome")
@@ -1272,7 +1283,7 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
         ui.ctx().memory_mut(|m| m.data.remove::<Vec<String>>(list_key));
     }
     if let Some(n) = chosen {
-        match app.run("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json"))})) {
+        match app.run("track.group_attributes_load_preset", json!({"path": dir.join(format!("{n}.json")).to_string_lossy()})) {
             Ok(v) => {
                 let loaded: Vec<&str> = v["attributes"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
                 for (flag, on) in flags.iter_mut().zip(attribute_flags(&loaded)) {
@@ -1285,50 +1296,62 @@ fn group_attribute_presets(app: &mut SoundApp, ui: &mut egui::Ui, flags: &mut [b
                 });
             }
             Err(err) => {
-                app.ui.status = err;
+                app.ui.status = crate::localization::error_text(&err);
                 let said = crate::localization::text("Could not load the preset").to_owned();
                 ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
             }
         }
     }
     let mut name: String = ui.ctx().memory(|m| m.data.get_temp(name_key)).unwrap_or_else(|| crate::localization::text("Group attributes").to_owned());
+    let mut save = false;
     ui.horizontal(|ui| {
-        crate::widgets::named_text_field(
+        let field = crate::widgets::named_text_field(
             ui.add(egui::TextEdit::singleline(&mut name).desired_width(160.0)),
             crate::localization::text("Preset name"),
         );
+        // Enter in the name field saves the preset; the dialog's OK doesn't take it (see `preset_name_focused`).
+        ui.ctx().memory_mut(|m| m.data.insert_temp(attribute_preset_field_key(), field.id));
+        if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+            save = true;
+            field.request_focus();
+        }
         if ui.button(crate::localization::text("Save preset")).clicked() {
-            let clean = soundcraft_engine::io::sanitize_name(&name);
-            // The name the engine stores: a blank one falls back to the file name.
-            let stored_name = if name.trim().is_empty() { clean.as_str() } else { name.trim() };
-            let path = dir.join(format!("{clean}.json"));
-            let on: Vec<&str> = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().zip(flags.iter()).filter(|(_, on)| **on).map(|(a, _)| a.id).collect();
-            // Another name can make the same file name ("Vox/Lead", "Vox_Lead"): keep that preset.
-            let taken = path.exists()
-                && app
-                    .run("track.group_attributes_load_preset", json!({"path": path}))
-                    .map_or(true, |held| held["name"].as_str() != Some(stored_name));
-            let saved = if taken {
-                Err(crate::localization::text("Another preset already uses this file name").to_owned())
-            } else {
-                attribute_preset_target(&dir, &path)
-                    .and_then(|()| {
-                        app.run("track.group_attributes_save_preset", json!({"path": path, "name": stored_name, "attributes": on})).map(|_| ())
-                    })
-                    .map_err(|_| crate::localization::text("Could not save the preset").to_owned())
-            };
-            app.ui.status = match saved {
-                Ok(()) => {
-                    let now = flags.to_vec();
-                    ui.ctx().memory_mut(|m| m.data.insert_temp(shown_key, (clean.clone(), now)));
-                    crate::localized_format!("Saved preset {clean}", clean = clean)
-                }
-                Err(why) => why,
-            };
-            let said = app.ui.status.clone();
-            ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
+            save = true;
         }
     });
+    if save {
+        let clean = soundcraft_engine::io::sanitize_name(&name);
+        // The name the engine stores: a blank one falls back to the file name.
+        let stored_name = if name.trim().is_empty() { clean.as_str() } else { name.trim() };
+        let path = dir.join(format!("{clean}.json"));
+        let on: Vec<&str> = soundcraft_engine::cmd::GROUP_ATTRIBUTES.iter().zip(flags.iter()).filter(|(_, on)| **on).map(|(a, _)| a.id).collect();
+        // Another name can make the same file name ("Vox/Lead", "Vox_Lead"): keep that preset. A file that can't
+        // be read says nothing about its name; the save then refuses it with the engine's reason.
+        let taken = path.exists()
+            && app
+                .run("track.group_attributes_load_preset", json!({"path": path.to_string_lossy()}))
+                .is_ok_and(|held| held["name"].as_str() != Some(stored_name));
+        let saved = if taken {
+            Err(crate::localization::text("Another preset already uses this file name").to_owned())
+        } else {
+            attribute_preset_target(&dir, &path)
+                .and_then(|()| {
+                    app.run("track.group_attributes_save_preset", json!({"path": path.to_string_lossy(), "name": stored_name, "attributes": on}))
+                        .map(|_| ())
+                })
+                .map_err(|why| format!("{}: {}", crate::localization::text("Could not save the preset"), crate::localization::error_text(&why)))
+        };
+        app.ui.status = match saved {
+            Ok(()) => {
+                let now = flags.to_vec();
+                ui.ctx().memory_mut(|m| m.data.insert_temp(shown_key, (clean.clone(), now)));
+                crate::localized_format!("Saved preset {clean}", clean = clean)
+            }
+            Err(why) => why,
+        };
+        let said = app.ui.status.clone();
+        ui.ctx().memory_mut(|m| m.data.insert_temp(outcome_key, said));
+    }
     ui.ctx().memory_mut(|m| m.data.insert_temp(name_key, name));
     // What the last save did, in the dialog as a live region, so a screen reader announces a
     // refusal the status bar alone would only paint.

@@ -288,6 +288,31 @@ fn group_dialog_saves_and_loads_attribute_presets() {
     assert!(untitled && !clash, "saved: {untitled}, refused: {clash}");
 }
 
+/// Enter in the Preset name field saves the preset; it doesn't press the group dialog's OK.
+#[test]
+fn enter_in_the_preset_name_saves_the_preset_not_the_group() {
+    let dir = std::env::temp_dir().join(format!("soundcraft-group-preset-enter-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.preset_dir = Some(dir.clone());
+    let first = app.engine.session().tracks[0].id.0;
+    app.run("edit.select", json!({"tracks": [first], "exact": true})).unwrap();
+    let groups = app.engine.session().groups.len();
+    menus::invoke_menu(&mut app, "track.group", "Track > Group...");
+    let mut h = harness(app);
+    h.run_steps(3);
+    h.get_by_role_and_label(Role::TextInput, "Preset name").focus();
+    h.run_steps(2);
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    let saved = std::fs::read_dir(dir.join("Group Attributes")).map(|rd| rd.flatten().count()).unwrap_or(0);
+    let made = h.state().engine.session().groups.len();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(saved, 1, "Enter saved the preset");
+    assert_eq!(made, groups, "Enter did not make the group");
+    h.get_by_role_and_label(Role::Button, "Save preset");
+}
+
 /// In a short window the group dialog keeps OK in view, and its attributes and preset controls
 /// scroll into view instead of falling off the bottom.
 #[test]

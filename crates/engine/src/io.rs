@@ -1199,8 +1199,10 @@ pub fn write_file_replacing(path: &str, bytes: &[u8]) -> Result<()> {
         let written = kept.and_then(|()| std::io::Write::write_all(&mut f, bytes)).and_then(|()| f.sync_all());
         drop(f);
         swap_in(&tmp, &file, written, replaced.is_some())?;
-        // The file a copy beside it guarded has just been replaced by another.
-        return discard_saving_copy(&file);
+        // The file a copy beside it guarded has just been replaced by another. The new file is in place, so a
+        // copy that can't be removed doesn't make this save a failure; a later save or load settles it.
+        let _ = discard_saving_copy(&file);
+        return Ok(());
     }
     Err(EngineError::Io(format!("{}: no free name to write the new file through", file.display())))
 }
@@ -1509,14 +1511,19 @@ pub(crate) fn recover_interrupted_save(_path: impl AsRef<Path>) -> Result<()> {
 fn discard_saving_copy(file: &Path) -> Result<()> {
     let backup = saving_backup(file);
     match std::fs::symlink_metadata(&backup) {
-        Ok(m) if m.is_dir() => Ok(()),
-        Ok(_) => {
+        Ok(m) if m.is_file() && std::os::unix::fs::MetadataExt::nlink(&m) <= 1 => {
+            // Only a copy this save made is removed: a file of the user's that has this name is left alone.
+            let is_copy =
+                crate::file_access::check_read(&backup).is_ok() && std::fs::read(&backup).is_ok_and(|record| decode_saving_copy(&record).is_some());
+            if !is_copy {
+                return Ok(());
+            }
             crate::file_access::check_write(&backup).map_err(EngineError::Io)?;
             std::fs::remove_file(&backup).map_err(|err| EngineError::Io(format!("{}: {err}", backup.display())))?;
             sync_dir(file.parent().unwrap_or(Path::new("")));
             Ok(())
         }
-        Err(_) => Ok(()),
+        _ => Ok(()),
     }
 }
 
@@ -2343,6 +2350,21 @@ mod export_replacement_tests {
         assert_eq!(std::fs::read(&file).unwrap(), b"new");
         assert_eq!((after.ino(), after.mode() & 0o777), (inode, 0o640), "it is still the same file, with its permissions");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "the backup was removed");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A user's file named like the copy an interrupted save keeps is not that copy: saving a preset,
+    /// new or replaced, leaves it alone.
+    #[test]
+    fn saving_keeps_a_users_file_named_like_the_saving_copy() {
+        let dir = scratch("users-copy-name");
+        let file = dir.join("vox.json");
+        let theirs = dir.join("vox.json.old-while-saving");
+        std::fs::write(&theirs, b"my own notes").unwrap();
+        write_file_replacing(file.to_str().unwrap(), b"first").unwrap();
+        write_file_replacing(file.to_str().unwrap(), b"second").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        assert_eq!(std::fs::read(&theirs).unwrap(), b"my own notes", "the user's file was kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
