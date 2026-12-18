@@ -44,7 +44,7 @@ pub fn render(s: &Session, pos: Samples, frames: usize, main: &mut [Vec<f32>]) {
 
 fn click_interval(s: &Session, tick: i64, configured: Option<f64>) -> i64 {
     if let Some(denominator) = configured {
-        let base = (960.0 * 4.0 / denominator).round() as i64;
+        let base = (soundcraft_time::TICKS_PER_QUARTER as f64 * 4.0 / denominator).round() as i64;
         if s.edit.flag("click.dotted") { base.saturating_mul(3) / 2 } else { base }
     } else {
         s.tempo.meter_at_tick(tick).ticks_per_beat()
