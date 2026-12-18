@@ -83,7 +83,7 @@ impl Job {
 
 enum Done {
     Info(MovieKey, Result<MovieInfo, String>),
-    Frame(MovieKey, f64, Result<Arc<Frame>, String>),
+    Frame(MovieKey, f64, ReadScope, Result<Arc<Frame>, String>),
     Thumb(ThumbKey, ReadScope, Result<Arc<Frame>, String>),
     AccessDenied(AccessDenial),
 }
@@ -132,7 +132,7 @@ impl Worker {
                     Some(m) => m.frame_at(secs).map_err(|e| e.to_string()),
                     None => Err("movie offline".to_string()),
                 };
-                out.push(Done::Frame(key, secs, r));
+                out.push(Done::Frame(key, secs, scope, r));
             }
             Job::Thumb { key, path, secs, h, tk, .. } => {
                 let r = match self.open(key, &path, &mut out) {
@@ -385,7 +385,7 @@ impl VideoPool {
                 Done::Info(k, info) => {
                     self.infos.insert(k, info);
                 }
-                Done::Frame(k, _secs, r) => self.complete_frame(ctx, k, r),
+                Done::Frame(k, _secs, scope, r) => self.complete_frame(ctx, k, &scope, r),
                 Done::Thumb(tk, scope, r) => {
                     if !matches!(self.thumbs.get(&tk), Some(Slot::Pending { scope: pending_scope, .. }) if pending_scope == &scope) {
                         continue;
@@ -411,8 +411,8 @@ impl VideoPool {
         self.thumbs.retain(|k, s| !matches!(s, Slot::Pending { since, .. } if now - *since > 2.0 && !queued.contains(k)));
     }
 
-    fn complete_frame(&mut self, ctx: &egui::Context, movie: MovieKey, result: Result<Arc<Frame>, String>) {
-        if self.current_denial.as_ref().is_some_and(|denial| denial.0 == movie) {
+    fn complete_frame(&mut self, ctx: &egui::Context, movie: MovieKey, scope: &ReadScope, result: Result<Arc<Frame>, String>) {
+        if self.current_denial.as_ref().is_some_and(|denial| denial.0 == movie && denial.1 == *scope) {
             self.current_denial = None;
         }
         let frame = match result {
@@ -467,16 +467,16 @@ impl VideoPool {
     }
 
     pub fn current_error(&self, key: MovieKey) -> Option<&str> {
+        self.access_denial_error(key).or_else(|| self.current_err.as_ref().filter(|c| c.0 == key).map(|c| c.1.as_str()))
+    }
+
+    fn access_denial_error(&self, key: MovieKey) -> Option<&str> {
         let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
-        self.current_denial
-            .as_ref()
-            .filter(|(movie, denied_scope, _)| *movie == key && *denied_scope == scope)
-            .map(|(_, _, error)| error.as_str())
-            .or_else(|| self.current_err.as_ref().filter(|c| c.0 == key).map(|c| c.1.as_str()))
+        self.current_denial.as_ref().filter(|(movie, denied_scope, _)| *movie == key && *denied_scope == scope).map(|(_, _, error)| error.as_str())
     }
 
     fn status_error(&self, key: MovieKey) -> Option<&str> {
-        self.infos.get(&key).and_then(|info| info.as_ref().err().map(String::as_str)).or_else(|| self.current_error(key))
+        self.infos.get(&key).and_then(|info| info.as_ref().err().map(String::as_str)).or_else(|| self.access_denial_error(key))
     }
 
     fn record_access_denial(&mut self, denial: AccessDenial) {
@@ -694,10 +694,11 @@ mod tests {
         result: Result<Arc<Frame>, String>,
     ) -> Result<(egui::TextureId, Vec<egui::epaint::ImageDelta>), &'static str> {
         let mut result = Some(result);
+        let scope = read_scope(soundcraft_engine::file_access::current().as_ref());
         let mut delta = ctx
             .run_ui(egui::RawInput::default(), |ui| {
                 if let Some(result) = result.take() {
-                    video.complete_frame(ui.ctx(), movie, result);
+                    video.complete_frame(ui.ctx(), movie, &scope, result);
                 }
             })
             .textures_delta;
@@ -829,6 +830,19 @@ mod tests {
         assert!(video.current_err.is_none(), "access denial is not a decode failure");
         assert!(video.frame_request_is_cached(key, 0, &denied_scope));
         assert!(!video.frame_request_is_cached(key, 0, &allowed_scope), "a later local request may retry the same frame");
+        video.current_err = Some((key, "ordinary frame decode failure".into()));
+        assert!(video.status_error(key).is_none(), "playhead decode failures do not mark the timeline source offline");
+        assert_eq!(video.current_error(key), Some("ordinary frame decode failure"));
+        video.current_err = None;
+
+        let ctx = egui::Context::default();
+        video.complete_frame(&ctx, key, &allowed_scope, Ok(picture(0, Color32::WHITE)));
+        assert!(
+            video.current_denial.as_ref().is_some_and(|denial| denial.1 == denied_scope),
+            "an older completion from another scope must not clear the denial"
+        );
+        video.complete_frame(&ctx, key, &denied_scope, Ok(picture(1, Color32::WHITE)));
+        assert!(video.current_denial.is_none(), "a successful completion in the denied scope clears its denial");
 
         video.thumbs.insert(thumb, Slot::Pending { since: 0.0, scope: denied_scope.clone() });
         video.record_access_denial(AccessDenial::Thumb { key: thumb, scope: denied_scope.clone(), error: "read authority is absent".into() });
@@ -839,7 +853,6 @@ mod tests {
         assert!(!video.thumb_slot_blocks_request(thumb, &allowed_scope));
         assert!(video.thumb_denials.get(&thumb).is_none());
 
-        let ctx = egui::Context::default();
         let texture = ctx.load_texture("valid-thumb", egui::ColorImage::new([1, 1], vec![Color32::WHITE]), egui::TextureOptions::LINEAR);
         video.thumbs.insert(successful_thumb, Slot::Ready { texture, scope: allowed_scope.clone() });
         video.record_access_denial(AccessDenial::Thumb {
