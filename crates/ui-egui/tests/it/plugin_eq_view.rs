@@ -88,21 +88,28 @@ fn dragging_a_band_moves_its_frequency_and_gain_and_nothing_else() {
 /// Escape while a node drag is held restores both parameters and removes only that gesture's undo step.
 #[test]
 fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
-    let (mut h, track) = harness();
-    let before = params(&h, track);
-    let steps = h.state().engine.undo_history().len();
-    let from = node(&h, "3 LMF").center();
-    move_to(&mut h, from);
-    pointer(&mut h, from, true);
-    for i in 1..=5 {
-        move_to(&mut h, from + vec2(60.0, -50.0) * (i as f32 / 8.0));
+    for return_to_start in [false, true] {
+        let (mut h, track) = harness();
+        let before = params(&h, track);
+        let steps = h.state().engine.undo_history().len();
+        let from = node(&h, "3 LMF").center();
+        move_to(&mut h, from);
+        pointer(&mut h, from, true);
+        for i in 1..=5 {
+            move_to(&mut h, from + vec2(60.0, -50.0) * (i as f32 / 8.0));
+        }
+        if return_to_start {
+            move_to(&mut h, from);
+            assert!(changed(&before, &params(&h, track)).is_empty(), "the node returned to its starting values");
+        } else {
+            assert_eq!(changed(&before, &params(&h, track)), vec!["low_mid_freq", "low_mid_gain"]);
+        }
+        assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+        h.key_press(egui::Key::Escape);
+        h.run_steps(1);
+        assert!(changed(&before, &params(&h, track)).is_empty());
+        assert_eq!(h.state().engine.undo_history().len(), steps, "cancelling the drag must restore history");
     }
-    assert_eq!(changed(&before, &params(&h, track)), vec!["low_mid_freq", "low_mid_gain"]);
-    assert_eq!(h.state().engine.undo_history().len(), steps + 1);
-    h.key_press(egui::Key::Escape);
-    h.run_steps(1);
-    assert!(changed(&before, &params(&h, track)).is_empty());
-    assert_eq!(h.state().engine.undo_history().len(), steps, "cancelling the drag must restore history");
 }
 #[test]
 fn a_pass_filter_node_moves_only_its_frequency() {
