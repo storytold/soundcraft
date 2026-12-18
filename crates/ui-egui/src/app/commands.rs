@@ -18,6 +18,7 @@ impl SoundApp {
             self.capture_plugin_states();
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
+        let keep_take = replacing && self.preserve_unplaced_take()?;
         let pre_fader_before = self.changed_send_pre_fader(id, &params);
         let history_result = match id {
             "edit.undo" => Some("undone"),
@@ -65,7 +66,9 @@ impl SoundApp {
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
-                if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
+                if replacing {
+                    self.release_autosave(keep_take);
+                } else if id.starts_with("session.save") && !self.engine.is_dirty() && self.take_plan.is_none() {
                     self.release_autosave(false);
                 }
                 if id == "app.quit" {

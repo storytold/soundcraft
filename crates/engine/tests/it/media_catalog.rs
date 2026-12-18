@@ -5,8 +5,10 @@ use craft_audio::{AudioBuffer, BwfInfo, BwfUmid, EncodeOptions, encode};
 use craft_media::mxf::{OpAtomPcm, PackageIds, write_opatom_pcm};
 use serde_json::{Value, json};
 use soundcraft_engine::Engine;
+use soundcraft_engine::autosave::{self, Autosaver};
+use soundcraft_engine::io::{self, Recording, Take};
 use soundcraft_engine::managed::Refresh;
-use soundcraft_model::Source;
+use soundcraft_model::{Source, TrackId};
 use soundcraft_time::Range;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -262,6 +264,247 @@ fn a_linked_file_stays_where_it_is_when_its_session_is_saved_copied_or_imported(
     assert_eq!(fs::read(path).unwrap(), bytes);
 }
 
+/// The names of what is in a Media Folder, without the file that coordinates writers there.
+fn recordings(folder: &Path) -> Vec<String> {
+    let names = fs::read_dir(folder).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap());
+    names.filter(|n| !n.ends_with(".lock")).collect()
+}
+
+/// Audio at another rate, imported into a Media Folder: an identified copy the session plays from
+/// there, finds again after it moves, and never copies.
+#[test]
+fn audio_imported_into_a_media_folder_is_a_recording_of_its_own_there() {
+    let (_tmp, dir) = scratch();
+    let (stage, archive) = (folder(&dir, "Stage"), folder(&dir, "Archive"));
+    let original = dir.join("Room tone.wav");
+    let audio = AudioBuffer { sample_rate: 24_000, channels: vec![vec![0.25; 2400], vec![-0.5; 2400]] };
+    let mut bwf = BwfInfo::default().with_umid(BwfUmid::from_material_uuid([7; 16]));
+    bwf.time_reference = 24_000;
+    let bytes = encode(&audio, &EncodeOptions::default().with_bwf(bwf)).unwrap();
+    fs::write(&original, &bytes).unwrap();
+    let session = dir.join("mix.scraft");
+
+    let mut e = engine(&dir, &[&stage, &archive]);
+    for _ in 0..2 {
+        run(&mut e, "file.import_audio", json!({"path": original, "media_folder": stage}));
+    }
+    let [first, second] = e.session().sources.as_slice() else { panic!("two sources") };
+    assert_ne!(first.media_identity, second.media_identity, "each import is a recording of its own");
+    assert_eq!((first.name.as_str(), first.frames, first.channels, first.time_reference), ("Room tone", 4800, 2, 48_000));
+    let path = location(first).unwrap().to_owned();
+    assert_eq!(path.parent(), Some(stage.as_path()));
+    assert_eq!(recordings(&stage).len(), 2);
+    let copy = craft_audio::decode(&fs::read(&path).unwrap(), None).unwrap().1;
+    assert_eq!(copy, e.session().pool.get(first.id).unwrap().buffer, "what is heard is what the file holds");
+    let expected = render(&e);
+    run(&mut e, "session.save", json!({"path": session}));
+    assert!(!dir.join("Audio Files").exists());
+    assert_eq!(fs::read(&original).unwrap(), bytes);
+
+    let moved = archive.join("renamed.wav");
+    fs::rename(&path, &moved).unwrap();
+    let mut e = engine(&dir, &[&stage, &archive]);
+    run(&mut e, "media.refresh", json!({}));
+    assert_eq!(run(&mut e, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(location(&e.session().sources[0]), Ok(moved.as_path()));
+    assert_eq!(render(&e), expected);
+}
+
+#[test]
+fn an_import_into_a_media_folder_that_fails_leaves_nothing_there() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Media");
+    let (good, bad) = (dir.join("good.wav"), dir.join("bad.wav"));
+    fs::write(&good, wave(None, 0.25)).unwrap();
+    fs::write(&bad, b"not audio").unwrap();
+    let mut e = engine(&dir, &[&media]);
+    let track = run(&mut e, "track.new", json!({"kind": "aux"}));
+    let aux = e.session().tracks.iter().find(|t| t.kind != soundcraft_model::TrackKind::Audio).unwrap_or_else(|| panic!("{track}")).id;
+    let before = e.session_arc();
+    for params in [
+        json!({"paths": [good, bad], "media_folder": media}),
+        json!({"path": good, "media_folder": media, "track": aux}),
+        json!({"path": good, "media_folder": media, "link": true}),
+        json!({"path": good, "media_folder": dir}),
+        json!({"path": good, "media_folder": true}),
+    ] {
+        assert!(e.execute("file.import_audio", &params).is_err(), "{params}");
+        assert_eq!(recordings(&media), Vec::<String>::new(), "{params}");
+        assert_eq!(*e.session_arc(), *before, "{params}");
+    }
+    // Audio the app prepared off the UI thread, and then didn't place.
+    let prepared = soundcraft_engine::io::decode_into(good.to_str().unwrap(), 48_000, &e.media_catalog, &media).unwrap();
+    e.offer_import(prepared);
+    e.drop_offered_imports();
+    assert_eq!(recordings(&media), Vec::<String>::new());
+    // A folder that isn't connected is refused, not made.
+    fs::remove_dir_all(&media).unwrap();
+    assert!(e.execute("file.import_audio", &json!({"path": good, "media_folder": media})).is_err());
+    assert!(!media.exists());
+}
+
+/// An engine that records into Media Folder `media`, and a record-enabled mono track in it.
+fn recording_into(dir: &Path, media: &Path) -> (Engine, TrackId) {
+    let mut e = engine(dir, &[]);
+    run(&mut e, "media.configure", json!({"enabled": true, "folders": [media], "record_to": media}));
+    let track = run(&mut e, "track.new", json!({"name": "Boom 1.5", "format": "mono"}))["tracks"][0].as_u64().unwrap();
+    run(&mut e, "mix.record_arm", json!({"tracks": [track], "value": true}));
+    (e, TrackId(track))
+}
+
+/// The files the recorder writes into the Media Folder for a take of `parts` files, and its plan.
+fn recorded(e: &Engine, dir: &Path, rate: u32, parts: &[&[f32]]) -> (Recording, Vec<(TrackId, PathBuf)>) {
+    let media = io::record_folder(e).unwrap().unwrap();
+    let (track, _, path) = io::plan_takes(e, dir, 1).unwrap().remove(0);
+    let first = io::take_into(&media, &path);
+    let files = (1..).zip(parts).map(|(n, audio)| {
+        let path = if n == 1 { first.clone() } else { io::take_part(&first, n) };
+        let mut bytes = io::take_header(&path, rate, 1, audio.len() as u64).unwrap();
+        bytes.extend(audio.iter().flat_map(|v| v.to_le_bytes()));
+        fs::write(&path, bytes).unwrap();
+        (track, path)
+    });
+    let files = files.collect();
+    (Recording { start: 120, pass: None, punch: None, rate, takes: vec![Take { track, path: first, channels: 1 }] }, files)
+}
+
+fn ramp(from: usize, frames: usize) -> Vec<f32> {
+    (from..from + frames).map(|n| (n % 300) as f32 / 300.0 - 0.5).collect()
+}
+
+/// A take of several files, recorded into a Media Folder: each file is a recording found again
+/// after it moves, and the session is heard as it was recorded.
+#[test]
+fn a_take_recorded_into_a_media_folder_plays_from_there() {
+    for rate in [48_000, 44_100] {
+        let (_tmp, dir) = scratch();
+        let (media, archive) = (folder(&dir, "Stage"), folder(&dir, "Archive"));
+        let (mut e, track) = recording_into(&dir, &media);
+        let (plan, files) = recorded(&e, &dir, rate, &[&ramp(0, 1000), &ramp(1000, 1000), &ramp(2000, 300)]);
+        assert_eq!(run(&mut e, "media.refresh", json!({}))["files"], json!([]), "a take isn't listed before it is whole");
+        assert_eq!(io::place_recording(&mut e, &plan, files).len(), 3);
+        let sources = e.session().sources.clone();
+        for (n, src) in sources.iter().enumerate() {
+            assert_eq!(location(src).unwrap().parent(), Some(media.as_path()));
+            assert!(src.media_identity.is_some() && sources[..n].iter().all(|s| s.media_identity != src.media_identity));
+        }
+        assert_eq!(recordings(&media).len(), 3);
+        assert!(recordings(&media).iter().all(|name| !name.starts_with('.')));
+        let clips = e.session().track(track).unwrap().clips().to_vec();
+        assert_eq!(clips.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(), ["Boom 1.5_01", "Boom 1.5_01-2", "Boom 1.5_01-3"]);
+        assert_eq!((clips[0].start, clips[1].start, clips[2].start), (120, clips[0].end(), clips[1].end()));
+        let expected = render(&e);
+        assert!(expected[0].iter().any(|v| v.abs() > 0.1));
+        let session = dir.join("mix.scraft");
+        run(&mut e, "session.save", json!({"path": session}));
+        assert!(!dir.join("Audio Files").exists());
+
+        for (n, src) in sources.iter().enumerate() {
+            fs::rename(&src.path, archive.join(format!("{n}.wav"))).unwrap();
+        }
+        let mut e = engine(&dir, &[&media, &archive]);
+        run(&mut e, "media.refresh", json!({}));
+        assert_eq!(run(&mut e, "session.open", json!({"path": session}))["missing"], json!([]), "{rate} Hz");
+        assert_eq!(location(&e.session().sources[2]), Ok(archive.join("2.wav").as_path()));
+        assert_eq!(render(&e), expected, "{rate} Hz");
+    }
+}
+
+#[test]
+fn a_take_its_media_folder_refuses_is_kept_with_the_session() {
+    let (_tmp, dir) = scratch();
+    let media = folder(&dir, "Stage");
+    let (mut e, _) = recording_into(&dir, &media);
+    let audio = ramp(0, 1000);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&audio]);
+    let mut bytes = fs::read(&files[0].1).unwrap();
+    bytes.push(0);
+    fs::write(&files[0].1, &bytes).unwrap();
+    assert_eq!(io::place_recording(&mut e, &plan, files.clone()).len(), 1);
+    assert_eq!(fs::read(&files[0].1).unwrap(), bytes);
+    let expected = render(&e);
+    let session = dir.join("mix.scraft");
+    run(&mut e, "session.save", json!({"path": session}));
+    fs::remove_dir_all(&media).unwrap();
+    assert!(io::record_folder(&e).is_err(), "nothing is recorded anywhere else while the folder is away");
+    let mut e = engine(&dir, &[]);
+    assert_eq!(run(&mut e, "session.open", json!({"path": session}))["missing"], json!([]));
+    assert_eq!(render(&e), expected);
+}
+
+/// A crash while recording into a Media Folder, or as the take was being placed.
+#[test]
+fn a_take_recorded_into_a_media_folder_is_recovered_after_a_crash() {
+    recover_media_take(false);
+}
+
+#[test]
+fn a_crash_between_publishing_take_parts_preserves_both_recordings() {
+    recover_media_take(true);
+}
+
+fn recover_media_take(publish_first: bool) {
+    let (_tmp, dir) = scratch();
+    let (media, root) = (folder(&dir, "Stage"), dir.join("Autosave"));
+    let (e, track) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000), &ramp(1000, 10)]);
+    // The last second isn't in the header yet, and its last frame isn't whole.
+    let mut bytes = fs::read(&files[1].1).unwrap();
+    bytes.extend(ramp(1010, 500).iter().flat_map(|v| v.to_le_bytes()));
+    bytes.push(1);
+    fs::write(&files[1].1, &bytes).unwrap();
+    Autosaver::new(root.clone()).write(e.session_arc(), None, Some(plan));
+    let left = autosave::leftovers(&root).remove(0);
+
+    // Only a Media Folder of this computer is written to, whatever the plan says.
+    let mut elsewhere = Engine::default();
+    let (missing, keep) = autosave::recover_with_status(&mut elsewhere, &left).unwrap();
+    assert_eq!(missing.len(), 1);
+    assert_eq!(fs::read(&files[1].1).unwrap(), bytes);
+    assert!(keep, "it can be recovered once the folder is there");
+
+    // The mount point still exists but the drive and its captures are missing.
+    let away = dir.join("unmounted");
+    fs::rename(&media, &away).unwrap();
+    fs::create_dir(&media).unwrap();
+    let mut offline = engine(&dir, &[&media]);
+    let (missing, keep) = autosave::recover_with_status(&mut offline, &left).unwrap();
+    assert_eq!(missing.len(), 1);
+    assert!(keep);
+    fs::remove_dir(&media).unwrap();
+    fs::rename(&away, &media).unwrap();
+
+    if publish_first {
+        let first = craft_media_catalog::ManagedWave::from_capture(&files[0].1).unwrap();
+        first.publish_capture(&media).unwrap();
+        assert!(!files[0].1.exists() && files[1].1.exists());
+    }
+    let mut previous = None;
+    for attempt in 0..2 {
+        let mut e = engine(&dir, &[&media]);
+        assert_eq!(autosave::recover_with_status(&mut e, &left).unwrap(), (Vec::<String>::new(), false));
+        let heard: Vec<f32> = e.session().sources.iter().flat_map(|s| e.session().pool.get(s.id).unwrap().buffer.channels[0].clone()).collect();
+        assert_eq!(heard, ramp(0, 1510));
+        let ids = |e: &Engine| e.session().sources.iter().map(|s| s.media_identity.clone().unwrap()).collect::<Vec<_>>();
+        let identities = ids(&e);
+        assert_eq!(identities.len(), 2);
+        assert_ne!(identities[0], identities[1]);
+        if let Some(before) = previous.replace(identities.clone()) {
+            assert_eq!(before, identities);
+        }
+        assert_eq!(e.session().track(track).unwrap().clips()[0].start, 120);
+        let saved = json!({"path": dir.join(format!("recovered-{attempt}.scraft"))});
+        run(&mut e, "session.save", saved.clone());
+        let mut fresh = engine(&dir, &[&media]);
+        run(&mut fresh, "session.open", saved);
+        assert_eq!(ids(&fresh), identities);
+        let reopened: Vec<f32> =
+            fresh.session().sources.iter().flat_map(|s| fresh.session().pool.get(s.id).unwrap().buffer.channels[0].clone()).collect();
+        assert_eq!(reopened, heard);
+        assert!(recordings(&media).iter().all(|name| !name.starts_with('.')));
+    }
+}
+
 #[test]
 fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missing() {
     let (_tmp, dir) = scratch();
@@ -300,7 +543,11 @@ fn media_folders_are_checked_before_they_are_used() {
     run(&mut e, "media.configure", json!({"folders":[offline]}));
     assert!(e.execute("media.configure", &json!({"enabled":true,"folders":[dir,file]})).is_err());
     assert_eq!(e.media_catalog.folders, vec![offline]);
-    for bad in [json!({"enabled": true, "folders": ["relative"]}), json!({"enabled": true, "folders": [dir], "preferred": dir.join("elsewhere")})] {
+    for bad in [
+        json!({"enabled": true, "folders": ["relative"]}),
+        json!({"enabled": true, "folders": [dir], "preferred": dir.join("elsewhere")}),
+        json!({"enabled": true, "folders": [dir], "record_to": dir.join("elsewhere")}),
+    ] {
         assert!(e.execute("media.configure", &bad).is_err(), "{bad}");
         assert!(!e.media_catalog.enabled);
     }
@@ -340,8 +587,13 @@ fn a_worker_keeps_the_callers_folder_scope() {
     let (_tmp, dir) = scratch();
     let media = folder(&dir, "Media");
     fs::write(media.join("take.wav"), wave(Some([1; 16]), 0.25)).unwrap();
-    let e = engine(&dir, &[&media]);
+    let mut e = engine(&dir, &[&media]);
+    run(&mut e, "media.configure", json!({"enabled":true,"folders":[media],"record_to":media}));
     let roots = AutomationRoots::new(&[&media], &[]).unwrap().unwrap();
+    confine(Some(&roots), || {
+        assert!(soundcraft_engine::io::record_folder(&e).is_err());
+        run(&mut e, "media.refresh", json!({}));
+    });
     let refresh = confine(Some(&roots), || Refresh::new(&e)).unwrap();
     let result = std::thread::spawn(move || refresh.run(|| false)).join().unwrap().unwrap();
     assert_eq!(result.files.len(), 1);
