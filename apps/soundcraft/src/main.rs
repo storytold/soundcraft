@@ -4,7 +4,8 @@
 //!
 //! `--control <port>` (or `SOUNDCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server
 //! (`0` picks a free port and prints it): `{"id":1,"method":"ui.inspect","params":{}}` →
-//! `{"id":1,"ok":true,"result":…}`. See `soundcraft_ui_egui::control` for the methods.
+//! `{"id":1,"ok":true,"result":…}`, after signing in with the run's token (see [`control_server`]).
+//! See `soundcraft_ui_egui::control` for the methods.
 //!
 //! `log` records go to standard error and `<settings dir>/logs/soundcraft.log` (`RUST_LOG` sets the
 //! levels); see [`logging`].
@@ -100,7 +101,7 @@ impl eframe::App for App {
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.0.raw_input_hook(ctx, raw);
-        self.0.before_input(ctx);
+        self.0.before_input(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
@@ -159,7 +160,7 @@ fn services() -> Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
             let d = rfd::FileDialog::new();
             let d = match purpose {
-                "session.open" => d.add_filter("SoundCraft Session", &["scraft"]),
+                "session.open" | "session.new" => d.add_filter("SoundCraft Session", &["scraft"]),
                 "file.import_aaf" => d.add_filter("AAF session data", &["aaf"]),
                 "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
                 _ => d.add_filter("Audio", craft_audio::DECODE_EXTENSIONS),
@@ -383,6 +384,11 @@ fn main() -> eframe::Result {
     }
 
     let mut engine = if demo { soundcraft_engine::demo::demo_engine() } else { Engine::default() };
+    // Plugin favorites and hidden plugins are kept per user, beside `ui.json`; with saved
+    // preferences turned off they last for this run only.
+    if let Some(dir) = env.config_dir.as_ref().filter(|_| env.prefs_enabled()) {
+        engine.set_settings_dir(dir);
+    }
     let prefs = load_prefs(&env).unwrap_or_default();
     #[cfg(any(unix, windows))]
     {
@@ -444,7 +450,10 @@ fn main() -> eframe::Result {
     let finish_at_exit = {
         let shared = nightly_session.clone();
         let shown = unclean_notice_shown.clone();
-        move || nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed))
+        move || {
+            control_server::remove_token();
+            nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed));
+        }
     };
     let result = eframe::run_native(
         os_window::name_for(os_window::identity()),
@@ -464,7 +473,7 @@ fn main() -> eframe::Result {
             app.ui = prefs;
             // The Nightly window has no control server: no inherited port, no stable token file.
             if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
-                let rx = control_server::start(port, cc.egui_ctx.clone());
+                let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
                 app = app.with_control(rx);
             }
             // Agents in the open window: while agents may use SoundCraft (Let AI agents use this window on
@@ -512,6 +521,7 @@ fn main() -> eframe::Result {
     );
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
+    control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
 }

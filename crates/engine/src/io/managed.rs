@@ -50,15 +50,27 @@ impl Settings {
 
     /// Whether `path` is inside a Media Folder that is in use.
     pub(crate) fn holds(&self, path: &Path) -> bool {
-        self.enabled
-            && super::canonical_path(path).is_ok_and(|path| self.folders.iter().any(|f| super::canonical_path(f).is_ok_and(|f| path.starts_with(f))))
+        self.enabled && super::canonical_path(path).is_ok_and(|path| self.holds_resolved(&path))
     }
+
+    /// [`Settings::holds`] for a path that is already real (links followed): it isn't checked
+    /// again as text, where a mapped drive's real path names its share.
+    fn holds_resolved(&self, resolved: &Path) -> bool {
+        self.enabled && self.folders.iter().any(|f| super::canonical_path(f).is_ok_and(|f| resolved.starts_with(f)))
+    }
+}
+
+/// Whether automation confined to folders is in force. The local scope of the person's own
+/// control channel only refuses network paths by their text; it is not confinement, and its
+/// requests keep using and updating the saved catalog.
+fn confined() -> bool {
+    file_access::current().is_some_and(|r| !r.is_local())
 }
 
 /// The catalog kept at `index`, or one in memory when there is no such file to keep: a host
 /// without a profile, or automation confined to folders. The flag is whether it was kept.
 fn open_catalog(index: Option<&Path>) -> Result<(Catalog, bool)> {
-    match index.filter(|_| file_access::current().is_none()) {
+    match index.filter(|_| !confined()) {
         Some(path) => {
             if let Some(parent) = path.parent() {
                 super::make_dir(parent)?;
@@ -134,10 +146,11 @@ impl Finder {
 
     fn check_opened(&self, path: &Path, file: &super::RegularFile) -> Result<()> {
         use same_file::Handle;
+        // `path` was checked as given; its real path (on a mapped drive, the share) as a real path.
         let resolved = super::canonical_path(path)?;
-        file_access::check_read(&resolved).map_err(error)?;
+        file_access::check_read_canonical(&resolved).map_err(error)?;
         let direct = self.import_root.as_deref().is_some_and(|root| resolved.parent() == Some(root));
-        if !direct && !self.settings.holds(&resolved) {
+        if !direct && !self.settings.holds_resolved(&resolved) {
             return Err(error(format!("{}: outside the selected folders", path.display())));
         }
         let opened = Handle::from_file(file.try_clone().map_err(error)?).map_err(error)?;
@@ -259,7 +272,7 @@ impl Finder {
                 Ok(catalog)
             };
             self.catalog = Some(open().map_err(|err| err.to_string()));
-            self.scanned = unverified || self.index.is_none() || file_access::current().is_some();
+            self.scanned = unverified || self.index.is_none() || confined();
         }
         let catalog = self.catalog.as_ref().ok_or_else(|| error("media catalog unavailable"))?;
         let catalog = catalog.as_ref().map_err(|err| error(format!("the media catalog can't be read: {err}")))?;
@@ -493,13 +506,10 @@ impl Refresh {
         let s = e.session();
         let missing = s.sources.iter().filter(|src| src.media_identity.is_some() && !s.pool.contains(src.id)).cloned().collect();
         // apply() also restores audio in saved and historical sessions. Undo can bring a
-        // cleared Sampler back, and the instrument needs the full buffer.
-        let samples = [s, e.saved.as_ref()]
-            .into_iter()
-            .chain(e.undo.iter().chain(&e.redo).map(|entry| entry.doc.as_ref()))
-            .flat_map(|doc| doc.tracks.iter())
-            .filter_map(|t| t.instrument.as_ref()?.sample)
-            .collect();
+        // cleared Sampler back, and the instrument needs the full buffer; so can a cancelled
+        // drag, with the history it puts back.
+        let samples =
+            std::iter::once(s).chain(e.kept_docs()).flat_map(|doc| doc.tracks.iter()).filter_map(|t| t.instrument.as_ref()?.sample).collect();
         Ok(Self {
             session_path: e.path.as_deref().map(PathBuf::from),
             settings: e.media_catalog.clone(),

@@ -6,8 +6,8 @@ use craft_theme::{
 };
 use egui::{Color32, FontFamily, FontId};
 use soundcraft_model::EditMode;
-use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock};
 
 /// Whether the Light palette is active. Dark is the default (the incumbent is dark-only).
 static LIGHT_THEME: AtomicBool = AtomicBool::new(false);
@@ -127,6 +127,8 @@ pub struct Tokens {
     pub counter_label: Color32,
     pub accent: Color32,
     pub accent_dark: Color32,
+    /// Text and marks on a selected item filled with `accent`: a picked row, chip, tile or list line.
+    pub on_selection: Color32,
     pub mode_on: Color32,
     pub mode_on_text: Color32,
     pub mode_off_text: Color32,
@@ -146,7 +148,14 @@ pub struct Tokens {
     pub playlist_alt: Color32,
     pub grid_line: Color32,
     pub bar_line: Color32,
-    pub selection: Color32,
+    /// The neutral veil over empty lane inside a time selection on a selected track.
+    pub selection_veil: Color32,
+    /// The 1 px edge around a time selection on a selected track; it contrasts with the lane.
+    pub selection_edge: Color32,
+    /// The 1 px line just inside `selection_edge`, in the opposite tone, so one of the two reads on
+    /// any clip body: on the dark theme the inner line is the dark one, on the light theme the
+    /// edge is.
+    pub selection_edge_inner: Color32,
     pub playhead: Color32,
     pub insertion: Color32,
     /// The playback line while the transport runs without recording: a mid grey, set well apart
@@ -242,6 +251,18 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
+    /// reads best on it.
+    pub fn text_on(&self, fill: Color32) -> Color32 {
+        let mut best = self.text;
+        for c in [self.text_dark, self.mode_on_text] {
+            if contrast_ratio(c, fill) > contrast_ratio(best, fill) {
+                best = c;
+            }
+        }
+        best
+    }
+
     pub const DARK: Tokens = Tokens {
         window_bg: Color32::from_rgb(30, 30, 30),
         panel_bg: Color32::from_rgb(37, 37, 38),
@@ -260,6 +281,7 @@ impl Tokens {
         counter_label: Color32::from_rgb(200, 200, 200),
         accent: Color32::from_rgb(64, 132, 196),
         accent_dark: Color32::from_rgb(40, 92, 146),
+        on_selection: Color32::from_rgb(16, 16, 16),
         mode_on: Color32::from_rgb(92, 196, 108),
         mode_on_text: Color32::from_rgb(10, 30, 12),
         mode_off_text: Color32::from_rgb(98, 196, 112),
@@ -279,7 +301,9 @@ impl Tokens {
         playlist_alt: Color32::from_rgb(40, 40, 41),
         grid_line: Color32::from_rgb(52, 52, 54),
         bar_line: Color32::from_rgb(66, 66, 70),
-        selection: Color32::from_rgba_premultiplied(40, 70, 110, 110),
+        selection_veil: Color32::from_rgba_premultiplied(20, 20, 20, 20),
+        selection_edge: Color32::from_rgb(236, 236, 238),
+        selection_edge_inner: Color32::from_rgb(16, 16, 18),
         playhead: Color32::from_rgb(232, 60, 50),
         insertion: Color32::from_rgb(230, 230, 230),
         playback: Color32::from_rgb(140, 140, 142),
@@ -360,6 +384,7 @@ impl Tokens {
         counter_label: Color32::from_rgb(54, 57, 63),
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
+        on_selection: Color32::from_rgb(255, 255, 255),
         mode_on: Color32::from_rgb(75, 158, 88),
         mode_on_text: Color32::from_rgb(255, 255, 255),
         mode_off_text: Color32::from_rgb(38, 106, 52),
@@ -379,7 +404,9 @@ impl Tokens {
         playlist_alt: Color32::from_rgb(202, 204, 208),
         grid_line: Color32::from_rgb(188, 191, 196),
         bar_line: Color32::from_rgb(162, 166, 172),
-        selection: Color32::from_rgba_premultiplied(100, 145, 205, 90),
+        selection_veil: Color32::from_rgba_premultiplied(110, 110, 110, 110),
+        selection_edge: Color32::from_rgb(28, 29, 33),
+        selection_edge_inner: Color32::from_rgb(250, 250, 252),
         playhead: Color32::from_rgb(210, 48, 42),
         insertion: Color32::from_rgb(35, 36, 40),
         playback: Color32::from_rgb(110, 113, 119),
@@ -483,26 +510,43 @@ const SEMANTIC: [(ColorToken, fn(&mut Tokens) -> &mut Color32); 16] = [
     (ColorToken::OverlayCaret, |t| &mut t.insertion),
 ];
 
+/// craft-theme tokens no `Tokens` field names, pinned to the values SoundCraft's entry in craft-theme's suite theme
+/// gave them before SoundCraft had its own theme: accent-coloured text (links, accent-ink buttons) and the text on an
+/// accent fill (key tips), which would otherwise be derived, and change.
+fn accent_ink(mode: Mode) -> [(ColorToken, Rgba); 2] {
+    let accent_text = if mode == Mode::Light { [0x3b, 0x6e, 0xab, 0xff] } else { [0xc4, 0xd9, 0xed, 0xff] };
+    [(ColorToken::AccentText, Rgba(accent_text)), (ColorToken::TextOnAccent, Rgba([0xff; 4]))]
+}
+
+/// SoundCraft's theme, built once: [`RESOLVED`] reads it, and the craft-ui runtime is handed this one allocation
+/// ([`shared_theme`]), which its token cache finds by pointer.
+static THEME: LazyLock<Arc<ThemeDef>> = LazyLock::new(|| Arc::new(builtin_theme()));
+
 /// Both palettes, resolved once: `Tokens::current` runs many times a frame and resolving derives ramps.
-static RESOLVED: LazyLock<[Tokens; 2]> = LazyLock::new(|| {
-    let theme = builtin_theme();
-    [resolve_tokens(&theme, Mode::Dark), resolve_tokens(&theme, Mode::Light)]
-});
+static RESOLVED: LazyLock<[Tokens; 2]> = LazyLock::new(|| [resolve_tokens(&THEME, Mode::Dark), resolve_tokens(&THEME, Mode::Light)]);
+
+/// SoundCraft's theme for the craft-ui runtime's root (`RootEnv::library_theme`), so craft-ui's own widgets draw with
+/// the colours [`Tokens::current`] gives SoundCraft's, in both modes.
+pub(crate) fn shared_theme() -> Arc<ThemeDef> {
+    Arc::clone(&THEME)
+}
 
 fn to_rgba(c: Color32) -> Rgba {
     Rgba(c.to_srgba_unmultiplied())
 }
 
 /// SoundCraft's look as a craft-theme definition: one theme with a dark and a light mode, each semantic token
-/// SoundCraft reads pinned to its table value, seeded from SoundCraft's own panel, accent and meter colours.
+/// SoundCraft reads pinned to its table value, and the accent ink craft-ui reads ([`accent_ink`]), seeded from
+/// SoundCraft's own panel, accent and meter colours.
 pub(crate) fn builtin_theme() -> ThemeDef {
-    let pins = |palette: Tokens| -> Pins {
+    let pins = |palette: Tokens, mode: Mode| -> Pins {
         SEMANTIC
             .iter()
             .map(|(token, field)| {
                 let mut t = palette;
                 (*token, to_rgba(*field(&mut t)))
             })
+            .chain(accent_ink(mode))
             .collect()
     };
     let (d, l) = (Tokens::DARK, Tokens::LIGHT);
@@ -520,7 +564,7 @@ pub(crate) fn builtin_theme() -> ThemeDef {
         },
         shape: None,
         variants: Variants::Both,
-        pins: ModePins { light: pins(l), dark: pins(d) },
+        pins: ModePins { light: pins(l, Mode::Light), dark: pins(d, Mode::Dark) },
         high_contrast: ModePins::default(),
         contrast_intent: ContrastIntent::Standard,
         icon_pack: None,
@@ -546,13 +590,20 @@ pub fn is_light() -> bool {
     LIGHT_THEME.load(Ordering::Relaxed)
 }
 
-/// Resolve each frame from the integration's current OS appearance, or on Linux the desktop's own
-/// setting when egui reports none. Unknown uses Dark.
-pub fn wants_light(ctx: &egui::Context, mode: ThemeMode) -> bool {
+/// The OS theme Follow System uses: the one `reported` for the coming pass, or with none reported (Linux) the
+/// desktop's setting. A frame's raw input carries the report and egui stores it only when the pass begins, so code
+/// that runs before the pass reads it from the input. The desktop's setting can change at any moment, so read this
+/// once per frame and give every user of that frame the same value ([`crate::SoundApp::before_input`]).
+pub fn os_theme(ctx: &egui::Context, reported: Option<egui::Theme>) -> Option<egui::Theme> {
+    crate::appearance::resolve(reported, || crate::appearance::desktop_theme(ctx))
+}
+
+/// Whether `mode` shows the Light palette when the OS theme is `os`. Unknown uses Dark.
+pub fn wants_light(mode: ThemeMode, os: Option<egui::Theme>) -> bool {
     match mode {
         ThemeMode::Light => true,
         ThemeMode::Dark => false,
-        ThemeMode::System => crate::appearance::resolve(ctx.system_theme(), || crate::appearance::desktop_theme(ctx)) == Some(egui::Theme::Light),
+        ThemeMode::System => os == Some(egui::Theme::Light),
     }
 }
 
@@ -570,7 +621,10 @@ pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32,
     (header, lane)
 }
 
-/// Track colours tinted for clip bodies.
+/// Track colours tinted for clip bodies: (body, bar, waveform).
+///
+/// Unselected clips are muted; selected ones show the clip's own colour at full strength with a
+/// dark waveform, in both themes. A colour too dark for that waveform to read on is lifted first.
 pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) {
     let [r, g, b] = rgb;
     let shade = |k: f32| Color32::from_rgb((f32::from(r) * k) as u8, (f32::from(g) * k) as u8, (f32::from(b) * k) as u8);
@@ -579,12 +633,71 @@ pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) 
         Color32::from_rgb(t(r), t(g), t(b))
     };
     let bar = shade(0.9);
+    if selected {
+        return (lift_to_luminance(rgb, SELECTED_BODY_LUMINANCE, |c| c), bar, SELECTED_WAVE);
+    }
     if is_light() {
         // A paler body and a waveform in a deep shade of the clip's own colour.
-        return if selected { (tint(0.2), bar, shade(0.22)) } else { (tint(0.45), bar, shade(0.32)) };
+        return (tint(0.45), bar, shade(0.32));
     }
-    // A dark body and a light waveform in the clip's own colour; selection inverts them.
-    if selected { (shade(0.7), bar, Color32::from_rgb(16, 16, 18)) } else { (shade(0.34), bar, tint(0.35)) }
+    // A dark body and a light waveform in the clip's own colour.
+    (shade(0.34), bar, tint(0.35))
+}
+
+/// The waveform of the clip a crossfade overlaps, drawn over this clip's body: fainter than the
+/// clip's own so it reads as the neighbour's. Over a selected body it stays dark enough to keep
+/// 3:1 on the darkest one `clip_colors` gives.
+pub fn crossfade_tail(rgb: [u8; 3], selected: bool) -> Color32 {
+    if selected { SELECTED_WAVE.gamma_multiply(0.75) } else { clip_colors(rgb, false).2.gamma_multiply(0.6) }
+}
+
+/// The waveform of a selected clip: near black, on the clip's full colour.
+const SELECTED_WAVE: Color32 = Color32::from_rgb(16, 16, 18);
+
+/// The least relative luminance a selected clip body has, so `SELECTED_WAVE` keeps 4.5:1 on it.
+const SELECTED_BODY_LUMINANCE: f32 = 0.2;
+
+/// WCAG relative luminance of an sRGB colour (0 black, 1 white).
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// `rgb`, mixed toward white just enough that `shown` of it reaches `floor` relative luminance;
+/// colours already bright enough are kept. `shown` is how the body looks once painted.
+fn lift_to_luminance(rgb: [u8; 3], floor: f32, shown: impl Fn(Color32) -> Color32) -> Color32 {
+    let mix = |k: f32| {
+        let t = |c: u8| (f32::from(c) + (255.0 - f32::from(c)) * k).round() as u8;
+        Color32::from_rgb(t(rgb[0]), t(rgb[1]), t(rgb[2]))
+    };
+    if relative_luminance(shown(mix(0.0))) >= floor {
+        return mix(0.0);
+    }
+    // Luminance rises with the mix: halve toward the least mix that reaches the floor.
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2.0;
+        if relative_luminance(shown(mix(mid))) >= floor { hi = mid } else { lo = mid }
+    }
+    mix(hi)
+}
+
+/// The body of a selected clip drawn see-through at `alpha` over `backdrop`, ready to paint
+/// (premultiplied): lifted so that what shows, the body over the backdrop, keeps
+/// `SELECTED_WAVE` at 4.5:1.
+pub fn selected_body_over(rgb: [u8; 3], backdrop: Color32, alpha: f32) -> Color32 {
+    let over = |c: Color32| composite(c.gamma_multiply(alpha), backdrop);
+    lift_to_luminance(rgb, SELECTED_BODY_LUMINANCE, over).gamma_multiply(alpha)
+}
+
+/// `top` (premultiplied) painted over the opaque `under`, blended as the painter blends.
+pub fn composite(top: Color32, under: Color32) -> Color32 {
+    let k = 1.0 - f32::from(top.a()) / 255.0;
+    let ch = |t: u8, u: u8| (f32::from(t) + f32::from(u) * k).round().min(255.0) as u8;
+    Color32::from_rgb(ch(top.r(), under.r()), ch(top.g(), under.g()), ch(top.b(), under.b()))
 }
 
 pub fn rgb(c: [u8; 3]) -> Color32 {
@@ -631,6 +744,19 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
+}
+
+/// The WCAG contrast ratio of two colours.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let l = |c: Color32| {
+        let lin = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (x, y) = (l(a), l(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 #[cfg(test)]
@@ -708,6 +834,190 @@ mod tests {
                 assert_eq!(field(&resolved), Color32::from_rgb(r, g, b), "{token:?} in {mode:?} must come from craft-theme");
             }
         }
+    }
+
+    #[test]
+    fn craft_ui_widgets_draw_with_soundcrafts_colours() {
+        // The hand-off under test: the root SoundCraft gives the craft-ui runtime carries SoundCraft's theme, so a
+        // craft-ui check box paints its label, its checked fill and its empty well with SoundCraft's text, accent and
+        // well colours in each mode. The label and well colours are SoundCraft's own; the accent is the one craft-theme's
+        // suite theme already gives SoundCraft, so the label and well checks are the ones that catch a lost hand-off.
+        use craft_ui::contract::{Bind, Props as _, Show as _};
+        fn collect(shape: &egui::Shape, out: &mut Vec<Color32>) {
+            match shape {
+                egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| collect(shape, out)),
+                egui::Shape::Rect(rect) => out.extend([rect.fill, rect.stroke.color]),
+                egui::Shape::Path(path) => {
+                    out.push(path.fill);
+                    if let egui::epaint::ColorMode::Solid(color) = path.stroke.color {
+                        out.push(color);
+                    }
+                }
+                egui::Shape::Circle(circle) => out.extend([circle.fill, circle.stroke.color]),
+                egui::Shape::LineSegment { stroke, .. } => out.push(stroke.color),
+                egui::Shape::Text(text) => {
+                    out.push(text.fallback_color);
+                    out.extend(text.galley.job.sections.iter().map(|section| section.format.color));
+                }
+                _ => {}
+            }
+        }
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        // What one box paints, alone in the window, a frame at a time as the app runs: the root, then `logic`.
+        let paint = |app: &mut SoundApp, on: bool| {
+            let mut painted = Vec::new();
+            // The first passes measure; the last one's shapes are what the window shows.
+            for _ in 0..3 {
+                app.before_input(&ctx, &egui::RawInput::default());
+                let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                    app.logic(ui.ctx());
+                    ui.push_id(on, |ui| {
+                        let mut value = on;
+                        craft_ui::choice::Checkbox::new(Bind::bound(&mut value)).label("Loop".to_owned()).show(ui);
+                    });
+                });
+                output.textures_delta.clear();
+                painted.clear();
+                output.shapes.iter().for_each(|clipped| collect(&clipped.shape, &mut painted));
+            }
+            painted
+        };
+        for mode in [ThemeMode::Dark, ThemeMode::Light] {
+            app.ui.theme = mode;
+            let checked = paint(&mut app, true);
+            let empty = paint(&mut app, false);
+            let t = Tokens::current();
+            assert_eq!(is_light(), mode == ThemeMode::Light);
+            for (what, painted) in [("checked", &checked), ("empty", &empty)] {
+                assert!(painted.contains(&t.text), "the {what} box's label must be SoundCraft's text ({mode:?}); painted {painted:?}");
+            }
+            assert!(checked.contains(&t.accent), "the checked box must fill with SoundCraft's accent ({mode:?}); painted {checked:?}");
+            assert!(!checked.contains(&t.slot_bg), "the checked box must not show the empty well ({mode:?}); painted {checked:?}");
+            assert!(empty.contains(&t.slot_bg), "the empty box must show SoundCraft's well ({mode:?}); painted {empty:?}");
+            assert!(!empty.contains(&t.accent), "the empty box must not fill with the accent ({mode:?}); painted {empty:?}");
+        }
+    }
+
+    #[test]
+    fn craft_ui_accent_ink_reads_as_it_did_in_the_suite_theme() {
+        // Before SoundCraft gave craft-ui its own theme, the runtime resolved the suite theme with SoundCraft's entry in
+        // it. Accent-coloured text and the text on an accent fill must read the same with SoundCraft's own theme.
+        let suite = craft_theme::builtins().iter().find(|t| t.id.as_str() == "craft.artcraft").expect("the suite theme is built in");
+        let app = craft_theme::AppId::parse("soundcraft").unwrap();
+        let ours = builtin_theme();
+        for mode in [Mode::Dark, Mode::Light] {
+            let appearance =
+                Appearance { mode, contrast: Contrast::Standard, size: Size::Compact, text_size: TextSize::Small, reduced_motion: false };
+            let before = craft_theme::resolve(suite, appearance, Some(&app)).tokens.color;
+            let now = craft_theme::resolve(&ours, appearance, Some(&app)).tokens.color;
+            for token in [ColorToken::AccentText, ColorToken::TextOnAccent] {
+                assert_eq!(now.get(token), before.get(token), "{token:?} in {mode:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn craft_ui_chrome_switches_mode_in_the_frame_soundcrafts_painting_does() {
+        // The root is built in the raw-input hook, before `logic` applies a new palette: it must name the palette that
+        // frame applies, not the last frame's, or craft-ui's chrome lags SoundCraft's own painting by a frame.
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let frame = |app: &mut SoundApp| {
+            app.before_input(&ctx, &egui::RawInput::default());
+            let mut panel = None;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                app.logic(ui.ctx());
+                panel = Some(craft_ui::runtime::env::Env::of(ui).tokens.color.get(ColorToken::SurfacePanel));
+            });
+            output.textures_delta.clear();
+            panel
+        };
+        for (from, to) in [(ThemeMode::Dark, ThemeMode::Light), (ThemeMode::Light, ThemeMode::Dark)] {
+            app.ui.theme = from;
+            frame(&mut app);
+            frame(&mut app);
+            // As `ui.theme` sets it: the next frame is the first that shows the new mode.
+            app.ui.theme = to;
+            let panel = frame(&mut app);
+            assert_eq!(panel, Some(to_rgba(Tokens::current().panel_bg)), "craft-ui's panel must switch with SoundCraft's ({from:?} to {to:?})");
+            assert_eq!(is_light(), to == ThemeMode::Light);
+        }
+    }
+
+    #[test]
+    fn follow_system_switches_craft_ui_in_the_frame_the_os_theme_changes() {
+        // With Follow System the new OS theme arrives in the frame's raw input, which egui stores only when the pass
+        // begins: the root, built in the raw-input hook before that, must read it from the input as `logic` will see
+        // it, or the shared controls keep the old mode for a frame while SoundCraft's own painting switches.
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.theme = ThemeMode::System;
+        let frame = |app: &mut SoundApp, os: egui::Theme| {
+            let raw = egui::RawInput { system_theme: Some(os), ..Default::default() };
+            app.before_input(&ctx, &raw);
+            let mut seen = None;
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                let shared = craft_ui::runtime::env::Env::of(ui).tokens.color.get(ColorToken::SurfacePanel);
+                // `SoundApp::ui` gives its root egui's style as `logic` left it.
+                seen = Some((shared, ui.ctx().global_style().visuals.dark_mode));
+            });
+            output.textures_delta.clear();
+            seen
+        };
+        for (from, to) in [(egui::Theme::Dark, egui::Theme::Light), (egui::Theme::Light, egui::Theme::Dark)] {
+            frame(&mut app, from);
+            frame(&mut app, from);
+            // The first frame whose input reports the new OS theme.
+            let seen = frame(&mut app, to);
+            let light = to == egui::Theme::Light;
+            assert_eq!(is_light(), light, "SoundCraft's palette must follow the OS ({from:?} to {to:?})");
+            let (shared, dark_mode) = seen.expect("the pass ran");
+            assert_eq!(dark_mode, !light, "egui's own controls must follow the OS in that frame ({from:?} to {to:?})");
+            assert_eq!(shared, to_rgba(Tokens::current().panel_bg), "craft-ui's panel must follow the OS in that frame ({from:?} to {to:?})");
+        }
+    }
+
+    #[test]
+    fn follow_system_reads_the_desktop_setting_once_per_frame() {
+        // No OS theme in the input (Linux): Follow System falls back to the desktop's setting, which can change between
+        // two reads. The root (built before the pass) and `logic` must use one reading, or craft-ui's controls and
+        // SoundCraft's own painting show different modes in that frame.
+        let _palette = lock_test_palette();
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.ui.theme = ThemeMode::System;
+        let reads = std::rc::Rc::new(std::cell::Cell::new(0u32));
+        let counted = std::rc::Rc::clone(&reads);
+        // Flips on every read.
+        crate::appearance::tests::set_desktop(Some(Box::new(move || {
+            counted.set(counted.get() + 1);
+            Some(if counted.get().is_multiple_of(2) { egui::Theme::Light } else { egui::Theme::Dark })
+        })));
+        for n in 0..4 {
+            let raw = egui::RawInput::default();
+            app.before_input(&ctx, &raw);
+            let mut seen = None;
+            let mut output = ctx.run_ui(raw, |ui| {
+                app.logic(ui.ctx());
+                let shared = craft_ui::runtime::env::Env::of(ui).tokens.color.get(ColorToken::SurfacePanel);
+                seen = Some((shared, ui.ctx().global_style().visuals.dark_mode));
+            });
+            output.textures_delta.clear();
+            let (shared, dark_mode) = seen.expect("the pass ran");
+            assert_eq!(dark_mode, !is_light(), "frame {n}: egui's controls and SoundCraft's palette disagree");
+            assert_eq!(shared, to_rgba(Tokens::current().panel_bg), "frame {n}: craft-ui's panel and SoundCraft's palette disagree");
+        }
+        assert!(reads.get() >= 2, "the desktop's setting was not read");
+        crate::appearance::tests::set_desktop(None);
     }
 
     #[test]
@@ -904,5 +1214,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A selected item's text reads on the accent fill in both themes, and in Light it is the light text, not the dark.
+    #[test]
+    fn selected_item_text_reads_on_the_accent() {
+        for t in [Tokens::DARK, Tokens::LIGHT] {
+            let ratio = contrast_ratio(t.on_selection, t.accent);
+            assert!(ratio >= 4.5, "selected text on the accent: {ratio:.2}");
+        }
+        let light = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+        assert!(light(Tokens::LIGHT.on_selection) > light(Tokens::LIGHT.accent), "Light puts light text on the accent, not dark");
     }
 }
