@@ -117,7 +117,9 @@ pub fn quantize_with_seed(notes: &mut [Note], opts: &QuantizeOptions, seed: u64)
         if opts.quantize_starts {
             new_start = new_start.saturating_add(jitter);
         }
-        new_start = new_start.max(0);
+        if opts.quantize_starts {
+            new_start = new_start.max(0);
+        }
         n.start = new_start;
         n.length = if opts.quantize_ends {
             let new_end = old_end.saturating_add(round_i64(end_target.saturating_sub(old_end) as f64 * strength)).saturating_add(jitter);

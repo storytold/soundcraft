@@ -32,6 +32,13 @@ fn quantize_negative_offset_does_not_move_start_before_zero() {
 }
 
 #[test]
+fn end_only_quantize_preserves_existing_negative_start() {
+    let mut notes = vec![n(60, -30, 210)];
+    quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, quantize_starts: false, quantize_ends: true, ..Default::default() });
+    assert_eq!((notes[0].start, notes[0].length), (-30, 270));
+}
+
+#[test]
 fn quantize_end_only_filters_by_end_distance() {
     let mut notes = vec![n(60, 50, 185), n(60, 50, 90)];
     quantize(

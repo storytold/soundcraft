@@ -1,5 +1,5 @@
 //! The one-value dialogs drawn by craft-ui's shared parameter dialog: Repeat (and the other `Dialog::Number` forms),
-//! Tempo Change and Fades. Each is a dialog named by its title whose controls are named by their visible labels and
+//! Tempo Change, Fades, and the full Quantize dialog. Each is a dialog named by its title whose controls are named by their visible labels and
 //! reached by Tab; Enter runs the dialog's command with the shown value, Escape closes it without running anything.
 
 use egui::accesskit::{Role, Toggled};
@@ -190,21 +190,26 @@ fn quantize_strength_moves_an_off_grid_note_by_the_typed_share_from_the_keyboard
         let start = notes(app, id)[0].1 / grid * grid + 40;
         app.run("midi.note_edit", serde_json::json!({"clip": id.0, "index": 0, "start_ticks": start})).unwrap();
         app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
-        menus::invoke_menu(app, "event.quantize", "Event > Quantize strength");
+        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
         clip = Some(id);
     });
     let id = clip.unwrap();
-    assert_eq!(h.state().dialogs.open_name(), Some("number"));
-    let shown = h.get_by_role_and_label(Role::SpinButton, "Value").accesskit_node().value().unwrap_or_default();
-    assert!(shown.contains('%'), "the field shows its unit: {shown:?}");
-    assert!(h.ctx.text_edit_focused(), "the field has the keyboard when the dialog opens");
+    assert_eq!(h.state().dialogs.open_name(), Some("quantize"));
+    assert!(h.query_by_role_and_label(Role::Slider, "Strength %").is_some(), "the full dialog exposes Strength");
+    for _ in 0..20 {
+        if focused_name(&h).as_deref() == Some("Strength %") {
+            break;
+        }
+        press(&mut h, Key::Tab);
+    }
+    assert_eq!(focused_name(&h).as_deref(), Some("Strength %"), "Tab reaches the strength control");
     let before = notes(h.state(), id);
     let off = *before.iter().find(|(_, s)| s % grid == 40).expect("the off-grid note");
-    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
-    h.event(Event::Text("50".into()));
-    h.run_steps(2);
+    for _ in 0..50 {
+        press(&mut h, Key::ArrowLeft);
+    }
     press(&mut h, Key::Enter);
-    assert_eq!(h.state().dialogs.open_name(), None, "Enter closes Quantize strength");
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter applies and closes Quantize");
     let after = notes(h.state(), id);
     assert!(after.contains(&(off.0, off.1 - 20)), "50% moves the note halfway to the grid: {off:?} -> {after:?}");
     assert!(!after.contains(&off), "the note did not stay off the grid: {after:?}");

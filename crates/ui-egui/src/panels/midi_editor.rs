@@ -642,7 +642,7 @@ fn midi_toolbar(app: &mut SoundApp, ui: &mut Ui, row: Rect, min_left: f32, own_r
     let run = op.map(|(label, id, p)| (label.to_string(), id, p)).or(picked.map(|(label, p)| (label, "event.quantize", p)));
     if let Some((label, id, mut p)) = run {
         p["clips"] = json!([cid.0]);
-        let untouched: Vec<_> = if id == "event.quantize" && !app.midi.selected.is_empty() {
+        let untouched: Vec<_> = if id == "event.quantize" && app.midi.clip == Some(cid) && !app.midi.selected.is_empty() {
             p["clip"] = json!(cid.0);
             p["indices"] = json!(app.midi.selected);
             clip_notes(app.engine.session(), cid)
