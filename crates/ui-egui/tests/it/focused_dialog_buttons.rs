@@ -256,11 +256,10 @@ fn a_tempo_change_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_f
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
     // A dialog in SoundCraft's own window, which leaves the rulers behind it live.
-    let clip = kick_clip(&app);
-    assert!(app.dialogs.open_clear(&app.engine, vec![clip], vec![]));
+    app.dialogs.open_group(&app.engine, &[]);
     run_frame(&ctx, &mut app, vec![]);
     let shapes = run_frame(&ctx, &mut app, vec![]);
-    assert_eq!(app.dialogs.open_name(), Some("clear_clips"));
+    assert_eq!(app.dialogs.open_name(), Some("group"));
     let [left, ..] = app.edit_layout.timeline;
     let y = shapes
         .iter()
