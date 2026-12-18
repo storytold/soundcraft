@@ -30,7 +30,15 @@
 //! closing it hides it until the link tears it down); on Linux and the BSDs it is embedded into
 //! an X11 window of ours (`kPlatformTypeX11EmbedWindowID`, through XWayland on Wayland desktops),
 //! and the frame is also the view's `Linux::IRunLoop`, whose descriptors and timers the handle's
-//! `idle` services.
+//! `idle` services. On macOS and Windows, when the view `canResize`, the window gets a resize
+//! handle: user resizes are constrained live by `checkSizeConstraint` (the window delegate's
+//! `windowWillResize:toSize:` / `WM_SIZING`) and applied with `onSize` once the window has its
+//! new size (`windowDidResize:` / `WM_SIZE`); the zoom button zooms to a constrained size. Window
+//! notifications caused by the host's own resizes (a plugin's `resizeView`, or snapping the
+//! window to a constrained size) are not negotiated again, and `resizeView` is accepted only
+//! from the attached view and refused (`kResultFalse`) while another one is in progress, so
+//! neither side can make resizes recurse. X11 windows keep the plugin's size. Content scaling
+//! (`IPlugViewContentScaleSupport`) is not hosted yet.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! main thread while the instance processes on the audio thread (VST3's own threading model:
 //! the controller and its views live on the UI thread). Parameter edits made in the editor
@@ -129,6 +137,24 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         registry::rescan()
     }
+    pub fn scan_new() -> Vec<Vst3Descriptor> {
+        registry::scan_new()
+    }
+    pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
+        registry::rescan_file(path)
+    }
+    pub fn set_search_dirs(dirs: Vec<PathBuf>) {
+        registry::set_search_dirs(dirs);
+    }
+    pub fn set_user_path_check(check: fn(&Path) -> bool) {
+        registry::set_user_path_check(check);
+    }
+    pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        registry::search_dirs()
+    }
+    pub fn scan_failures() -> Vec<(PathBuf, String)> {
+        registry::scan_failures()
+    }
     pub fn scan_in_background() -> ScanState {
         registry::scan_in_background()
     }
@@ -165,6 +191,20 @@ mod api {
     pub fn rescan() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
+    pub fn scan_new() -> Vec<Vst3Descriptor> {
+        Vec::new()
+    }
+    pub fn rescan_file(_path: &Path) -> Result<usize, Vst3Error> {
+        Err(Vst3Error::Unsupported)
+    }
+    pub fn set_search_dirs(_dirs: Vec<PathBuf>) {}
+    pub fn set_user_path_check(_check: fn(&Path) -> bool) {}
+    pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+        (Vec::new(), Vec::new())
+    }
+    pub fn scan_failures() -> Vec<(PathBuf, String)> {
+        Vec::new()
+    }
     pub fn scan_in_background() -> ScanState {
         ScanState::Ready(Vec::new())
     }
@@ -196,6 +236,40 @@ pub fn scan() -> Vec<Vst3Descriptor> {
 /// Forgets the cached scan (and remembered failures) and scans again.
 pub fn rescan() -> Vec<Vst3Descriptor> {
     api::rescan()
+}
+
+/// Scans for new and changed plugin files only: a file already read whose modified time hasn't changed is not read
+/// again. The first scan reads everything.
+pub fn scan_new() -> Vec<Vst3Descriptor> {
+    api::scan_new()
+}
+
+/// Reads one plugin file again, whatever its modified time: how many plugins it holds, or why it failed.
+pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
+    api::rescan_file(path)
+}
+
+/// Sets the folders searched on top of the standard ones (those [`add_search_dir`] added stay). Nothing is scanned
+/// here: the next scan reads new folders, and drops the plugins found only in removed ones.
+pub fn set_search_dirs(dirs: Vec<PathBuf>) {
+    api::set_search_dirs(dirs);
+}
+
+/// Sets the check a scan applies to the user's folders ([`set_search_dirs`]) and to each plugin file in them, on the
+/// thread that scans: one it refuses is neither walked nor loaded (what an earlier scan found there is kept as it
+/// was). The standard folders and [`add_search_dir`]'s are not checked. Set once; later calls change nothing.
+pub fn set_user_path_check(check: fn(&Path) -> bool) {
+    api::set_user_path_check(check);
+}
+
+/// The standard folders searched, and the added ones.
+pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
+    api::search_dirs()
+}
+
+/// The files the scans couldn't load, with the reason, sorted by path.
+pub fn scan_failures() -> Vec<(PathBuf, String)> {
+    api::scan_failures()
 }
 
 /// Where [`scan_in_background`] got to.
