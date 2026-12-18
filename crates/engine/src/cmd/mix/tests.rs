@@ -719,6 +719,17 @@ fn linked_plugin_controls_reach_only_the_same_plugin_in_the_same_slot() {
     let r = e.execute("mix.insert_params", &json!({"track": "V2", "slot": 0, "params": {"gain": 3.0}})).unwrap();
     assert_eq!((r["linked"].as_array().map(Vec::len), r["skipped"].as_u64()), (Some(3), Some(2)));
     assert_eq!(e.session().track_by_name("V4").unwrap().mixer.inserts[0].as_ref().unwrap().params["gain"], 3.0);
+
+    // Saving a preset only names it on the insert it was saved from: the others may hold other settings.
+    let r = e.execute("mix.insert_params", &json!({"track": "V1", "slot": 0, "params": {}, "preset": "Bright"})).unwrap();
+    assert_eq!((r["linked"].as_array().map(Vec::len), r["skipped"].as_u64()), (Some(0), Some(0)), "{r}");
+    assert_eq!(e.session().track_by_name("V1").unwrap().mixer.inserts[0].as_ref().unwrap().preset, "Bright");
+    for name in &names[1..4] {
+        assert_ne!(e.session().track_by_name(name).unwrap().mixer.inserts[0].as_ref().unwrap().preset, "Bright", "{name}");
+    }
+    // Recalling it sets values, so the members that took them take the name too.
+    e.execute("mix.insert_params", &json!({"track": "V1", "slot": 0, "params": {"gain": 1.0}, "preset": "Bright"})).unwrap();
+    assert_eq!(e.session().track_by_name("V3").unwrap().mixer.inserts[0].as_ref().unwrap().preset, "Bright");
 }
 
 #[test]

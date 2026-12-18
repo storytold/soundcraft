@@ -947,7 +947,9 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
         ins.preset = name.clone();
     }
     let plugin = ins.plugin.clone();
-    let (linked, skipped) = link_plugin_controls(s, t, slot, &plugin, &set, preset.as_deref());
+    // Naming a preset without setting values (a save) stays on this insert: a linked member may hold
+    // other settings, and the name must not be put on them.
+    let (linked, skipped) = if set.is_empty() { (Vec::new(), 0) } else { link_plugin_controls(s, t, slot, &plugin, &set, preset.as_deref()) };
     Ok(json!({"set": set.len(), "linked": linked, "skipped": skipped}))
 }
 
