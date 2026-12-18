@@ -39,7 +39,16 @@ pub struct AuPlugin {
 
 impl AuPlugin {
     pub(crate) fn new(inst: Instance, info: &'static PluginInfo, has_input: bool, takes_midi: bool) -> AuPlugin {
-        let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
+        let ids: Vec<u32> = info
+            .params
+            .iter()
+            .map(|p| {
+                p.id.parse::<u32>().unwrap_or_else(|e| {
+                    log::warn!("{}: parameter id {:?} is not a number ({e})", info.id, p.id);
+                    u32::MAX
+                })
+            })
+            .collect();
         let values = info.params.iter().zip(&ids).map(|(p, &id)| inst.get_param(id).map_or(p.default, |v| p.clamp(v))).collect();
         AuPlugin {
             inst,

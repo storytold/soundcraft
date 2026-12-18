@@ -255,10 +255,12 @@ fn a_tempo_change_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_f
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     let ctx = egui::Context::default();
     soundcraft_ui_egui::framework::install_headless(&ctx);
-    menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
+    // A dialog in SoundCraft's own window, which leaves the rulers behind it live.
+    let first = app.engine.session().tracks[0].id;
+    app.dialogs.open_rename_track(first, "Audio 1");
     run_frame(&ctx, &mut app, vec![]);
     let shapes = run_frame(&ctx, &mut app, vec![]);
-    assert_eq!(app.dialogs.open_name(), Some("session"));
+    assert_eq!(app.dialogs.open_name(), Some("rename_track"));
     let [left, ..] = app.edit_layout.timeline;
     let y = shapes
         .iter()
@@ -290,6 +292,23 @@ fn a_held_enter_does_not_press_the_default_button_until_it_is_pressed_again() {
     run_frame(&ctx, &mut app, vec![enter_up()]);
     run_frame(&ctx, &mut app, vec![enter_key(false)]);
     assert_eq!(app.dialogs.open_name(), None, "a new press of Enter presses Create");
+}
+
+#[test]
+fn an_enter_held_through_opening_session_setup_presses_nothing() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let ctx = egui::Context::default();
+    soundcraft_ui_egui::framework::install_headless(&ctx);
+    run_frame(&ctx, &mut app, vec![]);
+    let before = app.engine.session().frame_rate;
+    menus::invoke_menu(&mut app, "setup.session", "Setup > Session");
+    run_frame(&ctx, &mut app, vec![enter_key(false)]);
+    for _ in 0..3 {
+        run_frame(&ctx, &mut app, vec![enter_key(true)]);
+    }
+    run_frame(&ctx, &mut app, vec![]);
+    assert_eq!(app.dialogs.open_name(), Some("session"), "the held Enter's repeats press no OK and open nothing in its place");
+    assert_eq!(app.engine.session().frame_rate, before, "nothing was applied");
 }
 
 #[test]
@@ -326,4 +345,147 @@ fn a_held_enter_still_presses_another_dialogs_focused_ok() {
     h.run_steps(2);
     assert_eq!(h.state().dialogs.open_name(), None, "the repeated Enter pressed OK");
     assert_eq!(h.state().engine.session().groups.len(), groups + 1);
+}
+
+#[test]
+fn file_new_starts_from_a_template_picked_by_keyboard() {
+    let dir = std::env::temp_dir().join(format!("sc-ui-template-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Band.scraft");
+    let mut demo = soundcraft_engine::demo::demo_engine();
+    demo.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+    let tracks: Vec<String> = demo.session().tracks.iter().map(|t| t.name.clone()).collect();
+
+    let picked = file.clone();
+    let services = Services { pick_open: Some(Box::new(move |_, _| Some(picked.clone()))), ..Services::default() };
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let mut h = harness(app);
+    // A live region says what the rate and demo choices do, and changes when a template is picked.
+    let status = |h: &Harness<'_, SoundApp>, words: &str| {
+        let node = h.get_by_role_and_label(Role::Status, words);
+        assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&node).live(), egui::accesskit::Live::Polite);
+    };
+    status(&h, "No template: a blank session at the sample rate chosen.");
+    enter_on(&mut h, "Browse…");
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::NewSession { template, .. }) if *template == file.to_string_lossy()));
+    status(&h, "The template's tracks, routing and settings, with no clips, at the template's sample rate.");
+    enter_on(&mut h, "Create");
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let s = h.state().engine.session();
+    assert_eq!(s.tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>(), tracks);
+    assert!(s.tracks.iter().all(|t| t.clips().is_empty()), "no clips");
+    assert!(h.state().engine.path.is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_template_that_cannot_be_used_keeps_the_new_session_form_open() {
+    let missing = std::env::temp_dir().join(format!("sc-ui-template-missing-{}", std::process::id())).join("Gone.scraft");
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let tracks = app.engine.session().tracks.len();
+    let template = missing.to_string_lossy().into_owned();
+    app.dialogs.open = Some(Dialog::NewSession { name: "Song B".into(), sample_rate: 48_000, demo: false, template: template.clone() });
+    let mut h = harness(app);
+    enter_on(&mut h, "Create");
+    // The form stays with what was typed, says why in its live region, and the open session is untouched.
+    assert!(
+        matches!(&h.state().dialogs.open, Some(Dialog::NewSession { name, template: t, .. }) if name == "Song B" && *t == template),
+        "{:?}",
+        h.state().dialogs.open
+    );
+    let error = template_error(&h).expect("the status line says why");
+    let node = h.get_by_role_and_label(Role::Status, &error);
+    assert_eq!(egui_kittest::kittest::NodeT::accesskit_node(&node).live(), egui::accesskit::Live::Polite);
+    assert_eq!(h.state().engine.session().tracks.len(), tracks);
+}
+
+/// The New Session status line, when it says why a template can't be used.
+fn template_error(h: &Harness<'_, SoundApp>) -> Option<String> {
+    h.query_all_by_role(Role::Status)
+        .filter_map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).label())
+        .find(|l| l.contains("cannot use the template"))
+}
+
+#[test]
+fn the_new_session_status_gives_the_demo_its_own_rate() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.dialogs.open = Some(Dialog::NewSession { name: "Untitled".into(), sample_rate: 44_100, demo: false, template: String::new() });
+    let mut h = harness(app);
+    let status = |h: &Harness<'_, SoundApp>| {
+        let all: Vec<String> = h.query_all_by_role(Role::Status).filter_map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).label()).collect();
+        all.into_iter().find(|l| l.contains("template") || l.contains("demo")).unwrap_or_default()
+    };
+    let blank = status(&h);
+    enter_on_widget(&mut h, Role::CheckBox, "Start from the demo session");
+    let demo = status(&h);
+    assert_ne!(demo, blank, "checking the demo changes what the status says");
+    let rate = soundcraft_engine::demo::SAMPLE_RATE.hz().to_string();
+    assert!(demo.contains(&rate) && !demo.contains("chosen"), "the demo's own rate, not the one chosen: {demo}");
+}
+
+/// A picked file whose name is not valid Unicode leaves the Template field as it was and says why in the live region:
+/// a lossy rendering of the name would point Create at another file.
+#[test]
+fn browse_refuses_a_template_name_that_is_not_unicode() {
+    #[cfg(unix)]
+    let name: std::ffi::OsString = <std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(b"Band\xff.scraft").to_os_string();
+    #[cfg(windows)]
+    let name: std::ffi::OsString = std::os::windows::ffi::OsStringExt::from_wide(&[0x42, 0xD800, 0x2E, 0x73]);
+    #[cfg(not(any(unix, windows)))]
+    return;
+    let picked = std::env::temp_dir().join(name);
+    let services = Services { pick_open: Some(Box::new(move |_, _| Some(picked.clone()))), ..Services::default() };
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, services);
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let mut h = harness(app);
+    enter_on(&mut h, "Browse…");
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::NewSession { template, .. }) if template.is_empty()), "the field is unchanged");
+    assert!(
+        h.query_by(|n| n.role() == Role::Status && n.label().is_some_and(|l| l.contains("not valid Unicode"))).is_some(),
+        "the live region says why"
+    );
+}
+
+/// After a template fails, the form stays open; an Enter still held from that press repeats into it and must not
+/// submit again, even once the template is there, whether Create or a text field has the focus. A fresh Enter does.
+#[test]
+fn a_held_enter_does_not_create_again_after_a_template_fails() {
+    held_enter_after_a_failed_template("create", |h| h.get_by_role_and_label(Role::Button, "Create").focus());
+    // The Name field has the focus as the form opens; the Template field is where a wrong path gets fixed.
+    held_enter_after_a_failed_template("name", |h| h.get_by_role_and_label(Role::TextInput, "Name").focus());
+    held_enter_after_a_failed_template("template", |h| h.get_by_role_and_label(Role::TextInput, "Template").focus());
+}
+
+/// A fresh Enter on a missing template, with `focus` given the keyboard first, then auto-repeats of that Enter once the
+/// template exists: one attempt, the form kept, and a session only from a deliberate press after the release.
+fn held_enter_after_a_failed_template(tag: &str, focus: impl Fn(&mut Harness<'static, SoundApp>)) {
+    let dir = std::env::temp_dir().join(format!("sc-ui-template-held-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("Later.scraft");
+    let template = path.to_string_lossy().into_owned();
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.dialogs.open = Some(Dialog::NewSession { name: "Song C".into(), sample_rate: 48_000, demo: false, template: template.clone() });
+    let mut h = harness(app);
+    focus(&mut h);
+    h.run_steps(2);
+    h.event(enter_key(false));
+    h.run_steps(2);
+    assert!(template_error(&h).is_some(), "{tag}: the missing template is refused: {:?}", h.state().dialogs.open);
+    // The template turns up while Enter is still held.
+    std::fs::create_dir_all(&dir).unwrap();
+    h.state_mut().run("session.save_template", json!({"path": template})).unwrap();
+    for _ in 0..3 {
+        h.event(enter_key(true));
+        h.run_steps(2);
+    }
+    assert!(h.state().dialogs.open.is_some(), "{tag}: a repeated Enter leaves the form open");
+    assert_ne!(h.state().engine.session().name, "Song C", "{tag}: a repeated Enter makes no session");
+    h.event(enter_up());
+    h.run_steps(1);
+    h.event(enter_key(false));
+    h.run_steps(2);
+    assert_eq!(h.state().engine.session().name, "Song C", "{tag}: a fresh Enter makes it");
+    let _ = std::fs::remove_dir_all(&dir);
 }
