@@ -30,7 +30,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-13 | Sidechain inputs, ARA, out-of-process plugin sandboxing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 30–50 |
 | G-14 | Windows/Linux/Web exercised only lightly at runtime; no PR CI running the tests | Platforms / Stability | this file | 20–40 |
 | G-15 | Elastic Audio depth: one algorithm, no Elastic Pitch | Features | [target-app-parity.md](target-app-parity.md) | 30–45 |
-| G-16 | Session templates, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
+| G-16 | Template browser, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
 | G-17 | Video: HEVC/DNx decode, video export, external timecode | Features / Formats | [file-format-parity.md](file-format-parity.md) | 30–50 |
 | G-18 | Speech-to-text transcription | AI | this file | 30–50 |
 | G-19 | UI feel: shared craft-libs UI layer, generic plugin windows, shortcut collisions, pro-grade meters and scaling | UI/UX | [ui-parity.md](ui-parity.md) | 60–100 |
@@ -107,7 +107,9 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   local references before expanding objects.
 - Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
   copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
-- **Missing:** for AAFs with external WAV media, clip gain, fades, transitions and split channels
+- Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
+  the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
+- **Missing:** for AAFs with external media, clip gain, fades, transitions and split channels
   (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
   more than one edit or with gaps, and varying gain (bypassed; only static gain is kept); original
   transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
@@ -239,10 +241,10 @@ varispeed, high-quality offline) plus Elastic Pitch and warp-marker editing dept
 
 ### G-16. Session management
 
-Session templates, track-preset recall UI and browser, workspace/sound browser with previews,
-batch rename (new in 2026.4), disk-usage and relink depth remain. Track-preset saves capture the
-current hosted-plugin state before writing (#661); recall UI, partial recall and preset browsing remain
-tracked in #639. ≈ 25–40 h.
+A session template browser (Save As Template and New from a saved template are in), track-preset
+recall UI and browser, workspace/sound browser with previews, batch rename (new in 2026.4),
+disk-usage and relink depth remain. Track-preset saves capture the current hosted-plugin state before
+writing (#661); recall UI, partial recall and preset browsing remain tracked in #639. ≈ 25–40 h.
 
 ### G-17. Video and post
 
@@ -263,8 +265,9 @@ See [`ui-parity.md`](ui-parity.md). ≈ 60–100 h.
   `DockArea` (`docking.rs`), the framework dialog host, font loading, the Preferences draft, and
   from `craft-keymap` and `craft-theme` the chord types, shortcut overrides and the light or dark
   mode. Still SoundCraft's own: the menu bar (`menus.rs`; `craft-menu` is not a dependency yet),
-  the shortcut table (`shortcuts.rs`), the app's dialog windows, the `Tokens` colours
-  (`theme.rs`), the toolbar and the generic widgets (`widgets.rs`). Moving those onto
+  the shortcut table (`shortcuts.rs`), the app's dialog windows, most of the `Tokens` colours
+  (`theme.rs`; sixteen of them already resolve from a `craft-theme` definition), the toolbar
+  and the generic widgets (`widgets.rs`). Moving those onto
   `craft-menu`, `craft-keymap`, `craft-ui-panels`/`-patterns` and `craft-theme` takes six
   phases, each one PR or a short series that keeps behaviour: repin craft-libs, egui and winit
   (≈ 2 h, measured); shell and window (3–6 h); menus and keymap (18–28 h); dialogs (20–30 h);
