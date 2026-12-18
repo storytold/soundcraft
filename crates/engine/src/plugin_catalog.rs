@@ -289,9 +289,7 @@ pub struct PluginMarks {
     readable: bool,
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
     /// laid over the file's marks for the rest of the run.
-    unsaved: Vec<(Mark, String, bool)>,
-    /// Subset whose original call had access to the exact settings paths and may be retried.
-    retryable: Vec<(Mark, String)>,
+    unsaved: Vec<PendingMark>,
     /// The inserts this run couldn't save to the recent list, newest first: laid over the file's list, and merged
     /// into it at the next save (only these, never a stale copy of the whole list).
     unsaved_recent: Vec<String>,
@@ -307,7 +305,20 @@ pub struct PluginMarks {
     changes: u64,
 }
 
+#[derive(Debug, Clone)]
+struct PendingMark {
+    mark: Mark,
+    id: String,
+    value: bool,
+    retryable: bool,
+}
+
 impl PluginMarks {
+    fn temp_path(dir: &Path) -> PathBuf {
+        static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        dir.join(format!("{PREFS_FILE}.{}.{n}.tmp", std::process::id()))
+    }
     /// Marks kept in `dir`'s `plugins.json`, read when first needed.
     pub fn new(dir: &Path) -> Self {
         Self { dir: Some(dir.to_path_buf()), ..Self::default() }
@@ -393,7 +404,7 @@ impl PluginMarks {
     pub fn current(&self) -> SavedMarks {
         let mut marks = if self.readable { self.disk.clone() } else { SavedMarks::default() };
         for change in &self.unsaved {
-            marks.apply(change);
+            marks.apply(&(change.mark, change.id.clone(), change.value));
         }
         merge_recent(&mut marks.recent, &self.unsaved_recent);
         place_denied(&mut marks.recent, &self.denied_recent, &self.run_recent);
@@ -406,7 +417,7 @@ impl PluginMarks {
     pub fn in_force(&self) -> SavedMarks {
         let mut marks = self.disk.clone();
         for change in &self.unsaved {
-            marks.apply(change);
+            marks.apply(&(change.mark, change.id.clone(), change.value));
         }
         marks
     }
@@ -444,13 +455,13 @@ impl PluginMarks {
 
     /// Whether a later save in this call's authority could legitimately retry marks left in memory.
     /// Keep the check conservative and tied to the exact settings, lock, and preferences paths.
-    fn may_retry(&self) -> bool {
+    fn may_retry(&self, tmp: &Path) -> bool {
         let Some(dir) = &self.dir else { return false };
         crate::file_access::check_read(dir.join(PREFS_FILE)).is_ok()
             && crate::file_access::check_write(dir).is_ok()
             && crate::file_access::check_write(dir.join(LOCK_FILE)).is_ok()
             && crate::file_access::check_write(dir.join(PREFS_FILE)).is_ok()
-            && crate::file_access::check_write(dir.join(format!("{PREFS_FILE}.{}.0.tmp", std::process::id()))).is_ok()
+            && crate::file_access::check_write(tmp).is_ok()
     }
 
     /// Are the marks in force all in the file?
@@ -463,6 +474,7 @@ impl PluginMarks {
     /// this run, is saved with the next one, and the reason comes back.
     pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
         self.changes += 1;
+        let temp = self.dir.as_ref().map(|dir| Self::temp_path(dir));
         // A call that may not write the file: its insert is never saved later on its behalf.
         let denied = self.dir.as_ref().is_some_and(|d| crate::file_access::check_write(d.join(PREFS_FILE)).is_err());
         // Taken out while this save runs, so the shared write below doesn't put them ahead of this insert.
@@ -483,7 +495,7 @@ impl PluginMarks {
             // Inserts this run couldn't save come first, as they did when made, then the file's.
             merge_recent(&mut next.recent, &pending);
             next.note_recent(id);
-            self.write(&dir, next).map_err(|r| match r {
+            self.write(&dir, temp.as_deref().expect("settings folder was checked"), next).map_err(|r| match r {
                 Refusal::NotSaved(why) => why,
                 Refusal::Refused => String::new(),
             })
@@ -507,11 +519,12 @@ impl PluginMarks {
     /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
     /// written the change still holds for this run, and the reason comes back.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
-        let pending = self.unsaved.iter().position(|(m, i, _)| *m == mark && i == id).map(|at| self.unsaved.remove(at));
+        let pending = self.unsaved.iter().position(|p| p.mark == mark && p.id == id).map(|at| self.unsaved.remove(at));
         // A toggle of a mark this run couldn't save flips that mark, not the file's.
-        let value = value.or_else(|| pending.as_ref().map(|(_, _, v)| !*v));
-        let retryable = self.may_retry();
-        let (value, saved) = match self.write_through(mark, id, value, may_mark) {
+        let value = value.or_else(|| pending.as_ref().map(|p| !p.value));
+        let temp = self.dir.as_ref().map(|dir| Self::temp_path(dir));
+        let retryable = temp.as_deref().is_some_and(|tmp| self.may_retry(tmp));
+        let (value, saved) = match self.write_through(mark, id, value, may_mark, temp.as_deref()) {
             Ok(v) => (v, Ok(())),
             Err(Refusal::Refused) => {
                 self.unsaved.extend(pending);
@@ -525,16 +538,9 @@ impl PluginMarks {
                     self.unsaved.extend(pending);
                     return SetOutcome::Refused;
                 }
-                if retryable {
-                    self.unsaved.retain(|(m, i, _)| !(*m == mark && i == id));
-                    self.unsaved.push((mark, id.to_string(), value));
-                    self.retryable.retain(|(m, i)| !(*m == mark && i == id));
-                    self.retryable.push((mark, id.to_string()));
-                } else {
-                    self.unsaved.extend(pending);
-                    self.unsaved.retain(|(m, i, _)| !(*m == mark && i == id));
-                    self.unsaved.push((mark, id.to_string(), value));
-                }
+                self.unsaved.retain(|p| !(p.mark == mark && p.id == id));
+                let retryable = retryable && !why.contains("larger than");
+                self.unsaved.push(PendingMark { mark, id: id.to_string(), value, retryable });
                 (value, Err(why))
             }
         };
@@ -543,8 +549,9 @@ impl PluginMarks {
         SetOutcome::Done { value, saved }
     }
 
-    fn write_through(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> Result<bool, Refusal> {
+    fn write_through(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool, temp: Option<&Path>) -> Result<bool, Refusal> {
         let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
+        let Some(temp) = temp else { return Err(Refusal::NotSaved("no settings folder".into())) };
         let _lock = SaveLock::take(&dir).map_err(Refusal::NotSaved)?;
         if let Some(note) = self.read(true, true) {
             return Err(Refusal::NotSaved(note));
@@ -558,7 +565,7 @@ impl PluginMarks {
         }
         let mut next = self.disk.clone();
         next.apply(&(mark, id.to_string(), value));
-        self.write(&dir, next)?;
+        self.write(&dir, temp, next)?;
         Ok(value)
     }
 
@@ -573,12 +580,10 @@ impl PluginMarks {
     /// off). When the file can't be written the changes still hold for this run, and the reason comes back.
     pub fn set_changes(&mut self, mark: Mark, changes: &[(String, bool)]) -> Result<(), String> {
         self.changes += 1;
-        let retryable = self.may_retry();
+        let temp = self.dir.as_ref().map(|dir| Self::temp_path(dir));
+        let retryable = temp.as_deref().is_some_and(|tmp| self.may_retry(tmp));
         let ids: std::collections::HashSet<&str> = changes.iter().map(|(id, _)| id.as_str()).collect();
-        let previous: Vec<_> = self.unsaved.iter().filter(|(m, i, _)| *m == mark && ids.contains(i.as_str())).cloned().collect();
-        let previous_retryable: Vec<_> = self.retryable.iter().filter(|(m, i)| *m == mark && ids.contains(i.as_str())).cloned().collect();
-        self.unsaved.retain(|(m, i, _)| !(*m == mark && ids.contains(i.as_str())));
-        self.retryable.retain(|(m, i)| !(*m == mark && ids.contains(i.as_str())));
+        self.unsaved.retain(|p| !(p.mark == mark && ids.contains(p.id.as_str())));
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::take(&dir)?;
@@ -592,47 +597,46 @@ impl PluginMarks {
             for (id, value) in changes {
                 next.apply(&(mark, id.clone(), *value));
             }
-            self.write(&dir, next).map_err(|r| match r {
+            self.write(&dir, temp.as_deref().expect("settings folder was checked"), next).map_err(|r| match r {
                 Refusal::NotSaved(why) => why,
                 Refusal::Refused => String::new(),
             })
         })();
-        if saved.is_err() && retryable {
-            self.unsaved.extend(changes.iter().map(|(id, value)| (mark, id.clone(), *value)));
-            self.retryable.extend(changes.iter().map(|(id, _)| (mark, id.clone())));
-        } else if saved.is_err() {
-            self.unsaved.extend(previous);
-            self.retryable.extend(previous_retryable);
+        if let Err(ref why) = saved {
+            let can_retry = retryable && !why.contains("larger than");
+            // Failed calls still affect this run. A current attempted value replaces an older
+            // overlay unless the prior value was already authoritative and this call lacked access.
+            for (id, value) in changes {
+                self.unsaved.push(PendingMark { mark, id: id.clone(), value: *value, retryable: can_retry });
+            }
         }
         saved
     }
 
     /// Writes `next` as the file, beside its final name and moved over it, with the inserts this run couldn't save
     /// yet (any save carries them, not only the next insert's). The caller holds the save lock.
-    fn write(&mut self, dir: &Path, mut next: SavedMarks) -> Result<(), Refusal> {
+    fn write(&mut self, dir: &Path, tmp: &Path, mut next: SavedMarks) -> Result<(), Refusal> {
         // Older unsaved marks are applied before this save's already-applied mutation, so a
         // current explicit value always wins while unrelated marks survive a later save.
         for change in &self.unsaved {
-            if self.retryable.iter().any(|(m, i)| *m == change.0 && i == &change.1) {
-                next.apply(change);
+            if change.retryable {
+                next.apply(&(change.mark, change.id.clone(), change.value));
             }
         }
         merge_recent(&mut next.recent, &self.unsaved_recent);
         // Compact, and never larger than a reader accepts.
         let text = serde_json::to_string(&next).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         if text.len() as u64 > MAX_PREFS_BYTES {
+            for pending in &mut self.unsaved {
+                pending.retryable = false;
+            }
             return Err(Refusal::NotSaved(format!("plugin favorites would be larger than {MAX_PREFS_BYTES} bytes")));
         }
         let path = dir.join(PREFS_FILE);
-        // A name of this save's own: two saves never write the same part file.
-        static SAVES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let tmp = dir.join(format!("{PREFS_FILE}.{}.{n}.tmp", std::process::id()));
-        crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
+        crate::io::replace_file(tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         self.disk = next;
         self.content = Some(hash(text.as_bytes()));
-        self.unsaved.retain(|(m, i, _)| !self.retryable.iter().any(|(rm, ri)| *rm == *m && ri == i));
-        self.retryable.clear();
+        self.unsaved.retain(|pending| !pending.retryable);
         // A permitted insert now saved settles one of the same plugin that a call's roots kept out of the file.
         let written = std::mem::take(&mut self.unsaved_recent);
         self.denied_recent.retain(|r| !written.contains(r));
