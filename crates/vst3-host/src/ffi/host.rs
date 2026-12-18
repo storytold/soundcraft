@@ -304,7 +304,9 @@ pub(crate) const CONN_CAP: usize = 1024;
 /// The VST3 SDK prescribes this proxy between a component and its controller instead of a
 /// direct `connect`: a direct link runs the receiver's `notify` on the sender's thread, and
 /// NI instruments' processors post every block, so their controllers did browser/database
-/// work per block on the audio thread and pinned every core (#1358).
+/// work per block on the audio thread and pinned every core (#1358). Deferred delivery costs
+/// the sender the peer's return value: `notify` reports whether the message was accepted for
+/// dispatch, not whether the peer handled it; a peer's refusal surfaces in the delivery log.
 pub(crate) struct ConnProxy {
     /// The peer's connection point, registered by `connect`.
     target: Mutex<Option<ComPtr<sv::IConnectionPoint>>>,
@@ -312,11 +314,18 @@ pub(crate) struct ConnProxy {
     queue: Mutex<VecDeque<ComPtr<sv::IMessage>>>,
     /// Set once a full queue has been reported, so a chatty sender doesn't spam the log.
     warned_full: AtomicBool,
+    /// Set once the peer's refusal of a delivered message has been reported.
+    warned_rejected: AtomicBool,
 }
 
 impl Default for ConnProxy {
     fn default() -> Self {
-        ConnProxy { target: Mutex::new(None), queue: Mutex::new(VecDeque::with_capacity(CONN_CAP)), warned_full: AtomicBool::new(false) }
+        ConnProxy {
+            target: Mutex::new(None),
+            queue: Mutex::new(VecDeque::with_capacity(CONN_CAP)),
+            warned_full: AtomicBool::new(false),
+            warned_rejected: AtomicBool::new(false),
+        }
     }
 }
 
@@ -336,7 +345,12 @@ impl ConnProxy {
         for m in queue {
             // SAFETY: the peer's connection point lives while the instance does; the caller
             // holds the link lock that guards that lifetime.
-            unsafe { t.notify(m.as_ptr()) };
+            let r = unsafe { t.notify(m.as_ptr()) };
+            // The sender cannot see this result — it already got its `kResultOk` for accepted-
+            // for-dispatch back in `notify` — so a peer's refusal is at least diagnosable here.
+            if r != sb::kResultOk && !self.warned_rejected.swap(true, Ordering::Relaxed) {
+                log::warn!("vst3: a plugin refused a delivered connection message ({r:#x}); the sender cannot retry it");
+            }
         }
     }
 }
