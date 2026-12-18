@@ -290,6 +290,8 @@ pub struct PluginMarks {
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
     /// laid over the file's marks for the rest of the run.
     unsaved: Vec<(Mark, String, bool)>,
+    /// Subset whose original call had access to the exact settings paths and may be retried.
+    retryable: Vec<(Mark, String)>,
     /// The inserts this run couldn't save to the recent list, newest first: laid over the file's list, and merged
     /// into it at the next save (only these, never a stale copy of the whole list).
     unsaved_recent: Vec<String>,
@@ -440,6 +442,17 @@ impl PluginMarks {
         self.dir.is_some()
     }
 
+    /// Whether a later save in this call's authority could legitimately retry marks left in memory.
+    /// Keep the check conservative and tied to the exact settings, lock, and preferences paths.
+    fn may_retry(&self) -> bool {
+        let Some(dir) = &self.dir else { return false };
+        crate::file_access::check_read(dir.join(PREFS_FILE)).is_ok()
+            && crate::file_access::check_write(dir).is_ok()
+            && crate::file_access::check_write(dir.join(LOCK_FILE)).is_ok()
+            && crate::file_access::check_write(dir.join(PREFS_FILE)).is_ok()
+            && crate::file_access::check_write(dir.join(format!("{PREFS_FILE}.{}.0.tmp", std::process::id()))).is_ok()
+    }
+
     /// Are the marks in force all in the file?
     pub fn saved(&self) -> bool {
         self.dir.is_some() && self.readable && self.unsaved.is_empty() && self.unsaved_recent.is_empty() && self.denied_recent.is_empty()
@@ -497,6 +510,7 @@ impl PluginMarks {
         let pending = self.unsaved.iter().position(|(m, i, _)| *m == mark && i == id).map(|at| self.unsaved.remove(at));
         // A toggle of a mark this run couldn't save flips that mark, not the file's.
         let value = value.or_else(|| pending.as_ref().map(|(_, _, v)| !*v));
+        let retryable = self.may_retry();
         let (value, saved) = match self.write_through(mark, id, value, may_mark) {
             Ok(v) => (v, Ok(())),
             Err(Refusal::Refused) => {
@@ -505,14 +519,22 @@ impl PluginMarks {
             }
             Err(Refusal::NotSaved(why)) => {
                 // Decided from the marks in force this run: the file's, if read, and this run's.
-                self.unsaved.extend(pending);
                 let now = self.current().has(mark, id);
                 let value = value.unwrap_or(!now);
                 if value && !may_mark {
+                    self.unsaved.extend(pending);
                     return SetOutcome::Refused;
                 }
-                self.unsaved.retain(|(m, i, _)| !(*m == mark && i == id));
-                self.unsaved.push((mark, id.to_string(), value));
+                if retryable {
+                    self.unsaved.retain(|(m, i, _)| !(*m == mark && i == id));
+                    self.unsaved.push((mark, id.to_string(), value));
+                    self.retryable.retain(|(m, i)| !(*m == mark && i == id));
+                    self.retryable.push((mark, id.to_string()));
+                } else {
+                    self.unsaved.extend(pending);
+                    self.unsaved.retain(|(m, i, _)| !(*m == mark && i == id));
+                    self.unsaved.push((mark, id.to_string(), value));
+                }
                 (value, Err(why))
             }
         };
@@ -551,8 +573,12 @@ impl PluginMarks {
     /// off). When the file can't be written the changes still hold for this run, and the reason comes back.
     pub fn set_changes(&mut self, mark: Mark, changes: &[(String, bool)]) -> Result<(), String> {
         self.changes += 1;
+        let retryable = self.may_retry();
         let ids: std::collections::HashSet<&str> = changes.iter().map(|(id, _)| id.as_str()).collect();
+        let previous: Vec<_> = self.unsaved.iter().filter(|(m, i, _)| *m == mark && ids.contains(i.as_str())).cloned().collect();
+        let previous_retryable: Vec<_> = self.retryable.iter().filter(|(m, i)| *m == mark && ids.contains(i.as_str())).cloned().collect();
         self.unsaved.retain(|(m, i, _)| !(*m == mark && ids.contains(i.as_str())));
+        self.retryable.retain(|(m, i)| !(*m == mark && ids.contains(i.as_str())));
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
             let _lock = SaveLock::take(&dir)?;
@@ -571,8 +597,12 @@ impl PluginMarks {
                 Refusal::Refused => String::new(),
             })
         })();
-        if saved.is_err() {
+        if saved.is_err() && retryable {
             self.unsaved.extend(changes.iter().map(|(id, value)| (mark, id.clone(), *value)));
+            self.retryable.extend(changes.iter().map(|(id, _)| (mark, id.clone())));
+        } else if saved.is_err() {
+            self.unsaved.extend(previous);
+            self.retryable.extend(previous_retryable);
         }
         saved
     }
@@ -580,6 +610,13 @@ impl PluginMarks {
     /// Writes `next` as the file, beside its final name and moved over it, with the inserts this run couldn't save
     /// yet (any save carries them, not only the next insert's). The caller holds the save lock.
     fn write(&mut self, dir: &Path, mut next: SavedMarks) -> Result<(), Refusal> {
+        // Older unsaved marks are applied before this save's already-applied mutation, so a
+        // current explicit value always wins while unrelated marks survive a later save.
+        for change in &self.unsaved {
+            if self.retryable.iter().any(|(m, i)| *m == change.0 && i == &change.1) {
+                next.apply(change);
+            }
+        }
         merge_recent(&mut next.recent, &self.unsaved_recent);
         // Compact, and never larger than a reader accepts.
         let text = serde_json::to_string(&next).map_err(|e| Refusal::NotSaved(e.to_string()))?;
@@ -594,6 +631,8 @@ impl PluginMarks {
         crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         self.disk = next;
         self.content = Some(hash(text.as_bytes()));
+        self.unsaved.retain(|(m, i, _)| !self.retryable.iter().any(|(rm, ri)| *rm == *m && ri == i));
+        self.retryable.clear();
         // A permitted insert now saved settles one of the same plugin that a call's roots kept out of the file.
         let written = std::mem::take(&mut self.unsaved_recent);
         self.denied_recent.retain(|r| !written.contains(r));

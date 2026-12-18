@@ -770,6 +770,30 @@ mod tests {
     }
 
     #[test]
+    fn a_transient_settings_failure_retries_marks_on_the_next_authorized_save() {
+        let dir = settings_dir("transient-write");
+        let prefs = dir.join(crate::plugin_catalog::PREFS_FILE);
+        // A directory at the file path makes the first read/write fail without changing
+        // automation roots or simulating access outside the user's settings folder.
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::create_dir(&prefs).unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let first = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert_eq!(first["saved"], false);
+        assert!(list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()));
+
+        std::fs::remove_dir(&prefs).unwrap();
+        let second = e.execute("plugins.set_hidden", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+        assert_eq!(second["saved"], true);
+        let mut later = Engine::default();
+        later.set_settings_dir(&dir);
+        assert!(list(&mut later, json!({"favorites": true})).contains(&"compressor".to_string()));
+        assert!(list(&mut later, json!({"hidden": true})).contains(&"room_reverb".to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_oversized_file_is_moved_aside_unread() {
         let dir = settings_dir("huge");
         let file = dir.join(crate::plugin_catalog::PREFS_FILE);
