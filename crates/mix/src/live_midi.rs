@@ -596,20 +596,17 @@ impl LiveNotes {
     }
 
     /// The instrument rendered a block after an audition's tail, `peak` its loudest sample.
-    /// `playing`: the transport runs, which renders every block and resets the instrument when
-    /// it stops, so the watch ends there. While a live key holds a note the watch waits for it.
-    /// Otherwise it ends after `quiet` silent frames in a row, or `cap` frames in all. True when
-    /// it ends while stopped: the caller fades this block out, then sends `all_notes_off` and
-    /// resets the instrument, so nothing of the audition is left to sound again later.
+    /// While the transport plays (`playing`, which renders every block) or a live key holds a
+    /// note, the watch waits: playback that reaches its end stops without a reset, so the watch
+    /// has to go on after it. Otherwise it ends after `quiet` silent frames in a row, or `cap`
+    /// frames in all. True when it ends: the caller fades this block out, then sends
+    /// `all_notes_off` and resets the instrument, so nothing of the audition is left to sound
+    /// again later.
     pub(crate) fn audition_rendered(&mut self, playing: bool, peak: f32, frames: usize, (quiet, cap): (usize, usize)) -> bool {
         if !self.audition_ringing {
             return false;
         }
-        if playing {
-            self.end_ringing();
-            return false;
-        }
-        if self.live_held() {
+        if playing || self.live_held() {
             self.audition_rung = 0;
             self.audition_quiet = 0;
             return false;
@@ -979,10 +976,16 @@ mod tests {
             assert!(blocks < 100, "the cap ends it");
         }
         assert!(!live.auditioning(), "nothing is left to render after the reset");
-        // Playing renders every block and resets at the stop: the watch ends with no reset.
+        // While playing, the watch waits however long, silent or not; when the playback runs
+        // to its end (no reset there), it goes on and ends with a reset.
         ring(&mut live, &mut log, 64);
-        assert!(!live.audition_rendered(true, 0.5, 600, limits));
-        assert!(!live.auditioning());
+        for _ in 0..100 {
+            assert!(!live.audition_rendered(true, 0.0, 600, limits));
+        }
+        assert!(live.auditioning(), "still watched after playback ran past the cap");
+        assert!(!live.audition_rendered(false, 0.0, 600, limits));
+        assert!(!live.audition_rendered(false, 0.0, 600, limits));
+        assert!(live.audition_rendered(false, 0.0, 600, limits), "stopped: a silent run ends it with a reset");
     }
 
     #[test]

@@ -484,6 +484,10 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 }
                 inst.plugin.all_notes_off();
                 inst.plugin.reset();
+                // The reset also cleared the controllers: live input's (a bend held, the mod
+                // wheel) are sent again; the clips' are chased when playback starts.
+                strip.live.resend_controllers(inst.plugin.as_mut());
+                strip.chase = true;
             }
         }
     }

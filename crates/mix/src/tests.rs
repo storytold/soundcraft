@@ -2280,6 +2280,120 @@ fn a_long_release_rings_out_past_the_audition_tail_then_the_instrument_is_reset(
     }
 }
 
+/// An instrument whose released note rings for four seconds, whatever its controllers; it logs
+/// the MIDI it is sent, and a reset as `[0xFF, 0, 0]`.
+struct Ringer {
+    inner: Box<dyn Plugin>,
+    held: bool,
+    ring: usize,
+    log: Arc<std::sync::Mutex<Vec<[u8; 3]>>>,
+}
+
+impl Plugin for Ringer {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        (self.held, self.ring) = (false, 0);
+        self.log.lock().unwrap().push([0xFF, 0, 0]);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let level = if self.held || self.ring > 0 { 0.5 } else { 0.0 };
+        io.iter_mut().for_each(|c| c.iter_mut().take(frames).for_each(|x| *x = level));
+        if !self.held {
+            self.ring = self.ring.saturating_sub(frames);
+        }
+    }
+    fn note_on(&mut self, _: usize, _: u8, _: u8) {
+        self.held = true;
+    }
+    fn note_off(&mut self, _: usize, _: u8) {
+        (self.held, self.ring) = (false, 4 * 48_000);
+    }
+    fn all_notes_off(&mut self) {
+        self.held = false;
+    }
+    fn midi(&mut self, _: usize, msg: [u8; 3]) {
+        self.log.lock().unwrap().push(msg);
+    }
+}
+
+/// A session with one instrument track playing a [`Ringer`], and an engine that has it.
+fn ringer_session(armed: bool) -> (Session, TrackId, MixEngine, Arc<std::sync::Mutex<Vec<[u8; 3]>>>) {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.ringer"));
+    s.track_mut(t).unwrap().mixer.record_arm = armed;
+    let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let ringer = Ringer { inner: soundcraft_dsp::create("gain").unwrap(), held: false, ring: 0, log: Arc::clone(&log) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.ringer".into(), ch: 2, plugin: Box::new(ringer) }]);
+    (s, t, eng, log)
+}
+
+#[test]
+fn a_held_bend_is_sent_again_after_the_ringing_reset() {
+    let (s, t, mut eng, log) = ringer_session(true);
+    let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+    // A device bends up and holds it; the editor sounds a note and lets go.
+    let bend = [0xE0, 0, 0x60];
+    live_peak(&mut eng, &s, &[(bend[0], bend[1], bend[2])], 1);
+    audition_peak(&mut eng, &s, &[on], 4);
+    audition_peak(&mut eng, &s, &[off], 1);
+    let mut blocks = 0;
+    while eng.auditioning() {
+        audition_peak(&mut eng, &s, &[], 1);
+        blocks += 1;
+        assert!(blocks < 48_000 * 40 / 512, "the ring ends");
+    }
+    let log = log.lock().unwrap();
+    let reset = log.iter().rposition(|m| *m == [0xFF, 0, 0]).expect("the ring ended with a reset");
+    assert!(log[reset..].contains(&bend), "the bend still held is sent again after the reset: {log:?}");
+}
+
+#[test]
+fn a_release_playback_runs_to_its_end_on_rings_out_then_resets() {
+    let (s, t, mut eng, log) = ringer_session(false);
+    let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+    let (mut out, mut pos) = (vec![vec![0.0f32; 512]; 2], 0i64);
+    let mut play = |eng: &mut MixEngine, auditions: &[Audition], blocks: usize| {
+        eng.monitor_only = false;
+        eng.audition.clear();
+        eng.audition.extend_from_slice(auditions);
+        for _ in 0..blocks {
+            eng.render(&s, pos, 512, &mut out);
+            eng.audition.clear();
+            pos += 512;
+        }
+    };
+    // Released while playing, and the playback reaches its end a second later: no Stop, no reset.
+    play(&mut eng, &[on], 4);
+    play(&mut eng, &[off], 48_000 / 512);
+    assert!(eng.auditioning(), "the release is still watched when playback ends");
+    let mut blocks = 0;
+    while eng.auditioning() {
+        audition_peak(&mut eng, &s, &[], 1);
+        blocks += 1;
+        assert!(blocks < 48_000 * 40 / 512, "the ring ends");
+    }
+    assert_eq!(log.lock().unwrap().last(), Some(&[0xFF, 0, 0]), "stopped, it rang out and the instrument was reset");
+    // Nothing is left to sound with the next audition: a new note's release is the only ring.
+    let first = audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::AllOff }], 1);
+    assert!(first <= AUDITION_SILENT, "no frozen voice resumes ({first})");
+}
+
 #[test]
 fn an_auditioned_note_outlasts_a_device_release_and_ends_with_all_off_or_a_loss() {
     let mut s = synth_session(-6.0);
@@ -2367,6 +2481,12 @@ fn an_audition_released_in_the_block_of_the_clips_note_off_lets_the_clip_end_its
         eng.render(&s, b * 512, 512, &mut out);
     }
     assert!(peak(&out[0]) < 1e-4, "the clip's note-off in the release's block did not end the note");
+    // Playback renders every block, so the audition's watch waits; stopped (here, as at the
+    // playback's end, without a reset) it ends once the instrument has been silent a while.
+    eng.monitor_only = true;
+    for _ in 0..=(AUDITION_QUIET_SECS * 48_000.0 / 512.0) as usize + 1 {
+        eng.render(&s, 600 * 512, 512, &mut out);
+    }
     assert!(!eng.auditioning());
 }
 

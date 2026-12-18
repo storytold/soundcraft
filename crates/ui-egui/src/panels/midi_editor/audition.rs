@@ -95,7 +95,8 @@ fn sound(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8, until: Opt
         // The engine refused it; `run` put the reason on the status line.
         Err(_) => {}
     }
-    app.forward_auditions();
+    // `run` sent it to the player already, or it is pending behind a Stop or a session update and
+    // goes at the end of the frame; sending it from here would pass them.
 }
 
 /// The player's audition queue was full when the frame's waiting auditions went out: they were
@@ -112,7 +113,6 @@ pub(crate) fn dropped(app: &mut SoundApp) {
 pub(crate) fn release(app: &mut SoundApp) {
     if let Some(h) = app.midi.audition.held.take() {
         let _ = app.run("midi.audition", json!({"track": h.track.0, "note": h.pitch, "on": false}));
-        app.forward_auditions();
     }
 }
 
@@ -336,5 +336,37 @@ mod tests {
         });
         assert!(dropped, "a note dropped after it was told as pending is not lit as playing");
         assert!(app.ui.status.contains("not heard"), "and the status line says so: {}", app.ui.status);
+    }
+
+    #[test]
+    fn a_key_pressed_after_a_stop_waits_for_it_and_a_drop_then_turns_it_off() {
+        let (mut app, a, _) = app();
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        let ctx = egui::Context::default();
+        let waiting =
+            |app: &SoundApp| app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Audition { .. }));
+        // A Stop is asked for, then a key pressed in the same pass: the key's note waits for it.
+        app.run("transport.stop", json!({})).unwrap();
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert!(waiting(&app), "the note does not go to the player before the Stop");
+        assert_eq!(app.midi.audition.sounding(a), Some(60), "it is lit while it waits");
+        app.handle_transport(0.0);
+        app.forward_auditions_in_frame();
+        assert!(!waiting(&app), "it goes after the Stop");
+        // Again, with the player's queue full when the frame sends it: the key goes dark.
+        let dropped = (62..67).any(|pitch| {
+            app.run("transport.stop", json!({})).unwrap();
+            pass(&mut app, &ctx, true, |app| hold(app, a, pitch));
+            assert_eq!(app.midi.audition.sounding(a), Some(pitch));
+            app.handle_transport(0.0);
+            let p = app.player.as_ref().expect("a player");
+            while p.audition(a, soundcraft_mix::AuditionEvent::AllOff) {}
+            app.forward_auditions_in_frame();
+            app.midi.audition.sounding(a).is_none()
+        });
+        assert!(dropped, "a pressed key whose note was dropped is not lit");
+        assert!(app.ui.status.contains("not heard"), "{}", app.ui.status);
     }
 }
