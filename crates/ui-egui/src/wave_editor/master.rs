@@ -50,7 +50,8 @@ impl Editor {
             ui.label(text("Momentary LUFS sampled once per second"));
         }
         let r = ui.label(text("New master WAV path"));
-        ui.text_edit_singleline(&mut lab.master_path).labelled_by(r.id);
+        let enabled = !lab.running();
+        ui.add_enabled(enabled, egui::TextEdit::singleline(&mut lab.master_path)).labelled_by(r.id);
         if ui.button(text("Export and verify WAV")).clicked() {
             self.launch(ui, app, "master", Action::Export);
         }

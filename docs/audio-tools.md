@@ -8,6 +8,8 @@ $python = Join-Path $env:LOCALAPPDATA 'SoundCraft\demucs\Scripts\python.exe'
 & $python -m pip install scipy==1.15.3
 ```
 
+On Unix, run `~/.local/share/soundcraft/demucs/bin/python -m pip install scipy==1.15.3` in the base environment.
+
 Open Clip > Waveform Editor > Audio tools. These offline tools work on both channels
 of the current selection. Preview runs in isolation. Apply creates private media
 and can be undone. Keep the selection unchanged until the background job completes.
@@ -70,3 +72,5 @@ non-vocal sources in an existing folder. Use a fresh folder to avoid name collis
 
 For one clip, clip.wave_stems accepts backend extended, whole, six and gpu.
 The returned device reports the actual inference backend.
+
+When fitting an arrangement to duration, stretching applies to the complete arrangement, including any pickup and tail. The boundary material stays in sequence, but its timing can change.

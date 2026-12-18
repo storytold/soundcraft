@@ -18,6 +18,9 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     if params["backend"] == "extended" {
         return extended(source, params, cancel, |_| {});
     }
+    if cancel() {
+        return Err(bad(ID, "Separation cancelled"));
+    }
     let data = files::interval(&source, &params)?;
     let (_, clip) = source.find_clip(clip_id(&params, ID)?).ok_or_else(|| bad(ID, "Missing clip"))?;
     let offset = files::page_number(&params)? * files::PAGE + params["start"].as_u64().unwrap_or_default() as usize;
@@ -75,7 +78,7 @@ pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let prepared = match e.prepared_stems.take() {
         Some(job) => job,
-        None => prepare(e.session_arc(), p.clone(), || false)?,
+        None => prepare(e.session_arc(), p.clone(), synchronous_deadline())?,
     };
     let start = prepared.start;
     let s = e.session_mut();
@@ -145,7 +148,15 @@ pub fn extended(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool, 
     let page = files::page_number(&params)?.checked_mul(files::PAGE).ok_or_else(|| bad(ID, "Page overflow"))?;
     let length = usize::try_from(clip.length).unwrap_or_default();
     let frame = |k: &str, default: usize| params[k].as_u64().map_or(default, |n| page.saturating_add(n as usize));
-    let (a, b) = if whole { (0, length) } else { (frame("start", page), frame("end", length)) };
+    let limit = page.saturating_add(files::PAGE).min(length);
+    let (a, b) = if whole {
+        (0, length)
+    } else {
+        if ["start", "end"].iter().any(|k| params.get(*k).is_some_and(|v| v.as_u64().is_none_or(|n| n > files::PAGE as u64))) {
+            return Err(bad(ID, "Invalid page endpoint"));
+        }
+        (frame("start", page), frame("end", limit))
+    };
     let n = if params["six"] == true { 6 } else { 4 };
     if clip.stretch != 1.
         || !(1..=2).contains(&channels)
@@ -209,5 +220,22 @@ impl Prepared {
         }
         self.staged = Some(Staged::create(path, &AudioBuffer { channels: mix, sample_rate: self.source.sample_rate.hz() })?);
         Ok(self)
+    }
+}
+
+// Synchronous automation shares the dispatch loop. Leave headroom for the reply.
+// Background jobs use their own cancellation token instead.
+fn synchronous_deadline() -> impl Fn() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    move || {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            start.elapsed() >= std::time::Duration::from_secs(80)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
     }
 }

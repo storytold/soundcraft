@@ -20,7 +20,7 @@ impl Drop for Active {
 }
 #[derive(Default)]
 pub(super) struct Manager {
-    queue: std::collections::VecDeque<Value>,
+    queue: std::collections::VecDeque<(Value, Arc<soundcraft_model::Session>)>,
     active: Option<Active>,
     selected: Vec<u64>,
     six: bool,
@@ -121,7 +121,7 @@ impl Editor {
             m.warning.clear();
             params["output_folder"] = json!(m.folder);
             params["whole"] = json!(m.whole);
-            m.queue.push_back(params);
+            m.queue.push_back((params, app.engine.session_arc()));
             ui.ctx().request_repaint();
         }
     }
@@ -188,8 +188,19 @@ impl Editor {
                 }
             }
         }
-        if let Some(p) = m.queue.pop_front() {
+        if let Some((p, queued)) = m.queue.pop_front() {
             let source = app.engine.session_arc();
+            let id = soundcraft_model::ClipId(p["clip"].as_u64().unwrap_or_default());
+            let same = queued.find_clip(id).zip(source.find_clip(id)).is_some_and(|((t, a), (u, b))| {
+                t == u
+                    && a == b
+                    && a.source().is_some_and(|src| queued.pool.get(src).zip(source.pool.get(src)).is_some_and(|(x, y)| Arc::ptr_eq(x, y)))
+            });
+            if !same || source.sample_rate != queued.sample_rate {
+                m.queue.clear();
+                self.message = text("Queued recording changed. Select the clips again.").to_owned();
+                return;
+            }
             let flag = Arc::new(AtomicBool::new(false));
             let cancel = flag.clone();
             let percent = Arc::new(AtomicUsize::new(0));

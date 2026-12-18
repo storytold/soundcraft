@@ -32,13 +32,17 @@ def transcribe(x, rate, p):
 
 def process(x, rate, p):
     words = p.get("words") or transcribe(x, rate, p)
+    duration = x.shape[1] / rate
+    for w in words:
+        if not 0 <= w["start"] <= w["end"] <= duration:
+            raise ValueError("Invalid word timing")
     skip = []
     previous = ""
-    last = 0
+    last = prior_start = 0
     limit = number(p, "pause", .45, .05, 5.)
     for w in words:
         a, b = round(w["start"]*rate), round(w["end"]*rate)
-        if not 0 <= a <= b <= x.shape[1]+rate*.1 or a < last-rate*.1:
+        if not 0 <= a <= b <= x.shape[1] or a < prior_start:
             raise ValueError("Invalid word timing")
         token = w["text"].lower().strip(".,!?- ")
         filler = token in ("\u00e4h","\u00e4hm","\u00f6hm","uh","um","erm","hm")
@@ -48,7 +52,7 @@ def process(x, rate, p):
         if last and p.get("pauses") and a-last > rate*limit:
             keep = int(rate*limit/2)
             skip.append((last+keep,a-keep))
-        previous, last = token, b
+        previous, last, prior_start = token, max(last, b), a
     keep = np.ones(x.shape[1],dtype=bool)
     for a,b in skip:
         keep[a:b] = False

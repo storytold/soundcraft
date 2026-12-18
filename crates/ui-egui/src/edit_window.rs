@@ -201,6 +201,8 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
     let clip_rect = Rect::from_min_max(pos2(full.min.x, tl.min.y), pos2(full.max.x, tl.max.y));
     let grid = clips::GridLines::new(app.engine.session(), tl);
     let grid_revision = app.engine.revision;
+    app.edit_layout.marker_lines = overlay::MarkerLines::new(app.engine.session(), tl);
+    app.edit_layout.marker_lines.draw(&ui.painter().with_clip_rect(tl), tl);
     let rows = app.edit_layout.rows.clone();
     for &(id, r) in &rows {
         let row = rect(r);
@@ -209,6 +211,12 @@ fn main_area_content(app: &mut SoundApp, ui: &mut Ui) {
             child.set_clip_rect(clip_rect);
             track_row(app, &mut child, TrackId(id), row, tl, &cols, &grid);
         }
+    }
+    // Each row's border crosses the gutter below it after the lines above were drawn, so the
+    // gutters get them again; the lanes keep theirs under the clips.
+    let gutters = ui.painter().with_clip_rect(tl);
+    for (_, r) in &app.edit_layout.rows {
+        app.edit_layout.marker_lines.draw(&gutters, Rect::from_min_max(pos2(tl.min.x, r[3]), pos2(tl.max.x, r[3] + 1.0)));
     }
     let scroll = (app.edit_layout.scroll_y, app.edit_layout.max_scroll_y(tl.height()));
     let bounds = Rect::from_min_max(clip_rect.min, tl.max);

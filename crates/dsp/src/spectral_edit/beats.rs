@@ -77,7 +77,13 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     }
     if let Some(mut grid) = adaptive::follow(&x, rate, hop) {
         if let [.., a, b] = grid.beats.as_slice()
-            && (b + (b - a)).abs_diff(n) <= hop / 2
+            && {
+                let tail = &grid.beats[grid.beats.len().saturating_sub(6)..];
+                let period = b - a;
+                let stable = tail.windows(2).all(|p| (p[1] - p[0]).abs_diff(period) <= hop * 2);
+                let fitted = if stable { (b - tail[0]) / (tail.len() - 1) } else { period };
+                (b + fitted).abs_diff(n) <= hop || (b + period).abs_diff(n) <= hop / 2
+            }
             && *b < n
         {
             grid.beats.push(n);
@@ -130,6 +136,8 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
         }
         pos += lag;
     }
+    let supported = hits.last()?.0 as usize + 1;
+    strength.truncate(supported);
     if hits.len() < 5 || hits.len() * 2 < strength.len() {
         return None;
     }
@@ -140,7 +148,7 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     let mut beats: Vec<_> = (0..strength.len()).map(|i| ((offset + i as f64 * step) * hop as f64).round() as usize).take_while(|i| *i < n).collect();
     let nearest = ((n as f64 / hop as f64 - offset) / step).round();
     let boundary = ((offset + nearest * step) * hop as f64).round() as usize;
-    if boundary.abs_diff(n) <= hop / 2 {
+    if nearest <= supported as f64 && boundary.abs_diff(n) <= hop / 2 {
         if beats.last().is_some_and(|b| b.abs_diff(n) <= hop / 2) {
             beats.pop();
         }
