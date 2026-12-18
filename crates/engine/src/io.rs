@@ -3400,7 +3400,9 @@ mod export_replacement_tests {
     }
 
     /// A user's file named like the copy an interrupted save keeps is not that copy: saving a preset,
-    /// new or replaced, leaves it alone.
+    /// new or replaced, leaves it alone. Where a replacement is written in place (Unix other than
+    /// Linux), that file is in the way of the copy such a save keeps, so replacing the preset is
+    /// refused, naming it, and both files stay as they were.
     #[test]
     fn saving_keeps_a_users_file_named_like_the_saving_copy() {
         let dir = scratch("users-copy-name");
@@ -3408,8 +3410,15 @@ mod export_replacement_tests {
         let theirs = dir.join("vox.json.old-while-saving");
         std::fs::write(&theirs, b"my own notes").unwrap();
         write_file_replacing(file.to_str().unwrap(), b"first").unwrap();
-        write_file_replacing(file.to_str().unwrap(), b"second").unwrap();
-        assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        let second = write_file_replacing(file.to_str().unwrap(), b"second");
+        if cfg!(all(unix, not(target_os = "linux"))) {
+            let err = second.expect_err("a replacement in place is refused while the user's file holds the copy's name").to_string();
+            assert!(err.contains("old-while-saving"), "the refusal names the file in the way: {err}");
+            assert_eq!(std::fs::read(&file).unwrap(), b"first", "the preset was not touched");
+        } else {
+            second.unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), b"second");
+        }
         assert_eq!(std::fs::read(&theirs).unwrap(), b"my own notes", "the user's file was kept");
         let _ = std::fs::remove_dir_all(&dir);
     }
