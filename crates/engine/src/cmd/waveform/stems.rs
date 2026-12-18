@@ -27,7 +27,16 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
 impl Prepared {
     pub fn install(self, e: &mut Engine) -> Result<Value> {
         let p = self.params.clone();
-        if !Arc::ptr_eq(&self.source, &e.session_arc()) || e.transport.recording {
+        let id = clip_id(&p, ID)?;
+        let same = |other: &Session| {
+            let Some((track, c)) = self.source.find_clip(id) else { return false };
+            let Some(source) = c.source() else { return false };
+            other.sample_rate == self.source.sample_rate
+                && other.tracks.len() == self.source.tracks.len()
+                && other.find_clip(id).is_some_and(|(t, v)| track == t && c == v)
+                && self.source.pool.get(source).zip(other.pool.get(source)).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+        };
+        if (!Arc::ptr_eq(&self.source, &e.session_arc()) && !same(e.session())) || e.transport.recording {
             return Err(bad(ID, "Session changed during separation"));
         }
         e.prepared_stems = Some(self);

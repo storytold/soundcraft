@@ -4,6 +4,7 @@ use soundcraft_dsp::spectral_edit::beats::Grid;
 pub(super) struct Rhythm {
     pub grid: Option<Grid>,
     bar: usize,
+    pub(super) bar_message: Option<String>,
     beat: usize,
 }
 impl Editor {
@@ -35,6 +36,7 @@ impl Editor {
             ui.label(crate::localized_format!("{} BPM at sample {}", format!("{:.1}", g.tempo[i]), g.beats[i]));
             if ui.button(text("Select beat")).clicked() {
                 self.selection = g.beats[i]..g.beats[i + 1];
+                self.message.clear();
                 self.view = 0..self.audio[0].len();
                 self.column = 0;
                 self.peaks.clear();
@@ -51,6 +53,7 @@ impl Editor {
                     let i = first + (self.rhythm.bar.clamp(1, count) - 1) * m;
                     self.selection = g.beats[i]..g.beats[i + m];
                     self.message = crate::localized_format!("Bar {}, samples {} to {}", self.rhythm.bar, self.selection.start, self.selection.end);
+                    self.rhythm.bar_message = Some(self.message.clone());
                     self.view = 0..self.audio[0].len();
                     self.column = 0;
                     self.peaks.clear();

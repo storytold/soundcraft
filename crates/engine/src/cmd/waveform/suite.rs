@@ -24,14 +24,20 @@ impl Render {
     pub fn preview(self) -> Result<(Session, soundcraft_time::Range)> {
         use soundcraft_model::{ChannelFormat, Clip, TrackKind};
         let mut s = Session { sample_rate: self.source.sample_rate, ..Session::default() };
+        let id = super::clip_id(&self.params, EDIT)?;
+        let (_, original) = self.source.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
+        let at = original
+            .start
+            .saturating_add((files::page_number(&self.params)? * files::PAGE) as i64)
+            .saturating_add(self.params["start"].as_i64().unwrap_or_default());
         let len = self.audio[0].len() as i64;
         let format = if self.audio.len() == 1 { ChannelFormat::Mono } else { ChannelFormat::Stereo };
         let rate = s.sample_rate.hz();
         let src = crate::io::add_source(&mut s, "Preview", AudioBuffer { sample_rate: rate, channels: self.audio }, None, FileFormat::Wav);
         let tid = s.add_track(TrackKind::Audio, format, None);
         let id = s.new_clip_id();
-        crate::edit::place_clip(&mut s, tid, Clip::audio(id, "Preview", src, 0, 0, len));
-        Ok((s, soundcraft_time::Range::new(0, len)))
+        crate::edit::place_clip(&mut s, tid, Clip::audio(id, "Preview", src, 0, at, len));
+        Ok((s, soundcraft_time::Range::new(at, at.saturating_add(len))))
     }
 }
 

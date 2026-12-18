@@ -223,10 +223,15 @@ Queued waveform commands expire if the document revision changes. Once a wavefor
 command starts, the server waits for its real outcome. If your client loses its
 connection, inspect the current project and any output before retrying.
 
-## Waveform commands in an agent session
+## Waveform commands through the open-window agent channel
 
-Read the numeric `waveform_revision` from `session.inspect` and include it in
+For open-window agent requests only, read the numeric `waveform_revision` from `session.inspect` and include it in
 the command's inner `params` for `clip.wave*` and `file.wave*`. Inspect again
-after a change. Use the local editor for the sample clipboard and editor
-gestures. Personal control binds queued commands automatically. Scripted
+after a change. Use the local editor for selection gestures. Personal control binds queued commands automatically and accepts an explicit inspected revision. Scripted
 processor launches require the same opt-in as direct requests.
+
+Use a private output directory for WAV exports. The application refuses
+existing destinations and checks file identity around publication. The
+portable publication step uses filenames and assumes that no other process
+can substitute entries in the directory. Inspect any unverified output
+before retrying. An uncertain destination is never deleted automatically.
