@@ -62,6 +62,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let id = separate_viewport();
     ctx.show_viewport_immediate(id, builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
+        // Control gestures go to the main window; a key the host injects here marks the pass itself.
+        crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
