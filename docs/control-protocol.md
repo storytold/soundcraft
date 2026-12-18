@@ -178,3 +178,11 @@ rules apply equally to both forms.
 The saved UI preferences and window configurations carry `docking_version`. Settings with no
 version, or an older one, hold the split-frame layouts of earlier releases: they load with the
 default Edit and Mix layouts and keep every other setting.
+
+## Waveform commands in an agent session
+
+Read the numeric `waveform_revision` from `session.inspect` and include it in
+the command's inner `params` for `clip.wave*` and `file.wave*`. Inspect again
+after a change. Use the local editor for the sample clipboard and editor
+gestures. Personal control binds queued commands automatically. Scripted
+processor launches require the same opt-in as direct requests.

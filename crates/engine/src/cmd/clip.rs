@@ -284,18 +284,21 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         if s.find_clip(*id).is_none() {
             continue;
         }
-        let key_src = format!("elastic.{}.src", id.0);
-        if s.edit.values.get(&key_src).is_some_and(|id| s.source(soundcraft_model::SourceId(*id as u64)).is_none()) {
-            if let Some(c) = s.find_clip_mut(*id) {
-                c.stretch = 1.;
+        let missing =
+            s.edit.values.get(&format!("elastic.{}.src", id.0)).is_some_and(|id| s.source(soundcraft_model::SourceId(*id as u64)).is_none());
+        let orig = if missing { None } else { warp_original(s, *id)? };
+        let frames = match s.find_clip(*id) {
+            Some((_, c)) if c.is_audio() && orig.is_none() && (missing || s.edit.values.contains_key(&format!("clip.len0.{}", id.0))) => {
+                Some(source_frames(s, c)?)
             }
-            s.edit.values.remove(&format!("clip.len0.{}", id.0));
-            clear_warp(s, *id);
-            continue;
-        }
-        let orig = warp_original(s, *id)?;
+            _ => None,
+        };
         if let Some(c) = s.find_clip_mut(*id) {
             c.stretch = 1.0;
+            if let Some(len) = frames {
+                c.length = len;
+                c.clamp_fades();
+            }
             if let Some((src, off, len)) = orig {
                 c.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
                 c.length = len.max(1);
@@ -336,7 +339,7 @@ pub(super) fn clear_warp(s: &mut soundcraft_model::Session, id: ClipId) {
 }
 
 // Match render_stretched: timeline duration includes non-destructive tempo conform.
-fn source_frames(s: &soundcraft_model::Session, c: &soundcraft_model::Clip) -> Result<Samples> {
+pub(super) fn source_frames(s: &soundcraft_model::Session, c: &soundcraft_model::Clip) -> Result<Samples> {
     if c.length <= 0 || !c.stretch.is_finite() || c.stretch <= 0. {
         return Err(bad("clip.remove_warp", "Invalid stretched source duration"));
     }
@@ -378,9 +381,27 @@ impl WarpMap {
         };
         let source = soundcraft_model::SourceId(number(Some(src))? as u64);
         let offset = number(get("base_off").or_else(|| get("off")))?;
-        let length = number(get("base_len").or_else(|| get("len")))?;
+        let mut length = number(get("base_len").or_else(|| get("len")))?;
         let anchor = number(get("anchor").or(Some(0.)))?;
-        let ratio = get("ratio").unwrap_or(render_length as f64 / length as f64);
+        let mut ratio = get("ratio").unwrap_or(render_length as f64 / length as f64);
+        // Older renders stored timeline units. Require both the saved baseline
+        // and an independently matching conform ratio before converting it.
+        if get("render").is_none()
+            && get("base_len").is_none()
+            && let Some((_, clip)) = s.find_clip(id)
+            && let (Some(&input), Some(&bpm)) = (s.edit.values.get(&format!("clip.len0.{}", id.0)), s.edit.values.get(&format!("clip.bpm.{}", id.0)))
+            && input >= 1.
+            && input.fract() == 0.
+            && input != length as f64
+            && bpm.is_finite()
+            && bpm > 0.
+        {
+            let now = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(clip.start, s.sample_rate));
+            if soundcraft_time::to_samples(input * (bpm / now).clamp(0.05, 20.)).max(1) == length {
+                ratio = soundcraft_time::to_samples(length as f64 * ratio).max(1) as f64 / input;
+                length = number(Some(input))?;
+            }
+        }
         if length == 0 || !ratio.is_finite() || ratio <= 0. || get("base_off").is_some() != get("base_len").is_some() {
             return Err(invalid());
         }
@@ -741,6 +762,34 @@ mod tests {
             let clip = e.session().find_clip(id).unwrap().1;
             assert_eq!(clip.length, original.length);
             assert_eq!(clip.content, original.content);
+        }
+    }
+    #[test]
+    fn waveform_legacy_conformed_render_restores_input_units() {
+        let (mut e, _, id) = elastic_clip(12000, 500, 12000);
+        let args = json!({"clips":[id.0],"ratio":2.});
+        e.execute("clip.elastic_properties", &args).unwrap();
+        let v = &mut e.session_mut().edit.values;
+        v.remove(&format!("elastic.{}.render", id.0));
+        v.insert(format!("elastic.{}.len", id.0), 24000.);
+        v.insert(format!("elastic.{}.ratio", id.0), 1.);
+        v.insert(format!("clip.bpm.{}", id.0), 240.);
+        v.insert(format!("clip.len0.{}", id.0), 12000.);
+        e.execute("clip.remove_warp", &args).unwrap();
+        assert_eq!(e.session().find_clip(id).unwrap().1.length, 12000);
+    }
+    #[test]
+    fn waveform_trim_keeps_the_exact_conformed_end() {
+        for (a, expected) in [(0, 12001), (1, 11999)] {
+            let (mut e, _, id) = elastic_clip(12001, 500, 12001);
+            let args = json!({"clips":[id.0],"source_bpm":60});
+            e.execute("clip.conform_to_tempo", &args).unwrap();
+            let result = e.execute("clip.waveform_edit", &json!({"clip":id.0,"operation":"trim","start":a,"end":6001})).unwrap();
+            if a == 0 {
+                assert_eq!(result["unchanged"], true);
+            }
+            e.execute("clip.remove_warp", &args).unwrap();
+            assert_eq!(e.session().find_clip(id).unwrap().1.length, expected);
         }
     }
     #[test]

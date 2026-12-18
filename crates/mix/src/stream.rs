@@ -76,6 +76,7 @@ enum Backing {
 /// A PCM file played from disk: blocks are read on demand into a bounded cache, and a worker
 /// thread reads ahead of what the audio thread plays, so the audio thread never waits on a file.
 pub struct StreamedAudio {
+    identity: std::sync::OnceLock<Arc<std::fs::File>>,
     path: PathBuf,
     /// The file as opened when the take was registered. Every read (playback blocks, whole-file
     /// and span decodes) goes through this handle with positional reads, so a file replaced at the
@@ -143,6 +144,14 @@ impl StreamedAudio {
     /// The file the audio is read from.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+    /// Retain the file used by a verified external decoder for scoped reads.
+    pub fn bind_file(&self, file: Arc<std::fs::File>) {
+        let _ = self.identity.set(file);
+    }
+    /// The open file behind this stream, when its decoder supplied one.
+    pub fn backing_file(&self) -> Option<&std::fs::File> {
+        self.identity.get().map(Arc::as_ref)
     }
 
     /// Per channel, the (min, max) of each run of [`OVERVIEW_FRAMES`] frames.
@@ -735,7 +744,11 @@ pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<
     }
     let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
-    open_streamed_audio(path, rate, min_samples, file, ext, dec)
+    let audio = open_streamed_audio(path, rate, min_samples, file.clone(), ext, dec)?;
+    if let Some(st) = audio.as_deref().and_then(streamed) {
+        st.bind_file(file);
+    }
+    Ok(audio)
 }
 
 /// Continue from the decoder used to check a recording's metadata, retaining the same bytes for later reads.
@@ -831,6 +844,7 @@ fn register(
     }
     let stub = Arc::new(SourceAudio { buffer: AudioBuffer { sample_rate: rate, channels: vec![Vec::new(); channels] }, peaks: Vec::new() });
     let st = Arc::new(StreamedAudio {
+        identity: Default::default(),
         path: path.to_path_buf(),
         backing,
         rate,
