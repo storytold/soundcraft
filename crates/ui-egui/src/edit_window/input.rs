@@ -460,8 +460,10 @@ fn gain_reset_release(ui: &Ui, lane_id: egui::Id, epoch: u64, icon_at: impl Fn(P
                     press = icon_at(*pos).map(|id| (epoch, id));
                     released = None;
                 }
-                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, .. } => {
-                    released = press.take().and_then(|(_, id)| (icon_at(*pos) == Some(id)).then_some(id));
+                egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers } => {
+                    // A modifier change later in the frame does not change this click.
+                    let plain_alt = modifiers.alt && !modifiers.shift && !modifiers.ctrl && !modifiers.command;
+                    released = press.take().and_then(|(_, id)| (plain_alt && icon_at(*pos) == Some(id)).then_some(id));
                 }
                 egui::Event::PointerGone | egui::Event::WindowFocused(false) => {
                     press = None;
@@ -558,7 +560,7 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
     drag_clip_gain(app, ui, &cx, &resp);
     // Alt-click resets only the on-clip gain control. Keep the click away from the
     // active tool and the gain line, and leave selection and envelope points alone.
-    let reset = if resp.clicked_by(egui::PointerButton::Primary) && mods.alt && !mods.shift && !mods.ctrl && !mods.command {
+    let reset = if resp.clicked_by(egui::PointerButton::Primary) {
         // The pointer may have moved again after the release in this frame.
         reset_release.and_then(|id| track.clips().iter().find(|c| c.id == id))
     } else {
