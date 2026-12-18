@@ -67,7 +67,8 @@ mod panic_probe {
 
 pub use clip_more::is_looped;
 pub use file::bounce_job;
-pub use midi::{MAX_FRET, MidiEditorView, STANDARD_TUNING, fret_pitch, scientific_note_name};
+pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
+pub use midi::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, scientific_note_name};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;

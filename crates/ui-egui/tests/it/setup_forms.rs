@@ -336,3 +336,17 @@ fn a_setup_form_opened_after_a_host_cancel_of_another_stays_open() {
         assert!(h.state().framework_dialogs.open_dialogs().iter().any(|d| d.key.as_deref() == Some(cmd)), "{cmd} is on the dialog host");
     }
 }
+
+#[test]
+fn a_host_clients_ok_right_after_new_session_is_opened_again_creates_it() {
+    let mut h = harness(|app| menus::invoke_menu(app, "session.new", "File > New Session..."));
+    let id = h.state().framework_dialogs.open_dialogs().iter().find(|d| d.key.as_deref() == Some("session.new")).expect("New Session is open").id;
+    let ctx = h.ctx.clone();
+    // Between passes: a menu opens New Session again, which keeps the open form, and a host client names it and presses OK.
+    menus::invoke_menu(h.state_mut(), "session.new", "File > New Session...");
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "name", json!("From the host")).unwrap();
+    assert!(h.state_mut().framework_dialogs.confirm_by_id(&ctx, id), "the host presses Create");
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), None, "Create closes New Session");
+    assert_eq!(h.state().engine.session().name, "From the host", "and makes the session the client named");
+}
