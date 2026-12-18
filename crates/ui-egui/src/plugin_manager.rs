@@ -151,6 +151,8 @@ pub enum Show {
 struct FormatSettings {
     format: String,
     on: bool,
+    /// This build has the format's plugins (Audio Units only on macOS).
+    available: bool,
     folders: Vec<String>,
 }
 
@@ -165,8 +167,8 @@ pub struct PluginManager {
     /// Plugins, then the files scans couldn't load.
     rows: Arc<Vec<Row>>,
     formats: Arc<Vec<FormatSettings>>,
-    /// Plugins that were new when the window opened: they keep the marker while it stays open, though they are
-    /// marked seen.
+    /// Plugins this window has listed as new since it opened (at the opening read, or found new by a later one): they
+    /// keep the marker while it stays open, though they are marked seen.
     new_here: BTreeSet<String>,
     stale: bool,
     /// Mark the new plugins seen after the next read.
@@ -184,8 +186,11 @@ pub struct PluginManager {
     /// The engine's count of catalog changes when the list was last read: when it moves, a command from elsewhere
     /// (an agent, a script) changed something, and the list is read again.
     changes_read: u64,
-    /// The last read was started by a change from elsewhere: the live region says how many rows match now.
+    /// The last read was started by a change from elsewhere, or by this window's own action: the live region says how
+    /// many rows match now.
     recount: bool,
+    /// The recount follows this window's own action, whose result stays in the live region beside the count.
+    acted: bool,
     /// The last read gave warnings: a recount keeps them in the live region beside the count.
     read_warned: bool,
     /// The control that had the keyboard last frame, to scroll a newly focused one into view.
@@ -199,10 +204,8 @@ pub struct PluginManager {
 impl PluginManager {
     /// The window was opened: read everything afresh.
     pub fn opened(&mut self) {
-        self.stale = true;
-        self.opening = true;
+        self.reopened();
         self.focus_search = true;
-        self.new_here.clear();
     }
 
     /// The window was put back by docking: read everything afresh, as an opening does (the new markers start again
@@ -211,6 +214,11 @@ impl PluginManager {
         self.stale = true;
         self.opening = true;
         self.new_here.clear();
+        // What the live region said last time (a count, a result) may no longer hold: the rows can have changed while
+        // the window was closed. The first frame starts afresh, as a first opening does.
+        self.note.clear();
+        self.announced = None;
+        (self.recount, self.acted) = (false, false);
     }
 
     /// How many times the window has read `plugins.list`.
@@ -366,6 +374,7 @@ fn refresh(app: &mut SoundApp) {
                         .map(|f| FormatSettings {
                             format: f["format"].as_str().unwrap_or_default().to_string(),
                             on: f["on"] == true,
+                            available: f["available"] != false,
                             folders: strings(&f["folders"]),
                         })
                         .collect()
@@ -391,13 +400,16 @@ pub(crate) fn show(app: &mut SoundApp, ui: &mut Ui) {
     // Narrower than its toolbar and columns (docked at the side), the window scrolls sideways rather than clip them.
     egui::ScrollArea::horizontal().id_salt("soundcraft-plugin-manager-across").auto_shrink([false, false]).show(ui, |ui| {
         ui.set_min_width(MIN_WIDTH);
+        let mark = ui.ctx().pass_mark();
         egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, 8)).show(ui, |ui| body(app, ui));
         // A control the keyboard just reached (a toolbar button, a row's box) is scrolled into view sideways. Done
-        // here, outside the table: the table's own scroll area takes every scroll request made inside it.
+        // here, outside the table: the table's own scroll area takes every scroll request made inside it. Only a
+        // control this window drew: focus moving to another panel leaves this one where it is.
         let focus = ui.ctx().memory(|m| m.focused());
         if focus != app.plugin_manager.last_focus {
             app.plugin_manager.last_focus = focus;
-            if let Some(rect) = focus.and_then(|id| ui.ctx().read_response(id)).map(|r| r.rect) {
+            let here = focus.filter(|id| ui.ctx().pass_records_since(&mark).widgets().iter().any(|w| w.id == *id));
+            if let Some(rect) = here.and_then(|id| ui.ctx().read_response(id)).map(|r| r.rect) {
                 ui.scroll_to_rect(rect, None);
             }
         }
@@ -454,9 +466,11 @@ fn body(app: &mut SoundApp, ui: &mut Ui) {
     if std::mem::take(&mut app.plugin_manager.recount) && asked == app.plugin_manager.announced {
         // An agent or script changed the catalog: the rows may have changed under the same search.
         // A warning the read gave (a settings file moved aside) stays, ahead of the count.
+        // So does the result of this window's own action (a plugin hidden, a scan's count).
         let count = match_count(shown.len());
         let m = &mut app.plugin_manager;
-        m.note = if std::mem::take(&mut m.read_warned) && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
+        let keep = std::mem::take(&mut m.read_warned) | std::mem::take(&mut m.acted);
+        m.note = if keep && !m.note.is_empty() { format!("{} {count}", m.note) } else { count };
     }
     if asked != app.plugin_manager.announced {
         // The table changes away from the control that has the keyboard (the search, a chip): say how many match.
@@ -511,7 +525,7 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let formats = Arc::clone(&app.plugin_manager.formats);
     ui.horizontal_top(|ui| {
         group(ui, t, "Formats", |ui| {
-            for f in formats.iter().filter(|f| f.format != "au" || cfg!(target_os = "macos")) {
+            for f in formats.iter().filter(|f| f.available) {
                 // Filled when on, outlined when off; the switch's state is also given to screen readers.
                 if chip(ui, t, crate::localization::text(format_label(&f.format)), f.on) {
                     asks.push(Ask::Format(f.format.clone(), !f.on));
@@ -527,11 +541,12 @@ fn toolbar(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                     ui.label(egui::RichText::new(crate::localization::text("Only the standard folders")).color(t.text_dim).font(regular(11.5)));
                 }
                 for (format, path) in extra {
-                    let label = format!("{} · {path}  ×", crate::localization::text(format_label(format)));
-                    let resp = ui.add(egui::Button::new(egui::RichText::new(label).font(regular(11.0)).color(t.text)).small());
-                    let name = crate::localized_format!("Remove {path}", path = path);
+                    let folder = format!("{} · {path}", crate::localization::text(format_label(format)));
+                    let resp = ui.add(egui::Button::new(egui::RichText::new(format!("{folder}  ×")).font(regular(11.0)).color(t.text)).small());
+                    // Named from its visible label, then what pressing it does.
+                    let name = crate::localized_format!("{folder}, remove", folder = folder);
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &name));
-                    if resp.on_hover_text(&name).clicked() {
+                    if resp.on_hover_text(crate::localized_format!("Remove {path}", path = path)).clicked() {
                         asks.push(Ask::RemoveFolder(format.to_string(), path.clone()));
                     }
                 }
@@ -586,8 +601,6 @@ struct TableView<'a> {
     descending: bool,
 }
 
-/// The sortable table: a header of sort buttons, then one row per plugin or failed file, only the rows in view
-/// built.
 /// A row control the keyboard reached is scrolled into view up or down in the table (sideways is done for the whole
 /// window, in `show`).
 fn into_view(resp: &egui::Response) {
@@ -599,6 +612,8 @@ fn into_view(resp: &egui::Response) {
 /// The toolbar's groups and the table's columns at their narrowest, with spacing and margins.
 const MIN_WIDTH: f32 = 880.0;
 
+/// The sortable table: a header of sort buttons, then one row per plugin or failed file, only the rows in view
+/// built.
 fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut Vec<Ask>) {
     let TableView { shown, new_here, sort, descending } = *view;
     let builder = egui_extras::TableBuilder::new(ui)
@@ -626,16 +641,17 @@ fn table(ui: &mut Ui, t: &Tokens, view: &TableView<'_>, height: f32, asks: &mut 
                     };
                     let label = format!("{}{arrow}", crate::localization::text(c.label()).to_uppercase());
                     let resp = ui.add(egui::Button::new(egui::RichText::new(label).font(bold(10.5)).color(t.text_dim)).frame(false));
-                    let spoken = if c == sort {
-                        let order = if descending { "sorted descending" } else { "sorted ascending" };
-                        crate::localized_format!(
-                            "{column}, {order}",
-                            column = crate::localization::text(c.label()),
-                            order = crate::localization::text(order)
-                        )
-                    } else {
-                        crate::localized_format!("Sort by {column}", column = crate::localization::text(c.label()))
+                    // Named from the column, as shown, then its order: pressing a header sorts by it.
+                    let order = match (c == sort, descending) {
+                        (true, false) => "sorted ascending",
+                        (true, true) => "sorted descending",
+                        (false, _) => "not sorted",
                     };
+                    let spoken = crate::localized_format!(
+                        "{column}, {order}",
+                        column = crate::localization::text(c.label()),
+                        order = crate::localization::text(order)
+                    );
                     resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
                     if resp.clicked() {
                         asks.push(Ask::Sort(c));
@@ -757,7 +773,7 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }),
         Ask::AddFolder(format, path) => run_noted(app, "plugins.add_folder", json!({"format": format, "path": path})).map(|_| {
             app.plugin_manager.folder.clear();
-            crate::localized_format!("{path} added", path = path)
+            crate::localized_format!("{path} added. Scan for new reads its plugins.", path = path)
         }),
         Ask::RemoveFolder(format, path) => run_noted(app, "plugins.remove_folder", json!({"format": format, "path": path}))
             .map(|_| crate::localized_format!("{path} removed", path = path)),
@@ -783,10 +799,12 @@ fn act(app: &mut SoundApp, ask: Ask) {
         m.note = if m.note.is_empty() || m.note == done { done } else { format!("{done}. {}", m.note) };
         app.ui.status.clone_from(&app.plugin_manager.note);
     }
-    app.plugin_manager.stale = true;
+    // The rows may change under the same search: the next read says how many match.
+    let m = &mut app.plugin_manager;
+    (m.stale, m.recount, m.acted) = (true, true, true);
 }
 
-/// Where the folder picker starts: the last folder added, else the user's home.
+/// Where the folder picker starts: the last of the added folders as the settings list them, else the working folder.
 fn dirs_start(app: &SoundApp) -> std::path::PathBuf {
     app.plugin_manager.formats.iter().flat_map(|f| f.folders.iter()).last().map_or_else(|| std::path::PathBuf::from("."), std::path::PathBuf::from)
 }
@@ -840,6 +858,46 @@ mod tests {
         confine(Some(&reaching), || super::refresh(&mut app));
         assert_eq!(app.plugin_manager.reads, reads, "then idle under the same roots");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// One frame of the window on its own.
+    fn frame(app: &mut crate::SoundApp, ctx: &egui::Context) {
+        let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0))), ..Default::default() };
+        ctx.run_ui(raw, |ui| super::show(app, ui)).textures_delta.clear();
+    }
+
+    /// The window open on the Hidden chip, with nothing hidden: the live region says no plugin matches.
+    fn showing_no_hidden_plugins() -> (crate::SoundApp, egui::Context) {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        app.plugin_manager.opened();
+        frame(&mut app, &ctx);
+        app.plugin_manager.show = super::Show::Hidden;
+        frame(&mut app, &ctx);
+        assert_eq!(app.plugin_manager.note, super::match_count(0), "nothing hidden yet");
+        (app, ctx)
+    }
+
+    /// Reopened after the rows changed while it was closed, the window doesn't keep saying what it said before.
+    #[test]
+    fn a_reopened_window_drops_what_it_said_before() {
+        let (mut app, ctx) = showing_no_hidden_plugins();
+        app.engine.execute("plugins.set_hidden", &json!({"plugin": "compressor", "value": true})).unwrap();
+        app.plugin_manager.reopened();
+        frame(&mut app, &ctx);
+        assert_ne!(app.plugin_manager.note, super::match_count(0), "the old count is gone");
+    }
+
+    /// The window's own action says its result and how many rows match afterwards.
+    #[test]
+    fn the_windows_own_action_says_how_many_match() {
+        let (mut app, ctx) = showing_no_hidden_plugins();
+        super::act(&mut app, super::Ask::Hide("compressor".into(), true));
+        frame(&mut app, &ctx);
+        let note = app.plugin_manager.note.clone();
+        assert!(note.contains(&super::match_count(1)), "the count: {note}");
+        assert!(note.contains("hidden"), "beside the result: {note}");
     }
 
     /// A plugin this window still shows as new sorts with the new ones after a reread reports it scanned.

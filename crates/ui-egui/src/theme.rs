@@ -226,18 +226,6 @@ pub struct Tokens {
 }
 
 impl Tokens {
-    /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
-    /// reads best on it.
-    pub fn text_on(&self, fill: Color32) -> Color32 {
-        let mut best = self.text;
-        for c in [self.text_dark, self.mode_on_text] {
-            if contrast_ratio(c, fill) > contrast_ratio(best, fill) {
-                best = c;
-            }
-        }
-        best
-    }
-
     pub const DARK: Tokens = Tokens {
         window_bg: Color32::from_rgb(30, 30, 30),
         panel_bg: Color32::from_rgb(37, 37, 38),
