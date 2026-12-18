@@ -59,7 +59,7 @@ const NOT_FOR_AGENTS: &[&str] = &["ui.agent_settings"];
 fn revision_key() -> egui::Id {
     egui::Id::unique("soundcraft.control.document_revision")
 }
-fn publish_revision(app: &SoundApp, ctx: &egui::Context) {
+pub fn publish_revision(app: &SoundApp, ctx: &egui::Context) {
     ctx.data_mut(|d| d.insert_temp(revision_key(), app.engine.revision));
 }
 
@@ -608,11 +608,26 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
     let p = &req.params;
     let f = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let pos = egui::pos2(f("x"), f("y"));
+    if req.agent.is_some() && app.wave_editor.is_some() && matches!(req.method.as_str(), "ui.move" | "ui.click" | "ui.drag" | "ui.scroll" | "ui.zoom")
+    {
+        let end = if req.method == "ui.drag" { egui::pos2(f("to_x"), f("to_y")) } else { pos };
+        let area = egui::Rect::from_two_pos(pos, end);
+        let windows = [egui::Id::unique("waveform_editor"), egui::Id::unique("wave-studio")];
+        if ctx.memory(|m| windows.into_iter().any(|id| m.area_rect(id).is_some_and(|r| r.intersects(area)))) {
+            return Some(err("Use a waveform command or operate the editor locally"));
+        }
+    }
     let steps = p.get("steps").and_then(Value::as_u64).unwrap_or(8).clamp(1, 200);
     Some(match req.method.as_str() {
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            if req.agent.is_some()
+                && (id.starts_with("clip.wave") || id.starts_with("file.wave"))
+                && params["waveform_revision"].as_u64() != Some(app.engine.revision)
+            {
+                return Some(err("Inspect the session again and include waveform_revision in command params"));
+            }
             let uses_worker = matches!(id, "clip.wave_process" | "clip.wave_analyze")
                 || (id == "clip.wave_stems" && matches!(params["backend"].as_str(), Some("demucs" | "extended")));
             if uses_worker && (req.agent.is_some() || std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1")) {
@@ -626,7 +641,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.commands" => command_list(app, p),
         "engine.parity" => ok(crate::menus::parity()),
         "session.inspect" | "document.inspect" => {
-            ok(soundcraft_engine::inspect::session(&app.engine, p.get("detail").and_then(Value::as_str) == Some("full")))
+            let mut state = soundcraft_engine::inspect::session(&app.engine, p.get("detail").and_then(Value::as_str) == Some("full"));
+            state["waveform_revision"] = json!(app.engine.revision);
+            ok(state)
         }
         "audio.health" => match &app.player {
             Some(player) => {

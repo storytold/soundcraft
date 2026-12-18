@@ -37,6 +37,10 @@ impl Editor {
                 self.studio.job = None;
             }
         } else if ui.button(text("Separate into four tracks")).clicked() {
+            if self.studio.neural && crate::control::gesture_pending(app) && std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1") {
+                self.message = text("Start AI separation locally").to_owned();
+                return;
+            }
             let source = app.engine.session_arc();
             let mut p = self.params("stems");
             if self.studio.neural {

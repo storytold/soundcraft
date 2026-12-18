@@ -12,11 +12,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 /// Write a new waveform export, refusing to replace any existing file.
-pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<()> {
+pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<Option<String>> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     let bytes = craft_audio::encode(data, &EncodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
     if cfg!(target_arch = "wasm32") {
-        return write_file(&path.to_string_lossy(), &bytes);
+        return write_file(&path.to_string_lossy(), &bytes).map(|_| None);
     }
     publish_new(path, &bytes)
 }
@@ -33,35 +33,50 @@ fn check_export_slot(path: &Path, dir: &Path) -> Result<()> {
     }
 }
 
-fn verify_export(file: &std::fs::File, candidate: &Path) -> Result<()> {
-    #[cfg(any(unix, windows))]
+#[cfg(any(unix, windows))]
+pub(crate) fn checked_stream_path(path: &Path) -> Result<PathBuf> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let resolved = std::fs::canonicalize(path).map_err(|err| EngineError::Io(err.to_string()))?;
+    crate::file_access::check_read(&resolved).map_err(EngineError::Io)?;
+    Ok(resolved)
+}
+pub(crate) fn verify_export(file: &std::fs::File, candidate: &Path) -> Result<bool> {
+    let err = |e: std::io::Error| EngineError::Io(e.to_string());
+    let entry = std::fs::symlink_metadata(candidate).map_err(err)?;
+    if !entry.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
     {
-        let err = |e: std::io::Error| EngineError::Io(e.to_string());
-        if !std::fs::symlink_metadata(candidate).map_err(err)?.is_file()
-            || same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)? != same_file::Handle::from_path(candidate).map_err(err)?
-        {
-            return Err(EngineError::Io("Export file changed during publication".into()));
-        }
+        use std::os::unix::fs::MetadataExt;
+        let open = file.metadata().map_err(err)?;
+        Ok(entry.dev() == open.dev() && entry.ino() == open.ino())
+    }
+    #[cfg(windows)]
+    {
+        Ok(same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)? == same_file::Handle::from_path(candidate).map_err(err)?)
     }
     #[cfg(not(any(unix, windows)))]
-    let _ = (file, candidate);
-    Ok(())
+    {
+        let _ = file;
+        Ok(true)
+    }
 }
-
-fn publish_staged(file: tempfile::NamedTempFile, path: &Path) -> Result<()> {
-    #[cfg(any(unix, windows))]
-    if let Err(e) = verify_export(file.as_file(), file.path()) {
-        let mut changed = file;
-        changed.disable_cleanup(true);
-        return Err(e);
+fn publish_staged(mut file: tempfile::NamedTempFile, path: &Path) -> Result<Option<String>> {
+    if !verify_export(file.as_file(), file.path())? {
+        file.disable_cleanup(true);
+        return Err(EngineError::Io("Export file changed during publication".into()));
     }
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
     check_export_slot(path, dir)?;
     crate::file_access::check_write(file.path()).map_err(EngineError::Io)?;
     let published = file.persist_noclobber(path).map_err(|e| EngineError::Io(e.to_string()))?;
-    verify_export(&published, path)?;
-    drop(published);
-    Ok(())
+    // Publication cannot be rolled back safely. Never unlink the public path.
+    Ok(match verify_export(&published, path) {
+        Ok(true) => None,
+        Ok(false) => Some("Export published but destination changed. Inspect it before using it.".into()),
+        Err(err) => Some(format!("Export published but could not verify destination identity: {err}")),
+    })
 }
 
 #[cfg(all(test, any(unix, windows)))]
@@ -84,7 +99,7 @@ fn waveform_publish_checks_the_open_file_and_never_replaces_output() {
 }
 
 // Keep failed writes private. Never unlink the public destination by name.
-fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
+fn publish_new(path: &Path, bytes: &[u8]) -> Result<Option<String>> {
     use std::io::Write;
     let err = |e: std::io::Error| EngineError::Io(e.to_string());
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
@@ -92,12 +107,12 @@ fn publish_new(path: &Path, bytes: &[u8]) -> Result<()> {
     let mut tmp = tempfile::Builder::new().prefix(".soundcraft-").tempfile_in(dir).map_err(err)?;
     tmp.write_all(bytes).and_then(|_| tmp.as_file().sync_all()).map_err(err)?;
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    publish_staged(tmp, path)?;
+    let warning = publish_staged(tmp, path)?;
     #[cfg(unix)]
     if let Err(e) = std::fs::File::open(dir).and_then(|f| f.sync_all()) {
         log::warn!("Export published but directory sync failed: {e}");
     }
-    Ok(())
+    Ok(warning)
 }
 
 pub fn save_subtitles(path: &Path, cues: &str) -> Result<()> {
@@ -105,7 +120,10 @@ pub fn save_subtitles(path: &Path, cues: &str) -> Result<()> {
         return Err(EngineError::Io("Use .srt or .vtt".into()));
     }
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
-    publish_new(path, cues.as_bytes())
+    if let Some(msg) = publish_new(path, cues.as_bytes())? {
+        return Err(EngineError::Io(msg));
+    }
+    Ok(())
 }
 mod bundle;
 mod import;
@@ -1097,28 +1115,163 @@ fn back_up(file: &Path) {
     }
     let prefix = format!("{stem} backup ");
     let suffix = format!(".{ext}");
-    let numbers: Vec<u32> = std::fs::read_dir(&backups)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .filter_map(|f| f.file_name().to_str()?.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse().ok())
-        .collect();
-    let Some(next) = numbers.iter().max().map_or(Some(1), |n| n.checked_add(1)) else {
-        log::warn!("no backup of {}: backup numbers are exhausted", file.display());
+    // #917: a symlinked `Backups/` still sends `create_dir_all`, the copy and every prune
+    // through the link, so the backups land wherever the link points. Refuse it outright.
+    if std::fs::symlink_metadata(&backups).is_ok_and(|m| m.file_type().is_symlink()) {
+        log::warn!("no backup of {}: {} is a link", file.display(), backups.display());
         return;
+    }
+    // #917: only names in `1..=BACKUP_RUN_LIMIT` take part. A planted
+    // `Song backup 4294967295.scraft` used to make every save bail out (`checked_add` overflows)
+    // and turn backups off for good, and a planted `Song backup 4294967285.scraft` made every
+    // save prune the real backups, because pruning kept only the ten highest. Names outside the
+    // range are now never numbered from and never pruned.
+    // Only regular files are backups: a folder or link named like one can't be pruned, so it
+    // would hold one of the ten places for good (and at `BACKUP_RUN_LIMIT` make the numbering
+    // look wrapped). Its name is still taken, so the next backup steps past it.
+    // Only the name a save writes counts: `Song backup 010.scraft` or `+10` parses to 10 too, but
+    // is no backup, so it is never numbered from, never takes a name and never pruned. Each backup
+    // keeps its own file name, so a prune deletes exactly the file the plan chose.
+    // The folder is made before it is read, and a folder that can't be made or read stops the
+    // backup here with one message, never the save. A file named `Backups` fails `create_dir_all`
+    // with `AlreadyExists`, which must not be read as a taken backup name; an unreadable folder
+    // would look empty, so each save would add a backup past the ones it can't see and prune none.
+    let entries = match std::fs::create_dir_all(&backups).and_then(|()| std::fs::read_dir(&backups)) {
+        Ok(entries) => entries,
+        Err(err) => {
+            log::warn!("no backup of {}: {err}", file.display());
+            return;
+        }
     };
-    let dest = backups.join(format!("{prefix}{next}{suffix}"));
-    if let Err(err) = crate::file_access::check_write(&dest) {
-        log::warn!("no backup of {}: {err}", file.display());
-        return;
+    let mut found = Vec::new();
+    let mut taken = std::collections::BTreeSet::new();
+    for f in entries.flatten() {
+        let name = f.file_name();
+        let Some(n) = name.to_str().and_then(|name| name.strip_prefix(&prefix)?.strip_suffix(&suffix)?.parse::<u32>().ok()) else {
+            continue;
+        };
+        if name.to_str() != Some(format!("{prefix}{n}{suffix}").as_str()) {
+            continue;
+        }
+        if (1..=BACKUP_RUN_LIMIT).contains(&n) {
+            taken.insert(n);
+            if f.file_type().is_ok_and(|t| t.is_file()) {
+                found.push((n, f.metadata().and_then(|m| m.modified()).ok(), name));
+            }
+        }
     }
-    if let Err(err) = std::fs::create_dir_all(&backups).and_then(|()| copy_new(file, &dest)) {
-        log::warn!("no backup of {}: {err}", file.display());
-        return;
+    // A time in the future can't be the real save time: a backup planted with one, or left by a
+    // clock that was later set back, would rank as the newest for good and every real save would
+    // prune the one before it. Such a time is treated as unknown, so the backup ranks below every
+    // backup with a real time and is pruned first. "The future" is past both this machine's clock
+    // and the time of the file being replaced: the last save wrote that file after every backup
+    // before it, and on a shared folder the same file server's clock stamped them all, so a
+    // server clock running ahead of this machine never makes a real backup look planted. (Only
+    // read the clocks when a time was read, so platforms without file times never ask for them.)
+    if found.iter().any(|(_, modified, _)| modified.is_some()) {
+        let replaced = std::fs::metadata(file).and_then(|m| m.modified()).ok();
+        // A time so late that the slack can't be added to it sets no bound, rather than panic.
+        if let Some(latest) = std::time::SystemTime::now().max(replaced.unwrap_or(std::time::UNIX_EPOCH)).checked_add(BACKUP_CLOCK_SLACK) {
+            for (_, modified, _) in &mut found {
+                if modified.is_some_and(|t| t > latest) {
+                    *modified = None;
+                }
+            }
+        }
     }
-    for n in numbers.into_iter().filter(|n| n.saturating_add(10) <= next) {
-        let _ = std::fs::remove_file(backups.join(format!("{prefix}{n}{suffix}")));
+    let written = write_backup(&found, &mut taken, |n| {
+        let dest = backups.join(format!("{prefix}{n}{suffix}"));
+        crate::file_access::check_write(&dest).map_err(std::io::Error::other)?;
+        copy_new(file, &dest)
+    });
+    match written {
+        Ok(prune) => {
+            for name in prune {
+                let _ = std::fs::remove_file(backups.join(name));
+            }
+        }
+        Err(err) => log::warn!("no backup of {}: {err}", file.display()),
     }
+}
+
+/// Writes the next backup with `write`, given its number, and returns the backups to prune now that
+/// it is written (see [`backup_plan`]).
+///
+/// A name the scan didn't see can still be taken: on a volume that ignores case, renaming
+/// `song.scraft` to `Song.scraft` leaves `song backup 1.scraft`, which isn't this session's backup
+/// but holds the name `Song backup 1.scraft`. When `write` finds its name taken (`AlreadyExists`),
+/// that name counts as taken and the next free one is tried; each try takes one more number, so
+/// this ends when the numbers run out. Any other failure ends it at once.
+fn write_backup<T: Clone>(
+    found: &[(u32, Option<std::time::SystemTime>, T)],
+    taken: &mut std::collections::BTreeSet<u32>,
+    mut write: impl FnMut(u32) -> std::io::Result<()>,
+) -> std::io::Result<Vec<T>> {
+    loop {
+        let Some((next, prune)) = backup_plan(found, taken) else {
+            return Err(std::io::Error::other("backup numbers are exhausted"));
+        };
+        match write(next) {
+            Ok(()) => return Ok(prune),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                taken.insert(next);
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// How many backups of a session are kept (#426).
+const BACKUPS_KEPT: usize = 10;
+/// How far past the clock and the replaced file's time a backup's modification time may be and
+/// still count, for clocks that differ by a little.
+const BACKUP_CLOCK_SLACK: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+/// The highest backup number. Numbering counts up to it and then starts again from 1.
+const BACKUP_RUN_LIMIT: u32 = 1_000_000;
+
+/// The number the next backup takes and the backups to prune once it is written (by their `T`,
+/// the file name), given the backups already in `Backups/` (number, modification time and file name, all within
+/// `1..=BACKUP_RUN_LIMIT`) and every name there in that range a save could write (the canonical
+/// `<name> backup <n>.<ext>`), backup or not. `None` only when
+/// every number is taken.
+///
+/// Recency is the modification time: backups copied in from elsewhere can carry any number, so the
+/// number alone can't say which is newest. A backup without a time (unreadable, or in the future)
+/// ranks below every backup with one. Where times tie or are missing, the numbering
+/// decides: it counts up and wraps only from `BACKUP_RUN_LIMIT` back to 1, so while
+/// `BACKUP_RUN_LIMIT` is there the run from 1 is newer than the rest; otherwise higher is newer.
+/// The run from 1 can have gaps (names the saves stepped over, freed later), so it ends at the
+/// widest gap between backup numbers, counting the step from `BACKUP_RUN_LIMIT` round to the
+/// lowest: ten backups sit in a range of a million, so that gap is the one between the newest and
+/// the oldest.
+/// The next backup takes the first free name after the newest one, wrapping to 1, so it lands past
+/// any names held by something else. The lowest free number would not do: after the first prune
+/// it points back at the start of the run, so a new backup would sort as the oldest on a tie.
+fn backup_plan<T: Clone>(found: &[(u32, Option<std::time::SystemTime>, T)], taken: &std::collections::BTreeSet<u32>) -> Option<(u32, Vec<T>)> {
+    // The numbering has wrapped once `BACKUP_RUN_LIMIT` is taken, by a backup or by anything else
+    // the saves stepped past to get back to 1. Only backups count towards the run, though.
+    let wrapped = taken.contains(&BACKUP_RUN_LIMIT);
+    // The end of the run from 1, while wrapped: the number before the widest gap, or 0 when that
+    // gap is the step round from the highest backup, over `BACKUP_RUN_LIMIT`, to the lowest.
+    let numbers: std::collections::BTreeSet<u32> = found.iter().map(|&(n, ..)| n).collect();
+    let mut run_end = 0;
+    if wrapped && let (Some(&lowest), Some(&highest)) = (numbers.first(), numbers.last()) {
+        let mut widest = lowest + (BACKUP_RUN_LIMIT - highest);
+        for (&low, &high) in numbers.iter().zip(numbers.iter().skip(1)) {
+            if high - low > widest {
+                widest = high - low;
+                run_end = low;
+            }
+        }
+    }
+    let by_number = |n: u32| if n <= run_end { u64::from(n) + u64::from(BACKUP_RUN_LIMIT) } else { u64::from(n) };
+    // Most recent first.
+    let mut by_age = found.to_vec();
+    by_age.sort_by_key(|&(n, modified, _)| std::cmp::Reverse((modified, by_number(n))));
+    let newest = by_age.first().map_or(0, |&(n, ..)| n);
+    let next = (newest + 1..=BACKUP_RUN_LIMIT).chain(1..=newest).find(|n| !taken.contains(n))?;
+    // The new backup makes the tenth.
+    Some((next, by_age.split_off((BACKUPS_KEPT - 1).min(by_age.len())).into_iter().map(|(.., name)| name).collect()))
 }
 
 /// The file a session saved to `path` goes to: `path`, with `.scraft` added when it has no
