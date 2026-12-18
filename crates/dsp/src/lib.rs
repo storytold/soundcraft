@@ -285,9 +285,11 @@ pub trait PluginEditor: Send {
     /// Closes the editor window.
     fn close(&mut self);
     fn is_open(&self) -> bool;
-    /// Call every UI frame while open: services the plugin's GUI requests, notices a window the
-    /// user closed, and returns parameter edits made in the editor as `(param id, value)` in
-    /// SoundCraft units (ids and ranges of [`PluginInfo::params`]).
+    /// Call every UI frame while the handle exists, not only while [`PluginEditor::is_open`]:
+    /// services the plugin's GUI requests, notices a window the user closed, finishes a close
+    /// that had to wait for a plugin call to return (the editor reads as closed meanwhile), and
+    /// returns parameter edits made in the editor as `(param id, value)` in SoundCraft units (ids
+    /// and ranges of [`PluginInfo::params`]).
     fn idle(&mut self) -> Vec<(String, f32)>;
     /// True once after the plugin said its state changed in a way its parameters don't show
     /// (CLAP `state.mark_dirty`), so the session stores the new state.

@@ -30,7 +30,15 @@
 //! closing it hides it until the link tears it down); on Linux and the BSDs it is embedded into
 //! an X11 window of ours (`kPlatformTypeX11EmbedWindowID`, through XWayland on Wayland desktops),
 //! and the frame is also the view's `Linux::IRunLoop`, whose descriptors and timers the handle's
-//! `idle` services.
+//! `idle` services. On macOS and Windows, when the view `canResize`, the window gets a resize
+//! handle: user resizes are constrained live by `checkSizeConstraint` (the window delegate's
+//! `windowWillResize:toSize:` / `WM_SIZING`) and applied with `onSize` once the window has its
+//! new size (`windowDidResize:` / `WM_SIZE`); the zoom button zooms to a constrained size. Window
+//! notifications caused by the host's own resizes (a plugin's `resizeView`, or snapping the
+//! window to a constrained size) are not negotiated again, and `resizeView` is accepted only
+//! from the attached view and refused (`kResultFalse`) while another one is in progress, so
+//! neither side can make resizes recurse. X11 windows keep the plugin's size. Content scaling
+//! (`IPlugViewContentScaleSupport`) is not hosted yet.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! main thread while the instance processes on the audio thread (VST3's own threading model:
 //! the controller and its views live on the UI thread). Parameter edits made in the editor
