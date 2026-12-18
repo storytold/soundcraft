@@ -599,6 +599,8 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 ok(json!({
                     "device": player.device_name,
                     "silent": player.silent,
+                    // The device has not answered yet; the silent clock runs until it does.
+                    "pending": player.output_pending(),
                     "sample_rate": player.device_rate,
                     // On the device default, the size the open stream runs at.
                     "buffer_frames": player.device_buffer.or(player.device_buffer_running),

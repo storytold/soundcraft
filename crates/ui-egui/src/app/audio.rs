@@ -34,6 +34,7 @@ impl SoundApp {
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
+        self.output_wait_said = false;
         Ok(())
     }
 
@@ -132,6 +133,55 @@ impl SoundApp {
         self.recorder_failed = false;
         let player = reopen(&mut self.player, &self.ui.audio, || Player::with_config(self.engine.session_arc(), &self.ui.audio));
         self.attach_midi(&player);
+        self.player = Some(player);
+        self.output_wait_said = false;
+    }
+
+    /// While the output device has not answered (the player then runs its silent clock instead of
+    /// holding the window up, #2222), say so once; when it answers, take it up. A take in progress
+    /// is finished first: the player it runs on goes away with its clock.
+    pub(super) fn await_output(&mut self) {
+        let Some(p) = &self.player else { return };
+        if !p.output_pending() {
+            return;
+        }
+        if !self.output_wait_said {
+            self.output_wait_said = true;
+            self.ui.status = crate::localization::text("Audio output: the device has not answered yet. There is no sound until it does.").into();
+        }
+        if self.engine.transport.recording {
+            return;
+        }
+        if !p.output_answered() {
+            return;
+        }
+        // The new player is built from the session: what a plugin editor changed and only the old
+        // player's instances hold yet goes into the session first.
+        self.capture_plugin_states();
+        let Some(p) = &self.player else { return };
+        let Some(player) = p.late_output(self.engine.session_arc()) else {
+            if !p.output_pending() {
+                self.ui.status = crate::localization::text(
+                    "Audio output: the device cannot be opened. Check it, then use Reconnect audio device in Setup › Playback Engine.",
+                )
+                .into();
+            }
+            return;
+        };
+        let at = self.position();
+        if self.is_playing() {
+            self.stop_play();
+        }
+        if let Some(p) = &self.player {
+            // Its plugin editors go with it; closed here, on the main thread (see `apply_audio_config`).
+            p.close_editors();
+        }
+        // The input feeds the player it was opened for; it reopens on the next record or monitor.
+        self.recorder = None;
+        self.recorder_failed = false;
+        self.attach_midi(&player);
+        player.locate(at);
+        self.ui.status = crate::localized_format!("Audio output: “{name}” has answered and is in use.", name = player.device_name);
         self.player = Some(player);
     }
 }
