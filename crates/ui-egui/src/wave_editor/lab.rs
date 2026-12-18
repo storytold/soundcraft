@@ -45,6 +45,10 @@ pub(super) fn check(ui: &mut Ui, p: &mut Value, key: &str, label: &str, default:
 }
 
 impl Lab {
+    pub(super) fn reset_results(&mut self) {
+        let config = std::mem::take(&mut self.config);
+        *self = Self { config, ..Default::default() };
+    }
     pub(super) fn running(&self) -> bool {
         self.job.is_some()
     }
@@ -63,6 +67,9 @@ impl Editor {
     pub(super) fn process_buttons(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str) {
         ui.horizontal_wrapped(|ui| {
             if ui.button(text("Original")).clicked() {
+                if self.studio.lab.job.as_ref().is_some_and(|job| matches!(job.action, Action::Preview)) {
+                    self.studio.lab.job = None;
+                }
                 let mut original = self.params(tool);
                 original["channel"] = json!("both");
                 self.listen(app, &original, "before");
@@ -131,7 +138,9 @@ impl Editor {
             Ok(Ok(v)) => v,
         };
         let p = &job.params;
-        if !render.current(&app.engine)
+        if self.band.is_some()
+            || self.tools.mode != super::Mode::Rectangle
+            || !render.current(&app.engine)
             || p["page"] != self.page
             || p["start"] != self.selection.start
             || p["end"] != self.selection.end
@@ -143,6 +152,10 @@ impl Editor {
         let tool = p["tool"].as_str().unwrap_or_default();
         if tool == "tune" && ["key", "scale", "correction"].iter().any(|k| p[*k] != self.studio.lab.config[tool][*k]) {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
+            return;
+        }
+        if self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| p.get(k) != Some(v))) {
+            self.message = text("Processor settings changed").to_owned();
             return;
         }
         self.studio.lab.reports[tool] = render.report.clone();
