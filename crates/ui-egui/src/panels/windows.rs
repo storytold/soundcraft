@@ -990,7 +990,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     let id = ui.scope_id().with(("output_name", &path.name));
                     let mut name: String = ui.ctx().memory(|memory| memory.data.get_temp(id)).unwrap_or_else(|| path.name.clone());
                     let field = ui.add_sized([155.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut name));
-                    let edit = crate::widgets::named_text_field(field, crate::localization::text("Output path name"));
+                    let edit = crate::widgets::named_text_field(field, &crate::localized_format!("Output path name: {name}", name = path.name));
                     ui.ctx().memory_mut(|memory| memory.data.insert_temp(id, name.clone()));
                     if edit.lost_focus() && name != row_name {
                         if io_run(app, ui.ctx(), "setup.io", json!({"action": "rename_output", "name": row_name, "new_name": name})).is_ok() {
@@ -1019,7 +1019,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                 let upper = max_first.max(first);
                 let channel = crate::widgets::named_text_field(
                     ui.add(egui::DragValue::new(&mut first).range(1..=upper).update_while_editing(false)),
-                    crate::localization::text("First channel"),
+                    &crate::localized_format!("First channel: {name}", name = path.name),
                 );
                 if (channel.changed() || (index != 0 && format != path.format)) && first > 0 {
                     let mut args = json!({"action": "set_output", "name": row_name, "first_channel": first - 1});
@@ -1048,7 +1048,8 @@ fn io_error_id() -> egui::Id {
 }
 
 /// Run an I/O Setup edit. A refusal is said in the window until an edit succeeds, and in the
-/// status line, without the command's name, so the window itself says what to correct.
+/// status line, without the command's name, so the window itself says what to correct. It is
+/// announced as well: focus stays in the field just left, away from the message.
 fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
     let result = app.run(id, args);
     match &result {
@@ -1056,6 +1057,7 @@ fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Res
         Err(error) => {
             let text = crate::localization::error_text(plain_error(error));
             app.ui.status = text.clone();
+            craft_ui::contract::announce(ctx, text.clone(), craft_ui::contract::Politeness::Assertive);
             ctx.data_mut(|data| data.insert_temp(io_error_id(), text));
         }
     }
