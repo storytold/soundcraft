@@ -154,7 +154,7 @@ fn spot_drags_ask_where_before_moving() {
 fn a_spot_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_first_frame() {
     let (mut app, ctx, t, ids) = app("spot", "grabber", &[(SEC, SEC)]);
     // A dialog in SoundCraft's own window, which leaves the timeline behind it live.
-    assert!(app.dialogs.open_for_command(&app.engine, "markers.add"));
+    app.dialogs.open_rename_track(t, "Audio 1");
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     let (from, to) = (point(&app, t, SEC * 3 / 2), point(&app, t, SEC * 5 / 2));
@@ -174,7 +174,7 @@ fn a_spot_dialog_that_a_click_opens_over_an_open_dialog_ignores_the_enter_of_its
     for (tool, at) in [("grabber", SEC * 3 / 2), ("trim", SEC + SEC / 8)] {
         let (mut app, ctx, t, ids) = app("spot", tool, &[(SEC, SEC)]);
         // A dialog in SoundCraft's own window, which leaves the timeline behind it live.
-        assert!(app.dialogs.open_for_command(&app.engine, "markers.add"));
+        app.dialogs.open_rename_track(t, "Audio 1");
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
         let at = point(&app, t, at);
