@@ -681,7 +681,7 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
 
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
-    use super::{AccessDenial, Arc, Color32, Done, Frame, Job, MovieKey, ReadScope, Slot, SourceId, VideoPool, Worker, open_movie};
+    use super::{AccessDenial, Arc, Color32, Done, Frame, Job, MovieKey, ReadScope, Slot, SourceId, VideoPool, Worker, open_movie, read_scope};
 
     fn picture(index: usize, pixel: Color32) -> Arc<Frame> {
         Arc::new(Frame { width: 1, height: 1, rgba: pixel.to_array().to_vec(), index, time: index as f64 / 30.0 })
