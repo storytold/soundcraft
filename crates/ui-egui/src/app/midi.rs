@@ -79,10 +79,12 @@ impl SoundApp {
     }
 
     /// Where the playhead the player heard stood when the audio engine confirmed the end of `pass`
-    /// ([`Self::await_midi_capture`]): the stop position that goes with the take it wrote.
+    /// ([`Self::await_midi_capture`]): the stop position that goes with the take it wrote, with
+    /// the render position of the same moment.
     /// `None` when it did not confirm, or there was no MIDI to wait for.
-    pub(crate) fn midi_pass_stopped_at(&self, pass: Option<u64>) -> Option<Samples> {
-        self.midi_inputs.as_ref()?.feed().stopped_at(pass?)
+    pub(crate) fn midi_pass_stopped_at(&self, pass: Option<u64>) -> Option<PassStop> {
+        let (feed, pass) = (self.midi_inputs.as_ref()?.feed(), pass?);
+        Some(PassStop { heard: feed.stopped_at(pass)?, rendered: feed.stopped_rendered_at(pass)? })
     }
 
     /// Turn the MIDI played during the pass into clips on the MIDI and instrument tracks that
@@ -90,9 +92,17 @@ impl SoundApp {
     /// pass waited for ([`Self::end_midi_pass`]). `with_audio`: audio takes of this pass already
     /// made its undo step. `confirmed`: the audio engine said it had written down everything
     /// played up to the stop ([`Self::await_midi_capture`]). `pass`: whether it was a loop pass,
-    /// and where that stopped inside the loop; keys still down end there. Returns how many
+    /// and where that stopped inside the loop; keys still down end there. `limit`: the punch-out,
+    /// past which a pass in a line keeps nothing ([`span_keeping_captured`]). Returns how many
     /// clips, and what to tell the user when the take is not complete.
-    pub(crate) fn finish_midi_take(&mut self, range: Range, with_audio: bool, confirmed: bool, pass: MidiPass) -> (usize, Option<String>) {
+    pub(crate) fn finish_midi_take(
+        &mut self,
+        range: Range,
+        limit: Option<Samples>,
+        with_audio: bool,
+        confirmed: bool,
+        pass: MidiPass,
+    ) -> (usize, Option<String>) {
         let Some(m) = &self.midi_inputs else { return (0, None) };
         let feed = m.feed();
         feed.take_recorded(&mut self.midi_take);
@@ -120,6 +130,7 @@ impl SoundApp {
             .map(|i| u8::try_from(i).ok().and_then(|i| feed.ports().name(i)).unwrap_or_default().to_string())
             .collect();
         let pass = pass_with_known_stop(pass, uncollected);
+        let range = span_keeping_captured(range, pass, limit, &events);
         let inputs = std::mem::take(&mut self.midi_take_inputs);
         let take = soundcraft_engine::io::add_midi_recording_from(&mut self.engine, range, pass, &events, &devices, &inputs, with_audio);
         (take.clips.len(), midi_take_problem(take.gaps, uncollected, confirmed))
@@ -215,26 +226,69 @@ fn pass_with_known_stop(pass: MidiPass, uncollected: u64) -> MidiPass {
 /// Where the MIDI of a record pass goes and how the pass ran over that range. `looped` is the
 /// loop the pass recorded over: the loop of loop recording, or the loop that was playing when
 /// recording was punched in (the playhead goes on round it, so the take is a loop take though
-/// the audio is laid out in a line). `stopped` is where the audio engine said a loop pass
-/// stopped. Otherwise the pass ran in a line, over the punch range or from where it started to
-/// where it stopped.
+/// the audio is laid out in a line). `stopped` is where the audio engine said the pass stopped,
+/// with its confirmation: the heard position, and the render position (how far the transport
+/// had got) at that moment. Playback may have gone on since, so `stopped_at`, read later, can be
+/// further on; it is used when the engine gave no answer. Otherwise the pass ran in a line, over
+/// the punch range or from where it started to where it stopped (an event recorded at the stop
+/// position is still kept: [`span_keeping_captured`]).
 pub(crate) fn midi_take_span(
     looped: Option<Range>,
     punch: Option<Range>,
     started: Samples,
     stopped_at: Samples,
-    stopped: Option<Samples>,
+    stopped: Option<PassStop>,
 ) -> (Range, MidiPass) {
     match looped {
-        Some(l) => (l, MidiPass::Loop { stopped, marked: true }),
-        None => (punch.unwrap_or(Range::new(started, stopped_at)), MidiPass::Linear),
+        Some(l) => (l, MidiPass::Loop { stopped: stopped.map(|s| s.heard), marked: true }),
+        // A punch stopped before its end (Stop, or Record pressed again) replaces only what it
+        // ran over: the take ends at the stop, so the notes after it stay and a key held at the
+        // stop ends there. One stopped before the punch began keeps nothing. One whose transport
+        // had reached the punch-out ran to its end and covers the whole range, though the heard
+        // position is still an output latency short of it.
+        None => match punch {
+            Some(p) => {
+                let end = match stopped {
+                    Some(s) if s.rendered >= p.end => p.end,
+                    Some(s) => s.heard,
+                    None => stopped_at,
+                };
+                (Range::new(p.start, end.min(p.end).max(p.start)), MidiPass::Linear)
+            }
+            // `started` is a heard position too: the pass runs from there to the heard stop.
+            None => (Range::new(started, stopped.map_or(stopped_at, |s| s.heard).max(started)), MidiPass::Linear),
+        },
     }
+}
+
+/// `range`, the span of a pass in a line, made to keep what the pass captured. Its end, the
+/// confirmed stop, is exclusive, and the heard position it was read at can be the position of the
+/// last event recorded (the output latency grew in between): the range then ends just after the
+/// last event, never past `limit` (the punch-out). Events before the stop leave the end where it
+/// was. An empty range (stopped at or before the punch-in) grows only for an event at its start:
+/// what was played before it stays out. A loop take covers its loop.
+pub(crate) fn span_keeping_captured(range: Range, pass: MidiPass, limit: Option<Samples>, events: &[MidiTakeEvent]) -> Range {
+    if pass != MidiPass::Linear {
+        return range;
+    }
+    let limit = limit.unwrap_or(Samples::MAX);
+    let last = events.iter().filter(|e| e.status != MidiTakeEvent::WRAP && e.at >= range.start && e.at < limit).map(|e| e.at.saturating_add(1)).max();
+    Range::new(range.start, last.map_or(range.end, |l| l.max(range.end)))
+}
+
+/// Where the audio engine said a record pass stopped, when it confirmed the pass: the playhead
+/// the player heard, and the render position, how far the transport had got
+/// (`MidiFeed::stopped_at`, `MidiFeed::stopped_rendered_at`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct PassStop {
+    pub heard: Samples,
+    pub rendered: Samples,
 }
 
 /// Where a record pass that plays on in a line stopped, from the audio engine's position
 /// (`None`: no engine) and the UI's copy of it, which is a frame behind: the later of the two.
-/// (A loop pass gets its stop position from the audio engine's confirmation instead:
-/// `SoundApp::midi_pass_stopped_at`.)
+/// (A pass that recorded MIDI gets its stop position from the audio engine's confirmation
+/// instead when it came: `SoundApp::midi_pass_stopped_at`.)
 pub(crate) fn pass_stop(engine: Option<Samples>, ui: Samples) -> Samples {
     engine.map_or(ui, |at| at.max(ui))
 }
@@ -259,7 +313,10 @@ fn midi_take_problem(gaps: usize, uncollected: u64, confirmed: bool) -> Option<S
 
 #[cfg(test)]
 mod tests {
-    use super::{MidiPass, Range, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop};
+    use super::{
+        MidiPass, MidiTakeEvent, PassStop, Range, Samples, midi_pass_waits, midi_take_problem, midi_take_span, pass_stop, pass_with_known_stop,
+        span_keeping_captured,
+    };
 
     #[test]
     fn the_stop_of_a_loop_pass_is_not_used_when_entries_of_the_take_went_missing() {
@@ -271,18 +328,204 @@ mod tests {
         assert_eq!(pass_with_known_stop(MidiPass::Linear, 3), MidiPass::Linear);
     }
 
+    /// A confirmed stop: heard at `heard`, with the transport rendered to `rendered`.
+    fn stop(heard: Samples, rendered: Samples) -> Option<PassStop> {
+        Some(PassStop { heard, rendered })
+    }
+
     #[test]
     fn a_pass_punched_in_while_a_loop_plays_is_a_loop_take_over_that_loop() {
         // The loop 0..96 000 plays; Record at 72 000, Stop at 24 000 in the next round. In a
         // line from 72 000 to 24 000 nothing played would be inside the range.
         let l = Range::new(0, 96_000);
-        assert_eq!(midi_take_span(Some(l), None, 72_000, 24_000, Some(24_000)), (l, MidiPass::Loop { stopped: Some(24_000), marked: true }));
+        assert_eq!(midi_take_span(Some(l), None, 72_000, 24_000, stop(24_000, 24_480)), (l, MidiPass::Loop { stopped: Some(24_000), marked: true }));
         // The audio engine did not say where it stopped: still that loop.
         assert_eq!(midi_take_span(Some(l), None, 72_000, 24_000, None), (l, MidiPass::Loop { stopped: None, marked: true }));
         // No loop: the punch range, or from the start of the pass to its stop.
         let punch = Range::new(10, 20);
         assert_eq!(midi_take_span(None, Some(punch), 0, 50, None), (punch, MidiPass::Linear));
-        assert_eq!(midi_take_span(None, None, 5, 50, Some(7)), (Range::new(5, 50), MidiPass::Linear));
+        assert_eq!(midi_take_span(None, None, 5, 50, None), (Range::new(5, 50), MidiPass::Linear));
+    }
+
+    #[test]
+    fn a_pass_without_a_punch_ends_where_the_audio_engine_said_it_stopped() {
+        // Record pressed again at 40 while playback goes on: by the time the capture is
+        // confirmed the playhead is at 50, but the pass stopped at 40.
+        assert_eq!(midi_take_span(None, None, 5, 50, stop(40, 45)), (Range::new(5, 40), MidiPass::Linear));
+        // Never before its start.
+        assert!(midi_take_span(None, None, 5, 50, stop(3, 8)).0.is_empty());
+    }
+
+    #[test]
+    fn a_punch_stopped_early_spans_the_punch_in_to_the_stop() {
+        let punch = Range::new(10, 20);
+        assert_eq!(midi_take_span(None, Some(punch), 0, 15, None), (Range::new(10, 15), MidiPass::Linear));
+        assert!(midi_take_span(None, Some(punch), 0, 5, None).0.is_empty(), "stopped in the pre-roll: nothing");
+    }
+
+    #[test]
+    fn a_punch_stopped_early_ends_where_the_audio_engine_said_it_stopped() {
+        // Record pressed again at 12 while playback goes on: by the time the capture is
+        // confirmed the playhead is at 15, but the pass stopped at 12.
+        let punch = Range::new(10, 20);
+        assert_eq!(midi_take_span(None, Some(punch), 0, 15, stop(12, 12)), (Range::new(10, 12), MidiPass::Linear));
+        // Past the punch-out (post-roll): the whole punch range.
+        assert_eq!(midi_take_span(None, Some(punch), 0, 25, stop(23, 23)), (punch, MidiPass::Linear));
+        assert!(midi_take_span(None, Some(punch), 0, 15, stop(5, 5)).0.is_empty(), "stopped in the pre-roll: nothing");
+    }
+
+    #[test]
+    fn a_punch_that_reaches_its_punch_out_ends_at_the_punch_out() {
+        // Punch 96 000..384 000 with 480 samples of output latency: the transport stops at the
+        // punch-out, and the audio engine confirms the heard position, 383 520.
+        let punch = Range::new(96_000, 384_000);
+        assert_eq!(midi_take_span(None, Some(punch), 0, 384_000, stop(383_520, 384_000)), (punch, MidiPass::Linear));
+        // A transport stopped just short of it is an early stop and ends where it was heard.
+        assert_eq!(midi_take_span(None, Some(punch), 0, 384_000, stop(383_519, 383_999)), (Range::new(96_000, 383_519), MidiPass::Linear));
+        assert_eq!(midi_take_span(None, Some(punch), 0, 300_000, stop(200_000, 200_480)), (Range::new(96_000, 200_000), MidiPass::Linear));
+    }
+
+    #[test]
+    fn a_punch_stopped_before_its_end_is_not_taken_for_a_finished_one() {
+        // 96 000..98 400, shorter than the 4 800 samples of output latency: Stop with the render
+        // at 96 960. The heard stop is held at the punch-in (nothing was heard before it).
+        let short = Range::new(96_000, 98_400);
+        assert!(midi_take_span(None, Some(short), 0, 96_960, stop(96_000, 96_960)).0.is_empty());
+        // Half speed: the capture confirms 383 600 with half the lag, the render at 383 840. Stop
+        // puts the speed back first; the full-speed lag does not turn that into a finished punch.
+        let punch = Range::new(96_000, 384_000);
+        assert_eq!(midi_take_span(None, Some(punch), 0, 383_840, stop(383_600, 383_840)).0, Range::new(96_000, 383_600));
+    }
+
+    /// A recorded key at `at` (a note-on of middle C).
+    fn note_on(at: Samples) -> MidiTakeEvent {
+        MidiTakeEvent { at, device: 0, status: 0x90, data1: 60, data2: 100 }
+    }
+
+    #[test]
+    fn a_take_keeps_the_notes_captured_at_its_confirmed_stop() {
+        // A key pressed at 848; the output latency grew before Record was pressed again, so the
+        // audio engine confirmed the stop at 848 as well. The take ends just after that note.
+        let events = [note_on(848)];
+        let line = midi_take_span(None, None, 0, 2_048, stop(848, 2_048)).0;
+        assert_eq!(span_keeping_captured(line, MidiPass::Linear, None, &events), Range::new(0, 849));
+        let punch = Range::new(500, 4_000);
+        let early = midi_take_span(None, Some(punch), 0, 2_048, stop(848, 2_048)).0;
+        assert_eq!(span_keeping_captured(early, MidiPass::Linear, Some(punch.end), &events), Range::new(500, 849));
+        // Notes before the stop leave the early-stop boundary where the audio engine put it.
+        assert_eq!(span_keeping_captured(early, MidiPass::Linear, Some(punch.end), &[note_on(700)]), early);
+        // Never past the punch-out: what was played in the post-roll stays out.
+        assert_eq!(span_keeping_captured(punch, MidiPass::Linear, Some(punch.end), &[note_on(4_000)]), punch);
+        // A take that is still empty (stopped in the pre-roll) stays empty.
+        let none = midi_take_span(None, Some(punch), 0, 2_048, stop(300, 400)).0;
+        assert!(span_keeping_captured(none, MidiPass::Linear, Some(punch.end), &[note_on(200)]).is_empty());
+        // A key pressed right at the punch-in, with the stop confirmed at that same position: the
+        // take is the one sample of that note, not nothing. One just before the punch-in stays out.
+        let late = Range::new(896, 4_000);
+        let at_in = midi_take_span(None, Some(late), 0, 2_048, stop(896, 2_048)).0;
+        assert!(at_in.is_empty());
+        assert_eq!(span_keeping_captured(at_in, MidiPass::Linear, Some(late.end), &[note_on(896)]), Range::new(896, 897));
+        assert!(span_keeping_captured(at_in, MidiPass::Linear, Some(late.end), &[note_on(895)]).is_empty());
+        // A loop take covers its loop whatever was played.
+        let l = Range::new(0, 96_000);
+        let looped = MidiPass::Loop { stopped: Some(848), marked: true };
+        assert_eq!(span_keeping_captured(l, looped, None, &[note_on(96_000)]), l);
+    }
+
+    /// Notes on an instrument track as (start, end) in samples, at 120 bpm and 48 kHz (25 samples
+    /// a tick), per clip.
+    fn midi_notes(app: &super::SoundApp) -> Vec<(i64, i64)> {
+        let s = app.engine.session();
+        s.tracks[0]
+            .clips()
+            .iter()
+            .flat_map(|c| match &c.content {
+                soundcraft_model::ClipContent::Midi { sequence } => {
+                    sequence.notes.iter().map(|n| (c.range().start + n.start * 25, c.range().start + (n.start + n.length) * 25)).collect()
+                }
+                _ => Vec::new(),
+            })
+            .collect()
+    }
+
+    /// A MIDI punch over existing notes, stopped (or punched out) before the punch-out point:
+    /// only the part from the punch-in to the stop is replaced. The notes after the stop stay, and
+    /// a key still held at the stop ends there.
+    #[test]
+    fn a_midi_punch_stopped_early_keeps_the_notes_after_the_stop() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        let play = |app: &mut super::SoundApp, seconds: f32| app.handle_transport(seconds);
+        let key = |app: &mut super::SoundApp, at: i64, on: bool| {
+            let status = if on { 0x90 } else { 0x80 };
+            app.midi_take.push(RecordedMidi { at, port: 0, status, data1: 60, data2: if on { 100 } else { 0 } });
+        };
+        for punch_out in [false, true] {
+            let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", serde_json::json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            app.run("mix.record_arm", serde_json::json!({"value": true})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            // The existing part: a short note every second over 0..10 s.
+            app.run("transport.record", serde_json::json!({})).unwrap();
+            play(&mut app, 0.0);
+            for k in 0..10 {
+                key(&mut app, 24_000 + 48_000 * k, true);
+                key(&mut app, 26_400 + 48_000 * k, false);
+            }
+            play(&mut app, 10.0);
+            app.run("transport.stop", serde_json::json!({})).unwrap();
+            play(&mut app, 0.0);
+            let before = midi_notes(&app);
+            // Punch 2..8 s; a note at 2.7 s, a key held from 3.5 s, and the pass ends at about 4 s.
+            let punch = Range::new(96_000, 384_000);
+            app.run("edit.select", serde_json::json!({"start": punch.start, "end": punch.end})).unwrap();
+            app.run("transport.record", serde_json::json!({})).unwrap();
+            play(&mut app, 0.0);
+            key(&mut app, 130_000, true);
+            key(&mut app, 132_400, false);
+            key(&mut app, 168_000, true);
+            play(&mut app, 2.0);
+            let stopped = app.engine.transport.position;
+            assert!(stopped > 168_000 && stopped < punch.end, "the pass ends inside the punch");
+            let end = if punch_out { "transport.record" } else { "transport.stop" };
+            app.run(end, serde_json::json!({})).unwrap();
+            play(&mut app, 0.0);
+            assert!(!app.engine.transport.recording, "{end}: the pass ended");
+            let after = midi_notes(&app);
+            let kept: Vec<_> = before.iter().filter(|n| n.0 < punch.start || n.0 >= stopped).collect();
+            assert!(kept.iter().all(|n| after.contains(n)), "{end}: the notes outside punch-in..stop stay: {after:?}");
+            assert!(after.iter().any(|n| n.0 >= punch.start && n.0 < stopped), "{end}: the new notes are in");
+            let held = after.iter().find(|n| n.0 >= 168_000 && n.0 < stopped).expect("the held key");
+            assert!(held.1 <= stopped, "{end}: the held key ends at the stop, not at the punch-out: {held:?}");
+            let clip_end = app.engine.session().tracks[0].clips().iter().map(|c| c.range().end).filter(|e| *e > punch.start && *e <= punch.end).min();
+            assert_eq!(clip_end, Some(stopped), "{end}: the new clip ends at the stop");
+        }
+    }
+
+    /// A key pressed at the very position where the pass stopped was played during the pass: the
+    /// take keeps it, though the stop is the exclusive end of its range.
+    #[test]
+    fn a_key_pressed_at_the_stop_position_is_kept() {
+        use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+        for punch in [None, Some(Range::new(96_000, 384_000))] {
+            let mut app = super::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", serde_json::json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+            app.run("mix.record_arm", serde_json::json!({"value": true})).unwrap();
+            app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+            if let Some(p) = punch {
+                app.run("edit.select", serde_json::json!({"start": p.start, "end": p.end})).unwrap();
+            }
+            app.run("transport.record", serde_json::json!({})).unwrap();
+            app.handle_transport(0.0);
+            app.handle_transport(3.0);
+            let stopped = app.engine.transport.position;
+            assert!(punch.is_none_or(|p| stopped > p.start && stopped < p.end), "the pass ends inside the punch");
+            app.midi_take.push(RecordedMidi { at: stopped, port: 0, status: 0x90, data1: 60, data2: 100 });
+            app.run("transport.stop", serde_json::json!({})).unwrap();
+            app.handle_transport(0.0);
+            let notes = midi_notes(&app);
+            // A press in the last tick of the take starts a tick earlier, where the clip still plays it.
+            assert!(notes.iter().any(|n| n.0 >= stopped - 25 && n.0 <= stopped), "{punch:?}: the key at the stop is kept: {notes:?}");
+        }
     }
 
     #[test]

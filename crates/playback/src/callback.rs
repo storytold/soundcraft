@@ -826,7 +826,7 @@ impl AudioState {
             let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
             let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
-                feed.capture_done(ended, heard);
+                feed.capture_done(ended, heard, pass.pos);
             }
             // The pass is over: rounds it rendered but nobody heard are not in its take.
             self.midi_wraps = 0;

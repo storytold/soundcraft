@@ -75,9 +75,15 @@ When the pass stops, each track that was record-enabled and active when it start
 clip with what its input received: notes with their velocities, controllers, pitch bend, aftertouch and
 program changes. What a pass records is settled when it starts: a track put in record while it
 runs is recorded from the next pass, and one taken out of record keeps what it recorded. A track
-that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A key
+that received nothing gets no clip. The clip covers the pass, the punch range, or the loop. A punch
+stopped before its end (Stop, or Record pressed again) replaces only up to the stop: the notes after
+it stay, and a key held at the stop ends there. A key
 pressed before a punch range (during the pre-roll) and still held when it starts is recorded
-from the start of the range.
+from the start of the range. Recording from an insertion point with pre-roll on starts at the
+insertion point: the pre-roll only plays, like a punch range with no end. Stopped inside the
+pre-roll, the pass records nothing. The audio take files of such a pass hold only the punch
+range: nothing of the pre-roll or post-roll is written, and a pass stopped in the pre-roll leaves
+no file.
 One **Undo** removes the take.
 
 Each event goes where the player heard the music when it arrived. The audio engine renders ahead of

@@ -3,7 +3,8 @@
 //! A [`Recorder`] opens the default input device. While armed, the input callback copies each
 //! block into a preallocated lock-free ring (it never locks or allocates), and a writer thread
 //! streams the ring into one WAV file per take, rewriting the header every second so a crash leaves
-//! a playable file. A take that fills its file goes on in a new one ([`TakeFiles`]).
+//! a playable file. A take that fills its file goes on in a new one ([`TakeFiles`]); it keeps only
+//! its part of the input ([`Window`]), so a pre-roll is played but never written.
 
 use std::fs::File;
 use std::io::{Seek, SeekFrom, Write};
@@ -29,6 +30,16 @@ pub struct TakeFiles {
     /// The path of the take's `n`-th file (`n` = 2, 3, …) after `first`. It has to name a file
     /// that doesn't exist yet: one that does stops the take there, as any file it can't make.
     pub part: fn(&Path, usize) -> PathBuf,
+}
+
+/// The part of the input a take keeps, in frames counted from when the take is armed: from frame
+/// `from` on, `len` frames (everything after `from` without a length). A pass that plays a
+/// pre-roll or post-roll around its punch range keeps only the punch range, so its files hold
+/// nothing played outside it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Window {
+    pub from: u64,
+    pub len: Option<u64>,
 }
 
 /// Frames each block of a [`LiveTake`] sums up.
@@ -283,14 +294,15 @@ impl Recorder {
     }
 
     /// Create each take's file and start recording into them: a track's take records the given
-    /// input channels into a new file, and into further files as `files` says.
-    pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles) -> Result<(), String> {
+    /// input channels into a new file, and into further files as `files` says, keeping only the
+    /// `window` of the input. A take that keeps nothing leaves no file.
+    pub fn arm(&mut self, takes: Vec<(TrackId, Vec<usize>, PathBuf)>, files: TakeFiles, window: Window) -> Result<(), String> {
         if self.writer.is_some() {
             return Err("already recording".into());
         }
         let takes = takes
             .into_iter()
-            .map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, self.sample_rate, files))
+            .map(|(id, inputs, path)| TakeWriter::create(id, inputs, path, self.sample_rate, files).map(|t| t.within(window)))
             .collect::<Result<Vec<_>, _>>()?;
         let live = takes.iter().map(|t| (t.id, Arc::clone(&t.live))).collect();
         let ring = &self.shared.ring;
@@ -411,6 +423,10 @@ struct TakeWriter {
     limit: u64,
     /// Names the take's next file ([`TakeFiles::part`]).
     part: fn(&Path, usize) -> PathBuf,
+    /// Input frames still to pass by before the take's [`Window`] starts.
+    skip: u64,
+    /// Input frames the window still keeps (`None`: all the rest).
+    left: Option<u64>,
     error: Option<String>,
     live: Arc<Mutex<LiveTake>>,
 }
@@ -427,15 +443,26 @@ impl TakeWriter {
         let live = Arc::new(Mutex::new(vec![Vec::new(); inputs.len()]));
         let limit = (files.samples / inputs.len().max(1) as u64).max(1);
         let (full, part) = (Vec::new(), files.part);
-        let mut take = TakeWriter { id, inputs, path, file, full, rate, frames: 0, before: 0, limit, part, error: None, live };
+        let mut take = TakeWriter { id, inputs, path, file, full, rate, frames: 0, before: 0, limit, part, skip: 0, left: None, error: None, live };
         take.write_header();
         take.error.take().map_or(Ok(take), Err)
     }
 
-    /// Append this take's channels of `block` (interleaved, `channels` wide), going on in a new
-    /// file whenever this one is full.
+    /// This take, keeping only `window` of the input.
+    fn within(self, window: Window) -> TakeWriter {
+        TakeWriter { skip: window.from, left: window.len, ..self }
+    }
+
+    /// Append this take's channels of `block` (interleaved, `channels` wide, whole frames) that
+    /// fall in its window, going on in a new file whenever this one is full.
     fn write(&mut self, mut block: &[f32], channels: usize) {
         let channels = channels.max(1);
+        let frames = block.len() / channels;
+        let skipped = usize::try_from(self.skip).unwrap_or(usize::MAX).min(frames);
+        self.skip -= skipped as u64;
+        let kept = self.left.map_or(frames - skipped, |left| usize::try_from(left).unwrap_or(usize::MAX).min(frames - skipped));
+        self.left = self.left.map(|left| left - kept as u64);
+        block = &block[skipped * channels..(skipped + kept) * channels];
         while !block.is_empty() && self.error.is_none() {
             if self.frames >= self.limit {
                 self.next_file();
@@ -676,6 +703,34 @@ mod tests {
         assert_eq!((done.len(), problem), (2, None));
         assert_eq!(decode(&done[0].1), vec![channel(1), channel(2)]);
         assert_eq!(decode(&done[1].1), vec![[vec![0.5; 100], vec![0.25; 50], channel(0)].concat()]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A take keeps only its window of the input: what comes before it (a pre-roll) and after it
+    /// (a post-roll) is never written, across block boundaries; a take whose window the input
+    /// never reached leaves no file.
+    #[test]
+    fn a_take_keeps_only_its_window_of_the_input() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-window-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let create = |name: &str, window| TakeWriter::create(TrackId(1), vec![0], dir.join(name), 48_000, ONE_FILE).unwrap().within(window);
+        let punch = create("Punch_01.wav", Window { from: 1_000, len: Some(500) });
+        let open = create("Open_01.wav", Window { from: 1_000, len: None });
+        let late = create("Late_01.wav", Window { from: 5_000, len: None });
+        let shared = Arc::new(Shared::new(CaptureRing::new(1 << 16)));
+        shared.armed.store(true, Ordering::Release);
+        let sh = Arc::clone(&shared);
+        let writer = std::thread::spawn(move || write_takes(&sh, vec![punch, open, late], 1));
+        let input: Vec<f32> = (0..3_000).map(|i| i as f32 / 4_000.0).collect();
+        input.chunks(256).for_each(|block| shared.capture(block, &mut 0));
+        shared.armed.store(false, Ordering::Release);
+        let (done, problem) = writer.join().unwrap();
+        assert_eq!(problem, None);
+        let names: Vec<_> = done.iter().map(|(_, p)| p.file_name().unwrap().to_string_lossy().into_owned()).collect();
+        assert_eq!(names, ["Punch_01.wav", "Open_01.wav"], "the take that kept nothing made no file");
+        assert!(!dir.join("Late_01.wav").exists(), "its file is gone");
+        assert_eq!(decode(&done[0].1), [input[1_000..1_500].to_vec()], "the punch keeps only its window");
+        assert_eq!(decode(&done[1].1), [input[1_000..].to_vec()], "without a length, everything from the window on");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
