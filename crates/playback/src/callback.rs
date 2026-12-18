@@ -16,7 +16,7 @@ pub(crate) struct Fault {
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// The UI has been told.
-    reported: AtomicBool,
+    pub(super) reported: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -397,6 +397,11 @@ impl AudioState {
                     }
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
+                Cmd::ProjectPlay(from, end, looped, id) => {
+                    self.begin_play(from, end, looped);
+                    accepted = Some(id);
+                }
+                #[cfg(test)]
                 Cmd::Play { from, end, looped } => self.begin_play(from, end, looped),
                 Cmd::Stop => {
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));

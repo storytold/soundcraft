@@ -23,7 +23,7 @@ fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -
     let valid = lufs >= -70.0;
     let gain = if valid { (target - lufs).min(24.0) } else { 0.0 }.min(-1.0 - peak);
     for v in data.channels.iter_mut().flatten() {
-        *v *= soundcraft_dsp::db_to_gain(gain);
+        *v *= 10.0_f32.powf(gain / 20.);
     }
     let (output, tp) = measure(&data);
     let mut result = json!({"clip":id.0,"name":clip.name,"input_clipped":clipped,"gain_db":gain,"lufs":if output>=-70.{Some(output)}else{None},"true_peak_db":tp,"target_met":output>=-70.&&(output-target).abs()<0.5,"peak_ok":tp<=-0.99});
@@ -34,7 +34,9 @@ fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -
             dir.as_str().filter(|d| !d.trim().is_empty()).ok_or_else(|| bad(EDIT, "Choose a folder"))?
         })
         .join(format!("{}-{}.wav", id.0, crate::io::sanitize_name(&clip.name)));
-        files::write_new(&path, &data)?;
+        if let Some(msg) = files::write_new(&path, &data)? {
+            result["export_warning"] = json!(msg);
+        }
         if cfg!(target_arch = "wasm32") {
             result["download_requested"] = json!(true);
         } else {
@@ -49,7 +51,7 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(EDIT, "Stop recording first"));
     }
     let ids = p["clips"].as_array().filter(|v| (1..=128).contains(&v.len())).ok_or_else(|| bad(EDIT, "Select 1 to 128 clips"))?;
-    if ids.len() > 1 && crate::file_access::current().is_some() {
+    if ids.len() > 1 && p.get("dir").is_some() && crate::file_access::current().is_some() {
         return Err(bad(EDIT, "Submit one batch clip at a time through automation"));
     }
     let slots = match p.get("rack") {
