@@ -207,7 +207,8 @@ fn grid_ticks(s: &Session, at: i64) -> i64 {
 
 /// Write the note a fret plays into a MIDI clip. Without `start_ticks` the note goes at the
 /// insertion point, which must be inside the clip, and the insertion point then moves on by the
-/// note's length, so successive frets write a line of notes.
+/// note's length, so successive frets write a line of notes. While recording, moving the insertion
+/// point would seek the running take, so only a write with `start_ticks` is taken then.
 fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "midi.fret_write";
     let id = clip_id(p, CMD)?;
@@ -225,6 +226,9 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let len_ticks = s.tempo.samples_to_ticks(clip_end, sr) - base;
     let at_insertion = p.get("start_ticks").is_none();
     let start = if at_insertion {
+        if e.transport.recording {
+            return Err(bad(CMD, "can't write at the insertion point while recording: stop recording first, or pass start_ticks"));
+        }
         // Check the sample position first: rounding to ticks can pull a point just outside an
         // off-grid clip edge onto the clip's first or last tick.
         let insertion = s.edit.selection.start;
@@ -465,6 +469,22 @@ mod tests {
         e.execute("edit.undo", &json!({})).unwrap();
         assert!(e.session().edit.selection.start < before.start);
         assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn a_fret_write_during_a_take_leaves_the_take_where_it_is() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        e.transport.recording = true;
+        e.transport_requests.clear();
+        let (at, playhead) = (e.session().edit.selection, e.session().edit.playhead);
+        let refused = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0}));
+        assert!(refused.as_ref().is_err_and(|m| m.to_string().contains("recording")), "the refusal says why: {refused:?}");
+        // An explicit start still writes, as it never moves the insertion point.
+        e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0, "start_ticks": 0})).unwrap();
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
+        assert_eq!((e.session().edit.selection, e.session().edit.playhead), (at, playhead));
+        assert!(!e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Locate(_))), "nothing seeks the take");
     }
 
     #[test]
