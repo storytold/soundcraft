@@ -490,19 +490,17 @@ fn edit_group_partners(s: &Session, tracks: &[TrackId]) -> Vec<TrackId> {
     s.tracks.iter().filter(|t| members.contains(&t.id) && !tracks.contains(&t.id) && s.track_shown(t)).map(|t| t.id).collect()
 }
 
-/// `c` plus the clips of edit group partners (see [`edit_group_partners`]) that lie inside the
-/// span of `c`. Hidden members are left alone.
+/// `c` plus, for each clip in it, the clips of its track's edit group partners (see
+/// [`edit_group_partners`]) that lie inside that clip's span. Hidden members are left alone.
 fn with_group_clips(s: &Session, mut c: Vec<ClipId>) -> Vec<ClipId> {
     let found: Vec<_> = c.iter().filter_map(|id| s.find_clip(*id)).map(|(t, clip)| (t, clip.range())).collect();
-    let Some(span) = found.iter().map(|(_, r)| *r).reduce(|a, b| soundcraft_time::Range::new(a.start.min(b.start), a.end.max(b.end))) else {
-        return c;
-    };
-    let tracks: Vec<TrackId> = found.iter().map(|(t, _)| *t).collect();
-    for t in edit_group_partners(s, &tracks) {
-        let inside = s.track(t).map(|t| t.clips()).unwrap_or_default().iter().filter(|x| x.start >= span.start && x.end() <= span.end);
-        for x in inside {
-            if !c.contains(&x.id) {
-                c.push(x.id);
+    for (t, span) in found {
+        for p in edit_group_partners(s, &[t]) {
+            let inside = s.track(p).map(|p| p.clips()).unwrap_or_default().iter().filter(|x| x.start >= span.start && x.end() <= span.end);
+            for x in inside {
+                if !c.contains(&x.id) {
+                    c.push(x.id);
+                }
             }
         }
     }
@@ -557,7 +555,11 @@ fn select(e: &mut Engine, p: &Value) -> Result<Value> {
         let c = if exact { c } else { with_group_clips(s, c) };
         select_clip_ids(s, &mut ed, c);
         if !exact {
-            add_group_members(s, &mut ed.selected_tracks);
+            // The shown members only: a hidden one stays out of later edits on the selection.
+            let partners = edit_group_partners(s, &ed.selected_tracks);
+            ed.selected_tracks.extend(partners);
+            let order: Vec<TrackId> = s.tracks.iter().map(|x| x.id).collect();
+            ed.selected_tracks.sort_by_key(|x| order.iter().position(|o| o == x).unwrap_or(usize::MAX));
         }
     } else if list_changes {
         ed.selected_clips.clear();
@@ -1053,7 +1055,8 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 /// [`trim_clip`], then the clips of edit group partners whose trimmed edge was at the same place
-/// get the same edge, unless `exact`.
+/// get the same edge, unless `exact`. The edge goes only as far as every one of them can go, so
+/// they stay aligned.
 fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, "edit.trim_clip")?;
     let start = position_param(e, "edit.trim_clip", p, "start")?;
@@ -1066,11 +1069,46 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         _ => Vec::new(),
     };
-    let mut out = trim_clip(e, p)?;
     let sh = shuffle(e.session());
+    let (start, end) = if partners.is_empty() { (start, end) } else { common_trim(e.session(), id, &partners, start, end, sh) };
+    let mut q = p.clone();
+    for (key, at) in [("start", start), ("end", end)] {
+        if let (Some(at), Some(o)) = (at, q.as_object_mut()) {
+            o.insert(key.into(), json!(at));
+        }
+    }
+    let mut out = trim_clip(e, &q)?;
     let grouped: Vec<ClipId> = partners.into_iter().filter(|x| ops::trim_clip(e.session_mut(), *x, start, end, sh).is_some()).collect();
     out["grouped"] = json!(grouped);
     Ok(out)
+}
+
+/// The `start` and `end` that the clip `id` and its aligned `partners` can all reach: of the
+/// places each one's own limits (neighbours, file) let its edge go, the one nearest where the
+/// edge is now. Partners that can't be trimmed (edit-locked) don't count.
+fn common_trim(
+    s: &Session,
+    id: ClipId,
+    partners: &[ClipId],
+    start: Option<Samples>,
+    end: Option<Samples>,
+    sh: bool,
+) -> (Option<Samples>, Option<Samples>) {
+    let Some(old) = s.find_clip(id).map(|(_, c)| c.clone()) else { return (start, end) };
+    let reach = |at: Samples, f: &dyn Fn(ClipId) -> Option<Samples>, now: Samples| {
+        std::iter::once(id).chain(partners.iter().copied()).filter_map(f).chain(std::iter::once(at)).min_by_key(|x| x.abs_diff(now)).unwrap_or(at)
+    };
+    // In Shuffle a start trim keeps the clip's start and changes its length, so compare where
+    // the start would be with the end held.
+    let start = start.map(|at| {
+        reach(
+            at,
+            &|x| s.find_clip(x).and_then(|(_, c)| ops::trimmed_clip(s, x, Some(at), None, sh).map(|n| c.end().saturating_sub(n.length))),
+            old.start,
+        )
+    });
+    let end = end.map(|at| reach(at, &|x| ops::trimmed_clip(s, x, None, Some(at), sh).map(|n| n.end()), old.end()));
+    (start, end)
 }
 
 fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1451,6 +1489,21 @@ mod tests {
         assert_eq!(e.session().edit.selected_clips, [ids[0]], "a suspended group links nothing");
     }
 
+    /// A Shift-click adds a clip to a selection that already holds a member's clip: the clicked
+    /// clip's partner joins too. A hidden member joins neither the clips nor the tracks.
+    #[test]
+    fn adding_a_clip_in_an_edit_group_selects_its_partner_but_not_a_hidden_member() {
+        let (mut e, t, ids) = grouped_session();
+        e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[0].0, ids[2].0, ids[1].0]})).unwrap();
+        assert_eq!(e.session().edit.selected_clips, [ids[0], ids[2], ids[1], ids[3]], "the second member's later clip joins");
+        e.session_mut().track_mut(t[1]).unwrap().hidden = true;
+        e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
+        let ed = &e.session().edit;
+        assert_eq!(ed.selected_clips, [ids[0]]);
+        assert_eq!(ed.selected_tracks, [t[0]], "the hidden member stays out of the edit");
+    }
+
     /// Trimming a clip's edge trims the clips of Edit group members whose same edge is at the same
     /// place, in one undo step. Members' clips with that edge elsewhere, and other tracks, stay.
     #[test]
@@ -1469,5 +1522,28 @@ mod tests {
         assert_eq!(ends(&e)[1][0], (0, 18_000), "exact trims only the clip named");
         assert!(e.undo() && e.undo() && e.undo());
         assert_eq!(ends(&e), before);
+    }
+
+    /// The members' aligned edges go to one place every one of them can reach, so a neighbouring
+    /// clip on either track stops them all and they stay aligned.
+    #[test]
+    fn a_grouped_trim_stops_every_member_at_the_tightest_limit() {
+        let drop =
+            |e: &mut Engine, t: TrackId, id: ClipId| e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap().clips.retain(|c| c.id != id);
+        let edge = |e: &Engine, id: ClipId| e.session().find_clip(id).map(|(_, c)| (c.start, c.end())).unwrap();
+        for named in [0, 2] {
+            // Only the first member has a clip at 30,000 after its 0–24,000 clip.
+            let (mut e, t, ids) = grouped_session();
+            drop(&mut e, t[1], ids[3]);
+            e.execute("edit.trim_clip", &json!({"clip": ids[named].0, "end": 35_000})).unwrap();
+            assert_eq!([edge(&e, ids[0]), edge(&e, ids[2])], [(0, 30_000); 2], "end trim named on clip {named}");
+        }
+        for named in [1, 3] {
+            // Only the first member has a clip before its 30,000–40,000 clip.
+            let (mut e, t, ids) = grouped_session();
+            drop(&mut e, t[1], ids[2]);
+            e.execute("edit.trim_clip", &json!({"clip": ids[named].0, "start": 20_000})).unwrap();
+            assert_eq!([edge(&e, ids[1]), edge(&e, ids[3])], [(24_000, 40_000); 2], "start trim named on clip {named}");
+        }
     }
 }
