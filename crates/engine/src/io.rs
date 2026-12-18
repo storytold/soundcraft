@@ -335,8 +335,9 @@ pub(crate) struct FileLock {
 
 /// Reads the file at `path`, inside the automation read root when there is one, but never more
 /// than `limit` + 1 bytes: a result longer than `limit` means the file is larger, however it grew.
-/// Only a regular file is read: the open doesn't wait for a FIFO's writer, and the type is checked
-/// on the opened handle, so nothing swapped in after a check by name can make the read hang.
+/// Only a regular file is read: the type is checked on the opened handle, so nothing swapped in after a check by name
+/// is read. On the unix targets whose `O_NONBLOCK` this file knows, the open doesn't wait for a FIFO's writer either;
+/// on other unix targets it can.
 pub(crate) fn read_file_capped(path: impl AsRef<Path>, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let path = path.as_ref();
