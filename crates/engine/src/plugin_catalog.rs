@@ -595,14 +595,14 @@ impl PluginMarks {
         let retryable = temp.as_deref().is_some_and(|tmp| self.may_retry(tmp));
         let ids: std::collections::HashSet<&str> = changes.iter().map(|(id, _)| id.as_str()).collect();
         self.unsaved.retain(|p| !(p.mark == mark && ids.contains(p.id.as_str())));
-        let saved = (|| {
-            let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
-            let _lock = SaveLock::take(&dir)?;
+        let saved = (|| -> Result<(), Refusal> {
+            let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
+            let _lock = SaveLock::take(&dir).map_err(Refusal::NotSaved)?;
             if let Some(note) = self.read(true, true) {
-                return Err(note);
+                return Err(Refusal::NotSaved(note));
             }
             if !self.readable {
-                return Err(format!("{} is outside the folders this session may use", dir.display()));
+                return Err(Refusal::NotSaved(format!("{} is outside the folders this session may use", dir.display())));
             }
             let mut next = self.disk.clone();
             for (id, value) in changes {
@@ -646,7 +646,10 @@ impl PluginMarks {
         };
         let (next, text, included_pending) = match serialize(&with_pending) {
             Ok(text) => (with_pending, text, true),
-            Err(Refusal::TooLarge(_)) => (next.clone(), serialize(&next)?, false),
+            Err(Refusal::TooLarge(_)) => {
+                let text = serialize(&next)?;
+                (next, text, false)
+            }
             Err(other) => return Err(other),
         };
         let path = dir.join(PREFS_FILE);

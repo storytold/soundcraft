@@ -766,6 +766,13 @@ mod tests {
             assert_eq!(v["saved"], false, "the list doesn't claim it is on disk");
         });
         assert!(!dir.join(crate::plugin_catalog::PREFS_FILE).exists());
+        let saved = e.execute("plugins.set_hidden", &json!({"plugin": "room_reverb", "value": true})).unwrap();
+        assert_eq!(saved["saved"], true, "a later authorized settings change is saved");
+        assert!(list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()), "the run-only mark remains visible in this engine");
+        let mut later = Engine::default();
+        later.set_settings_dir(&dir);
+        assert!(list(&mut later, json!({"hidden": true})).contains(&"room_reverb".to_string()));
+        assert!(list(&mut later, json!({"favorites": true})).is_empty(), "the denied run-only mark is never persisted by a later save");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
