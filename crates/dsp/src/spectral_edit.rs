@@ -96,7 +96,18 @@ impl Shape {
         let mut bands = self.window_spans(at);
         // A pointed tip can have zero width at the clamped endpoint.
         if bands.is_empty() && matches!(self, Shape::Lasso(_)) {
-            bands = self.spans(first + (stop - first) / 2);
+            let mid = first + (stop - first) / 2;
+            bands = self.spans(mid);
+            // A self crossing can pinch at the midpoint. Probe either side,
+            // staying inside this frame and the half-open polygon.
+            if bands.is_empty() {
+                for x in (first..mid).rev().zip(mid + 1..=stop).flat_map(|(a, b)| [a, b]).chain([stop]) {
+                    bands = self.spans(x);
+                    if !bands.is_empty() {
+                        break;
+                    }
+                }
+            }
         }
         bands
     }
@@ -282,6 +293,7 @@ pub fn process_padded(
         }
         let mut owners = vec![Vec::<(usize, u32)>::new(); HOP + 1];
 
+        let mut envelopes = std::collections::BTreeMap::new();
         for (index, &(part, start, end)) in spans.iter().enumerate() {
             let first = left.saturating_sub(pad).max(start);
             let last = (right - 1).saturating_sub(pad).min(end);
@@ -291,6 +303,11 @@ pub fn process_padded(
             // Evaluate inside this shape, even when the window center falls
             // outside it. Lasso intersections are half-open at the right edge.
             let bands = part.analysis_spans(center.saturating_sub(pad), first, last, start, end);
+            // Shapes with identical tapers share one owner. In interior
+            // windows even differently sized shapes share the outer ramp.
+            let flat = left.saturating_sub(pad) >= start.saturating_add(ramp) && right.saturating_sub(pad).saturating_add(ramp) <= end;
+            let key = if flat { None } else { Some((start, end, matches!(part, Shape::Lasso(_)))) };
+            let index = *envelopes.entry(key).or_insert(index);
             for (lo, hi) in bands {
                 let low = (lo / bin).floor() as usize;
                 let high = ((hi / bin).ceil() as usize).min(HOP);
@@ -298,9 +315,7 @@ pub fn process_padded(
                     let f = k as f32 * bin;
                     let weight = 1.0 - (lo - f).max(f - hi).max(0.0) / bin;
                     if weight > 0. {
-                        if let Some((owner, bits)) = owners_at_bin.last_mut()
-                            && *owner == index
-                        {
+                        if let Some((_, bits)) = owners_at_bin.iter_mut().find(|(owner, _)| *owner == index) {
                             *bits = f32::from_bits(*bits).max(weight).to_bits();
                         } else {
                             owners_at_bin.push((index, weight.to_bits()));
@@ -316,7 +331,10 @@ pub fn process_padded(
             if !ids.is_empty() {
                 // Factor scalar weights into the spectrum. A comb-shaped lasso
                 // has one envelope even if every edge has a different weight.
-                let gain = if let [(_, bits)] = ids.as_mut_slice() { std::mem::replace(bits, 1f32.to_bits()) } else { 1f32.to_bits() };
+                let gain = ids.iter().map(|(_, bits)| *bits).max().unwrap_or(1f32.to_bits());
+                for (_, bits) in &mut ids {
+                    *bits = (f32::from_bits(*bits) / f32::from_bits(gain)).to_bits();
+                }
                 groups.entry(ids).or_default().push((k, f32::from_bits(gain)));
             }
         }
@@ -393,6 +411,12 @@ mod tests {
         assert_eq!(c.spans(5), vec![(0.0, 4.0), (16.0, 25.0)]);
     }
 
+    #[test]
+    fn waveform_pinched_lasso_has_a_cross_section() {
+        let shape = Shape::Lasso(vec![(100, 100.), (200, 500.), (200, 100.), (100, 500.)]);
+        assert!(shape.spans(150).is_empty());
+        assert!(!shape.analysis_spans(0, 100, 200, 100, 200).is_empty());
+    }
     #[test]
     fn waveform_tapered_lasso_keeps_its_tip_and_excludes_the_end() {
         let mut a = vec![0.2; 8192];
