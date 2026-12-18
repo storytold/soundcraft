@@ -2748,3 +2748,22 @@ fn soloing_a_folder_does_not_make_it_solo_safe() {
     assert!(!t.mixer.solo_safe);
     assert!(!solo_mutes(&s, s.track(child).unwrap()));
 }
+
+#[test]
+fn soloing_a_deep_folder_keeps_its_descendant_audible() {
+    let (mut s, child) = session_with_dc(0.5, 4800);
+    let mut parent = None;
+    let mut outer = None;
+    for depth in 0..65 {
+        let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, None);
+        s.track_mut(folder).unwrap().folder = parent;
+        parent = Some(folder);
+        if depth == 0 {
+            outer = Some(folder);
+        }
+    }
+    s.track_mut(child).unwrap().folder = parent;
+    s.track_mut(outer.unwrap()).unwrap().mixer.solo = true;
+
+    assert!(!solo_mutes(&s, s.track(child).unwrap()));
+}

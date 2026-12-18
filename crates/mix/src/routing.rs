@@ -168,8 +168,9 @@ fn soloed(s: &Session, t: &Track) -> bool {
 /// A soloed folder keeps each descendant in the solo path, including through nested folders.
 fn folder_soloed(s: &Session, t: &Track) -> bool {
     let mut parent = t.folder;
-    // The cap prevents malformed cyclic folder references from looping forever.
-    for _ in 0..64 {
+    // A valid hierarchy may be deeper than an arbitrary fixed limit. Bounding by the number of
+    // tracks still guarantees termination if malformed data contains a folder cycle.
+    for _ in 0..s.tracks.len() {
         let Some(id) = parent else { return false };
         let Some(folder) = s.track(id) else { return false };
         if folder.kind == TrackKind::Folder && !folder.inactive && folder.mixer.solo {
