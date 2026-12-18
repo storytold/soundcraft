@@ -265,12 +265,12 @@ fn grid_ticks(p: &Value) -> i64 {
     }
 }
 
-fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
+fn quantize_options(p: &Value) -> Result<QuantizeOptions> {
     let target = str_param(p, "target").unwrap_or("start");
     if !matches!(target, "start" | "end" | "both") {
         return Err(bad("event.quantize", "target must be start, end or both"));
     }
-    let opts = QuantizeOptions {
+    Ok(QuantizeOptions {
         grid_ticks: grid_ticks(p),
         strength: (f32_or(p, "strength", 100.0) / 100.0).clamp(0.0, 1.0),
         swing: (f32_or(p, "swing", 0.0) / 100.0).clamp(0.0, 1.0),
@@ -281,7 +281,40 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
         quantize_starts: target != "end",
         quantize_ends: target != "start",
         ..QuantizeOptions::default()
-    };
+    })
+}
+
+/// Projects the command transform in original note order for dialog selection tracking.
+pub fn project_quantize_notes(notes: &[soundcraft_midi::Note], p: &Value, indices: Option<&[usize]>) -> Result<Vec<soundcraft_midi::Note>> {
+    let opts = quantize_options(p)?;
+    let mut projected = notes.to_vec();
+    apply_quantize(&mut projected, &opts, indices)?;
+    Ok(projected)
+}
+
+fn apply_quantize(notes: &mut [soundcraft_midi::Note], opts: &QuantizeOptions, indices: Option<&[usize]>) -> Result<()> {
+    if let Some(indices) = indices {
+        let mut seen = std::collections::HashSet::new();
+        let selected_indices: Vec<_> = indices.iter().copied().filter(|i| seen.insert(*i)).collect();
+        let mut selected_notes = Vec::with_capacity(selected_indices.len());
+        for &i in &selected_indices {
+            let Some(note) = notes.get(i).copied() else {
+                return Err(bad("event.quantize", "invalid note index"));
+            };
+            selected_notes.push(note);
+        }
+        soundcraft_midi::ops::quantize(&mut selected_notes, opts);
+        for (&i, note) in selected_indices.iter().zip(selected_notes) {
+            notes[i] = note;
+        }
+    } else {
+        soundcraft_midi::ops::quantize(notes, opts);
+    }
+    Ok(())
+}
+
+fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
+    let opts = quantize_options(p)?;
     if let Some(indices) = p.get("indices") {
         let clip = p.get("clip").and_then(Value::as_u64).ok_or_else(|| bad("event.quantize", "indices require clip"))?;
         let indices = indices.as_array().ok_or_else(|| bad("event.quantize", "indices must be an array"))?;
@@ -303,11 +336,7 @@ fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
                 selected.push(i);
             }
         }
-        let mut notes: Vec<_> = selected.iter().map(|&i| sequence.notes[i]).collect();
-        soundcraft_midi::ops::quantize(&mut notes, &opts);
-        for (&i, note) in selected.iter().zip(notes) {
-            sequence.notes[i] = note;
-        }
+        apply_quantize(&mut sequence.notes, &opts, Some(&selected))?;
         sequence.sort();
         return Ok(json!({"notes": selected.len()}));
     }

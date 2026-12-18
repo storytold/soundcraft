@@ -17,6 +17,7 @@ mod clip_more;
 mod edit;
 mod edit_more;
 mod event;
+pub use event::project_quantize_notes;
 mod event_more;
 mod file;
 mod health;

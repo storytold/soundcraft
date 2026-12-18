@@ -643,6 +643,8 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         return;
     }
     if wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id) {
+        let editor_target = crate::midi_editor::target_clip(app);
+        app.dialogs.capture_quantize_target(&app.engine, app.midi.clip, editor_target, &app.midi.selected, app.ui.show_midi_editor);
         return;
     }
     // These ids only exist to open a dialog from the menu. Programmatic `app.run` refuses them.
@@ -665,7 +667,12 @@ pub fn invoke_shortcut_dialog(app: &mut SoundApp, id: &str) -> bool {
         let _ = crate::aaf_import::command(app, &json!({}));
         return true;
     }
-    (wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id)) || crate::dialogs::ask_to_save(app, id, &json!({}))
+    let opened = wants_dialog(id) && app.dialogs.open_for_command(&app.engine, id);
+    if opened {
+        let editor_target = crate::midi_editor::target_clip(app);
+        app.dialogs.capture_quantize_target(&app.engine, app.midi.clip, editor_target, &app.midi.selected, app.ui.show_midi_editor);
+    }
+    opened || crate::dialogs::ask_to_save(app, id, &json!({}))
 }
 
 /// Commands that open a dialog first: the listed ones, Score Setup, and anything that needs a path.

@@ -210,6 +210,164 @@ fn quantize_strength_moves_an_off_grid_note_by_the_typed_share_from_the_keyboard
 }
 
 #[test]
+fn quantize_dialog_keeps_its_opening_note_target_after_editor_selection_changes() {
+    let grid = soundcraft_time::TICKS_PER_QUARTER / 4;
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let id = app
+            .engine
+            .session()
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips())
+            .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if sequence.notes.len() > 1))
+            .map(|c| c.id)
+            .expect("the demo has a MIDI clip with multiple notes");
+        let start = notes(app, id)[0].1 / grid * grid + 40;
+        app.run("midi.note_edit", serde_json::json!({"clip": id.0, "index": 0, "start_ticks": start})).unwrap();
+        app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        app.midi.clip = Some(id);
+        app.midi.selected = vec![0];
+        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
+        clip = Some(id);
+    });
+    let id = clip.unwrap();
+    let before = notes(h.state(), id);
+    let original = before[0];
+    let other = before[1];
+    assert_eq!(focused_name(&h).as_deref(), Some("Strength %"));
+    h.state_mut().midi.selected = vec![1];
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    let after = notes(h.state(), id);
+    assert!(after.contains(&(original.0, original.1 - 40)), "the captured note is quantized");
+    assert!(after.contains(&other), "the newly selected note is untouched");
+    let other_index = after.iter().position(|note| *note == other).expect("the unaffected note remains after sorting");
+    assert_eq!(h.state().midi.selected, [other_index], "the unrelated current note selection follows its note after sorting");
+}
+
+#[test]
+fn quantize_dialog_remaps_mixed_live_selection_after_sort() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let id = app
+            .engine
+            .session()
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips())
+            .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if sequence.notes.len() > 1))
+            .map(|c| c.id)
+            .expect("the demo has a MIDI clip with multiple notes");
+        let start = notes(app, id)[0].1 / 240 * 240 + 40;
+        app.run("midi.note_edit", serde_json::json!({"clip": id.0, "index": 0, "start_ticks": start})).unwrap();
+        app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        app.midi.clip = Some(id);
+        app.midi.selected = vec![0];
+        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
+        clip = Some(id);
+    });
+    let id = clip.unwrap();
+    let before = notes(h.state(), id);
+    h.state_mut().midi.selected = vec![0, 1];
+    press(&mut h, Key::Enter);
+    let after = notes(h.state(), id);
+    assert_ne!(after, before, "the captured target is applied");
+    let first = after.iter().position(|note| note.0 == before[0].0 && note.1 == before[0].1 - 40).unwrap();
+    let second = after.iter().position(|note| *note == before[1]).unwrap();
+    assert_eq!(h.state().midi.selected, [first, second], "captured and unrelated selected notes follow their values after sorting");
+}
+
+#[test]
+fn whole_clip_quantize_remaps_a_note_selected_while_dialog_is_open() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let track =
+            app.engine.session_mut().add_track(soundcraft_engine::model::TrackKind::Midi, soundcraft_engine::model::ChannelFormat::Mono, None);
+        let id = app.run("midi.new_clip", serde_json::json!({"track": track.0})).unwrap()["clip"].as_u64().unwrap();
+        app.run("midi.note_add", serde_json::json!({"clip": id, "pitch": 127, "start_ticks": 260})).unwrap();
+        app.run("midi.note_add", serde_json::json!({"clip": id, "pitch": 0, "start_ticks": 340})).unwrap();
+        app.run("edit.select", serde_json::json!({"clips": [id]})).unwrap();
+        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
+        clip = Some(soundcraft_model::ClipId(id));
+    });
+    let id = clip.unwrap();
+    let before = notes(h.state(), id);
+    assert_eq!((before[0].0, before[0].1), (127, 260));
+    assert_eq!((before[1].0, before[1].1), (0, 340));
+    h.state_mut().ui.show_midi_editor = true;
+    h.state_mut().midi.clip = Some(id);
+    h.state_mut().midi.selected = vec![0];
+    press(&mut h, Key::Enter);
+    let after = notes(h.state(), id);
+    let expected = (before[0].1 + 120) / 240 * 240;
+    let selected_index = after
+        .iter()
+        .position(|note| note.0 == before[0].0 && note.1 == expected)
+        .expect("the selected note's projected result is present after whole-clip sorting");
+    assert_ne!(selected_index, 0, "the off-grid notes quantize to one tick and reorder by pitch");
+    assert_eq!(h.state().midi.selected, [selected_index], "late live selection follows the projected note after its index changes");
+}
+
+#[test]
+fn quantize_index_bookkeeping_does_not_change_other_explicit_midi_commands() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let id = app
+            .engine
+            .session()
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips())
+            .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if !sequence.notes.is_empty()))
+            .map(|c| c.id)
+            .expect("the demo has a MIDI clip");
+        app.ui.show_midi_editor = true;
+        app.midi.clip = Some(id);
+        app.midi.selected = vec![0];
+        clip = Some(id);
+    });
+    let id = clip.unwrap();
+    let before = h.state().midi.selected.clone();
+    h.state_mut().run("midi.notes_move", serde_json::json!({"clip": id.0, "indices": [0], "ticks": 0})).unwrap();
+    assert_eq!(h.state().midi.selected, before, "non-Quantize command selection is unchanged");
+}
+
+#[test]
+fn quantize_dialog_rejects_changed_notes_without_an_extra_undo_step() {
+    let mut clip = None;
+    let mut h = harness(|app| {
+        let id = app
+            .engine
+            .session()
+            .tracks
+            .iter()
+            .flat_map(|t| t.clips())
+            .find(|c| matches!(&c.content, soundcraft_model::ClipContent::Midi { sequence } if sequence.notes.len() > 1))
+            .map(|c| c.id)
+            .expect("the demo has a MIDI clip with multiple notes");
+        app.run("edit.select", serde_json::json!({"clips": [id.0]})).unwrap();
+        app.ui.show_midi_editor = true;
+        app.midi.clip = Some(id);
+        app.midi.selected = vec![0];
+        menus::invoke_menu(app, "event.quantize", "Event > Quantize");
+        clip = Some(id);
+    });
+    let id = clip.unwrap();
+    let before = notes(h.state(), id);
+    h.state_mut().run("midi.note_edit", serde_json::json!({"clip": id.0, "index": 1, "start_ticks": before[1].1 + 17})).unwrap();
+    let after_edit = notes(h.state(), id);
+    let undo = h.state().engine.undo_label().map(str::to_owned);
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert_eq!(notes(h.state(), id), after_edit, "stale quantize target applies no note changes");
+    assert_eq!(h.state().engine.undo_label().map(str::to_owned), undo, "rejection adds no undo step");
+    assert!(h.state().ui.status.contains("MIDI notes changed"), "the user is told why nothing ran");
+}
+
+#[test]
 fn alt_click_on_cancel_still_cancels() {
     let mut h = harness(|app| menus::invoke_menu(app, "edit.shift", "Edit > Shift..."));
     let undo = h.state().engine.can_undo();
