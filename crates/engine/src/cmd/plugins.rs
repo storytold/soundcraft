@@ -867,6 +867,21 @@ mod tests {
     }
 
     #[test]
+    fn a_settings_file_that_fails_to_read_keeps_the_scan_settings_as_last_read() {
+        use crate::plugin_catalog::{Format, PluginMarks};
+        let dir = settings_dir("keep-in-force");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, r#"{"formats_off": ["clap"]}"#).unwrap();
+        let mut marks = PluginMarks::new(&dir);
+        assert!(marks.refresh(false).is_none());
+        assert!(!marks.in_force().format_on(Format::Clap));
+        std::fs::write(&file, "{broken").unwrap();
+        assert!(marks.refresh(true).is_some());
+        assert!(!marks.in_force().format_on(Format::Clap), "a turned-off format stays off while the file can't be read");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn an_audio_unit_is_marked_without_loading_it_and_says_unchecked() {
         // Audio Units have no cached list to check against, and marking never loads a plugin.
         let mut e = Engine::default();

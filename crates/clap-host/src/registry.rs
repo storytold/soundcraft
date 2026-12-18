@@ -296,13 +296,19 @@ fn modified(path: &Path) -> Option<SystemTime> {
 /// modified time hasn't changed is not read again (nor is one that failed before and hasn't changed). With `force`
 /// the helpers' cache on disk isn't used for the files read (a rescan).
 fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) -> MutexGuard<'static, Registry> {
-    let r = wait_idle(r);
+    let mut r = wait_idle(r);
     let mut fixed = paths::default_search_paths();
     fixed.extend(r.extra_dirs.iter().cloned());
+    let user_dirs = r.user_dirs.clone();
+    // The walk below checks and stamps every file with the registry unlocked, so the UI can keep asking how far the
+    // scan got. Meanwhile every other scan, rescan or folder change waits ([`wait_idle`]).
+    r.scanning = true;
+    let mut owner = ScanOwner { finished: false, forced: force };
+    drop(r);
     let mut found = paths::find_bundles(&fixed);
     // The user's folders, and each file in them, only where this thread may read (an agent's roots, links followed):
     // one it may not is neither walked nor loaded, and what an earlier scan found there is kept as it was.
-    let dirs: Vec<PathBuf> = r.user_dirs.iter().filter(|d| !fixed.contains(d)).cloned().collect();
+    let dirs: Vec<PathBuf> = user_dirs.into_iter().filter(|d| !fixed.contains(d)).collect();
     let (loadable, closed) = user_bundles(&dirs, &may_read);
     for path in loadable {
         if !found.contains(&path) {
@@ -310,7 +316,9 @@ fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) ->
         }
     }
     let all = found.len();
-    let plan = plan_scan(&r, found, &closed, keep_known, Bundle::is_loaded);
+    let seen: HashMap<PathBuf, (Stamp, bool)> = found.iter().map(|p| (p.clone(), (stamp(p), Bundle::is_loaded(p)))).collect();
+    let r = lock();
+    let plan = plan_scan(&r, found, &closed, keep_known, |p| seen.get(p).cloned().unwrap_or_else(|| (stamp(p), Bundle::is_loaded(p))));
     // The helpers' cache on disk is replaced only by a scan that reads every file; one that reads some of them keeps
     // the other files' entries.
     let whole = closed.is_empty() && plan.todo.len() == all;
@@ -322,6 +330,8 @@ fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) ->
     };
     let todo: Vec<PathBuf> = plan.todo.iter().map(|(p, _)| p.clone()).collect();
     let (mut r, results) = read_files(r, &todo, cache_use, force);
+    // `read_files` has cleared the scan state under the lock it returns holding.
+    owner.finished = true;
     apply_scan(&mut r, plan, results, !crate::isolated::enabled(), Bundle::is_loaded);
     r
 }
@@ -334,8 +344,8 @@ struct ScanPlan {
 }
 
 /// Plans a scan of the files `found`. What an earlier scan found in a place now out of reach (`closed`) is kept as
-/// it was, unless the same file was found again here.
-fn plan_scan(r: &Registry, found: Vec<PathBuf>, closed: &[PathBuf], keep_known: bool, is_loaded: impl Fn(&Path) -> bool) -> ScanPlan {
+/// it was, unless the same file was found again here. `seen` gives a file's stamp and whether its code is loaded.
+fn plan_scan(r: &Registry, found: Vec<PathBuf>, closed: &[PathBuf], keep_known: bool, seen: impl Fn(&Path) -> (Stamp, bool)) -> ScanPlan {
     let (mut files, mut failures, mut todo) = (HashMap::new(), HashMap::new(), Vec::new());
     let out_of_reach = |p: &Path| closed.iter().any(|d| p.starts_with(d));
     for (path, kept) in r.files.iter().filter(|(p, _)| out_of_reach(p)) {
@@ -349,7 +359,7 @@ fn plan_scan(r: &Registry, found: Vec<PathBuf>, closed: &[PathBuf], keep_known: 
         // as out of reach gives way to this read.
         files.remove(&path);
         failures.remove(&path);
-        let stamp = stamp(&path);
+        let (stamp, loaded) = seen(&path);
         if keep_known
             && stamp.0.is_some()
             && let Some((s, ds)) = r.files.get(&path).filter(|(s, _)| *s == stamp)
@@ -358,7 +368,7 @@ fn plan_scan(r: &Registry, found: Vec<PathBuf>, closed: &[PathBuf], keep_known: 
             continue;
         }
         // Changed while its old code is loaded: its plugins stay listed as they were, and it says a restart is needed.
-        if let Some(e) = restart_needed(r, &path, &stamp, is_loaded(&path)) {
+        if let Some(e) = restart_needed(r, &path, &stamp, loaded) {
             log::warn!("{e}");
             let kept = r.files.get(&path).or_else(|| r.loaded.get(&path)).cloned().unwrap_or_default();
             files.insert(path.clone(), kept);
@@ -417,7 +427,7 @@ fn scan_found(
     load: impl Fn(&Path) -> Result<Vec<ClapDescriptor>, ClapError>,
     is_loaded: impl Fn(&Path) -> bool,
 ) {
-    let plan = plan_scan(r, found, closed, keep_known, &is_loaded);
+    let plan = plan_scan(r, found, closed, keep_known, |p| (stamp(p), is_loaded(p)));
     let results = plan.todo.iter().map(|(p, _)| load(p)).collect();
     apply_scan(r, plan, results, true, &is_loaded);
 }

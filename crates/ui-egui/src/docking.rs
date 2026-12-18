@@ -493,6 +493,11 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
         app.plugin_browser.empty_only = false;
         app.plugin_browser.opened();
     }
+    if shown(Panel::PluginSlot) && !app.ui.show_plugin_slot {
+        // Put back on its own (closed with the dock's close, or restored from a saved layout): aimed at no slot, with
+        // the user's saved grouping and view, as opening it from the menu does.
+        crate::plugin_slot::SlotPanel::put_back(app);
+    }
     app.ui.show_plugins = layout.contains(&Panel::Plugins);
     app.ui.show_plugin_browser = layout.contains(&Panel::PluginBrowser);
     app.ui.show_plugin_slot = layout.contains(&Panel::PluginSlot);

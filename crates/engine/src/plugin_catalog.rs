@@ -355,7 +355,8 @@ impl PluginMarks {
                 None
             }
             Err(e) => {
-                (self.disk, self.content) = (SavedMarks::default(), None);
+                // The settings stay as last read (`readable` is off, so `current` shows none of them).
+                self.content = None;
                 // Moved aside under the save lock, and only if it is still unusable then: a save
                 // that replaced it meanwhile is never moved out of the way.
                 let lock = if held { None } else { SaveLock::take(&dir).ok() };

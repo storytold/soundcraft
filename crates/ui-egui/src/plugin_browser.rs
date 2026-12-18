@@ -1064,7 +1064,9 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::Insert(i, preset) => {
             let Some(p) = plugins.get(i) else { return };
-            app.plugin_browser.selected = Some(p.id.clone());
+            let b = &mut app.plugin_browser;
+            b.selected = Some(p.id.clone());
+            b.selected_preset.clone_from(&preset);
             insert(app, p, preset.as_deref());
         }
         Ask::Mark(i, command) => {
@@ -1089,7 +1091,10 @@ fn act(app: &mut SoundApp, ask: Ask) {
                     if std::fs::symlink_metadata(&target).is_ok() {
                         return Err(crate::localized_format!("{preset} already exists", preset = to));
                     }
-                    std::fs::rename(source, target).map_err(|e| e.to_string())
+                    rename_without_replacing(&source, &target).map_err(|e| match e.kind() {
+                        std::io::ErrorKind::AlreadyExists => crate::localized_format!("{preset} already exists", preset = to),
+                        _ => e.to_string(),
+                    })
                 });
             app.plugin_browser.note = match &done {
                 Ok(()) => crate::localized_format!("{from} renamed to {to}", from = from, to = to),
@@ -1121,6 +1126,26 @@ fn act(app: &mut SoundApp, ask: Ask) {
             app.plugin_browser.stale = true;
         }
     }
+}
+
+/// Moves `source` to `target` and never replaces a file that is already there, also one created after the caller looked:
+/// a hard link (refused when `target` exists) and then the old name removed, else a copy into a newly created file.
+/// A crash in between leaves both files, so nothing is lost.
+fn rename_without_replacing(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::hard_link(source, target) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(e),
+        Err(_) => {
+            let bytes = std::fs::read(source)?;
+            let mut file = std::fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+            if let Err(e) = std::io::Write::write_all(&mut file, &bytes).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(target);
+                return Err(e);
+            }
+        }
+    }
+    std::fs::remove_file(source)
 }
 
 /// Save the settings of the plugin's insert on the destination track as a user preset.
@@ -1285,6 +1310,38 @@ mod tests {
         assert!(app.plugin_browser.note.contains("already exists"), "{}", app.plugin_browser.note);
         assert_eq!(app.plugin_browser.selected_preset.as_deref(), Some("Alpha"), "Insert still applies Alpha, not Beta");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rename_never_replaces_a_file_that_is_already_there() {
+        let dir = std::env::temp_dir().join(format!("sc-browser-rename-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("Alpha.json"), dir.join("Beta.json"));
+        std::fs::write(&from, b"alpha").unwrap();
+        std::fs::write(&to, b"beta").unwrap();
+        let e = super::rename_without_replacing(&from, &to).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"beta");
+        assert!(from.exists(), "the refused rename leaves the old file");
+        std::fs::remove_file(&to).unwrap();
+        super::rename_without_replacing(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"alpha");
+        assert!(!from.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inserting_another_plugin_drops_the_preset_chosen_for_the_first() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let first = app.plugin_browser.plugins.iter().position(|p| !p.instrument()).unwrap();
+        let second = app.plugin_browser.plugins.iter().rposition(|p| !p.instrument()).unwrap();
+        assert_ne!(first, second);
+        super::act(&mut app, super::Ask::Select(first, Some("Alpha".into())));
+        super::act(&mut app, super::Ask::Insert(second, None));
+        assert_eq!(app.plugin_browser.selected_preset, None);
     }
 
     /// Text on a category colour stays readable in both themes.

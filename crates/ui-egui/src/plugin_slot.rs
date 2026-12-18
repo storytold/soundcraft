@@ -104,6 +104,13 @@ impl SlotPanel {
         self.selected_preset = None;
     }
 
+    /// The panel was put back by docking (not opened for a slot): aimed at none, with the saved grouping and view.
+    /// The dock already shows it, so nothing is brought to the front.
+    pub(crate) fn put_back(app: &mut SoundApp) {
+        Self::open(app, None);
+        app.plugin_slot.reveal = false;
+    }
+
     pub fn open(app: &mut SoundApp, slot: Option<(TrackId, usize)>) {
         let s = &mut app.plugin_slot;
         s.slot = slot;
@@ -358,8 +365,17 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     ui.ctx().accesskit_node_builder(note.id, |node| node.set_live(egui::accesskit::Live::Polite));
     ui.painter().hline(ui.max_rect().x_range(), ui.cursor().min.y - 4.0, egui::Stroke::new(1.0, t.border));
 
+    let groups = sections(&app.plugin_slot, &plugins, &recent, &presets);
+    // A search or filter that no longer shows the selected plugin (or the preset line picked under it) takes the pick
+    // back: Insert only acts on what the panel shows.
+    let s = &mut app.plugin_slot;
+    let shown = s.selected.as_ref().and_then(|id| groups.iter().flat_map(|g| &g.items).find(|(i, _)| &plugins[*i].id == id));
+    match shown {
+        None => (s.selected, s.selected_preset) = (None, None),
+        Some((_, matched)) if s.selected_preset.as_ref().is_some_and(|n| !matched.contains(n)) => s.selected_preset = None,
+        Some(_) => {}
+    }
     let s = &app.plugin_slot;
-    let groups = sections(s, &plugins, &recent, &presets);
     if groups.is_empty() {
         let why = if s.recent { "Nothing inserted lately." } else { "No plugins match." };
         ui.label(egui::RichText::new(crate::localization::text(why)).color(t.text_dim));

@@ -148,6 +148,15 @@ pub(super) fn many_tracks_hint(mac: bool) -> String {
     )
 }
 
+/// The same hint for a slot, which a click doesn't honour: only the quick menu it opens with a right-click does.
+pub(super) fn quick_menu_many_tracks_hint(mac: bool) -> String {
+    crate::localized_format!(
+        "In the quick menu, hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+        selected = SELECTED_TRACKS.label(mac),
+        all = ALL_TRACKS.label(mac)
+    )
+}
+
 /// The tracks a plugin picked from an insert's menu goes on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Reach {
