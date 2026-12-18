@@ -13,6 +13,8 @@
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
 //!   advertised layout (2.0 once the host set the offline render mode through `clap.render`), -1.0
 //!   when they do not.
+//! - `org.soundcraft.test.menu_isolation_a` and `.menu_isolation_b`: instruments with a shared
+//!   menu-search-only name token, so UI tests can match two controlled instruments and no effects.
 //!
 //! The gain plugin also implements `clap.state` (gain and mode as two little-endian f64s) and a
 //! floating-only `clap.gui` without a real window: showing it "edits" the gain to 0.25 in the GUI,
@@ -91,6 +93,26 @@ static SYNTH_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     description: std::ptr::null(),
     features: SYNTH_FEATURES.0.as_ptr(),
 };
+
+const fn menu_isolation_desc(id: &'static CStr, name: &'static CStr) -> clap_plugin_descriptor {
+    clap_plugin_descriptor {
+        clap_version: CLAP_VERSION,
+        id: id.as_ptr(),
+        name: name.as_ptr(),
+        vendor: c"SoundCraft tests".as_ptr(),
+        url: std::ptr::null(),
+        manual_url: std::ptr::null(),
+        support_url: std::ptr::null(),
+        version: c"1.0.0".as_ptr(),
+        description: std::ptr::null(),
+        features: SYNTH_FEATURES.0.as_ptr(),
+    }
+}
+
+static MENU_ISOLATION_A_DESC: clap_plugin_descriptor =
+    menu_isolation_desc(c"org.soundcraft.test.menu_isolation_a", c"Fixture Menu Search Isolation Synth A");
+static MENU_ISOLATION_B_DESC: clap_plugin_descriptor =
+    menu_isolation_desc(c"org.soundcraft.test.menu_isolation_b", c"Fixture Menu Search Isolation Synth B");
 
 struct Fx {
     plugin: clap_plugin,
@@ -621,7 +643,7 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    5
+    7
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -631,6 +653,8 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         2 => &WIDE16_DESC,
         3 => &WIDE17_DESC,
         4 => &WIDE65_DESC,
+        5 => &MENU_ISOLATION_A_DESC,
+        6 => &MENU_ISOLATION_B_DESC,
         _ => std::ptr::null(),
     }
 }
@@ -641,6 +665,10 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         (&GAIN_DESC as *const _, false, None)
     } else if id == c"org.soundcraft.test.synth" {
         (&SYNTH_DESC as *const _, true, None)
+    } else if id == c"org.soundcraft.test.menu_isolation_a" {
+        (&MENU_ISOLATION_A_DESC as *const _, true, None)
+    } else if id == c"org.soundcraft.test.menu_isolation_b" {
+        (&MENU_ISOLATION_B_DESC as *const _, true, None)
     } else if id == c"org.soundcraft.test.wide16" {
         (&WIDE16_DESC as *const _, false, Some((16, 64)))
     } else if id == c"org.soundcraft.test.wide17ports" {

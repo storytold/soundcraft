@@ -5,12 +5,10 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, plugin_manager};
 
-/// The hosts' scan lists are shared by every test in this binary: a test that changes them, or that counts on the
-/// window staying idle, holds this so the others' scans don't count as changes under it.
-static HOSTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
+/// A test that changes the hosts' scan lists, or that counts on the window staying idle or keeping what it
+/// announced, holds the binary-wide scan lock so the others' scans don't count as changes under it.
 fn hosts_to_itself() -> std::sync::MutexGuard<'static, ()> {
-    HOSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+    crate::hosts_scan_lock()
 }
 
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
@@ -47,6 +45,8 @@ fn it_opens_with_the_search_focused_and_reads_the_list_once() {
 
 #[test]
 fn engine_warnings_show_in_the_window_and_the_status_line() {
+    // A scan published meanwhile would read the list again and replace the warning with the count.
+    let _hosts = hosts_to_itself();
     let dir = std::env::temp_dir().join(format!("sc-plugin-manager-warn-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
