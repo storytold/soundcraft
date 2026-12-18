@@ -39,6 +39,10 @@ impl PathActions {
             return none;
         }
         let Some(path) = PathRef::of_route(if input { &track.mixer.input } else { &track.mixer.output }, input) else { return none };
+        // A route to a bus that is gone: the command refuses it, so the menu offers nothing.
+        if matches!(&path, PathRef::Bus(b) if s.bus(*b).is_none()) {
+            return none;
+        }
         let rename = match &path {
             PathRef::Main => s.outputs.first().map(|o| (false, o.name.clone())),
             PathRef::Bus(b) => s.bus(*b).map(|bus| (true, bus.name.clone())),
@@ -60,6 +64,8 @@ pub(crate) fn path_context_menu(app: &mut SoundApp, resp: &egui::Response, id: T
     let menu_id = resp.id.with("path-menu");
     let state_id = menu_id.with("opened");
     let wait_id = menu_id.with("dialog");
+    let chosen_id = menu_id.with("chosen");
+    let now = ctx.cumulative_frame_nr();
     let was_open = Popup::is_id_open(&ctx, menu_id);
     let key =
         resp.has_focus() && !was_open && ctx.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Menu) || i.consume_key(Modifiers::SHIFT, Key::F10));
@@ -84,25 +90,41 @@ pub(crate) fn path_context_menu(app: &mut SoundApp, resp: &egui::Response, id: T
     }
     let focus_first = opened.is_some_and(|o| o.focus_first);
     let shown = popup.show(|ui| path_menu(app, ui, id, input, focus_first, resp.id));
+    // The frame the Rename dialog was last seen open for this selector; see below.
+    let waiting: Option<u64> = ctx.data(|d| d.get_temp(wait_id));
+    let origin_here = app.dialogs.rename_path_origin() == Some(resp.id);
+    if origin_here && waiting.is_some() {
+        ctx.data_mut(|d| d.insert_temp(wait_id, now));
+    }
     if shown.is_some() {
         if let Some(o) = opened.filter(|o| o.focus_first) {
             ctx.data_mut(|d| d.insert_temp(state_id, Opened { focus_first: false, ..o }));
         }
     } else if let Some(o) = opened {
         ctx.data_mut(|d| d.remove::<Opened>(state_id));
-        if app.dialogs.rename_path_origin() == Some(resp.id) {
+        // A choice in the menu, not a click elsewhere, which leaves the focus where the click put it.
+        let chosen = ctx.data_mut(|d| d.remove_temp::<bool>(chosen_id)).is_some();
+        if origin_here {
             // This menu's Rename… opened its dialog, which takes the focus; the selector gets it
             // back when the dialog closes. The mark lives outside the popup, which forgets its state.
-            ctx.data_mut(|d| d.insert_temp(wait_id, true));
-        } else if o.keyboard || escaped {
+            ctx.data_mut(|d| d.insert_temp(wait_id, now));
+        } else if (o.keyboard && chosen) || escaped {
             resp.request_focus();
         }
-    } else if app.dialogs.rename_path_origin() != Some(resp.id) && ctx.data_mut(|d| d.remove_temp::<bool>(wait_id)).is_some() {
-        // The dialog closed, or another selector's Rename… replaced it and returns the focus itself.
-        if app.dialogs.open.is_none() {
+    } else if let Some(seen) = waiting.filter(|_| !origin_here) {
+        ctx.data_mut(|d| d.remove_temp::<u64>(wait_id));
+        // The dialog closed while this selector was drawn (it was drawn the frame before, at least),
+        // or another selector's Rename… replaced it and returns the focus itself. A mark left from a
+        // dialog that closed while the selector was not drawn is stale: it takes nothing.
+        if app.dialogs.open.is_none() && seen + 1 >= now {
             resp.request_focus();
         }
     }
+}
+
+/// Notes that the menu closes because an entry was chosen, for the selector that opened it.
+fn mark_chosen(ui: &Ui, origin: egui::Id) {
+    ui.data_mut(|d| d.insert_temp(origin.with("path-menu").with("chosen"), true));
 }
 
 /// The menu's entries; those that do not apply to the path are disabled.
@@ -118,6 +140,7 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
         && let Some((bus, old)) = &paths.rename
     {
         app.dialogs.open_rename_path(*bus, old, origin);
+        mark_chosen(ui, origin);
         ui.close();
     }
     ui.separator();
@@ -136,9 +159,16 @@ fn path_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, focus_fi
         if entry.clicked()
             && let Some(path) = &paths.path
         {
-            if let Err(e) = app.run(cmd, json!({"path": path.to_param()})) {
-                app.ui.status = crate::localization::error_text(&e);
+            match app.run(cmd, json!({"path": path.to_param()})) {
+                Err(e) => app.ui.status = crate::localization::error_text(&e),
+                Ok(done) => {
+                    let n = done["unreachable"].as_array().map_or(0, Vec::len);
+                    if n > 0 {
+                        app.ui.status = crate::localized_format!("{n} track(s) using this path are nested in too many folders to be shown.", n = n);
+                    }
+                }
             }
+            mark_chosen(ui, origin);
             ui.close();
         }
     }
@@ -552,6 +582,78 @@ mod tests {
             assert_eq!(shown, [track], "{selector}: Show only");
             assert!(h.state_mut().engine.undo());
             h.run_steps(2);
+        }
+    }
+
+    /// A click on another control closes a keyboard-opened menu without taking the focus back
+    /// from the control that was clicked.
+    #[test]
+    fn a_click_elsewhere_closes_a_keyboard_opened_menu_and_keeps_the_focus_there() {
+        let (mut h, _) = harness(MainWindow::Mix);
+        h.get_by_role_and_label(Role::ComboBox, "Output for Vox").focus();
+        h.run_steps(2);
+        h.key_press_modifiers(Modifiers::SHIFT, Key::F10);
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::Button, "Rename…").is_some(), "the menu is open");
+        h.get_by_role_and_label(Role::ComboBox, "Input for Vox").click();
+        h.run_steps(4);
+        assert!(h.query_by_role_and_label(Role::Button, "Rename…").is_none(), "the click closes the menu");
+        assert!(!h.get_by_role_and_label(Role::ComboBox, "Output for Vox").is_focused(), "the selector does not take the focus back");
+    }
+
+    /// Show says so in the status line when it cannot show a track using the path.
+    #[test]
+    fn show_reports_the_tracks_it_cannot_show_in_the_status_line() {
+        let (mut h, [kick, ..]) = harness(MainWindow::Mix);
+        let app = h.state_mut();
+        let mut parent = None;
+        for i in 0..64 {
+            let f = TrackId(app.run("track.new", json!({"name": format!("F{i}"), "kind": "folder"})).unwrap()["tracks"][0].as_u64().unwrap());
+            if let Some(p) = parent {
+                app.engine.session_mut().tracks.iter_mut().find(|t| t.id == f).unwrap().folder = Some(p);
+            }
+            parent = Some(f);
+        }
+        app.engine.session_mut().tracks.iter_mut().find(|t| t.id == kick).unwrap().folder = parent;
+        app.run("track.hide", json!({"tracks": [kick.0], "hidden": true})).unwrap();
+        app.ui.status.clear();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Output for Snare").click_secondary();
+        h.run_steps(2);
+        h.get_by_role_and_label(Role::Button, "Show tracks using this path").click();
+        h.run_steps(3);
+        assert!(h.state().ui.status.contains("too many folders"), "{:?}", h.state().ui.status);
+    }
+
+    /// A Rename dialog that closes while its selector is not drawn leaves no mark behind: the
+    /// selector does not take the focus when it is drawn again.
+    #[test]
+    fn a_rename_closed_while_its_selector_is_not_drawn_does_not_take_the_focus_later() {
+        let (mut h, [.., vox]) = harness(MainWindow::Mix);
+        open_rename_by_keyboard(&mut h, "Output for Vox");
+        h.state_mut().run("track.hide", json!({"tracks": [vox.0], "hidden": true})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_role_and_label(Role::ComboBox, "Output for Vox").is_none(), "the selector is not drawn");
+        h.key_press(Key::Escape);
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open_name(), None, "Escape closes Rename");
+        h.state_mut().run("track.hide", json!({"tracks": [vox.0], "hidden": false})).unwrap();
+        h.run_steps(4);
+        assert!(!h.get_by_role_and_label(Role::ComboBox, "Output for Vox").is_focused(), "the selector does not take the focus");
+    }
+
+    /// A route to a bus that no longer exists, as a loaded session can hold, offers nothing: the
+    /// commands refuse such a path.
+    #[test]
+    fn a_route_to_a_missing_bus_disables_every_entry() {
+        let (mut h, [_, _, _, vox]) = harness(MainWindow::Mix);
+        h.state_mut().engine.session_mut().tracks.iter_mut().find(|t| t.id == vox).unwrap().mixer.output =
+            soundcraft_model::Route::Bus(soundcraft_model::BusId(999_999));
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Output for Vox").click_secondary();
+        h.run_steps(2);
+        for entry in ENTRIES {
+            assert!(h.get_by_role_and_label(Role::Button, entry).accesskit_node().is_disabled(), "{entry}");
         }
     }
 
