@@ -150,7 +150,7 @@ fn status_bar(app: &mut SoundApp, ui: &mut Ui) {
             let bounds = Rect::from_min_size(left_pos, left.size());
             let _ = ctx.accesskit_node_builder(id, |node| {
                 node.set_role(egui::accesskit::Role::Label);
-                node.set_label(status.clone());
+                node.set_value(status.clone());
                 node.set_bounds(egui::accesskit::Rect::new(bounds.min.x as f64, bounds.min.y as f64, bounds.max.x as f64, bounds.max.y as f64));
             });
         }

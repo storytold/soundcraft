@@ -52,6 +52,7 @@ fn edit_status_message_is_a_stable_non_live_label() {
     let first_label = h.get_by_role_and_label(Role::Label, first);
     let first_node = first_label.accesskit_node();
     let id = first_node.id();
+    assert_eq!(first_node.value().as_deref(), Some(first), "a Label exposes its text as its AccessKit value");
     assert_eq!(first_node.data().live(), None, "the readable label is not another live region");
     assert!(!first_node.data().supports_action(egui::accesskit::Action::Focus), "the label does not add a Tab stop");
     assert_eq!(
