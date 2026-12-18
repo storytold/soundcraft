@@ -972,7 +972,14 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session_mut();
     let n = if ids.is_empty() || step == 0 { 0 } else { ops::move_clips(s, &ids, step, &[]) };
     if n > 0 {
-        // With Automation Follows Edit the points go with the clips, as in a Shuffle move.
+        // With Automation Follows Edit the points go with the clips, as in a Shuffle move. Runs go
+        // in the order the step points away from, latest first for a nudge forward, so a point a
+        // run has moved never lands where a run still to go picks points up.
+        let mut runs = runs;
+        runs.sort_by_key(|&(_, from, _)| from);
+        if step > 0 {
+            runs.reverse();
+        }
         for (t, from, lock) in runs {
             ops::follow_automation(s, t, from, (step, lock));
         }
@@ -1348,6 +1355,41 @@ mod tests {
         e.session_mut().edit.automation_follows_edit = false;
         e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
         assert_eq!(points(&e), [5_000, 20_000, 30_000, 55_000], "the option off: the points stay");
+    }
+
+    /// Two runs on one track, either side of a locked clip: each automation point moves once, by
+    /// where it was before the nudge, forwards and back.
+    #[test]
+    fn shuffle_nudge_moves_each_point_once_across_runs() {
+        use soundcraft_model::AutoParam;
+        let (mut e, t, ids) = trim_session(&[(10_000, 10_000, 0), (30_000, 1_000, 0), (31_000, 10_000, 0)]);
+        let s = e.session_mut();
+        s.edit.automation_follows_edit = true;
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == ids[1]).unwrap().time_locked = true;
+        for at in [15_000, 29_000, 35_000] {
+            s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, 0.5);
+        }
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[0].0, ids[2].0]})).unwrap();
+        let points = |e: &Engine| e.session().track(t).unwrap().automation[0].points.iter().map(|p| p.at).collect::<Vec<_>>();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(points(&e), [20_000, 34_000, 40_000]);
+
+        // Back: with room before both runs, each run's points move back once.
+        let (mut e, t, ids) = trim_session(&[(10_000, 10_000, 0), (30_000, 1_000, 0), (36_000, 10_000, 0)]);
+        let s = e.session_mut();
+        s.edit.automation_follows_edit = true;
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.iter_mut().find(|c| c.id == ids[1]).unwrap().time_locked = true;
+        for at in [15_000, 38_000] {
+            s.track_mut(t).unwrap().lane_mut(&AutoParam::Volume).set_point(at, 0.5);
+        }
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[0].0, ids[2].0]})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(bounds(&e, t), [(5_000, 15_000, 0), (30_000, 31_000, 0), (31_000, 41_000, 0)]);
+        assert_eq!(points(&e), [10_000, 33_000]);
     }
 
     /// A selected clip past a locked one moves with its own later clips, by the step every part of
