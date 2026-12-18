@@ -8,8 +8,12 @@ use soundcraft_engine::cmd::waveform::{self, rack};
 fn graph(ui: &mut Ui, p: &mut Value, notes: &[Value], duration: f64) {
     let (area, _) = ui.allocate_exact_size(egui::vec2(ui.available_width(), 164.), egui::Sense::hover());
     ui.painter().rect_filled(area, 3., egui::Color32::from_rgb(24, 30, 40));
-    let low = notes.iter().filter_map(|n| n[2].as_f64()).fold(120., f64::min) - 6.;
-    let high = notes.iter().filter_map(|n| n[2].as_f64()).fold(0., f64::max) + 6.;
+    let pitches = notes.iter().enumerate().flat_map(|(i, n)| {
+        let base = n[2].as_f64().unwrap_or_default();
+        [base, base + n[3].as_f64().unwrap_or_default() + p["offsets"][i.to_string()].as_f64().unwrap_or_default()]
+    });
+    let low = pitches.clone().fold(120., f64::min) - 6.;
+    let high = pitches.fold(0., f64::max) + 6.;
     let dy = area.height() / (high - low) as f32;
     let y = |k: f64| area.bottom() - (k - low) as f32 * dy;
     for k in low.ceil() as i32..high as i32 {

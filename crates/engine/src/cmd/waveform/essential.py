@@ -3,10 +3,10 @@ def process(x, rate, p):
     sample = x[:, :min(x.shape[1], rate*12)]
     rms = lambda y: float(np.sqrt(np.mean(y*y)+1e-14))
     loud = rms(sample)
-    if loud < 1e-6:
+    if loud < 1e-6 and (p.get("role","Auto")=="Auto" or rms(x)<1e-6):
         raise ValueError("Select audible material")
     block = min(sample.shape[1], int(.05*rate))
-    levels = np.sqrt((sample[:, :sample.shape[1]//block*block].reshape(-1,block)**2).mean(axis=1))
+    levels = np.sqrt((sample[:, :sample.shape[1]//block*block].reshape(len(sample),-1,block)**2).mean(axis=(0,2)))
     gaps = float(np.mean(levels<loud*.12))
     crest = float(abs(sample).max()/loud)
     role = p.get("role","Auto")

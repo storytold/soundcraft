@@ -51,7 +51,14 @@ impl Lab {
     pub(super) fn reset_results(&mut self) {
         let master_path = std::mem::take(&mut self.master_path);
         let export = self.export.take();
-        let config = std::mem::take(&mut self.config);
+        let mut config = std::mem::take(&mut self.config);
+        if let Some(tune) = config.get_mut("tune").and_then(Value::as_object_mut) {
+            tune.remove("offsets");
+            tune.remove("note");
+        }
+        if let Some(words) = config.get_mut("word_cuts").and_then(Value::as_object_mut) {
+            words.remove("words");
+        }
         *self = Self { config, master_path, export, ..Default::default() };
     }
     pub(super) fn running(&self) -> bool {
@@ -177,7 +184,7 @@ impl Editor {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
             return;
         }
-        if self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| p.get(k) != Some(v))) {
+        if self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| k != "inspect" && p.get(k) != Some(v))) {
             self.message = text("Processor settings changed").to_owned();
             return;
         }
@@ -188,7 +195,10 @@ impl Editor {
                 let path = std::path::PathBuf::from(p["export_path"].as_str().unwrap_or_default());
                 let (tx, rx) = mpsc::channel();
                 match std::thread::Builder::new().spawn(move || {
-                    let _ = tx.send(render.export_master(&path).map_err(|e| e.to_string()));
+                    let result = render.export_master(&path).map_err(|e| e.to_string());
+                    if let Err(lost) = tx.send(result) {
+                        eprintln!("Master export to {} completed after editor closed: {:?}", path.display(), lost.0);
+                    }
                 }) {
                     Ok(_) => {
                         self.studio.lab.export = Some(rx);

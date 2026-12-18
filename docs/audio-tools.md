@@ -8,6 +8,8 @@ $python = Join-Path $env:LOCALAPPDATA 'SoundCraft\demucs\Scripts\python.exe'
 & $python -m pip install scipy==1.15.3
 ```
 
+On Unix, run `~/.local/share/soundcraft/demucs/bin/python -m pip install scipy==1.15.3` in the base environment.
+
 Open Clip > Waveform Editor > Audio tools. These offline tools work on both channels
 of the current selection. Preview runs in isolation. Apply creates private media
 and can be undone. Keep the selection unchanged until the background job completes.
@@ -43,3 +45,5 @@ Tool essential accepts role Auto, Dialogue, Podcast, Music, Effects, Ambience or
 ## Mastering assistant
 
 Tool master provides adjustable loudness and true-peak targets, linked three-band compression, width, reference tone matching (reference clip ID, first page) and crest / loudness reports. Presets are starting points. Preview shows the rendered meter readings. Export and verify WAV writes a new file, decodes it and reports its measured LUFS and true peak. The ceiling has priority over loudness.
+
+When fitting an arrangement to duration, stretching applies to the complete arrangement, including any pickup and tail. The boundary material stays in sequence, but its timing can change.
