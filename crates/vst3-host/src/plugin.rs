@@ -2,7 +2,7 @@
 
 use crate::Vst3Error;
 use crate::ffi::{AFTERTOUCH, BusBuffers, EVENT_CAP, EditorLink, HostContext, Instance, NoteEvent, PARAM_QUEUE_CAP, PITCH_BEND, ProcessInput};
-use soundcraft_dsp::{Plugin, PluginEditor, PluginInfo, Transport, Unit};
+use soundcraft_dsp::{Availability, Plugin, PluginDiagnostics, PluginEditor, PluginInfo, Transport, Unit};
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -292,6 +292,15 @@ impl Plugin for Vst3Plugin {
     fn set_offline(&mut self, offline: bool) {
         // `processMode`, set up by the next `prepare`.
         self.inst.set_offline(offline);
+    }
+
+    fn diagnostics(&self) -> PluginDiagnostics {
+        PluginDiagnostics {
+            active: Availability::known(self.inst.is_active() && self.max_block > 0),
+            midi_input: Availability::known(self.event_input),
+            audio_output: Availability::known(self.has_output),
+            state: Availability::Available,
+        }
     }
 
     fn reset(&mut self) {

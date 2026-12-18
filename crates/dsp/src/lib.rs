@@ -190,6 +190,42 @@ pub struct Transport {
     pub bar: i64,
 }
 
+/// Whether a part of a hosted plugin is present, as far as the host can tell.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Availability {
+    Available,
+    Unavailable,
+    /// The plugin format or wrapper does not expose the information.
+    Unknown,
+}
+
+impl Availability {
+    pub fn known(yes: bool) -> Availability {
+        if yes { Availability::Available } else { Availability::Unavailable }
+    }
+}
+
+/// Runtime facts a plugin wrapper can report after `prepare`. These are observations of the
+/// instance, not a claim that its sound library or license is valid.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+pub struct PluginDiagnostics {
+    /// The instance accepted its processing setup and is active.
+    pub active: Availability,
+    /// A MIDI or note input the host can deliver to.
+    pub midi_input: Availability,
+    /// An audio output the host can read.
+    pub audio_output: Availability,
+    /// The plugin exposes an opaque state interface.
+    pub state: Availability,
+}
+
+impl Default for PluginDiagnostics {
+    fn default() -> Self {
+        Self { active: Availability::Unknown, midi_input: Availability::Unknown, audio_output: Availability::Unknown, state: Availability::Unknown }
+    }
+}
+
 /// A realtime audio processor or instrument.
 ///
 /// Contract: `process` never allocates or panics. It processes `min(frames, io[c].len())` frames
@@ -232,6 +268,11 @@ pub trait Plugin: Send {
     }
     /// The transport for the next block, given before `process`.
     fn set_transport(&mut self, _transport: &Transport) {}
+    /// What this instance reports about its activation and input/output connections. Built-in
+    /// plugins and wrappers without the information return `Unknown` fields.
+    fn diagnostics(&self) -> PluginDiagnostics {
+        PluginDiagnostics::default()
+    }
     /// Instruments: note events at sample offsets within the next block.
     fn note_on(&mut self, _offset: usize, _note: u8, _velocity: u8) {}
     fn note_off(&mut self, _offset: usize, _note: u8) {}

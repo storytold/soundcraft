@@ -1,7 +1,7 @@
 //! End to end: build the test CLAP plugin in `tests/fixture` (a cdylib outside the workspace),
 //! install it as a `.clap` in a temp folder, then scan → instantiate → process → params → notes.
 
-use soundcraft_dsp::{Category, Unit};
+use soundcraft_dsp::{Availability, Category, Unit};
 
 use crate::common::fixture_dir;
 
@@ -108,6 +108,11 @@ fn synth_plays_notes_at_their_offsets() {
     assert!(info.is_instrument);
     let mut p = soundcraft_clap_host::create(SYNTH).unwrap();
     p.prepare(48_000.0, 64, 2);
+    let d = p.diagnostics();
+    assert_eq!(
+        (d.active, d.midi_input, d.audio_output, d.state),
+        (Availability::Available, Availability::Available, Availability::Available, Availability::Unavailable)
+    );
     let mut io = vec![vec![9.0f32; 64], vec![9.0f32; 64]];
     p.note_on(10, 60, 127);
     p.note_off(40, 60);

@@ -21,6 +21,7 @@ mod event_more;
 mod file;
 mod health;
 mod instrument;
+mod instrument_status;
 mod midi;
 mod mix;
 mod more_util;
@@ -167,6 +168,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(surround::specs());
         v.extend(plugin_state::specs());
         v.extend(instrument::specs());
+        v.extend(instrument_status::specs());
         v.extend(sampler::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
