@@ -102,7 +102,14 @@ impl Shape {
             // A self crossing can pinch at the midpoint. Probe either side,
             // staying inside this frame and the half-open polygon.
             if bands.is_empty() {
-                for x in (first..mid).rev().zip(mid + 1..=stop).flat_map(|(a, b)| [a, b]).chain([stop]) {
+                for x in [
+                    mid.saturating_sub(1).max(first),
+                    mid.saturating_add(1).min(stop),
+                    first,
+                    first + (mid - first) / 2,
+                    mid + (stop - mid) / 2,
+                    stop,
+                ] {
                     bands = self.spans(x);
                     if !bands.is_empty() {
                         break;
@@ -283,6 +290,13 @@ pub fn process_padded(
     let ramp = (rate as usize / 500).max(1).min(range.len().div_ceil(2));
     let mut spans = Vec::new();
     shape.write_intervals(&mut spans);
+    spans.retain(|(shape, _, _)| match shape {
+        Shape::Lasso(p) => p.first().is_some_and(|first| p.iter().any(|pt| pt.1 != first.1)),
+        _ => true,
+    });
+    if spans.is_empty() {
+        return Err("Draw a wider spectral selection");
+    }
     let mut work = vec![Complex32::default(); SIZE];
 
     for center in (range.start / HOP * HOP..range.end.saturating_add(HOP)).step_by(HOP) {

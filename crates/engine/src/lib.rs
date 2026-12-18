@@ -16,6 +16,7 @@ mod dirty;
 pub mod edit;
 pub mod feature_names;
 pub mod file_access;
+pub mod folders;
 pub mod inspect;
 pub mod io;
 #[cfg(any(unix, windows))]
@@ -154,6 +155,7 @@ pub struct ClipboardAudio(
     pub(crate) String,
     pub(crate) Arc<soundcraft_model::SourceAudio>,
     pub(crate) Vec<(soundcraft_model::SourceId, std::sync::Weak<soundcraft_model::SourceAudio>)>,
+    pub(crate) Option<std::sync::Weak<file_access::AutomationRoots>>,
 );
 impl ClipboardAudio {
     pub(crate) fn knows(&self, a: &Arc<soundcraft_model::SourceAudio>) -> bool {
@@ -342,6 +344,15 @@ fn open_with_zoom_toggle_off(s: &mut Session) {
     }
 }
 
+/// Options > Monitor Input on Record-Enabled Tracks always starts off: a saved "on" is ignored,
+/// so opening a session made elsewhere never feeds armed inputs back to the speakers (#42). It
+/// stays a session flag the audio code reads, and can be turned on again once the session is open.
+fn open_with_armed_input_monitoring_off(s: &mut Session) {
+    if s.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT) {
+        s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, false);
+    }
+}
+
 impl Default for Engine {
     fn default() -> Self {
         let mut s = Session::default();
@@ -352,7 +363,9 @@ impl Default for Engine {
 
 /// View settings a new session starts with on top of the session format's defaults: Clip Gain
 /// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
-/// keeps the flags it was saved with, so this is only for sessions made here, never ones opened.
+/// keeps the flags it was saved with (except Monitor Input on Record-Enabled Tracks, which starts
+/// off on open: see `open_with_armed_input_monitoring_off`), so this is only for sessions made
+/// here, never ones opened.
 pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
 }
@@ -361,7 +374,9 @@ impl Engine {
     pub fn new(mut session: Session) -> Self {
         install_panic_hook();
         no_input::upgrade_legacy_inputs(&mut session);
+        folders::normalize_folder_order(&mut session);
         open_with_zoom_toggle_off(&mut session);
+        open_with_armed_input_monitoring_off(&mut session);
         let doc = Arc::new(session);
         Engine {
             #[cfg(any(unix, windows))]
@@ -499,10 +514,14 @@ impl Engine {
     }
 
     /// Replace the whole document (open / new); clears history. A session saved before "no
-    /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]).
+    /// input" existed is upgraded ([`no_input::upgrade_legacy_inputs`]), and one whose folder
+    /// members don't directly follow their folder is put back in order
+    /// ([`folders::normalize_folder_order`]).
     pub fn replace_session(&mut self, mut s: Session) {
         no_input::upgrade_legacy_inputs(&mut s);
+        folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
+        open_with_armed_input_monitoring_off(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.stopped_bar_step_revision = None;
         self.transport_requests.clear();
@@ -583,6 +602,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_armed_input_monitoring(&cur);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -598,6 +618,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_armed_input_monitoring(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -662,12 +683,48 @@ impl Engine {
         }
     }
 
+    /// Undo and Redo keep Options > Monitor Input on Record-Enabled Tracks as it is now: it
+    /// decides whether armed tracks feed live input to the outputs, so a restored snapshot must
+    /// not switch it back on after it was turned off (nor off after it was turned on).
+    fn keep_armed_input_monitoring(&mut self, from: &Session) {
+        let now = from.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT);
+        if self.doc.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT) != now {
+            Arc::make_mut(&mut self.doc).edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, now);
+        }
+    }
+
+    // Account for shared buffers only once, keeping at least one undo point.
+    fn limit_wave_history(&mut self) {
+        const LIMIT: usize = 512 * 1024 * 1024;
+        let mut bytes = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        let mut drop_count = 0;
+        for (index, h) in self.undo.iter().enumerate().rev() {
+            for k in h.doc.edit.values.keys() {
+                if let Some(id) = k.strip_prefix("wave_private.").and_then(|n| n.parse().ok()).map(soundcraft_model::SourceId)
+                    && let Some(audio) = h.doc.pool.get(id)
+                    && seen.insert(Arc::as_ptr(audio))
+                {
+                    for ch in &audio.buffer.channels {
+                        bytes = bytes.saturating_add(ch.capacity().saturating_mul(size_of::<f32>()));
+                    }
+                }
+            }
+            if bytes > LIMIT {
+                drop_count = (index + 1).min(self.undo.len() - 1);
+                break;
+            }
+        }
+        self.undo.drain(..drop_count);
+    }
+
     /// Record an undo point manually (for interactive gestures committed by the UI).
     pub fn push_undo(&mut self, label: &str, before: Arc<Session>) {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
         self.undo.push(HistoryEntry { label: label.to_string(), doc: before });
+        self.limit_wave_history();
         self.redo.clear();
         if self.undo.len() > self.history_limit {
             let excess = self.undo.len() - self.history_limit;
@@ -720,6 +777,12 @@ impl Engine {
         }
         match result {
             Ok(v) => {
+                // A command that adds or reorders tracks may leave a folder apart from its members
+                // (a new track inserted after a member, say): put the folder order back, in the same
+                // step.
+                if !Arc::ptr_eq(&before, &self.doc) && folders::tracks_changed(&before, &self.doc) && !folders::in_folder_order(&self.doc) {
+                    folders::normalize_folder_order(Arc::make_mut(&mut self.doc));
+                }
                 // A new transport request or an explicit range selection starts navigation again,
                 // even when the document and its selection did not change.
                 if (id == "edit.select" && (params.get("start").is_some() || params.get("clips").is_some()))

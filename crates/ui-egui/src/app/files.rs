@@ -10,6 +10,7 @@ impl SoundApp {
         // Note indices and gestures belong to the old session's clips (#443); every document
         // replacement (run, Recover, a session the browser read) goes through here.
         self.midi = midi_editor::MidiEditorState::default();
+        crate::wave_editor::stop_batch(self);
         self.wave_editor = None;
         self.wave_origin = None;
         // The Output window shows a track of the old session: a track of the new one can have
