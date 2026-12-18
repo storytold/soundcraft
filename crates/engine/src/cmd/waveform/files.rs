@@ -140,7 +140,7 @@ pub(super) fn page_number(p: &Value) -> Result<usize> {
     }
 }
 pub(super) fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
-    if crate::file_access::current().is_some() {
+    if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(bad(EDIT, "Copy waveform samples locally"));
     }
     let data = interval(e.session(), p)?;
@@ -181,7 +181,7 @@ pub(super) fn write_new(path: &std::path::Path, data: &AudioBuffer) -> Result<Op
 pub(super) fn splice(e: &mut Engine, _p: &Value, op: &str, channels: &mut [Vec<f32>], range: std::ops::Range<usize>) -> Result<()> {
     let n = channels[0].len();
     if op == "paste" {
-        if crate::file_access::current().is_some() {
+        if crate::file_access::current().is_some_and(|r| !r.is_local()) {
             return Err(bad(EDIT, "Paste waveform samples locally"));
         }
         let copy = e
@@ -201,7 +201,7 @@ pub(super) fn splice(e: &mut Engine, _p: &Value, op: &str, channels: &mut [Vec<f
             return Err(bad(EDIT, "Keep at least one sample"));
         }
         if op == "cut" {
-            if crate::file_access::current().is_some() {
+            if crate::file_access::current().is_some_and(|r| !r.is_local()) {
                 return Err(bad(EDIT, "Cut waveform samples locally"));
             }
             e.wave_copy = Some(std::sync::Arc::new(AudioBuffer {
