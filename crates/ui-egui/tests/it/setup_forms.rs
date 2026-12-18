@@ -108,7 +108,7 @@ fn session_setup_names_its_lists_and_applies_a_rate_picked_by_keyboard() {
 #[test]
 fn midi_input_filter_menu_stages_edits_and_escape_discards_them() {
     let mut h = harness(|app| {
-        app.engine.execute("setup.midi_input_filter", json!({"mode": "all_except", "kinds": []})).unwrap();
+        app.engine.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": []})).unwrap();
         menus::invoke_menu(app, "setup.midi_input_filter", "Setup > MIDI > MIDI Input Filter...");
     });
     assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
@@ -128,7 +128,7 @@ fn midi_input_filter_menu_stages_edits_and_escape_discards_them() {
 #[test]
 fn midi_input_filter_ok_applies_the_selected_kind_once() {
     let mut h = harness(|app| {
-        app.engine.execute("setup.midi_input_filter", json!({"mode": "all_except", "kinds": []})).unwrap();
+        app.engine.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": []})).unwrap();
         menus::invoke_menu(app, "setup.midi_input_filter", "Setup > MIDI > MIDI Input Filter...");
     });
     assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
