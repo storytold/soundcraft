@@ -265,8 +265,9 @@ See [`ui-parity.md`](ui-parity.md). ≈ 60–100 h.
   `DockArea` (`docking.rs`), the framework dialog host, font loading, the Preferences draft, and
   from `craft-keymap` and `craft-theme` the chord types, shortcut overrides and the light or dark
   mode. Still SoundCraft's own: the menu bar (`menus.rs`; `craft-menu` is not a dependency yet),
-  the shortcut table (`shortcuts.rs`), the app's dialog windows, the `Tokens` colours
-  (`theme.rs`), the toolbar and the generic widgets (`widgets.rs`). Moving those onto
+  the shortcut table (`shortcuts.rs`), the app's dialog windows, most of the `Tokens` colours
+  (`theme.rs`; sixteen of them already resolve from a `craft-theme` definition), the toolbar
+  and the generic widgets (`widgets.rs`). Moving those onto
   `craft-menu`, `craft-keymap`, `craft-ui-panels`/`-patterns` and `craft-theme` takes six
   phases, each one PR or a short series that keeps behaviour: repin craft-libs, egui and winit
   (≈ 2 h, measured); shell and window (3–6 h); menus and keymap (18–28 h); dialogs (20–30 h);

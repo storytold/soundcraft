@@ -6,7 +6,7 @@ pub(super) struct Batch {
     dir: String,
     target: f32,
     rack: bool,
-    pending: VecDeque<(Value, Option<std::sync::Arc<soundcraft_engine::file_access::AutomationRoots>>)>,
+    pending: VecDeque<Value>,
     rows: Vec<String>,
     revision: u64,
 }
@@ -18,6 +18,9 @@ impl Default for Batch {
 
 impl Editor {
     pub(super) fn batch_panel(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        if soundcraft_engine::file_access::current().is_some() {
+            return;
+        }
         let batch = &mut self.studio.batch;
         let s = app.engine.session();
         ui.label(text("Whole clips, before mixer processing"));
@@ -58,7 +61,7 @@ impl Editor {
                         if batch.rack && !self.studio.rack.slots.is_empty() {
                             p["rack"] = json!(self.studio.rack.slots);
                         }
-                        batch.pending.push_back((p, soundcraft_engine::file_access::current()));
+                        batch.pending.push_back(p);
                     }
                 }
             }
@@ -70,9 +73,9 @@ impl Editor {
             }
         }
         if ui.is_enabled()
-            && let Some((p, roots)) = batch.pending.pop_front()
+            && let Some(p) = batch.pending.pop_front()
         {
-            let row = match soundcraft_engine::file_access::confine(roots.as_ref(), || app.run("file.wave_batch", p)) {
+            let row = match app.run("file.wave_batch", p) {
                 Ok(result) => {
                     let r = &result["items"][0];
                     if let Some(err) = r["error"].as_str() {
@@ -91,7 +94,9 @@ impl Editor {
                             loud,
                             r["true_peak_db"].as_f64().unwrap_or_default(),
                             crate::localized_format!("Clipped samples: {}", r["input_clipped"]),
-                            if r["download_requested"] == true {
+                            if let Some(msg) = r["export_warning"].as_str() {
+                                format!("  |  {msg}")
+                            } else if r["download_requested"] == true {
                                 format!("  |  {}", text("Download requested"))
                             } else {
                                 r["path"].as_str().map_or(String::new(), |x| format!("  |  {x}"))
