@@ -22,7 +22,9 @@ pub mod io;
 #[cfg(any(unix, windows))]
 pub use io::managed;
 pub mod no_input;
+pub mod plugin_catalog;
 pub mod score;
+mod selection_repeat;
 
 use serde_json::{Value, json};
 use soundcraft_model::{Clip, Session, Track, TrackHeight, TrackId, ZoomState};
@@ -232,6 +234,23 @@ struct HistoryEntry {
     doc: Arc<Session>,
 }
 
+/// What a merged gesture's undo step displaced when it was pushed, so cancelling the gesture
+/// (see [`Engine::cancel_merge`]) can put the history back as it was.
+#[derive(Debug)]
+struct MergeStart {
+    /// The gesture's key, which only that gesture can cancel it by.
+    key: String,
+    /// The journal entries the gesture's own ticks made, by their number (see `Engine::journaled`),
+    /// so a cancel takes out those and nothing else.
+    ticks: std::collections::VecDeque<u64>,
+    /// Where the gesture's step is in the Undo list.
+    at: usize,
+    /// The Redo list the step cleared.
+    redo: Vec<HistoryEntry>,
+    /// The oldest Undo entries the step pushed out at the history limit.
+    evicted: Vec<HistoryEntry>,
+}
+
 /// Most decoded imports [`Engine::offer_import`] holds at once (each can be gigabytes).
 const MAX_OFFERED_IMPORTS: usize = 4;
 
@@ -276,13 +295,26 @@ pub struct Engine {
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
+    /// What the current gesture's step displaced; dropped when the gesture ends or the history
+    /// changes otherwise.
+    merge_start: Option<MergeStart>,
+    /// While a gesture's first tick runs, its key: the step that tick pushes records what it
+    /// displaced, in `merge_start`.
+    merge_capture: Option<String>,
+    /// Journal entries made since the engine started (the journal itself drops its oldest).
+    journaled: u64,
     /// Messages for the UI status line / agents.
     pub messages: Vec<String>,
+    /// How many messages were ever queued; `messages` keeps the newest only (see `messages_since`).
+    messages_total: u64,
     /// The edit selection (range, tracks) before the last change, for Restore Last Selection.
     /// Kept out of the document so selecting never marks the session modified.
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// The user's favorite and hidden plugins (`plugins.*`), kept beside the other per-user
+    /// settings rather than in the session.
+    pub(crate) plugin_marks: plugin_catalog::PluginMarks,
     /// The heights Zoom Toggle fits tracks to (see `shown_height`).
     pub(crate) zoom_fit: ZoomFit,
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
@@ -407,13 +439,34 @@ impl Engine {
             defer_wave_limit: false,
             merge_key: None,
             merge_hold: None,
+            merge_start: None,
+            merge_capture: None,
+            journaled: 0,
             messages: Vec::new(),
+            messages_total: 0,
             last_selection: None,
             imports: Vec::new(),
+            plugin_marks: plugin_catalog::PluginMarks::default(),
             zoom_fit: ZoomFit::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
         }
+    }
+
+    /// Points the per-user settings the engine keeps itself (the plugin favorites and hidden
+    /// plugins of `plugins.*`) at `dir`, the app's settings folder. The marks are read when a command needs
+    /// them, under the automation roots in force for it; here only the folders the user added are read (where the
+    /// roots in force allow, and without changing anything) and given to the plugin hosts, so the first scan of this
+    /// run searches them. Nothing is scanned or loaded. Without a folder the marks last for this run only.
+    pub fn set_settings_dir(&mut self, dir: &std::path::Path) {
+        self.plugin_marks = plugin_catalog::PluginMarks::new(dir);
+        self.plugin_marks.sync_saved_folders();
+    }
+
+    /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine. A window
+    /// that shows the catalog reads it again when this moves, whoever ran the command: a panel, a script or an agent.
+    pub fn plugin_changes(&self) -> u64 {
+        self.plugin_marks.changes()
     }
 
     /// Hands over audio [`io::decode_import`] made off the UI thread: the next `file.import_audio`
@@ -497,7 +550,8 @@ impl Engine {
             true
         };
         let clean = Arc::ptr_eq(&self.saved, &self.doc);
-        for entry in self.undo.iter_mut().chain(&mut self.redo) {
+        let displaced = self.merge_start.iter_mut().flat_map(|m| m.redo.iter_mut().chain(&mut m.evicted));
+        for entry in self.undo.iter_mut().chain(&mut self.redo).chain(displaced) {
             update(&mut entry.doc);
         }
         let changed = update(&mut self.doc);
@@ -540,6 +594,7 @@ impl Engine {
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
         self.redo.clear();
+        self.merge_start = None;
         self.last_selection = None;
         self.zoom_fit = ZoomFit::default();
         self.revision = self.revision.wrapping_add(1);
@@ -581,17 +636,24 @@ impl Engine {
         self.undo.iter().map(|h| h.label.clone()).collect()
     }
 
-    /// The documents other than the live one that can still come back: those Undo and Redo hold,
-    /// and the session as last saved, which reopening it brings back.
+    /// The documents other than the live one that can still come back: those Undo and Redo hold
+    /// (with those a gesture's step displaced, which cancelling it puts back), and the session as
+    /// last saved, which reopening it brings back.
     pub(crate) fn kept_docs(&self) -> impl Iterator<Item = &Session> {
-        self.undo.iter().chain(&self.redo).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
+        let displaced = self.merge_start.iter().flat_map(|m| m.redo.iter().chain(&m.evicted));
+        self.undo.iter().chain(&self.redo).chain(displaced).map(|h| h.doc.as_ref()).chain(std::iter::once(self.saved.as_ref()))
     }
 
     /// Bound Undo and Redo together, dropping farthest redo entries before oldest undo entries.
     pub fn set_history_limit(&mut self, limit: usize) {
         let limit = limit.max(1);
-        self.history_limit = limit;
         let excess = self.undo.len().saturating_add(self.redo.len()).saturating_sub(limit);
+        // The host sets the limit every frame: only a new limit, or a trim, makes what a gesture
+        // displaced stale.
+        if limit != self.history_limit || excess > 0 {
+            self.merge_start = None;
+        }
+        self.history_limit = limit;
         let from_redo = excess.min(self.redo.len());
         self.redo.drain(..from_redo);
         self.undo.drain(..excess - from_redo);
@@ -600,6 +662,7 @@ impl Engine {
     /// Restore the previous document while retaining current edit mode, view and live input flags.
     pub fn undo(&mut self) -> bool {
         let Some(h) = self.undo.pop() else { return false };
+        self.merge_start = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         cmd::waveform::carry_clipboard(self, &cur);
@@ -616,6 +679,7 @@ impl Engine {
     /// Restore the next document while retaining current edit mode, view and live input flags.
     pub fn redo(&mut self) -> bool {
         let Some(h) = self.redo.pop() else { return false };
+        self.merge_start = None;
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         cmd::waveform::carry_clipboard(self, &cur);
@@ -698,7 +762,7 @@ impl Engine {
     }
 
     // Account for shared buffers only once, keeping at least one undo point.
-    fn limit_wave_history(&mut self) {
+    fn excess_wave_history(&self) -> usize {
         const LIMIT: usize = 512 * 1024 * 1024;
         let mut bytes = 0usize;
         let mut seen = std::collections::HashSet::new();
@@ -719,7 +783,7 @@ impl Engine {
                 break;
             }
         }
-        self.undo.drain(..drop_count);
+        drop_count
     }
 
     /// Record an undo point manually (for interactive gestures committed by the UI).
@@ -728,13 +792,25 @@ impl Engine {
             return;
         }
         self.undo.push(HistoryEntry { label: label.to_string(), doc: before });
-        if !self.defer_wave_limit {
-            self.limit_wave_history();
-        }
-        self.redo.clear();
-        if self.undo.len() > self.history_limit {
-            let excess = self.undo.len() - self.history_limit;
+        // A continuing tick is discarded after coalescing. A first tick keeps
+        // all entries displaced by either budget so Cancel restores them.
+        let audio_excess = if self.defer_wave_limit { 0 } else { self.excess_wave_history() };
+        let excess = self.undo.len().saturating_sub(self.history_limit).max(audio_excess);
+        if let Some(key) = self.merge_capture.take() {
+            // A gesture's first step: keep what it displaces, for a cancel to put back.
+            let evicted = self.undo.drain(..excess).collect();
+            if let Some(at) = self.undo.len().checked_sub(1) {
+                let redo = std::mem::take(&mut self.redo);
+                self.merge_start = Some(MergeStart { key, ticks: Default::default(), at, redo, evicted });
+            } else {
+                // A history limit of 0 keeps not even this step, so there is nothing to cancel.
+                self.redo.clear();
+                self.merge_start = None;
+            }
+        } else {
             self.undo.drain(..excess);
+            self.redo.clear();
+            self.merge_start = None;
         }
     }
 
@@ -766,6 +842,7 @@ impl Engine {
         let rev = self.revision;
         let dirty = self.dirty;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
+        let messages_total = self.messages_total;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
         let result = match result {
             Ok(r) => r,
@@ -774,12 +851,14 @@ impl Engine {
                 self.revision = rev.wrapping_add(1);
                 self.dirty = dirty;
                 (self.clipboard, self.messages, self.transport_requests, self.last_selection) = side_effects;
+                self.messages_total = messages_total;
                 return Err(EngineError::Internal(id.to_string(), panic_message(&*p)));
             }
         };
         if !Arc::ptr_eq(&before, &self.doc) {
             // Only a change to the document ends a gesture, so Stop doesn't split the pass it ends.
             self.merge_key = None;
+            self.merge_start = None;
         }
         match result {
             Ok(v) => {
@@ -838,26 +917,58 @@ impl Engine {
         let key = self.merge_hold.clone().unwrap_or_else(|| key.to_string());
         let continuing = self.merge_key.as_ref() == Some(&key);
         let before_len = self.undo.len();
-        // The step pushed for a continuing tick is dropped again below, so it must not trim the
-        // oldest entry first when the history is full.
+        // No tick's push trims the oldest entry itself: a continuing tick's step is dropped again
+        // below, and what a first tick's step pushes out is kept for a cancel.
         let limit = self.history_limit;
         if continuing && before_len > 0 {
             self.history_limit = limit.max(before_len.saturating_add(1));
         }
+        // A continuing tick keeps the gesture's saved start. A first tick drops any other gesture's,
+        // and its step, if it pushes one, records what that step displaced (see `push_undo`); a
+        // tick that pushes none leaves nothing to cancel. A call that fails changes nothing (the
+        // document stays as it was), so the gesture going on, if any, keeps its key and saved start.
+        let (key_was, start_was) = (self.merge_key.clone(), if continuing { None } else { self.merge_start.take() });
+        let start = if continuing {
+            self.merge_start.take()
+        } else {
+            self.merge_capture = Some(key.clone());
+            None
+        };
+        let journaled = self.journaled;
         let deferred = self.defer_wave_limit;
         self.defer_wave_limit = continuing && before_len > 0;
         let r = self.execute(id, params);
         self.defer_wave_limit = deferred;
         self.history_limit = limit;
+        // The first tick's step, if it pushed one, took the capture.
+        let pushed = !continuing && self.merge_capture.take().is_none();
+        if r.is_err() {
+            self.merge_key = key_was;
+            self.merge_start = if continuing { start.filter(|_| self.undo.len() == before_len) } else { start_was };
+            return r;
+        }
+        let start = if continuing {
+            if self.undo.len() == before_len + 1 && before_len > 0 {
+                // Drop the step just pushed; the earlier one still holds the pre-gesture document.
+                self.undo.pop();
+            }
+            // Only while the history is as the gesture left it (a tick that replaced the session
+            // cleared it).
+            start.filter(|_| self.undo.len() == before_len)
+        } else {
+            self.merge_start.take()
+        };
+        self.merge_start = start.map(|mut s| {
+            s.ticks.extend(journaled..self.journaled);
+            // Older ticks than the journal keeps are gone from it already.
+            let over = s.ticks.len().saturating_sub(MAX_JOURNAL_ENTRIES);
+            s.ticks.drain(..over);
+            s
+        });
         let r = r?;
-        if continuing && self.undo.len() == before_len + 1 && before_len > 0 {
-            // Drop the step just pushed; the earlier one still holds the pre-gesture document.
-            self.undo.pop();
-        }
-        if continuing && !deferred {
-            self.limit_wave_history();
-        }
-        self.merge_key = Some(key);
+        // A gesture goes on only once it has a step: a first tick that changed nothing leaves the
+        // next one a first tick too, so that one's step is its own and not merged into an earlier one.
+        self.merge_key = (continuing || pushed).then_some(key);
         Ok(r)
     }
 
@@ -877,6 +988,44 @@ impl Engine {
     /// End a gesture started with `execute_merged`.
     pub fn end_merge(&mut self) {
         self.merge_key = None;
+        self.merge_start = None;
+    }
+
+    /// Cancel the gesture `key`: the document goes back to how it was before the gesture, as Undo
+    /// does (the view, the Edit mode and live input states stay as they are now), and the history
+    /// as it was, the gesture's step gone and what it displaced (the Redo list, entries past the
+    /// history limit) back. False, changing nothing, when `key` is not the gesture going on, it
+    /// pushed no step, or it is joined into a held step (see `hold_merge`); the caller then puts the
+    /// value back itself.
+    pub fn cancel_merge(&mut self, key: &str) -> bool {
+        let ours = self.merge_hold.is_none() && self.merge_key.as_deref() == Some(key);
+        if !ours || !self.merge_start.as_ref().is_some_and(|m| m.key == key && m.at + 1 == self.undo.len()) {
+            return false;
+        }
+        let (Some(start), Some(h)) = (self.merge_start.take(), self.undo.pop()) else { return false };
+        let cur = std::mem::replace(&mut self.doc, h.doc);
+        cmd::waveform::carry_clipboard(self, &cur);
+        self.zoom_fit.forget_gone(&cur, &self.doc);
+        self.keep_edit_mode(&cur);
+        self.keep_view(&cur);
+        self.keep_runtime_track_states(&cur);
+        let mut undo = start.evicted;
+        undo.append(&mut self.undo);
+        self.undo = undo;
+        self.redo = start.redo;
+        // A replay of the journal ends where the cancel left the value: the gesture's own ticks go,
+        // newest first so the places of the older ones stay put.
+        let len = self.journal.len();
+        for seq in start.ticks.iter().rev() {
+            let back = usize::try_from(self.journaled.saturating_sub(*seq)).unwrap_or(usize::MAX);
+            if let Some(i) = len.checked_sub(back) {
+                self.journal.remove(i);
+            }
+        }
+        self.merge_key = None;
+        self.revision = self.revision.wrapping_add(1);
+        self.dirty = true;
+        true
     }
 
     /// Append a journaled command, clamping its params to [`MAX_JOURNAL_ENTRY_BYTES`] and the
@@ -884,6 +1033,7 @@ impl Engine {
     fn journal_append(&mut self, id: &str, params: &Value) {
         let clamped = (id.to_string(), journal_params(params));
         self.journal.push_back(clamped);
+        self.journaled = self.journaled.wrapping_add(1);
         if self.journal.len() > MAX_JOURNAL_ENTRIES {
             self.journal.pop_front();
         }
@@ -898,9 +1048,21 @@ impl Engine {
         let m = m.into();
         log::info!("{m}");
         self.messages.push(m);
+        self.messages_total += 1;
         if self.messages.len() > 100 {
             self.messages.remove(0);
         }
+    }
+
+    /// A count that grows by one per message queued, for [`Engine::messages_since`].
+    pub fn messages_total(&self) -> u64 {
+        self.messages_total
+    }
+
+    /// The messages queued since `messages_total` read `total`, of those still kept.
+    pub fn messages_since(&self, total: u64) -> &[String] {
+        let new = usize::try_from(self.messages_total.saturating_sub(total)).unwrap_or(usize::MAX);
+        &self.messages[self.messages.len().saturating_sub(new)..]
     }
 
     /// Tracks targeted by an edit: the selected tracks, or all tracks with playlists if none.
@@ -1030,6 +1192,194 @@ mod merge_tests {
         assert_eq!(e.undo_history().len(), 1);
         e.undo();
         assert_eq!(e.session().track(t).unwrap().mixer.volume_db, 0.0);
+    }
+
+    fn volume(e: &Engine, t: TrackId) -> f32 {
+        e.session().track(t).unwrap().mixer.volume_db
+    }
+
+    /// Cancelling a gesture puts the document and the history back as they were before it: no
+    /// undo step is left, Redo still holds what it held, and a zoom made during the gesture stays.
+    #[test]
+    fn a_cancelled_gesture_puts_the_history_back_and_keeps_the_zoom() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
+        e.execute("mix.volume", &json!({"track": t.0, "db": -5.0})).unwrap();
+        assert!(e.undo());
+        let (undo, redo) = (e.undo_history(), e.redo_label().map(str::to_string));
+        assert!(redo.is_some());
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        let zoom = e.session().edit.zoom.samples_per_px;
+        e.execute("view.zoom_in", &json!({})).unwrap();
+        let zoomed = e.session().edit.zoom.samples_per_px;
+        assert_ne!(zoomed, zoom, "Zoom In did not zoom");
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        assert!(e.cancel_merge("fader"), "the gesture was not cancelled");
+        assert_eq!(volume(&e, t), -1.0, "the volume did not come back");
+        assert_eq!((e.undo_history(), e.redo_label().map(str::to_string)), (undo, redo), "the history is not as it was");
+        assert_eq!(e.session().edit.zoom.samples_per_px, zoomed, "the cancel undid the zoom");
+        assert!(e.merge_key().is_none());
+        assert!(!e.cancel_merge("fader"), "a second cancel found a gesture");
+    }
+
+    /// At the history limit, a gesture's step pushes out the oldest entry; cancelling the gesture
+    /// brings that entry back.
+    #[test]
+    fn a_cancelled_gesture_at_the_history_limit_keeps_the_oldest_step() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.set_history_limit(3);
+        e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
+        e.execute("mix.pan", &json!({"track": t.0, "pan": 0.5})).unwrap();
+        e.execute("mix.mute", &json!({"track": t.0})).unwrap();
+        let undo = e.undo_history();
+        assert_eq!(undo.len(), 3);
+        for db in [-2.0, -3.0] {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+        }
+        assert!(e.cancel_merge("fader"));
+        assert_eq!(e.undo_history(), undo, "the oldest step was lost");
+        while e.undo() {}
+        assert_eq!(volume(&e, t), 0.0, "Undo no longer reaches the first step");
+    }
+
+    /// A gesture that ended, or one joined into a held step, is not cancelled: its step stays.
+    #[test]
+    fn an_ended_or_held_gesture_is_not_cancelled() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        e.end_merge();
+        assert!(!e.cancel_merge("fader"), "an ended gesture was cancelled");
+        assert_eq!(e.undo_history().len(), 1);
+        e.hold_merge(Some("pass"));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        assert!(!e.cancel_merge("pass"), "a held step was cancelled");
+        assert_eq!(e.undo_history().len(), 2);
+        assert_eq!(volume(&e, t), -3.0);
+    }
+
+    /// A tick that clears the history (a new session) does not bring back the Redo list it
+    /// cleared, so Redo cannot swap in a document of the old session.
+    #[test]
+    fn a_tick_that_clears_the_history_brings_back_no_redo() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
+        assert!(e.undo());
+        assert!(e.can_redo());
+        e.execute_merged("session.new", &json!({}), "new").unwrap();
+        assert!(!e.can_redo(), "Redo holds a document of the old session");
+        assert!(!e.cancel_merge("new"));
+    }
+
+    /// A gesture whose tick pushed no step has nothing to cancel, and does not take on the step of
+    /// the gesture before it.
+    #[test]
+    fn a_gesture_that_pushed_no_step_cancels_nothing() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        // Stop leaves the document as it is, so this gesture pushes no step.
+        e.execute_merged("transport.stop", &json!({}), "other").unwrap();
+        assert!(e.merge_key().is_none(), "a gesture that changed nothing went on");
+        assert!(!e.cancel_merge("other"), "a gesture that changed nothing was cancelled");
+        assert_eq!((volume(&e, t), e.undo_history().len()), (-2.0, 1), "the earlier gesture was undone");
+    }
+
+    /// A gesture whose first tick changed nothing has no step yet: its next tick that changes
+    /// something pushes a step of its own, which a cancel takes back alone, not one merged into an
+    /// earlier step.
+    #[test]
+    fn a_gesture_after_a_tick_that_changed_nothing_gets_its_own_step() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        e.end_merge();
+        let pan = |e: &Engine| e.session().track(t).unwrap().mixer.pan.clone();
+        let centre = pan(&e);
+        e.execute_merged("transport.stop", &json!({}), "gesture").unwrap();
+        e.execute_merged("mix.pan", &json!({"track": t.0, "pan": 0.5}), "gesture").unwrap();
+        assert_eq!(e.undo_history().len(), 2, "the pan joined the earlier volume step");
+        assert!(e.cancel_merge("gesture"), "the pan's step could not be cancelled");
+        assert_eq!((volume(&e, t), pan(&e), e.undo_history().len()), (-2.0, centre, 1));
+    }
+
+    /// A merged call that fails, under another key or its own, leaves the gesture going on as it
+    /// was: its next tick still joins its step, and a cancel still takes the whole of it back.
+    #[test]
+    fn a_failed_merged_call_leaves_the_gesture_as_it_was() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        let journal = e.journal.clone();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        assert!(e.execute_merged("no.such.command", &json!({}), "other").is_err());
+        assert!(e.execute_merged("mix.volume", &json!({"track": u64::MAX, "db": -9.0}), "other").is_err());
+        assert!(e.execute_merged("mix.volume", &json!({"track": u64::MAX, "db": -9.0}), "fader").is_err());
+        assert_eq!(e.merge_key(), Some("fader"));
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        assert_eq!(e.undo_history().len(), 1, "the gesture's next tick has a step of its own");
+        assert!(e.cancel_merge("fader"), "the gesture can no longer be cancelled");
+        assert_eq!((volume(&e, t), e.undo_history().len()), (0.0, 0));
+        assert_eq!(e.journal, journal);
+    }
+
+    /// A history limit of 0 keeps no step, so a gesture has nothing to cancel, and runs without
+    /// a panic.
+    #[test]
+    fn a_gesture_with_no_history_kept_cancels_nothing() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.history_limit = 0;
+        for db in [-1.0, -2.0] {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+        }
+        assert!(!e.cancel_merge("fader"));
+        assert_eq!((volume(&e, t), e.undo_history().len()), (-2.0, 0));
+    }
+
+    /// A cancel goes back to where the gesture's step began. A change in between (here a pan
+    /// from elsewhere) begins a new step, so the cancel stops there; the caller puts the rest back.
+    #[test]
+    fn a_cancel_goes_back_to_where_the_step_began() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "fader").unwrap();
+        e.execute("mix.pan", &json!({"track": t.0, "pan": 0.5})).unwrap();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -3.0}), "fader").unwrap();
+        assert!(e.cancel_merge("fader"));
+        assert_eq!(volume(&e, t), -2.0);
+    }
+
+    /// A cancelled gesture's ticks leave the journal, so a replay of it ends on the value from
+    /// before the gesture; what was journaled before the gesture stays.
+    #[test]
+    fn a_cancelled_gesture_leaves_the_journal() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.volume", &json!({"track": t.0, "db": -1.0})).unwrap();
+        let journal = e.journal.clone();
+        for db in [-2.0, -3.0] {
+            e.execute_merged("mix.volume", &json!({"track": t.0, "db": db}), "fader").unwrap();
+        }
+        assert!(e.journal.len() > journal.len());
+        assert!(e.cancel_merge("fader"));
+        assert_eq!(e.journal, journal, "the cancelled ticks are still journaled");
+    }
+
+    /// A gesture whose ticks run different commands leaves none of them in the journal when it
+    /// is cancelled.
+    #[test]
+    fn a_cancelled_gesture_of_several_commands_leaves_the_journal() {
+        let mut e = Engine::default();
+        let t = e.session_mut().add_track(soundcraft_model::TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, None);
+        e.execute("mix.pan", &json!({"track": t.0, "pan": 0.25})).unwrap();
+        let journal = e.journal.clone();
+        e.execute_merged("mix.volume", &json!({"track": t.0, "db": -2.0}), "knob").unwrap();
+        e.execute_merged("mix.pan", &json!({"track": t.0, "pan": 0.5}), "knob").unwrap();
+        assert!(e.cancel_merge("knob"));
+        assert_eq!(e.journal, journal, "a cancelled tick is still journaled, or an earlier entry went");
     }
 
     #[test]
@@ -1179,6 +1529,22 @@ mod dirty_tests {
 #[cfg(test)]
 mod panic_tests {
     use super::*;
+
+    #[test]
+    fn messages_since_counts_past_the_ones_dropped() {
+        let mut e = Engine::default();
+        for n in 0..120 {
+            e.message(format!("old {n}"));
+        }
+        let before = e.messages_total();
+        for n in 0..150 {
+            e.message(format!("new {n}"));
+        }
+        let since = e.messages_since(before);
+        assert!(!since.is_empty() && since.iter().all(|m| m.starts_with("new")), "only messages queued since, as many as are kept");
+        assert_eq!(since.last().map(String::as_str), Some("new 149"));
+        assert!(e.messages_since(e.messages_total()).is_empty());
+    }
 
     #[test]
     fn a_panicking_command_restores_side_effect_state() {
