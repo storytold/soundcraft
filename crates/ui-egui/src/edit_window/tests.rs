@@ -3785,6 +3785,265 @@ fn an_open_folders_inner_edges_read_on_its_own_fills_for_any_track_colour_in_bot
 }
 
 #[test]
+fn folders_get_wider_gutters_above_and_below_that_do_not_double_up() {
+    let mut h = harness(5);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let e = &mut h.state_mut().engine;
+    let a = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[1].0, ids[2].0]})).unwrap()["folder"].as_u64().unwrap());
+    let b = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[3].0]})).unwrap()["folder"].as_u64().unwrap());
+    h.run_steps(2);
+    let order = row_ids(&h);
+    assert_eq!(order, vec![ids[0], a, ids[1], ids[2], b, ids[3], ids[4]], "the folders sit where their members were");
+    // The gutter below the row holding `id`.
+    let below = |id: TrackId| {
+        let i = order.iter().position(|o| *o == id).unwrap();
+        row(&h, i + 1).min.y - row(&h, i).max.y
+    };
+    let plain = below(ids[1]);
+    assert!(below(ids[0]) > plain, "above a folder: {} vs {plain}", below(ids[0]));
+    assert!(below(ids[3]) > plain, "below a folder's last member: {} vs {plain}", below(ids[3]));
+    assert_eq!(below(ids[2]), below(ids[0]), "one folder ending where the next starts keeps a single wide gutter");
+    assert_eq!(below(a), plain, "inside a folder the gutters stay plain");
+    assert_eq!(row(&h, 0).min.y, timeline(&h).min.y, "a first track outside folders starts flush at the top");
+}
+
+#[test]
+fn the_members_of_a_hidden_folder_get_wide_gutters_on_both_sides() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let e = &mut h.state_mut().engine;
+    let folder = e.execute("track.move_to_new_folder", &json!({"tracks": [ids[1].0]})).unwrap()["folder"].clone();
+    e.execute("track.hide", &json!({"tracks": [folder], "hidden": true})).unwrap();
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), ids, "the folder's own row is hidden, its member still shows");
+    let below = |i: usize| row(&h, i + 1).min.y - row(&h, i).max.y;
+    let plain = below(2);
+    assert!(below(0) > plain, "above the hidden folder's member: {} vs {plain}", below(0));
+    assert_eq!(below(0), below(1), "the gutter above the member matches the one below it");
+}
+
+#[test]
+fn a_folder_at_the_top_or_bottom_still_gets_its_wide_gutters() {
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let e = &mut h.state_mut().engine;
+    let top = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[0].0]})).unwrap()["folder"].as_u64().unwrap());
+    let bottom = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [ids[2].0]})).unwrap()["folder"].as_u64().unwrap());
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), vec![top, ids[0], ids[1], bottom, ids[2]]);
+    let plain = row(&h, 1).min.y - row(&h, 0).max.y;
+    let wide = row(&h, 2).min.y - row(&h, 1).max.y;
+    assert!(wide > plain, "below the first folder's member: {wide} vs {plain}");
+    let above = row(&h, 0).min.y - timeline(&h).min.y;
+    assert_eq!(above, wide, "a folder in the first row gets the wide gutter above it");
+    let end = timeline(&h).min.y + h.state().edit_layout.content_h;
+    assert_eq!(end - row(&h, 4).max.y, wide, "a folder's member in the last row gets the wide gutter below it");
+    // Zoom Toggle on the first-row folder brings that folder to the top of the track area, past its gutter.
+    h.state_mut().engine.session_mut().edit.selected_tracks = [top].into_iter().collect();
+    let tl = timeline(&h);
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": tl.height()})).unwrap();
+    h.run_steps(3);
+    assert_eq!(row_ids(&h)[0], top);
+    assert_eq!(row(&h, 0).min.y, timeline(&h).min.y, "the fitted folder starts at the top of the track area");
+}
+
+#[test]
+fn zoom_toggle_fits_selected_folders_with_their_wide_gutters_inside_the_track_area() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    for id in &ids {
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [id.0]})).unwrap();
+    }
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    assert_eq!(rows.len(), 8, "four folders, each with its member");
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    super::zoom_toggle(h.state_mut());
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert_eq!(row(&h, 0).min.y, tl.min.y, "the first fitted row starts at the top of the track area");
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the track area: {} vs {}", last.max.y, tl.max.y);
+    // Fitted heights are whole points, so each row may give up to a point.
+    let slack = rows.len() as f32 + 1.0;
+    assert!(last.max.y >= tl.max.y - slack, "and the fitted rows fill it: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_through_the_control_channel_also_leaves_room_for_folder_gutters() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    for id in &ids {
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [id.0]})).unwrap();
+    }
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    let tl = timeline(&h);
+    let (req, reply) = crate::control::ControlRequest::new(
+        "engine.execute",
+        json!({"command": "view.zoom_toggle", "params": {"width_px": tl.width(), "height_px": tl.height()}}),
+    );
+    let ctx = h.ctx.clone();
+    crate::control::run_request(h.state_mut(), &ctx, &req);
+    assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    h.run_steps(3);
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the height asked for: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_leaves_room_for_an_unselected_folder_between_the_selected_tracks() {
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    let made = h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [ids[1].0]})).unwrap();
+    h.state_mut().engine.execute("track.folder_toggle", &json!({"track": made["folder"], "open": false})).unwrap();
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    assert_eq!(rows.len(), 3, "a track, the closed folder, a track");
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![ids[0], ids[2]];
+    let tl = timeline(&h);
+    let height = 300.0;
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": height})).unwrap();
+    h.run_steps(3);
+    assert_eq!(row(&h, 0).min.y, tl.min.y, "the first fitted track starts at the top of the track area");
+    let last = row(&h, 2);
+    assert!(
+        last.max.y <= tl.min.y + height + 0.5,
+        "the second fitted track ends inside the height asked for: {} vs {}",
+        last.max.y,
+        tl.min.y + height
+    );
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_fits_folders_inside_the_track_area() {
+    let mut h = harness(4);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    for id in &ids {
+        h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [id.0]})).unwrap();
+    }
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    crate::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "View > Zoom Toggle");
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert!(h.state().engine.session().edit.zoom_toggle.is_some(), "the menu turned Zoom Toggle on");
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the track area: {} vs {}", last.max.y, tl.max.y);
+    // Sized to the track area, not a default height: fitted heights are whole points, so each row may give up to a point.
+    let slack = rows.len() as f32 + 1.0;
+    assert!(last.max.y >= tl.max.y - slack, "and the fitted rows fill it: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_before_the_edit_window_is_laid_out_uses_the_engines_default_size() {
+    // Starting on another window, the Edit window has no track area yet: the menu item must not fit to a zero size.
+    let selected = || {
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.execute("track.new", &json!({"count": 3})).unwrap();
+        let s = engine.session_mut();
+        s.edit.selected_tracks = s.tracks.iter().map(|t| t.id).collect();
+        // A time selection too, so the fit also sets the zoom and a wrong width would show.
+        s.edit.selection = Range::new(0, 48_000);
+        engine
+    };
+    // The fitted heights and the zoom the fit set.
+    let fit = |e: &soundcraft_engine::Engine| {
+        let s = e.session();
+        (s.tracks.iter().map(|t| e.shown_height(t).points()).collect::<Vec<_>>(), s.edit.zoom.samples_per_px)
+    };
+    let mut direct = selected();
+    direct.execute("view.zoom_toggle", &json!({})).unwrap();
+    let mut app = SoundApp::new(selected(), None, crate::Services::default());
+    crate::menus::invoke_menu(&mut app, "view.zoom_toggle", "View > Zoom Toggle");
+    assert!(app.engine.session().edit.zoom_toggle.is_some(), "the menu turned Zoom Toggle on");
+    assert_eq!(fit(&app.engine), fit(&direct), "the menu fits the tracks as the engine does with no size given");
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_fits_rulers_added_in_the_same_frame() {
+    let mut h = harness(4);
+    h.run_steps(2);
+    let rows = row_ids(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = rows.to_vec();
+    let before = timeline(&h);
+    let ctx = h.ctx.clone();
+    // Both requests land before the next layout: the menu item must size to the track area under the new rulers.
+    for (method, params) in [
+        ("engine.execute", json!({"command": "view.ruler_all", "params": {}})),
+        ("ui.menu.invoke", json!({"id": "view.zoom_toggle", "path": "View > Zoom Toggle"})),
+    ] {
+        let (req, reply) = crate::control::ControlRequest::new(method, params);
+        crate::control::run_request(h.state_mut(), &ctx, &req);
+        assert_eq!(reply.try_recv().unwrap()["ok"], true, "{method}");
+    }
+    h.run_steps(3);
+    let tl = timeline(&h);
+    assert!(tl.min.y > before.min.y, "the rulers took room from the track area");
+    let last = row(&h, rows.len() - 1);
+    assert!(last.max.y <= tl.max.y + 0.5, "the last fitted row ends inside the smaller track area: {} vs {}", last.max.y, tl.max.y);
+}
+
+#[test]
+fn zoom_toggle_leaves_room_for_the_alternate_lanes_of_a_selected_track() {
+    let mut h = harness(2);
+    let s = h.state_mut().engine.session_mut();
+    let track = s.tracks.first_mut().unwrap();
+    (track.view, track.active_playlist) = ("playlists".into(), 0);
+    track.playlists.push(soundcraft_model::Playlist::new("alt"));
+    s.edit.selected_tracks = s.tracks.iter().map(|t| t.id).collect();
+    h.run_steps(2);
+    let tl = timeline(&h);
+    let height = 300.0;
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": height})).unwrap();
+    h.run_steps(3);
+    assert_eq!(row(&h, 0).min.y, tl.min.y, "the first fitted track starts at the top of the track area");
+    let last = row(&h, 1);
+    assert!(
+        last.max.y <= tl.min.y + height + 0.5,
+        "the second fitted track ends inside the height asked for: {} vs {}",
+        last.max.y,
+        tl.min.y + height
+    );
+}
+
+#[test]
+fn zoom_toggle_from_the_menu_turns_off_even_with_alt_held() {
+    let mut h = harness(2);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![ids[0]];
+    let before = h.state().engine.session().tracks[0].height;
+    crate::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "View > Zoom Toggle");
+    h.run_steps(3);
+    assert!(h.state().engine.session().edit.zoom_toggle.is_some(), "the menu turned Zoom Toggle on");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::ALT));
+    h.run_steps(1);
+    crate::menus::invoke_menu(h.state_mut(), "view.zoom_toggle", "View > Zoom Toggle");
+    h.event(egui::Event::ModifiersChanged(egui::Modifiers::NONE));
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    assert!(s.edit.zoom_toggle.is_none(), "the menu turned Zoom Toggle off");
+    assert_eq!(s.tracks[0].height, before, "and put the track's height back, rather than keeping the zoomed view");
+}
+
+#[test]
+fn zoom_toggle_lands_its_track_at_the_top_when_a_ruler_arrives_in_the_same_frame() {
+    let mut h = harness(3);
+    let ids: Vec<TrackId> = h.state().engine.session().tracks.iter().map(|t| t.id).collect();
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![ids[1]];
+    let tl = timeline(&h);
+    // Both before the next layout: a new ruler moves the track area down, then Zoom Toggle.
+    h.state_mut().run("view.ruler", json!({"ruler": "timecode", "visible": true})).unwrap();
+    h.state_mut().run("view.zoom_toggle", json!({"width_px": tl.width(), "height_px": tl.height()})).unwrap();
+    h.run_steps(3);
+    assert!(timeline(&h).min.y > tl.min.y, "the ruler moved the track area down");
+    let i = row_ids(&h).iter().position(|id| *id == ids[1]).unwrap();
+    assert_eq!(row(&h, i).min.y, timeline(&h).min.y, "the fitted track starts at the top of the track area");
+}
+
+#[test]
 fn only_ruler_markers_draw_full_height_marker_lines() {
     let mut h = harness(3);
     let tl = timeline(&h);
