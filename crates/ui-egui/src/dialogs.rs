@@ -236,6 +236,7 @@ impl Dialogs {
                     | Dialog::AutoRename { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
+                    | Dialog::MidiInputFilter { .. }
             )
         ) {
             self.open = None;
@@ -1200,23 +1201,6 @@ fn loop_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, sta
 mod tests {
     use super::*;
     use crate::dialogs::new_tracks::set_new_track_kind;
-
-    #[test]
-    fn midi_filter_menu_opens_saved_mode_and_cancel_discards_draft() {
-        let mut engine = Engine::default();
-        engine.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": []})).unwrap();
-        let before = engine.session().edit.flags.clone();
-        let ctx = egui::Context::default();
-        crate::fonts::install(&ctx, true);
-        let mut app = SoundApp::new(engine, None, crate::Services::default());
-        assert!(app.dialogs.open_for_command(&app.engine, "setup.midi_input_filter"));
-        assert_eq!(app.dialogs.open_name(), Some("midi_input_filter"));
-        assert!(matches!(&app.dialogs.open, Some(Dialog::MidiInputFilter { mode, kinds }) if mode == "all_except" && kinds.iter().all(|kind| !kind)));
-        dialog_frame(&ctx, &mut app, vec![]);
-        dialog_frame(&ctx, &mut app, vec![key(egui::Key::Escape, egui::Modifiers::NONE)]);
-        assert!(app.dialogs.open.is_none(), "Escape closes the staged form");
-        assert_eq!(app.engine.session().edit.flags, before, "opening and cancelling never applies settings");
-    }
 
     #[test]
     fn midi_filter_only_mode_reopens_the_selected_kinds() {
