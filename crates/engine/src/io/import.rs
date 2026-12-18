@@ -267,8 +267,6 @@ impl DecodedImport {
 pub struct LargeImport {
     /// The folder the file is written into.
     pub dir: PathBuf,
-    /// The sample format it is written in: the session's bit depth.
-    pub bit_depth: craft_audio::BitDepth,
     /// The folder holds a never-saved session's media, which is unsaved work: it is made
     /// owner-only, as the autosaves and takes are.
     pub owner_only: bool,
@@ -278,7 +276,7 @@ pub struct LargeImport {
 }
 
 impl LargeImport {
-    /// The `Audio Files` folder of `e`'s session, at its bit depth. A session never saved has no
+    /// The `Audio Files` folder of `e`'s session. A session never saved has no
     /// folder of its own: it uses `unsaved_dir` (the folder the app records such a session's takes
     /// into), and with none there is nowhere to convert to.
     pub fn for_session(e: &Engine, unsaved_dir: Option<&Path>) -> Option<LargeImport> {
@@ -286,12 +284,7 @@ impl LargeImport {
             Some(d) => (d.to_path_buf(), false),
             None => (unsaved_dir?.to_path_buf(), true),
         };
-        let bit_depth = match e.session().bit_depth {
-            soundcraft_model::BitDepthSetting::Int16 => craft_audio::BitDepth::Int16,
-            soundcraft_model::BitDepthSetting::Int24 => craft_audio::BitDepth::Int24,
-            soundcraft_model::BitDepthSetting::Float32 => craft_audio::BitDepth::Float32,
-        };
-        Some(LargeImport { dir: dir.join("Audio Files"), bit_depth, owner_only, cancel: Arc::default() })
+        Some(LargeImport { dir: dir.join("Audio Files"), owner_only, cancel: Arc::default() })
     }
 }
 
@@ -484,7 +477,9 @@ impl WavSink {
         }
         let stem = Path::new(name).file_stem().and_then(OsStr::to_str).unwrap_or(name);
         let (path, f) = new_wav(&large.dir, stem)?;
-        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(large.bit_depth).with_dither(false);
+        // 32-bit float, as the engine writes every other imported or in-memory audio: an integer
+        // file clamps decoded audio that goes over full scale, which a short import keeps.
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
         match craft_audio::FileEncoder::new(std::io::BufWriter::new(f), &opts, rate, width) {
             Ok(enc) => Ok(WavSink { path, enc, rs: soundcraft_dsp::offline::StreamResampler::new(channels, from, rate) }),
             Err(e) => {
@@ -689,7 +684,10 @@ pub(crate) fn place_decoded(
     }
     let Some(file) = d.converted else { return Ok((place_import(e, name, d.metadata, d.audio, path, target, at)?, Placed(None))) };
     // On failure `file` is dropped unplaced and removed: nothing plays it.
-    let r = place_import(e, name, d.metadata, d.audio, Some(&file.path.to_string_lossy()), target, at)?;
+    // Stored absolute, as a link's path is: a session opened by a relative path keeps that path,
+    // and a relative source path means one beside the session file.
+    let stored = std::path::absolute(&file.path).unwrap_or_else(|_| file.path.clone());
+    let r = place_import(e, name, d.metadata, d.audio, Some(&stored.to_string_lossy()), target, at)?;
     if let Some(src) = r.get("source").and_then(Value::as_u64).and_then(|id| e.session_mut().sources.iter_mut().find(|x| x.id.0 == id)) {
         src.format = FileFormat::Wav;
         src.unsaved = false;
@@ -824,8 +822,7 @@ mod tests {
     #[test]
     fn a_cancel_stops_a_spill_between_chunks() {
         let dir = std::env::temp_dir().join(format!("sc-spill-cancel-{}", std::process::id()));
-        let large =
-            LargeImport { dir: dir.join("Audio Files"), bit_depth: craft_audio::BitDepth::Float32, owner_only: false, cancel: Arc::default() };
+        let large = LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Arc::default() };
         let mut sink = WavSink::create(&large, "held.flac", 48_000, 48_000, 1).unwrap();
         let held = vec![vec![0.0f32; 10_000]];
         assert!(sink.push_chunked(&held, &large.cancel).is_ok());

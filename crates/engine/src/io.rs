@@ -1172,7 +1172,8 @@ fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, ra
         None => {
             for k in 0..10_000u32 {
                 let path = dir.join(name(k));
-                if std::fs::symlink_metadata(&path).is_err() {
+                // Only a regular file is looked at: a link is passed over, never followed.
+                if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
                     continue;
                 }
                 let spelt = std::fs::canonicalize(&path).is_ok_and(|c| c.file_name() == Some(std::ffi::OsStr::new(&name(k))));

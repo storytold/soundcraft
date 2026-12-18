@@ -553,12 +553,7 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
     let flac = tone_flac(&dir, "long.flac");
     let rate = 48_000;
     let whole = crate::io::decode_import(&flac, rate).unwrap();
-    let large = crate::io::LargeImport {
-        dir: dir.join("Audio Files"),
-        bit_depth: craft_audio::BitDepth::Float32,
-        owner_only: false,
-        cancel: Default::default(),
-    };
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
     let _limit = crate::io::ImportLimit::set(whole.frames() * 2 / 4);
     // Refused as before when there is nowhere to convert it to.
     assert!(crate::io::decode_import(&flac, rate).is_err());
@@ -591,12 +586,7 @@ fn a_compressed_import_too_long_for_memory_is_converted_to_a_file_played_from_di
 fn a_short_compressed_import_stays_in_memory() {
     let dir = fresh_dir("import-short");
     let flac = tone_flac(&dir, "short.flac");
-    let large = crate::io::LargeImport {
-        dir: dir.join("Audio Files"),
-        bit_depth: craft_audio::BitDepth::Int24,
-        owner_only: false,
-        cancel: Default::default(),
-    };
+    let large = crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() };
     let d = crate::io::decode_import_into(&flac, 48_000, Some(&large)).unwrap();
     assert!(!large.dir.exists());
     assert!(soundcraft_mix::streamed(&d.audio).is_none());
@@ -643,7 +633,7 @@ fn unknown_length_flac(dir: &std::path::Path, name: &str) -> String {
 }
 
 fn large_in(dir: &std::path::Path) -> crate::io::LargeImport {
-    crate::io::LargeImport { dir: dir.join("Audio Files"), bit_depth: craft_audio::BitDepth::Float32, owner_only: false, cancel: Default::default() }
+    crate::io::LargeImport { dir: dir.join("Audio Files"), owner_only: false, cancel: Default::default() }
 }
 
 fn same_samples(a: &AudioBuffer, b: &AudioBuffer) -> bool {

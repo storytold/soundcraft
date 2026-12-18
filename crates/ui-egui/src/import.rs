@@ -184,7 +184,16 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
     let rate = app.engine.session().sample_rate.hz();
     let session = app.engine.session_serial();
     // A file too long to hold in memory is converted into the session's media folder (#675).
-    let unsaved = if app.engine.path.is_some() { None } else { app.unsaved_media_dir().ok() };
+    // When that folder can't be made, a file that fits in memory still imports; one that doesn't
+    // is refused as too large, with the reason there is nowhere to convert it.
+    let (unsaved, no_folder) = if app.engine.path.is_some() || linking(params) {
+        (None, None)
+    } else {
+        match app.unsaved_media_dir() {
+            Ok(dir) => (Some(dir), None),
+            Err(why) => (None, Some(why)),
+        }
+    };
     let large = soundcraft_engine::io::LargeImport::for_session(&app.engine, unsaved.as_deref());
     let cancel = large.as_ref().map_or_else(Default::default, |l| std::sync::Arc::clone(&l.cancel));
     let (tx, rx) = std::sync::mpsc::channel();
@@ -201,7 +210,11 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
             }
             soundcraft_engine::io::decode_import_into(&path, rate, large.as_ref())
         });
-        let _ = tx.send(r.map_err(|e| e.to_string()));
+        let r = r.map_err(|e| match (&no_folder, e.to_string()) {
+            (Some(why), e) if e.contains("too large") => format!("{e} (nowhere to convert it to: {why})"),
+            (_, e) => e,
+        });
+        let _ = tx.send(r);
         ctx.request_repaint();
     };
     match std::thread::Builder::new().name("audio-import".into()).spawn(work) {
@@ -218,19 +231,29 @@ fn spawn(app: &mut SoundApp, job: Queued, ctx: &egui::Context) {
 fn finish(app: &mut SoundApp) {
     // Workers that were cancelled: drop what they sent (unplaced), once they have stopped.
     app.imports.stopping.retain(|rx| matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty)));
+    // Another session was opened meanwhile, or the rate changed: what is running is for a session
+    // that is gone. Stop it now (a conversion stops within a block and removes its file) and
+    // queue it first again, to decode for the session open now once the worker has stopped.
+    if app
+        .imports
+        .running
+        .as_ref()
+        .is_some_and(|r| !r.cancelled && (r.session != app.engine.session_serial() || r.rate != app.engine.session().sample_rate.hz()))
+    {
+        if let Some(r) = app.imports.running.take() {
+            r.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            app.imports.queue.push_front(r.job);
+            app.imports.stopping.push(r.rx);
+        }
+        return;
+    }
     let Some(r) = &app.imports.running else { return };
     let done = match r.rx.try_recv() {
         Ok(done) => done,
         Err(std::sync::mpsc::TryRecvError::Empty) => return,
         Err(std::sync::mpsc::TryRecvError::Disconnected) => Err(format!("{}: the import stopped", r.name)),
     };
-    let Some(Running { job, name, rate, session, cancelled: false, .. }) = app.imports.running.take() else { return };
-    // Another session was opened meanwhile, or the rate changed: decode again for the session open
-    // now. A file converted into the old session's folder is removed as `done` is dropped.
-    if session != app.engine.session_serial() || rate != app.engine.session().sample_rate.hz() {
-        app.imports.queue.push_front(job);
-        return;
-    }
+    let Some(Running { job, name, cancelled: false, .. }) = app.imports.running.take() else { return };
     match done {
         Ok(decoded) => {
             app.engine.offer_import(decoded);
