@@ -257,7 +257,7 @@ pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session) {
     for (id, source) in stale {
         let s = e.session_mut();
         super::clip::clear_warp(s, id);
-        s.edit.values.remove(&format!("wave_private.{source}"));
+        retire_private(e, Some(soundcraft_model::SourceId(source)));
     }
 }
 
@@ -315,6 +315,9 @@ pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_m
 fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate::ClipboardAudio, detached: bool) -> Result<()> {
     let ids = || std::iter::once(id).chain(media.2.iter().rev().map(|(key, _)| *key));
     if !detached && s.pool.get(id).is_some_and(|a| std::sync::Arc::ptr_eq(a, &media.1)) {
+        if let Some(stream) = soundcraft_mix::streamed(&media.1) {
+            authorize_stream(&stream)?;
+        }
         return Ok(());
     }
     if let Some(roots) = crate::file_access::current()
@@ -377,7 +380,7 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
     }
     let mut remap = std::collections::BTreeMap::new();
     for (old, media) in std::mem::take(&mut cb.retained_audio) {
-        if !cb.tracks.iter().flatten().any(|c| matches!(c.content,ClipContent::Audio{source,..} if source==old)) {
+        if !checked.contains(&old) {
             continue;
         }
         let same = |id| e.session().pool.get(id).is_some_and(|audio| std::sync::Arc::ptr_eq(audio, &media.1));
@@ -436,7 +439,7 @@ fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
             // different project must never keep unused private media alive.
             && !e.clipboard.retained_audio.iter().any(|(key,media)|{
               let used=*key==old || media.2.iter().any(|(n,_)|*n==old);
-              used && (e.clipboard.audio_detached || e.clipboard.cut_from.is_some()) && s.pool.get(old).is_some_and(|a|media.knows(a)||e.clipboard.audio_detached)
+              used && (e.clipboard.audio_detached || e.clipboard.cut_from.is_some()) && s.pool.get(old).is_some_and(|a|media.knows(a))
             })
             && (e.clipboard.audio_detached || e.clipboard.retained_audio.contains_key(&old)
                 || !e.clipboard.tracks.iter().flatten().any(|c|c.source()==Some(old)))

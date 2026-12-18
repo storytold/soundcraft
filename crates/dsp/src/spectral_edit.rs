@@ -81,7 +81,7 @@ impl Shape {
             return spans;
         }
         let (lo, hi) = points.iter().fold((usize::MAX, 0), |(l, h), p| (l.min(p.0), h.max(p.0)));
-        if hi - lo < HOP && at.abs_diff(lo + (hi - lo) / 2) < HOP {
+        if hi - lo <= HOP && at.abs_diff(lo + (hi - lo) / 2) <= HOP {
             return self.spans(lo + (hi - lo) / 2);
         }
         spans
@@ -132,6 +132,9 @@ impl Shape {
 }
 
 fn edge(a: (usize, f32), b: (usize, f32), x: usize) -> f32 {
+    if a.1 == b.1 {
+        return a.1;
+    }
     let t = (x as f64 - a.0 as f64) / (b.0 as f64 - a.0 as f64);
     (a.1.sqrt() + (b.1.sqrt() - a.1.sqrt()) * t as f32).powi(2)
 }
