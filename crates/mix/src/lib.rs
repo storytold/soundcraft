@@ -70,14 +70,21 @@ mod midi;
 mod offline;
 mod pan;
 mod routing;
+mod send_automation;
+#[cfg(not(target_arch = "wasm32"))]
+mod stream;
+#[cfg(target_arch = "wasm32")]
+#[path = "stream_wasm.rs"]
+mod stream;
 mod strip;
 mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
-pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MidiPorts, midi_port_bit, midi_thru};
+pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input};
 pub use meter::StripMeter;
 use midi::sync_sample;
+pub use midi::{delayed_tick, rtp_delay};
 pub use offline::{
     MAX_RENDER_SAMPLES, RangeRender, fold_down_stereo, render_bus, render_clips, render_range, render_track_pre_fader, source_channels,
 };
@@ -85,8 +92,16 @@ pub use pan::itu_stereo_fold;
 use pan::{PanSpec, apply_matrix, apply_matrix_span, build_matrix};
 pub use routing::solo_mutes;
 use routing::{any_solo, processing_order, structure_fingerprint};
+#[cfg(not(target_arch = "wasm32"))]
+pub use stream::{MAX_STREAM_CHANNELS, open_streamed_audio, open_streamed_mono};
+pub use stream::{
+    OVERVIEW_FRAMES, STREAM_BLOCK, STREAM_CACHE_BLOCKS, StreamedAudio, cue_streams, open_streamed, open_streamed_until, read_failures,
+    read_failures_by_source, read_failures_in, read_failures_since, registry_misses, source_frames, source_span, streamed, track_read_failures,
+    whole,
+};
 use strip::{
-    Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels, strip_format,
+    ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
+    strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -107,6 +122,12 @@ pub const MAX_CHANNELS: usize = 16;
 /// Number of channels of a session's main mix.
 pub fn main_channels(s: &Session) -> usize {
     s.main_format().channels().clamp(MAIN_CHANNELS, MAX_CHANNELS)
+}
+
+/// The channel format a track's strip, and every insert on it, processes, given the main mix's
+/// width ([`main_channels`]): a mono instrument renders in stereo, the master at the main width.
+pub fn strip_processing_format(t: &Track, main_ch: usize) -> ChannelFormat {
+    strip::strip_format(t, strip::strip_channels(t, main_ch))
 }
 
 /// Renders sessions. Keep one per playback stream; plugin state persists across blocks.
@@ -149,8 +170,18 @@ pub struct MixEngine {
     pub midi_lost: u64,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
-    /// Recording: record-armed tracks hear their input (auto input).
+    /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
+    /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
+    /// silent where they record with it off (see `punch`).
     pub recording: bool,
+    /// Recording into this range (a punch with pre/post-roll). Record-armed tracks play their clips
+    /// before and after it and never the take it replaces inside it: with Options > Monitor Input
+    /// on Record-Enabled Tracks on they hear their input there, to the sample; with it off their
+    /// source is silent there and their input is only captured. Either way only the source is
+    /// replaced: their inserts keep running, so reverb and delay tails from the pre-roll decay
+    /// naturally into the punch. `None`: they hear their input for the whole
+    /// recording with the option on, and are silent with it off (input captured, never the old take).
+    pub punch: Option<Range>,
     /// Mix the metronome (Options > Click) into the output. Playback turns this on; offline renders
     /// (bounces, stems, exports) leave it off so the click is never printed into a file.
     pub metronome: bool,
@@ -192,6 +223,7 @@ impl MixEngine {
             midi_lost: 0,
             monitor_only: false,
             recording: false,
+            punch: None,
             metronome: false,
             external: false,
             offline: false,
@@ -263,15 +295,22 @@ impl MixEngine {
         for s in self.strips.values_mut() {
             for p in s.plugins.iter_mut().flatten() {
                 p.plugin.reset();
-                p.failed = false;
+                if p.failed && !p.retried {
+                    p.failed = false;
+                    p.retried = true;
+                }
             }
             if let Some(i) = &mut s.instrument {
                 i.plugin.all_notes_off();
                 i.plugin.reset();
-                i.failed = false;
+                if i.failed && !i.retried {
+                    i.failed = false;
+                    i.retried = true;
+                }
             }
             s.held.clear();
             s.chase = true;
+            s.fader_db = None;
             s.live.clear();
             s.align.clear();
             s.align_pre.clear();
@@ -284,6 +323,47 @@ impl MixEngine {
         // play, stop and locate.
         self.meters.values_mut().for_each(StripMeter::reset_levels);
         self.main_meter.reset_levels();
+    }
+
+    /// Rendering pauses (stopped, nothing monitored): drop the live input still in the delay
+    /// compensation of the tracks that were hearing it, so monitoring that starts again does not
+    /// replay it. Only those tracks: the rest keep their state. Zeroed in place, no allocation.
+    pub fn forget_live_input(&mut self) {
+        for s in self.strips.values_mut().filter(|s| s.listening) {
+            s.forget_delay();
+            s.listening = false;
+        }
+    }
+
+    /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
+    /// audio (a VST3 processor that ignores leaving the processing state keeps its tail), and
+    /// activating them again clears it.
+    /// Offline only: plugins allocate when they activate.
+    pub(crate) fn reset_and_reprepare(&mut self) {
+        self.reset();
+        let (sr, mb) = (self.sample_rate, self.max_block);
+        for s in self.strips.values_mut() {
+            for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
+                if is_third_party(&p.id) {
+                    p.plugin.prepare(sr, mb, p.ch);
+                }
+            }
+        }
+    }
+
+    /// Main-thread time for every plugin ([`Plugin::idle`]): offline renders give it between
+    /// blocks, the audio thread never does. True when an insert's or an instrument's latency
+    /// changed (both are delay-compensated).
+    pub(crate) fn idle_plugins(&mut self) -> bool {
+        let mut changed = false;
+        for s in self.strips.values_mut() {
+            for p in s.plugins.iter_mut().flatten().chain(s.instrument.as_mut()) {
+                let before = p.plugin.latency();
+                p.plugin.idle();
+                changed |= p.plugin.latency() != before;
+            }
+        }
+        changed
     }
 
     /// Bring plugin instances in line with the session (creates/destroys as needed). Allocates;
@@ -356,7 +436,7 @@ impl MixEngine {
         }
         for b in &s.busses {
             let n = b.format.channels().clamp(1, MAX_CHANNELS);
-            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf { fmt: b.format, buf: Vec::new() });
+            let bus = self.busses.entry(b.id).or_insert_with(|| BusBuf { fmt: b.format, buf: Vec::new(), age: send_automation::SignalAge::Empty });
             bus.fmt = b.format;
             if bus.buf.len() != n {
                 bus.buf = vec![vec![0.0; mb]; n];
@@ -377,13 +457,20 @@ impl MixEngine {
         }
     }
 
+    /// Where record-armed tracks hear their input in the block of `frames` at `pos`.
+    fn armed_input(&self, pos: Samples, frames: usize) -> ArmedInput {
+        ArmedInput::of_block(self.recording, self.punch, pos, frames)
+    }
+
     /// Render `frames` (≤ max_block) samples starting at `pos` into `out` (≥ 2 channels).
     pub fn render(&mut self, s: &Session, pos: Samples, frames: usize, out: &mut [Vec<f32>]) {
         let frames = frames.min(self.max_block);
         self.begin_block(s, pos, frames);
+        stream::next_render_round();
         let blk = Block { pos, frames, any_solo: any_solo(s) };
+        let armed_input = self.armed_input(pos, frames);
         let order = std::mem::take(&mut self.order);
-        // Phase 1: independent strips (audio, instrument, MIDI) in parallel.
+        // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
         work.clear();
         for &i in &order {
@@ -398,7 +485,7 @@ impl MixEngine {
             }
         }
         let busses = std::mem::take(&mut self.busses);
-        let live_in = self.live_input();
+        let live_in = self.live_input(armed_input);
         run_strips(&mut work, |(i, st)| {
             if let Some(t) = s.tracks.get(*i) {
                 process_strip(s, t, st, &busses, &live_in, blk);
@@ -417,7 +504,7 @@ impl MixEngine {
     }
 
     /// The live audio and MIDI input of the block.
-    fn live_input(&self) -> LiveInput<'_> {
+    fn live_input(&self, armed_input: ArmedInput) -> LiveInput<'_> {
         LiveInput {
             input: &self.input,
             midi: &self.midi,
@@ -425,6 +512,7 @@ impl MixEngine {
             midi_lost: self.midi_lost,
             monitor_only: self.monitor_only,
             recording: self.recording,
+            armed_input,
         }
     }
 
@@ -434,7 +522,8 @@ impl MixEngine {
         // notes played live keep sounding.
         if !self.monitor_only {
             if pos != self.last_end {
-                // Seek: silence held notes and ringing plugins.
+                // Seek: silence held notes and ringing plugins. A fader moved before the jump
+                // starts at its new level rather than ramping from the old position.
                 for st in self.strips.values_mut() {
                     if let Some(i) = &mut st.instrument {
                         i.plugin.all_notes_off();
@@ -442,12 +531,14 @@ impl MixEngine {
                     st.held.clear();
                     st.chase = true;
                     st.live.clear();
+                    st.fader_db = None;
                 }
             }
             self.last_end = pos.saturating_add(frames as i64);
         }
         self.ensure_synced(s);
         for b in self.busses.values_mut() {
+            b.age = send_automation::SignalAge::Empty;
             for c in b.buf.iter_mut() {
                 c.iter_mut().take(frames).for_each(|x| *x = 0.0);
             }
@@ -502,9 +593,11 @@ impl MixEngine {
             let ch = st.buf.len();
             st.align.set(lmax_t.saturating_sub(st.latency), ch);
             st.align.process(&mut st.buf, frames);
+            st.send_post_age = st.send_post_age.delayed(st.align.len);
             if t.mixer.sends.iter().flatten().any(|x| x.pre_fader) {
                 st.align_pre.set(lmax_t.saturating_sub(st.latency), ch);
                 st.align_pre.process(&mut st.pre, frames);
+                st.send_pre_age = st.send_pre_age.delayed(st.align_pre.len);
             }
             let waits = match &t.mixer.output {
                 Route::Main => true,
@@ -530,16 +623,18 @@ impl MixEngine {
         let Block { pos, frames, .. } = blk;
         let pdc = s.edit.delay_compensation;
         let lmax_a = self.aux_latency;
+        let armed_input = self.armed_input(pos, frames);
         for t in order.iter().filter_map(|&i| s.tracks.get(i)).filter(|t| is_live(t)).filter(|t| is_aux(t)) {
             let Some(mut st) = self.strips.remove(&t.id) else { continue };
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
-            let live_in = self.live_input();
+            let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
             let ch = st.buf.len();
             st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
             st.align.process(&mut st.buf, frames);
+            st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(0, ch);
             self.route_strip(t, &mut st, pos, frames);
             self.strips.insert(t.id, st);
@@ -637,22 +732,43 @@ impl MixEngine {
         let law = self.pan_law;
         for (i, snd) in t.mixer.sends.iter().enumerate() {
             let Some(snd) = snd else { continue };
-            if snd.mute || strip.muted {
+            // Mute, a muted VCA master and solo-in-place silence what comes after the fader: a
+            // pre-fader send taps the signal before them and keeps sending.
+            if strip.muted && !snd.pre_fader {
+                continue;
+            }
+            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
+            let age = if snd.pre_fader { strip.send_pre_age } else { strip.send_post_age };
+            let clock = age.clock(pos);
+            let Route::Bus(b) = &snd.target else { continue };
+            let Some(dst) = self.busses.get_mut(b) else { continue };
+            let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
+            let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
+            if mute.is_none() && snd.mute {
                 continue;
             }
             let lvl = send_level(t, i, snd.level_db, pos);
             let gain = db_to_gain(lvl);
-            let src = if snd.pre_fader { &strip.pre } else { &strip.buf };
-            let Route::Bus(b) = &snd.target else { continue };
-            let Some(dst) = self.busses.get_mut(b) else { continue };
             if gain <= 0.0 {
+                continue;
+            }
+            dst.age.include(age);
+            let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
+                .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
+                .flatten();
+            if let Some(pan) = pan {
+                send_automation::apply_mono_stereo(src, frames, &mut dst.buf, gain, law, clock, pan, mute);
                 continue;
             }
             // Mono sends use the send's own pan; stereo sends go straight to L/R.
             let stereo = if src.len() == 1 { [snd.pan, 0.0] } else { [-1.0, 1.0] };
             let surround = snd.surround.as_ref().or(if snd.follow_main_pan { t.mixer.surround.as_ref() } else { None });
             let m = build_matrix(src_fmt, src.len(), dst.fmt, dst.buf.len(), &PanSpec { stereo, surround }, law);
-            apply_matrix(src, frames, &mut dst.buf, &m, gain);
+            if let Some(mute) = mute {
+                send_automation::apply_gated(src, frames, &mut dst.buf, &m, gain, clock, mute);
+            } else {
+                apply_matrix(src, frames, &mut dst.buf, &m, gain);
+            }
         }
         let src: &[Vec<f32>] = match &t.mixer.output {
             Route::Main | Route::Bus(_) if strip.out_extra.len > 0 => {
@@ -671,7 +787,10 @@ impl MixEngine {
         let (dst, dst_fmt) = match &t.mixer.output {
             Route::Main => (&mut self.main, self.main_fmt),
             Route::Bus(b) => match self.busses.get_mut(b) {
-                Some(d) => (&mut d.buf, d.fmt),
+                Some(d) => {
+                    d.age.include(strip.send_post_age.delayed(strip.out_extra.len));
+                    (&mut d.buf, d.fmt)
+                }
                 None => return,
             },
             _ => return,
@@ -705,3 +824,6 @@ mod click;
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod send_age_tests;

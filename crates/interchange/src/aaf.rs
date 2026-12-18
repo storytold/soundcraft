@@ -3,8 +3,13 @@
 //! Reads the AAF structured-storage object model directly (properties streams, strong
 //! reference vectors/sets and dictionary weak references) for a deliberately small subset:
 //! one CompositionMob whose timeline slots hold Sequences of SourceClip and Filler, resolved
-//! through MasterMobs to SourceMobs with a WAVEDescriptor and one external NetworkLocator.
+//! through MasterMobs to SourceMobs with a WAVE or PCM descriptor and one external NetworkLocator.
 //! Anything else in an audio slot aborts instead of producing a misleading montage.
+//!
+//! [`read_turnover_from`] is a second, more permissive reader (craft-libs' turnover reader) that
+//! the engine tries first. For linked WAV and OP-Atom MXF edits it bypasses clip gain, pan and
+//! inserts, turns dissolves into hard cuts at their cut points and keeps selected silence, and
+//! says so in a per-track warning; only when it refuses a file does [`read_aaf`] get a turn.
 //!
 //! No filesystem access happens here: the caller passes the opened AAF and a [`MediaResolver`]
 //! that turns a decoded locator path into checked media properties.
@@ -31,7 +36,16 @@
 //! - locator URLs are data: only local `file:` or scheme-less paths, never `..`, and a relative
 //!   locator resolves under the AAF's folder (see `locator_path`). A file that cannot be found
 //!   is reported and its edits skipped; it does not abort the import.
+//!
+//! These caps are [`read_aaf`]'s. [`read_turnover_from`] parses with craft-libs' own bounds:
+//! at most 400,000 directory entries, 32 MiB per stream and 100,000 audio components, with the
+//! file length measured once on open and no read past it. Its mob walk is bounded by the
+//! directory cap. The locator rules above apply to both readers, as both resolve through
+//! `locator_path` and the caller's [`MediaResolver`].
 use crate::{ImportClip, ImportError, ImportTrack, Media, Plan, Rational, TimecodeRate};
+use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
+use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
+use craft_aaf::aaf::turnover;
 use std::{
     collections::{HashMap, HashSet},
     io::{Read, Seek, SeekFrom},
@@ -42,6 +56,18 @@ use std::{
 type Result<T> = std::result::Result<T, ImportError>;
 fn fail(s: impl Into<String>) -> ImportError {
     ImportError(s.into())
+}
+
+fn no_audio_sources<'a>(mut paths: impl Iterator<Item = &'a str>) -> ImportError {
+    let Some(first) = paths.next() else {
+        return fail("AAF composition contains no audio sources to import");
+    };
+    let mut message = format!("Missing media: none of the referenced files were found: {first}");
+    for path in paths {
+        message.push_str(", ");
+        message.push_str(path);
+    }
+    fail(message)
 }
 
 /// Upper bound on mobs, slots, components and collection entries.
@@ -79,8 +105,6 @@ const PID_CONTENT_ESSENCE: u16 = 0x1902;
 const PID_DEF_NAME: u16 = 0x1B02;
 const PID_ESSENCE_MOB_ID: u16 = 0x2701;
 const PID_DESCRIPTOR_LOCATORS: u16 = 0x2F01;
-const PID_FILE_SAMPLE_RATE: u16 = 0x3001;
-const PID_FILE_LENGTH: u16 = 0x3002;
 const PID_HEADER_CONTENT: u16 = 0x3B03;
 const PID_URL_STRING: u16 = 0x4001;
 const PID_MOB_ID: u16 = 0x4401;
@@ -105,7 +129,8 @@ const SF_WEAK_REF: u16 = 0x02;
 pub struct MediaInfo {
     /// Absolute, resolved path of the file that will be imported.
     pub path: String,
-    /// The resolved locator path when the caller substituted another file (explicit relink).
+    /// The locator's path as the AAF gives it (decoded, not looked up) when the caller substituted
+    /// another file (explicit relink).
     pub relinked_from: Option<String>,
     pub channels: u16,
     pub frames: u64,
@@ -229,6 +254,8 @@ impl Q {
 struct Obj {
     path: String,
     class: String,
+    /// The class AUID in on-disk byte order, as the shared descriptor view classifies it.
+    auid: [u8; 16],
     // Cached objects are cloned along source and dictionary walks; share their property payload.
     props: Rc<HashMap<u16, (u16, Vec<u8>)>>,
 }
@@ -268,6 +295,16 @@ impl Obj {
     fn is(&self, class: &str) -> bool {
         self.class == class
     }
+    /// The shared typed view of a WAVE or PCM file descriptor (craft-libs#3180); `None` for any
+    /// other class.
+    fn audio_descriptor<'a>(&'a self) -> Option<AudioFileDescriptor<impl Fn(u16) -> DescriptorProperty<'a> + 'a>> {
+        let kind = DescriptorKind::from_auid_le(self.auid)?;
+        Some(AudioFileDescriptor::new(kind, move |pid| match self.props.get(&pid) {
+            None => DescriptorProperty::Missing,
+            Some((form, data)) if *form == SF_DATA => DescriptorProperty::Data(data),
+            Some(_) => DescriptorProperty::OtherForm,
+        }))
+    }
     /// Class name for messages; unknown (extension) classes print their AUID.
     fn kind(&self) -> &str {
         CLASS_NAMES.iter().find(|(id, _)| *id == self.class).map_or(self.class.as_str(), |(_, n)| n)
@@ -286,8 +323,37 @@ fn read_u32(d: &[u8], at: usize) -> Result<u32> {
     d.get(at..at + 4).and_then(|b| b.try_into().ok()).map(u32::from_le_bytes).ok_or_else(|| fail("truncated AAF structure"))
 }
 
+fn property_error(path: &str, e: PropertyError) -> ImportError {
+    match e {
+        PropertyError::UnsupportedByteOrder => fail("unsupported AAF byte order"),
+        PropertyError::ShortHeader | PropertyError::TruncatedIndex => fail("truncated AAF structure"),
+        PropertyError::TruncatedValue => fail(format!("{path}: truncated properties")),
+    }
+}
+
+fn descriptor_error(field: &str, e: DescriptorFieldError) -> ImportError {
+    match e {
+        DescriptorFieldError::Missing | DescriptorFieldError::Truncated => fail(format!("missing or short descriptor {field}")),
+        DescriptorFieldError::OtherForm => fail(format!("descriptor {field} is not a data property")),
+    }
+}
+
 fn property_total(current: usize, additional: usize) -> Result<usize> {
     current.checked_add(additional).filter(|total| *total <= MAX_PROPERTY_BYTES).ok_or_else(|| fail("AAF retained property data exceeds 128 MiB"))
+}
+
+/// The `urn:smpte:umid:` text [`AafOptions::composition`] matches, for a MobID written as its 32
+/// bytes in 64 hexadecimal digits (the form `craft-aaf` reports); `None` if `hex` isn't that.
+pub fn mob_urn_from_hex(hex: &str) -> Option<String> {
+    // `from_str_radix` also takes a sign, so check the digits first.
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let mut b = [0u8; 32];
+    for (i, byte) in b.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()?;
+    }
+    Some(mob_urn(&b))
 }
 
 /// `urn:smpte:umid:` text identical to pyaaf2 and Pro Tools' MobID notation.
@@ -382,34 +448,28 @@ impl<F: Read + Seek> Store<F> {
             return Err(fail(format!("{path}: not an AAF object")));
         }
         let class = entry.clsid().to_string();
+        let auid = entry.clsid().to_bytes_le();
         let props_path = if path == "/" { "/properties".to_string() } else { format!("{path}/properties") };
         let d = self.stream(&props_path)?.ok_or_else(|| fail(format!("{path}: missing properties")))?;
         if d.first() != Some(&0x4c) {
             return Err(fail("unsupported AAF byte order"));
         }
-        let count = usize::from(read_u16(&d, 2)?);
-        let headers_end = 4 + 6 * count;
-        let mut at = headers_end;
+        // Shared wire framing (craft-libs#3068); duplicates, budgets and messages stay ours.
+        let records = Properties::new(&d).map_err(|e| property_error(path, e))?;
         // Validate and charge the complete object before copying any property values.
-        for i in 0..count {
-            let size = usize::from(read_u16(&d, 8 + 6 * i)?);
-            at = at.checked_add(size).filter(|end| *end <= d.len()).ok_or_else(|| fail(format!("{path}: truncated properties")))?;
+        for record in records.clone() {
+            record.map_err(|e| property_error(path, e))?;
         }
         let additional =
             d.len().checked_add(path.len()).and_then(|n| n.checked_add(class.len())).ok_or_else(|| fail("AAF property size overflow"))?;
         self.charge_properties(additional)?;
 
         let mut props = HashMap::new();
-        at = headers_end;
-        for i in 0..count {
-            let pid = read_u16(&d, 4 + 6 * i)?;
-            let form = read_u16(&d, 6 + 6 * i)?;
-            let size = usize::from(read_u16(&d, 8 + 6 * i)?);
-            let value = d.get(at..at + size).ok_or_else(|| fail(format!("{path}: truncated properties")))?.to_vec();
-            at += size;
-            props.insert(pid, (form, value));
+        for record in records {
+            let Property { id, form, payload } = record.map_err(|e| property_error(path, e))?;
+            props.insert(id, (form, payload.to_vec()));
         }
-        let object = Obj { path: path.to_string(), class, props: Rc::new(props) };
+        let object = Obj { path: path.to_string(), class, auid, props: Rc::new(props) };
         self.objects.insert(path.to_string(), object.clone());
         Ok(object)
     }
@@ -566,7 +626,10 @@ fn locator_path(url: &str, base: &Path) -> Result<PathBuf> {
     if !matches!(p.components().next_back(), Some(Component::Normal(_))) {
         return Err(fail(format!("Locator does not name a file: {url}")));
     }
-    if p.is_absolute() {
+    // A rooted locator is a full path on the exporting machine. On Windows `/Users/me/a.wav` and
+    // `/C:/me/a.wav` have a root but no drive prefix, so `is_absolute` is false there; they are still
+    // full paths and must not be read as relative ones. On Unix `has_root` equals `is_absolute`.
+    if p.has_root() {
         return Ok(p);
     }
     // A relative locator may only hold plain names (no drive prefix or root on Windows).
@@ -665,7 +728,7 @@ impl<F: Read + Seek> Builder<'_, F> {
         }
         if mob.is(CLASS_SOURCE_MOB) {
             let desc = self.store.opt_strong(&mob, PID_SOURCE_MOB_DESCRIPTOR, "EssenceDescription")?;
-            if let Some(desc) = desc.filter(|d| d.is(CLASS_WAVE_DESCRIPTOR)) {
+            if let Some(desc) = desc.filter(|d| d.audio_descriptor().is_some()) {
                 return self.file_source(&mob, &slot, &desc, key_urn, offset);
             }
         }
@@ -686,12 +749,20 @@ impl<F: Read + Seek> Builder<'_, F> {
     }
 
     fn file_source(&mut self, mob: &Obj, slot: &Obj, desc: &Obj, key: String, offset: Q) -> Result<(String, Q)> {
-        // Full interleaved WAV only: selecting one physical channel needs a channel map.
-        if !matches!(slot.opt_u32(PID_SLOT_PHYSICAL, "PhysicalTrackNumber")?, None | Some(0)) {
+        // Full interleaved WAV only: selecting one physical channel needs a channel map. Track 1
+        // of a mono file is the whole file (checked once the file is probed).
+        let physical = slot.opt_u32(PID_SLOT_PHYSICAL, "PhysicalTrackNumber")?;
+        if !matches!(physical, None | Some(0 | 1)) {
             return Err(fail("Physical channel selection / split stereo unsupported"));
         }
         // Each source file is located, probed and reported once, however many edits use it.
-        if self.sources.iter().any(|s| s.key == key) || self.missing.iter().any(|m| m.key == key) {
+        if let Some(source) = self.sources.iter().find(|s| s.key == key) {
+            if physical == Some(1) && source.channels != 1 {
+                return Err(fail("Physical channel selection / split stereo unsupported"));
+            }
+            return Ok((key, offset));
+        }
+        if self.missing.iter().any(|m| m.key == key) {
             return Ok((key, offset));
         }
         let name = mob.string(PID_MOB_NAME);
@@ -716,14 +787,26 @@ impl<F: Read + Seek> Builder<'_, F> {
         if !matches!(info.channels, 1 | 2) {
             return Err(fail("Only mono/stereo PCM WAV supported"));
         }
-        if desc.rational(PID_FILE_SAMPLE_RATE, "descriptor SampleRate")? != Q::int(i64::from(info.sample_rate)) {
+        let fields =
+            desc.audio_descriptor().ok_or_else(|| fail(format!("Unsupported referenced mob/descriptor: {}", name.clone().unwrap_or_default())))?;
+        let (num, den) = fields.sample_rate().map_err(|e| descriptor_error("SampleRate", e))?;
+        if Q::new(i128::from(num), i128::from(den))? != Q::int(i64::from(info.sample_rate)) {
             return Err(fail(format!("Descriptor/file sample rates differ: {}", name.unwrap_or_default())));
         }
-        if u64::try_from(desc.i64(PID_FILE_LENGTH, "descriptor Length")?).ok() != Some(info.frames) {
+        if u64::try_from(fields.length().map_err(|e| descriptor_error("Length", e))?).ok() != Some(info.frames) {
             return Err(fail(format!("Descriptor/file lengths differ: {}", name.unwrap_or_default())));
+        }
+        if let Some(declared) = fields.pcm_channels().map_err(|e| descriptor_error("Channels", e))?
+            && declared != u32::from(info.channels)
+        {
+            return Err(fail(format!("Descriptor/file channel counts differ: {}", name.unwrap_or_default())));
+        }
+        if physical == Some(1) && info.channels != 1 {
+            return Err(fail("Physical channel selection / split stereo unsupported"));
         }
         let stem = Path::new(&info.path).file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         self.sources.push(Media {
+            file_reference: None,
             key: key.clone(),
             name: name.unwrap_or(stem),
             path: info.path,
@@ -889,9 +972,8 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     for m in &b.missing {
         b.warnings.push(format!("Missing media: {}; locator={}; {} edit(s) skipped", m.path, m.url, m.edits));
     }
-    if b.sources.is_empty() && !b.missing.is_empty() {
-        let names: Vec<&str> = b.missing.iter().map(|m| m.path.as_str()).collect();
-        return Err(fail(format!("Missing media: none of the referenced files were found: {}", names.join(", "))));
+    if b.sources.is_empty() {
+        return Err(no_audio_sources(b.missing.iter().map(|m| m.path.as_str())));
     }
     let mut rates: Vec<u32> = b.sources.iter().map(|s| s.sample_rate).collect();
     rates.sort_unstable();
@@ -911,6 +993,142 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         sources: b.sources,
         tracks: plan_tracks,
         warnings: b.warnings,
+    })
+}
+
+/// Read linked WAV and OP-Atom edits from an open AAF. Leave the file handle and
+/// media access policy to the host, which can retry older WAV files via [`read_aaf`].
+/// An OP-Atom recording (one mono MXF file, named by its file package) is not looked for here,
+/// so its edits are kept even when no drive that holds it is connected; the turnover's WAVs are
+/// found and checked as [`read_aaf`] does.
+pub fn read_turnover_from(reader: impl Read + Seek + Send + 'static, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
+    let cut = turnover::read_from(reader, options.composition).map_err(|e| fail(e.to_string()))?;
+    turnover_plan(cut, options, media)
+}
+
+/// Whether the descriptor names an MXF file. The locator can only say so for a file the descriptor
+/// gives as bare PCM.
+fn op_atom(src: &turnover::FileSource) -> bool {
+    let named = || src.locator.as_deref().is_none_or(|url| Path::new(url).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("mxf")));
+    src.kind == DescriptorKind::Pcm && (src.mxf_container || named())
+}
+
+fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
+    // Preserve the old WAV-only channel rules. Mixed MXF turnovers already allow
+    // editorial channel numbers on independent mono recordings.
+    let wav_only = !cut.sources.iter().any(op_atom);
+    let mut warnings = cut.warnings;
+    warnings.push("AAF imports audio edits. Plugins, routing and automation are not transferred.".into());
+    let mut sources: Vec<Media> = Vec::new();
+    // Each turnover file's place in `sources`; `None` for a WAV that is missing.
+    let mut placed = Vec::new();
+    let mut missing = Vec::new();
+    for (i, src) in cut.sources.iter().enumerate() {
+        let locator = src.locator.as_deref().map(|url| locator_path(url, options.base_dir));
+        let (path, channels, file_reference) = if op_atom(src) {
+            if src.channels != Some(1) {
+                return Err(fail(format!("{}: only mono MXF recordings can be imported", src.name)));
+            }
+            let identity = soundcraft_model::MediaIdentity::Mxf {
+                file_package_umid: src.reference.file_package_umid,
+                aaf_source_slot: Some(src.reference.source_slot),
+                mxf_track_id: None,
+                material_package_umid: None,
+            };
+            // A locator that can't be followed here is no loss: the file package names the recording.
+            let path = locator.and_then(Result::ok).and_then(|p| p.to_str().map(str::to_owned)).unwrap_or_default();
+            (path, 1, Some(identity))
+        } else {
+            let locator = locator.ok_or_else(|| fail(format!("{}: no file locator", src.name)))??;
+            if wav_only && src.physical_track.unwrap_or(0) > 1 {
+                // Name the linked file, which an unnamed source still has, as the checks below do.
+                let file = locator.display().to_string();
+                let file = if src.name.is_empty() { file } else { format!("{file} ({})", src.name) };
+                return Err(fail(format!("Physical channel selection / split stereo unsupported: {file}")));
+            }
+            let info = match media.resolve(&locator) {
+                Ok(info) => info,
+                Err(MediaError::Missing(path)) => {
+                    missing.push((i, path, src.locator.clone().unwrap_or_default()));
+                    placed.push(None);
+                    continue;
+                }
+                Err(MediaError::Invalid(msg)) => return Err(fail(msg)),
+            };
+            if let Some(from) = &info.relinked_from {
+                warnings.push(format!("Relinked {from} -> {}", info.path));
+            }
+            // Name the resolved file, so a turnover of many files says which one to fix; the
+            // source's own name, when it has one, follows as context.
+            let file = if src.name.is_empty() { info.path.clone() } else { format!("{} ({})", info.path, src.name) };
+            if !matches!(info.channels, 1 | 2) {
+                return Err(fail(format!("Only mono/stereo PCM WAV supported: {file}")));
+            }
+            if info.sample_rate != src.sample_rate {
+                return Err(fail(format!("Descriptor/file sample rates differ: {file}")));
+            }
+            if info.frames != src.frames {
+                return Err(fail(format!("Descriptor/file lengths differ: {file}")));
+            }
+            if src.channels.is_some_and(|n| n != u32::from(info.channels)) {
+                return Err(fail(format!("Descriptor/file channel counts differ: {file}")));
+            }
+            if src.physical_track.unwrap_or(0) > 0 && info.channels != 1 {
+                return Err(fail(format!("Physical channel selection unsupported: {file}")));
+            }
+            (info.path, info.channels, None)
+        };
+        let stem = || Path::new(&path).file_stem().and_then(|v| v.to_str()).unwrap_or("Audio").to_owned();
+        let name = if src.name.is_empty() { stem() } else { src.name.clone() };
+        placed.push(Some(sources.len()));
+        sources.push(Media { file_reference, key: i.to_string(), name, path, channels, frames: src.frames, sample_rate: src.sample_rate });
+    }
+    let Some(sample_rate) = sources.first().map(|s| s.sample_rate) else {
+        return Err(no_audio_sources(missing.iter().map(|(_, path, _)| path.as_str())));
+    };
+    if sources.iter().any(|s| s.sample_rate != sample_rate) {
+        return Err(fail("Require at least one source and a single source sample rate; no resampling yet"));
+    }
+    let rational = |r: turnover::Ratio| Rational(r.0, r.1);
+    let mut skipped = vec![0usize; cut.sources.len()];
+    let mut tracks = Vec::new();
+    for t in cut.tracks {
+        let mut clips = Vec::new();
+        let mut channels = None;
+        for c in t.cuts {
+            let Some(src) = placed.get(c.source).copied().flatten().and_then(|i| sources.get(i)) else {
+                if let Some(n) = skipped.get_mut(c.source) {
+                    *n += 1;
+                }
+                continue;
+            };
+            if channels.replace(src.channels).is_some_and(|prev| prev != src.channels) {
+                return Err(fail(format!("Mixed channel layouts in track: {}", t.name)));
+            }
+            let name = if c.name.is_empty() { src.name.clone() } else { c.name };
+            clips.push(ImportClip { name, source: src.key.clone(), start: rational(c.start), end: rational(c.end), offset: rational(c.offset) });
+        }
+        tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips });
+    }
+    for (i, path, url) in missing {
+        warnings.push(format!("Missing media: {path}; locator={url}; {} edit(s) skipped", skipped.get(i).copied().unwrap_or(0)));
+    }
+    let (timecode_start, frame_rate) = match cut.timecode {
+        Some((start, rate, drop)) => (rational(start), Some(TimecodeRate { rate: rational(rate), drop })),
+        None => {
+            warnings.push("No composition timecode: start=0, frame rate defaults to 30".into());
+            (Rational(0, 1), None)
+        }
+    };
+    Ok(Plan {
+        schema_version: 1,
+        name: cut.name.unwrap_or_else(|| options.default_name.into()),
+        sample_rate,
+        timecode_start,
+        frame_rate,
+        sources,
+        tracks,
+        warnings,
     })
 }
 
@@ -1006,6 +1224,17 @@ mod tests {
     }
 
     #[test]
+    fn a_rooted_locator_from_another_machine_keeps_its_path() {
+        // Exporters write the path on their own machine: a Mac volume, or a Windows drive after the
+        // `file:///` root. On Windows neither has a drive prefix of the local kind, yet both name a file
+        // by its full path, so they are taken as given and never joined to the AAF folder.
+        let base = Path::new("/base");
+        assert_eq!(locator_path("file:///Users/me/a.wav", base).unwrap(), PathBuf::from("/Users/me/a.wav"));
+        assert_eq!(locator_path("file:///C:/Users/me/a.wav", base).unwrap(), PathBuf::from("/C:/Users/me/a.wav"));
+        assert_eq!(locator_path("/Volumes/Media/a.wav", base).unwrap(), PathBuf::from("/Volumes/Media/a.wav"));
+    }
+
+    #[test]
     fn locators_never_walk_out_of_the_aaf_folder() {
         let base = Path::new("/base");
         assert_eq!(locator_path("Audio%20Files/a.wav", base).unwrap(), PathBuf::from("/base/Audio Files/a.wav"));
@@ -1038,6 +1267,12 @@ mod tests {
         b[22..24].copy_from_slice(&0x1e50u16.to_le_bytes());
         b[24..32].copy_from_slice(&[0x06, 0x0e, 0x2b, 0x34, 0x7f, 0x7f, 0x2a, 0x80]);
         assert_eq!(mob_urn(&b), "urn:smpte:umid:060a2b34.01010101.01010f00.13000000.060e2b34.7f7f2a80.4fa5c20f.4e301e50");
+        let hex: String = b.iter().map(|x| format!("{x:02x}")).collect();
+        assert_eq!(mob_urn_from_hex(&hex), Some(mob_urn(&b)));
+        assert_eq!(mob_urn_from_hex(&hex[1..]), None);
+        assert_eq!(mob_urn_from_hex(&format!("{}zz", &hex[2..])), None);
+        // a sign is not a hex digit, though `from_str_radix` would take one
+        assert_eq!(mob_urn_from_hex(&format!("+{}", &hex[1..])), None);
     }
 
     fn wav(tag: u16, channels: u16, bits: u16, data: u32, junk: u32) -> Vec<u8> {

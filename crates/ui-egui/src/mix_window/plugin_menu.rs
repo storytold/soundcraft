@@ -1,50 +1,19 @@
+use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
 use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
-
-/// The first plugin menu or search opens a one-time background scan; until it lands the menus read
-/// `cached()` and say so, so a large collection never freezes the UI thread (#596). 0 idle, 1
-/// running, 2 done — the guard flips it to done even if a scan unwinds, so the Scan button can retry.
-static HOSTED_SCAN: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
-
-struct HostedScanDone;
-
-impl Drop for HostedScanDone {
-    fn drop(&mut self) {
-        HOSTED_SCAN.store(2, std::sync::atomic::Ordering::Relaxed);
-    }
-}
-
-fn start_hosted_scan(ui: &Ui) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if HOSTED_SCAN.compare_exchange(0, 1, Relaxed, Relaxed).is_err() {
-        return;
-    }
-    let ctx = ui.ctx().clone();
-    if std::thread::Builder::new()
-        .name("plugin-scan".into())
-        .spawn(move || {
-            let _done = HostedScanDone;
-            soundcraft_clap_host::scan();
-            soundcraft_vst3_host::scan();
-            ctx.request_repaint();
-        })
-        .is_err()
-    {
-        HOSTED_SCAN.store(0, Relaxed);
-    }
-}
-
-/// An explicit ask retries a scan that finished without caching (never while one runs).
-fn retry_hosted_scan(ui: &Ui) {
-    use std::sync::atomic::Ordering::Relaxed;
-    HOSTED_SCAN.compare_exchange(2, 0, Relaxed, Relaxed).ok();
-    start_hosted_scan(ui);
-}
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
 /// Bypass and removal and the plugins by category and format.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
-    start_hosted_scan(ui);
-    let search = MenuSearch::show(ui, egui::Id::unique(("plugin-search", id.0, slot)), crate::localization::text("Search plugins…"));
+    plugin_menu_with_search(app, ui, id, slot, occupied, "plugin-search");
+}
+
+/// [`plugin_menu`] with a search of its own, named `search_key`: two menus of one slot that can
+/// open straight after each other (its dot's list and its right-click menu) each start empty.
+pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool, search_key: &'static str) {
+    let search = MenuSearch::show(ui, egui::Id::unique((search_key, id.0, slot)), crate::localization::text("Search plugins…"));
+    // The picker says how to reach more tracks, as its slot does: focus starts in this field.
+    let mac = ui.ctx().os().is_mac();
+    let _ = ui.ctx().accesskit_node_builder(search.field_id(), |node| node.set_description(many_tracks_hint(mac)));
     if search.typing() {
         if let Some(plugin) = plugin_search(ui, &search, false) {
             pick_insert(app, ui, id, slot, &plugin);
@@ -84,7 +53,6 @@ pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, oc
 /// (until something is typed) its instrument's editor and the built-in, CLAP, VST3 and Audio Units
 /// instruments.
 pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
-    start_hosted_scan(ui);
     let slot = soundcraft_mix::INSTRUMENT_SLOT;
     let search = MenuSearch::show(ui, egui::Id::unique(("instrument-search", id.0)), crate::localization::text("Search instruments…"));
     if search.typing() {
@@ -99,9 +67,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         if current.as_ref().is_some_and(|i| !soundcraft_mix::is_third_party(&i.plugin))
             && ui.button(crate::localization::text("Edit Parameters…")).clicked()
         {
-            if !app.ui.plugin_windows.contains(&(id, slot)) {
-                app.ui.plugin_windows.push((id, slot));
-            }
+            app.show_plugin_window((id, slot), false);
             ui.close();
         }
         if let Some(p) = &app.player
@@ -138,13 +104,89 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
 }
 
 /// Inserts the plugin picked in an insert's menu and, as DAWs do, opens it once the audio engine has
-/// it (`SoundApp::open_inserted`).
+/// it (`SoundApp::open_inserted`). With [`SELECTED_TRACKS`] or [`ALL_TRACKS`] held it goes in the
+/// same slot on the selected tracks (the clicked one too) or on every track instead, opens no
+/// window, and the status line says how many tracks took it and why the others didn't.
 fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &str) {
-    match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
-        Ok(_) => app.pending_open = Some((id, slot)),
-        Err(e) => app.ui.status = e,
+    let tracks = match insert_reach(ui.input(|i| i.modifiers)) {
+        Reach::One => None,
+        Reach::All => Some(json!("all")),
+        Reach::Selected => {
+            let selected = app.engine.target_tracks();
+            Some(if selected.contains(&id) { json!("selected") } else { json!(std::iter::once(id).chain(selected).map(|t| t.0).collect::<Vec<_>>()) })
+        }
+    };
+    match tracks {
+        None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
+            Ok(_) => app.pending_open = Some((id, slot)),
+            Err(e) => app.ui.status = e,
+        },
+        Some(tracks) => match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
+            Ok(r) => {
+                app.ui.status = insert_summary(&r);
+                app.ui.announcement = app.ui.status.clone();
+                app.ui.announcements += 1;
+            }
+            Err(e) => app.ui.status = e,
+        },
     }
     ui.close();
+}
+
+/// How to insert on more tracks than the slot's own, as the slot and its picker describe it.
+pub(super) fn many_tracks_hint(mac: bool) -> String {
+    crate::localized_format!(
+        "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+        selected = SELECTED_TRACKS.label(mac),
+        all = ALL_TRACKS.label(mac)
+    )
+}
+
+/// The tracks a plugin picked from an insert's menu goes on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reach {
+    One,
+    Selected,
+    All,
+}
+
+fn insert_reach(m: egui::Modifiers) -> Reach {
+    if SELECTED_TRACKS.held(m) {
+        Reach::Selected
+    } else if ALL_TRACKS.held(m) {
+        Reach::All
+    } else {
+        Reach::One
+    }
+}
+
+/// The status line after inserting on many tracks: "Inserted EQ on 5 tracks; 2 skipped: slot in use".
+fn insert_summary(r: &serde_json::Value) -> String {
+    let list = |k: &str| r[k].as_array().cloned().unwrap_or_default();
+    let (inserted, skipped) = (list("inserted").len(), list("skipped"));
+    let id = r["plugin"].as_str().unwrap_or_default();
+    let plugin = plugin_info(id).map_or(id, |p| p.name);
+    let head = if inserted == 1 {
+        crate::localized_format!("Inserted {plugin} on 1 track", plugin = plugin)
+    } else {
+        crate::localized_format!("Inserted {plugin} on {n} tracks", plugin = plugin, n = inserted)
+    };
+    if skipped.is_empty() {
+        return head;
+    }
+    let mut reasons: Vec<(&str, usize)> = Vec::new();
+    for reason in skipped.iter().filter_map(|t| t["reason"].as_str()) {
+        match reasons.iter_mut().find(|(r, _)| *r == reason) {
+            Some((_, n)) => *n += 1,
+            None => reasons.push((reason, 1)),
+        }
+    }
+    let why = if reasons.len() == 1 {
+        reasons.iter().map(|(r, _)| crate::localization::text(r).to_string()).collect::<String>()
+    } else {
+        reasons.iter().map(|(r, n)| format!("{} ({n})", crate::localization::text(r))).collect::<Vec<_>>().join(", ")
+    };
+    crate::localized_format!("{head}; {n} skipped: {why}", head = head, n = skipped.len(), why = why)
 }
 
 /// Runs a menu's pick, shows its error in the status line and closes the menu.
@@ -156,8 +198,8 @@ fn run_pick(app: &mut SoundApp, ui: &Ui, cmd: &str, params: serde_json::Value) {
 }
 
 /// The plugins whose name or vendor holds the search text: the built-in ones, then Audio Units
-/// (listing them creates no instances) and whichever of CLAP and VST3 have been scanned, with the
-/// scan state or retry for each missing cache. Returns the id picked.
+/// (listing them creates no instances) and whichever of CLAP and VST3 have been scanned, with a
+/// button to scan each of the others. Returns the id picked.
 fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<String> {
     let mut built_in: Vec<&soundcraft_dsp::PluginInfo> =
         soundcraft_dsp::plugins().iter().copied().filter(|p| p.is_instrument == instruments && search.matches(p.name)).collect();
@@ -189,32 +231,16 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<
     }
     if clap.is_none() || vst3.is_none() {
         ui.separator();
-        let scan_running = HOSTED_SCAN.load(std::sync::atomic::Ordering::Relaxed) == 1;
-        hosted_search_scan_state(ui, clap.is_none(), vst3.is_none(), scan_running);
-    }
-    picked.map(|i| built_in.get(i).map_or_else(|| hosted[i - built_in.len()].0.id.clone(), |p| p.id.to_string()))
-}
-
-/// The scan state under Search's results. While the worker runs this is progress, never a dead
-/// retry; once it stops, a missing cache is an incomplete search and gets its retry back.
-fn hosted_search_scan_state(ui: &mut Ui, clap_missing: bool, vst3_missing: bool, scan_running: bool) {
-    if scan_running {
-        if clap_missing {
-            scan_menu_state(ui, crate::localization::text("Scan CLAP"), true);
-        }
-        if vst3_missing {
-            scan_menu_state(ui, crate::localization::text("Scan VST3"), true);
-        }
-    } else {
         ui.horizontal(|ui| {
-            if clap_missing && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
-                retry_hosted_scan(ui);
+            if clap.is_none() && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
+                soundcraft_clap_host::scan();
             }
-            if vst3_missing && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
-                retry_hosted_scan(ui);
+            if vst3.is_none() && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
+                soundcraft_vst3_host::scan();
             }
         });
     }
+    picked.map(|i| built_in.get(i).map_or_else(|| hosted[i - built_in.len()].0.id.clone(), |p| p.id.to_string()))
 }
 
 /// A picker menu's search field. It has the keyboard as soon as the menu opens and starts empty
@@ -245,6 +271,11 @@ impl MenuSearch {
         let keys = [egui::Key::ArrowUp, egui::Key::ArrowDown, egui::Key::Enter].map(|k| focused && ui.input(|i| i.key_pressed(k)));
         ui.data_mut(|d| d.insert_temp(id, (text.clone(), highlight, pass)));
         Self { id, query: text.trim().to_lowercase(), highlight, keys }
+    }
+
+    /// The search field's widget id, for its accessibility node.
+    pub(super) fn field_id(&self) -> egui::Id {
+        self.id.with("field")
     }
 
     pub(super) fn typing(&self) -> bool {
@@ -306,7 +337,6 @@ pub(super) fn menu_row(ui: &mut Ui, selected: bool, text: &str) -> bool {
 }
 
 /// A hosted plugin as the plugin menus list it.
-#[derive(Clone)]
 struct MenuPlugin {
     id: String,
     name: String,
@@ -314,47 +344,32 @@ struct MenuPlugin {
 }
 
 /// The CLAP, VST3 and (on macOS) Audio Units submenus, of effects or of instruments; returns the
-/// id picked. CLAP/VST3 scans run on the background thread `start_hosted_scan` spawns (#596), so a
-/// submenu shows the scan state until `cached()` fills in.
+/// id picked. Each format is scanned the first time its submenu opens, then cached by its host.
 fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     let mut picked = None;
-    let scan_running = HOSTED_SCAN.load(std::sync::atomic::Ordering::Relaxed) == 1;
-    let (p, retry) = hosted_format_menu(
-        ui,
-        crate::localization::text("CLAP"),
-        crate::localization::text("Scan CLAP"),
-        "No CLAP plugins found",
-        || {
-            soundcraft_clap_host::cached().map(|list| {
-                list.into_iter().filter(|d| d.is_instrument == instruments).map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect()
-            })
-        },
-        scan_running,
-    );
-    if retry {
-        retry_hosted_scan(ui);
-    }
-    if p.is_some() {
-        picked = p;
-    }
-    let (p, retry) = hosted_format_menu(
-        ui,
-        crate::localization::text("VST3"),
-        crate::localization::text("Scan VST3"),
-        "No VST3 plugins found",
-        || {
-            soundcraft_vst3_host::cached().map(|list| {
-                list.into_iter().filter(|d| d.is_instrument == instruments).map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect()
-            })
-        },
-        scan_running,
-    );
-    if retry {
-        retry_hosted_scan(ui);
-    }
-    if p.is_some() {
-        picked = p;
-    }
+    ui.menu_button(crate::localization::text("CLAP"), |ui| match soundcraft_clap_host::scan_in_background() {
+        soundcraft_clap_host::ScanState::Ready(list) => {
+            let list = list.into_iter().filter(|d| d.is_instrument == instruments);
+            if let Some(p) =
+                vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No CLAP plugins found")
+            {
+                picked = Some(p);
+            }
+        }
+        // The scan runs in helper processes; the menu keeps drawing and fills in when it ends.
+        soundcraft_clap_host::ScanState::Scanning { done, total } => scanning_label(ui, done, total),
+    });
+    ui.menu_button(crate::localization::text("VST3"), |ui| match soundcraft_vst3_host::scan_in_background() {
+        soundcraft_vst3_host::ScanState::Ready(list) => {
+            let list = list.into_iter().filter(|d| d.is_instrument == instruments);
+            if let Some(p) =
+                vendor_menus(ui, list.map(|d| MenuPlugin { id: d.id, name: d.name, vendor: d.vendor }).collect(), "No VST3 plugins found")
+            {
+                picked = Some(p);
+            }
+        }
+        soundcraft_vst3_host::ScanState::Scanning { done, total } => scanning_label(ui, done, total),
+    });
     if cfg!(target_os = "macos") {
         ui.menu_button(crate::localization::text("Audio Units"), |ui| {
             let list = soundcraft_au_host::scan().into_iter().filter(|d| d.is_instrument == instruments);
@@ -367,52 +382,11 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     picked
 }
 
-/// One hosted format's submenu. `cached == None` means unavailable, not a successful empty scan:
-/// while the worker runs it is progress, and after it stops the menu offers the same scan retry
-/// Search has. Returns the plugin picked and whether the retry was pressed.
-fn hosted_format_menu(
-    ui: &mut Ui,
-    format_label: &str,
-    scan_label: &str,
-    none: &str,
-    cached: impl FnOnce() -> Option<Vec<MenuPlugin>>,
-    scan_running: bool,
-) -> (Option<String>, bool) {
-    let mut picked = None;
-    let mut retry = false;
-    ui.menu_button(format_label, |ui| match cached() {
-        Some(list) => picked = vendor_menus(ui, list, none),
-        None => retry = scan_menu_state(ui, scan_label, scan_running),
-    });
-    (picked, retry)
-}
-
-/// The unavailable-cache state inside a hosted format's submenu. The stopped scan says so in a
-/// live status and offers a keyboard-reachable retry; the running scan exposes its progress.
-fn scan_menu_state(ui: &mut Ui, scan_label: &str, scan_running: bool) -> bool {
-    if scan_running {
-        ui.horizontal(|ui| {
-            let spinner = ui.spinner();
-            let status = ui.weak(scan_label);
-            let _ = spinner.labelled_by(status.id);
-            live_status(&status, scan_label);
-        });
-        false
-    } else {
-        let stopped = format!("{} {}", scan_label, crate::localization::text("is unavailable"));
-        let status = ui.weak(&stopped);
-        live_status(&status, &stopped);
-        ui.button(scan_label).clicked()
-    }
-}
-
-/// Marks a state line as a polite live region while keeping its accessible name the visible text.
-fn live_status(response: &egui::Response, label: &str) {
-    response.ctx.accesskit_node_builder(response.id, |node| {
-        node.set_role(egui::accesskit::Role::Status);
-        node.set_label(label.to_owned());
-        node.set_live(egui::accesskit::Live::Polite);
-    });
+/// A submenu's placeholder while that format's scan runs in the background; repaints until it ends.
+fn scanning_label(ui: &mut Ui, done: usize, total: usize) {
+    let text = crate::localization::text("Scanning plugins…");
+    ui.label(if total == 0 { text.to_string() } else { format!("{text} {done} / {total}") });
+    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
 }
 
 /// One submenu per vendor (as Pro Tools lists plug-ins by manufacturer), each list scrolling
@@ -455,130 +429,26 @@ pub fn plugin_info(id: &str) -> Option<&'static soundcraft_dsp::PluginInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use egui::accesskit::{Live, Role};
-    use egui_kittest::{
-        Harness,
-        kittest::{NodeT, Queryable},
-    };
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn scan_harness(cached: Option<Vec<MenuPlugin>>, scan_running: bool, retries: Arc<AtomicUsize>) -> Harness<'static> {
-        Harness::builder().with_context_setup(|ctx| crate::fonts::install(ctx, true)).build_ui(move |ui| {
-            ui.menu_button("Menu", |ui| {
-                let frame_cached = cached.clone();
-                let (_picked, retry) = hosted_format_menu(ui, "CLAP", "Scan CLAP", "No CLAP plugins found", move || frame_cached, scan_running);
-                if retry {
-                    retries.fetch_add(1, Ordering::Relaxed);
-                }
-            });
-        })
-    }
-
-    fn open_clap_submenu(h: &mut Harness<'_>) {
-        h.run();
-        h.get_by_label("Menu").click();
-        h.run_steps(3);
-        h.key_press(egui::Key::ArrowDown);
-        h.run_steps(3);
-        h.key_press(egui::Key::ArrowRight);
-        h.run_steps(4);
-    }
-
-    fn search_state_harness(clap_missing: bool, vst3_missing: bool, scan_running: bool) -> Harness<'static> {
-        Harness::builder()
-            .with_context_setup(|ctx| crate::fonts::install(ctx, true))
-            .build_ui(move |ui| hosted_search_scan_state(ui, clap_missing, vst3_missing, scan_running))
+    #[test]
+    fn the_track_keys_reach_selected_and_all_and_nothing_else_widens() {
+        use egui::Modifiers;
+        assert_eq!(insert_reach(Modifiers::ALT | Modifiers::SHIFT), Reach::Selected);
+        assert_eq!(insert_reach(Modifiers::ALT), Reach::All);
+        for m in [Modifiers::NONE, Modifiers::SHIFT, Modifiers::COMMAND, Modifiers::COMMAND | Modifiers::ALT] {
+            assert_eq!(insert_reach(m), Reach::One, "{m:?}");
+        }
     }
 
     #[test]
-    fn running_search_scan_shows_progress_not_retry() {
-        let mut h = search_state_harness(true, false, true);
-        h.run_steps(2);
-
-        assert!(h.query_by_role_and_label(Role::ProgressIndicator, "Scan CLAP").is_some(), "search does not show the running CLAP scan");
-        assert!(h.query_by_role_and_label(Role::Button, "Scan CLAP").is_none(), "a running scan must not offer retry in search");
-    }
-
-    #[test]
-    fn stopped_search_scan_offers_retry_without_progress() {
-        let mut h = search_state_harness(true, false, false);
-        h.run_steps(2);
-
-        assert!(h.query_by_role_and_label(Role::Button, "Scan CLAP").is_some(), "a stopped scan lost its search retry");
-        assert!(h.query_by_role_and_label(Role::ProgressIndicator, "Scan CLAP").is_none(), "a stopped scan must not look busy in search");
-    }
-
-    #[test]
-    fn closed_format_submenu_defers_the_cache_read() {
-        let reads = Arc::new(AtomicUsize::new(0));
-        let reads_in_ui = reads.clone();
-        let mut h = Harness::builder().with_context_setup(|ctx| crate::fonts::install(ctx, true)).build_ui(move |ui| {
-            ui.menu_button("Menu", |ui| {
-                let reads = reads_in_ui.clone();
-                let (_picked, _retry) = hosted_format_menu(
-                    ui,
-                    "CLAP",
-                    "Scan CLAP",
-                    "No CLAP plugins found",
-                    move || {
-                        reads.fetch_add(1, Ordering::Relaxed);
-                        None
-                    },
-                    false,
-                );
-            });
-        });
-
-        h.run();
-        h.get_by_label("Menu").click();
-        h.run_steps(3);
-        assert_eq!(reads.load(Ordering::Relaxed), 0, "the parent menu read the format cache before its submenu opened");
-
-        h.key_press(egui::Key::ArrowDown);
-        h.run_steps(3);
-        h.key_press(egui::Key::ArrowRight);
-        h.run_steps(4);
-        assert!(reads.load(Ordering::Relaxed) > 0, "opening the format submenu did not read its cache");
-    }
-
-    #[test]
-    fn running_scan_shows_live_progress_not_retry() {
-        let retries = Arc::new(AtomicUsize::new(0));
-        let mut h = scan_harness(None, true, retries);
-        open_clap_submenu(&mut h);
-
-        let status = h.get_by_role_and_label(Role::Status, "Scan CLAP");
-        assert_eq!(status.accesskit_node().live(), Live::Polite);
-        assert!(h.query_by_role_and_label(Role::ProgressIndicator, "Scan CLAP").is_some(), "the spinner is not named by its scan label");
-        assert!(h.query_by_role_and_label(Role::Button, "Scan CLAP").is_none(), "a running scan must not offer retry");
-    }
-
-    #[test]
-    fn stopped_scan_without_cached_results_offers_keyboard_retry() {
-        let retries = Arc::new(AtomicUsize::new(0));
-        let mut h = scan_harness(None, false, retries.clone());
-        open_clap_submenu(&mut h);
-
-        let status = h.get_by_role_and_label(Role::Status, "Scan CLAP is unavailable");
-        assert_eq!(status.accesskit_node().live(), Live::Polite);
-        assert!(h.query_by_role_and_label(Role::ProgressIndicator, "Scan CLAP").is_none(), "a stopped scan must not look busy");
-
-        h.key_press(egui::Key::ArrowDown);
-        h.run_steps(3);
-        h.key_press(egui::Key::Enter);
-        h.run_steps(3);
-        assert_eq!(retries.load(Ordering::Relaxed), 1, "Enter on the submenu retry did not restart the scan");
-    }
-
-    #[test]
-    fn successful_empty_scan_shows_empty_state_not_retry() {
-        let retries = Arc::new(AtomicUsize::new(0));
-        let mut h = scan_harness(Some(Vec::new()), false, retries);
-        open_clap_submenu(&mut h);
-
-        assert!(h.query_by_label("No CLAP plugins found").is_some(), "a completed empty scan lost its empty state");
-        assert!(h.query_by_role_and_label(Role::Status, "Scan CLAP is unavailable").is_none(), "an empty result is not a stopped scan");
-        assert!(h.query_by_role_and_label(Role::Button, "Scan CLAP").is_none(), "a completed empty scan must not offer retry");
+    fn insert_summary_counts_tracks_and_groups_skip_reasons() {
+        let r = json!({"plugin": "no.such", "inserted": [{}, {}, {}], "skipped": [{"reason": "slot in use"}, {"reason": "slot in use"}]});
+        let s = insert_summary(&r);
+        assert!(s.contains('3') && s.contains("2 skipped") && s.contains("slot in use"), "{s}");
+        assert!(!s.contains("(2)"), "one reason needs no count: {s}");
+        let r = json!({"plugin": "no.such", "inserted": [], "skipped": [{"reason": "slot in use"}, {"reason": "no inserts on this kind of track"}]});
+        let s = insert_summary(&r);
+        assert!(s.contains("slot in use (1)") && s.contains("no inserts on this kind of track (1)"), "{s}");
+        assert!(!insert_summary(&json!({"plugin": "no.such", "inserted": [{}], "skipped": []})).contains("skipped"));
     }
 }

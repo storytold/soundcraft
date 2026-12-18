@@ -2,19 +2,29 @@
 //! `craft_mcp_server`.
 
 use crate::Backend;
-use craft_mcp_server::{Contents, Info, Options, Tools};
+use craft_mcp_server::{Contents, Effect, Info, Options, Tools};
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
 pub use craft_mcp_server::PROTOCOL_VERSION;
 const MAX_BATCH_CALLS: usize = 1000;
+/// The tool that says which folders this session may open and save files in (the shared name and
+/// description of every Craft app's MCP server).
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_FOLDERS_TOOL: &str = craft_control::agents::FOLDERS_TOOL;
+#[cfg(not(target_arch = "wasm32"))]
+const AGENT_FOLDERS_DESCRIPTION: &str = craft_control::agents::FOLDERS_TOOL_DESCRIPTION;
+#[cfg(target_arch = "wasm32")]
+const AGENT_FOLDERS_TOOL: &str = "agent_folders";
+#[cfg(target_arch = "wasm32")]
+const AGENT_FOLDERS_DESCRIPTION: &str = "The folders this session may open and save files in.";
 const MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 
 const INSTRUCTIONS: &str = "SoundCraft is a digital audio workstation (Pro Tools-class). Everything a user can do is a \
 command: call `list_commands` to discover ids and their params, then `execute` (or `batch`). Positions are samples \
 (integers), `{\"seconds\": x}`, or time strings like \"bars_beats:5|1|000\" / \"0:12.500\". Tracks are referenced by id \
 or name. Verify your work with `inspect_session` (tracks, clips, mixer, automation, markers, selection). Programmatic \
-calls never open dialogs. Tools marked APP_ONLY need the desktop app (`soundcraft --control 0` + `soundcraft-cli mcp --connect PORT`).";
+calls never open dialogs. Tools marked APP_ONLY need the open SoundCraft window (plain `soundcraft-cli mcp` while SoundCraft lets agents in: without the suite's AI-MCP flag, Let AI agents use this window and Allow Agent Control on Preferences › AI Agents; with it, the ArtCraft Launcher's Settings › AI agents switch). `agent_folders` says where files may be opened and saved.";
 
 struct SoundcraftTools<B: Backend> {
     backend: B,
@@ -24,88 +34,161 @@ pub struct Server<B: Backend> {
     inner: craft_mcp_server::Server<SoundcraftTools<B>>,
 }
 
-fn tool(name: &str, desc: &str, props: Value, required: &[&str]) -> Value {
-    json!({"name": name, "description": desc, "inputSchema": {"type": "object", "properties": props, "required": required}})
+fn tool(name: &str, title: &str, desc: &str, props: Value, required: &[&str], effect: Effect) -> Value {
+    craft_mcp_server::tool(name, title, desc, json!({"type": "object", "properties": props, "required": required}), effect)
 }
 
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         tool(
             "list_commands",
+            "List Commands",
             "List SoundCraft commands (id, label, menu path, shortcut, params doc, enabled).",
             json!({"filter": {"type": "string", "description": "substring of id or label"}}),
             &[],
+            Effect::ReadOnly,
         ),
         tool(
             "execute",
+            "Run Command",
             "Run one command by id with JSON params. Returns the command's result.",
             json!({"command": {"type": "string"}, "params": {"type": "object"}}),
             &["command"],
+            Effect::Files,
         ),
         tool(
             "batch",
+            "Run Commands",
             "Run up to 1000 commands in order; stops at the first error unless keep_going. Larger batches are rejected before any command runs.",
             json!({"calls": {"type": "array", "maxItems": MAX_BATCH_CALLS, "items": {"type": "object", "properties": {"command": {"type": "string"}, "params": {"type": "object"}}}}, "keep_going": {"type": "boolean"}}),
             &["calls"],
+            Effect::Files,
         ),
         tool(
             "inspect_session",
+            "Inspect Session",
             "The whole session as JSON: tracks (clips, inserts, sends, automation), busses, markers, groups, selection, transport.",
             json!({"detail": {"type": "string", "enum": ["summary", "full"]}}),
             &[],
+            Effect::ReadOnly,
         ),
         tool(
             "new_session",
-            "Start a new session (optionally the built-in demo).",
-            json!({"name": {"type": "string"}, "sample_rate": {"type": "integer"}, "template": {"type": "string", "enum": ["blank", "demo"]}}),
+            "New Session",
+            "Start a new session: blank, the built-in demo, or from a saved template.",
+            json!({
+                "name": {"type": "string"},
+                "sample_rate": {
+                    "type": ["integer", "null"],
+                    "description": "Sample rate in Hz. A saved template keeps its own rate: leave it out or pass null.",
+                },
+                "template": {
+                    "type": "string",
+                    "description": "\"blank\" (default), \"demo\" for the built-in demo, or the path of a saved template (.scraft).",
+                },
+                "bit_depth": {
+                    "anyOf": [{"type": "integer"}, {"type": "string"}],
+                    "enum": [16, 24, 32, "16", "24", "32", "32f"],
+                    "description": "Session bit depth: 16, 24, or 32 (float, also \"32f\"). Left out, a blank or demo session is 24-bit and a saved template keeps its own depth.",
+                },
+            }),
             &[],
+            // A saved template is a session file read from disk, as `open_session` reads one.
+            Effect::Files,
         ),
-        tool("open_session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"]),
+        tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Files),
         tool(
             "save_session",
+            "Save Session",
             "Save the session (path required the first time; replace: true to save over another existing file).",
             json!({"path": {"type": "string"}, "replace": {"type": "boolean"}}),
             &[],
+            Effect::Files,
         ),
         tool(
             "import_audio",
-            "Import an audio file (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF) onto a new or existing track.",
-            json!({"path": {"type": "string"}, "track": {"type": ["string", "integer"]}, "at": {}}),
-            &["path"],
+            "Import Audio",
+            "Import audio (WAV, AIFF, FLAC, MP3, OGG, AAC/M4A, ALAC, CAF). Supply either path or paths. Several files require new tracks, one per file. link: true plays the files from where they are instead of copying them.",
+            json!({
+                "path": {"type": "string"},
+                "paths": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+                "track": {"type": ["string", "integer"]},
+                "at": {},
+                "new_tracks": {"type": "boolean", "description": "Create new tracks by default; false uses the selected audio track unless track is supplied. An existing track accepts one file."},
+                "link": {"type": "boolean"},
+            }),
+            &[],
+            Effect::Files,
         ),
         tool(
             "bounce_mix",
+            "Bounce Mix",
             "Render the mix to an audio file. Returns peak dBFS and integrated LUFS.",
-            json!({"path": {"type": "string"}, "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS}, "bit_depth": {"type": "string"}, "start": {}, "end": {}, "normalize": {"type": "boolean"}}),
+            json!({
+                "path": {"type": "string"},
+                "format": {"type": "string", "enum": craft_audio::ENCODE_EXTENSIONS},
+                "bit_depth": {"type": "string"},
+                "start": {},
+                "end": {},
+                "normalize": {"type": "boolean"},
+                "source": {"type": "string", "description": "Omit for the main mix. The reserved \"main\" alias is case-insensitive and selects the main mix even if a bus has that name. Any other name must match a bus."},
+                "dither": {"type": "boolean", "description": "Apply dither to integer output (default: true)."},
+                "fold_down": {"type": "string", "description": "Use stereo for a stereo fold-down or none to keep the source layout."},
+            }),
             &["path"],
+            Effect::Files,
         ),
-        tool("parity", "Feature-parity report against the incumbent's menu catalog.", json!({}), &[]),
-        tool("screenshot", "APP_ONLY. Screenshot the app window (PNG).", json!({"path": {"type": "string"}}), &[]),
-        tool("ui_inspect", "APP_ONLY. UI state: front window, panels, layout rectangles of tracks, dialogs.", json!({}), &[]),
-        tool("ui_set", "APP_ONLY. Set UI state fields, e.g. {\"window\": \"Mix\"}.", json!({"state": {"type": "object"}}), &["state"]),
+        tool("parity", "Parity Report", "Feature-parity report against the incumbent's menu catalog.", json!({}), &[], Effect::ReadOnly),
+        tool(AGENT_FOLDERS_TOOL, "Agent Folders", AGENT_FOLDERS_DESCRIPTION, json!({}), &[], Effect::ReadOnly),
+        tool("screenshot", "Screenshot", "APP_ONLY. Screenshot the app window (PNG).", json!({"path": {"type": "string"}}), &[], Effect::Files),
+        tool(
+            "ui_inspect",
+            "Inspect UI",
+            "APP_ONLY. UI state: front window, panels, layout rectangles of tracks, dialogs.",
+            json!({}),
+            &[],
+            Effect::ReadOnly,
+        ),
+        tool(
+            "ui_set",
+            "Set UI State",
+            "APP_ONLY. Set UI state fields, e.g. {\"window\": \"Mix\"}.",
+            json!({"state": {"type": "object"}}),
+            &["state"],
+            // `undo_levels` can drop undo history for good.
+            Effect::Replaces,
+        ),
         tool(
             "menu_invoke",
+            "Invoke Menu Item",
             "APP_ONLY. Invoke a menu item like a click (may open its dialog), e.g. \"Track > New...\".",
             json!({"path": {"type": "string"}}),
             &["path"],
+            Effect::Files,
         ),
         tool(
             "click",
+            "Click",
             "APP_ONLY. Click at window coordinates (points).",
             json!({"x": {"type": "number"}, "y": {"type": "number"}, "button": {"type": "string"}, "count": {"type": "integer"}}),
             &["x", "y"],
+            Effect::Files,
         ),
         tool(
             "drag",
+            "Drag",
             "APP_ONLY. Drag with the primary button.",
             json!({"x": {"type": "number"}, "y": {"type": "number"}, "to_x": {"type": "number"}, "to_y": {"type": "number"}}),
             &["x", "y", "to_x", "to_y"],
+            Effect::Files,
         ),
         tool(
             "key",
+            "Press Key",
             "APP_ONLY. Press a key with modifiers.",
             json!({"key": {"type": "string"}, "cmd": {"type": "boolean"}, "shift": {"type": "boolean"}, "alt": {"type": "boolean"}, "ctrl": {"type": "boolean"}}),
             &["key"],
+            Effect::Files,
         ),
     ]
 }
@@ -119,8 +202,43 @@ fn error_result(e: &str) -> Value {
     json!({"content": [{"type": "text", "text": e}], "isError": true})
 }
 
+/// The engine places each import at the same position, overwriting earlier clips on a shared destination.
+fn check_import_audio_args(args: &Value) -> Result<(), String> {
+    // A null argument is an omitted one, as in the engine.
+    let present = |key: &str| args.get(key).filter(|value| !value.is_null());
+    let path = present("path");
+    if path.is_some_and(|path| !path.is_string()) {
+        return Err("`path` must be a string".into());
+    }
+    let paths = match present("paths") {
+        Some(paths) => {
+            let paths = paths.as_array().ok_or("`paths` must be an array of strings")?;
+            if let Some(index) = paths.iter().position(|path| !path.is_string()) {
+                return Err(format!("entry {} in `paths` must be a string", index + 1));
+            }
+            paths.len()
+        }
+        None => 0,
+    };
+    // An empty list beside a `path` names no source.
+    if path.is_some() && paths > 0 {
+        return Err("supply either `path` or `paths`, not both".into());
+    }
+    let count = usize::from(path.is_some()) + paths;
+    if count == 0 {
+        return Err("`path` or `paths` required".into());
+    }
+    if count > 1 && (present("track").is_some() || args.get("new_tracks").and_then(Value::as_bool) == Some(false)) {
+        return Err("import one file at a time onto an existing track".into());
+    }
+    Ok(())
+}
+
 impl<B: Backend> SoundcraftTools<B> {
     fn exec(&mut self, cmd: &str, params: Value) -> Result<Value, String> {
+        if cmd == "file.import_audio" {
+            check_import_audio_args(&params).map_err(|err| format!("bad parameters for `{cmd}`: {err}"))?;
+        }
         self.backend.call("engine.execute", json!({"command": cmd, "params": params}))
     }
 
@@ -174,6 +292,7 @@ impl<B: Backend> SoundcraftTools<B> {
             "import_audio" => self.exec("file.import_audio", args.clone()),
             "bounce_mix" => self.exec("file.bounce_mix", args.clone()),
             "parity" => self.backend.call("engine.parity", json!({})),
+            AGENT_FOLDERS_TOOL => self.backend.call("agent.folders", json!({})),
             "screenshot" => {
                 let r = self.backend.call("ui.screenshot", args.clone());
                 if let Ok(v) = &r
@@ -270,6 +389,49 @@ mod tests {
     }
 
     #[test]
+    fn listed_tools_have_titles_and_only_lookers_are_read_only() {
+        let text = reply(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let v: Value = serde_json::from_str(text.trim()).unwrap();
+        let tools = v["result"]["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), tool_definitions().len());
+        let lookers = ["list_commands", "inspect_session", "parity", AGENT_FOLDERS_TOOL, "ui_inspect"];
+        let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke", "ui_set"];
+        let file_readers = ["new_session", "open_session", "import_audio"];
+        for t in tools {
+            let name = t["name"].as_str().unwrap();
+            assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name} has no title");
+            let read_only = t["annotations"]["readOnlyHint"].as_bool();
+            assert_eq!(read_only, Some(lookers.contains(&name)), "{name} readOnlyHint");
+            if writers.contains(&name) {
+                assert_eq!(t["annotations"]["destructiveHint"], true, "{name} destructiveHint");
+            }
+            if file_readers.contains(&name) {
+                assert_eq!(t["annotations"]["openWorldHint"], true, "{name} openWorldHint");
+            }
+        }
+    }
+
+    #[test]
+    fn tools_list_advertises_optional_bounce_mix_options() {
+        let text = reply(r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#);
+        let response: Value = serde_json::from_str(text.trim()).unwrap();
+        let tools = response["result"]["tools"].as_array().unwrap();
+        let bounce = tools.iter().find(|tool| tool["name"] == "bounce_mix").unwrap();
+        let schema = &bounce["inputSchema"];
+        let properties = &schema["properties"];
+
+        assert_eq!(schema["required"], json!(["path"]));
+        assert_eq!(properties["source"]["type"], "string");
+        let source_description = properties["source"]["description"].as_str().unwrap();
+        assert!(source_description.contains("Omit for the main mix"));
+        assert!(source_description.contains("reserved \"main\" alias"));
+        assert!(source_description.contains("case-insensitive"));
+        assert!(source_description.contains("even if a bus has that name"));
+        assert_eq!(properties["dither"]["type"], "boolean");
+        assert_eq!(properties["fold_down"]["type"], "string");
+    }
+
+    #[test]
     fn invalid_requests_get_an_invalid_request_error() {
         for input in ["[]", "42", "[1]", "\"x\""] {
             let text = reply(input);
@@ -289,5 +451,73 @@ mod tests {
         assert_eq!(reply(r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#), "");
         let v: Value = serde_json::from_str(reply(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#).trim()).unwrap();
         assert_eq!(v["id"], 1);
+    }
+
+    #[test]
+    fn stdio_initialize_negotiation_transcript() {
+        let mut lines: Vec<Value> = craft_mcp_server::SUPPORTED_VERSIONS
+            .iter()
+            .enumerate()
+            .map(|(i, version)| {
+                json!({
+                    "jsonrpc": "2.0",
+                    "id": i + 1,
+                    "method": "initialize",
+                    "params": {"protocolVersion": version, "capabilities": {}, "clientInfo": {"name": "parity-client", "version": "1.0"}},
+                })
+            })
+            .collect();
+        lines.push(json!({
+            "jsonrpc": "2.0",
+            "id": 99,
+            "method": "initialize",
+            "params": {"protocolVersion": "1999-01-01", "capabilities": {}, "clientInfo": {"name": "parity-client", "version": "1.0"}},
+        }));
+        lines.push(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}));
+        lines.push(json!({"jsonrpc": "2.0", "id": 100, "method": "ping", "params": {}}));
+        let input: String = lines.iter().map(|v| v.to_string() + "\n").collect();
+
+        let mut server = Server::new(Headless::new(Engine::default()));
+        let mut out = Vec::new();
+        server.serve(input.as_bytes(), &mut out).unwrap();
+
+        let replies: Vec<Value> = std::str::from_utf8(&out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(replies.len(), craft_mcp_server::SUPPORTED_VERSIONS.len() + 2);
+        for (i, version) in craft_mcp_server::SUPPORTED_VERSIONS.iter().enumerate() {
+            assert_eq!(replies[i]["id"], i + 1);
+            assert_eq!(replies[i]["result"]["protocolVersion"], *version);
+            assert_eq!(replies[i]["result"]["serverInfo"]["name"], "soundcraft");
+        }
+        let fallback = &replies[craft_mcp_server::SUPPORTED_VERSIONS.len()];
+        assert_eq!(fallback["id"], 99);
+        assert_eq!(fallback["result"]["protocolVersion"], PROTOCOL_VERSION);
+        let ping = &replies[craft_mcp_server::SUPPORTED_VERSIONS.len() + 1];
+        assert_eq!(ping["id"], 100);
+        assert_eq!(ping["result"], json!({}));
+    }
+
+    #[test]
+    fn stdio_cancel_and_batch_transcript() {
+        let input = concat!(
+            "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\"}}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n",
+            "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":1,\"reason\":\"client\"}}\n",
+            "[]\n",
+            "[{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{\"requestId\":9}}]\n",
+            "[{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"},{\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\"}]\n",
+            "{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\",\"params\":{}}\n"
+        );
+        let mut server = Server::new(Headless::new(Engine::default()));
+        let mut out = Vec::new();
+        server.serve(input.as_bytes(), &mut out).unwrap();
+
+        let replies: Vec<Value> = std::str::from_utf8(&out).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+        assert_eq!(replies.len(), 4, "{replies:?}");
+        assert_eq!(replies[0]["id"], 1);
+        assert_eq!(replies[0]["result"]["serverInfo"]["name"], "soundcraft");
+        assert_eq!(replies[1]["id"], Value::Null);
+        assert_eq!(replies[1]["error"]["code"], -32600);
+        assert_eq!(replies[2], json!([{"jsonrpc": "2.0", "id": 2, "result": {}}]));
+        assert_eq!(replies[3], json!({"jsonrpc": "2.0", "id": 3, "result": {}}));
     }
 }

@@ -9,7 +9,7 @@ use super::more_util::toggle_flag;
 use crate::edit as ops;
 use crate::{Clipboard, Engine, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{ClipId, EditMode, Fade, FadeShape, Session, TrackId};
+use soundcraft_model::{Clip, ClipId, EditMode, Fade, FadeShape, Session, TrackId};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -89,14 +89,30 @@ pub fn specs() -> Vec<CommandSpec> {
             e.session_mut().edit.selected_tracks.pop();
             Ok(json!({}))
         }),
-        cmd!("edit.duplicate", "Duplicate", ["Edit"], Some("Cmd+D"), "{tracks?, start?, end?}", has_range, duplicate),
-        cmd!("edit.repeat", "Repeat...", ["Edit"], Some("Alt+R"), "{count: n}", has_range, repeat),
+        cmd!("edit.duplicate", "Duplicate", ["Edit"], Some("Cmd+D"), "{tracks?, start?, end?, timebase?: samples|ticks}", has_range, duplicate),
+        cmd!(
+            "edit.repeat",
+            "Repeat...",
+            ["Edit"],
+            Some("Alt+R"),
+            "{count: integer 1..999, tracks?, start?, end?, timebase?: samples|ticks}",
+            has_range,
+            repeat
+        ),
         cmd!("edit.shift", "Shift...", ["Edit"], Some("Alt+H"), "{by: samples|{seconds}, later?: bool}", has_range, shift),
         cmd!("edit.insert_silence", "Insert Silence", ["Edit"], Some("Cmd+Shift+E"), "{tracks?, start?, end?}", has_range, insert_silence),
         cmd!("edit.separate", "At Selection", ["Edit", "Separate"], Some("Cmd+E"), "{tracks?, at?|start/end}", has_selection, separate),
         cmd!("edit.separate_on_grid", "On Grid", ["Edit", "Separate"], None, "{tracks?, start?, end?}", has_range, separate_on_grid),
         cmd!("edit.separate_at_transients", "At Transients", ["Edit", "Separate"], None, "{sensitivity?: 0..1}", has_range, separate_at_transients),
-        cmd!("edit.heal", "Heal Separation", ["Edit"], Some("Cmd+H"), "{tracks?, start?, end?}", has_selection, heal),
+        cmd!(
+            "edit.heal",
+            "Heal Separation",
+            ["Edit"],
+            Some("Cmd+H"),
+            "{tracks?, start?, end?} — returns healed count and skipped pair reasons",
+            has_selection,
+            heal
+        ),
         cmd!("edit.trim_to_selection", "To Selection", ["Edit", "Trim"], Some("Cmd+T"), "{tracks?, start?, end?}", has_range, trim_to_selection),
         cmd!("edit.trim_start_to_insertion", "Start to Insertion", ["Edit", "Trim"], Some("Alt+Shift+7"), "{tracks?, at?}", has_selection, |e, p| {
             trim_edge(e, p, true)
@@ -165,7 +181,7 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             shuffle_lock
         ),
-        cmd!(noundo "edit.tool", "Edit Tool", [], Some("F5-F10, F6+F7, F7+F8, Cmd+6-7"), "{tool: zoom|trim|selector|grabber|scrubber|pencil|smart}", always, |e, p| {
+        cmd!(noundo "edit.tool", "Edit Tool", [], Some("F5-F9, F6+F7, F7+F8, Cmd+6-7"), "{tool: zoom|trim|selector|grabber|scrubber|pencil|smart}", always, |e, p| {
             let t = str_param(p, "tool").and_then(soundcraft_model::Tool::from_id).ok_or_else(|| bad("edit.tool", "unknown tool"))?;
             e.session_mut().edit.tool = t;
             Ok(json!({"tool": t}))
@@ -259,7 +275,9 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     let follow = e.session().edit.automation_follows_edit;
     for t in &tracks {
         // Cut carries only what it removes; a locked clip stays where it is (see `ops::take_range`).
-        cb.tracks.push(if cut { ops::take_range(e.session(), *t, range) } else { ops::copy_range(e.session(), *t, range) });
+        let s = e.session();
+        let clips = if cut { ops::take_range(s, *t, range) } else { ops::copy_range(s, *t, range) };
+        cb.push_clips(s, range.start, clips);
         let lanes = e
             .session()
             .track(*t)
@@ -301,6 +319,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         for t in &tracks {
             cut_track(s, *t, range, sh, follow);
         }
+        retain_existing_clip_selection(s);
         s.edit.selection = soundcraft_time::Range::point(range.start);
         cb.cut_from = Some(range.start);
     }
@@ -367,6 +386,10 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    // A Shuffle replacement can remove clips even when the clipboard held only silence.
+    if pasted != 0 || (replace.is_some() && !cb.tracks.is_empty()) {
+        retain_existing_clip_selection(s);
+    }
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
     e.clipboard = cb;
     Ok(json!({"pasted": pasted}))
@@ -381,13 +404,27 @@ fn clear(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut n = 0;
     if range.is_empty() && !ids.is_empty() {
         n = ops::remove_clips(s, &ids, sh);
-        s.edit.selected_clips.clear();
     } else {
         for t in &tracks {
             n += ops::clear_range(s, *t, range, sh).len();
         }
     }
+    retain_existing_clip_selection(s);
     Ok(json!({"removed": n}))
+}
+
+fn retain_existing_clip_selection(s: &mut Session) {
+    let mut missing: std::collections::HashSet<_> = s.edit.selected_clips.iter().copied().collect();
+    if missing.is_empty() {
+        return;
+    }
+    // Like find_clip, inspect only the active playlist of each track.
+    for clip in s.tracks.iter().flat_map(|track| track.clips()) {
+        if missing.remove(&clip.id) && missing.is_empty() {
+            return;
+        }
+    }
+    s.edit.selected_clips.retain(|id| !missing.contains(id));
 }
 
 fn reset_clip_gain(e: &mut Engine, p: &Value, _id: &str) -> Result<Value> {
@@ -559,7 +596,8 @@ fn scale_selection(e: &mut Engine, f: f64) -> Result<Value> {
 /// Adds the nearest track above (`dir` < 0) or below the selected ones that the Edit window shows.
 fn extend_tracks(e: &mut Engine, dir: i64) -> Result<Value> {
     let s = e.session();
-    let shown = |t: &&soundcraft_model::Track| !t.hidden && t.folder.and_then(|f| s.track(f)).is_none_or(|f| f.folder_open);
+    // Every folder above must be open, not only the nearest: a track in an open folder inside a closed one is hidden.
+    let shown = |t: &&soundcraft_model::Track| s.track_shown(t);
     let idxs: Vec<usize> = s.edit.selected_tracks.iter().filter_map(|t| s.track_index(*t)).collect();
     let next = match (idxs.iter().min(), idxs.iter().max()) {
         (Some(&top), _) if dir < 0 => s.tracks.iter().take(top).rev().find(shown),
@@ -580,48 +618,11 @@ fn extend_tracks(e: &mut Engine, dir: i64) -> Result<Value> {
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
-    let tracks = tracks_required(e, "edit.duplicate", p)?;
-    let range = range_param(e, "edit.duplicate", p)?;
-    if range.is_empty() {
-        return Err(bad("edit.duplicate", "selection is empty"));
-    }
-    let sh = shuffle(e.session());
-    let follow = e.session().edit.automation_follows_edit;
-    let s = e.session_mut();
-    let mut n = 0;
-    for t in &tracks {
-        let clips = ops::copy_range(s, *t, range);
-        n += ops::paste(s, *t, range.end, &clips, range.len(), sh).map_err(|why| bad("edit.duplicate", why))?.len();
-        if follow && let Some(tr) = s.track_mut(*t) {
-            for l in &mut tr.automation {
-                let pts: Vec<_> = l.points.iter().filter(|p| range.contains(p.at)).copied().collect();
-                for pt in pts {
-                    l.set_point(pt.at + range.len(), pt.value);
-                }
-            }
-        }
-    }
-    s.edit.selection = range.shifted(range.len());
-    Ok(json!({"clips": n}))
+    crate::selection_repeat::run(e, p, crate::selection_repeat::Kind::Duplicate)
 }
 
 fn repeat(e: &mut Engine, p: &Value) -> Result<Value> {
-    let count = i64_or(p, "count", 1).clamp(1, 999);
-    let tracks = tracks_required(e, "edit.repeat", p)?;
-    let range = range_param(e, "edit.repeat", p)?;
-    if range.is_empty() {
-        return Err(bad("edit.repeat", "selection is empty"));
-    }
-    let sh = shuffle(e.session());
-    let s = e.session_mut();
-    for t in &tracks {
-        let clips = ops::copy_range(s, *t, range);
-        for k in 1..=count {
-            let at = range.start.saturating_add(range.len().saturating_mul(k));
-            ops::paste(s, *t, at, &clips, range.len(), sh).map_err(|why| bad("edit.repeat", why))?;
-        }
-    }
-    Ok(json!({"repeats": count}))
+    crate::selection_repeat::run(e, p, crate::selection_repeat::Kind::Repeat)
 }
 
 fn shift(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -695,10 +696,11 @@ fn separate_at_transients(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.separate_at_transients", p)?;
     let r = range_param(e, "edit.separate_at_transients", p)?;
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
+    // Every track is analysed before any is cut, so a refused read leaves the session as it was.
+    let hits = tracks.iter().map(|t| crate::io::transients_in(e.session(), *t, r, sens)).collect::<Result<Vec<_>>>()?;
     let s = e.session_mut();
     let mut n = 0;
-    for t in &tracks {
-        let hits = crate::io::transients_in(s, *t, r, sens);
+    for (t, hits) in tracks.iter().zip(hits) {
         for at in hits {
             n += ops::separate_at(s, *t, at);
         }
@@ -710,11 +712,14 @@ fn heal(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.heal", p)?;
     let mut r = range_param(e, "edit.heal", p)?;
     if r.is_empty() {
-        r = soundcraft_time::Range::new(r.start - 1, r.start + 1);
+        r = soundcraft_time::Range::new(r.start.saturating_sub(1), r.start.saturating_add(1));
     }
-    let s = e.session_mut();
-    let n: usize = tracks.iter().map(|t| ops::heal(s, *t, r)).sum();
-    Ok(json!({"healed": n}))
+    let plan = ops::plan_heal(e.session(), &tracks, r);
+    let result = json!(plan.report);
+    if plan.report.healed > 0 {
+        plan.apply(e.session_mut());
+    }
+    Ok(result)
 }
 
 fn trim_to_selection(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -741,10 +746,9 @@ fn trim_to_file(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some((frames, lo, hi)) = trim_limits(s, id)
             && let Some(c) = s.find_clip_mut(id)
         {
-            let off = c.source_offset();
-            let new_start = c.start - off;
-            c.trim_start_to(new_start.max(lo));
-            c.trim_end_to((new_start + frames).min(hi));
+            let (file_start, file_end) = file_span(c, frames);
+            c.trim_start_to(file_start.max(lo));
+            c.trim_end_to(file_end.min(hi));
             n += 1;
         }
     }
@@ -760,13 +764,22 @@ fn trim_to_fill(e: &mut Engine, p: &Value) -> Result<Value> {
         if let Some((frames, lo, hi)) = trim_limits(s, id)
             && let Some(c) = s.find_clip_mut(id)
         {
-            let file_start = c.start - c.source_offset();
+            let (file_start, file_end) = file_span(c, frames);
             c.trim_start_to(r.start.max(file_start).max(lo));
-            c.trim_end_to(r.end.min(file_start + frames).min(hi));
+            c.trim_end_to(r.end.min(file_end).min(hi));
             n += 1;
         }
     }
     Ok(json!({"trimmed": n}))
+}
+
+/// Where a clip's whole source file lies on the timeline. The mixer plays `offset + rel / stretch`,
+/// so the file starts `offset * stretch` before the clip and spans `frames * stretch` samples.
+fn file_span(c: &Clip, frames: Samples) -> (Samples, Samples) {
+    let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+    let scale = |n: Samples| if (stretch - 1.0).abs() >= 1e-9 { (n as f64 * stretch).round() as Samples } else { n };
+    let start = c.start.saturating_sub(scale(c.source_offset()));
+    (start, start.saturating_add(scale(frames)))
 }
 
 /// How far a trim may extend an audio clip: its source length in frames, and the earliest
@@ -1013,7 +1026,18 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("edit.trim_clip", "pass `start` and/or `end`"));
     }
     let sh = shuffle(e.session());
-    let c = ops::trim_clip(e.session_mut(), id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
+    let s = e.session_mut();
+    let previous = s.edit.selection;
+    // A matching range on another track, or across tracks, is still an independent time selection.
+    let follows = s.edit.selected_clips.as_slice() == [id]
+        && s.find_clip(id).is_some_and(|(track, clip)| s.edit.selected_tracks.as_slice() == [track] && clip.range() == previous);
+    let c = ops::trim_clip(s, id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
+    if follows {
+        s.edit.selection = c.range();
+        if s.edit.link_timeline_edit && s.edit.timeline_selection == previous {
+            s.edit.timeline_selection = c.range();
+        }
+    }
     Ok(json!({"start": c.start, "end": c.end()}))
 }
 
@@ -1040,6 +1064,7 @@ fn consolidate(e: &mut Engine, p: &Value) -> Result<Value> {
 mod tests {
     use super::*;
     use soundcraft_model::{ChannelFormat, Clip, ClipContent, TrackId, TrackKind};
+    use soundcraft_time::Range;
 
     #[test]
     fn targeted_fade_curvature_saves_reopens_and_undoes_without_changing_lengths() {
@@ -1209,9 +1234,9 @@ mod tests {
         let (mut e, t, at) = keys();
         let s = e.session_mut();
         let cc = soundcraft_midi::CtrlEvent { tick: 0, channel: 0, kind: soundcraft_midi::CtrlKind::Cc(1), value: 64 };
-        let a = soundcraft_midi::Sequence { notes: vec![note(0, 1, 60), note(3, 2, 62), note(5, 1, 63)], ctrls: vec![] };
-        let b = soundcraft_midi::Sequence { notes: vec![note(0, 1, 64)], ctrls: vec![] };
-        let c = soundcraft_midi::Sequence { notes: vec![note(1, 1, 65)], ctrls: vec![cc] };
+        let a = soundcraft_midi::Sequence { notes: vec![note(0, 1, 60), note(3, 2, 62), note(5, 1, 63)], ..Default::default() };
+        let b = soundcraft_midi::Sequence { notes: vec![note(0, 1, 64)], ..Default::default() };
+        let c = soundcraft_midi::Sequence { notes: vec![note(1, 1, 65)], ctrls: vec![cc], ..Default::default() };
         for (start, end, seq, muted) in [(0, 4, a, false), (6, 8, b, true), (8, 12, c, false)] {
             let id = s.new_clip_id();
             let mut clip = Clip::midi(id, "Keys", at(start), at(end) - at(start), seq);
@@ -1248,10 +1273,103 @@ mod tests {
     }
 
     #[test]
+    fn trim_clip_preserves_independent_edit_ranges_and_selected_clips() {
+        for (selected, span) in
+            [(vec![0], Range::new(20_000, 25_000)), (vec![0, 1], Range::new(20_000, 45_000)), (vec![1], Range::new(40_000, 45_000))]
+        {
+            let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 0), (40_000, 5_000, 0)]);
+            let selected: Vec<_> = selected.into_iter().map(|i| ids[i]).collect();
+            e.execute("edit.select", &json!({"clips": selected})).unwrap();
+            // A time selection can coexist with selected clip IDs.
+            e.session_mut().edit.selection = span;
+            e.session_mut().edit.timeline_selection = span;
+            e.execute("edit.trim_clip", &json!({"clip": ids[0], "end": 27_000})).unwrap();
+            let edit = &e.session().edit;
+            assert_eq!(edit.selection, span);
+            assert_eq!(edit.timeline_selection, span);
+            assert_eq!(edit.selected_clips, selected);
+            assert_eq!(edit.selected_tracks, [t]);
+            assert_eq!(bounds(&e, t), [(20_000, 27_000, 0), (40_000, 45_000, 0)]);
+        }
+    }
+
+    #[test]
+    fn trim_clip_only_moves_the_matching_range_on_its_own_track() {
+        use soundcraft_model::{ChannelFormat, TrackKind};
+
+        let (engine, track, ids) = trim_session(&[(20_000, 10_000, 0)]);
+        let mut session = engine.session().clone();
+        let other = session.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let original = Range::new(20_000, 30_000);
+        let trimmed = Range::new(20_000, 27_000);
+
+        for (tracks, expected) in [(vec![track], trimmed), (vec![other], original), (vec![track, other], original)] {
+            let mut e = Engine::new(session.clone());
+            e.execute("options.link_timeline_edit", &json!({"value": true})).unwrap();
+            e.execute("edit.select", &json!({"clips": ids})).unwrap();
+            e.execute("edit.select", &json!({"tracks": tracks})).unwrap();
+
+            let check = |e: &Engine, range, clip_end| {
+                let edit = &e.session().edit;
+                assert_eq!(edit.selection, range);
+                assert_eq!(edit.timeline_selection, range);
+                assert_eq!(edit.selected_tracks, tracks);
+                assert_eq!(edit.selected_clips, ids);
+                assert_eq!(bounds(e, track), [(20_000, clip_end, 0)]);
+            };
+            check(&e, original, 30_000);
+            e.execute("edit.trim_clip", &json!({"clip": ids[0], "end": 27_000})).unwrap();
+            check(&e, expected, 27_000);
+            assert_eq!(e.execute("edit.undo", &json!({})).unwrap(), json!({"undone": true}));
+            check(&e, original, 30_000);
+        }
+    }
+
+    #[test]
+    fn trim_clip_leaves_the_unlinked_timeline_range_alone() {
+        let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 0)]);
+        e.execute("edit.select", &json!({"tracks": [t], "start": 0, "end": 10_000})).unwrap();
+        e.execute("options.link_timeline_edit", &json!({"value": false})).unwrap();
+        e.execute("edit.select", &json!({"clips": ids})).unwrap();
+        let timeline = e.session().edit.timeline_selection;
+        e.execute("edit.trim_clip", &json!({"clip": ids[0], "start": 22_000})).unwrap();
+        let s = e.session();
+        assert_eq!(s.edit.selection, s.find_clip(ids[0]).unwrap().1.range());
+        assert_eq!(s.edit.timeline_selection, timeline);
+    }
+
+    #[test]
     fn trim_to_file_boundaries_stops_at_the_neighbours() {
         let (mut e, t, ids) = trim_session(&[(0, 10_000, 0), (20_000, 10_000, 20_000), (40_000, 5_000, 0)]);
         e.execute("edit.trim_to_file_boundaries", &json!({"clips": [ids[1].0]})).unwrap();
         assert_eq!(bounds(&e, t), vec![(0, 10_000, 0), (10_000, 40_000, 10_000), (40_000, 45_000, 0)]);
+    }
+
+    /// A lone stretched clip (start 20,000, length 10,000, source offset 5,000) over the 60,000-frame source.
+    fn stretched_trim_session(stretch: f64) -> (Engine, TrackId, Vec<ClipId>) {
+        let (mut e, t, ids) = trim_session(&[(20_000, 10_000, 5_000)]);
+        if let Some(c) = e.session_mut().find_clip_mut(ids[0]) {
+            c.stretch = stretch;
+        }
+        (e, t, ids)
+    }
+
+    #[test]
+    fn trim_to_file_boundaries_covers_the_whole_stretched_file() {
+        let (mut e, t, ids) = stretched_trim_session(2.0);
+        e.execute("edit.trim_to_file_boundaries", &json!({"clips": [ids[0].0]})).unwrap();
+        let (start, end, offset) = bounds(&e, t)[0];
+        assert_eq!(offset, 0, "the clip starts at the file start");
+        assert!(((end - start) as f64 / 2.0 - 60_000.0).abs() <= 1.0, "it plays every file frame: {start}..{end}");
+    }
+
+    #[test]
+    fn trim_to_fill_selection_stops_at_the_stretched_file() {
+        let (mut e, t, ids) = stretched_trim_session(2.0);
+        e.execute("edit.trim_to_fill_selection", &json!({"clips": [ids[0].0], "start": 0, "end": 500_000})).unwrap();
+        let (start, end, offset) = bounds(&e, t)[0];
+        assert_eq!(offset, 0);
+        assert!(((end - start) as f64 / 2.0 - 60_000.0).abs() <= 1.0, "a wider selection stops at the file: {start}..{end}");
     }
 
     #[test]
@@ -1295,5 +1413,25 @@ mod tests {
         e.execute("edit.restore_last_selection", &json!({})).unwrap();
         assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(7_000, 9_000));
         assert_eq!(json!(tracks(&e)), json!([ids[1]]));
+    }
+
+    /// Extend Edit skips a track whose nearest folder is open when a folder above that one is closed: the Edit and
+    /// Mix windows hide it, so the selection must not grow into it.
+    #[test]
+    fn extending_the_selection_skips_tracks_inside_a_closed_outer_folder() {
+        let mut e = Engine::default();
+        for name in ["T", "After"] {
+            e.execute("track.new", &json!({"name": name})).unwrap();
+        }
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["T"], "name": "G"})).unwrap();
+        e.execute("track.move_to_new_folder", &json!({"tracks": ["G"], "name": "F"})).unwrap();
+        e.execute("track.folder_toggle", &json!({"track": "F", "open": false})).unwrap();
+        let id = |e: &Engine, name: &str| e.session().track_by_name(name).unwrap().id;
+        let f = id(&e, "F");
+        e.session_mut().edit.selected_tracks = vec![f];
+        e.execute("edit.extend_selection_down", &json!({})).unwrap();
+        let selected = e.session().edit.selected_tracks.clone();
+        assert!(!selected.contains(&id(&e, "T")) && !selected.contains(&id(&e, "G")), "hidden tracks joined: {selected:?}");
+        assert!(selected.contains(&id(&e, "After")), "the next shown track joins: {selected:?}");
     }
 }

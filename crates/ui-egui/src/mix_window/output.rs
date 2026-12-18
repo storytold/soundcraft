@@ -16,7 +16,7 @@ pub(crate) fn output_window(app: &mut SoundApp, ctx: &egui::Context) {
     // last frame, because egui closes them before this runs.
     let busy_id = egui::Id::unique("output_window_escape");
     let busy = ctx.data(|d| d.get_temp(busy_id)).unwrap_or(false) || app.dialogs.open.is_some() || app.ui.show_search;
-    if !busy && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+    if !busy && crate::framework::escape_pressed(ctx) {
         app.ui.output_window = None;
     }
     output_window_contents(app, ctx);
@@ -51,11 +51,15 @@ fn output_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         ui.add_space(((ui.available_width() - 48.0) / 2.0).max(0.0));
-                        if text_toggle(ui, vec2(22.0, 18.0), "S", track.mixer.solo, t.solo, &format!("{name} output solo")).clicked() {
-                            let _ = app.run("mix.solo", json!({"track": id.0}));
+                        let solo = text_toggle(ui, vec2(22.0, 18.0), "S", track.mixer.solo, t.solo, &format!("{name} output solo"));
+                        if track.mixer.solo_safe {
+                            crate::solo_mute::mark_solo_safe(ui, &solo, track.mixer.solo);
+                        }
+                        if solo.clicked() {
+                            crate::solo_mute::solo_click(app, id, ui.input(|i| i.modifiers));
                         }
                         if text_toggle(ui, vec2(22.0, 18.0), "M", track.mixer.mute, t.mute, &format!("{name} output mute")).clicked() {
-                            let _ = app.run("mix.mute", json!({"track": id.0}));
+                            crate::solo_mute::mute_click(app, id, ui.input(|i| i.modifiers));
                         }
                     });
                 }
@@ -147,7 +151,7 @@ mod tests {
         app.run("view.edit_io", json!({})).unwrap();
         app.run("track.height", json!({"tracks": ["Kick"], "height": "medium"})).unwrap();
         let kick = app.engine.session().track_by_name("Kick").unwrap().id;
-        let mut h = Harness::builder().with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
             |ui, app: &mut SoundApp| {
                 app.logic(ui.ctx());
                 app.ui(ui);
