@@ -240,3 +240,34 @@ fn a_search_typed_in_the_dot_list_does_not_carry_into_the_slot_menu() {
     assert!(h.query_by_label("Bypass").is_some(), "the slot's menu opens with an empty search");
     assert!(h.query_by_label("no insert").is_some());
 }
+
+/// #2680: the CLAP and VST3 submenus of an insert menu open on hover, like the categories next
+/// to them. Without a scan, each shows the in-process scan note and its Scan row; once another
+/// test in this binary has filled the shared registry (the CLAP fixture), it shows vendor rows.
+#[test]
+fn the_hosted_format_submenus_open_on_hover() {
+    let effect_vendors = |list: Option<Vec<(String, bool)>>| -> Vec<String> {
+        list.unwrap_or_default()
+            .into_iter()
+            .filter(|(_, instrument)| !instrument)
+            .map(|(vendor, _)| if vendor.is_empty() { "Unknown vendor".to_string() } else { vendor })
+            .collect()
+    };
+    let mut h = harness(vox(), MainWindow::Mix);
+    h.get_by_label("Insert A for Vox").click();
+    h.run_steps(3);
+    for (format, empty) in [("CLAP", "No CLAP plugins found"), ("VST3", "No VST3 plugins found")] {
+        h.get_by_label(format).hover();
+        h.run_steps(3);
+        let vendors = match format {
+            "CLAP" => effect_vendors(soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| (d.vendor, d.is_instrument)).collect())),
+            _ => effect_vendors(soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| (d.vendor, d.is_instrument)).collect())),
+        };
+        let scan = format!("Scan {format}");
+        let shown = h.query_by_label(&scan).is_some()
+            || h.query_by_label(empty).is_some()
+            || h.query_by_label_contains("Scanning").is_some()
+            || vendors.iter().any(|v| h.query_by_label(v).is_some());
+        assert!(shown, "hovering {format} opens its submenu");
+    }
+}
