@@ -325,3 +325,18 @@ fn a_preset_file_with_no_settings_is_not_reported_as_loaded() {
     assert!(note.contains("couldn't be loaded"), "the insert says the preset didn't load: {note}");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Only the items in view are laid out, in the list and in the grid; the rest is scrolled to.
+#[test]
+fn only_the_items_in_view_are_laid_out() {
+    let total = soundcraft_dsp::plugins().iter().filter(|p| !p.is_instrument).count();
+    let mut h = harness(app(true));
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    let listed = h.query_all_by_role(Role::ListBoxOption).count();
+    assert!(listed > 0 && listed < total, "{listed} of {total} laid out in the list");
+    h.get_by_role_and_label(Role::RadioButton, "Grid view").click();
+    h.run_steps(3);
+    let tiles = h.query_all_by_role(Role::ListBoxOption).count();
+    assert!(tiles > 0 && tiles < total, "{tiles} of {total} laid out in the grid");
+}

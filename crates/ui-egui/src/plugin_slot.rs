@@ -416,36 +416,44 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
     let s = &app.plugin_slot;
     let want = want.map(|w| item_id(&plugins[order[w].0].id, order[w].1.as_deref()));
     let mut cx = Cx { t, s, want, asks };
-    egui::ScrollArea::vertical().id_salt("soundcraft-plugin-slot-list").auto_shrink([false, false]).show(ui, |ui| {
+    // The items the keyboard has or asks for are always laid out, wherever they are scrolled to.
+    let focused = focused.map(|at| item_id(&plugins[order[at].0].id, order[at].1.as_deref()));
+    let kept = |id: egui::Id| want == Some(id) || focused == Some(id);
+    egui::ScrollArea::vertical().id_salt("soundcraft-plugin-slot-list").auto_shrink([false, false]).show_viewport(ui, |ui, view| {
         ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+        let mut cull = Cull { top: view.min.y - CULL_MARGIN, bottom: view.max.y + CULL_MARGIN, y: 0.0, skipped: 0.0 };
         for g in &groups {
             let open = !s.folded.contains(&g.title);
-            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
-            let count = crate::localized_format!("· {n}", n = g.items.len());
-            let p = ui.painter();
-            // The fold arrow, drawn: pointing down when the group is open, right when folded.
-            let c = pos2(r.min.x + 5.0, r.max.y - 9.0);
-            let arrow = if open {
-                vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 3.0)]
-            } else {
-                vec![c + vec2(-2.5, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.5, 4.0)]
-            };
-            p.add(egui::Shape::convex_polygon(arrow, t.text_dim, egui::Stroke::NONE));
-            let title = p.text(pos2(r.min.x + 14.0, r.max.y - 9.0), egui::Align2::LEFT_CENTER, g.title.to_uppercase(), bold(11.0), t.text_dim);
-            p.text(pos2(title.max.x + 6.0, r.max.y - 9.0), egui::Align2::LEFT_CENTER, count, regular(11.0), t.text_dim);
-            if resp.has_focus() {
-                p.rect_stroke(r, 2.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
-            }
-            let spoken = crate::localized_format!("{group}, {n} plugins", group = g.title, n = g.items.len());
-            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
-            let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_expanded(open));
-            if resp.clicked() {
-                cx.asks.push(Ask::Fold(g.title.clone()));
+            let head = group_id(&g.title);
+            if cull.draw(ui, GROUP_HEIGHT, ui.ctx().memory(|m| m.has_focus(head))) {
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), GROUP_HEIGHT), Sense::hover());
+                let resp = ui.interact(r, head, Sense::click());
+                let count = crate::localized_format!("· {n}", n = g.items.len());
+                let p = ui.painter();
+                // The fold arrow, drawn: pointing down when the group is open, right when folded.
+                let c = pos2(r.min.x + 5.0, r.max.y - 9.0);
+                let arrow = if open {
+                    vec![c + vec2(-4.0, -2.5), c + vec2(4.0, -2.5), c + vec2(0.0, 3.0)]
+                } else {
+                    vec![c + vec2(-2.5, -4.0), c + vec2(3.0, 0.0), c + vec2(-2.5, 4.0)]
+                };
+                p.add(egui::Shape::convex_polygon(arrow, t.text_dim, egui::Stroke::NONE));
+                let title = p.text(pos2(r.min.x + 14.0, r.max.y - 9.0), egui::Align2::LEFT_CENTER, g.title.to_uppercase(), bold(11.0), t.text_dim);
+                p.text(pos2(title.max.x + 6.0, r.max.y - 9.0), egui::Align2::LEFT_CENTER, count, regular(11.0), t.text_dim);
+                if resp.has_focus() {
+                    p.rect_stroke(r, 2.0, egui::Stroke::new(1.5, t.accent), egui::StrokeKind::Inside);
+                }
+                let spoken = crate::localized_format!("{group}, {n} plugins", group = g.title, n = g.items.len());
+                resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &spoken));
+                let _ = ui.ctx().accesskit_node_builder(resp.id, |node| node.set_expanded(open));
+                if resp.clicked() {
+                    cx.asks.push(Ask::Fold(g.title.clone()));
+                }
             }
             if !open {
                 continue;
             }
-            ui.add_space(4.0);
+            cull.gap(4.0);
             match s.view {
                 View::List => {
                     for (i, matched) in &g.items {
@@ -455,34 +463,95 @@ fn contents(app: &mut SoundApp, ui: &mut Ui, t: &Tokens, asks: &mut Vec<Ask>) {
                         } else {
                             p.vendor.clone()
                         };
-                        row(ui, &mut cx, p, *i, None, &sub);
+                        if cull.draw(ui, ROW_HEIGHT, kept(item_id(&p.id, None))) {
+                            row(ui, &mut cx, p, *i, None, &sub);
+                        }
                         for name in matched {
-                            row(ui, &mut cx, p, *i, Some(name), "");
+                            if cull.draw(ui, PRESET_HEIGHT, kept(item_id(&p.id, Some(name)))) {
+                                row(ui, &mut cx, p, *i, Some(name), "");
+                            }
                         }
                     }
                 }
                 View::Grid => {
                     for pair in g.items.chunks(2) {
-                        ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
-                            let w = (ui.available_width() - 8.0) / 2.0;
-                            for (i, _) in pair {
-                                tile(ui, &mut cx, &plugins[*i], *i, w);
-                            }
-                        });
+                        if cull.draw(ui, TILE_HEIGHT, pair.iter().any(|(i, _)| kept(item_id(&plugins[*i].id, None)))) {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = vec2(8.0, 0.0);
+                                let w = (ui.available_width() - 8.0) / 2.0;
+                                for (i, _) in pair {
+                                    tile(ui, &mut cx, &plugins[*i], *i, w);
+                                }
+                            });
+                        }
                         // The presets the search matched stay lines under their tiles, so they can still be picked.
                         // Named after their plugin, which isn't beside them as in the list.
                         for (i, matched) in pair {
                             for name in matched {
-                                row(ui, &mut cx, &plugins[*i], *i, Some(name), &plugins[*i].name);
+                                if cull.draw(ui, PRESET_HEIGHT, kept(item_id(&plugins[*i].id, Some(name)))) {
+                                    row(ui, &mut cx, &plugins[*i], *i, Some(name), &plugins[*i].name);
+                                }
                             }
                         }
-                        ui.add_space(8.0);
+                        cull.gap(8.0);
                     }
                 }
             }
         }
+        cull.finish(ui);
     });
+}
+
+/// How far past the visible part items are still laid out, so the keyboard's next item (a neighbouring tile, or a line
+/// under it) is there to take the focus.
+const CULL_MARGIN: f32 = 120.0;
+const GROUP_HEIGHT: f32 = 28.0;
+const ROW_HEIGHT: f32 = 32.0;
+const PRESET_HEIGHT: f32 = 26.0;
+const TILE_HEIGHT: f32 = 112.0;
+
+/// A group heading's id.
+fn group_id(title: &str) -> egui::Id {
+    egui::Id::unique(("soundcraft-plugin-slot-group", title))
+}
+
+/// Lays out only the items in view. Everything is fixed in height and touches the next, so an item left out is a gap of
+/// its height, and the scroll area measures the whole list without drawing it.
+struct Cull {
+    top: f32,
+    bottom: f32,
+    /// Where the next item starts, in the list's own coordinates.
+    y: f32,
+    /// Height of what was left out since the last item drawn.
+    skipped: f32,
+}
+
+impl Cull {
+    /// Whether to draw an item of height `h` (always when `keep`); the caller draws it only when this says so.
+    fn draw(&mut self, ui: &mut Ui, h: f32, keep: bool) -> bool {
+        let on = keep || (self.y + h >= self.top && self.y <= self.bottom);
+        self.y += h;
+        if on {
+            self.finish(ui);
+        } else {
+            self.skipped += h;
+        }
+        on
+    }
+
+    /// Empty space of height `h` between items.
+    fn gap(&mut self, h: f32) {
+        self.y += h;
+        self.skipped += h;
+    }
+
+    /// Spends the space left out so far.
+    fn finish(&mut self, ui: &mut Ui) {
+        if self.skipped > 0.0 {
+            ui.add_space(self.skipped);
+            self.skipped = 0.0;
+        }
+    }
 }
 
 /// Clicks and keys shared by a list row and a grid tile.
@@ -519,10 +588,12 @@ struct Cx<'a> {
 fn row(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, preset: Option<&str>, sub: &str) {
     let (t, s, want) = (cx.t, cx.s, cx.want);
     let id = item_id(&p.id, preset);
-    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if preset.is_some() { 26.0 } else { 32.0 }), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), if preset.is_some() { PRESET_HEIGHT } else { ROW_HEIGHT }), Sense::hover());
     let resp = ui.interact(r, id, Sense::click());
     if want == Some(id) {
         resp.request_focus();
+    }
+    if want == Some(id) || resp.gained_focus() {
         resp.scroll_to_me(None);
     }
     let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.as_deref() == preset;
@@ -570,10 +641,12 @@ fn preset_line(plugin: Option<&str>, preset: &str) -> String {
 fn tile(ui: &mut Ui, cx: &mut Cx<'_>, p: &Plugin, i: usize, width: f32) {
     let (t, s, want) = (cx.t, cx.s, cx.want);
     let id = item_id(&p.id, None);
-    let (r, _) = ui.allocate_exact_size(vec2(width, 112.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(vec2(width, TILE_HEIGHT), Sense::hover());
     let resp = ui.interact(r, id, Sense::click());
     if want == Some(id) {
         resp.request_focus();
+    }
+    if want == Some(id) || resp.gained_focus() {
         resp.scroll_to_me(None);
     }
     let on = s.selected.as_ref() == Some(&p.id) && s.selected_preset.is_none();

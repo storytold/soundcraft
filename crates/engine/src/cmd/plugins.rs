@@ -62,7 +62,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Plugin Folder",
             [],
             None,
-            "{format: clap|vst3, path} — a folder to scan on top of the standard ones; scanned now if the format has scanned before; kept per user → {format, folders: [path], saved}",
+            "{format: clap|vst3, path} — a folder to scan on top of the standard ones; scanned now if the format has scanned before; kept per user; refused under automation roots, since its plugin files would be loaded as native code → {format, folders: [path], saved}",
             always,
             |e, p| warned(e, p, |e, p| folder(e, p, true))
         ),
@@ -241,8 +241,11 @@ fn folder(e: &mut Engine, p: &Value, add: bool) -> Result<Value> {
     // Kept as the absolute folder it names now, so a later run from another working folder finds the same one.
     let absolute = std::path::absolute(given).map_or_else(|_| given.to_string(), |a| a.display().to_string());
     if add {
-        // Scanning reads every file in the folder: the automation roots in force must allow it.
-        crate::file_access::check_read(std::path::Path::new(&absolute)).map_err(|e| bad(id, e.to_string()))?;
+        // A folder added here is scanned, and each plugin file in it loaded as native code that no root binds, by this
+        // caller and by the desktop's own scans after it: only the person at the keyboard chooses such a folder.
+        if crate::file_access::current().is_some() {
+            return Err(bad(id, "a folder to scan can't be added under automation roots: it would load plugin code from outside them"));
+        }
         if !crate::io::folder_found(&absolute) {
             return Err(bad(id, format!("`{given}` is not a folder")));
         }
@@ -1417,6 +1420,23 @@ mod tests {
         e.execute("plugins.list", &json!({"scan": true})).unwrap();
         assert!(e.plugin_marks.changes() > before, "a scanning list counts");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A call under automation roots can't add a folder to scan: nothing is kept, so the desktop's scans never follow it.
+    #[test]
+    fn a_confined_call_cannot_add_a_folder_to_scan() {
+        use crate::file_access::{AutomationRoots, confine};
+        let dir = settings_dir("folder-confined");
+        let agent = settings_dir("folder-confined-agent");
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let path = agent.display().to_string();
+        let r = confine(Some(&roots), || e.execute("plugins.add_folder", &json!({"format": "clap", "path": path})));
+        assert!(r.is_err_and(|err| err.to_string().contains("automation roots")));
+        assert!(e.plugin_marks.in_force().folders(crate::plugin_catalog::Format::Clap).is_empty(), "nothing is kept for the desktop's scans");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
     }
 
     /// A folder is kept as the absolute folder it named when added, so a later run elsewhere finds the same one;
