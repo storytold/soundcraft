@@ -958,6 +958,100 @@ fn shared_base64_retains_control_wire_bytes() {
     }
 }
 
+/// A scripted Cmd/Ctrl+C or X in a text field acts on the field, but what it copies never reaches the OS clipboard
+/// (#1473): the copy from a host key press does.
+#[test]
+fn a_scripted_selection_in_a_text_field_is_not_published_for_primary() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let keys = a.engine.session().track_by_name("Keys").unwrap().id;
+    a.dialogs.open_rename_track(keys, "Keys");
+    warm(&mut a, &ctx);
+    let settled =
+        |out: &egui::FullOutput| out.platform_output.commands.iter().filter(|c| matches!(c, egui::OutputCommand::TextSelectionSettled(_))).count();
+    let command = if ctx.os() == egui::os::OperatingSystem::Mac {
+        egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE }
+    } else {
+        egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }
+    };
+    // A user's End then Ctrl+A reselects the name, and the finished frame reports it.
+    let mut host = 0;
+    for (key, modifiers) in [(egui::Key::End, egui::Modifiers::NONE), (egui::Key::A, command)] {
+        let mut raw = raw_input(800.0, 600.0, 8192);
+        for pressed in [true, false] {
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        host += settled(&frame(&mut a, &ctx, raw));
+    }
+    assert!(host > 0, "a user's selection is reported");
+    // The same keys through `ui.key` reselect it too, but no frame reports it.
+    let mut scripted = 0;
+    for params in [json!({"key": "End"}), json!({"key": "A", "cmd": true})] {
+        let (req, reply) = ControlRequest::new("ui.key", params);
+        assert!(handle(&mut a, &ctx, &req).is_none());
+        for _ in 0..64 {
+            if !gesture_pending(&a) {
+                break;
+            }
+            scripted += settled(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+        }
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    }
+    for _ in 0..4 {
+        scripted += settled(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+    }
+    assert_eq!(scripted, 0, "a scripted selection was published for PRIMARY");
+}
+
+#[test]
+fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let keys = a.engine.session().track_by_name("Keys").unwrap().id;
+    // The Rename Track field opens focused with the old name selected.
+    a.dialogs.open_rename_track(keys, "Keys");
+    warm(&mut a, &ctx);
+    let copies = |out: &egui::FullOutput| {
+        out.platform_output.commands.iter().filter(|c| matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_))).count()
+    };
+    let modifiers = if ctx.os() == egui::os::OperatingSystem::Mac {
+        egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE }
+    } else {
+        egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }
+    };
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::Key { key: egui::Key::C, physical_key: None, pressed, repeat: false, modifiers });
+    }
+    assert_eq!(copies(&frame(&mut a, &ctx, raw)), 1, "a host Ctrl+C in the field copies its text");
+    let scripted = |a: &mut SoundApp, key: &str| {
+        let (req, reply) = ControlRequest::new("ui.key", json!({"key": key, "cmd": true}));
+        assert!(handle(a, &ctx, &req).is_none());
+        let mut published = 0;
+        for _ in 0..64 {
+            if !gesture_pending(a) {
+                break;
+            }
+            published += copies(&frame(a, &ctx, raw_input(800.0, 600.0, 8192)));
+        }
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+        assert_eq!(published, 0, "scripted {key} published a copy");
+    };
+    for key in ["c", "x"] {
+        scripted(&mut a, key);
+    }
+    // A scripted chord stays a key in the field: it is no clipboard event, so the cut did nothing.
+    assert!(matches!(&a.dialogs.open, Some(crate::dialogs::Dialog::RenameTrack { name, .. }) if name == "Keys"));
+    // With nothing focused the chord runs Edit › Copy on the clips, and still writes no system clipboard.
+    a.dialogs.open = None;
+    warm(&mut a, &ctx);
+    scripted(&mut a, "c");
+}
+
 #[test]
 fn waveform_control_refuses_stale_and_expired_edits() {
     let ctx = egui::Context::default();
@@ -977,4 +1071,23 @@ fn waveform_control_refuses_stale_and_expired_edits() {
         assert!(result["error"].as_str().unwrap().contains("expired"));
         assert_eq!(a.engine.revision, before);
     }
+}
+
+#[test]
+fn waveform_agent_requests_require_the_inspected_revision() {
+    let ctx = egui::Context::default();
+    let mut a = app();
+    let scope = Arc::new(AgentScope { roots: AutomationRoots::none(), folders: json!({}) });
+    let (tx, rx) = std::sync::mpsc::channel();
+    let inspect = ControlRequest::for_agent("session.inspect".into(), json!({}), tx, scope.clone());
+    run_request(&mut a, &ctx, &inspect);
+    let revision = rx.try_recv().unwrap()["result"]["waveform_revision"].as_u64().unwrap();
+    assert_eq!(revision, a.engine.revision);
+    let (tx, rx) = std::sync::mpsc::channel();
+    let edit = ControlRequest::for_agent("command".into(), json!({"id":"clip.waveform_edit","params":{"waveform_revision":revision}}), tx, scope);
+    a.engine.replace_session(Default::default());
+    let before = a.engine.revision;
+    run_request(&mut a, &ctx, &edit);
+    assert!(rx.try_recv().unwrap()["error"].as_str().unwrap().contains("waveform_revision"));
+    assert_eq!(a.engine.revision, before);
 }

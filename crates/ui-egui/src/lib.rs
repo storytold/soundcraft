@@ -74,6 +74,7 @@ mod capture;
 mod services;
 mod solo_mute;
 mod state;
+mod track_reorder;
 
 #[cfg(test)]
 mod exit_hook_tests;
@@ -83,6 +84,7 @@ use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_
 pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
 pub use state::{DragSource, MainWindow};
+pub use track_reorder::DROP_MARKER_WIDTH;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
@@ -156,6 +158,18 @@ pub struct UiState {
     pub announcements: u64,
     pub show_automation: bool,
     pub show_color_palette: bool,
+    /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
+    #[serde(skip)]
+    pub color_palette_hold: bool,
+    /// The colour Hold keeps marked: the selected track's when Hold went on, then whatever the palette applies.
+    #[serde(skip)]
+    pub color_palette_held: Option<[u8; 3]>,
+    /// What the Color Palette colours.
+    #[serde(skip)]
+    pub color_palette_target: crate::panels::PaletteTarget,
+    /// The group or memory location id the Color Palette colours, when it colours one.
+    #[serde(skip)]
+    pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
     pub show_task_manager: bool,
@@ -245,6 +259,10 @@ impl Default for UiState {
             announcements: 0,
             show_automation: false,
             show_color_palette: false,
+            color_palette_hold: false,
+            color_palette_held: None,
+            color_palette_target: crate::panels::PaletteTarget::Tracks,
+            color_palette_item: None,
             show_disk_usage: false,
             show_system_usage: false,
             show_task_manager: false,
@@ -495,6 +513,8 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    /// The first PRE value per changed send, to speak only its final state on the next focused draw.
+    pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
