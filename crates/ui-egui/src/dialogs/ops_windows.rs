@@ -262,7 +262,7 @@ pub(super) fn quantize_fields(ui: &mut egui::Ui, options: &mut OpsState) {
             ui.selectable_value(&mut options.quant_grid, g.to_string(), g);
         }
     });
-    ui.add(egui::Slider::new(&mut options.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")));
+    ui.add(egui::Slider::new(&mut options.quant_strength, 0.0..=100.0).step_by(1.0).text(crate::localization::text("Strength %")));
     ui.add(egui::Slider::new(&mut options.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")));
     ui.add(egui::Slider::new(&mut options.quant_include, 0.0..=100.0).text(crate::localization::text("Include within %")));
     ui.add(egui::Slider::new(&mut options.quant_exclude, 0.0..=100.0).text(crate::localization::text("Exclude within %")));
