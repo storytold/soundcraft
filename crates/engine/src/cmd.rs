@@ -67,6 +67,7 @@ mod panic_probe {
 }
 
 pub use clip_more::is_looped;
+pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
 pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
 pub use midi::{MidiEditorTool, MidiEditorView};
