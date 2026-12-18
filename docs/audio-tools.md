@@ -8,6 +8,8 @@ $python = Join-Path $env:LOCALAPPDATA 'SoundCraft\demucs\Scripts\python.exe'
 & $python -m pip install scipy==1.15.3
 ```
 
+On Unix, run `~/.local/share/soundcraft/demucs/bin/python -m pip install scipy==1.15.3` in the base environment.
+
 Open Clip > Waveform Editor > Audio tools. These offline tools work on both channels
 of the current selection. Preview runs in isolation. Apply creates private media
 and can be undone. Keep the selection unchanged until the background job completes.
@@ -31,3 +33,5 @@ Install openai-whisper==20250625 with the same interpreter. Put [Whisper tiny](h
 ## Music arranger
 
 Tool arrange uses the detected beat grid, defaulting to groups of four if meter is uncertain. The automatic path preserves the first and last bars, estimates repeated high-energy sections and minimizes jumps in pitch class, tempo and energy. These section labels are hints. Set seconds, choose variant 0 to 9, optionally protect vocals using the model, preview and adjust bar numbers. Time stretching fits the final duration. Manual order overrides automatic choices.
+
+When fitting an arrangement to duration, stretching applies to the complete arrangement, including any pickup and tail. The boundary material stays in sequence, but its timing can change.

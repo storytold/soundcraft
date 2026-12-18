@@ -216,7 +216,8 @@ pub fn specs() -> Vec<CommandSpec> {
 fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let ratio = f64_or(p, "ratio", 1.0).clamp(0.05, 20.0);
-    let s = e.session_mut();
+    let mut staged = e.session().clone();
+    let s = &mut staged;
     let mut rendered = 0;
     for id in &ids {
         let Some((t, c)) = s.find_clip(*id).map(|(t, c)| (t, c.clone())) else { continue };
@@ -227,7 +228,11 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         if s.edit.values.get(&format!("elastic.{}.src", id.0)).is_some_and(|x| s.source(soundcraft_model::SourceId(*x as u64)).is_none()) {
             clear_warp(s, *id);
         }
-        let orig = warp_original(s, *id)?;
+        let playback_only = elastic.is_none() || !c.is_audio();
+        if playback_only && c.stretch == ratio {
+            continue;
+        }
+        let orig = if playback_only { None } else { warp_original(s, *id)? };
         let mut base = c.clone();
         if let Some((src, off, len)) = orig {
             base.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
@@ -235,7 +240,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
             base.stretch = 1.0;
         }
         if elastic.is_none() || !base.is_audio() {
-            if orig.is_some() || s.edit.values.contains_key(&format!("clip.len0.{}", id.0)) {
+            if s.edit.values.contains_key(&key("src")) || s.edit.values.contains_key(&format!("clip.len0.{}", id.0)) {
                 // Keep the baked source and change its timeline duration consistently.
                 let frames = source_frames(s, &c)?;
                 s.edit.values.insert(format!("clip.len0.{}", id.0), frames as f64);
@@ -285,12 +290,14 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         super::more_util::replace_clip(s, t, *id, nc);
         rendered += 1;
     }
+    *e.session_mut() = staged;
     Ok(json!({"ratio": ratio, "rendered": rendered}))
 }
 
 fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
-    let s = e.session_mut();
+    let mut staged = e.session().clone();
+    let s = &mut staged;
     let mut n = 0;
     for id in &ids {
         if s.find_clip(*id).is_none() {
@@ -322,6 +329,7 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         s.edit.values.remove(&format!("clip.len0.{}", id.0));
         clear_warp(s, *id);
     }
+    *e.session_mut() = staged;
     Ok(json!({"restored": n}))
 }
 
@@ -385,6 +393,9 @@ pub(super) fn normalize_legacy(s: &mut soundcraft_model::Session, id: ClipId, le
         && let Some(map) = WarpMap::read(s, id, length)?
         && let Some(src) = s.find_clip(id).and_then(|(_, c)| c.source())
     {
+        if let Some((frames, _, _)) = map.exact {
+            s.edit.values.entry(format!("clip.len0.{}", id.0)).or_insert(frames as f64);
+        }
         for (k, v) in [("render", src.0 as f64), ("ratio", map.ratio), ("base_off", map.offset as f64), ("base_len", map.length as f64)] {
             s.edit.values.insert(format!("elastic.{}.{k}", id.0), v);
         }
@@ -430,7 +441,6 @@ impl WarpMap {
             && input.fract() == 0.
             && input != length as f64
             && clip.stretch == 1.
-            && input != soundcraft_time::to_samples(length as f64 * ratio) as f64
             && bpm.is_finite()
             && bpm > 0.
         {
@@ -487,7 +497,7 @@ impl WarpMap {
         // Preserve the enclosing source sample on a page boundary. Explicit
         // destructive trims still reject a collapsed source interval.
         if split && a == b {
-            return Ok((self.offset.checked_add(a.min(self.length - 1)).ok_or_else(invalid)?, 1));
+            return Ok((self.offset.checked_add(((start as f64 / self.ratio).floor() as i64).min(self.length - 1)).ok_or_else(invalid)?, 1));
         }
         if b <= a {
             return Err(invalid());
@@ -855,6 +865,36 @@ mod tests {
             assert!(e.execute(cmd, &args).is_err());
             assert_eq!(e.session().find_clip(id).unwrap().1, &before);
             assert_eq!(e.session().edit.values, values);
+        }
+    }
+    #[test]
+    fn waveform_cancelling_ratios_use_source_bounds() {
+        for (timeline, ratio, bpm, recover) in [(24000., 0.5, 240., true), (6000., 2., 60., false)] {
+            let (mut e, _, id) = elastic_clip(12000, 500, 12000);
+            let args = json!({"clips":[id.0],"ratio":1.});
+            e.execute("clip.elastic_properties", &args).unwrap();
+            let rendered = e.session().find_clip(id).unwrap().1.source();
+            let v = &mut e.session_mut().edit.values;
+            v.remove(&format!("elastic.{}.render", id.0));
+            for (name, x) in [("elastic.len", timeline), ("elastic.ratio", ratio), ("clip.bpm", bpm), ("clip.len0", 12000.)] {
+                let key =
+                    if let Some(part) = name.strip_prefix("elastic.") { format!("elastic.{}.{part}", id.0) } else { format!("{name}.{}", id.0) };
+                v.insert(key, x);
+            }
+            assert_eq!(e.execute("clip.remove_warp", &args).is_ok(), recover);
+            let c = e.session().find_clip(id).unwrap().1;
+            assert_eq!(c.length, 12000);
+            assert_eq!(c.source() == rendered, !recover);
+        }
+    }
+    #[test]
+    fn waveform_repeated_fractional_conform_is_stable() {
+        let (mut e, t, id) = elastic_clip(9601, 100, 9601);
+        e.execute("track.elastic", &json!({"track":t.0,"algorithm":"varispeed"})).unwrap();
+        e.execute("clip.elastic_properties", &json!({"clips":[id.0],"ratio":2.})).unwrap();
+        for _ in 0..3 {
+            e.execute("clip.conform_to_tempo", &json!({"clips":[id.0],"source_bpm":240})).unwrap();
+            assert_eq!(e.session().find_clip(id).unwrap().1.length, 9601);
         }
     }
     #[test]

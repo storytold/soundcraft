@@ -36,9 +36,7 @@ Automatic separation**, enable AI and choose **Separate into four tracks**.
 The CPU processes overlapping six-second windows at 44.1 kHz. Longer selections
 take time. Cancel discards the job. Keep the editor open and avoid changing the
 session during inference. The selection must fit the current page and at most
-8,388,608 resampled frames. The original stays untouched. Solo or unmute the
-new tracks to audition them and mute the original to avoid doubling. One Undo
-removes all four. Some instruments can bleed across tracks.
+8,388,608 resampled frames. The original stays untouched. Unmute the new tracks before listening. Solo them if needed and mute the original to avoid doubling. If separation is the latest undoable action, one Undo removes all four. Some instruments can bleed across tracks.
 
 The command `clip.wave_stems` accepts `"backend":"demucs"` for synchronous
 offline use. The default is `"dsp"`. Missing AI dependencies fail explicitly.

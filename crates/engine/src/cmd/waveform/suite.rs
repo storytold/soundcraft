@@ -9,7 +9,24 @@ pub struct Render {
 }
 impl Render {
     pub fn current(&self, e: &Engine) -> bool {
-        Arc::ptr_eq(&self.source, &e.session_arc()) && !e.transport.recording
+        if e.transport.recording {
+            return false;
+        }
+        if Arc::ptr_eq(&self.source, &e.session_arc()) {
+            return true;
+        }
+        let current = e.session();
+        let same = |id: u64| {
+            let id = soundcraft_model::ClipId(id);
+            let Some((track, c)) = self.source.find_clip(id) else { return false };
+            let Some((now, clip)) = current.find_clip(id) else { return false };
+            track == now
+                && c == clip
+                && c.source().is_some_and(|src| self.source.pool.get(src).zip(current.pool.get(src)).is_some_and(|(a, b)| Arc::ptr_eq(a, b)))
+        };
+        self.source.sample_rate == current.sample_rate
+            && self.params["clip"].as_u64().is_some_and(same)
+            && self.params["reference"].as_u64().is_none_or(|id| id == 0 || same(id))
     }
     pub fn install(self, e: &mut Engine) -> Result<Value> {
         if !self.current(e) {
@@ -80,27 +97,36 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
         }
         let mut config = p.clone();
         config["bars"] = json!(bars);
-        let (report, audio) = crate::io::neural::render(input, &config, script, cancel)?;
+        let (report, audio) = crate::io::neural::render(input, &config, script, &cancel)?;
         let n = report["target"]
             .as_u64()
             .filter(|v| *v > 0 && *v <= super::MAX_SAMPLES as u64 / input.channels.len() as u64)
             .ok_or_else(|| bad(EDIT, "Invalid arrangement length"))?;
         let ratio = n as f64 / audio[0].len() as f64;
-        return Ok((report, soundcraft_dsp::offline::time_stretch(&audio, ratio, input.sample_rate as f32)));
+        let audio =
+            soundcraft_dsp::offline::stretch_cancellable(&audio, ratio, input.sample_rate as f32, cancel).ok_or_else(|| bad(EDIT, "Cancelled"))?;
+        return Ok((report, audio));
     }
     crate::io::neural::render(input, p, script, cancel)
 }
 
 pub(super) fn analyze(e: &mut Engine, p: &Value) -> Result<Value> {
-    Ok(prepare(e.session_arc(), p.clone(), || false)?.report)
+    Ok(prepare(e.session_arc(), p.clone(), synchronous_deadline())?.report)
 }
 pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     if e.transport.recording {
         return Err(bad(EDIT, "Stop recording first"));
     }
+    if !matches!((p["start"].as_i64(),p["end"].as_i64()),(Some(a),Some(b)) if a>=0 && b>a) {
+        return Err(bad(EDIT, "Select a nonempty interval"));
+    }
+    let id = super::clip_id(p, EDIT)?;
+    if e.session().find_clip(id).is_some_and(|(_, clip)| crate::edit::locked(clip)) {
+        return Err(bad(EDIT, "Locked clip"));
+    }
     let job = match e.wave_render.take() {
         Some(job) => job,
-        None => prepare(e.session_arc(), p.clone(), || false)?,
+        None => prepare(e.session_arc(), p.clone(), synchronous_deadline())?,
     };
     let report = job.report.clone();
     let frames = job.audio[0].len();
@@ -124,4 +150,21 @@ pub(super) fn replace(e: &mut Engine, channels: &mut [Vec<f32>], range: std::ops
         ch.splice(range.clone(), out);
     }
     Ok(())
+}
+
+// Synchronous automation shares the dispatch loop. Leave headroom for the reply.
+// Background jobs use their own cancellation token instead.
+fn synchronous_deadline() -> impl Fn() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    move || {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            start.elapsed() >= std::time::Duration::from_secs(80)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
 }

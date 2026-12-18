@@ -426,14 +426,20 @@ fn normalise(out: &mut [Vec<f32>], wsum: &[f32], out_len: usize) {
 /// `ratio` = output length / input length, clamped to 0.1 ..= 10. All channels share the same
 /// segment choices so the stereo image stays coherent.
 pub fn time_stretch(ch: &[Vec<f32>], ratio: f64, sample_rate: f32) -> Vec<Vec<f32>> {
+    stretch_cancellable(ch, ratio, sample_rate, || false).unwrap_or_default()
+}
+pub fn stretch_cancellable(ch: &[Vec<f32>], ratio: f64, sample_rate: f32, cancel: impl Fn() -> bool) -> Option<Vec<Vec<f32>>> {
+    if cancel() {
+        return None;
+    }
     let len = max_len(ch);
     let ratio = if ratio.is_finite() { ratio.clamp(0.1, 10.0) } else { 1.0 };
     let out_len = ((len as f64 * ratio).round() as usize).min(MAX_OFFLINE_SAMPLES);
     if len == 0 || ch.is_empty() {
-        return ch.iter().map(|_| vec![0.0; out_len]).collect();
+        return Some(ch.iter().map(|_| vec![0.0; out_len]).collect());
     }
     if (ratio - 1.0).abs() < 1e-9 {
-        return ch.iter().map(|c| c.iter().copied().chain(std::iter::repeat(0.0)).take(out_len).collect()).collect();
+        return Some(ch.iter().map(|c| c.iter().copied().chain(std::iter::repeat(0.0)).take(out_len).collect()).collect());
     }
     let sr = f64::from(sane_sr(sample_rate));
     let frame = (((sr * 0.04) as usize) & !1).clamp(64, 8192);
@@ -450,6 +456,9 @@ pub fn time_stretch(ch: &[Vec<f32>], ratio: f64, sample_rate: f32) -> Vec<Vec<f3
     let mut prev_in: i64 = 0;
     let mut k = 0usize;
     loop {
+        if cancel() {
+            return None;
+        }
         let out_pos = k * hop;
         if out_pos >= out_len {
             break;
@@ -460,7 +469,7 @@ pub fn time_stretch(ch: &[Vec<f32>], ratio: f64, sample_rate: f32) -> Vec<Vec<f3
         k += 1;
     }
     normalise(&mut out, &wsum, out_len);
-    out
+    (!cancel()).then_some(out)
 }
 
 /// Length-preserving pitch shift by `semitones` (clamped to ±48): WSOLA stretch followed by
@@ -815,6 +824,9 @@ fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: u
 }
 /// Rack edits must reject invalid samples before the general renderer sanitizes them.
 pub fn render_checked(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32) -> Vec<Vec<f32>> {
+    if max_len(ch) > MAX_OFFLINE_SAMPLES {
+        return Vec::new();
+    }
     render_inner(ch, plugin, sample_rate, max_len(ch), false)
 }
 fn render_inner(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: usize, sanitize: bool) -> Vec<Vec<f32>> {
@@ -836,6 +848,7 @@ fn render_inner(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_
             }
         }
         plugin.process(&mut scratch, n);
+        plugin.idle();
         for (s, o) in scratch.iter().zip(out.iter_mut()) {
             for (i, v) in s.iter().take(n).enumerate() {
                 let idx = done + i;
