@@ -313,6 +313,10 @@ pub(crate) fn drop_target(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, ta
         let t = Tokens::current();
         ui.painter().rect_stroke(resp.rect, 2.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
     }
+    // Only for a plugin: taking the payload of another type would drop it (a track being dragged to a new place).
+    if !egui::DragAndDrop::has_payload_of_type::<PluginDrag>(ui.ctx()) {
+        return false;
+    }
     let Some(drag) = resp.dnd_release_payload::<PluginDrag>() else { return false };
     drop_plugin(app, &drag, target);
     true
