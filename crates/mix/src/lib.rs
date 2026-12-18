@@ -103,8 +103,8 @@ pub use stream::{
     whole,
 };
 use strip::{
-    ArmedInput, Block, BusBuf, LiveInput, RouteMute, SlotCtx, Strip, apply_params, contain_failure, hosted_instrument_working, note_insert_latency,
-    process_strip, reset_insert_history, strip_channels, strip_format,
+    ArmedInput, Block, BusBuf, LiveInput, RouteMute, SlotCtx, Strip, apply_params, close_instrument_route, contain_failure,
+    hosted_instrument_working, note_insert_latency, process_strip, reset_insert_history, strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -385,6 +385,30 @@ impl MixEngine {
             s.forget_delay();
             s.listening = false;
         }
+    }
+
+    /// Close the routes the last stopped instruments-only block kept alive, without rendering
+    /// another block. Used when the last working hosted instrument goes away and the realtime
+    /// callback becomes idle: insert tails that were legitimately still decaying must not freeze
+    /// and return if a silent instrument later reopens the same route. Zeroed in place, no allocation.
+    pub fn close_instrument_routes(&mut self, s: &Session) {
+        for t in &s.tracks {
+            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            let master_on_route = t.kind == TrackKind::Master && self.instrument_main;
+            if !strip.on_instrument_route && !master_on_route {
+                continue;
+            }
+            close_instrument_route(strip);
+            // Masters do not pass through `process_strip`, where a reopened strip would clear
+            // this again. Leave theirs untouched so a later close of a reopened route still resets.
+            if t.kind != TrackKind::Master {
+                strip.silenced = true;
+            }
+            strip.on_instrument_route = false;
+        }
+        self.instrument_busses.clear();
+        self.instrument_main = false;
+        self.master_inserts_ran = false;
     }
 
     /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
@@ -763,7 +787,7 @@ impl MixEngine {
         if quiet && inserts_ran {
             // Master inserts are skipped from here on. Clear what they still hold once, or it
             // comes back when an instrument reaches the main mix again.
-            for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
+            for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master) {
                 if let Some(strip) = self.strips.get_mut(&t.id) {
                     reset_insert_history(strip);
                 }

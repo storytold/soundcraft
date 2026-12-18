@@ -3,7 +3,7 @@ use super::{
     OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared,
     StateGenerations, SyncSender, TrackId, devices, itu_stereo_fold, main_channels, midi, record, sync_channel,
 };
-use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
+use soundcraft_mix::{INSTRUMENT_SLOT, LiveMidi, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 
 /// How the audio output is doing, for the UI.
@@ -307,7 +307,14 @@ impl AudioState {
                     self.midi_flag_seen = [i64::MIN; 64];
                 }
                 Cmd::Unload(slots) => {
+                    let instrument = slots.iter().any(|(_, slot)| *slot == INSTRUMENT_SLOT);
                     self.mix.unload(slots);
+                    if instrument && self.instruments_only_output {
+                        // Frames already rendered by the removed instrument are not part of the
+                        // stopped output any more, even when another instrument keeps it awake.
+                        self.pending_len = 0;
+                        self.read = 0.0;
+                    }
                     changed = true;
                 }
                 Cmd::Forget(gone) => {
@@ -880,7 +887,8 @@ impl AudioState {
         let instruments = !monitoring && self.mix.hosted_instrument_live(&self.session);
         self.mix.instruments_only = instruments;
         let instruments_only_output = !self.playing && instruments;
-        if instruments_only_output && !self.instruments_only_output {
+        let was_instruments_only_output = self.instruments_only_output;
+        if instruments_only_output && !was_instruments_only_output {
             // Frames still queued from the monitor mix were rendered under the previous output
             // mode. They are not part of the instruments-only output that starts here.
             self.pending_len = 0;
@@ -890,6 +898,11 @@ impl AudioState {
         let awake = monitoring || instruments;
         if !self.playing && !awake {
             self.drop_midi();
+            if was_instruments_only_output {
+                // The routes kept alive for the last hosted instrument close without another
+                // render: clear their insert history before the callback goes idle.
+                self.mix.close_instrument_routes(&self.session);
+            }
             // Tracks that were hearing their input drop what their delay compensation still
             // holds of it, so monitoring that starts again does not replay it; others keep theirs.
             self.mix.forget_live_input();

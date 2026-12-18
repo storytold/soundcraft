@@ -279,7 +279,11 @@ impl Plugin for ClapPlugin {
     }
 
     fn ready(&self) -> bool {
-        self.max_block != 0 && self.inst.is_active()
+        self.max_block != 0 && self.inst.is_active() && !self.inst.processing_failed()
+    }
+
+    fn processing_failed(&self) -> bool {
+        self.inst.processing_failed()
     }
 
     fn set_offline(&mut self, offline: bool) {
@@ -317,7 +321,7 @@ impl Plugin for ClapPlugin {
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
-        if !self.inst.is_active() || self.max_block == 0 {
+        if !self.inst.is_active() || self.inst.processing_failed() || self.max_block == 0 {
             return;
         }
         let ch = self.channels.min(io.len());

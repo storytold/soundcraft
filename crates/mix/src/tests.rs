@@ -3844,6 +3844,85 @@ fn a_frozen_master_insert_tail_does_not_return_when_the_main_route_reopens() {
 }
 
 #[test]
+fn an_inactive_master_insert_tail_is_reset_on_the_quiet_transition() {
+    // The main route closes while the master is inactive. Its insert is not processing then, but
+    // its frozen history still has to be reset before the route can reopen.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    eng.adopt(vec![one_shot(t)]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.echo"));
+    eng.adopt(vec![echo(master, 2)]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the one-shot instrument did not reach the master insert");
+    s.track_mut(master).unwrap().inactive = true;
+    s.track_mut(t).unwrap().mixer.output = Route::None;
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    s.track_mut(master).unwrap().inactive = false;
+    s.track_mut(t).unwrap().mixer.output = Route::Main;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "the inactive master's frozen insert tail returned when the route reopened");
+}
+
+/// A hosted-instrument stand-in whose processor starts out eligible, then refuses before producing
+/// audio on its first block (as a CLAP `start_processing` refusal does).
+struct StartFail {
+    inner: Box<dyn Plugin>,
+    failed: bool,
+}
+
+impl StartFail {
+    fn new() -> Self {
+        StartFail { inner: soundcraft_dsp::create("gain").unwrap(), failed: false }
+    }
+}
+
+impl Plugin for StartFail {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn ready(&self) -> bool {
+        !self.failed
+    }
+    fn processing_failed(&self) -> bool {
+        self.failed
+    }
+    fn reset(&mut self) {
+        self.failed = false;
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.failed = true;
+        for c in io.iter_mut() {
+            c.iter_mut().take(frames).for_each(|x| *x = 0.0);
+        }
+    }
+}
+
+#[test]
+fn an_instrument_that_cannot_start_processing_does_not_leave_its_inserts_to_emit() {
+    // The refusal happens inside the instrument's first process call. Even though a generator
+    // insert comes after it, that block stays silent instead of routing the generator.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin: Box::new(StartFail::new()) }]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "an insert emitted on the block where processing failed to start");
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "the refused processor kept its route alive");
+}
+
+#[test]
 fn an_instrument_failure_does_not_leave_its_inserts_to_emit_that_block() {
     // The instrument fails with NaN. Even though a generator insert comes after it, that block
     // stays silent instead of routing the generator for one failure block.

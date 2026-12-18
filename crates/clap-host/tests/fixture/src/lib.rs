@@ -8,6 +8,8 @@
 //!   to the velocity of the held note (0 when none), switching at the event's sample offset. A
 //!   MIDI CC 7 (volume) sets the constant to its value / 127. `reset` leaves the note sounding.
 //!
+//! - `org.soundcraft.test.startfail`: a gain effect whose activation succeeds but whose
+//!   `start_processing` always refuses.
 //! - `org.soundcraft.test.wide16`, `.wide17ports`, `.wide65ch`: effects advertising wide layouts
 //!   (16 ports of 64 channels, 17 ports of 2 channels, one port of 65 channels per direction).
 //!   `process` writes 1.0 into every output channel it was given when the host's buffers match the
@@ -66,6 +68,19 @@ static WIDE16_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wid
 static WIDE17_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide17ports", c"Fixture Wide 17 ports");
 static WIDE65_DESC: clap_plugin_descriptor = wide_desc(c"org.soundcraft.test.wide65ch", c"Fixture Wide 65 channels");
 
+static STARTFAIL_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
+    clap_version: CLAP_VERSION,
+    id: c"org.soundcraft.test.startfail".as_ptr(),
+    name: c"Fixture Start Fail".as_ptr(),
+    vendor: c"SoundCraft tests".as_ptr(),
+    url: c"".as_ptr(),
+    manual_url: c"".as_ptr(),
+    support_url: c"".as_ptr(),
+    version: c"1.0.0".as_ptr(),
+    description: c"start_processing refuses".as_ptr(),
+    features: GAIN_FEATURES.0.as_ptr(),
+};
+
 static GAIN_DESC: clap_plugin_descriptor = clap_plugin_descriptor {
     clap_version: CLAP_VERSION,
     id: c"org.soundcraft.test.gain".as_ptr(),
@@ -115,6 +130,8 @@ struct Fx {
     gui_edit_pending: bool,
     /// `clap.render` set the offline mode (wide fixtures only).
     offline: bool,
+    /// `start_processing` always refuses (the startfail fixture only).
+    start_fails: bool,
 }
 
 unsafe fn fx<'a>(p: *const clap_plugin) -> &'a mut Fx {
@@ -170,6 +187,9 @@ unsafe extern "C" fn deactivate(p: *const clap_plugin) {
 unsafe extern "C" fn start_processing(p: *const clap_plugin) -> bool {
     let f = unsafe { fx(p) };
     assert!(f.active, "start_processing while inactive");
+    if f.start_fails {
+        return false;
+    }
     f.processing = true;
     true
 }
@@ -621,7 +641,7 @@ unsafe extern "C" fn on_main_thread(p: *const clap_plugin) {
 // ---- factory + entry ----
 
 unsafe extern "C" fn factory_count(_f: *const clap_plugin_factory) -> u32 {
-    5
+    6
 }
 
 unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *const clap_plugin_descriptor {
@@ -631,22 +651,25 @@ unsafe extern "C" fn factory_desc(_f: *const clap_plugin_factory, i: u32) -> *co
         2 => &WIDE16_DESC,
         3 => &WIDE17_DESC,
         4 => &WIDE65_DESC,
+        5 => &STARTFAIL_DESC,
         _ => std::ptr::null(),
     }
 }
 
 unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const clap_host, id: *const c_char) -> *const clap_plugin {
     let id = unsafe { CStr::from_ptr(id) };
-    let (desc, synth, wide) = if id == c"org.soundcraft.test.gain" {
-        (&GAIN_DESC as *const _, false, None)
+    let (desc, synth, wide, start_fails) = if id == c"org.soundcraft.test.gain" {
+        (&GAIN_DESC as *const _, false, None, false)
     } else if id == c"org.soundcraft.test.synth" {
-        (&SYNTH_DESC as *const _, true, None)
+        (&SYNTH_DESC as *const _, true, None, false)
     } else if id == c"org.soundcraft.test.wide16" {
-        (&WIDE16_DESC as *const _, false, Some((16, 64)))
+        (&WIDE16_DESC as *const _, false, Some((16, 64)), false)
     } else if id == c"org.soundcraft.test.wide17ports" {
-        (&WIDE17_DESC as *const _, false, Some((17, 2)))
+        (&WIDE17_DESC as *const _, false, Some((17, 2)), false)
     } else if id == c"org.soundcraft.test.wide65ch" {
-        (&WIDE65_DESC as *const _, false, Some((1, 65)))
+        (&WIDE65_DESC as *const _, false, Some((1, 65)), false)
+    } else if id == c"org.soundcraft.test.startfail" {
+        (&STARTFAIL_DESC as *const _, false, None, true)
     } else {
         return std::ptr::null();
     };
@@ -681,6 +704,7 @@ unsafe extern "C" fn factory_create(_f: *const clap_plugin_factory, host: *const
         gui_visible: false,
         gui_edit_pending: false,
         offline: false,
+        start_fails,
     });
     let raw = Box::into_raw(b);
     unsafe {

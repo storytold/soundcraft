@@ -202,6 +202,7 @@ impl Bundle {
             out_params: Vec::with_capacity(EVENT_CAP),
             active: false,
             processing: false,
+            processing_failed: false,
             max_frames: 0,
             created: true,
             _host: host,

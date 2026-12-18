@@ -508,7 +508,12 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 *x = 0.5 * (*x + *y);
             }
         }
-        if contain_failure(inst, &mut strip.buf, frames) {
+        let processing_failed = inst.plugin.processing_failed();
+        if processing_failed {
+            zero_buf(&mut strip.buf, frames);
+            inst.failed = true;
+        }
+        if processing_failed || contain_failure(inst, &mut strip.buf, frames) {
             strip.failures.record(INSTRUMENT_SLOT);
         }
     }
@@ -638,7 +643,7 @@ pub(crate) fn reset_insert_history(strip: &mut Strip) {
 /// Bookkeeping for a strip that does not feed the stopped instruments-only output this block.
 /// The first such block drops what its delay compensation still holds and the history inserts
 /// would otherwise keep frozen while they are skipped.
-fn close_instrument_route(strip: &mut Strip) {
+pub(crate) fn close_instrument_route(strip: &mut Strip) {
     // Nothing of this strip reaches a bus, so it takes no part in a bus's signal age, and
     // its gain-reduction meter rests.
     strip.gr = 0.0;

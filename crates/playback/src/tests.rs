@@ -3270,3 +3270,130 @@ fn entering_instruments_only_discards_unread_monitor_audio() {
     x.st.fill(&mut after, 2);
     assert!(after.iter().all(|x| x.abs() <= 1e-6), "monitor audio rendered before the mode change played in instruments-only mode");
 }
+
+#[test]
+fn unloading_one_stopped_instrument_discards_its_queued_audio_while_another_stays_live() {
+    // The audible instrument is unloaded while a silent hosted instrument remains. Output stays in
+    // instruments-only mode, so neither mode-transition clear runs; the unload itself invalidates
+    // frames the removed instance already rendered.
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let mut x = stopped_with_instrument("clap:test.live", false, Some("signal_generator"));
+    let mut out = vec![0.0f32; 2 * 64];
+    x.st.fill(&mut out, 2);
+    let keeper = x.s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    x.s.track_mut(keeper).unwrap().instrument = Some(Insert::new("clap:test.keeper"));
+    let plugin = Box::new(Counting { inner: soundcraft_dsp::create("gain").unwrap(), blocks: Default::default() });
+    x.tx.send(Cmd::Session(
+        Arc::new(x.s.clone()),
+        vec![PreparedInstance { track: keeper, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.keeper".into(), ch: 2, plugin }],
+    ))
+    .unwrap();
+    x.st.fill(&mut out, 2);
+
+    let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
+    x.st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| x.abs() > 1e-4), "the unloaded instrument is audible before the unload");
+    assert!(x.st.pending_len > 0, "test setup left no unread frames");
+    x.tx.send(Cmd::Unload(vec![(x.t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap();
+    let mut after = vec![0.0f32; 2 * 256];
+    x.st.fill(&mut after, 2);
+    assert!(after.iter().all(|x| x.abs() <= 1e-6), "queued audio from the unloaded instrument played while another instrument stayed live");
+}
+
+/// A stable one-pole echo for route-state tests: input stops, its output decays, and `reset`
+/// clears that history.
+struct Echo {
+    inner: Box<dyn Plugin>,
+    state: Vec<f32>,
+}
+
+impl Echo {
+    fn new() -> Self {
+        Echo { inner: soundcraft_dsp::create("gain").unwrap(), state: Vec::new() }
+    }
+}
+
+impl Plugin for Echo {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+        self.state.resize(ch.max(1), 0.0);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.state.fill(0.0);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        for (c, state) in io.iter_mut().zip(self.state.iter_mut()) {
+            for x in c.iter_mut().take(frames) {
+                *x += 0.99 * *state;
+                *state = *x;
+            }
+        }
+    }
+}
+
+fn echo_instance(track: TrackId) -> PreparedInstance {
+    let mut plugin = Echo::new();
+    plugin.prepare(48_000.0, BLOCK, 2);
+    PreparedInstance { track, slot: 0, id: "clap:test.echo".into(), ch: 2, plugin: Box::new(plugin) }
+}
+
+/// Peak after the stopped instrument route below closes, the callback idles, and a silent hosted
+/// instrument reopens it. `master` chooses whether the echo insert sits on the master or an aux.
+fn replayed_tail_after_idle(master: bool) -> f32 {
+    use soundcraft_model::{ChannelFormat, Insert, Route, TrackKind};
+    let mut x = stopped_with_instrument("clap:test.live", false, Some("signal_generator"));
+    let echo_track = if master {
+        let master = x.s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+        x.s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.echo"));
+        master
+    } else {
+        let bus = x.s.add_bus("Fx", ChannelFormat::Stereo);
+        x.s.track_mut(x.t).unwrap().mixer.output = Route::Bus(bus);
+        let aux = x.s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+        let tr = x.s.track_mut(aux).unwrap();
+        tr.mixer.input = Route::Bus(bus);
+        tr.mixer.inserts[0] = Some(Insert::new("clap:test.echo"));
+        aux
+    };
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), vec![echo_instance(echo_track)])).unwrap();
+    let mut out = vec![0.0f32; 2 * BLOCK];
+    x.st.fill(&mut out, 2);
+    x.st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| x.abs() > 1e-4), "the echo route did not sound before closing");
+
+    // The last instrument disappears. The callback becomes idle without rendering another block,
+    // so only the explicit close can clear the echo's frozen state.
+    let mut gone = x.s.clone();
+    gone.track_mut(x.t).unwrap().instrument = None;
+    x.tx.send(Cmd::Session(Arc::new(gone), Vec::new())).unwrap();
+    x.st.fill(&mut out, 2);
+
+    // A silent hosted instrument reopens the same route. Old echo output must not come back with it.
+    let plugin = Box::new(Counting { inner: soundcraft_dsp::create("gain").unwrap(), blocks: Default::default() });
+    x.tx.send(Cmd::Session(
+        Arc::new(x.s.clone()),
+        vec![PreparedInstance { track: x.t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }],
+    ))
+    .unwrap();
+    let mut after = vec![0.0f32; 2 * BLOCK];
+    x.st.fill(&mut after, 2);
+    after.iter().fold(0.0f32, |m, x| m.max(x.abs()))
+}
+
+#[test]
+fn closing_the_last_stopped_instrument_route_clears_aux_and_master_insert_history() {
+    for master in [false, true] {
+        let peak = replayed_tail_after_idle(master);
+        assert!(peak <= 1e-6, "frozen {} insert tail returned after the idle close: {peak}", if master { "master" } else { "aux" });
+    }
+}

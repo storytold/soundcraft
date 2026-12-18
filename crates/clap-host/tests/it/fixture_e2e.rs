@@ -7,12 +7,13 @@ use crate::common::fixture_dir;
 
 const GAIN: &str = "clap:org.soundcraft.test.gain";
 const SYNTH: &str = "clap:org.soundcraft.test.synth";
+const STARTFAIL: &str = "clap:org.soundcraft.test.startfail";
 
 #[test]
 fn scan_lists_both_fixture_plugins() {
     let dir = fixture_dir();
     let found = soundcraft_clap_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 5);
+    assert_eq!(found.len(), 6);
     let g = found.iter().find(|d| d.id == GAIN).unwrap();
     assert_eq!(g.name, "Fixture Gain");
     assert_eq!(g.vendor, "SoundCraft tests");
@@ -78,6 +79,23 @@ fn gain_processes_audio_and_follows_params() {
     p.prepare(f32::NAN, 0, 0);
     let mut io = vec![vec![0.1f32; 8]];
     p.process(&mut io, 8);
+}
+
+#[test]
+fn a_start_processing_refusal_is_visible_until_the_host_reset_retries_it() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(STARTFAIL).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert!(p.ready(), "activation succeeded; only processing start refuses");
+    assert!(!p.processing_failed());
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(p.processing_failed(), "the refusal is visible to the host");
+    assert!(!p.ready(), "a processor that could not start is not eligible");
+    assert!(io.iter().flatten().all(|&x| x == 0.5), "the processor did not run after the refusal");
+    p.reset();
+    assert!(!p.processing_failed(), "reset is the host's retry point");
+    assert!(p.ready());
 }
 
 #[test]
