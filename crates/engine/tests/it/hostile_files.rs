@@ -3,7 +3,7 @@
 
 use proptest::prelude::*;
 use serde_json::{Value, json};
-use soundcraft_engine::{Engine, autosave, demo::demo_engine, io};
+use soundcraft_engine::{Engine, EngineError, autosave, demo::demo_engine, io};
 use std::path::{Path, PathBuf};
 
 /// Values a damaged file may hold where the writer put another: the ends of each number range,
@@ -130,7 +130,10 @@ proptest! {
         let (path, good) = clip_group(&dir);
         std::fs::write(&path, damaged(&good, &picks, keep)).unwrap();
         let mut e = demo_engine();
-        if e.execute("file.import_clip_groups", &json!({"path": path, "at": 96_000, "track": "Bass"})).is_ok() {
+        let imported = e.execute("file.import_clip_groups", &json!({"path": path, "at": 96_000, "track": "Bass"}));
+        // `execute` turns a panic in the command into `Internal`: that is a crash, not a refusal.
+        prop_assert!(!matches!(imported, Err(EngineError::Internal(..))), "{imported:?}");
+        if imported.is_ok() {
             prop_assert!(renders_finite(&e));
             e.undo();
         }
@@ -144,7 +147,9 @@ proptest! {
         std::fs::write(&path, damaged(&track_preset(&dir), &picks, keep)).unwrap();
         let mut e = demo_engine();
         let tracks: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
-        if e.execute("track.load_preset", &json!({"path": path, "tracks": tracks})).is_ok() {
+        let loaded = e.execute("track.load_preset", &json!({"path": path, "tracks": tracks}));
+        prop_assert!(!matches!(loaded, Err(EngineError::Internal(..))), "{loaded:?}");
+        if loaded.is_ok() {
             prop_assert!(renders_finite(&e));
         }
         let _ = std::fs::remove_dir_all(&dir);
