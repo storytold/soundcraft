@@ -9,6 +9,14 @@ use std::collections::BTreeSet;
 
 type Bounds = (Samples, Samples);
 const PAGE_LEN: usize = 12;
+const KEYBOARD_QUIET_SECONDS: f64 = 0.15;
+
+#[derive(PartialEq, Eq)]
+enum Refresh {
+    None,
+    Immediate,
+    AfterWindow,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct PreviewSource {
@@ -41,6 +49,7 @@ pub(super) struct BeatPreview {
     points: Vec<Samples>,
     detected_count: usize,
     context: Option<Value>,
+    keyboard_refresh_at: Option<f64>,
     page: usize,
     selected: Option<Samples>,
     draft: Samples,
@@ -58,6 +67,7 @@ impl BeatPreview {
             points: Vec::new(),
             detected_count: 0,
             context: None,
+            keyboard_refresh_at: None,
             page: 0,
             selected: None,
             draft,
@@ -69,6 +79,30 @@ impl BeatPreview {
         self.detected = result["beats"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
         self.detected_count = result["count"].as_u64().unwrap_or_default() as usize;
         self.update_points();
+    }
+
+    pub(super) fn cancel_keyboard_refresh(&mut self) {
+        self.keyboard_refresh_at = None;
+    }
+
+    fn sensitivity_refresh(&mut self, ui: &egui::Ui, slider: &egui::Response, adjusting: bool, arrow_released: bool) -> Refresh {
+        if adjusting {
+            return Refresh::None;
+        }
+        if slider.drag_stopped() || !arrow_released && (slider.changed() || slider.lost_focus() && self.keyboard_refresh_at.is_none()) {
+            return Refresh::Immediate;
+        }
+        let now = ui.input(|input| input.time);
+        if arrow_released {
+            // A later release extends the quiet period without running another analysis.
+            self.keyboard_refresh_at = Some(now + KEYBOARD_QUIET_SECONDS);
+        }
+        let Some(deadline) = self.keyboard_refresh_at else { return Refresh::None };
+        if now >= deadline {
+            return Refresh::AfterWindow;
+        }
+        ui.ctx().request_repaint_after(std::time::Duration::from_secs_f64(deadline - now));
+        Refresh::None
     }
 
     fn complete(&self) -> bool {
@@ -103,7 +137,7 @@ impl BeatPreview {
     }
 }
 
-pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Bounds>) {
+pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Bounds>) -> bool {
     let sensitivity = ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(text("Sensitivity")));
     crate::widgets::checkbox(ui, &mut app.ops.beat_separate, text("Separate clips at detected beats"));
     crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, text("Set the session tempo from the beats"));
@@ -116,11 +150,14 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
             (arrows.iter().any(|&key| input.key_down(key)), arrows.iter().any(|&key| input.key_released(key)))
         });
         let focused = sensitivity.has_focus();
-        // Commit an arrow adjustment on release, like the end of a pointer drag.
         let adjusting = sensitivity.dragged() || focused && arrow_down;
-        let committed = sensitivity.changed() || sensitivity.drag_stopped() || sensitivity.lost_focus() || focused && arrow_released;
-        let refresh =
-            !adjusting && committed && app.ops.beat_preview.as_ref().is_some_and(|preview| preview.source == source && preview.sensitivity != value);
+        let refresh = app.ops.beat_preview.as_mut().map_or(Refresh::None, |preview| {
+            if preview.source != source || preview.sensitivity == value {
+                preview.cancel_keyboard_refresh();
+                return Refresh::None;
+            }
+            preview.sensitivity_refresh(ui, &sensitivity, adjusting, focused && arrow_released)
+        });
         let current = |preview: &BeatPreview| preview.context.is_some() && preview.source == source && preview.sensitivity == value;
         let mut analyze = false;
         let mut apply = false;
@@ -130,27 +167,8 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
                 app.ops.beat_preview.as_ref().is_none_or(|preview| !adjusting && current(preview) && (!app.ops.beat_separate || preview.complete()));
             apply = ui.add_enabled(can_apply, egui::Button::new(egui::RichText::new(text("Apply")).strong())).clicked();
         });
-        if analyze || refresh {
-            let previous = app.ops.beat_preview.take();
-            let result = app.run("event.beat_detective_apply", params(&source, value));
-            match result {
-                Ok(mut result) => {
-                    let mut preview = previous.filter(|preview| preview.source == source).unwrap_or_else(|| BeatPreview::new(source.clone(), value));
-                    preview.context = result.as_object_mut().and_then(|result| result.remove("preview_context"));
-                    preview.read(value, &result);
-                    let count = preview.detected_count;
-                    app.ops.beat_preview = Some(preview);
-                    app.ops.beat_result = result.to_string();
-                    app.ui.status = crate::localized_format!("Detected edit points: {count}", count = count);
-                    app.ui.announce_status();
-                }
-                Err(error) => {
-                    let mut preview = previous.unwrap_or_else(|| BeatPreview::new(source.clone(), value));
-                    preview.context = None;
-                    app.ops.beat_preview = Some(preview);
-                    app.ops.beat_result = error;
-                }
-            }
+        if analyze || refresh == Refresh::Immediate {
+            run_analysis(app, &source, value);
         } else if apply {
             let mut params = params(&source, value);
             params["separate"] = json!(app.ops.beat_separate);
@@ -169,15 +187,52 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
                 ui.label(text("Release the sensitivity control to refresh edit points."));
             } else if current(preview) {
                 edit_points(ui, preview);
-            } else {
+            } else if preview.keyboard_refresh_at.is_none() {
                 ui.label(text("Analyze again to edit or apply points for the current range and tracks."));
             }
         }
+        refresh == Refresh::AfterWindow && !analyze
     } else {
+        app.ops.cancel_beat_preview_refresh();
         ui.horizontal(|ui| {
             ui.add_enabled(false, egui::Button::new(text("Analyze")));
             ui.add_enabled(false, egui::Button::new(egui::RichText::new(text("Apply")).strong()));
         });
+        false
+    }
+}
+
+pub(super) fn refresh_keyboard(app: &mut SoundApp) {
+    let Some(preview) = &app.ops.beat_preview else { return };
+    let source = PreviewSource::current(app, preview.source.bounds);
+    if preview.source == source {
+        let value = app.ops.beat_sensitivity;
+        run_analysis(app, &source, value);
+    } else {
+        app.ops.cancel_beat_preview_refresh();
+    }
+}
+
+fn run_analysis(app: &mut SoundApp, source: &PreviewSource, value: f32) {
+    app.ops.cancel_beat_preview_refresh();
+    let previous = app.ops.beat_preview.take();
+    match app.run("event.beat_detective_apply", params(source, value)) {
+        Ok(mut result) => {
+            let mut preview = previous.filter(|preview| &preview.source == source).unwrap_or_else(|| BeatPreview::new(source.clone(), value));
+            preview.context = result.as_object_mut().and_then(|result| result.remove("preview_context"));
+            preview.read(value, &result);
+            let count = preview.detected_count;
+            app.ops.beat_preview = Some(preview);
+            app.ops.beat_result = result.to_string();
+            app.ui.status = crate::localized_format!("Detected edit points: {count}", count = count);
+            app.ui.announce_status();
+        }
+        Err(error) => {
+            let mut preview = previous.unwrap_or_else(|| BeatPreview::new(source.clone(), value));
+            preview.context = None;
+            app.ops.beat_preview = Some(preview);
+            app.ops.beat_result = error;
+        }
     }
 }
 

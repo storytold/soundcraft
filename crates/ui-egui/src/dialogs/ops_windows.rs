@@ -133,6 +133,12 @@ impl OpsState {
         self.beat_end = end.to_string();
         self.beat_result.clear();
     }
+
+    fn cancel_beat_preview_refresh(&mut self) {
+        if let Some(preview) = &mut self.beat_preview {
+            preview.cancel_keyboard_refresh();
+        }
+    }
 }
 
 /// Read the edited bounds in samples so changing the counter, tempo, or timeline selection
@@ -239,6 +245,7 @@ fn checked_beat_analysis_range(bounds: Option<(Samples, Samples)>, sample_rate: 
 fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_beat_detective;
     if !open {
+        app.ops.cancel_beat_preview_refresh();
         app.ops.beat_capture = None;
         app.ops.beat_window_shown = false;
         return;
@@ -258,6 +265,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
+    let mut keyboard_refresh_due = false;
     egui::Window::new(crate::localization::text("Beat Analysis"))
         .id(egui::Id::unique("Beat Analysis"))
         .open(&mut open)
@@ -265,7 +273,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(crate::localization::text("Analyses the captured range on the selected tracks."));
             let range = beat_analysis_range(ui, app);
-            beat_preview::controls(ui, app, range);
+            keyboard_refresh_due = beat_preview::controls(ui, app, range);
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(crate::localization::text("Identify Beat: selection is"));
@@ -283,6 +291,13 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
             }
         });
     app.ui.show_beat_detective = open;
+    if !open {
+        app.ops.cancel_beat_preview_refresh();
+    } else if keyboard_refresh_due {
+        // Closing the title bar can still run the contents in the closing frame.
+        beat_preview::refresh_keyboard(app);
+        ctx.request_repaint();
+    }
 }
 
 /// Command the Tempo Operations Apply button sends. Stretch uses `factor = start / end`
