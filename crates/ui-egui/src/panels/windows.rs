@@ -17,6 +17,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     system_usage(app, ctx);
     task_manager(app, ctx);
     metadata(app, ctx);
+    crate::panels::track_inspector(app, ctx);
     event_list(app, ctx);
     midi_keyboard(app, ctx);
     workspace(app, ctx);
