@@ -67,14 +67,20 @@ impl HostState {
         }
     }
 
-    /// Tells the plugin the size `width`×`height` it requested, through `set_size` (returning its
-    /// answer). A request for that same size made during the call is the plugin echoing the size
-    /// back (a plugin answering `set_size` with `request_resize`): it is dropped, whatever the
-    /// answer, or every `idle` would apply it and ask again. A request for another size, or one
-    /// made after the call (a retry), stays.
+    /// Tells the plugin the size `width`×`height`, through `set_size` (returning its answer). A
+    /// request for that same size made during the call is the plugin echoing the size back (a
+    /// plugin answering `set_size` with `request_resize`): it is dropped, whatever the answer, or
+    /// every `idle` would apply it and ask again. A request for that size already waiting before
+    /// the call is the plugin's own: it is dropped only when the plugin took the size (the request
+    /// is met); when it declined (a plugin that thinks it is already that size), the next `idle`
+    /// still applies it. A request for another size, or one made after the call (a retry), stays.
     pub(super) fn tell_size(&self, width: u32, height: u32, set_size: impl FnOnce() -> bool) -> bool {
+        let size = packed(width, height);
+        let waiting = self.gui_resize.load(Ordering::Relaxed) == size;
         let answer = set_size();
-        let _ = self.gui_resize.compare_exchange(packed(width, height), 0, Ordering::Relaxed, Ordering::Relaxed);
+        if answer || !waiting {
+            let _ = self.gui_resize.compare_exchange(size, 0, Ordering::Relaxed, Ordering::Relaxed);
+        }
         answer
     }
 }

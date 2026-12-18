@@ -321,6 +321,37 @@ mod tests {
         *ECHO_HOST.lock().unwrap() = None;
     }
 
+    /// Declines every size without requesting one, as a plugin that thinks it is already that size.
+    unsafe extern "C" fn declining_set_size(_p: *const clap_plugin, _w: u32, _h: u32) -> bool {
+        false
+    }
+
+    /// Takes every size without requesting one.
+    unsafe extern "C" fn quiet_set_size(_p: *const clap_plugin, _w: u32, _h: u32) -> bool {
+        true
+    }
+
+    #[test]
+    fn a_request_waiting_before_a_user_resize_to_its_size_survives_a_decline() {
+        let host = Arc::new(HostState::default());
+        let sizer = GuiSizer::new(320, 240);
+        sizer.set_host(Arc::clone(&host));
+        sizer.set_target(Some(SizeTarget { plugin: std::ptr::null(), adjust_size: Some(fake_adjust), set_size: Some(declining_set_size) }), true);
+        // The plugin asks for 500×400, and the user drags the window there before the next idle.
+        host.request_resize(500, 400);
+        let pending = host.gui_resize.load(Ordering::Relaxed);
+        let mut set = None;
+        sizer.user_resized(500.0, 400.0, |w, h| set = Some((w, h)));
+        assert_eq!(set, Some((320.0, 240.0)), "the declined size is undone");
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), pending, "the plugin's own request is left for the next idle");
+
+        // Taken, the same request is met: nothing is left to apply again.
+        sizer.set_target(Some(SizeTarget { plugin: std::ptr::null(), adjust_size: Some(fake_adjust), set_size: Some(quiet_set_size) }), true);
+        sizer.user_resized(500.0, 400.0, |_, _| panic!("accepted as is"));
+        assert_eq!(sizer.last(), (500, 400));
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "a met request is not applied again");
+    }
+
     #[test]
     fn user_resizes_are_negotiated_with_the_plugin_without_loops() {
         let target = SizeTarget { plugin: std::ptr::null(), adjust_size: Some(fake_adjust), set_size: Some(fake_set_size) };
