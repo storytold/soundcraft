@@ -54,6 +54,31 @@ impl Default for HostState {
     }
 }
 
+/// `width << 32 | height`, as `gui_resize` holds a size.
+fn packed(width: u32, height: u32) -> u64 {
+    (u64::from(width) << 32) | u64::from(height)
+}
+
+impl HostState {
+    /// An embedded editor's `request_resize` to `width`×`height`, for the next `idle`.
+    pub(super) fn request_resize(&self, width: u32, height: u32) {
+        if width > 0 && height > 0 {
+            self.gui_resize.store(packed(width, height), Ordering::Relaxed);
+        }
+    }
+
+    /// Tells the plugin the size `width`×`height` it requested, through `set_size` (returning its
+    /// answer). A request for that same size made during the call is the plugin echoing the size
+    /// back (a plugin answering `set_size` with `request_resize`): it is dropped, whatever the
+    /// answer, or every `idle` would apply it and ask again. A request for another size, or one
+    /// made after the call (a retry), stays.
+    pub(super) fn tell_size(&self, width: u32, height: u32, set_size: impl FnOnce() -> bool) -> bool {
+        let answer = set_size();
+        let _ = self.gui_resize.compare_exchange(packed(width, height), 0, Ordering::Relaxed, Ordering::Relaxed);
+        answer
+    }
+}
+
 /// SAFETY contract: `host` is null or one of our `clap_host` structs, whose `host_data` points
 /// to the `HostState` owned by the same `Instance`.
 unsafe fn state<'a>(host: *const clap_host) -> Option<&'a HostState> {
@@ -133,11 +158,8 @@ unsafe extern "C" fn host_gui_request_resize(host: *const clap_host, width: u32,
     // Floating windows belong to the plugin, which resizes them itself; an embedded editor's host
     // window is resized by the editor's `idle` on the main thread.
     // SAFETY: the plugin passes back the host pointer we gave it.
-    if let Some(s) = unsafe { state(host) }
-        && width > 0
-        && height > 0
-    {
-        s.gui_resize.store((u64::from(width) << 32) | u64::from(height), Ordering::Relaxed);
+    if let Some(s) = unsafe { state(host) } {
+        s.request_resize(width, height);
     }
     true
 }
@@ -277,4 +299,41 @@ unsafe extern "C" fn host_modify_fd(host: *const clap_host, fd: i32, flags: u32)
 unsafe extern "C" fn host_unregister_fd(host: *const clap_host, fd: i32) -> bool {
     // SAFETY: the plugin passes back the host pointer we gave it.
     unsafe { state(host) }.is_some_and(|s| s.run_loop.remove_fd(fd))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A plugin answering `set_size` by requesting the same size again has that echo dropped,
+    /// whether it accepted the size or declined it as already applied; so the next `idle` neither
+    /// resizes nor asks again.
+    #[test]
+    fn a_size_echoed_from_set_size_is_dropped() {
+        let host = HostState::default();
+        for answer in [true, false] {
+            let told = host.tell_size(800, 600, || {
+                host.request_resize(800, 600);
+                answer
+            });
+            assert_eq!(told, answer);
+            assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "echo with answer {answer}");
+        }
+    }
+
+    /// A request made after `set_size` returned (a retry of a size the plugin refused) or for
+    /// another size during the call is kept for the next `idle`.
+    #[test]
+    fn a_retry_or_another_size_is_kept() {
+        let host = HostState::default();
+        assert!(!host.tell_size(800, 600, || false));
+        host.request_resize(800, 600);
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(800, 600), "a retry after the call");
+        host.gui_resize.store(0, Ordering::Relaxed);
+        host.tell_size(800, 600, || {
+            host.request_resize(900, 700);
+            true
+        });
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), packed(900, 700), "another size during the call");
+    }
 }
