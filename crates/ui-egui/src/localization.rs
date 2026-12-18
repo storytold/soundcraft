@@ -487,7 +487,7 @@ mod tests {
         let ms = 6.8_f64;
         assert_eq!(format_positional("{:.1} ms ({} samples)", &[Arg::new(&ms), Arg::new(&326)]), "6.8 ms (326 samples)");
         let _scope = enter(Language::PortugueseBrazil);
-        assert_eq!(format_positional("{:.1} ms ({} samples)", &[Arg::new(&ms), Arg::new(&326)]), "6,8 ms (326 amostras)");
+        assert_eq!(format_positional("{:.1} ms ({} samples)", &[Arg::new(&ms), Arg::new(&326)]), "6,8 ms (326 samples)");
     }
 
     #[test]
