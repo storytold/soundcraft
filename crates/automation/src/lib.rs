@@ -77,6 +77,9 @@ impl Headless {
         match method {
             "engine.execute" | "command" => {
                 let id = params.get("command").or_else(|| params.get("id")).and_then(Value::as_str).ok_or("`command` required")?;
+                if soundcraft_engine::cmd::needs_window(id) {
+                    return Err(format!("`{id}` {}", if self.no_window { NO_WINDOW } else { NEEDS_APP }));
+                }
                 let p = params.get("params").cloned().unwrap_or(json!({}));
                 let r = self.engine.execute(id, &p).map_err(|e| e.to_string());
                 // Headless has no audio engine: drop transport requests but keep the playhead.
@@ -413,6 +416,18 @@ mod tests {
         assert_eq!(s["tracks"].as_array().map(Vec::len), Some(2));
         assert!(h.call("ui.click", json!({})).is_err());
         assert!(h.call("nope", json!({})).is_err());
+    }
+
+    /// A window command (#2242's `window.plugin`) says it needs the window, not that it is unknown; a
+    /// mistyped `window.*` id is still unknown.
+    #[test]
+    fn headless_window_commands_say_they_need_the_window() {
+        let mut h = Headless::new(Engine::default());
+        let e = h.call("engine.execute", json!({"command": "window.plugin", "params": {"track": 1, "slot": 0}})).unwrap_err();
+        assert!(e.contains("needs the open SoundCraft window"), "{e}");
+        // A typo is not a window command: it stays an unknown command.
+        let e = h.call("engine.execute", json!({"command": "window.plguin"})).unwrap_err();
+        assert!(e.contains("unknown command"), "{e}");
     }
 
     #[test]

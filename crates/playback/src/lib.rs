@@ -138,6 +138,8 @@ enum Cmd {
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
     Recording(bool, u64),
+    /// The range a recording punches into ([`Player::set_punch`]).
+    Punch(Option<Range>),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -534,6 +536,13 @@ impl Player {
         self.side().editors.contains_key(&(track, slot))
     }
 
+    /// Gives a slot this editor in place of its instance's own, for tests driving a fake one (an
+    /// editor that can't open here, say). Main thread only.
+    #[doc(hidden)]
+    pub fn set_editor(&self, track: TrackId, slot: usize, editor: Box<dyn PluginEditor>) {
+        self.side().add_editor((track, slot), editor);
+    }
+
     /// Opens the plugin's own editor window. Main thread only.
     pub fn open_editor(&self, track: TrackId, slot: usize) -> Result<(), String> {
         self.side().open_editor((track, slot))
@@ -600,6 +609,13 @@ impl Player {
     /// ([`midi::MidiFeed::captured`]).
     pub fn end_recording(&self, pass: u64) {
         let _ = self.tx.send(Cmd::Recording(false, pass));
+    }
+
+    /// The range the recording under way punches into (after [`Player::set_recording`], which
+    /// clears it, and before Play): record-armed tracks play their clips through the pre- and
+    /// post-roll and hear their input inside it. The whole pass is still captured.
+    pub fn set_punch(&self, punch: Option<Range>) {
+        let _ = self.tx.send(Cmd::Punch(punch));
     }
 
     pub fn stop(&self) {
