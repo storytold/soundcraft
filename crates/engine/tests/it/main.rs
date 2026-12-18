@@ -1,5 +1,6 @@
 //! Integration tests, built as one test binary: each file is a module.
 
+mod armed_input_monitoring;
 mod bounce;
 mod clap_e2e;
 mod commit_multichannel;

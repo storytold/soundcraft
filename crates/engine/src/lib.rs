@@ -316,6 +316,15 @@ fn open_with_zoom_toggle_off(s: &mut Session) {
     }
 }
 
+/// Options > Monitor Input on Record-Enabled Tracks always starts off: a saved "on" is ignored,
+/// so opening a session made elsewhere never feeds armed inputs back to the speakers (#42). It
+/// stays a session flag the audio code reads, and can be turned on again once the session is open.
+fn open_with_armed_input_monitoring_off(s: &mut Session) {
+    if s.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT) {
+        s.edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, false);
+    }
+}
+
 impl Default for Engine {
     fn default() -> Self {
         let mut s = Session::default();
@@ -326,7 +335,9 @@ impl Default for Engine {
 
 /// View settings a new session starts with on top of the session format's defaults: Clip Gain
 /// Info is on, so every audio clip shows its clip gain fader from the start. A saved session
-/// keeps the flags it was saved with, so this is only for sessions made here, never ones opened.
+/// keeps the flags it was saved with (except Monitor Input on Record-Enabled Tracks, which starts
+/// off on open: see `open_with_armed_input_monitoring_off`), so this is only for sessions made
+/// here, never ones opened.
 pub fn new_session_view(s: &mut Session) {
     s.edit.set_flag("view.clip.gain_info", true);
 }
@@ -337,6 +348,7 @@ impl Engine {
         no_input::upgrade_legacy_inputs(&mut session);
         folders::normalize_folder_order(&mut session);
         open_with_zoom_toggle_off(&mut session);
+        open_with_armed_input_monitoring_off(&mut session);
         let doc = Arc::new(session);
         Engine {
             #[cfg(any(unix, windows))]
@@ -479,6 +491,7 @@ impl Engine {
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
+        open_with_armed_input_monitoring_off(&mut s);
         self.transport = TransportStatus { position: s.edit.selection.start.max(0), ..TransportStatus::default() };
         self.stopped_bar_step_revision = None;
         self.transport_requests.clear();
@@ -552,6 +565,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_armed_input_monitoring(&cur);
         self.redo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -566,6 +580,7 @@ impl Engine {
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
+        self.keep_armed_input_monitoring(&cur);
         self.undo.push(HistoryEntry { label: h.label, doc: cur });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
@@ -627,6 +642,16 @@ impl Engine {
         }
         for track in &mut Arc::make_mut(&mut self.doc).tracks {
             (track.mixer.record_arm, track.mixer.input_monitor) = state(track.id);
+        }
+    }
+
+    /// Undo and Redo keep Options > Monitor Input on Record-Enabled Tracks as it is now: it
+    /// decides whether armed tracks feed live input to the outputs, so a restored snapshot must
+    /// not switch it back on after it was turned off (nor off after it was turned on).
+    fn keep_armed_input_monitoring(&mut self, from: &Session) {
+        let now = from.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT);
+        if self.doc.edit.flag(soundcraft_mix::MONITOR_ARMED_INPUT) != now {
+            Arc::make_mut(&mut self.doc).edit.set_flag(soundcraft_mix::MONITOR_ARMED_INPUT, now);
         }
     }
 

@@ -148,6 +148,10 @@ pub(crate) struct AudioState {
     read: f64,
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
+    /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
+    /// holds may be older than the device period, so the first callback that reads it again keeps
+    /// only the newest input ([`record::InputRing::keep_latest`]).
+    input_unread: bool,
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
@@ -257,6 +261,7 @@ impl AudioState {
             read: 0.0,
             device_rate,
             input: None,
+            input_unread: false,
             recording: false,
             punch: None,
             midi: None,
@@ -719,7 +724,13 @@ impl AudioState {
             if self.mix.input.len() != ch {
                 self.mix.input = vec![vec![0.0; BLOCK]; ch];
             }
-            ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
+            if self.input_unread {
+                // Stale input could not be trimmed yet (the device held the lock): silence
+                // rather than old frames, until `keep_latest` succeeds.
+                self.mix.input.iter_mut().for_each(|c| c.iter_mut().take(n).for_each(|x| *x = 0.0));
+            } else {
+                ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
+            }
         }
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
@@ -829,9 +840,36 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
-        let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
+        // Record-enable alone does not make the input heard (#42): only the input-monitor switch,
+        // or Options > Monitor Input on Record-Enabled Tracks.
+        let armed_heard = soundcraft_mix::monitors_armed_input(&self.session);
+        let audio_monitoring =
+            self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard));
+        if !self.playing && !audio_monitoring {
+            // Nothing reads the monitor input now; keep it from piling up into latency.
+            if let Some(ring) = &self.input {
+                ring.clear();
+            }
+            self.input_unread = true;
+        } else if self.input_unread {
+            // Reading it again: the input device may have refilled it after the last clear, or
+            // that clear was skipped while the device held the lock. Keep only this callback's
+            // worth of the newest input (in session frames: the callback's device frames at this
+            // step), so monitoring starts fresh. If the device holds the lock now, the input reads
+            // as silence (`render_next`) and this is tried again next time.
+            let session_rate = self.session.sample_rate.hz();
+            let session_frames = (callback_frames as f64 * step).ceil() as usize;
+            self.input_unread = !self.input.as_ref().is_none_or(|ring| ring.keep_latest(session_frames, session_rate));
+        }
+        let monitoring = midi_live || audio_monitoring;
         if !self.playing && !monitoring {
             self.drop_midi();
+            // Tracks that were hearing their input drop what their delay compensation still
+            // holds of it, so monitoring that starts again does not replay it; others keep theirs.
+            self.mix.forget_live_input();
+            // Rendered frames not yet played are stale too: monitoring that starts again begins fresh.
+            self.pending_len = 0;
+            self.read = 0.0;
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
