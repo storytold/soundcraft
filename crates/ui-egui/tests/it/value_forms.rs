@@ -269,3 +269,40 @@ fn a_typed_plus_number_is_the_value_not_an_addition() {
     let moved: Vec<i32> = before.iter().zip(&after).map(|(b, a)| i32::from(*a) - i32::from(*b)).collect();
     assert!(moved.iter().all(|d| *d == 3), "+3 transposes by 3, not by the default plus 3: {moved:?}");
 }
+
+/// The count Repeat shows after a typed fraction is the count it repeats by: the field commits the whole number it
+/// rounds to, so OK can't run a count other than the one on screen.
+#[test]
+fn repeat_runs_the_whole_count_its_field_shows_after_a_typed_fraction() {
+    let clips = |app: &SoundApp| app.engine.session().tracks.iter().map(|t| t.clips().len()).sum::<usize>();
+    for typed in ["2.5", "4.5"] {
+        let mut h = harness(|app| {
+            app.run("edit.select_all", serde_json::json!({})).unwrap();
+            menus::invoke_menu(app, "edit.repeat", "Edit > Repeat...");
+        });
+        h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+        h.event(Event::Text(typed.into()));
+        h.run_steps(2);
+        // Tab away so the field commits what was typed, then accept with OK.
+        press(&mut h, Key::Tab);
+        let shown = h.get_by_role_and_label(Role::SpinButton, "Value").accesskit_node().value().unwrap_or_default();
+        let count: usize =
+            shown.split_whitespace().next().and_then(|n| n.parse().ok()).unwrap_or_else(|| panic!("a whole count is shown for {typed}: {shown:?}"));
+        let before = clips(h.state());
+        h.get_by_role_and_label(Role::Button, "OK").click();
+        h.run_steps(3);
+        assert_eq!(h.state().dialogs.open_name(), None, "OK closes Repeat");
+        assert_eq!(clips(h.state()), before * (count + 1), "typed {typed}, shown {shown:?}: OK repeats by the shown count");
+    }
+}
+
+/// Shift keeps the fraction typed into it: only Repeat's count is whole.
+#[test]
+fn shift_keeps_a_typed_fraction_of_a_second() {
+    let mut h = harness(|app| menus::invoke_menu(app, "edit.shift", "Edit > Shift..."));
+    h.key_press_modifiers(Modifiers::COMMAND, Key::A);
+    h.event(Event::Text("0.25".into()));
+    h.run_steps(2);
+    press(&mut h, Key::Tab);
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::Number { value, .. }) if (value - 0.25).abs() < 1e-9), "Shift keeps 0.25 s");
+}

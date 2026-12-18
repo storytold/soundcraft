@@ -19,6 +19,12 @@ Use short, descriptive names for our own features. Built-in processing menus use
 
 The algorithm labels describe the existing behavior. This change does not add a distinct third-party algorithm, synchronization protocol, ARA integration or hosted service.
 
+## New feature names
+
+| Date | Name | Decision |
+| --- | --- | --- |
+| 2026-12-15 | Monitor Input on Record-Enabled Tracks (`options.monitor_record_enabled_input`) | Says what the option does in ordinary words; the incumbent's own name for this option is not used. No trademark register search was run (rule 4 of the naming standard): the name describes the behaviour rather than branding it |
+
 ## Deferred to RFC-0029
 
 Some names are still being decided, so they keep the incumbent's label and nothing here renames them: AudioSuite (the menu, its process window title, `AudioSuite Process`, the task-manager note and the README wording), Elastic Audio, Elastic Properties, "Enable Elastic Audio on New Tracks" and the Preferences section that holds it, TrackPunch, Pitch Shift Legacy and Time Compression Expansion. RFC-0029 settles whether first-party feature names change at all; renaming ahead of it produced labels that had to be withdrawn, so the mapping waits for the RFC instead.

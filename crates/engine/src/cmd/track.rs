@@ -23,7 +23,7 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("track.group", "Group...", ["Track"], Some("Cmd+G"), "{name?, tracks?, edit?: true, mix?: true}", has_selection, group),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
         cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
-        cmd!("track.group_modify", "Modify Group", [], None, "{group: id|name, name?, tracks?, edit?, mix?}", always, modify_group),
+        cmd!("track.group_modify", "Modify Group", [], None, "{group: id|name, name?, tracks?, edit?, mix?, color?: [r,g,b]}", always, modify_group),
         cmd!(
             "track.duplicate",
             "Duplicate...",
@@ -64,7 +64,15 @@ pub fn specs() -> Vec<CommandSpec> {
         cmd!("track.delete", "Delete", ["Track"], None, "{tracks?}", has_selection, delete),
         cmd!("track.rename", "Rename Track", [], None, "{track, name}", has_tracks, rename),
         cmd!("track.comments", "Track Comments", [], None, "{track, comments}", has_tracks, comments),
-        cmd!("track.color", "Track Color", [], None, "{tracks?, color: [r,g,b] | palette index}", has_selection, color),
+        cmd!(
+            "track.color",
+            "Track Color",
+            [],
+            None,
+            "{tracks?, color: [r,g,b] | automatic track colour 0..15 (wraps) | \"default\"} or {tracks?, swatch: Color Palette swatch 0..68, row by row}; replies {color: [r,g,b]}, or for \"default\" {colors: [[r,g,b], ...]}, one per track",
+            has_selection,
+            color
+        ),
         cmd!(
             "track.height",
             "Track Height",
@@ -89,7 +97,15 @@ pub fn specs() -> Vec<CommandSpec> {
             |t| t.hidden
         )),
         cmd!("track.pin", "Pin Track", [], None, "{tracks?}", has_selection, |e, p| flag(e, p, "track.pin", |t, v| t.pinned = v, |t| t.pinned)),
-        cmd!("track.move", "Move Track", [], None, "{track, to: index}", has_tracks, move_track),
+        cmd!(
+            "track.move",
+            "Move Track",
+            [],
+            None,
+            "{track | tracks, to: index in the list without the moved blocks, folder?: folder track or null for the top level} — moves the tracks with their folder members, together and in their order; they join the folder of the track they land before unless `folder` says",
+            has_tracks,
+            move_track
+        ),
         cmd!("track.freeze", "Freeze", ["Track"], None, "{tracks?}", has_selection, |e, p| flag(
             e,
             p,
@@ -439,17 +455,31 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(n)
         }
     };
+    let color = match p.get("color") {
+        None => None,
+        Some(Value::Array(a)) if a.len() == 3 => {
+            let ch: Vec<u8> = a.iter().filter_map(Value::as_u64).filter_map(|v| u8::try_from(v).ok()).collect();
+            match ch[..] {
+                [r, g, b] => Some([r, g, b]),
+                _ => return Err(bad(CMD, "`color` components must be integers 0..=255")),
+            }
+        }
+        Some(_) => return Err(bad(CMD, "`color` must be [r,g,b]")),
+    };
     let s = e.session_mut();
     let Some(gr) = s.groups.iter_mut().find(|x| x.id == g) else { return Err(bad(CMD, "unknown `group`")) };
     if let Some(n) = name {
         gr.name = n;
+    }
+    if let Some(c) = color {
+        gr.color = c;
     }
     if let Some(m) = members {
         gr.members = m;
     }
     gr.edit = bool_or(p, "edit", gr.edit);
     gr.mix = bool_or(p, "mix", gr.mix);
-    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix}))
+    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color}))
 }
 
 fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -484,6 +514,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
             nt.mixer.sends.iter_mut().for_each(|i| *i = None);
         }
         out.push(nt.id);
+        // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
     s.edit.selected_tracks = out.clone();
@@ -676,22 +707,15 @@ fn move_to_folder(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    // A new folder made among another folder's members sits at the top level; `Engine::execute`
+    // then moves it after that folder's remaining members.
     place_under(s, fid, &tracks);
     Ok(json!({"folder": fid, "bus": bus}))
 }
 
 /// Whether `track` sits inside `folder`, directly or through nested folders.
 fn in_folder(s: &Session, track: TrackId, folder: TrackId) -> bool {
-    let mut current = s.track(track).and_then(|track| track.folder);
-    // The depth cap guards against a cyclic folder chain in a hostile session file.
-    for _ in 0..64 {
-        match current {
-            Some(parent) if parent == folder => return true,
-            Some(parent) => current = s.track(parent).and_then(|track| track.folder),
-            None => return false,
-        }
-    }
-    false
+    crate::folders::is_inside(s, track, folder)
 }
 
 /// Keep a folder's members together immediately below it, preserving their relative order.
@@ -952,13 +976,36 @@ fn comments(e: &mut Engine, p: &Value) -> Result<Value> {
 
 fn color(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.color", p)?;
-    let c = match p.get("color") {
-        Some(Value::Array(a)) if a.len() == 3 => {
+    let c = match (p.get("color"), p.get("swatch")) {
+        (Some(_), Some(_)) => return Err(bad("track.color", "give `color` or `swatch`, not both")),
+        // A Color Palette swatch, counted row by row; one past the last is refused rather than wrapped.
+        (None, Some(v)) => v
+            .as_u64()
+            .and_then(|i| usize::try_from(i).ok())
+            .and_then(soundcraft_model::palette_index_color)
+            .ok_or_else(|| bad("track.color", "`swatch` must be a Color Palette index 0..68"))?,
+        (Some(Value::Array(a)), None) if a.len() == 3 => {
             let v: Vec<u8> = a.iter().map(|x| x.as_u64().unwrap_or(0).min(255) as u8).collect();
             [v.first().copied().unwrap_or(0), v.get(1).copied().unwrap_or(0), v.get(2).copied().unwrap_or(0)]
         }
-        Some(v) if v.is_u64() => soundcraft_model::TRACK_COLORS.get(v.as_u64().unwrap_or(0) as usize % 16).copied().unwrap_or([128, 128, 128]),
-        _ => return Err(bad("track.color", "`color` must be [r,g,b] or a palette index")),
+        // Each track's own automatic colour, the one a new track gets in its place.
+        (Some(Value::String(d)), None) if d == "default" => {
+            let s = e.session_mut();
+            let mut colors = Vec::new();
+            for t in &tracks {
+                let color = default_track_color(s, *t);
+                if let Some(tr) = s.track_mut(*t) {
+                    tr.color = color;
+                    colors.push(color);
+                }
+            }
+            return Ok(json!({"colors": colors}));
+        }
+        // A number keeps its meaning from before the Color Palette: one of the 16 automatic track colours.
+        (Some(v), None) if v.is_u64() => {
+            soundcraft_model::TRACK_COLORS.get(v.as_u64().unwrap_or(0) as usize % 16).copied().unwrap_or([128, 128, 128])
+        }
+        _ => return Err(bad("track.color", "`color` must be [r,g,b], a track colour index or \"default\", or give `swatch`")),
     };
     let s = e.session_mut();
     for t in &tracks {
@@ -967,6 +1014,16 @@ fn color(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     Ok(json!({"color": c}))
+}
+
+/// The automatic colour of `track`: the one a new track gets when it is added where `track` stands, counting the
+/// tracks before it other than Master. Master's is the grey `Session::add_track` gives it.
+fn default_track_color(s: &Session, track: TrackId) -> [u8; 3] {
+    if s.track(track).is_some_and(|t| t.kind == TrackKind::Master) {
+        return [140, 140, 140];
+    }
+    let before = s.tracks.iter().take_while(|t| t.id != track).filter(|t| t.kind != TrackKind::Master).count();
+    soundcraft_model::TRACK_COLORS.get(before % soundcraft_model::TRACK_COLORS.len()).copied().unwrap_or([128, 128, 128])
 }
 
 fn height(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -1044,15 +1101,98 @@ fn view(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"view": v}))
 }
 
+/// Move a track with its whole folder block (itself and every descendant). `to` counts in the track
+/// list with that block taken out, so it can never land inside the block. The block takes the
+/// folder of the track it lands before (the top level at the end): dropping before a folder's
+/// member makes it a member, before a top-level track takes it out. `folder` (a folder track, or
+/// `null` for the top level) chooses the folder instead; `to` then moves to the nearest place in
+/// that folder that splits no other folder. Outputs follow the new folder the way
+/// `track.move_to_folder` and `track.remove_from_folder` route them.
 fn move_track(e: &mut Engine, p: &Value) -> Result<Value> {
-    let t = track_param(e, "track.move", p, "track")?.ok_or_else(|| bad("track.move", "`track` required"))?;
-    let to = i64_or(p, "to", 0).max(0) as usize;
-    let s = e.session_mut();
-    if let Some(i) = s.track_index(t) {
-        let tr = s.tracks.remove(i);
-        s.tracks.insert(to.min(s.tracks.len()), tr);
+    // `tracks` moves several at once; `track` one. Never the selection: a drag names what it moves.
+    let picked = if let Some(tracks) = p.get("tracks") {
+        if !tracks.is_array() {
+            return Err(bad("track.move", "`tracks` must be a list of track ids or names"));
+        }
+        tracks_required(e, "track.move", p)?
+    } else {
+        vec![track_param(e, "track.move", p, "track")?.ok_or_else(|| bad("track.move", "`track` or `tracks` required"))?]
+    };
+    // Saturated, so a huge `to` stays "past the end" where `usize` is 32 bits instead of wrapping to the start.
+    let to = usize::try_from(i64_or(p, "to", 0).max(0)).unwrap_or(usize::MAX);
+    let chosen = match p.get("folder") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(_) => Some(Some(track_param(e, "track.move", p, "folder")?.ok_or_else(|| bad("track.move", "`folder` required"))?)),
+    };
+    let s = e.session();
+    // Plan on track ids, on the order the folder rule gives, so a session that breaks it is mended too.
+    let order = crate::folders::folder_order(s);
+    let moved = crate::folders::moved_with(s, &order, &picked);
+    let carried: std::collections::HashSet<TrackId> = moved.iter().copied().collect();
+    let parents = crate::folders::parent_links(s);
+    let parent = |id: TrackId| parents.get(&id).copied();
+    // The moved tracks whose folder can change: those not carried inside another moved block.
+    let heads: Vec<TrackId> = moved.iter().filter(|id| !parent(**id).is_some_and(|f| carried.contains(&f))).copied().collect();
+    let rest: Vec<TrackId> = order.iter().filter(|id| !carried.contains(id)).copied().collect();
+    let (at, folder) = match chosen {
+        None => {
+            let at = to.min(rest.len());
+            // In a folder cycle the row below can sit in a moved track's folder; the move then goes to the top level
+            // rather than make a track its own folder, as an explicit `folder` naming a moved track is refused.
+            (at, rest.get(at).and_then(|next| parent(*next)).filter(|f| !carried.contains(f)))
+        }
+        Some(folder) => {
+            if let Some(f) = folder
+                && (!s.track(f).is_some_and(Track::is_folder) || carried.contains(&f))
+            {
+                return Err(bad("track.move", "`folder` must be a folder track outside the moved tracks' own blocks"));
+            }
+            // The places that keep every block whole: before each of the folder's own tracks, or after its last.
+            let (first, last) = match folder {
+                Some(f) => {
+                    let start = rest.iter().position(|id| *id == f).map_or(0, |i| i + 1);
+                    (start, start + crate::folders::block_len(&parents, f, rest.get(start..).unwrap_or_default()))
+                }
+                None => (0, rest.len()),
+            };
+            let at = (first..=last)
+                .filter(|q| *q == last || rest.get(*q).is_some_and(|next| parent(*next) == folder))
+                .min_by_key(|q| q.abs_diff(to))
+                .unwrap_or(last);
+            (at, folder)
+        }
+    };
+    let mut new_order = rest;
+    new_order.splice(at..at, moved.iter().copied());
+    let changes: Vec<(TrackId, Option<TrackId>)> = heads.iter().map(|h| (*h, parent(*h))).filter(|(_, old)| *old != folder).collect();
+    if s.tracks.iter().map(|track| track.id).eq(new_order.iter().copied()) && changes.is_empty() {
+        return Ok(json!({"moved": false, "index": at, "folder": folder.map(|f| f.0)}));
     }
-    Ok(json!({}))
+    let new_bus = folder.and_then(|f| folder_bus(s, f));
+    // Each changed head's old bus, looking each old folder up once: a large selection leaving a few folders, or
+    // entering one, costs one pass over the tracks below rather than a search of the list per head.
+    let mut buses: std::collections::HashMap<TrackId, Option<Route>> = std::collections::HashMap::new();
+    let changes: std::collections::HashMap<TrackId, Option<Route>> =
+        changes.into_iter().map(|(h, old)| (h, old.and_then(|f| buses.entry(f).or_insert_with(|| folder_bus(s, f)).clone()))).collect();
+    let s = e.session_mut();
+    crate::folders::apply_order(s, &new_order);
+    for moved in &mut s.tracks {
+        let Some(old_bus) = changes.get(&moved.id) else { continue };
+        moved.folder = folder;
+        if old_bus.is_some() && Some(&moved.mixer.output) == old_bus.as_ref() {
+            moved.mixer.output = new_bus.clone().unwrap_or(Route::Main);
+        } else if let Some(bus) = &new_bus
+            && moved.mixer.output == Route::Main
+        {
+            moved.mixer.output = bus.clone();
+        }
+    }
+    // A move that breaks a folder cycle can leave a folder before its new parent: put the order right here, so the
+    // index reported is where the first moved track ends up.
+    crate::folders::normalize_folder_order(s);
+    let index = moved.first().and_then(|first| s.tracks.iter().position(|t| t.id == *first)).unwrap_or(at);
+    Ok(json!({"moved": true, "index": index, "folder": folder.map(|f| f.0)}))
 }
 
 fn commit(e: &mut Engine, p: &Value) -> Result<Value> {

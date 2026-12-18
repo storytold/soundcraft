@@ -26,6 +26,7 @@ mod mix;
 mod more_util;
 mod options;
 mod plugin_state;
+mod plugins;
 mod query;
 mod room_tone;
 pub(crate) mod sampler;
@@ -41,6 +42,8 @@ mod view;
 mod view_more;
 mod vst3;
 mod zoom_toggle;
+
+pub use mix::{send_level_target, send_slot_target};
 
 #[cfg(test)]
 mod panic_probe {
@@ -65,6 +68,8 @@ mod panic_probe {
 
 pub use clip_more::is_looped;
 pub use file::bounce_job;
+pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
+pub use midi::{MidiEditorTool, MidiEditorView};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;
@@ -163,6 +168,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(vst3::specs());
         v.extend(surround::specs());
         v.extend(plugin_state::specs());
+        v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
         v.extend(video::specs());

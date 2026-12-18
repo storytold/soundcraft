@@ -1393,8 +1393,12 @@ name = "craft-audio"
 version = "0.1.0"
 source = "git+https://github.com/storytold/craft-libs?rev=bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6#bfbec1dcfbcdd7ba46d1e862e2824f3c261a15f6"
 dependencies = [
+ "craft-behavior",
  "craft-media",
+ "craft-theme",
+ "craft-ui",
  "craft-xml",
+ "egui",
  "log",
  "serde",
  "symphonia",
@@ -6603,6 +6607,7 @@ dependencies = [
  "chrono",
  "clap",
  "craft-audio",
+ "craft-automation",
  "craft-control",
  "craft-nightly",
  "craft-update",
@@ -6834,6 +6839,7 @@ dependencies = [
  "soundcraft-video",
  "soundcraft-vst3-host",
  "toml",
+ "unicode-segmentation",
  "web-time",
  "zbus",
 ]
