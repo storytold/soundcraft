@@ -6,7 +6,7 @@ input), and every command is reachable from:
 
 | Surface | How |
 |---|---|
-| Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`) |
+| Desktop app control channel | `soundcraft --control <port>` (`0` = pick a free port; printed as `SOUNDCRAFT_CONTROL_PORT=…`, then the run's token file as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`; see [Signing in](#signing-in)) |
 | CLI against a running app | `soundcraft-cli app --port <port> <method or command id> [JSON]` (see [cli.md](cli.md)) |
 | Headless CLI | `soundcraft-cli run --demo --cmd 'mix.volume={"track":"Kick","db":-6}' --bounce out.wav` |
 | MCP (open window) | Let agents in (without the suite's `AI-MCP` flag, *Let AI agents use this window* and *Allow Agent Control* on *Preferences › AI Agents*; with it, the ArtCraft Launcher's *Settings › AI agents* switch), then your MCP client starts plain `soundcraft-cli mcp` by absolute path: the open window, files kept to the agent folders. With agents not let in, plain `mcp` works headless without file confinement ([mcp.md](mcp.md)) |
@@ -46,6 +46,68 @@ Newline-delimited JSON over TCP on `127.0.0.1`. One request per line, one reply 
 
 Errors: `{"id": 1, "ok": false, "error": "bad parameters for `mix.volume`: no track named `Nope`"}`. A line that is not a JSON object with a string `method` gets one error reply, and the connection is closed.
 
+### Signing in
+
+Each run of `soundcraft --control <port>` makes a new random token and keeps it in a file only
+your user account can read: `control-<port>.token` in the settings folder (see
+`SOUNDCRAFT_CONFIG_DIR` above), or `soundcraft-control-<port>.token` in the temp folder when the
+run has no settings folder. The app prints the file's path as `SOUNDCRAFT_CONTROL_TOKEN_FILE=…`;
+the token itself is never printed or logged. If the token can't be made, no control server starts.
+The file is removed when the app quits; one a crash left behind is replaced by the next run on that
+port.
+
+A connection must sign in before its first request. Either send the token in one line:
+
+```json
+{"id": 0, "method": "auth", "params": {"token": "<the file's content>"}}
+{"id": 0, "ok": true, "result": {"authenticated": true}}
+```
+
+or use the challenge handshake, which never sends the token and lets the client check that the
+app holds it before revealing anything: `auth.challenge {clientNonce}` is answered with
+`{serverNonce, serverProof}`, then `auth {proof}` signs in (the same handshake as the agents
+channel; `soundcraft-cli app` and `mcp --connect` use it, reading the token file themselves).
+Anything else before signing in is answered `authentication required` and the connection closes,
+except a line over 1 MiB, which is answered with a line-length error and the same close.
+A connection has 10 seconds to sign in, with lines of at most 1 MiB until it has; after that, a
+connection that sends nothing for 10 minutes is closed, without a reply line.
+
+`soundcraft-cli app` reads the file `--token-file` names, else `SOUNDCRAFT_CONTROL_TOKEN_FILE`'s.
+Without either it looks in its own settings folder and the temp folder, newest file first, and
+tries the other file if the app can't prove it holds the newest one's token (a file's time can be
+off after a clock change). Known limit: the CLI doesn't find the token of an app that keeps its
+settings elsewhere, such as a portable app (`portable.txt` beside it, settings in
+`SoundCraftData`) or one started with another `SOUNDCRAFT_CONFIG_DIR`. Pass the path the app
+printed, with `--token-file` or `SOUNDCRAFT_CONTROL_TOKEN_FILE`; the CLI's error says so.
+
+#### What the token does, and what it doesn't
+
+The token authenticates the local operator channel: only a program that can read your account's
+files can sign in and drive the app. It doesn't confine that channel or keep its files on this
+computer's own disks:
+
+- **No agent folders.** Unlike the agents channel, a signed-in `--control` client may open and save
+  files anywhere your account can (`agent.folders` says `unrestricted: true`). For confined file
+  access, use the agents channel or `soundcraft-cli mcp` with automation roots ([mcp.md](mcp.md)).
+- **A check of how a path is written, not of where it lives.** On Windows, a path written as a path
+  on another computer (`\\server\share\...`, `\\?\UNC\...`), a device path, or a path through a
+  link whose own text leads to one, is refused before anything opens it (opening a network path
+  connects to that computer). Redirection that Windows does without a link showing it isn't
+  caught: a drive letter Windows points at a network folder (a mapped drive, or a substituted
+  letter for one) is allowed, so requests can still read and write on that network folder. A link
+  on the drive whose text names another computer or another share is still refused.
+
+  Where a link can't be judged from its text, the check refuses rather than follows it: a link
+  whose target can't be read, more than 40 links in a row, a link to a name Windows trims (one
+  ending in a dot or a space, which a `\\?\` spelling can hold), and a folder the app isn't
+  allowed to look into. A request naming such a path fails. A link whose text reads fine but whose
+  target doesn't exist isn't refused by the check; reading through it then fails as file not
+  found. Media an imported document names through a refused link isn't read through that link,
+  though the import may still find a file of the same name in the media folder you chose.
+
+  On macOS, Linux and FreeBSD paths aren't checked at all: a network mount is an ordinary folder
+  there.
+
 ## Methods
 
 | Method | Params | What it does |
@@ -66,7 +128,7 @@ Errors: `{"id": 1, "ok": false, "error": "bad parameters for `mix.volume`: no tr
 | `ui.move` | `{x, y}` | Move the pointer. |
 | `ui.key` | `{key, cmd?, shift?, alt?, ctrl?}` | Key press (`Space`, `Enter`, `A`, `F7`, `=`…). |
 | `ui.text` | `{text}` | Type text into the focused field. At most 64 KiB of UTF-8 text per request. |
-| `ui.screenshot` | `{path?}` | PNG of the window (base64 in `png_base64` when no path). Exactly one reply per request. A request is bound to the window geometry, focus state and open session it was admitted for. A geometry or DPI change is retried within its 8 s deadline, then fails `screenshot stale`; a change of focused window or of the open document cancels it (`screenshot canceled: focus changed` / `... the session changed`) because those pixels must not be reported as a capture of the new state. It can also fail `screenshot queue full` (8 pending, 4 in flight), `screenshot too large` (64 MiB per image, 192 MiB aggregate **encoding peak**), `screenshot path longer than 4096 bytes`, or `screenshot unavailable: the window has no capturable size yet` (a first request before any window geometry is known, e.g. minimised before the first paint). Each request reserves its own worst-case encode peak — the captured RGBA image plus the raw copy, PNG buffer and base64 text built during encoding — so several small captures cannot retain or encode full-size images past the aggregate. The callback never writes a file: encoding and writing happen after collection, and a result arriving after the deadline returns `screenshot timed out` without creating the file. A native hidden/minimised window is asked for an explicit paint; browser hidden tabs cannot paint on request and time out. |
+| `ui.screenshot` | `{path?}` | PNG of the window (base64 in `png_base64` when no path). The file is written as exports are: checked against the agent folders on the agents channel, and never through a link that leads nowhere, into something that isn't a regular file, or into a hard-linked file. Exactly one reply per request. A request is bound to the window geometry, focus state and open session it was admitted for. A geometry or DPI change is retried within its 8 s deadline, then fails `screenshot stale`; a change of focused window or of the open document cancels it (`screenshot canceled: focus changed` / `... the session changed`) because those pixels must not be reported as a capture of the new state. It can also fail `screenshot queue full` (8 pending, 4 in flight), `screenshot too large` (64 MiB per image, 192 MiB aggregate **encoding peak**), `screenshot path longer than 4096 bytes`, or `screenshot unavailable: the window has no capturable size yet` (a first request before any window geometry is known, e.g. minimised before the first paint). Each request reserves its own worst-case encode peak — the captured RGBA image plus the raw copy, PNG buffer and base64 text built during encoding — so several small captures cannot retain or encode full-size images past the aggregate. The callback never writes a file: encoding and writing happen after collection, and a result arriving after the deadline returns `screenshot timed out` without creating the file. A native hidden/minimised window is asked for an explicit paint; browser hidden tabs cannot paint on request and time out. |
 | `app.quit` | `{}` | Quit. |
 | `agent.folders` | `{}` | The folders an agent request may open (`read_folder`) and save (`write_folder`) files in; on `--control`, `unrestricted: true`. |
 | `engine.execute {command: "ui.agent_settings"}` | `{controlPort?, readRoot?, writeRoot?, whenAppClosed?}` | The agent settings of Preferences › AI Agents and where the agents channel stands; with params, saves them. Refused for agents. |
@@ -143,6 +205,8 @@ Details below the FFT resolution can smear or be missed.
 
 ```sh
 P=$(soundcraft --demo --control 0 | sed -n 's/SOUNDCRAFT_CONTROL_PORT=//p')   # or read stderr
+# soundcraft-cli app finds the run's token file itself; for a portable app, add
+# --token-file <the SOUNDCRAFT_CONTROL_TOKEN_FILE path it printed>.
 soundcraft-cli app --port $P mix.solo '{"track":"Bass"}'
 soundcraft-cli app --port $P transport.play
 soundcraft-cli app --port $P ui.screenshot '{"path":"/tmp/shot.png"}'
