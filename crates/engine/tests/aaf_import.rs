@@ -221,6 +221,19 @@ fn rust_reader_turns_an_aaf_file_into_editable_tracks() {
 }
 
 #[test]
+fn preview_names_every_missing_wav_when_no_media_resolves() {
+    let f = AafFolder::new();
+    let names = ["Diálogo á #1.wav", "Ambiente estéreo.wav"];
+    for name in names {
+        std::fs::remove_file(f.dir.join(name)).unwrap();
+    }
+    let error = f.preview().unwrap_err().to_string();
+    for name in names {
+        assert!(error.contains(name), "{error}");
+    }
+}
+
+#[test]
 fn missing_media_is_reported_and_its_edits_skipped_without_failing_the_import() {
     let f = AafFolder::new();
     std::fs::remove_file(f.dir.join("Diálogo á #1.wav")).unwrap();
@@ -229,6 +242,8 @@ fn missing_media_is_reported_and_its_edits_skipped_without_failing_the_import() 
     let missing: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with("Missing media")).collect();
     assert_eq!(missing.len(), 1, "{missing:?}");
     assert!(missing[0].contains("Diálogo á #1.wav") && missing[0].contains("2 edit(s) skipped"), "{}", missing[0]);
+    // The file's original location is still shown, as the media folder only relinks by name.
+    assert!(missing[0].split("locator=").nth(1).is_some_and(|rest| !rest.starts_with(';')), "{}", missing[0]);
     // The dialogue track keeps its name but loses its two edits; the ambience edit is intact.
     assert_eq!(plan["tracks"][0]["clips"].as_array().unwrap().len(), 0);
     assert_eq!(plan["tracks"][1]["clips"].as_array().unwrap().len(), 1);
@@ -455,6 +470,9 @@ impl MonoWavAaf {
         Self::write(1, false, "mxf")
     }
     fn write(wav_channels: usize, embedded: bool, extension: &str) -> Self {
+        Self::with_lengths(wav_channels, embedded, extension, [96_000; 2])
+    }
+    fn with_lengths(wav_channels: usize, embedded: bool, extension: &str, lengths: [i64; 2]) -> Self {
         use craft_aaf::model::{CClip, CItem, CKind, CTrack, Composition, Document, Source};
         use craft_aaf::time::{FrameRate, Tick};
         static NEXT: AtomicU64 = AtomicU64::new(0);
@@ -484,7 +502,7 @@ impl MonoWavAaf {
                 frame_rate: FrameRate::FPS_25,
                 sample_rate: 48000,
                 bits: 16,
-                length: Tick::from_units(frames as i64, 48000),
+                length: Tick::from_units(lengths[i], 48000),
                 offset: Tick::ZERO,
                 start_tc: None,
                 tc_rate: FrameRate::FPS_25,
@@ -545,6 +563,78 @@ impl Drop for MonoWavAaf {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.dir);
     }
+}
+
+/// A linked WAV that doesn't match its descriptor is refused, and the message names that file, so
+/// a turnover of many files says which one to fix.
+#[test]
+fn a_linked_wav_that_differs_from_its_descriptor_is_named_in_the_error() {
+    // The second descriptor declares 72,000 samples; its WAV holds 96,000.
+    let f = MonoWavAaf::with_lengths(1, false, "wav", [96_000, 72_000]);
+    let err = f.preview().unwrap_err().to_string();
+    assert!(err.contains("Dialogue.A2.wav") && !err.contains("Dialogue.A1.wav"), "{err}");
+}
+
+/// A composition of linked WAVs with clip gain and a dissolve previews as the shared reader reads
+/// it: the gain is bypassed and the dissolve becomes a hard cut, and the preview says both.
+#[test]
+fn linked_wav_gain_and_dissolves_preview_with_notices() {
+    use craft_aaf::model::{CClip, CItem, CTransition, Gain};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let CItem::Clip(first) = cut(0, 0, 10) else { unreachable!() };
+    let gained = CItem::Clip(CClip { gain: Some(Gain::Constant(0.5)), ..first });
+    let dissolve = CItem::Transition(CTransition { len: Tick::from_units(4, 25), cut: Tick::from_units(2, 25), effect: "constant_power".into() });
+    f.write(&craft_aaf::model::Document {
+        compositions: vec![sound_composition("Processed", FrameRate::FPS_25, vec![gained, dissolve, cut(0, 19200, 10)])],
+        sources: vec![f.source("Linked.wav", 96000, false)],
+        ..Default::default()
+    });
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    assert!(p["plan"].get("embedded_aaf").is_none(), "{p}");
+    assert_eq!(p["plan"]["tracks"][0]["clips"].as_array().unwrap().len(), 2, "{p}");
+    let warnings = format!("{} {}", p["warnings"], p["plan"]["warnings"]);
+    assert!(warnings.contains("bypassed") && warnings.contains("hard cuts"), "{warnings}");
+}
+
+/// The shared reader checks each edit against its file descriptor's declared length before it
+/// looks for the file, so a missing recording whose master clip is longer than its descriptor
+/// fails the whole read. The older reader skips missing recordings before that check. Retrying
+/// with it keeps the valid audio importable, with the missing file reported.
+#[test]
+fn a_missing_wav_whose_edit_overruns_its_descriptor_imports_through_the_older_reader() {
+    use craft_aaf::model::{CItem, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    use soundcraft_interchange::aaf::{AafOptions, read_turnover_from};
+    let f = DocAaf::new();
+    let good = f.source("Good.wav", 96000, false);
+    // Two sources of one missing file: the first gives the file descriptor 0.2 s, the second a
+    // one-second master clip, which its one-second edit uses.
+    let short = f.source("Gone.wav", 9600, false);
+    std::fs::remove_file(f.dir.join("Gone.wav")).unwrap();
+    let long = craft_aaf::model::Source { length: Tick::from_units(48000, 48000), ..short.clone() };
+    let items = vec![cut(0, 0, 10), CItem::Filler(Tick::from_units(5, 25)), cut(2, 0, 25)];
+    f.write(&Document {
+        compositions: vec![sound_composition("Partly missing", FrameRate::FPS_25, items)],
+        sources: vec![good, short, long],
+        ..Default::default()
+    });
+
+    let options = AafOptions { composition: None, base_dir: &f.dir, default_name: "Doc" };
+    let mut media = soundcraft_engine::io::LocalMedia { media_dir: Some(std::fs::canonicalize(&f.dir).unwrap()) };
+    let shared = read_turnover_from(std::fs::File::open(f.path()).unwrap(), &options, &mut media).unwrap_err().to_string();
+    assert!(shared.contains("SourceClip exceeds file length"), "the shared reader alone refuses the file: {shared}");
+
+    let p = Engine::default().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap();
+    let plan = &p["plan"];
+    let missing: Vec<_> = plan["warnings"].as_array().unwrap().iter().filter_map(|w| w.as_str()).filter(|w| w.starts_with("Missing media")).collect();
+    assert!(missing.len() == 1 && missing[0].contains("Gone.wav"), "{missing:?}");
+    let mut e = Engine::default();
+    e.execute("file.import_aaf", &json!({"plan": plan, "media_dir": f.dir, "selected": [0]})).unwrap();
+    let clips: Vec<_> = e.session().tracks.iter().flat_map(|t| t.clips()).collect();
+    assert_eq!(clips.len(), 1, "the Good.wav edit");
+    let gone = |s: &soundcraft_model::Source| s.name == "Gone.wav" || std::path::Path::new(&s.path).file_name().is_some_and(|n| n == "Gone.wav");
+    assert!(!e.session().sources.iter().any(gone));
 }
 
 #[test]
@@ -693,6 +783,17 @@ fn sound_composition(name: &str, rate: craft_aaf::time::FrameRate, items: Vec<cr
         tracks: vec![CTrack { kind: CKind::Sound, name: "A1".into(), number: 1, channels: 1, items }],
         markers: Vec::new(),
     }
+}
+
+#[test]
+fn filler_only_preview_does_not_ask_to_relink_missing_files() {
+    use craft_aaf::model::{CItem, Document};
+    use craft_aaf::time::{FrameRate, Tick};
+    let f = DocAaf::new();
+    let composition = sound_composition("Silence", FrameRate::FPS_25, vec![CItem::Filler(Tick::from_units(25, 25))]);
+    f.write(&Document { compositions: vec![composition], ..Default::default() });
+    let err = existing().execute("file.preview_aaf", &json!({"path": f.path(), "media_dir": f.dir})).unwrap_err().to_string();
+    assert!(!err.is_empty() && !err.contains("Missing media"), "{err}");
 }
 
 /// One edit of `frames` (at 25 fps) from `source`, starting `start` samples into it.
@@ -1279,6 +1380,11 @@ fn a_source_at_another_rate_is_refused_for_its_rate_and_the_preview_names_both_r
 
 #[cfg(any(unix, windows))]
 fn recordings(f: &MonoWavAaf) -> impl Fn(usize, i32) -> Vec<u8> + use<> {
+    recordings_with_frames(f, 96_000)
+}
+
+#[cfg(any(unix, windows))]
+fn recordings_with_frames(f: &MonoWavAaf, frames: i32) -> impl Fn(usize, i32) -> Vec<u8> + use<> {
     use craft_media::mxf::{OpAtomPcm, PackageIds, Umid, write_opatom_pcm};
     use std::fs;
     let dir = std::path::absolute(&f.dir).unwrap();
@@ -1287,7 +1393,7 @@ fn recordings(f: &MonoWavAaf) -> impl Fn(usize, i32) -> Vec<u8> + use<> {
     move |i: usize, sign: i32| {
         let ids = PackageIds { file: Umid(named.file_references[&i].file_package_umid), ..PackageIds::from_seed("turnover", "dialogue") };
         let opts = OpAtomPcm { sample_rate: 48000, bits: 24, channels: 1, edit_rate: None, ids, timecode: None };
-        write_opatom_pcm(&opts, &(0..96000).map(|n| sign * (1_000_000 + (n % 251) * 20_000)).collect::<Vec<_>>()).unwrap()
+        write_opatom_pcm(&opts, &(0..frames).map(|n| sign * (1_000_000 + (n % 251) * 20_000)).collect::<Vec<_>>()).unwrap()
     }
 }
 
@@ -1459,6 +1565,99 @@ fn an_mxf_recording_is_only_looked_for_in_the_media_folder() {
         let src = e.session().sources.last().unwrap();
         assert_eq!(std::path::Path::new(&src.path).parent(), Some(media.as_path()), "{}", path.display());
     }
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn long_opatom_conflict_requires_resolution_before_streaming() {
+    let frames = (1 << 23) + 123;
+    let f = MonoWavAaf::with_lengths(1, false, "mxf", [frames, 96_000]);
+    let dir = std::path::absolute(&f.dir).unwrap();
+    let recording = recordings_with_frames(&f, frames as i32);
+    let conflict = dir.join("other.mxf");
+    std::fs::write(dir.join("Dialogue.A1.mxf"), recording(0, 1)).unwrap();
+    std::fs::write(&conflict, recording(0, -1)).unwrap();
+    let mut e = Engine::default();
+    let catalog = json!({"enabled":true,"folders":[dir]});
+    e.execute("media.configure", &catalog).unwrap();
+    let preview = f.preview().unwrap();
+    let report = e.execute("file.import_aaf", &json!({"plan":preview["plan"],"media_dir":dir,"selected":[0]})).unwrap();
+    assert!(report["offline"].to_string().contains("conflict"), "{report}");
+    e.execute("media.refresh", &json!({})).unwrap();
+    assert!(e.session().pool.is_empty());
+    std::fs::remove_file(conflict).unwrap();
+    e.execute("media.refresh", &json!({})).unwrap();
+    let check = |e: &Engine| {
+        let audio = e.session().pool.get(e.session().sources[0].id).unwrap();
+        assert!(soundcraft_mix::streamed(audio).is_some());
+        assert!(soundcraft_mix::source_span(audio, 0, 1).unwrap()[0][0] > 0.0);
+    };
+    check(&e);
+    let saved = json!({"path":dir.join("resolved.scraft")});
+    e.execute("session.save", &saved).unwrap();
+    drop(e);
+    let mut reopened = Engine::default();
+    reopened.execute("media.configure", &catalog).unwrap();
+    reopened.execute("session.open", &saved).unwrap();
+    check(&reopened);
+}
+
+/// Only the first MXF exists. The missing reel has a large descriptor but
+/// consumes no decoded PCM. Both sets of edits must survive the round trip.
+#[cfg(any(unix, windows))]
+#[test]
+fn long_opatom_turnover_streams_across_save_and_reopen() {
+    let frames = (1 << 23) + 123;
+    let f = MonoWavAaf::with_lengths(1, false, "mxf", [frames, 1 << 30]);
+    let path = f.dir.join("Dialogue.A1.mxf");
+    std::fs::write(&path, recordings_with_frames(&f, frames as i32)(0, 1)).unwrap();
+    let preview = f.preview().unwrap();
+    let mut e = Engine::default();
+    let args = json!({"plan":preview["plan"], "media_dir":f.dir, "selected":[0,1]});
+    let report = e.execute("file.import_aaf", &args).unwrap();
+    assert_eq!(report["offline"].as_array().unwrap().len(), 1, "{report}");
+    let check = |e: &Engine| {
+        let s = e.session();
+        let source = |i: usize| s.tracks[i].clips()[0].source().unwrap();
+        let audio = s.pool.get(source(0)).unwrap();
+        assert!(soundcraft_mix::streamed(audio).is_some());
+        assert_eq!(soundcraft_mix::source_frames(audio), frames as usize);
+        assert!(!s.pool.contains(source(1)));
+        assert_eq!(s.tracks[1].clips()[1].source_offset(), 16_000);
+        for start in [soundcraft_mix::STREAM_BLOCK - 1, frames as usize - 3] {
+            let samples = soundcraft_mix::source_span(audio, start, 3).unwrap();
+            assert_eq!(samples[0].len(), 3);
+            for (i, v) in samples[0].iter().enumerate() {
+                let expected = (1_000_000 + ((start + i) % 251) * 20_000) as f32 / 8_388_608.0;
+                assert!((v - expected).abs() < 1e-6, "{start} + {i}: {v} vs {expected}");
+            }
+        }
+    };
+    check(&e);
+    let session = json!({"path": f.dir.join("Long.scraft")});
+    e.execute("session.save", &session).unwrap();
+    drop(e);
+    let mut reopened = Engine::default();
+    reopened.execute("session.open", &session).unwrap();
+    check(&reopened);
+}
+
+#[cfg(any(unix, windows))]
+#[test]
+fn opatom_preflight_rejects_oversize_and_checks_the_real_recording() {
+    let f = MonoWavAaf::mxf();
+    let preview = f.preview().unwrap();
+    let mut args = json!({"plan":preview["plan"], "media_dir":f.dir, "selected":[0]});
+    let mut e = Engine::default();
+    args["plan"]["sources"][0]["frames"] = json!((1_u64 << 30) + 1);
+    let err = e.execute("file.import_aaf", &args).unwrap_err();
+    assert!(err.to_string().contains("import memory limit"), "{err}");
+    assert!(e.session().tracks.is_empty());
+    std::fs::write(f.dir.join("Dialogue.A1.mxf"), recordings(&f)(0, 1)).unwrap();
+    args["plan"]["sources"][0]["frames"] = json!(1 << 24);
+    let report = e.execute("file.import_aaf", &args).unwrap();
+    assert!(report["offline"].to_string().contains("differs from the AAF"), "{report}");
+    assert!(e.session().pool.is_empty());
 }
 
 #[cfg(any(unix, windows))]

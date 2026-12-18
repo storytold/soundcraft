@@ -747,7 +747,7 @@ mod tests {
     /// catalog lacks is reported here, not a failure.
     #[test]
     fn source_strings_without_a_translation_are_reported() {
-        for (locale, lookup) in [("pt-BR", super::pt_br::translate as Lookup), ("zh-Hans", super::zh_hans::translate)] {
+        for (locale, lookup) in [("pt-BR", super::pt_br::translate as Lookup), ("zh-Hans", super::zh_hans::translate), ("he", super::he::translate)] {
             let (found, missing) = scan_source_strings(lookup);
             assert!(missing.len() < found, "{locale}: the scan found {found} strings and the catalog lacks {}", missing.len());
             if !missing.is_empty() {

@@ -2061,6 +2061,152 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "{name} clip preview" => "תצוגה מקדימה של הקליפ {name}",
         "{} folder" => "תיקיית {}",
         "{} folder: {}" => "תיקיית {}: {}",
+        " The tracks inside the folder stay in the session." => " הרצועות שבתוך התיקייה נשארות בסשן.",
+        "A kept window stays open; the reusable one shows the next insert you click" => {
+            "חלון קבוע נשאר פתוח; החלון לשימוש חוזר מציג את האינסרט הבא שנבחר בלחיצה"
+        }
+        "AAF imported, with {n} recording(s) offline." => "קובץ AAF יובא, כאשר {n} הקלטות אינן מקוונות.",
+        "AAF with embedded audio" => "AAF עם שמע מוטמע",
+        "Actions" => "פעולות",
+        "Another memory location already has this number." => "למיקום זיכרון אחר כבר יש מספר זה.",
+        "Apply to" => "החלה על",
+        "Blue" => "כחול",
+        "Brought {n} recording(s) online." => "הועלו למצב מקוון {n} הקלטות.",
+        "Cannot import: {}" => "לא ניתן לייבא: {}",
+        "Click to change or remove the send" => "לחיצה לשינוי או להסרת השליחה",
+        "Click to choose a plugin. {many}" => "לחיצה לבחירת תוסף. {many}",
+        "Click to replace the plugin" => "לחיצה להחלפת התוסף",
+        "Clipped: click to clear the clip lights" => "קטימה (Clip): לחיצה לניקוי נוריות הקטימה",
+        "Clips cannot be set to no color yet; they are unchanged" => "עדיין לא ניתן להגדיר קליפים ללא צבע; הם נותרו ללא שינוי",
+        "Clips retain all available audio before and after each edit." => "הקליפים שומרים את כל השמע הזמין לפני ואחרי כל עריכה.",
+        "Color" => "צבע",
+        "Color {column}, row {row}" => "צבע עמודה {column}, שורה {row}",
+        "Copy full sources when saving" => "העתקת מקורות מלאים בעת השמירה",
+        "Current color" => "צבע נוכחי",
+        "Current color {code}" => "צבע נוכחי {code}",
+        "Current color: nothing selected" => "צבע נוכחי: לא נבחר דבר",
+        "Delete the track \"{name}\"?" => "מחיקת הרצועה \"{name}\"?",
+        "Delete {n} tracks ({names})?" => "מחיקת {n} רצועות ({names})?",
+        "Done: {action}" => "הושלם: {action}",
+        "Draw" => "ציור",
+        "Enter on a focused slot, with the same keys, acts as a click" => "מקש Enter בחריץ ממוקד, עם אותם מקשי עזר, פועל כלחיצה",
+        "Erase" => "מחיקה",
+        "Found {n} recording(s) in the Media Folders." => "נמצאו {n} הקלטות בתיקיות המדיה.",
+        "Frequency response" => "תגובת תדר",
+        "Fretboard (not available yet)" => "לוח שריגים (עדיין לא זמין)",
+        "Green" => "ירוק",
+        "Grid: {value}" => "רשת: {value}",
+        "Hold Color" => "קיבוע צבע",
+        "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks" => {
+            "החזקת {selected} בעת בחירת תוסף מוסיפה אותו לרצועות שנבחרו, ו-{all} לכל הרצועות"
+        }
+        "In folder {}" => "בתיקייה {}",
+        "In folder {}, inside {}" => "בתיקייה {}, בתוך {}",
+        "Insert bypass: {} bypassed, {} active" => "עקיפת אינסרט: {} בעקיפה, {} פעילים",
+        "Insert {letter}" => "אינסרט {letter}",
+        "Inserted {plugin} on 1 track" => "התוסף {plugin} נוסף לרצועה אחת",
+        "Inserted {plugin} on {n} tracks" => "התוסף {plugin} נוסף ל-{n} רצועות",
+        "Keep the chosen color marked while the selection changes" => "שמירת הצבע שנבחר מסומן בעת שינוי הבחירה",
+        "Keep this window" => "קיבוע חלון זה",
+        "Link to the file instead of copying it" => "קישור לקובץ במקום העתקה",
+        "Link {name}" => "קישור {name}",
+        "Linked Media ({n} offline)" => "מדיה מקושרת ({n} לא מקוונות)",
+        "Linked {name}" => "קושר {name}",
+        "Locate source files in:" => "איתור קובצי מקור ב:",
+        "MXF recordings are not copied. They play from where they are, and are found in the Media Folders by their file package." => {
+            "הקלטות MXF אינן מועתקות. הן מתנגנות ממיקומן הנוכחי ומאותרות בתיקיות המדיה לפי חבילת הקבצים שלהן."
+        }
+        "Make Active" => "הפיכה לפעיל",
+        "Marker" => "סמן",
+        "Multichannel" => "רב-ערוצי",
+        "No color" => "ללא צבע",
+        "No markers in view." => "אין סמנים בתצוגה.",
+        "No markers on this track." => "אין סמנים ברצועה זו.",
+        "No template: a blank session at the sample rate chosen." => "ללא תבנית: סשן ריק בקצב הדגימה שנבחר.",
+        "Not connected: {folder}" => "לא מחובר: {folder}",
+        "Orange" => "כתום",
+        "Original color" => "צבע מקורי",
+        "Piano roll" => "גליל פסנתר",
+        "Pink" => "ורוד",
+        "Post-fader" => "אחרי פיידר",
+        "Prefer {folder}" => "העדפת {folder}",
+        "Purple" => "סגול",
+        "Quantize at {strength}% strength" => "קוונטיזציה בעוצמה של {strength}%",
+        "Quantize options" => "אפשרויות קוונטיזציה",
+        "Quantize with {swing}% swing" => "קוונטיזציה עם {swing}% סווינג",
+        "Red" => "אדום",
+        "Remove {folder}" => "הסרת {folder}",
+        "Replace Insert {} for {}" => "החלפת אינסרט {} עבור {}",
+        "Ruler" => "סרגל",
+        "S, Solo: Clear All Solos" => "S, Solo: ניקוי כל מצבי ה-Solo",
+        "Scanning plugins…" => "סריקת תוספים…",
+        "Select" => "בחירה",
+        "Static clip gain and transition lengths are transferred. See the import warnings for effects and approximations." => {
+            "עוצמת הקליפ הסטטית ואורכי המעברים מועברים. פירוט אפקטים וקירובים מופיע באזהרות הייבוא."
+        }
+        "Step Sequencer (not available yet)" => "סיקוונסר צעדים (עדיין לא זמין)",
+        "Stopped before the punch-in point: nothing was recorded" => "נעצר לפני נקודת ה-Punch-in: לא הוקלט דבר",
+        "Teal" => "טורקיז",
+        "The demo session, at its own sample rate of {hz} Hz." => "סשן ההדגמה, בקצב הדגימה שלו ({hz} Hz).",
+        "The end is before the start." => "הסיום מוקדם מההתחלה.",
+        "The end is not a position." => "הסיום אינו מיקום תקין.",
+        "The notes changed during the drag; nothing was erased" => "התווים השתנו במהלך הגרירה; דבר לא נמחק",
+        "The selected clips take the color in the Edit window too" => "הקליפים שנבחרו מקבלים את הצבע גם בחלון העריכה",
+        "The session plays the file from where it is. Moving or changing the file changes the session." => {
+            "הסשן מנגן את הקובץ ממיקומו הנוכחי. העברה או שינוי של הקובץ ישנו את הסשן."
+        }
+        "The session's grid is not a note value; the editor snaps to 1/16 notes" => "רשת הסשן אינה בערך תו; העורך נצמד לחלקי 1/16",
+        "The start is later than a session can reach." => "ההתחלה מאוחרת מהטווח המרבי של הסשן.",
+        "The start is not a position." => "ההתחלה אינה מיקום תקין.",
+        "The template's tracks, routing and settings, with no clips, at the template's sample rate." => {
+            "הרצועות, הניתוב וההגדרות של התבנית, ללא קליפים, בקצב הדגימה של התבנית."
+        }
+        "The tracks changed since Delete was chosen; nothing was deleted." => "הרצועות השתנו מאז שנבחרה מחיקה; דבר לא נמחק.",
+        "This track has no input to trim, but its saved trim of {db} dB still sets its level. Click to set it to 0 dB." => {
+            "לרצועה זו אין קלט לכוונון, אך ערך ה-Trim השמור של {db} dB עדיין קובע את עוצמתה. לחיצה תאפס אותו ל-0 dB."
+        }
+        "Transpose down a semitone" => "טרנספוזיציה מטה בחצי טון",
+        "Transpose down an octave" => "טרנספוזיציה מטה באוקטבה",
+        "Transpose up a semitone" => "טרנספוזיציה מעלה בחצי טון",
+        "Transpose up an octave" => "טרנספוזיציה מעלה באוקטבה",
+        "Type: AAF • external MXF recordings" => "סוג: AAF • הקלטות MXF חיצוניות",
+        "Type: AAF • external PCM WAV" => "סוג: AAF • PCM WAV חיצוני",
+        "Unspecified" => "לא צוין",
+        "Yellow" => "צהוב",
+        "reset PREAMP trim" => "איפוס PREAMP trim",
+        "{dest}, Send {which} level for {track}" => "{dest}, עוצמת שליחה {which} עבור {track}",
+        "{head}; {n} skipped: {why}" => "{head}; דולגו {n}: {why}",
+        "{letter}, Send {which} for {track}" => "{letter}, שליחה {which} עבור {track}",
+        "{names} and {n} more" => "{names} ועוד {n}",
+        "{name} at {at}." => "{name} ב-{at}.",
+        "{name} clip light" => "נורית קטימה {name}",
+        "{name} markers" => "סמני {name}",
+        "{name} starts at {start}." => "{name} מתחיל ב-{start}.",
+        "{name} · {notes} notes · {selected} selected · Pencil: add · drag: move/select · drag an end: resize · arrows: move · Delete: remove" => {
+            "{name} · {notes} תווים · {selected} נבחרו · עיפרון: הוספה · גרירה: הזזה/בחירה · גרירת קצה: שינוי אורך · חיצים: הזזה · Delete: הסרה"
+        }
+        "{name} · {notes} notes · {selected} selected · click or drag across notes: erase · Esc: cancel" => {
+            "{name} · {notes} תווים · {selected} נבחרו · לחיצה או גרירה על תווים: מחיקה · Esc: ביטול"
+        }
+        "{name} · {notes} notes · {selected} selected · drag: move/select · drag an end: resize · arrows: move · Delete: remove" => {
+            "{name} · {notes} תווים · {selected} נבחרו · גרירה: הזזה/בחירה · גרירת קצה: שינוי אורך · חיצים: הזזה · Delete: הסרה"
+        }
+        "{name}, folder track" => "{name}, רצועת תיקייה",
+        "{name}: offline" => "{name}: לא מקוון",
+        "{name}: playback read failed" => "{name}: קריאת הניגון נכשלה",
+        "{path}: its name isn't valid Unicode" => "{path}: השם אינו Unicode תקין",
+        "{place} is now a kept window" => "{place} הוגדר כחלון קבוע",
+        "{tracks} new tracks • {sources} audio sources" => "{tracks} רצועות חדשות • {sources} מקורות שמע",
+        "{value}, dotted" => "{value}, מנוקד",
+        "{value}, triplet" => "{value}, שלישון",
+        "{} folder, closed" => "תיקיית {}, סגורה",
+        "{} folder, open" => "תיקיית {}, פתוחה",
+        "{} track name" => "שם רצועה {}",
+        "{}, active" => "{}, פעיל",
+        "{}, bypassed" => "{}, בעקיפה",
+        "{}: click to open or close · Shift-click to keep an extra window · right-click to change" => {
+            "{}: לחיצה לפתיחה או סגירה · Shift-לחיצה לשמירת חלון נוסף · לחיצה ימנית לשינוי"
+        }
         _ => return error_translation(source),
     })
 }
