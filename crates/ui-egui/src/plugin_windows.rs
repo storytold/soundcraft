@@ -46,9 +46,9 @@ pub struct FocusRequests {
     /// its Inserts row) takes the focus instead when a whole pass draws no `back`, so the request
     /// can't wait for a hidden row and fire when it shows again.
     pub back_slot: Option<Slot>,
-    /// The copy of `back_slot` seen while waiting: its widget, and the viewport and pass it was
-    /// drawn in.
-    pub back_stand_in: Option<(egui::Id, egui::ViewportId, u64)>,
+    /// The copy of `back_slot` seen while waiting, in each viewport that drew one: the viewport,
+    /// the widget and the pass it was drawn in. Each viewport counts its own passes.
+    pub back_stand_in: Vec<(egui::ViewportId, egui::Id, u64)>,
     /// The slot widget each open window was opened from, for `back`.
     pub openers: Vec<(Slot, egui::Id)>,
     /// The slot whose menu was open last, so a window opened from that menu returns focus there.
@@ -65,7 +65,7 @@ impl FocusRequests {
     fn set_back(&mut self, at: Option<(Slot, egui::Id)>) {
         self.back = at.map(|(_, id)| id);
         self.back_slot = at.map(|(slot, _)| slot);
-        self.back_stand_in = None;
+        self.back_stand_in.clear();
     }
 }
 
@@ -259,12 +259,16 @@ pub(crate) fn slot_drawn(app: &mut SoundApp, at: Slot, resp: &egui::Response) {
         true
     } else if focus.back_slot == Some(at) {
         let (viewport, pass) = (resp.ctx.viewport_id(), resp.ctx.cumulative_pass_nr());
-        match focus.back_stand_in {
-            Some((id, v, p)) if v == viewport && p < pass && id == resp.id => true,
+        match focus.back_stand_in.iter_mut().find(|(v, ..)| *v == viewport) {
+            Some(&mut (_, id, p)) if p < pass && id == resp.id => true,
             // Another copy already stands in for this pass.
-            Some((_, v, p)) if v == viewport && p == pass => false,
-            _ => {
-                focus.back_stand_in = Some((resp.id, viewport, pass));
+            Some(&mut (_, _, p)) if p == pass => false,
+            Some(seen) => {
+                *seen = (viewport, resp.id, pass);
+                false
+            }
+            None => {
+                focus.back_stand_in.push((viewport, resp.id, pass));
                 false
             }
         }

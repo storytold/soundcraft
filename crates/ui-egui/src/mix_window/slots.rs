@@ -444,11 +444,9 @@ pub(crate) fn finish_bypass_gesture(app: &mut SoundApp, ctx: &egui::Context) {
     // Ids first: they read the context, which its data closures hold.
     let (active, seen_key, gesture) = (active_id(ctx), seen_id(ctx), gesture_id(ctx));
     let seen = ctx.data_mut(|d| d.remove_temp::<SlotsSeen>(seen_key)).filter(|s| s.pass == pass);
-    let mut state = ctx.data_mut(|d| {
-        let s = d.get_temp::<BypassGestureState>(gesture);
-        d.remove::<BypassGestureState>(gesture);
-        s
-    });
+    // Taken out and put back below, not cloned: the state carries the slots' places. Kept as an
+    // `Option`, which egui can take out of its storage without a copy.
+    let mut state = ctx.data_mut(|d| d.remove_temp::<Option<BypassGestureState>>(gesture)).flatten();
     if state.is_none() && seen.as_ref().is_none_or(|s| s.press.is_none()) {
         return;
     }
@@ -514,7 +512,7 @@ pub(crate) fn finish_bypass_gesture(app: &mut SoundApp, ctx: &egui::Context) {
             ctx.data_mut(|d| d.remove::<bool>(active));
         }
         Some(s) => ctx.data_mut(|d| {
-            d.insert_temp(gesture, s);
+            d.insert_temp(gesture, Some(s));
             d.insert_temp(active, true);
         }),
         None => ctx.data_mut(|d| d.remove::<bool>(active)),
