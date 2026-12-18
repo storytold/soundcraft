@@ -332,6 +332,17 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         app.plugin_browser.note = note;
         return;
     }
+    // A drop on a filled slot replaces what is there: the note says which plugin went.
+    let replaced = match target {
+        DropTarget::Insert(t, slot) => app
+            .engine
+            .session()
+            .track(t)
+            .and_then(|tr| tr.mixer.inserts.get(slot))
+            .and_then(Option::as_ref)
+            .map(|i| crate::mix_window::plugin_info(&i.plugin).map_or_else(|| i.plugin.clone(), |p| p.name.to_string())),
+        _ => None,
+    };
     let (command, params, track) = match target {
         DropTarget::Insert(t, slot) => ("mix.insert", json!({"track": t.0, "slot": slot, "plugin": drag.plugin}), t),
         DropTarget::Instrument(t) => ("mix.instrument", json!({"track": t.0, "plugin": drag.plugin}), t),
@@ -342,7 +353,13 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     let note = match result {
         Ok(v) => {
             warnings.extend(reply_warnings(&v));
-            with_warnings(crate::localized_format!("{plugin} inserted on {track}", plugin = drag.name, track = name(app, track)), &warnings)
+            let note = match replaced {
+                Some(old) => {
+                    crate::localized_format!("{plugin} inserted on {track}, replacing {old}", plugin = drag.name, track = name(app, track), old = old)
+                }
+                None => crate::localized_format!("{plugin} inserted on {track}", plugin = drag.name, track = name(app, track)),
+            };
+            with_warnings(note, &warnings)
         }
         Err(e) => crate::localized_format!("{plugin} not inserted: {e}", plugin = drag.name, e = crate::localization::error_text(&e)),
     };

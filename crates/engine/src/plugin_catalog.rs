@@ -373,14 +373,19 @@ impl PluginMarks {
                 (None, true)
             }
             Err(e) => {
-                (self.disk, self.content, self.readable) = (SavedMarks::default(), None, false);
+                // The settings last read stay in force for scans (as when the file's stamp can't be read) unless the
+                // file is moved aside below: only then is it gone, and the settings are none.
+                (self.content, self.readable) = (None, false);
                 // Moved aside under the save lock, and only if it is still unusable then: a save
                 // that replaced it meanwhile is never moved out of the way.
                 let lock = if held { None } else { SaveLock::take(&dir).ok() };
                 let aside = if held || lock.is_some() { free_aside_name(&dir) } else { None };
                 let kept = match aside {
                     Some(aside) if unusable(&path) => match crate::io::rename_path(&path, &aside) {
-                        Ok(()) => format!("; kept as {}", aside.display()),
+                        Ok(()) => {
+                            self.disk = SavedMarks::default();
+                            format!("; kept as {}", aside.display())
+                        }
                         Err(_) => String::new(),
                     },
                     _ => String::new(),

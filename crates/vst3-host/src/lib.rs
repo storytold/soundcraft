@@ -106,6 +106,9 @@ pub struct Vst3Descriptor {
 pub enum Vst3Error {
     #[error("cannot load VST3 plugin {0}: {1}")]
     Load(String, String),
+    /// The scanner could not start for this file, which says nothing about the file: the next scan reads it again.
+    #[error("cannot load VST3 plugin {0}: {1}")]
+    NotScanned(String, String),
     #[error("no VST3 plugin `{0}`")]
     NotFound(String),
     #[error("cannot create VST3 plugin `{0}`: {1}")]

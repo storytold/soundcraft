@@ -578,10 +578,27 @@ pub(crate) enum CacheUse {
     Refresh,
 }
 
+/// Why a file wasn't read. `retry`: the scanner could not start, which says nothing about the file, so the next scan
+/// reads it again instead of keeping this answer for the file as it is.
+pub(crate) struct ScanError {
+    pub(crate) why: String,
+    pub(crate) retry: bool,
+}
+
+impl ScanError {
+    fn file(why: String) -> Self {
+        Self { why, retry: false }
+    }
+
+    fn scanner(why: String) -> Self {
+        Self { why, retry: true }
+    }
+}
+
 /// Scans `bundles` in helpers (or from the cache): what each holds, or why it wasn't read, in file order. Needs
 /// [`enable`].
-pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<Vec<ClapDescriptor>, String>> {
-    let Some(config) = CONFIG.get() else { return bundles.iter().map(|_| Err("the plugin scan helpers are off".into())).collect() };
+pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<Vec<ClapDescriptor>, ScanError>> {
+    let Some(config) = CONFIG.get() else { return bundles.iter().map(|_| Err(ScanError::file("the plugin scan helpers are off".into()))).collect() };
     let started = Instant::now();
     start_progress(bundles.len());
     let cache = match (&config.cache, cache_use) {
@@ -638,7 +655,7 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     let (mut failed, mut crashed) = (0usize, 0usize);
     for ((bundle, outcome), stamp) in bundles.iter().zip(outcomes).zip(stamps) {
         let Some(outcome) = outcome else {
-            results.push(Err(format!("{} was not scanned", bundle.display())));
+            results.push(Err(ScanError::file(format!("{} was not scanned", bundle.display()))));
             continue;
         };
         match &outcome {
@@ -649,7 +666,7 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
             Outcome::Failed(e) => {
                 failed = failed.saturating_add(1);
                 log::warn!("{e}");
-                results.push(Err(e.clone()));
+                results.push(Err(ScanError::file(e.clone())));
             }
 
             Outcome::Crashed(how) => {
@@ -657,13 +674,13 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
                 let why =
                     format!("CLAP plugin {} crashed the plugin scanner ({how}); skipped until it changes or plugins are rescanned", bundle.display());
                 log::warn!("{why}");
-                results.push(Err(why));
+                results.push(Err(ScanError::file(why)));
             }
             Outcome::NotStarted(e) => {
                 failed = failed.saturating_add(1);
                 let why = format!("CLAP plugin {} was not scanned: {e}", bundle.display());
                 log::warn!("{why}");
-                results.push(Err(why));
+                results.push(Err(ScanError::scanner(why)));
                 continue;
             }
             Outcome::TimedOut => {
@@ -674,7 +691,7 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
                     TIMEOUT.as_secs()
                 );
                 log::warn!("{why}");
-                results.push(Err(why));
+                results.push(Err(ScanError::file(why)));
             }
         }
         // A clean refusal is not kept: it can come from a missing dependency, which the user may

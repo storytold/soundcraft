@@ -786,6 +786,29 @@ mod tests {
         let _ = std::fs::remove_dir_all(&agent);
     }
 
+    /// A file that can't be used right now (another save holds the lock, so it isn't moved aside) leaves the settings
+    /// last read in force for scans: a format the user switched off isn't scanned meanwhile.
+    #[test]
+    fn an_unusable_file_left_in_place_keeps_the_scan_settings() {
+        use crate::plugin_catalog::{Format, PREFS_FILE};
+        let dir = settings_dir("keep-scan-settings");
+        let file = dir.join(PREFS_FILE);
+        std::fs::write(&file, r#"{"formats_off": ["clap"]}"#).unwrap();
+        let mut marks = crate::plugin_catalog::PluginMarks::new(&dir);
+        let (note, readable) = marks.refresh(false);
+        assert!(note.is_none() && readable);
+        assert!(!marks.in_force().format_on(Format::Clap));
+        std::fs::write(&file, "{broken").unwrap();
+        let held = crate::io::try_lock_file(dir.join(crate::plugin_catalog::LOCK_FILE)).unwrap();
+        assert!(held.is_some());
+        let (note, readable) = marks.refresh(true);
+        drop(held);
+        assert!(note.is_some() && !readable, "the file is reported");
+        assert!(file.exists(), "and left in place");
+        assert!(!marks.in_force().format_on(Format::Clap), "the settings last read still steer scans");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_folder_that_refuses_writes_reports_unsaved_marks() {
         use crate::file_access::{AutomationRoots, confine};

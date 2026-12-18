@@ -497,6 +497,10 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         InsertTargets::One(t) => {
             let s = e.session_mut();
             let tr = s.track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
+            // As for many tracks: a track that can't take the plugin is refused, not given an insert that does nothing.
+            if let Some(reason) = insert_unsuitable(tr, info) {
+                return Err(bad("mix.insert", reason));
+            }
             let slot = explicit
                 .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
                 .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?;

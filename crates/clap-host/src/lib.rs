@@ -80,6 +80,9 @@ pub struct ClapDescriptor {
 pub enum ClapError {
     #[error("cannot load CLAP plugin {0}: {1}")]
     Load(String, String),
+    /// The scanner could not start for this file, which says nothing about the file: the next scan reads it again.
+    #[error("cannot load CLAP plugin {0}: {1}")]
+    NotScanned(String, String),
     #[error("no CLAP plugin `{0}`")]
     NotFound(String),
     #[error("cannot create CLAP plugin `{0}`: {1}")]

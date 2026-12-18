@@ -820,6 +820,18 @@ fn an_omitted_slot_with_no_eligible_track_still_gives_each_reason() {
     assert_eq!(reasons, ["no inserts on this kind of track"; 2]);
 }
 
+/// One named track that can't take inserts is refused, as it is among many: nothing is stored that processes nothing.
+#[test]
+fn an_insert_on_a_track_without_inserts_is_refused() {
+    let mut e = many_track_session();
+    let before = e.session().clone();
+    for track in ["Keys", "V"] {
+        let err = e.execute("mix.insert", &json!({"track": track, "plugin": "compressor"})).unwrap_err().to_string();
+        assert!(err.contains("no inserts on this kind of track"), "{track}: {err}");
+    }
+    assert_eq!(e.session(), &before, "nothing changed");
+}
+
 /// The reply gives the width the strip processes: a mono instrument track renders in stereo, a
 /// mono audio track in mono.
 #[test]

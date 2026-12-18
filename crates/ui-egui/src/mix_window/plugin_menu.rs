@@ -79,6 +79,14 @@ struct Hosted {
     format: &'static str,
 }
 
+impl Hosted {
+    /// The name with its vendor and format, so the builds of one plugin, and plugins of one name, are told apart.
+    fn full_name(&self) -> String {
+        let format = self.format;
+        if self.vendor.is_empty() { format!("{} ({format})", self.name) } else { format!("{} — {} ({format})", self.name, self.vendor) }
+    }
+}
+
 /// The hosts' plugin lists for an open menu; `None` for a host that hasn't scanned yet. Each list
 /// is read again only when its host's scan generation moves.
 #[derive(Default)]
@@ -207,7 +215,7 @@ fn favorites(ui: &mut Ui, marks: &MenuMarks, instruments: bool) -> Option<String
     let wanted = |id: &str, instrument: bool| instrument == instruments && marks.favorite(id) && !marks.hidden(id);
     let mut list: Vec<(String, String)> =
         soundcraft_dsp::plugins().iter().filter(|p| wanted(p.id, p.is_instrument)).map(|p| (p.id.to_string(), p.name.to_string())).collect();
-    list.extend(marks.hosted().filter(|d| wanted(&d.id, d.instrument)).map(|d| (d.id.clone(), d.name.clone())));
+    list.extend(marks.hosted().filter(|d| wanted(&d.id, d.instrument)).map(|d| (d.id.clone(), d.full_name())));
     if list.is_empty() {
         return None;
     }
@@ -406,9 +414,8 @@ fn plugin_search(ui: &mut Ui, search: &mut MenuSearch, instruments: bool, marks:
     let picked = search.rows(ui, n, 320.0, |ui, i, highlighted| match order[i] {
         (true, k) => menu_row(ui, highlighted, &marks.label(built_in[k].id, built_in[k].name)),
         (false, k) => {
-            let (p, format) = (hosted[k], hosted[k].format);
-            let label = if p.vendor.is_empty() { format!("{} ({format})", p.name) } else { format!("{} — {} ({format})", p.name, p.vendor) };
-            menu_row(ui, highlighted, &marks.label(&p.id, &label))
+            let p = hosted[k];
+            menu_row(ui, highlighted, &marks.label(&p.id, &p.full_name()))
         }
     });
     if n == 0 {
