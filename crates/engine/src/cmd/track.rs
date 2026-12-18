@@ -1594,10 +1594,13 @@ fn route(e: &mut Engine, p: &Value, input: bool) -> Result<Value> {
         r = if index == 0 { Route::Main } else { Route::Hardware(path.name.clone()) };
     }
     // A route names a bus or an output path, so no bus is made with an output path's name; an
-    // input cannot come from an output path either.
+    // input cannot come from an output path either. A hardware input ("In 1") or MIDI input name
+    // is an input whatever an output path is called.
     if let Route::Hardware(name) = &r
         && input
         && create_bus
+        && !name.to_ascii_lowercase().starts_with("in ")
+        && !name.starts_with("MIDI:")
         && s.outputs.iter().any(|path| path.name.eq_ignore_ascii_case(name))
     {
         return Err(bad("track.route", format!("`{name}` is an output path, not an input or a bus")));

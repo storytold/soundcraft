@@ -303,11 +303,15 @@ mod tests {
         e.execute("track.output", &json!({"tracks": [on_main], "output": "main"})).unwrap();
         e.execute("track.output", &json!({"tracks": [by_name], "output": "Monitor", "create_bus": false})).unwrap();
         e.execute("track.output", &json!({"tracks": [elsewhere], "output": "none"})).unwrap();
+        // `track.output` takes the main path's name as the main route; a session saved by an
+        // older build can still hold the name.
+        let named = new_track(&mut e, "D", "audio");
+        e.session_mut().track_mut(TrackId(named)).unwrap().mixer.output = Route::Hardware("Monitor".into());
         let s = e.session();
         assert_eq!(s.track(TrackId(on_main)).unwrap().mixer.output, Route::Main);
-        assert_eq!(s.track(TrackId(by_name)).unwrap().mixer.output, Route::Hardware("Monitor".into()));
+        assert_eq!(s.track(TrackId(by_name)).unwrap().mixer.output, Route::Main);
         for path in [json!({"kind": "main"}), json!({"kind": "output", "name": "Monitor"}), json!("main"), json!("monitor")] {
-            assert_eq!(users(&mut e, path.clone()), [on_main, by_name], "{path}");
+            assert_eq!(users(&mut e, path.clone()), [on_main, by_name, named], "{path}");
         }
     }
 

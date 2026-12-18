@@ -543,7 +543,10 @@ mod tests {
         app.run("track.input", json!({"tracks": [mic.0], "input": "In 1"})).unwrap();
         app.run("setup.io", json!({"action": "create_output", "name": "In 1", "first_channel": 2})).unwrap();
         app.run("track.output", json!({"tracks": [speaker.0], "output": "In 1", "create_bus": false})).unwrap();
-        app.run("setup.io", json!({"action": "create_bus", "name": "In 1"})).unwrap();
+        // A bus with the output path's name: no command gives a bus one (a route names a bus or an
+        // output path), but a loaded session can hold one, so the name is set on the session.
+        app.run("setup.io", json!({"action": "create_bus", "name": "Temp In 1"})).unwrap();
+        app.engine.session_mut().busses.iter_mut().find(|b| b.name == "Temp In 1").expect("the temporary bus").name = "In 1".into();
         app.run("track.input", json!({"tracks": [ret.0], "input": "In 1"})).unwrap();
         // Buses with names routing reads as the main output: no command gives a bus such a name, but a loaded
         // session can hold one, so the names are set on the session directly.

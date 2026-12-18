@@ -350,14 +350,22 @@ mod tests {
                 assert!(h.query_by_label(&last).is_none_or(|node| node.rect().top() >= 290.0), "{last} is beyond the initial viewport");
                 h.hover_at(h.get_by_label(first).rect().center());
                 h.run();
-                h.event(egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: egui::vec2(0.0, -100.0),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Wheel,
-                    modifiers: egui::Modifiers::NONE,
-                });
-                h.run();
+                // One wheel event scrolls at most about a window's height, so the wheel turns until
+                // the list stops moving: scrolled to its end (a few turns at most).
+                for _ in 0..8 {
+                    let before = h.query_by_label(&last).map(|node| node.rect().top());
+                    h.event(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, -100.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    h.run();
+                    if h.query_by_label(&last).map(|node| node.rect().top()) == before {
+                        break;
+                    }
+                }
                 h.get_by_label(&last).click();
                 h.run();
                 let track = h.state().engine.session().track(id).unwrap();
