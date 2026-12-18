@@ -94,6 +94,7 @@ mod tracks_list_folders;
 mod tracks_scroll_bar;
 mod unloop_dialog;
 mod value_forms;
+mod video_separate;
 mod waveform;
 mod window_configurations;
 mod window_shortcuts;
