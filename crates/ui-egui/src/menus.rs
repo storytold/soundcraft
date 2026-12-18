@@ -7,6 +7,9 @@
 use crate::{MainWindow, SoundApp};
 use serde_json::{Value, json};
 use soundcraft_engine::catalog;
+use soundcraft_model::{Session, TrackId};
+
+pub mod dynamic;
 
 /// UI-layer commands: (id, label, catalog path or "", shortcut).
 pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
@@ -21,21 +24,27 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.big_counter", "Big Counter", "Window > Big Counter", Some("Cmd+3")),
     ("window.memory_locations", "Memory Locations", "Window > Memory Locations", Some("Cmd+5")),
     ("window.undo_history", "Undo History", "Window > Undo History", None),
+    ("window.plugins", "Plugin Manager", "Window > Plugin Manager", None),
     ("window.clip_list", "Clip List", "Window > Clip List", None),
     ("window.track_list", "Track List", "View > Other Displays > Track List", None),
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
+    ("file.import_audio.cancel", "Cancel Import", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
     ("window.close", "Close Window", "Window > Close Window", Some("Cmd+W")),
     ("window.hide_floating", "Hide All Floating Windows", "Window > Hide All Floating Windows", Some("Cmd+Ctrl+W")),
+    ("window.plugin", "Show Plugin Window", "", None),
+    ("window.plugin_close", "Close Plugin Window", "", None),
+    ("window.plugin_keep", "Keep Plugin Window", "", None),
     ("window.midi_editor", "MIDI Editor", "Window > MIDI Editor", None),
     ("window.universe", "Universe", "View > Other Displays > Universe", Some("Alt+7")),
     ("window.video", "Video", "Window > Video", Some("Cmd+9")),
     ("window.video_universe", "Video Universe", "Window > Video Universe", None),
     ("window.automation", "Automation", "Window > Automation", Some("Cmd+4")),
     ("window.color_palette", "Color Palette", "Window > Color Palette", None),
+    ("window.color_palette_hold", "Hold Palette Color", "", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
     ("window.task_manager", "Task Manager", "Window > Task Manager", Some("Alt+'")),
@@ -83,6 +92,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.reduce_visual_effects", "Reduce Visual Effects", "", None),
     ("ui.undo_levels", "Levels of Undo", "", None),
     ("ui.sends_default", "Sends Default to", "", None),
+    ("ui.agent_settings", "Agent Settings", "", None),
 ];
 
 /// Extra catalog mappings handled by the UI layer.
@@ -112,7 +122,6 @@ fn mix_view_aliases() -> &'static [(&'static str, &'static str)] {
             "Minimal",
             "Mic Preamps",
             "Instruments",
-            "Object",
         ]
         .into_iter()
         .map(|sec| {
@@ -158,6 +167,9 @@ pub const AUDIOSUITE: &[(&str, &str)] = &[
 /// Commands that open a dialog when invoked from a menu (programmatic calls never do).
 const DIALOG_COMMANDS: &[&str] = &[
     "clip.clear",
+    "clip.unloop",
+    "track.delete",
+    "markers.add",
     "track.new",
     "file.bounce_mix",
     "session.new",
@@ -250,16 +262,33 @@ pub fn tree() -> Vec<MenuNode> {
         insert_path(&mut roots, line);
     }
     insert_path(&mut roots, "Window > Reset Panel Layout");
+    // Our own window: every plugin, searched and filtered, with favorites and hidden plugins.
+    insert_path(&mut roots, "Window > Plugin Manager");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
         clip.children.insert(at, MenuNode { label: "Remove Sync Point".into(), path: "Clip > Remove Sync Point".into(), children: Vec::new() });
+    }
+    // Not in the incumbent catalog: room tone fills gaps left by edits (and by Strip Silence) with
+    // recorded silence, so it sits right under Strip Silence.
+    if let Some(edit) = roots.iter_mut().find(|n| n.path == "Edit") {
+        let at = edit.children.iter().position(|n| n.path == "Edit > Strip Silence").map_or(edit.children.len(), |i| i + 1);
+        let leaf = |label: &str| MenuNode { label: label.into(), path: format!("Edit > Room Tone > {label}"), children: Vec::new() };
+        let children = vec![leaf("Set Room Tone"), leaf("Fill Gaps with Room Tone"), leaf("Clear Room Tone")];
+        edit.children.insert(at, MenuNode { label: "Room Tone".into(), path: "Edit > Room Tone".into(), children });
     }
     // Not in the incumbent catalog, but the only UI path to an empty MIDI clip (#282).
     // It creates a clip rather than acting on the selected ones, so it leads the Clip menu.
     insert_path(&mut roots, "Clip > New MIDI Clip");
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         clip.children.rotate_right(1);
+    }
+    // Not in the incumbent catalog: whether arming a track also monitors its input (#42), right
+    // under Low Latency Monitoring.
+    if let Some(options) = roots.iter_mut().find(|n| n.path == "Options") {
+        let label = "Monitor Input on Record-Enabled Tracks";
+        let at = options.children.iter().position(|n| n.path == "Options > Low Latency Monitoring").map_or(options.children.len(), |i| i + 1);
+        options.children.insert(at, MenuNode { label: label.into(), path: format!("Options > {label}"), children: Vec::new() });
     }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
@@ -396,13 +425,40 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
     let response =
-        if catalog::is_placeholder(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
+        if says_not_available_yet(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
     if response.clicked()
         && let Some(id) = id
     {
         invoke_menu(app, &id, &n.path);
         ui.close();
     }
+}
+
+/// Engine commands that only store state for a feature that isn't implemented yet, with what is
+/// missing. The GUI offers none of them (no menu, control or Search row) and `ui.menu.invoke`
+/// refuses them, so nothing claims an effect it doesn't have (AGENTS.md rule 15); engine callers
+/// still reach them and are told so in the result. Remove one when its feature lands.
+pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("track.object", "object routing isn't implemented")];
+
+/// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
+/// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
+const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
+
+/// Whether a disabled menu leaf says "Not available yet." on hover.
+fn says_not_available_yet(path: &str) -> bool {
+    catalog::is_placeholder(path) || NOT_AVAILABLE_YET.iter().any(|(p, _)| *p == path)
+}
+
+/// Why the window doesn't run command `id` reached through menu leaf `path`, if either belongs to a
+/// feature that isn't implemented yet.
+pub fn unavailable(id: &str, path: &str) -> Option<String> {
+    unavailable_parts(id, path).map(|(item, why)| format!("`{item}` isn't available yet: {why}"))
+}
+
+/// The command or menu leaf [`unavailable`] refuses, and what is missing, in English.
+fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
+    let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
+    command.or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
@@ -440,6 +496,7 @@ fn preferences_menu_enabled(app: &SoundApp) -> bool {
 fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
     let e = &app.engine.session().edit;
     match id {
+        Some("window.plugins") => app.ui.show_plugins,
         Some("options.loop_playback") => e.loop_playback,
         Some("options.loop_record") => e.loop_record,
         Some("options.quickpunch") => e.quickpunch,
@@ -453,6 +510,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.pre_fader_metering") => e.pre_fader_metering,
+        Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
         Some("view.ruler") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.rulers.iter().any(|x| x == r)),
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
@@ -499,7 +557,6 @@ fn mix_section_id(label: &str) -> &'static str {
         "Minimal" => "minimal",
         "Mic Preamps" => "mic_preamps",
         "Instruments" => "instruments",
-        "Object" => "object",
         _ => "",
     }
 }
@@ -524,6 +581,36 @@ fn params_for(path: &str, id: &str) -> Value {
     }
 }
 
+/// `ui.agent_settings`: the agent settings of Preferences › AI Agents (`{connectAgents?,
+/// allowAgentControl?, controlPort?, readRoot?, writeRoot?, whenAppClosed?: launch|headless|error}`);
+/// without params, the settings and where the agents link stands.
+#[cfg(not(target_arch = "wasm32"))]
+fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
+    // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
+    // The agent settings choose those folders, so only the person changes them.
+    if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
+        return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
+    }
+    // Who lets agents in is the person's own choice: never a control request (any program that can
+    // read the `--control` token could send it) nor the input one queued (a click on the page).
+    let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
+    if consent && (app.remote_request || crate::control::gesture_pending(app)) {
+        return Err(
+            "'Let AI agents use this window' and 'Allow Agent Control' let agents in; only the person can change them, in Preferences › AI Agents"
+                .into(),
+        );
+    }
+    match app.agents_mut() {
+        Some(agents) => agents.command(p),
+        None => Err("this window doesn't take agents: only a Stable SoundCraft window with preferences does".into()),
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
+    Err("agents work in the desktop app, not in the browser".into())
+}
+
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
 const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
@@ -546,7 +633,16 @@ pub fn shortcut_for(id: &str) -> Option<&'static str> {
     soundcraft_engine::find_command(id).map_or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
 }
 
-/// Undo and Redo name the step they would undo or redo; other items keep their catalog label.
+pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterator<Item = TrackId>) -> &'static str {
+    let mut states = targets.into_iter().filter_map(|id| session.track(id)).map(|track| track.inactive);
+    if states.next() == Some(true) && states.all(|inactive| inactive) {
+        crate::localization::text("Make Active")
+    } else {
+        crate::localization::text("Make Inactive")
+    }
+}
+
+/// Labels for commands whose action depends on the current state.
 pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
     let e = &app.engine;
     match id? {
@@ -558,12 +654,17 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
             || crate::localization::text("Can't Redo").into(),
             |l| crate::localized_format!("Redo {l}", l = crate::localization::text(l)),
         )),
+        "track.make_inactive" => Some(track_activation_label(e.session(), e.target_tracks()).into()),
         _ => None,
     }
 }
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
+    if let Some((item, why)) = unavailable_parts(id, path) {
+        app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
+        return;
+    }
     if id == "file.import_aaf" || path == "File > Import > Session Data..." {
         let _ = crate::aaf_import::command(app, &json!({}));
         return;
@@ -595,6 +696,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
         let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
         return;
     }
+    if id == "view.zoom_toggle" {
+        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
+        crate::edit_window::zoom_toggle_to_track_area(app);
+        return;
+    }
     let params = params_for(path, id);
     let _ = crate::dialogs::run_or_ask(app, id, params);
 }
@@ -616,8 +722,14 @@ fn wants_dialog(id: &str) -> bool {
 
 /// Handle UI-layer commands. Returns None when `id` is not a UI command.
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "ui.agent_settings" {
+        return Some(agent_settings(app, p));
+    }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));
+    }
+    if let Some(r) = crate::plugin_windows::command(app, id, p) {
+        return Some(r);
     }
     if matches!(id, "ui.dock" | "ui.dock.reset") {
         return Some(crate::docking::command(app, id, p));
@@ -632,6 +744,10 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
     // (`MENU_WINDOWS`). A programmatic call applies the open device instead.
     if matches!(id, "setup.playback_engine" | "setup.hardware") {
         return Some(crate::windows::setup_audio_command(app, id, p));
+    }
+    // The devices themselves, not only the session's list (#1753).
+    if id == "setup.midi_input_devices" {
+        return Some(app.midi_input_devices_command(p));
     }
     let toggle = |v: &mut bool| {
         *v = p.get("value").and_then(Value::as_bool).unwrap_or(!*v);
@@ -686,9 +802,21 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.big_counter" => toggle(&mut app.ui.show_big_counter),
         "window.memory_locations" => toggle(&mut app.ui.show_memory_locations),
         "window.undo_history" => toggle(&mut app.ui.show_undo_history),
+        "window.plugins" => {
+            let shown = toggle(&mut app.ui.show_plugins);
+            if app.ui.show_plugins {
+                app.plugin_manager.opened();
+            }
+            shown
+        }
         "window.clip_list" | "window.clip_list_view" => toggle(&mut app.ui.show_clip_list),
         "window.track_list" => toggle(&mut app.ui.show_tracks_list),
         "window.narrow_mix" => toggle(&mut app.ui.narrow_mix),
+        "file.import_audio.cancel" => {
+            let busy = app.imports.busy();
+            crate::import::cancel_imports(app);
+            json!({"cancelled": busy})
+        }
         "window.session_info" => toggle(&mut app.ui.show_session_info),
         "window.audio_health" => {
             app.audio_health_report = None;
@@ -719,13 +847,22 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "setup.preferences" => {
             let result = toggle(&mut app.ui.show_preferences);
             if !app.ui.show_preferences {
-                app.preferences.discard_draft();
+                crate::preferences::discard_drafts(app);
             }
             result
         }
         "window.io_setup" => toggle(&mut app.ui.show_io_setup),
         "window.shortcuts" => toggle(&mut app.ui.show_shortcuts),
         "window.color_palette" => toggle(&mut app.ui.show_color_palette),
+        "window.color_palette_hold" => {
+            let was = app.ui.color_palette_hold;
+            let r = toggle(&mut app.ui.color_palette_hold);
+            // `value` sets rather than flips; setting the state it is already in keeps the held colour.
+            if app.ui.color_palette_hold != was {
+                app.ui.color_palette_held = if app.ui.color_palette_hold { crate::panels::palette_target_color(app) } else { None };
+            }
+            r
+        }
         "window.disk_usage" => toggle(&mut app.ui.show_disk_usage),
         "window.system_usage" => toggle(&mut app.ui.show_system_usage),
         "window.task_manager" => toggle(&mut app.ui.show_task_manager),
@@ -774,12 +911,13 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             app.ui.show_big_counter = false;
             app.ui.show_memory_locations = false;
             app.ui.show_undo_history = false;
+            app.ui.show_plugins = false;
             app.ui.show_session_info = false;
             app.ui.show_audio_health = false;
             app.ui.show_preferences = false;
-            app.preferences.discard_draft();
+            crate::preferences::discard_drafts(app);
             app.ui.show_automation = false;
-            app.ui.plugin_windows.clear();
+            app.close_all_plugin_windows();
             app.ui.output_window = None;
             app.ui.audiosuite = None;
             json!({})
@@ -793,6 +931,8 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 }
                 "minimal" => app.ui.mix_views.clear(),
                 "" => return Some(Err("`section` required".into())),
+                // Object routing isn't implemented: the view would show a switch that changes nothing heard.
+                "object" => return Some(Err("the Object view isn't available yet: object routing isn't implemented".into())),
                 s => {
                     if app.ui.mix_views.iter().any(|v| v == s) {
                         app.ui.mix_views.retain(|v| v != s);
@@ -813,6 +953,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                 },
                 Err(e) => return Some(Err(e.to_string())),
             };
+            // `reveal`: a hidden track, or one in a closed folder, is shown first, so there is a row to scroll to.
+            if p.get("reveal").and_then(Value::as_bool) == Some(true)
+                && let Err(e) = app.run("track.reveal", json!({"track": track.0}))
+            {
+                return Some(Err(e.to_string()));
+            }
             app.edit_scroll_into_view = Some(track);
             app.mix_scroll_into_view = Some(track);
             json!({"track": track.0})
@@ -876,15 +1022,27 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         if let Err(error) = crate::docking::validate(&ns.docking).and_then(|()| crate::docking::validate_mix(&ns.mix_docking)) {
                             return Some(Err(error));
                         }
+                        #[cfg(any(unix, windows))]
+                        if ns.media_catalog != app.engine.media_catalog {
+                            if let Err(error) = ns.media_catalog.validate() {
+                                return Some(Err(error.to_string()));
+                            }
+                            app.engine.media_catalog = ns.media_catalog.clone();
+                            app.media.forget();
+                        }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
+                        // The palette's Hold and what it colours aren't saved with the settings, so the round trip
+                        // drops them; keep them across the patch.
+                        let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
                         app.ui = ns;
+                        (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // The list is newest first, so this keeps the newest, as `recent::note` does.
                         app.ui.recent_sessions.truncate(crate::dialogs::recent::MAX_RECENT);
                         if closed_preferences {
-                            app.preferences.discard_draft();
+                            crate::preferences::discard_drafts(app);
                         }
                         json!({"ui": app.ui})
                     }
@@ -1072,7 +1230,11 @@ mod tests {
         let a = first.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         let b = second.iter().find(|(path, _)| path.contains("Mix Window Views > All")).map(|(path, _)| *path).unwrap();
         assert!(std::ptr::eq(a, b));
-        assert_eq!(first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(), 14);
+        assert_eq!(
+            first.iter().filter(|(path, _)| path.contains("Mix Window Views")).count(),
+            13,
+            "every Mix Window View but the unavailable Object view"
+        );
     }
 
     #[test]
@@ -1286,6 +1448,31 @@ mod tests {
         // The flag command behind Tempo Sync is still registered (ids stay), only its menu item is a
         // placeholder: nothing claims a synchronization protocol we do not implement.
         assert!(soundcraft_engine::find_command("view.transport_ableton_link").is_some());
+    }
+
+    /// Our own Window leaves resolve to their commands, so they draw enabled and open their windows.
+    #[test]
+    fn the_plugin_manager_leaf_opens_the_manager() {
+        let tree = tree();
+        let window = tree.iter().find(|n| n.path == "Window").expect("Window menu");
+        let leaf = window.children.iter().find(|n| n.label == "Plugin Manager").expect("Plugin Manager in the Window menu");
+        assert_eq!(command_for_path(&leaf.path, &ui_aliases()).as_deref(), Some("window.plugins"));
+    }
+
+    /// Object routing isn't implemented, so the Object view is not available: its menu item is
+    /// disabled and the command refuses it instead of showing a switch that changes nothing heard.
+    #[test]
+    fn object_view_is_not_available() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let path = "View > Mix Window Views > Object";
+        assert!(!item_state(&app, path, command_for_path(path, &ui_aliases()).as_deref()).0);
+        let comments = "View > Mix Window Views > Comments";
+        assert!(item_state(&app, comments, command_for_path(comments, &ui_aliases()).as_deref()).0, "other views stay available");
+        let before = app.ui.mix_views.clone();
+        assert!(run_ui_command(&mut app, "view.mix_section", &json!({"section": "object"})).is_some_and(|r| r.is_err()));
+        assert_eq!(app.ui.mix_views, before);
+        assert!(says_not_available_yet(path), "the disabled Object item says why on hover");
+        assert!(!says_not_available_yet(comments));
     }
 
     #[test]
