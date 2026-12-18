@@ -52,6 +52,9 @@ fn tracks(mode: &str, tool: &str, lanes: &[&[(i64, i64)]]) -> (SoundApp, egui::C
         frames: 20 * SEC as u64,
         sample_rate: 48_000,
         format: soundcraft_model::FileFormat::Wav,
+        media_identity: None,
+        original_media_identity: None,
+        reference: Default::default(),
         time_reference: 0,
         unsaved: false,
     });
@@ -150,7 +153,8 @@ fn spot_drags_ask_where_before_moving() {
 #[test]
 fn a_spot_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_first_frame() {
     let (mut app, ctx, t, ids) = app("spot", "grabber", &[(SEC, SEC)]);
-    assert!(app.dialogs.open_for_command(&app.engine, "setup.session"));
+    // A dialog in SoundCraft's own window, which leaves the timeline behind it live.
+    app.dialogs.open_rename_track(t, "Audio 1");
     frame(&ctx, &mut app, vec![]);
     frame(&ctx, &mut app, vec![]);
     let (from, to) = (point(&app, t, SEC * 3 / 2), point(&app, t, SEC * 5 / 2));
@@ -169,7 +173,8 @@ fn a_spot_dialog_that_replaces_an_open_dialog_ignores_the_enter_of_its_first_fra
 fn a_spot_dialog_that_a_click_opens_over_an_open_dialog_ignores_the_enter_of_its_first_frame() {
     for (tool, at) in [("grabber", SEC * 3 / 2), ("trim", SEC + SEC / 8)] {
         let (mut app, ctx, t, ids) = app("spot", tool, &[(SEC, SEC)]);
-        assert!(app.dialogs.open_for_command(&app.engine, "setup.session"));
+        // A dialog in SoundCraft's own window, which leaves the timeline behind it live.
+        app.dialogs.open_rename_track(t, "Audio 1");
         frame(&ctx, &mut app, vec![]);
         frame(&ctx, &mut app, vec![]);
         let at = point(&app, t, at);

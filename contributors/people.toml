@@ -81,6 +81,10 @@ display_name = "Vic Herrera (@vhhr)"
 [people.ashokram-si]
 real_name = "Ashok Ram"
 
+[people.woodgrain816]
+display_name = "WGProductions"
+sync_github_name = false
+
 [people.sanderdewijs]
 real_name = "Sander de Wijs"
 display_name = "Sander de Wijs"

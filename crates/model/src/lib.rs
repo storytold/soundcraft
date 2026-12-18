@@ -6,7 +6,9 @@
 
 mod instrument;
 mod midi_input;
+mod palette;
 
 pub use craft_scraft_format::*;
 pub use instrument::{INSTRUMENT_AUTO_SLOT, TrackPlugins, auto_param_label, parse_auto_param};
 pub use midi_input::MidiInput;
+pub use palette::{PALETTE_COLUMNS, PALETTE_LEN, PALETTE_ROWS, palette_color, palette_index_color};

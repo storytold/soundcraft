@@ -29,11 +29,15 @@ pub mod framework;
 pub mod icons;
 pub mod import;
 pub mod localization;
+#[cfg(any(unix, windows))]
+pub mod media_catalog;
 pub mod menus;
 pub mod mix_window;
+mod name_fit;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
+pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
 pub mod theme;
@@ -69,6 +73,7 @@ mod capture;
 mod services;
 mod solo_mute;
 mod state;
+mod track_reorder;
 
 #[cfg(test)]
 mod exit_hook_tests;
@@ -78,6 +83,7 @@ use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_
 pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
 pub use state::{DragSource, MainWindow};
+pub use track_reorder::DROP_MARKER_WIDTH;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
@@ -124,8 +130,15 @@ pub struct UiState {
     pub edit_views: Vec<String>,
     /// How strongly Edit window tracks take on their colour, 0..1 (0: only the colour strip).
     pub track_tint: f32,
-    /// Open plugin windows (track, slot).
+    /// Open plugin windows (track, slot), kept and reusable alike.
     pub plugin_windows: Vec<(TrackId, usize)>,
+    /// Which of `plugin_windows` is the reusable one: a plain click on another insert shows that
+    /// plugin in it instead of opening another window. The rest are kept (#2242).
+    #[serde(default)]
+    pub reusable_plugin_window: Option<(TrackId, usize)>,
+    /// Where focus and the front of the stack go next frame for plugin windows (#2242).
+    #[serde(skip)]
+    pub plugin_window_focus: plugin_windows::FocusRequests,
     /// The send in the Send window (track, slot).
     #[serde(skip)]
     pub send_window: Option<(TrackId, usize)>,
@@ -134,8 +147,28 @@ pub struct UiState {
     pub output_window: Option<TrackId>,
     pub audiosuite: Option<String>,
     pub status: String,
+    /// A status message screen readers should hear: published as a live region while the status
+    /// line still shows it (see `app::status_live_region`).
+    #[serde(skip)]
+    pub announcement: String,
+    /// How many announcements were made: each gets a live region of its own, so a message the same
+    /// as the last one is heard again.
+    #[serde(skip)]
+    pub announcements: u64,
     pub show_automation: bool,
     pub show_color_palette: bool,
+    /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
+    #[serde(skip)]
+    pub color_palette_hold: bool,
+    /// The colour Hold keeps marked: the selected track's when Hold went on, then whatever the palette applies.
+    #[serde(skip)]
+    pub color_palette_held: Option<[u8; 3]>,
+    /// What the Color Palette colours.
+    #[serde(skip)]
+    pub color_palette_target: crate::panels::PaletteTarget,
+    /// The group or memory location id the Color Palette colours, when it colours one.
+    #[serde(skip)]
+    pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
     pub show_task_manager: bool,
@@ -154,6 +187,9 @@ pub struct UiState {
     pub undo_levels: usize,
     /// The level a send made in the Mix window starts at (Preferences › Mixing).
     pub sends_default: preferences::SendsDefault,
+    /// This computer's Media Folders (Preferences › Operation).
+    #[cfg(any(unix, windows))]
+    pub media_catalog: soundcraft_engine::managed::Settings,
     /// The audio device choice (Setup › Playback Engine), kept with the preferences: per machine.
     pub audio: soundcraft_playback::AudioConfig,
     /// The Mix window lives in its own native window (Window › Mix in Separate Window); the main
@@ -212,12 +248,20 @@ impl Default for UiState {
             edit_views: vec!["color".into()],
             track_tint: 0.5,
             plugin_windows: Vec::new(),
+            reusable_plugin_window: None,
+            plugin_window_focus: plugin_windows::FocusRequests::default(),
             send_window: None,
             output_window: None,
             audiosuite: None,
             status: String::new(),
+            announcement: String::new(),
+            announcements: 0,
             show_automation: false,
             show_color_palette: false,
+            color_palette_hold: false,
+            color_palette_held: None,
+            color_palette_target: crate::panels::PaletteTarget::Tracks,
+            color_palette_item: None,
             show_disk_usage: false,
             show_system_usage: false,
             show_task_manager: false,
@@ -233,6 +277,8 @@ impl Default for UiState {
             reduce_visual_effects: preferences::ReduceVisualEffects::default(),
             undo_levels: 64,
             sends_default: preferences::SendsDefault::default(),
+            #[cfg(any(unix, windows))]
+            media_catalog: Default::default(),
             audio: soundcraft_playback::AudioConfig::default(),
             mix_separate: false,
             show_io_setup: false,
@@ -308,14 +354,12 @@ pub enum Gesture {
         track: TrackId,
         anchor: Samples,
         tracks: Vec<TrackId>,
+        /// Tracks a Shift-press drag keeps selected besides the rows it spans.
+        kept: Vec<TrackId>,
+        /// A range a Shift-press inside the selection keeps: the drag only grows it.
+        hold: Option<soundcraft_time::Range>,
     },
-    MoveClips {
-        clips: Vec<soundcraft_model::ClipId>,
-        grab_at: Samples,
-        delta: Samples,
-        from_track: TrackId,
-        to_track: TrackId,
-    },
+    MoveClips(edit_window::ClipDrag),
     TrimStart {
         clip: soundcraft_model::ClipId,
         track: TrackId,
@@ -400,7 +444,7 @@ pub struct SoundApp {
     recent_seen: Option<String>,
     recent_changed: bool,
     /// When the recent sessions were last checked for existence, which list, and the result.
-    recent_checked: Option<(f64, Vec<String>, Vec<bool>)>,
+    recent_checked: Option<(web_time::Instant, Vec<String>, Vec<bool>)>,
     pub player: Option<Player>,
     /// Input capture, opened on first record.
     pub recorder: Option<soundcraft_playback::record::Recorder>,
@@ -466,6 +510,8 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    /// The first PRE value per changed send, to speak only its final state on the next focused draw.
+    pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
@@ -600,6 +646,8 @@ pub struct SoundApp {
     pub bounce: Option<soundcraft_engine::io::Bounce>,
     /// Audio files importing in the background (issue #597).
     pub imports: import::Imports,
+    #[cfg(any(unix, windows))]
+    pub media: media_catalog::MediaCatalog,
     /// Test-only: owns the process-wide palette lock while this app exists, so frames painted
     /// and colour assertions in one test can never straddle another test's palette change.
     #[cfg(test)]
