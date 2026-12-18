@@ -3,6 +3,12 @@ use craft_audio::AudioBuffer;
 
 pub const PAGE: usize = MAX_SAMPLES / 2;
 
+/// Inspection only. Never commit this copy of the session.
+pub fn browse(s: &Session, id: ClipId, index: usize) -> Result<Session> {
+    let mut scratch = s.clone();
+    super::super::clip::clear_warp(&mut scratch, id);
+    page(&scratch, id, index)
+}
 /// A temporary view of a long clip. Only a successful edit installs these splits.
 pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
     let (track, c) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
@@ -10,6 +16,7 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
     let a = index.checked_mul(PAGE).filter(|a| *a < n).ok_or_else(|| bad(EDIT, "Invalid page"))?;
     let b = a.saturating_add(PAGE).min(n);
     let mut out = s.clone();
+    super::super::clip::detach_baked_warp(&mut out, id);
     if a == 0 && b == n {
         return Ok(out);
     }
@@ -50,10 +57,11 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
     map_warp(&mut out, id, &center, c.length)?;
     out.edit.values.remove(&format!("clip.len0.{}", id.0));
     let pl = out.track_mut(track).and_then(|t| t.playlist_mut()).ok_or_else(|| bad(EDIT, "No playlist"))?;
-    pl.clips.retain(|v| v.id != id);
-    pl.clips.extend(pieces);
-    pl.clips.push(center);
-    pl.sort();
+    // Keep the layer position of the original among overlapping clips.
+    let index = pl.clips.iter().position(|v| v.id == id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
+    pieces.push(center);
+    pieces.sort_by_key(|v| v.start);
+    pl.clips.splice(index..=index, pieces);
     Ok(out)
 }
 
@@ -88,6 +96,9 @@ pub(super) fn map_warp(s: &mut Session, id: ClipId, piece: &soundcraft_model::Cl
 }
 
 pub(super) fn interval(s: &Session, p: &Value) -> Result<AudioBuffer> {
+    interval_context(s, p, 0).map(|v| v.0)
+}
+pub(super) fn interval_context(s: &Session, p: &Value, context: usize) -> Result<(AudioBuffer, usize, usize)> {
     let id = clip_id(p, EDIT)?;
     let (_, c) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
     let soundcraft_model::ClipContent::Audio { source, offset } = c.content else {
@@ -119,11 +130,13 @@ pub(super) fn interval(s: &Session, p: &Value) -> Result<AudioBuffer> {
     if !(1..=2).contains(&count) {
         return Err(bad(EDIT, "Expected mono or stereo"));
     }
-    let channels = soundcraft_mix::source_span(audio, at, b - a).map_err(|m| bad(EDIT, m))?;
-    if channels.len() != count || channels.iter().any(|c| c.len() != b - a || c.iter().any(|x| !x.is_finite())) {
+    let left = context.min(base + a);
+    let right = context.min(c.length as usize - base - b).min(soundcraft_mix::source_frames(audio) - at - (b - a));
+    let channels = soundcraft_mix::source_span(audio, at - left, b - a + left + right).map_err(|m| bad(EDIT, m))?;
+    if channels.len() != count || channels.iter().any(|c| c.len() != b - a + left + right || c.iter().any(|x| !x.is_finite())) {
         return Err(bad(EDIT, "Invalid source audio"));
     }
-    Ok(AudioBuffer { sample_rate: s.sample_rate.hz(), channels })
+    Ok((AudioBuffer { sample_rate: s.sample_rate.hz(), channels }, left, b - a))
 }
 pub(super) fn page_number(p: &Value) -> Result<usize> {
     match p.get("page") {
@@ -138,12 +151,21 @@ pub(super) fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
     let data = interval(e.session(), p)?;
     let frames = data.channels[0].len();
     e.wave_copy = Some(std::sync::Arc::new(data));
+    // Invalidate queued paste requests that observed the previous samples.
+    e.revision = e.revision.wrapping_add(1);
     Ok(json!({"frames":frames}))
 }
 
 pub(super) fn save(e: &mut Engine, p: &Value) -> Result<Value> {
-    let data = interval(e.session(), p)?;
     let path = p["path"].as_str().ok_or_else(|| bad(EDIT, "Specify a new WAV path"))?;
+    let dest = std::path::Path::new(path);
+    if !dest.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
+        return Err(bad(EDIT, "Use a .wav extension"));
+    }
+    if !cfg!(target_arch = "wasm32") {
+        crate::io::preflight_wave(dest)?;
+    }
+    let data = interval(e.session(), p)?;
     let warning = write_new(std::path::Path::new(path), &data)?;
     if let Some(msg) = warning {
         return Ok(json!({"path":path,"frames":data.channels[0].len(),"export_warning":msg}));
@@ -161,7 +183,7 @@ pub(super) fn write_new(path: &std::path::Path, data: &AudioBuffer) -> Result<Op
     crate::io::save_new_wave(path, data)
 }
 
-pub(super) fn splice(e: &mut Engine, p: &Value, op: &str, channels: &mut [Vec<f32>], range: std::ops::Range<usize>) -> Result<()> {
+pub(super) fn splice(e: &mut Engine, _p: &Value, op: &str, channels: &mut [Vec<f32>], range: std::ops::Range<usize>) -> Result<()> {
     let n = channels[0].len();
     if op == "paste" {
         if crate::file_access::current().is_some() {
@@ -184,7 +206,13 @@ pub(super) fn splice(e: &mut Engine, p: &Value, op: &str, channels: &mut [Vec<f3
             return Err(bad(EDIT, "Keep at least one sample"));
         }
         if op == "cut" {
-            copy(e, p)?;
+            if crate::file_access::current().is_some() {
+                return Err(bad(EDIT, "Cut waveform samples locally"));
+            }
+            e.wave_copy = Some(std::sync::Arc::new(AudioBuffer {
+                sample_rate: e.session().sample_rate.hz(),
+                channels: channels.iter().map(|ch| ch[range.clone()].to_vec()).collect(),
+            }));
         }
         for ch in channels {
             ch.drain(range.clone());

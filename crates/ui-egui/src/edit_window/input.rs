@@ -382,13 +382,17 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                     ids.push(c.id.0);
                     let _ = app.run("edit.select", json!({"clips": ids}));
                     if s.edit.edit_mode == EditMode::Spot && c.is_audio() && !mods.shift && c_gain_free {
-                        let key = resp.id.with(("audio_spot", app.doc_epoch));
+                        let key = resp.id.with((
+                            "audio_spot",
+                            app.doc_epoch,
+                            ui.ctx().data(|d| d.get_temp::<u64>(egui::Id::unique("spot_epoch")).unwrap_or_default()),
+                        ));
                         if resp.double_clicked() {
-                            ui.ctx().data_mut(|d| d.remove::<(f64, u64)>(key));
+                            ui.ctx().data_mut(|d| d.remove::<(f64, u64, Option<&'static str>)>(key));
                         } else {
                             let deadline = ui.input(|s| s.time) + 0.4;
                             ui.ctx().request_repaint_after(std::time::Duration::from_millis(405));
-                            ui.ctx().data_mut(|d| d.insert_temp(key, (deadline, c.id.0)));
+                            ui.ctx().data_mut(|d| d.insert_temp(key, (deadline, c.id.0, app.dialogs.open_name())));
                         }
                     } else if s.edit.edit_mode == EditMode::Spot {
                         match Spot::clips(s, vec![c.id], None, 0) {
@@ -460,13 +464,17 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
     let resp = lane_menu_and_drops(app, ui, track, lane, tl);
-    let key = resp.id.with(("audio_spot", app.doc_epoch));
-    if let Some((deadline, id)) = ui.ctx().data(|d| d.get_temp::<(f64, u64)>(key)) {
+    let key = resp.id.with(("audio_spot", app.doc_epoch, ui.ctx().data(|d| d.get_temp::<u64>(egui::Id::unique("spot_epoch")).unwrap_or_default())));
+    if let Some((deadline, id, prior)) = ui.ctx().data(|d| d.get_temp::<(f64, u64, Option<&'static str>)>(key)) {
         let now = ui.input(|s| s.time);
-        if app.dialogs.open.is_some() || resp.dragged() || ui.input(|s| s.pointer.any_pressed()) {
-            ui.ctx().data_mut(|d| d.remove::<(f64, u64)>(key));
+        if !matches!(app.engine.session().edit.tool, Tool::Smart | Tool::Grabber)
+            || (app.dialogs.open.is_some() && app.dialogs.open_name() != prior)
+            || resp.dragged()
+            || ui.input(|s| s.pointer.any_pressed())
+        {
+            ui.ctx().data_mut(|d| d.remove::<(f64, u64, Option<&'static str>)>(key));
         } else if now >= deadline {
-            ui.ctx().data_mut(|d| d.remove::<(f64, u64)>(key));
+            ui.ctx().data_mut(|d| d.remove::<(f64, u64, Option<&'static str>)>(key));
             let session = app.engine.session();
             if session.edit.edit_mode == EditMode::Spot
                 && session.edit.selected_clips.as_slice() == [soundcraft_model::ClipId(id)]

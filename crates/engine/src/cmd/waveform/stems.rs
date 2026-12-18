@@ -11,6 +11,9 @@ pub struct Prepared {
 }
 
 pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
+    if cancel() {
+        return Err(bad(ID, "Separation cancelled"));
+    }
     let data = files::interval(&source, &params)?;
     let (_, clip) = source.find_clip(clip_id(&params, ID)?).ok_or_else(|| bad(ID, "Missing clip"))?;
     let offset = files::page_number(&params)? * files::PAGE + params["start"].as_u64().unwrap_or_default() as usize;
