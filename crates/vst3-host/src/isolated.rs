@@ -647,6 +647,12 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> (Vec<Result
             *slot = Some(o);
         }
     }
+    // A file the scanner couldn't be started for was not read.
+    for (r, o) in read.iter_mut().zip(&outcomes) {
+        if matches!(o, Some(Outcome::NotStarted(_))) {
+            *r = false;
+        }
+    }
     let mut found = 0usize;
     let mut results = Vec::with_capacity(bundles.len());
     let mut entries = Vec::new();
