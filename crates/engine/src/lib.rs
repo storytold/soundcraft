@@ -150,7 +150,20 @@ pub struct Clipboard {
 }
 
 #[derive(Clone, Debug)]
-pub struct ClipboardAudio(pub(crate) String, pub(crate) Arc<soundcraft_model::SourceAudio>);
+pub struct ClipboardAudio(
+    pub(crate) String,
+    pub(crate) Arc<soundcraft_model::SourceAudio>,
+    pub(crate) Vec<(soundcraft_model::SourceId, std::sync::Weak<soundcraft_model::SourceAudio>)>,
+);
+impl ClipboardAudio {
+    pub(crate) fn knows(&self, a: &Arc<soundcraft_model::SourceAudio>) -> bool {
+        Arc::ptr_eq(&self.1, a) || self.2.iter().any(|(_, old)| std::ptr::eq(old.as_ptr(), Arc::as_ptr(a)))
+    }
+    pub(crate) fn remember(&mut self, id: soundcraft_model::SourceId, a: &Arc<soundcraft_model::SourceAudio>) {
+        self.2.retain(|(n, old)| *n != id || (old.strong_count() > 0 && !std::ptr::eq(old.as_ptr(), Arc::as_ptr(a))));
+        self.2.push((id, Arc::downgrade(a)));
+    }
+}
 impl PartialEq for ClipboardAudio {
     fn eq(&self, other: &Self) -> bool {
         self.0 == other.0 && Arc::ptr_eq(&self.1, &other.1)
@@ -591,16 +604,27 @@ impl Engine {
         true
     }
 
-    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all).
+    /// Undo and Redo never change the Edit mode or its settings (Shuffle Lock above all), nor the
+    /// MIDI Editor's view and tool.
     fn keep_edit_mode(&mut self, from: &Session) {
         use edit::{RELATIVE_GRID, SHUFFLE_LOCK, SNAP_TO_GRID};
         let flags = [SNAP_TO_GRID, SHUFFLE_LOCK, RELATIVE_GRID];
+        let values = cmd::MIDI_EDITOR_KEPT_BY_UNDO;
         let ed = &self.doc.edit;
-        if ed.edit_mode != from.edit.edit_mode || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f)) {
+        if ed.edit_mode != from.edit.edit_mode
+            || flags.iter().any(|f| ed.flag(f) != from.edit.flag(f))
+            || values.iter().any(|k| ed.values.get(*k) != from.edit.values.get(*k))
+        {
             let ed = &mut Arc::make_mut(&mut self.doc).edit;
             ed.edit_mode = from.edit.edit_mode;
             for f in flags {
                 ed.set_flag(f, from.edit.flag(f));
+            }
+            for k in values {
+                match from.edit.values.get(k) {
+                    Some(v) => ed.values.insert(k.to_string(), *v),
+                    None => ed.values.remove(k),
+                };
             }
         }
     }
