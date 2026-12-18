@@ -1,6 +1,6 @@
 # Target-app parity: SoundCraft vs Avid Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-11-29 · **Change:** trivial (Recording row: loop record keeps the track's playlist, with the last take on it, numbered takes in the Clip List, and new playlists per take only with the Operation preference on; scores unchanged; previously trivial: Recording row: loop record plays pre-roll once and keeps passes past halfway; a take stopped before the middle of the first pass is discarded; scores unchanged; previously minor: Performance row: recording is to disk (#84, #888); scores unchanged; previously minor: strict external-WAV AAF import; previously trivial: Frequency Shifter: 28 built-in processors; G-09/localization: pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1 (bundle 26.4.1.179, macOS)
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-18 · **Change:** trivial (Recording row: loop record keeps the track's playlist, with the last take on it, numbered takes in the Clip List, and new playlists per take only with the Operation preference on; scores unchanged; previously trivial: Recording row: loop record plays pre-roll once and keeps passes past halfway; a take stopped before the middle of the first pass is discarded; scores unchanged; previously trivial: record-enable no longer forces input monitoring; an Options toggle turns it back on, #42; previously minor: archived the 27 October–15 November progress recap; Performance row: recording is to disk (#84, #888); scores unchanged; previously minor: strict external-WAV AAF import; previously trivial: Frequency Shifter: 28 built-in processors; G-09/localization: pt-BR catalog; readiness estimates unchanged) · **Target:** Avid Pro Tools Ultimate 2026.4.1 (bundle 26.4.1.179, macOS)
 
 The authoritative assessment of how close SoundCraft is to Pro Tools. [`ROADMAP.md`](../ROADMAP.md)
 summarizes it, [`gaps.md`](gaps.md) itemizes every shortfall, and the per-dimension docs go deeper:
@@ -81,7 +81,7 @@ post-production, tracking) can switch. "Ready" is depth, correctness and fidelit
 |---|---:|---:|---|---:|---|---|
 | Features | 45 % | **~45 %** | estimated | 520–810 | [area table](#feature-areas) | Menu breadth 94 % measured, but depth is thin: see the area table |
 | UI/UX fidelity | 10 % | **~55 %** | estimated | 60–100 | [ui-parity.md](ui-parity.md) | Edit/Mix windows, every menu, floating windows; open UX bugs #3 #5 #6 #7 #140 #144; shortcuts only recently right on Windows/Linux (#15, #41); generic plugin UIs |
-| File formats | 10 % | **~40 %** | estimated | 70–120 | [file-format-parity.md](file-format-parity.md) | WAV/BWF/RF64/AIFF/FLAC read+write, compressed formats read; strict external-WAV AAF import; no `.ptx`, AAF/OMF export, OMF import, ADM BWF, MP3/AAC export, video export |
+| File formats | 10 % | **~40 %** | estimated | 70–120 | [file-format-parity.md](file-format-parity.md) | WAV/BWF/RF64/AIFF/FLAC read+write, compressed formats read; limited AAF import (external PCM WAV or selected embedded PCM tracks, one path per composition); no `.ptx`, AAF/OMF export, OMF import, ADM BWF, MP3/AAC export, video export |
 | Hardware | 10 % | **~12 %** | estimated | 110–180 | [hardware-parity.md](hardware-parity.md) | Default output and default input device only, fixed 512-sample block, no ASIO, no MIDI devices, no control surfaces, no sync |
 | Stability | 10 % | **~45 %** | estimated | 50–80 | [gaps.md](gaps.md) | Never-crash rules and proptests (random edits, mutated sessions, hostile params); but ~25 open correctness bugs, a launch failure (#142), an X11 llvmpipe failure (#107) |
 | Performance | 5 % | **~35 %** | estimated (unmeasured) | 40–70 | [hardware-parity.md](hardware-parity.md) | Parallel strip rendering and PDC exist; whole files decoded into RAM, recording to disk (#84; long takes #888), no track-count or latency benchmarks |
@@ -122,7 +122,7 @@ immersive delivery, video, notation, and languages other than English.
 |---|---:|---|
 | Interaction fidelity | ×0.90 | Shortcut collisions and dead shortcuts (#140 Heal, #144 Mix/Edit vs zoom, #7 Export); Multitool handles don't adjust audio (#5); generic plugin parameter panels (#138, #139); clip deletion inconsistencies (#3, #4) |
 | Stability on real machines | ×0.92 | 26 open core-path bugs, e.g. bounce and latency (#59, #103), playback speed (#101), session saves (#86, #91), plus a launch failure (#142). Never-crash rules and property tests hold up: no crash reports on macOS since #16 |
-| File exchange with Pro Tools users | ×0.85 | Engineers trade sessions, not stems. Only a strict external-WAV AAF import subset works; `.ptx`, AAF export and OMF do not (#40). WAV/BWF stems and MIDI files work, so the factor isn't lower |
+| File exchange with Pro Tools users | ×0.85 | Engineers trade sessions, not stems. AAF import is limited to supported external PCM WAV or selected tracks with embedded packed PCM, one path per composition. `.ptx`, AAF export and OMF are unavailable (#40). WAV/BWF stems and MIDI files work, so the factor isn't lower |
 | **Result** | 50.6 × 0.90 × 0.92 × 0.85 = **35.6 % ≈ 36 %** | |
 
 This comes out *below* the full number (~40 %), which is unusual. The
@@ -152,7 +152,7 @@ microphone or interface, uses default settings, and exports a file to share.
 |---|---:|---:|---|
 | New session, open a session, demo | 10 % | 80 % | |
 | Import audio (drag and drop, WAV/MP3/AAC/FLAC) | 10 % | 80 % | Reads every common format |
-| Record from the default device | 12 % | 65 % | Works on the default input; forced monitoring can feed back (#42) |
+| Record from the default device | 12 % | 65 % | Works on the default input; arming monitors the input only with Options > Monitor Input on Record-Enabled Tracks (#42) |
 | Play, stop, loop, scroll, zoom | 10 % | 75 % | Half-speed after Stop (#101) |
 | Basic editing: select, cut/copy/paste, split, trim, move, fades | 18 % | 70 % | #3, #5 |
 | Undo/redo | 5 % | 90 % | Every command undoable |
@@ -177,7 +177,7 @@ Weights by what Pro Tools users actually spend time on. **Breadth** = the featur
 
 | Area | Weight | Breadth | Ready | Remaining (h) | What's there / what's missing |
 |---|---:|---:|---:|---:|---|
-| Recording and monitoring | 12 % | 75 % | **40 %** | 40–60 | Punch in/out, QuickPunch-style punch on the fly, pre/post-roll, loop record into numbered takes (the last on the track's playlist among its other material, the others in the Clip List, each also on a new playlist with Create New Playlists when Loop Recording on; pre-roll plays once; a final pass is kept past halfway, and a take stopped before the middle of the first pass is discarded, as in Pro Tools), input monitoring through the strip, autosave/recovery. Missing: duplex low-latency path, per-channel hardware input routing, TrackPunch/destructive punch beyond flags, monitoring opt-out (#42) |
+| Recording and monitoring | 12 % | 75 % | **40 %** | 40–60 | Punch in/out, QuickPunch-style punch on the fly, pre/post-roll, loop record into numbered takes (the last on the track's playlist among its other material, the others in the Clip List, each also on a new playlist with Create New Playlists when Loop Recording on; pre-roll plays once; a final pass is kept past halfway, and a take stopped before the middle of the first pass is discarded, as in Pro Tools), input monitoring through the strip, autosave/recovery. Missing: input/output device choice, buffer size, duplex low-latency path, record straight to disk (#84 open), per-channel hardware input routing, TrackPunch/destructive punch beyond flags |
 | Editing | 15 % | 92 % | **65 %** | 40–60 | Slip/Shuffle/Spot/Grid, every Edit menu command, fades/crossfades, playlists and comping, clip groups, nudge, Tab to transient, separate/heal/consolidate/strip silence. Open bugs: #3, #5 (Multitool handles), #140 (Heal shortcut), #86, #91, #92; no batch fade presets, no field-recorder workflows |
 | Mixing and routing | 12 % | 85 % | **60 %** | 35–50 | Faders, pan, sends, busses, aux, masters, VCAs, folders, 10 inserts, PDC, solo modes, I/O Setup. Missing: sidechain inputs, hardware-channel I/O mapping, bus/AFL/PFL paths verified, HEAT; bugs #59, #103 |
 | Automation | 7 % | 80 % | **55 %** | 20–30 | Lanes for volume/pan/mute/sends/plugin params, trim, Write/Touch/Latch, glide/thin/coalesce. Missing: surround-pan and object automation, Touch/Latch prime and preview modes, automation on control surfaces; bug #104 |
@@ -188,7 +188,7 @@ Weights by what Pro Tools users actually spend time on. **Breadth** = the featur
 | Elastic Audio, TCE, Beat Detective, pitch | 5 % | 70 % | **35 %** | 40–60 | Pitch-preserving warp on Elastic tracks, TCE, conform to tempo, Beat Detective and Identify Beat, audio-to-MIDI. Missing: per-algorithm choice (polyphonic/rhythmic/monophonic/varispeed/X-Form), warp markers UI depth, Elastic Pitch, quality vs Pro Tools unmeasured |
 | Surround and immersive | 5 % | 55 % | **35 %** | 50–80 | Formats stereo → 9.1.6 and Ambisonics, surround panner, fold-down, multichannel bounce, object/bed routing. Missing: Dolby Atmos renderer integration and ADM BWF, MPEG-H (new in 2026.4), binaural/headphone monitoring, surround automation; bug #89 |
 | Video and post | 5 % | 60 % | **40 %** | 40–60 | Video track, H.264/ProRes/MJPEG decoders, sync offset, relinking, timecode rulers. Missing: HEVC/DNx/AV1, video bounce/export, timecode sync to external machines, speech-to-text transcript, field-recorder/iXML conform |
-| Session, file management, interchange | 10 % | 55 % | **35 %** | 60–100 | `.scraft` + Audio Files, Save Copy In, Import Session Data, clip groups, session text export, audio-health report, strict external-WAV AAF import. Missing: `.ptx` read/write, AAF export, OMF import/export (#40), session templates, track presets, workspace/Soundbase browser, disk streaming of long sources, batch rename; bugs #86, #91, #136 |
+| Session, file management, interchange | 10 % | 55 % | **35 %** | 60–100 | `.scraft` + Audio Files, Save Copy In, Import Session Data, clip groups, session text export, audio-health report, limited AAF import (external PCM WAV or selected embedded PCM tracks, one path per composition). Missing: `.ptx` read/write, AAF export, OMF import/export (#40), a session template browser, track presets, workspace/Soundbase browser, disk streaming of long sources, batch rename; bugs #86, #91, #136 |
 | Collaboration, cloud, Sketch, Splice | 2 % | 0 % | **0 %** | not estimated | Avid services; out of scope unless the owner decides otherwise |
 | Agent control (CLI, control channel, MCP) | 1 % | 100 % | **100 %** | 3 | Ahead of Pro Tools' scripting SDK; one open bug (#145) |
 | **Weighted** | 100 % | **~70 %** | **~45 %** | **~520–810** | |
@@ -203,7 +203,7 @@ platform:
   used, the mix runs in fixed 512-sample blocks, and input and output are separate
   streams.
 - MIDI recording: **no**. There is no MIDI device layer.
-- Session interchange with Pro Tools or picture editors: **no**. Strict external-WAV AAF import works, but AAF export, OMF and `.ptx` do not.
+- Session interchange with Pro Tools or picture editors: **no**. [Limited AAF import](file-format-parity.md) handles external PCM WAV or selected tracks with embedded packed PCM. A composition that uses embedded audio cannot import its external WAV tracks. AAF export, OMF and `.ptx` remain unavailable.
 
 Editing, mixing with plugins, bouncing, and saving and reopening pass (with known bugs).
 
@@ -245,8 +245,10 @@ serializes more, because it needs hands-on testing.
 
 | Date | Change | Summary |
 |---|---|---|
-| 2026-11-29 | trivial | Recording row: loop record puts the last take on the track's playlist among its other material and keeps every take, numbered, in the Clip List; Create New Playlists when Loop Recording (off by default) also copies each take to a new playlist (Pro Tools p.800–801); percentages unchanged |
-| 2026-11-25 | trivial | Recording row: loop record plays pre-roll once before the first pass, keeps a final pass only past halfway, and discards a take stopped before the middle of the first pass (Pro Tools p.800); percentages unchanged |
+| 2026-12-18 | trivial | Recording row: loop record puts the last take on the track's playlist among its other material and keeps every take, numbered, in the Clip List; Create New Playlists when Loop Recording (off by default) also copies each take to a new playlist (Pro Tools p.800–801); percentages unchanged |
+| 2026-12-18 | trivial | Recording row: loop record plays pre-roll once before the first pass, keeps a final pass only past halfway, and discards a take stopped before the middle of the first pass (Pro Tools p.800); percentages unchanged |
+| 2026-12-15 | trivial | Recording and monitoring: dropped "monitoring opt-out (#42)" from Missing; record-enable no longer turns on input monitoring, only I does, or Options > Monitor Input on Record-Enabled Tracks. Percentages unchanged |
+| 2026-11-15 | minor | Historical ROADMAP sync over 27 October–15 November: releases v0.14.0–v0.20.1, clip drawing and edit-mode colours, Edit-window I/O volume and pan, Grid/Nudge time scales, a new-tracks workflow, device/buffer application (#1077), sample-accurate volume automation (#1355), session and format hardening (#892, #890, #995, #993), VST3 multi-out and offline-render support, BWF timecode, about a 20 % faster mix bounce in the #1144 demo benchmark and craft-libs cutovers; no new measurement of menu breadth, readiness or effort |
 | 2026-11-14 | minor | Strict external-WAV AAF import added to format, interchange and alpha-gate evidence; readiness estimates unchanged |
 | 2026-11-09 | trivial | Built-in plugin counts: 28 processors + 3 instruments with the Frequency Shifter. Percentages unchanged |
 | 2026-11-05 | trivial | Localization row: English plus a near-complete pt-BR catalog for fixed UI strings (PR #1346), not native-reviewed. Percentages and hours unchanged |
