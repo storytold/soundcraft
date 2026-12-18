@@ -38,7 +38,7 @@ pub struct ControlRequest {
     /// An agent's request through the shared agent link (`crate::agents`): what it may
     /// do. `None` for the person's own channel (`--control`).
     pub agent: Option<Arc<AgentScope>>,
-    wave_request: Option<(Option<u64>, Arc<std::sync::atomic::AtomicBool>)>,
+    wave_request: Option<(Option<u64>, Arc<std::sync::atomic::AtomicBool>, web_time::Instant)>,
 }
 
 /// What an agent's requests may do in the open window: the files they, and the input they queue
@@ -67,12 +67,31 @@ impl ControlRequest {
     /// Bind personal-channel waveform work to the last observed document revision.
     /// The UI and a queued timeout compete for one admission, never both.
     pub fn bind_waveform(&mut self, ctx: &egui::Context) -> Option<Arc<std::sync::atomic::AtomicBool>> {
-        let command = self.params.get("command").or_else(|| self.params.get("id")).and_then(Value::as_str)?;
-        if !matches!(self.method.as_str(), "engine.execute" | "command") || !command.starts_with("clip.wave") && !command.starts_with("file.wave") {
+        let waveform = match self.method.as_str() {
+            "engine.execute" | "command" => self
+                .params
+                .get("command")
+                .or_else(|| self.params.get("id"))
+                .and_then(Value::as_str)
+                .is_some_and(|id| id.starts_with("clip.wave") || id.starts_with("file.wave") || id == "window.waveform_editor"),
+            "ui.menu.invoke" => self.params.get("id").and_then(Value::as_str).map_or_else(
+                || {
+                    self.params
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .and_then(|path| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()))
+                        .as_deref()
+                        == Some("window.waveform_editor")
+                },
+                |id| id == "window.waveform_editor",
+            ),
+            _ => false,
+        };
+        if !waveform {
             return None;
         }
         let pending = Arc::new(std::sync::atomic::AtomicBool::new(true));
-        self.wave_request = Some((ctx.data(|d| d.get_temp::<u64>(revision_key())), pending.clone()));
+        self.wave_request = Some((ctx.data(|d| d.get_temp::<u64>(revision_key())), pending.clone(), web_time::Instant::now()));
         Some(pending)
     }
 
@@ -524,8 +543,10 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 /// Run one request and send its reply, unless it replies later. An agent's request runs inside its
 /// agent folders, and input it queues keeps them until a UI pass has applied it.
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
-    if let Some((revision, pending)) = &req.wave_request
-        && (!pending.swap(false, std::sync::atomic::Ordering::AcqRel) || *revision != Some(app.engine.revision))
+    if let Some((revision, pending, queued)) = &req.wave_request
+        && ((cfg!(target_arch = "wasm32") && queued.elapsed().as_secs() >= 29)
+            || !pending.swap(false, std::sync::atomic::Ordering::AcqRel)
+            || *revision != Some(app.engine.revision))
     {
         let _ = req.reply.send(err("Waveform request expired or the document changed. Inspect it again."));
         return;
@@ -630,7 +651,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             enter <= exit
         };
         let windows = [egui::Id::unique("waveform_editor"), egui::Id::unique("wave-studio")];
-        if ctx.memory(|m| windows.into_iter().any(|id| m.area_rect(id).is_some_and(&touches))) {
+        if ctx.memory(|m| m.area_rect(windows[0]).is_none() || windows.into_iter().any(|id| m.area_rect(id).is_some_and(&touches))) {
             return Some(err("Use a waveform command or operate the editor locally"));
         }
     }
@@ -639,13 +660,18 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
+            if id == "file.wave_batch" && params["clips"].as_array().is_some_and(|ids| ids.len() > 128) {
+                return Some(err("Select 1 to 128 clips"));
+            }
             if id == "file.wave_batch"
+                && req.agent.is_some()
                 && params["clips"].as_array().is_some_and(|ids| {
                     ids.len() > 1
                         && ids
                             .iter()
                             .filter_map(|v| app.engine.session().find_clip(soundcraft_model::ClipId(v.as_u64()?)))
-                            .map(|(_, c)| c.length.clamp(0, 1 << 23))
+                            .map(|(_, c)| c.length)
+                            .filter(|n| (1..=1 << 23).contains(n))
                             .sum::<i64>()
                             > 1 << 23
                 })
@@ -653,7 +679,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 return Some(err("Analyze smaller groups of clips"));
             }
             if (req.agent.is_some() || params.get("waveform_revision").is_some())
-                && (id.starts_with("clip.wave") || id.starts_with("file.wave"))
+                && (id.starts_with("clip.wave") || id.starts_with("file.wave") || id == "window.waveform_editor")
                 && params["waveform_revision"].as_u64() != Some(app.engine.revision)
             {
                 return Some(err("Inspect the session again and include waveform_revision in command params"));
@@ -710,7 +736,13 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
                 Some(id) => {
-                    crate::menus::invoke_menu(app, &id, path);
+                    if id == "window.waveform_editor" {
+                        if let Err(msg) = app.run(&id, json!({})) {
+                            return Some(err(msg));
+                        }
+                    } else {
+                        crate::menus::invoke_menu(app, &id, path);
+                    }
                     ok(json!({"invoked": id, "dialog": app.dialogs.open_name()}))
                 }
                 None => err(format!("menu item `{path}` is not implemented yet")),

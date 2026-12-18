@@ -8,6 +8,8 @@ $python = Join-Path $env:LOCALAPPDATA 'SoundCraft\demucs\Scripts\python.exe'
 & $python -m pip install scipy==1.15.3
 ```
 
+On Unix, run `~/.local/share/soundcraft/demucs/bin/python -m pip install scipy==1.15.3` in the base environment.
+
 Open Clip > Waveform Editor > Audio tools. These offline tools work on both channels
 of the current selection. Preview runs in isolation. Apply creates private media
 and can be undone. Keep the selection unchanged until the background job completes.

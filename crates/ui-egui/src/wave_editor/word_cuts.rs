@@ -90,8 +90,8 @@ impl Editor {
                         let ext = if vtt { "vtt" } else { "srt" };
                         let path = std::path::Path::new(&lab.subtitle_path).with_extension(ext);
                         {
-                            self.message =
-                                soundcraft_engine::io::save_subtitles(&path, &captions(words, vtt)).err().map(|e| e.to_string()).unwrap_or_default();
+                            self.message = soundcraft_engine::io::save_subtitles(&path, &captions(words, vtt))
+                                .map_or_else(|e| e.to_string(), |warning| warning.unwrap_or_else(|| text("Subtitles saved").to_string()));
                         }
                     }
                 }

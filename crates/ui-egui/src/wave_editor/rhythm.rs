@@ -18,7 +18,8 @@ impl Editor {
                 for b in &mut g.beats {
                     *b += self.selection.start;
                 }
-                self.message.clear();
+                self.attempts = self.attempts.wrapping_add(1);
+                self.message = crate::localized_format!("{} beats · {} BPM", g.beats.len(), g.bpm.round() as usize);
             } else {
                 self.message = text("No stable pulse. Select several bars.").to_string();
             }
@@ -30,10 +31,13 @@ impl Editor {
             let lo = g.tempo.iter().copied().fold(f64::INFINITY, f64::min);
             let hi = g.tempo.iter().copied().fold(0., f64::max);
             ui.label(crate::localized_format!("Variable tempo {} to {} BPM", lo.round() as usize, hi.round() as usize));
+        }
+        let count = g.beats.len().saturating_sub(1);
+        if count > 0 {
             let r = ui.label(text("Beat number"));
-            ui.add(egui::DragValue::new(&mut self.rhythm.beat).range(1..=g.tempo.len())).labelled_by(r.id);
-            let i = self.rhythm.beat.clamp(1, g.tempo.len()) - 1;
-            ui.label(crate::localized_format!("{} BPM at sample {}", format!("{:.1}", g.tempo[i]), g.beats[i]));
+            ui.add(egui::DragValue::new(&mut self.rhythm.beat).range(1..=count)).labelled_by(r.id);
+            let i = self.rhythm.beat.clamp(1, count) - 1;
+            ui.label(crate::localized_format!("{} BPM at sample {}", format!("{:.1}", g.tempo.get(i).copied().unwrap_or(g.bpm)), g.beats[i]));
             if ui.button(text("Select beat")).clicked() {
                 self.selection = g.beats[i]..g.beats[i + 1];
                 self.message.clear();
@@ -65,6 +69,9 @@ impl Editor {
         }
         if ui.button(text("Clear beat grid")).clicked() {
             self.rhythm.grid = None;
+            if self.rhythm.bar_message.take().as_ref() == Some(&self.message) {
+                self.message.clear();
+            }
         }
     }
 }

@@ -319,7 +319,9 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     e.clipboard = cb;
     let snapshot = e.session_arc();
     super::waveform::carry_clipboard(e, &snapshot);
-    super::waveform::collect_private(e);
+    if cut {
+        super::waveform::collect_private(e);
+    }
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
@@ -368,6 +370,13 @@ fn prepare_paste(e: &mut Engine, lanes: usize, limit: Option<i64>) -> Result<Cli
 fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "edit.paste", p)?;
     let given = position_param(e, "edit.paste", p, "at")?;
+    for (i, t) in tracks.iter().enumerate() {
+        if e.clipboard.tracks.get(i % e.clipboard.tracks.len().max(1)).is_some_and(|row| !row.is_empty())
+            && e.session().track(*t).and_then(|tr| tr.playlist()).is_none()
+        {
+            return Err(bad("edit.paste", "Choose a track with an active playlist"));
+        }
+    }
     let cb = clipboard_for_paste(e, tracks.len())?;
     let s = e.session();
     let at = match given {
@@ -811,6 +820,16 @@ fn trim_to_file(e: &mut Engine, p: &Value) -> Result<Value> {
             let (file_start, file_end) = file_span(c, frames);
             c.trim_start_to(file_start.max(lo));
             c.trim_end_to(file_end.min(hi));
+            let exact = c.source_offset() == 0 && c.start == file_start && c.end() == file_end && frames > 0;
+            let key = format!("clip.len0.{}", id.0);
+            if exact && s.edit.values.contains_key(&key) {
+                // Restoring both file boundaries recovers the true source duration,
+                // even if the stretched timeline rounded up by half a frame.
+                s.edit.values.insert(key, frames as f64);
+                for name in ["source", "offset", "length", "rate", "base", "delta"] {
+                    s.edit.values.remove(&format!("wave_trim.{}.{name}", id.0));
+                }
+            }
             n += 1;
         }
     }
@@ -1093,7 +1112,29 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
     // A matching range on another track, or across tracks, is still an independent time selection.
     let follows = s.edit.selected_clips.as_slice() == [id]
         && s.find_clip(id).is_some_and(|(track, clip)| s.edit.selected_tracks.as_slice() == [track] && clip.range() == previous);
+    let original = s.find_clip(id).map(|(_, c)| c.clone());
     let c = ops::trim_clip(s, id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
+    if let Some(old) = original
+        && old.stretch != 1.
+        && c.length < old.length
+        && c.end() == old.end()
+        && let (soundcraft_model::ClipContent::Audio { source, offset }, soundcraft_model::ClipContent::Audio { offset: left, .. }) =
+            (old.content.clone(), c.content.clone())
+        && let Ok(total) = super::clip::source_frames(s, &old)
+        && let Some(n) = offset.checked_add(total).and_then(|n| n.checked_sub(left)).filter(|n| *n > 0)
+    {
+        s.edit.values.insert(format!("clip.len0.{}", id.0), n as f64);
+        for (k, x) in [
+            ("source", source.0 as f64),
+            ("offset", left as f64),
+            ("length", c.length as f64),
+            ("rate", c.stretch),
+            ("base", left as f64),
+            ("delta", 0.),
+        ] {
+            s.edit.values.insert(format!("wave_trim.{}.{k}", id.0), x);
+        }
+    }
     if follows {
         s.edit.selection = c.range();
         if s.edit.link_timeline_edit && s.edit.timeline_selection == previous {

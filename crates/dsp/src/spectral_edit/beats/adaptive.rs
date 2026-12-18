@@ -72,6 +72,32 @@ fn trace(x: &[f32], fps: f64, peak: &[usize]) -> Vec<usize> {
         }
     }
     hits.reverse();
+    let mut intro = Vec::new();
+    if let [a, b, ..] = hits.as_slice() {
+        let mut at = *a;
+        let mut step = b - a;
+        while let Some(predicted) = at.checked_sub(step) {
+            let candidates = &peak[..peak.partition_point(|p| *p < at)];
+            let Some(&next) = candidates
+                .iter()
+                .rev()
+                .take_while(|p| **p >= predicted.saturating_sub(step / 16))
+                .filter(|p| (0.29..=1.015).contains(&((at - **p) as f64 / fps)))
+                .min_by_key(|p| p.abs_diff(predicted))
+            else {
+                break;
+            };
+            if next.abs_diff(predicted) > step / 16 {
+                break;
+            }
+            intro.push(next);
+            step = at - next;
+            at = next;
+        }
+    }
+    intro.reverse();
+    intro.append(&mut hits);
+    let mut hits = intro;
     // Carry a coherent pulse through a quiet ending without rewarding off-beats.
     while let [.., a, b] = hits.as_slice() {
         let period = b - a;
