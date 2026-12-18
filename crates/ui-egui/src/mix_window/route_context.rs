@@ -34,6 +34,11 @@ impl PathActions {
         let s = app.engine.session();
         let none = Self { path: None, rename: None, show: (false, false), users: 0 };
         let Some(track) = s.track(id) else { return none };
+        // A track with no audio path (video, VCA, MIDI) is no user of the path its selector shows, as the
+        // commands count users, so the menu offers nothing there: Show only would hide this very track.
+        if !track.kind.is_audio_path() {
+            return none;
+        }
         // A MIDI or instrument track's input is a MIDI device and channel, not an audio path.
         if input && track.kind.is_midi() {
             return none;
@@ -655,6 +660,21 @@ mod tests {
         for entry in ENTRIES {
             assert!(h.get_by_role_and_label(Role::Button, entry).accesskit_node().is_disabled(), "{entry}");
         }
+    }
+
+    /// A VCA track keeps the default output Main but is no user of it, so its selector's menu offers
+    /// nothing: Show only would hide the very strip the menu was opened from.
+    #[test]
+    fn a_track_with_no_audio_path_disables_every_entry() {
+        let (mut h, _) = harness(MainWindow::Mix);
+        let vca = h.state_mut().run("track.new", json!({"name": "Level", "kind": "vca"})).unwrap()["tracks"][0].as_u64().unwrap();
+        h.run_steps(3);
+        h.get_by_role_and_label(Role::ComboBox, "Output for Level").click_secondary();
+        h.run_steps(2);
+        for entry in ENTRIES {
+            assert!(h.get_by_role_and_label(Role::Button, entry).accesskit_node().is_disabled(), "{entry}");
+        }
+        assert!(!h.state().engine.session().track(TrackId(vca)).unwrap().hidden);
     }
 
     /// Entries that do not apply to the path are disabled: a track with no output has no path.
