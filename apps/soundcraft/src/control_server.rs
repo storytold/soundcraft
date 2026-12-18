@@ -32,17 +32,24 @@ const MAX_QUEUED_REQUESTS: usize = MAX_CONNECTIONS;
 /// Bind the loopback control listener and return the request receiver. Port 0 picks a free one and the actual port is
 /// printed; bind or spawn failures are logged instead of panicking.
 pub fn start(port: u16, ctx: egui::Context) -> Receiver<ControlRequest> {
-    let (tx, rx) = sync_channel::<ControlRequest>(MAX_QUEUED_REQUESTS);
     let listener = match TcpListener::bind(("127.0.0.1", port)) {
         Ok(l) => l,
         Err(e) => {
             log::error!("control server failed to bind 127.0.0.1:{port}: {e}");
-            return rx;
+            return sync_channel::<ControlRequest>(MAX_QUEUED_REQUESTS).1;
         }
     };
     let actual = listener.local_addr().map(|a| a.port()).unwrap_or(port);
     log::info!("control server listening on 127.0.0.1:{actual}");
     println!("SOUNDCRAFT_CONTROL_PORT={actual}");
+    serve_bound(listener, ctx)
+}
+
+/// Serve the control channel on a listener the caller bound, for a program that embeds the app and must know the port before the app
+/// starts (it picks port 0 itself) or keeps stdout for its own protocol. [`start`] binds, prints the port and then does exactly this.
+/// Returns the request receiver.
+pub fn serve_bound(listener: TcpListener, ctx: egui::Context) -> Receiver<ControlRequest> {
+    let (tx, rx) = sync_channel::<ControlRequest>(MAX_QUEUED_REQUESTS);
     let spawned = std::thread::Builder::new().name("soundcraft-control".into()).spawn(move || accept_loop(listener, tx, ctx));
     if let Err(e) = spawned {
         log::error!("control thread failed: {e}");
@@ -226,6 +233,25 @@ mod tests {
             let v: Value = serde_json::from_str(&line).unwrap();
             assert_eq!((v["id"].as_i64(), v["method"].as_str()), (Some(id), Some(method)), "{line}");
         }
+    }
+
+    #[test]
+    fn a_listener_the_caller_bound_is_served_like_the_one_start_binds() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let rx = serve_bound(listener, egui::Context::default());
+        std::thread::spawn(move || {
+            for req in rx {
+                let _ = req.reply.send(json!({"ok": true, "method": req.method}));
+            }
+        });
+        let mut c = TcpStream::connect(addr).unwrap();
+        c.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        c.write_all(b"{\"id\":9,\"method\":\"ping\"}\n").unwrap();
+        let mut line = String::new();
+        BufReader::new(c).read_line(&mut line).unwrap();
+        let v: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!((v["id"].as_i64(), v["method"].as_str()), (Some(9), Some("ping")), "{line}");
     }
 
     #[test]
