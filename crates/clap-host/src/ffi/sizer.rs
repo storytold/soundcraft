@@ -219,7 +219,7 @@ impl GuiSizer {
                     // A request for this size from inside the call (the plugin echoing it) is
                     // dropped, or the next `idle` would apply it and call `set_size` again.
                     Some(f) => match self.host.get() {
-                        Some(host) => host.tell_size(aw, ah, || unsafe { f(t.plugin, aw, ah) }),
+                        Some(host) => host.tell_size(aw, ah, true, || unsafe { f(t.plugin, aw, ah) }),
                         None => unsafe { f(t.plugin, aw, ah) },
                     },
                     None => false,
