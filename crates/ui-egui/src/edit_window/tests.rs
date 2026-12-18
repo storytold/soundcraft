@@ -1906,10 +1906,25 @@ fn dragging_a_name_plate_down_drops_it_where_released() {
     let mut h = harness(4);
     let order = |h: &Harness<SoundApp>| -> Vec<TrackId> { h.state().engine.session().tracks.iter().map(|t| t.id).collect() };
     let before = order(&h);
+    // `track.new` selects the tracks it makes, and a selected plate brings the whole selection.
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![before[0]];
     let grab = row(&h, 0).min + vec2(40.0, 12.0);
     let release = pos2(grab.x, row(&h, 2).min.y);
     drag(&mut h, grab, release);
     let want: Vec<TrackId> = [1, 0, 2, 3].iter().map(|&i| before[i]).collect();
+    assert_eq!(order(&h), want);
+}
+
+#[test]
+fn dragging_a_selected_name_plate_brings_the_selection_in_order() {
+    let mut h = harness(4);
+    let order = |h: &Harness<SoundApp>| -> Vec<TrackId> { h.state().engine.session().tracks.iter().map(|t| t.id).collect() };
+    let before = order(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![before[0], before[1]];
+    let grab = row(&h, 0).min + vec2(40.0, 12.0);
+    let release = pos2(grab.x, row(&h, 3).min.y);
+    drag(&mut h, grab, release);
+    let want: Vec<TrackId> = [2, 0, 1, 3].iter().map(|&i| before[i]).collect();
     assert_eq!(order(&h), want);
 }
 
@@ -2896,6 +2911,41 @@ fn alt_click_on_a_marker_deletes_it() {
     assert!(!h.state().engine.session().markers.iter().any(|m| m.name == "Alt-delete me"));
 }
 
+/// An Alt-click deletes the marker; it doesn't pick it for the Color Palette, so the one picked before stays picked.
+/// A plain click, which recalls the marker, does pick it.
+#[test]
+fn alt_click_delete_leaves_the_palette_pick_alone() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.execute("markers.add", &json!({"at": 1_200_000, "name": "Alt-delete me"})).unwrap();
+    engine.execute("markers.add", &json!({"at": 1_300_000, "name": "Pick me"})).unwrap();
+    let mut h = harness_with(engine);
+    // Both are well right of the palette window, which opens over the left of the timeline.
+    let id_of = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().markers.iter().find(|m| m.name == name).map(|m| m.id.0);
+    // Where the marker's flag is, measured with the palette open, since it can move the timeline.
+    let at_of = |h: &Harness<'_, SoundApp>, name: &str| {
+        let s = h.state().engine.session_arc();
+        let m = s.markers.iter().find(|m| m.name == name).unwrap();
+        pos2(x_of(&s, timeline(h), m.start), timeline(h).min.y - 11.5)
+    };
+    let picked = id_of(&h, "Pick me");
+    let app = h.state_mut();
+    app.ui.show_color_palette = true;
+    app.ui.color_palette_target = crate::panels::PaletteTarget::Markers;
+    app.ui.color_palette_item = picked;
+    h.run_steps(2);
+
+    let at = at_of(&h, "Alt-delete me");
+    click_with(&mut h, at, egui::Modifiers::ALT);
+    assert_eq!(id_of(&h, "Alt-delete me"), None, "the Alt-click deleted the marker");
+    assert_eq!(h.state().ui.color_palette_item, picked, "and left the palette's pick alone");
+
+    h.state_mut().ui.color_palette_item = None;
+    let at = at_of(&h, "Pick me");
+    click_with(&mut h, at, egui::Modifiers::NONE);
+    assert_eq!(h.state().ui.color_palette_item, picked, "a plain click picks the marker");
+}
+
 #[test]
 fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     let mut h = harness(2);
@@ -3182,6 +3232,166 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+#[test]
+fn only_ruler_markers_draw_full_height_marker_lines() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (ruler_at, track_at) = (at(200.0), at(400.0));
+    let (ruler_colour, track_colour) = ([200, 40, 40], [40, 80, 220]);
+    let e = &mut h.state_mut().engine;
+    let track = e.session().tracks[0].id;
+    let s = e.session_mut();
+    s.edit.set_flag("view.marker.ruler_lines", true);
+    point_marker(s, "On the ruler", ruler_at, 1, ruler_colour);
+    let id = s.add_marker("On a track", soundcraft_model::MarkerKind::Marker, track_at, track_at);
+    let m = s.markers.iter_mut().find(|m| m.id == id).unwrap();
+    m.track = Some(track);
+    m.color = Some(track_colour);
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    let rows = &h.state().edit_layout.rows;
+    let tallest_row = rows.iter().map(|(_, r)| r[3] - r[1]).fold(0.0, f32::max);
+    // The tallest line painted at `x` in the colour marker lines use for `colour`.
+    let line = |x: f32, colour: [u8; 3]| {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::LineSegment { points: [p, q], stroke } if stroke.color == rgb(colour).gamma_multiply(0.4) && (p.x - x).abs() < 0.5 => {
+                    Some((p.y - q.y).abs())
+                }
+                _ => None,
+            })
+            .fold(0.0, f32::max)
+    };
+    assert!(line(x_of(s, tl, ruler_at), ruler_colour) > tallest_row, "a ruler marker's line runs down past a track");
+    assert!(line(x_of(s, tl, track_at), track_colour) <= tallest_row, "a track's marker draws no line across the other tracks");
+}
+
+#[test]
+fn marker_lines_show_over_folder_lanes_and_gutters_but_go_under_clips() {
+    let (mut h, a, _) = trim_harness("slip", 96_000);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.new", &json!({"count": 1})).unwrap();
+    let second = e.session().tracks[1].id;
+    let folder = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [second.0]})).unwrap()["folder"].as_u64().unwrap());
+    let s = e.session_mut();
+    s.edit.set_flag("view.marker.ruler_lines", true);
+    // Inside clip A, which runs from 48 000 to 144 000.
+    s.add_marker("Mid", soundcraft_model::MarkerKind::Marker, 96_000, 96_000);
+    h.run_steps(3);
+    assert_eq!(row_ids(&h)[1], folder, "the folder sits below the clip's track");
+    let x = clip_x(&h, 96_000);
+    let colour = Color32::from_rgba_unmultiplied(232, 200, 64, 70);
+    // Index and top and bottom of every marker line painted at the marker.
+    let lines: Vec<(usize, f32, f32)> = h
+        .output()
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::LineSegment { points: [p, q], stroke } if stroke.color == colour && (p.x - x).abs() < 0.5 => Some((i, p.y.min(q.y), p.y.max(q.y))),
+            _ => None,
+        })
+        .collect();
+    let (top, folder_row) = (row(&h, 0), row(&h, 1));
+    let a_start = clip_x(&h, h.state().engine.session().find_clip(a).unwrap().1.start);
+    let (body_i, body) = *clip_bodies(&h, a_start).first().expect("clip A's body is painted");
+    assert!(body.min.x < x && x < body.max.x, "the marker falls inside clip A");
+    let across_body: Vec<_> = lines.iter().filter(|(_, y0, y1)| *y0 < body.max.y && *y1 > body.min.y).collect();
+    // The window-wide line runs past the row, so only a line inside the row is the lane's own.
+    assert!(
+        across_body.iter().any(|(_, y0, y1)| *y0 >= top.min.y - 0.5 && *y1 <= top.max.y + 0.5),
+        "the clip's lane gets its own marker line: {lines:?}"
+    );
+    assert!(across_body.iter().all(|(i, _, _)| *i < body_i), "clip A covers every marker line behind it: {lines:?}, body at {body_i}");
+    assert!(lines.iter().any(|(_, y0, y1)| *y0 >= folder_row.min.y && *y1 <= folder_row.max.y + 0.5), "the folder lane shows the line: {lines:?}");
+    assert!(lines.iter().any(|(_, y0, y1)| *y0 <= top.max.y && *y1 >= folder_row.min.y), "the line runs through the gutter between them: {lines:?}");
+    // The top row's border, painted across the gutter below it.
+    let gutter_y = top.max.y + 0.5;
+    let border = Tokens::current().border;
+    let border_i = h
+        .output()
+        .shapes
+        .iter()
+        .rposition(|c| match &c.shape {
+            Shape::LineSegment { points: [p, q], stroke } => {
+                stroke.color == border && (p.y - gutter_y).abs() < 0.1 && (q.y - gutter_y).abs() < 0.1 && p.x.min(q.x) < x && p.x.max(q.x) > x
+            }
+            _ => false,
+        })
+        .expect("the top row's border crosses the gutter");
+    assert!(
+        lines.iter().any(|(i, y0, y1)| *i > border_i && *y0 <= gutter_y && *y1 >= gutter_y),
+        "the line is painted over the row border in the gutter: {lines:?}, border at {border_i}"
+    );
+}
+
+#[test]
+fn marker_lines_show_through_empty_alternate_playlist_lanes() {
+    let (mut h, _, _) = trim_harness("slip", 96_000);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.set_flag("view.marker.ruler_lines", true);
+    s.add_marker("Mid", soundcraft_model::MarkerKind::Marker, 96_000, 96_000);
+    s.tracks[0].playlists.push(soundcraft_model::Playlist::new("Alt"));
+    s.tracks[0].view = "playlists".into();
+    h.run_steps(3);
+    let x = clip_x(&h, 96_000);
+    let colour = Color32::from_rgba_unmultiplied(232, 200, 64, 70);
+    let t = Tokens::current();
+    let shapes = &h.output().shapes;
+    let r0 = row(&h, 0);
+    let main_bottom = r0.min.y + h.state().engine.session().tracks[0].height.points();
+    // The alternate lane's background: the lane-coloured rect in row 0 below the main lane.
+    let (bg_i, lane) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Rect(r)
+                if r.fill == t.playlist_lane
+                    && r.rect.min.y >= main_bottom - 0.5
+                    && r.rect.max.y <= r0.max.y + 0.5
+                    && r.rect.x_range().contains(x) =>
+            {
+                Some((i, r.rect))
+            }
+            _ => None,
+        })
+        .expect("the alternate playlist lane is painted in the track's row");
+    let over = shapes.iter().enumerate().any(|(i, c)| {
+        i > bg_i
+            && matches!(&c.shape, Shape::LineSegment { points: [p, q], stroke }
+                if stroke.color == colour && (p.x - x).abs() < 0.5 && p.y.min(q.y) <= lane.min.y + 0.5 && p.y.max(q.y) >= lane.max.y - 0.5)
+    });
+    assert!(over, "a marker line is painted over the empty alternate lane's background");
+}
+
+#[test]
+fn marker_lines_cross_track_marker_lanes() {
+    let colour = [200, 40, 40];
+    let mut h = track_lane_harness(|e, _| {
+        e.session_mut().edit.set_flag("view.marker.ruler_lines", true);
+    });
+    let at = sample_at(h.state().engine.session(), timeline(&h), timeline(&h).min.x + 300.0);
+    point_marker(h.state_mut().engine.session_mut(), "On the ruler", at, 1, colour);
+    h.run_steps(3);
+    let x = x_of(h.state().engine.session(), timeline(&h), at);
+    let lane = marker_lane_rect(&h, 0);
+    let shapes = &h.output().shapes;
+    // The marker lane's background, which covers whatever was painted under it.
+    let bg_i = shapes
+        .iter()
+        .rposition(|c| matches!(&c.shape, Shape::Rect(r) if r.fill.a() == 255 && (r.rect.min - lane.min).length() < 0.5 && (r.rect.max - lane.max).length() < 0.5))
+        .expect("track 1's marker lane is painted");
+    let over = shapes.iter().enumerate().any(|(i, c)| {
+        i > bg_i
+            && matches!(&c.shape, Shape::LineSegment { points: [p, q], stroke }
+                if stroke.color == rgb(colour).gamma_multiply(0.4) && (p.x - x).abs() < 0.5 && p.y.min(q.y) <= lane.min.y + 0.5 && p.y.max(q.y) >= lane.max.y - 0.5)
+    });
+    assert!(over, "the ruler marker's line is painted over the track's marker lane");
 }
 
 /// Zoomed far out a Grid stays drawn, stepping to a coarser spacing rather than disappearing. No two

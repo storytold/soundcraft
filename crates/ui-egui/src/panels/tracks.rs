@@ -188,7 +188,8 @@ pub fn tracks_and_groups(app: &mut SoundApp, ui: &mut Ui, window: crate::MainWin
                 if active { t.text } else { t.text_dim },
             );
             ui.painter().with_clip_rect(r).text(pos2(r.min.x + 30.0, r.center().y), Align2::LEFT_CENTER, &name, regular(11.5), t.text);
-            if resp.clicked() {
+            // With the Color Palette open on Groups a click picks the group to colour, and leaves it enabled.
+            if resp.clicked() && !crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Groups, id) {
                 let _ = app.run("track.group_toggle", json!({"group": id}));
             }
             let members: Vec<u64> =
