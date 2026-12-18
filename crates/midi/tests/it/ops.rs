@@ -10,6 +10,59 @@ fn starts(notes: &[Note]) -> Vec<i64> {
 }
 
 #[test]
+fn quantize_targets_and_offset() {
+    let original = n(60, 15, 220);
+    let opts = QuantizeOptions { grid_ticks: 240, offset_ticks: 30, ..Default::default() };
+    let mut start = vec![original];
+    quantize(&mut start, &opts);
+    assert_eq!((start[0].start, start[0].length), (30, 220));
+    let mut end = vec![original];
+    quantize(&mut end, &QuantizeOptions { quantize_starts: false, quantize_ends: true, ..opts });
+    assert_eq!((end[0].start, end[0].length), (15, 255));
+    let mut both = vec![original];
+    quantize(&mut both, &QuantizeOptions { quantize_ends: true, ..opts });
+    assert_eq!((both[0].start, both[0].length), (30, 240));
+}
+
+#[test]
+fn quantize_negative_offset_does_not_move_start_before_zero() {
+    let mut notes = vec![n(60, 0, 120)];
+    quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, offset_ticks: -30, ..Default::default() });
+    assert_eq!((notes[0].start, notes[0].length), (0, 120));
+}
+
+#[test]
+fn quantize_end_only_filters_by_end_distance() {
+    let mut notes = vec![n(60, 50, 185), n(60, 50, 90)];
+    quantize(
+        &mut notes,
+        &QuantizeOptions {
+            grid_ticks: 240,
+            quantize_starts: false,
+            quantize_ends: true,
+            include_within: 0.5,
+            exclude_within: 0.1,
+            ..Default::default()
+        },
+    );
+    assert_eq!((notes[0].start, notes[0].length), (50, 185));
+    assert_eq!((notes[1].start, notes[1].length), (50, 90));
+    let mut notes = vec![n(60, 50, 155)];
+    quantize(
+        &mut notes,
+        &QuantizeOptions {
+            grid_ticks: 240,
+            quantize_starts: false,
+            quantize_ends: true,
+            include_within: 0.5,
+            exclude_within: 0.1,
+            ..Default::default()
+        },
+    );
+    assert_eq!((notes[0].start, notes[0].length), (50, 190));
+}
+
+#[test]
 fn quantize_full_strength() {
     let mut notes = vec![n(60, 10, 200), n(60, 230, 100), n(60, 365, 50), n(60, -20, 40)];
     quantize(&mut notes, &QuantizeOptions { grid_ticks: 240, ..Default::default() });

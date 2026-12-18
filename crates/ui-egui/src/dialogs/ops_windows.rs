@@ -24,6 +24,11 @@ pub struct OpsState {
     pub quant_grid: String,
     pub quant_strength: f64,
     pub quant_swing: f64,
+    pub quant_include: f64,
+    pub quant_exclude: f64,
+    pub quant_offset: i64,
+    pub quant_random: f64,
+    pub quant_target: String,
     pub transpose: i64,
     pub velocity_add: i64,
     pub rtp_velocity: i64,
@@ -55,6 +60,11 @@ impl Default for OpsState {
             quant_grid: "1/16".into(),
             quant_strength: 100.0,
             quant_swing: 0.0,
+            quant_include: 100.0,
+            quant_exclude: 0.0,
+            quant_offset: 0,
+            quant_random: 0.0,
+            quant_target: "start".into(),
             transpose: 12,
             velocity_add: 10,
             rtp_velocity: 0,
@@ -245,6 +255,51 @@ fn time_ops(app: &mut SoundApp, ctx: &egui::Context) {
     app.ui.show_time_ops = open;
 }
 
+/// Shared controls for the modal Quantize dialog and MIDI Operations.
+pub(super) fn quantize_fields(ui: &mut egui::Ui, options: &mut OpsState) {
+    egui::ComboBox::from_label(crate::localization::text("Grid")).selected_text(options.quant_grid.clone()).show_ui(ui, |ui| {
+        for g in ["1/4", "1/4.", "1/4t", "1/8", "1/8.", "1/8t", "1/16", "1/16.", "1/16t", "1/32", "1/32t", "1/64"] {
+            ui.selectable_value(&mut options.quant_grid, g.to_string(), g);
+        }
+    });
+    ui.add(egui::Slider::new(&mut options.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")));
+    ui.add(egui::Slider::new(&mut options.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")));
+    ui.add(egui::Slider::new(&mut options.quant_include, 0.0..=100.0).text(crate::localization::text("Include within %")));
+    ui.add(egui::Slider::new(&mut options.quant_exclude, 0.0..=100.0).text(crate::localization::text("Exclude within %")));
+    ui.add(egui::Slider::new(&mut options.quant_random, 0.0..=100.0).text(crate::localization::text("Randomize %")));
+    ui.add(egui::DragValue::new(&mut options.quant_offset)).accessible_name(crate::localization::text("Grid offset (ticks)"));
+    egui::ComboBox::from_label(crate::localization::text("Quantize target")).selected_text(crate::localization::text(&options.quant_target)).show_ui(
+        ui,
+        |ui| {
+            for target in ["start", "end", "both"] {
+                ui.selectable_value(&mut options.quant_target, target.to_string(), crate::localization::text(target));
+            }
+        },
+    );
+}
+
+pub(super) fn quantize_params(options: &OpsState) -> Value {
+    json!({"grid": options.quant_grid, "strength": options.quant_strength, "swing": options.quant_swing,
+        "include_within": options.quant_include, "exclude_within": options.quant_exclude,
+        "offset_ticks": options.quant_offset, "random": options.quant_random, "target": options.quant_target})
+}
+
+#[cfg(test)]
+mod quantize_tests {
+    use super::*;
+
+    #[test]
+    fn modal_and_operations_share_quantize_parameters() {
+        let options =
+            OpsState { quant_grid: "1/8.".into(), quant_target: "end".into(), quant_offset: -12, quant_exclude: 20.0, ..Default::default() };
+        let params = quantize_params(&options);
+        assert_eq!(params["grid"], "1/8.");
+        assert_eq!(params["target"], "end");
+        assert_eq!(params["offset_ticks"], -12);
+        assert_eq!(params["exclude_within"], 20.0);
+    }
+}
+
 fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_midi_ops;
     if !open {
@@ -265,13 +320,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
             );
             match app.ops.midi_op.as_str() {
                 "quantize" => {
-                    egui::ComboBox::from_label(crate::localization::text("Grid")).selected_text(app.ops.quant_grid.clone()).show_ui(ui, |ui| {
-                        for g in ["1/4", "1/8", "1/8t", "1/16", "1/16t", "1/32"] {
-                            ui.selectable_value(&mut app.ops.quant_grid, g.to_string(), g);
-                        }
-                    });
-                    ui.add(egui::Slider::new(&mut app.ops.quant_strength, 0.0..=100.0).text(crate::localization::text("Strength %")));
-                    ui.add(egui::Slider::new(&mut app.ops.quant_swing, 0.0..=100.0).text(crate::localization::text("Swing %")));
+                    quantize_fields(ui, &mut app.ops);
                 }
                 "transpose" => {
                     ui.add(egui::Slider::new(&mut app.ops.transpose, -48..=48).text(crate::localization::text("Semitones")));
@@ -284,8 +333,7 @@ fn midi_ops(app: &mut SoundApp, ctx: &egui::Context) {
             ui.label(egui::RichText::new(crate::localization::text("Applies to the selected MIDI clips (or those under the selection).")).small());
             if ui.button(egui::RichText::new(crate::localization::text("Apply")).strong()).clicked() {
                 let r = match app.ops.midi_op.as_str() {
-                    "quantize" => app
-                        .run("event.quantize", json!({"grid": app.ops.quant_grid, "strength": app.ops.quant_strength, "swing": app.ops.quant_swing})),
+                    "quantize" => app.run("event.quantize", quantize_params(&app.ops)),
                     "transpose" => app.run("event.transpose", json!({"semitones": app.ops.transpose})),
                     "change velocity" => app.run("event.change_velocity", json!({"add": app.ops.velocity_add})),
                     "flatten performance" => app.run("event.flatten_performance", json!({})),

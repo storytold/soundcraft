@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Quantize...",
             ["Event", "MIDI Operations"],
             Some("Alt+0"),
-            "{grid?: 1/16 | ticks, strength?: 100, swing?: 0, clips?}",
+            "{grid?: note division | ticks, strength?: 100, swing?: 0, include_within?: 100, exclude_within?: 0, offset_ticks?: 0, random?: 0, target?: start | end | both, clips?, clip?, indices?: [n] (with clip)}",
             has_selection,
             quantize
         ),
@@ -248,10 +248,15 @@ fn grid_ticks(p: &Value) -> i64 {
             "1/1" | "1" | "bar" => TICKS_PER_QUARTER * 4,
             "1/2" => TICKS_PER_QUARTER * 2,
             "1/4" => TICKS_PER_QUARTER,
+            "1/4." => TICKS_PER_QUARTER * 3 / 2,
             "1/4t" => TICKS_PER_QUARTER * 2 / 3,
             "1/8" => TICKS_PER_QUARTER / 2,
+            "1/8." => TICKS_PER_QUARTER * 3 / 4,
             "1/8t" => TICKS_PER_QUARTER / 3,
             "1/16t" => TICKS_PER_QUARTER / 6,
+            "1/16." => TICKS_PER_QUARTER * 3 / 8,
+            "1/16" => TICKS_PER_QUARTER / 4,
+            "1/32t" => TICKS_PER_QUARTER / 12,
             "1/32" => TICKS_PER_QUARTER / 8,
             "1/64" => TICKS_PER_QUARTER / 16,
             _ => TICKS_PER_QUARTER / 4,
@@ -261,12 +266,51 @@ fn grid_ticks(p: &Value) -> i64 {
 }
 
 fn quantize(e: &mut Engine, p: &Value) -> Result<Value> {
+    let target = str_param(p, "target").unwrap_or("start");
+    if !matches!(target, "start" | "end" | "both") {
+        return Err(bad("event.quantize", "target must be start, end or both"));
+    }
     let opts = QuantizeOptions {
         grid_ticks: grid_ticks(p),
         strength: (f32_or(p, "strength", 100.0) / 100.0).clamp(0.0, 1.0),
         swing: (f32_or(p, "swing", 0.0) / 100.0).clamp(0.0, 1.0),
+        include_within: (f32_or(p, "include_within", 100.0) / 100.0).clamp(0.0, 1.0),
+        exclude_within: (f32_or(p, "exclude_within", 0.0) / 100.0).clamp(0.0, 1.0),
+        offset_ticks: i64_or(p, "offset_ticks", 0),
+        random: (f32_or(p, "random", 0.0) / 100.0).clamp(0.0, 1.0),
+        quantize_starts: target != "end",
+        quantize_ends: target != "start",
         ..QuantizeOptions::default()
     };
+    if let Some(indices) = p.get("indices") {
+        let clip = p.get("clip").and_then(Value::as_u64).ok_or_else(|| bad("event.quantize", "indices require clip"))?;
+        let indices = indices.as_array().ok_or_else(|| bad("event.quantize", "indices must be an array"))?;
+        let id = soundcraft_model::ClipId(clip);
+        let Some(c) = e.session_mut().find_clip_mut(id) else {
+            return Err(bad("event.quantize", "unknown clip"));
+        };
+        let ClipContent::Midi { sequence } = &mut c.content else {
+            return Err(bad("event.quantize", "clip is not MIDI"));
+        };
+        let mut selected = Vec::new();
+        for index in indices {
+            let i = index
+                .as_u64()
+                .and_then(|i| usize::try_from(i).ok())
+                .filter(|&i| i < sequence.notes.len())
+                .ok_or_else(|| bad("event.quantize", "invalid note index"))?;
+            if !selected.contains(&i) {
+                selected.push(i);
+            }
+        }
+        let mut notes: Vec<_> = selected.iter().map(|&i| sequence.notes[i]).collect();
+        soundcraft_midi::ops::quantize(&mut notes, &opts);
+        for (&i, note) in selected.iter().zip(notes) {
+            sequence.notes[i] = note;
+        }
+        sequence.sort();
+        return Ok(json!({"notes": selected.len()}));
+    }
     midi_op(e, p, move |n| soundcraft_midi::ops::quantize(n, &opts))
 }
 
@@ -533,6 +577,25 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
 mod tests {
     use crate::demo::demo_engine;
     use serde_json::json;
+
+    #[test]
+    fn quantize_selected_notes_leaves_neighbors_and_undo_restores() {
+        let mut e = demo_engine();
+        let track = e.execute("track.new", &json!({"kind": "instrument", "name": "Quantize", "instrument": "subtractive_synth"})).unwrap()["tracks"]
+            [0]
+        .clone();
+        let clip = e.execute("midi.new_clip", &json!({"track": track, "start": 0, "length": 96_000})).unwrap()["clip"].clone();
+        for (pitch, start) in [(60, 15), (62, 25)] {
+            e.execute("midi.note_add", &json!({"clip": clip, "pitch": pitch, "start_ticks": start, "length_ticks": 100})).unwrap();
+        }
+        let before = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        e.execute("event.quantize", &json!({"clip": clip, "indices": [0], "grid": 240})).unwrap();
+        let after = e.execute("midi.notes", &json!({"clip": clip})).unwrap();
+        assert_ne!(before, after);
+        assert_eq!(before["notes"][1], after["notes"][1]);
+        e.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(before, e.execute("midi.notes", &json!({"clip": clip})).unwrap());
+    }
 
     #[test]
     fn grid_ticks_accepts_the_quarter_triplet() {
