@@ -45,6 +45,8 @@ mod view_more;
 mod vst3;
 mod zoom_toggle;
 
+pub use mix::{send_level_target, send_slot_target};
+
 #[cfg(test)]
 mod panic_probe {
     use super::*;
@@ -68,7 +70,8 @@ mod panic_probe {
 
 pub use clip_more::is_looped;
 pub use file::bounce_job;
-pub use midi::MidiEditorView;
+pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
+pub use midi::{MidiEditorTool, MidiEditorView};
 
 pub(crate) use edit::remember_selection;
 pub use strip_silence::strip_silence_scan;

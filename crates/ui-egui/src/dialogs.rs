@@ -28,6 +28,7 @@ pub mod new_tracks;
 pub mod ops_windows;
 pub(super) mod recent;
 pub mod recovery;
+mod rename_forms;
 pub(crate) mod setup_forms;
 pub mod spot;
 mod value_forms;
@@ -36,7 +37,8 @@ use value_forms::HiddenWhen as _;
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
-    NewSession { name: String, sample_rate: u32, demo: bool },
+    // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
+    NewSession { name: String, sample_rate: u32, demo: bool, template: String },
     Bounce { path: String, format: EncodeFormat, bit_depth: String, normalize: bool, dither: bool },
     RenameTrack { id: TrackId, name: String },
     RenameClip { id: ClipId, name: String },
@@ -147,8 +149,22 @@ pub struct Dialogs {
     /// The focused widget when the shortcuts ran, before any widget handled this pass's input, so
     /// the floating window can tell whether the focus moved since.
     pub(crate) focus_before: Option<egui::Id>,
-    /// The setup form open on the app's dialog host, while `open` is one.
+    /// The setup or memory-location form open on the app's dialog host, while `open` is one.
     hosted: Option<setup_forms::Hosted>,
+    /// A setup form whose held Create its command turned down, kept held until the host has drawn it once more with
+    /// Enter up.
+    turned_down: Option<craft_ui::dialog::DialogId>,
+    /// Set once the hosted form closes on the host (a client's OK or Cancel), which can be before the app's next pass.
+    hosted_closed: setup_forms::Closed,
+    /// The forms closed on the dialog host whose results are still to be taken.
+    closing: Vec<craft_ui::dialog::DialogId>,
+    /// The open dialog was set again in the place of the hosted form while that form was still open, so the form stays
+    /// as it is and an answer a host client gives it before the next pass is for the form still shown.
+    in_place: bool,
+    /// How many times the open session was replaced or its history moved (Undo/Redo), each of which can give a track's or
+    /// clip's id to another one: a rename form is for its track or clips as they were, so the same ids afterwards open a
+    /// form of their own rather than the old one with its draft, and an answer the old form had is not applied to them.
+    ids_epoch: u64,
 }
 
 impl Dialogs {
@@ -198,6 +214,7 @@ impl Dialogs {
     /// The open session was replaced: closes a dialog that holds track, clip, source, marker or group ids, since the new
     /// session can reuse those ids for other objects.
     pub(crate) fn session_replaced(&mut self) {
+        self.ids_epoch = self.ids_epoch.wrapping_add(1);
         if matches!(
             self.open,
             Some(
@@ -276,10 +293,13 @@ impl Dialogs {
         true
     }
 
-    /// Undo or Redo ran. They roll the session's id counter back, so a track made afterwards can take the id of one
-    /// an open Delete Track question names: close the question rather than let it delete the wrong track.
+    /// Undo or Redo ran. They roll the session's id counter back, so a track or clip made afterwards can take the id of
+    /// one an open Delete Track question or rename form names: close it rather than let it delete or rename the wrong
+    /// one, and drop an OK a host client gave the rename form before this pass, which would otherwise still be applied.
     pub(crate) fn history_moved(&mut self) {
-        if matches!(self.open, Some(Dialog::DeleteTracks { .. })) {
+        self.ids_epoch = self.ids_epoch.wrapping_add(1);
+        if matches!(self.open, Some(Dialog::DeleteTracks { .. } | Dialog::RenameTrack { .. } | Dialog::RenameClip { .. } | Dialog::AutoRename { .. }))
+        {
             self.open = None;
         }
     }
@@ -287,8 +307,17 @@ impl Dialogs {
     /// Opens `d` in place of any open dialog. Its first frame clears the keyboard focus and ignores Enter, as for a
     /// dialog opened when none was open.
     pub(crate) fn set(&mut self, d: Dialog) {
+        self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d, self.ids_epoch);
         self.open = Some(d);
         self.shown = false;
+    }
+
+    /// After a command changed the session: an open memory-location dialog checks its values against the session as it is
+    /// now, so a host client's OK right after that command (freeing a number, say) is not held off by the last pass.
+    pub(crate) fn session_changed(&mut self, s: &Session) {
+        if let Some(Dialog::MemoryLocation(l)) = &mut self.open {
+            l.recheck(s);
+        }
     }
 
     /// Clip List › Auto Rename: the clips' naming scheme, filled in from the first clip's. False
@@ -321,7 +350,7 @@ impl Dialogs {
             "track.delete" => return self.open_delete_tracks(e, e.target_tracks()),
             "markers.add" => Dialog::MemoryLocation(Box::new(memory_location::Location::new(e, soundcraft_model::MarkerKind::Marker, None, 1))),
             "track.new" => Dialog::NewTracks(new_tracks::NewTracks::default()),
-            "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false },
+            "session.new" => Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() },
             "file.bounce_mix" => {
                 let dir = e
                     .path
@@ -727,8 +756,8 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused())
         && (!d.floats() || floating_window_owns_enter(app, ctx));
     let esc = crate::framework::escape_pressed(ctx);
-    // The one-value and setup forms are craft-ui's shared parameter dialog, which takes its own Enter and Escape; the
-    // setup forms run on the app's dialog host.
+    // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, which
+    // takes its own Enter and Escape; all but the one-value forms run on the app's dialog host.
     let shared = value_forms::handles(&d) || setup_forms::handles(&d);
     if shared {
         let outcome = if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title) } else { value_forms::show(ui, &mut d, &title) };
@@ -793,21 +822,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         );
                     }
                 }
-                Dialog::RenameTrack { id, name } => {
-                    name_field(ui, name);
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("track.rename".into(), json!({"track": id.0, "name": name})));
-                    }
-                }
-                Dialog::RenameClip { id, name } => {
-                    name_field(ui, name);
-                    if buttons(ui, "OK", enter) {
-                        action = Some(("clip.rename".into(), json!({"clip": id.0, "name": name})));
-                    }
-                }
-                Dialog::MemoryLocation(l) => {
-                    action = memory_location::form(ui, app.engine.session(), l, enter).or(action.take());
-                }
                 Dialog::RenamePath { bus, old, name, .. } => action = rename_path_action(ui, *bus, old, name, enter),
                 Dialog::ClearClips { clips, sources, message } => {
                     ui.set_max_width(340.0);
@@ -856,7 +870,11 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::Fades { .. }
                 | Dialog::Session { .. }
                 | Dialog::ScoreSetup { .. }
-                | Dialog::NewSession { .. } => {}
+                | Dialog::NewSession { .. }
+                | Dialog::MemoryLocation(_)
+                | Dialog::RenameTrack { .. }
+                | Dialog::RenameClip { .. }
+                | Dialog::AutoRename { .. } => {}
                 Dialog::Spot(d) => {
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
@@ -880,13 +898,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     // Enter on a focused Clear clicks it, and leaves the dialog open.
                     if buttons(ui, "OK", enter) && !cleared {
                         renamed = Some(names.clone());
-                    }
-                }
-                Dialog::AutoRename { clips, names } => {
-                    ui.label(crate::localization::text("Text for naming the clips that editing makes from the selected clips:"));
-                    strip_name_fields(ui, names, AUTO_NAME_LABELS);
-                    if buttons(ui, "OK", enter) {
-                        action = Some(auto_rename_action(clips, names));
                     }
                 }
                 Dialog::Group { id, name, edit, mix, members } => {
@@ -1048,6 +1059,21 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     setup_forms::close_stale(app);
 }
 
+/// The whole-number range a number dialog's command takes, if it takes only whole numbers.
+fn whole_count(cmd: &str) -> Option<(f64, f64)> {
+    (cmd == "edit.repeat").then_some((1.0, 999.0))
+}
+
+/// The parameters a number dialog sends: a whole-number command gets its value rounded into range.
+fn number_params(cmd: &str, key: &str, value: f64) -> Value {
+    let value = match whole_count(cmd) {
+        Some((low, high)) if value.is_finite() => value.round().clamp(low, high),
+        Some((low, _)) => low,
+        None => value,
+    };
+    if key == "by_seconds" { json!({"by": {"seconds": value}}) } else { json!({key: value}) }
+}
+
 /// Runs a dialog's command, or what `SaveChanges` carries on with.
 fn run_then(app: &mut SoundApp, cmd: &str, params: Value) -> Result<Value, String> {
     if cmd == OPEN_PENDING {
@@ -1068,7 +1094,7 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
 }
 
 /// `buttons` for a question that puts the keyboard focus on OK as it opens (`focus`, its first frame): OK takes
-/// only a fresh Enter or Space, or the pointer. egui presses a focused button on a repeated key too, so an Enter
+/// only a fresh Enter or Space, the pointer, or an assistive-technology click. egui presses a focused button on a repeated key too, so an Enter
 /// still held from the action that opened the question would otherwise answer it.
 fn buttons_focused(ui: &mut egui::Ui, ok: &str, enter: bool, focus: bool) -> bool {
     dialog_buttons(ui, ok, enter, true, focus, true)
@@ -1088,6 +1114,9 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
         if focus {
             r.request_focus();
         }
+        // With `fresh_keys_only`, a frame whose only Enter or Space presses are a held key's repeats does not press
+        // OK by the keyboard. The filter drops keyboard repeats only: a pointer click or an assistive-technology click
+        // on OK in such a frame still presses it.
         let held_key_only = fresh_keys_only
             && ui.input(|i| {
                 let keys = i.events.iter().filter_map(|e| match e {
@@ -1101,7 +1130,8 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
                 }
                 any && !fresh
             });
-        if r.clicked() && !(held_key_only && !r.clicked_by(egui::PointerButton::Primary)) {
+        let assistive = ui.input(|i| i.has_accesskit_action_request(r.id, egui::accesskit::Action::Click));
+        if r.clicked() && (r.clicked_by(egui::PointerButton::Primary) || assistive || !held_key_only) {
             pressed = true;
         }
     });
@@ -1197,6 +1227,16 @@ fn loop_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, sta
 mod tests {
     use super::*;
     use crate::dialogs::new_tracks::set_new_track_kind;
+
+    #[test]
+    fn the_repeat_dialog_sends_a_whole_count_in_range() {
+        for (typed, sent) in [(2.5, 3.0), (2.4, 2.0), (0.2, 1.0), (-4.0, 1.0), (1500.0, 999.0), (f64::NAN, 1.0)] {
+            assert_eq!(number_params("edit.repeat", "count", typed), json!({"count": sent}), "typed {typed}");
+        }
+        // Other number dialogs keep their fractions.
+        assert_eq!(number_params("midi.transpose", "semitones", 2.5), json!({"semitones": 2.5}));
+        assert_eq!(number_params("edit.shift", "by_seconds", 0.25), json!({"by": {"seconds": 0.25}}));
+    }
 
     /// Opens and settles the dialog for a chosen desktop operating system.
     fn tracks_dialog(os: egui::os::OperatingSystem) -> (egui::Context, SoundApp) {
@@ -1524,7 +1564,7 @@ mod tests {
         app.dialogs.set(Dialog::Group { id: None, name: "Group".into(), edit: true, mix: true, members: vec![(1, "Kick".into(), true)] });
         app.document_replaced();
         assert!(app.dialogs.open.is_none(), "Create Group must not group tracks of the new session");
-        app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false });
+        app.dialogs.set(Dialog::NewSession { name: "Untitled".into(), sample_rate: 48_000, demo: false, template: String::new() });
         app.document_replaced();
         assert_eq!(app.dialogs.open_name(), Some("new_session"), "a dialog without session ids stays open");
     }
@@ -1821,6 +1861,43 @@ mod tests {
             );
         h.run_steps(3);
         h
+    }
+
+    /// A question whose OK takes the focus as it opens, as Delete Track's does, ignores a held Enter's repeats, but an
+    /// assistive-technology click on OK still presses it, even in a frame whose only key press is such a repeat.
+    #[test]
+    fn an_assistive_click_on_a_focused_ok_counts_in_a_frame_with_a_held_enters_repeat() {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        // State: (OK pressed, request the focus for OK this frame).
+        let mut h =
+            egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(600.0, 400.0)).build_ui_state(
+                |ui, (pressed, focus): &mut (bool, bool)| {
+                    if buttons_focused(ui, "OK", false, std::mem::take(focus)) {
+                        *pressed = true;
+                    }
+                },
+                (false, false),
+            );
+        h.run_steps(2);
+        // Enter goes down before OK has the focus, as the Enter that opens a question does, and stays held: egui
+        // reads a press of a key that is not down as a fresh one, whatever the event says.
+        let press = |repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat, modifiers: egui::Modifiers::NONE };
+        h.event(press(false));
+        h.run_steps(1);
+        h.state_mut().1 = true;
+        h.run_steps(3);
+        assert!(h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").is_focused(), "the question opens on OK");
+        assert!(!h.state().0, "the Enter went down before OK had the focus");
+        let repeat = press(true);
+        h.event(repeat.clone());
+        h.run_steps(2);
+        assert!(!h.state().0, "a held Enter's repeat does not press the focused OK");
+        // Both in one frame: the harness runs a frame per queued event, so they go straight into the next frame's input.
+        let (target_node, target_tree) = h.get_by_role_and_label(egui::accesskit::Role::Button, "OK").accesskit_node().locate();
+        let click = egui::accesskit::ActionRequest { action: egui::accesskit::Action::Click, target_node, target_tree, data: None };
+        h.input_mut().events.extend([repeat, egui::Event::AccessKitActionRequest(click)]);
+        h.run_steps(2);
+        assert!(h.state().0, "the assistive click on OK pressed it");
     }
 
     /// Enter in Name while OK is not ready leaves the dialog open, and Name keeps the keyboard, so typing

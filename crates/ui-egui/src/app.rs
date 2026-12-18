@@ -82,6 +82,7 @@ impl SoundApp {
             palette: palette::PaletteState::default(),
             preferences: preferences::PreferencesState::default(),
             focus_mix: false,
+            pending_send_pre_fader: HashMap::new(),
             edit_scroll_into_view: None,
             mix_scroll_into_view: None,
             synthetic: Vec::new(),
@@ -122,6 +123,7 @@ impl SoundApp {
             fonts_installed: false,
             system_fonts: true,
             theme_applied: None,
+            frame_os_theme: None,
             docking_context: None,
             docks: crate::docking::LiveDocks::default(),
             framework_dialogs: craft_ui::dialog::DialogHost::new(),
@@ -211,7 +213,15 @@ impl SoundApp {
                 ctx.request_repaint();
             }
         }
-        let light = theme::wants_light(ctx, self.ui.theme);
+        // The OS theme `before_input` read for this frame, so craft-ui's root and this palette agree; a frame without
+        // that hook (an offscreen render), or one whose hook ran in Dark or Light, reads it here, and only for Follow
+        // System.
+        let os = match self.frame_os_theme {
+            Some((frame, os)) if frame == ctx.cumulative_frame_nr() => os,
+            _ if self.ui.theme == theme::ThemeMode::System => theme::os_theme(ctx, ctx.system_theme()),
+            _ => None,
+        };
+        let light = theme::wants_light(self.ui.theme, os);
         if self.theme_applied != Some(light) || theme::is_light() != light {
             theme::apply(ctx, light);
             self.theme_applied = Some(light);
@@ -405,6 +415,7 @@ impl SoundApp {
         // `DragValue` and text completion), so checking afterwards would see them missing, leave
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
+        shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
         shortcuts::handle(self, &ctx);
         self.sample_drop_targets.clear();
         if !self.native_menu_bar {
@@ -432,8 +443,19 @@ impl SoundApp {
         aaf_import::show(self, &ctx);
         updates_ui::show(self, &ctx);
         self.run_framework_dialogs(ui);
+        mix_window::announce_send_pre_fader_changes(self, &ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
+        // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
+        // injects (`ui.key`) can still change a field's selection, which egui reports for the system PRIMARY
+        // selection. What automation selects or copies stays in the app.
+        if craft_ui::runtime::windows::WindowHost::of(&ctx).injected_pass() {
+            ctx.output_mut(|o| {
+                o.commands.retain(|c| {
+                    !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_) | egui::OutputCommand::TextSelectionSettled(_))
+                });
+            });
+        }
         // A scripted key (`ui.key`) is acknowledged by the framework's idle signal, not by egui's event list.
         crate::control::injected_settled(self, &ctx);
         // The pass that actually received the injected events has already dispatched their widget
