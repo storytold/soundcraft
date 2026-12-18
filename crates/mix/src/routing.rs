@@ -188,6 +188,11 @@ fn solo_source(s: &Session, t: &Track) -> bool {
 
 /// The solo is on: a track makes it ([`solo_source`]). A soloed VCA with no members solos nothing.
 pub(crate) fn any_solo(s: &Session) -> bool {
+    // Without an active explicit solo, no track can be a solo source: VCA and folder membership
+    // only extend an active track's solo. Avoid walking folder ancestry for every track otherwise.
+    if !s.tracks.iter().any(|t| !t.inactive && t.mixer.solo) {
+        return false;
+    }
     s.tracks.iter().any(|t| solo_source(s, t))
 }
 

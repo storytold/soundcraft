@@ -2750,6 +2750,19 @@ fn soloing_a_folder_does_not_make_it_solo_safe() {
 }
 
 #[test]
+fn an_inactive_solo_does_not_activate_solo_routing() {
+    let (mut s, child) = session_with_dc(0.5, 4800);
+    let folder = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Folder"));
+    s.track_mut(child).unwrap().folder = Some(folder);
+    let folder_track = s.track_mut(folder).unwrap();
+    folder_track.inactive = true;
+    folder_track.mixer.solo = true;
+
+    assert!(!crate::routing::any_solo(&s));
+    assert!(!solo_mutes(&s, s.track(child).unwrap()));
+}
+
+#[test]
 fn soloing_a_deep_folder_keeps_its_descendant_audible() {
     let (mut s, child) = session_with_dc(0.5, 4800);
     let mut parent = None;
