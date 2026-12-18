@@ -1085,7 +1085,8 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
 
 /// The `start` and `end` that the clip `id` and its aligned `partners` can all reach: of the
 /// places each one's own limits (neighbours, file) let its edge go, the one nearest where the
-/// edge is now. Partners that can't be trimmed (edit-locked) don't count.
+/// edge is now (for the end, after the start trim when both are given). Partners that can't be
+/// trimmed (edit-locked) don't count.
 fn common_trim(
     s: &Session,
     id: ClipId,
@@ -1107,7 +1108,9 @@ fn common_trim(
             old.start,
         )
     });
-    let end = end.map(|at| reach(at, &|x| ops::trimmed_clip(s, x, None, Some(at), sh).map(|n| n.end()), old.end()));
+    // With both edges, each clip's end limit is the one left after that start trim.
+    let now = start.and_then(|_| ops::trimmed_clip(s, id, start, None, sh)).map_or(old.end(), |n| n.end());
+    let end = end.map(|at| reach(at, &|x| ops::trimmed_clip(s, x, start, Some(at), sh).map(|n| n.end()), now));
     (start, end)
 }
 
@@ -1545,5 +1548,23 @@ mod tests {
             e.execute("edit.trim_clip", &json!({"clip": ids[named].0, "start": 20_000})).unwrap();
             assert_eq!([edge(&e, ids[1]), edge(&e, ids[3])], [(24_000, 40_000); 2], "start trim named on clip {named}");
         }
+    }
+
+    /// A Shuffle trim of both edges at once picks the end every aligned clip can reach once the
+    /// start trim has used up some of its material.
+    #[test]
+    fn a_grouped_shuffle_trim_of_both_edges_keeps_the_ends_aligned() {
+        let (mut e, t, ids) = grouped_session();
+        // The second member's clip plays its file from 30,000, so less material is left after it.
+        let pl = e.session_mut().track_mut(t[1]).unwrap().playlist_mut().unwrap();
+        let c = pl.clips.iter_mut().find(|c| c.id == ids[2]).unwrap();
+        assert!(matches!(c.content, ClipContent::Audio { .. }), "an audio clip");
+        let ClipContent::Audio { source, .. } = c.content.clone() else { return };
+        *c = Clip::audio(ids[2], "c", source, 30_000, 0, 24_000);
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        let r = e.execute("edit.trim_clip", &json!({"clip": ids[0].0, "start": 4_000, "end": 40_000})).unwrap();
+        let edge = |e: &Engine, id: ClipId| e.session().find_clip(id).map(|(_, c)| (c.start, c.end())).unwrap();
+        assert_eq!([edge(&e, ids[0]), edge(&e, ids[2])], [(0, 26_000); 2]);
+        assert_eq!(r["grouped"], json!([ids[2].0]));
     }
 }
