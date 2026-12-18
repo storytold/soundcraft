@@ -95,7 +95,13 @@ mod aaf_output {
         }
         let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
         let probe = tempfile::NamedTempFile::new_in(dir)?;
-        #[cfg(all(unix, not(target_os = "freebsd")))]
+        // FreeBSD reports the mode bits as ACL entries too: give the probe the target's mode
+        // first, as the stage gets before its final check, so only a real difference refuses.
+        #[cfg(target_os = "freebsd")]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            probe.as_file().set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
+        }
         check_acl(target, probe.path())?;
         check_owner(&meta, probe.as_file())
     }
