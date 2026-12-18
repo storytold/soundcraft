@@ -105,14 +105,23 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
     if let Some(bounds) = range {
         let source = PreviewSource::current(app, bounds);
         let value = app.ops.beat_sensitivity;
-        let refresh = (sensitivity.drag_stopped() || sensitivity.changed() && !sensitivity.dragged())
-            && app.ops.beat_preview.as_ref().is_some_and(|preview| preview.source == source && preview.sensitivity != value);
+        let (arrow_down, arrow_released) = ui.input(|input| {
+            let arrows = [egui::Key::ArrowLeft, egui::Key::ArrowRight];
+            (arrows.iter().any(|&key| input.key_down(key)), arrows.iter().any(|&key| input.key_released(key)))
+        });
+        let focused = sensitivity.has_focus();
+        // Commit an arrow adjustment on release, like the end of a pointer drag.
+        let adjusting = sensitivity.dragged() || focused && arrow_down;
+        let committed = sensitivity.changed() || sensitivity.drag_stopped() || sensitivity.lost_focus() || focused && arrow_released;
+        let refresh =
+            !adjusting && committed && app.ops.beat_preview.as_ref().is_some_and(|preview| preview.source == source && preview.sensitivity != value);
         let current = |preview: &BeatPreview| preview.usable && preview.source == source && preview.sensitivity == value;
         let mut analyze = false;
         let mut apply = false;
         ui.horizontal(|ui| {
             analyze = ui.button(text("Analyze")).clicked();
-            let can_apply = app.ops.beat_preview.as_ref().is_none_or(|preview| current(preview) && (!app.ops.beat_separate || preview.complete()));
+            let can_apply =
+                app.ops.beat_preview.as_ref().is_none_or(|preview| !adjusting && current(preview) && (!app.ops.beat_separate || preview.complete()));
             apply = ui.add_enabled(can_apply, egui::Button::new(egui::RichText::new(text("Apply")).strong())).clicked();
         });
         if analyze || refresh {
@@ -147,7 +156,9 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
             app.ops.beat_result = app.run("event.beat_detective_apply", params).map_or_else(|e| e, |v| v.to_string());
         }
         if let Some(preview) = &mut app.ops.beat_preview {
-            if current(preview) && !sensitivity.dragged() {
+            if adjusting && preview.source == source {
+                ui.label(text("Release the sensitivity control to refresh edit points."));
+            } else if current(preview) {
                 edit_points(ui, preview);
             } else {
                 ui.label(text("Analyze again to edit or apply points for the current range and tracks."));

@@ -232,12 +232,23 @@ fn beat_analysis_refreshes_and_applies_the_edited_preview() {
     assert_eq!(clip_starts(&h, track), original, "analyzing and editing the preview do not cut audio");
 
     let old = h.state().ops.beat_sensitivity;
+    let previous_result = h.state().ops.beat_result.clone();
     h.get_by_role_and_label(Role::Slider, "Sensitivity").focus();
     h.step();
-    h.key_press(Key::ArrowRight);
+    let arrow = |pressed, repeat| Event::Key { key: Key::ArrowRight, physical_key: None, pressed, repeat, modifiers: Modifiers::NONE };
+    h.event(arrow(true, false));
+    h.step();
+    assert!(h.state().ops.beat_sensitivity > old);
+    assert_eq!(h.state().ops.beat_result, previous_result, "holding the slider key does not analyze");
+    let first_step = h.state().ops.beat_sensitivity;
+    h.event(arrow(true, true));
+    h.step();
+    assert!(h.state().ops.beat_sensitivity > first_step);
+    assert_eq!(h.state().ops.beat_result, previous_result, "a repeat does not analyze either");
+    assert!(h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().data().is_disabled());
+    h.event(arrow(false, false));
     h.run_steps(2);
     let sensitivity = h.state().ops.beat_sensitivity;
-    assert!(sensitivity > old);
     let expected_detection = h
         .state_mut()
         .run("event.beat_detective", json!({"tracks": [track.0], "start": bounds.0, "end": bounds.1, "sensitivity": sensitivity}))

@@ -744,11 +744,13 @@ fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) ->
     let s = e.session();
     let sr = s.sample_rate;
     let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
+    let audio_tracks = tracks.iter().filter_map(|id| s.track(*id)).filter(|t| t.kind.has_playlist() && !t.kind.is_midi());
+    for track in audio_tracks.clone() {
+        check_beat_analysis_render(s, id, track, r)?;
+    }
     let mut hits: Vec<Samples> = Vec::new();
-    for t in &tracks {
-        if s.track(*t).is_some_and(|x| x.kind.has_playlist() && !x.kind.is_midi()) {
-            hits.extend(crate::io::transients_in(s, *t, r, sens)?);
-        }
+    for track in audio_tracks {
+        hits.extend(crate::io::transients_in(s, track.id, r, sens)?);
     }
     hits.sort_unstable();
     let min_gap = sr.samples(0.03);
@@ -759,6 +761,13 @@ fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) ->
         }
     }
     apply_beat_analysis(e, p, command, &tracks, r, &beats, edited.as_deref())
+}
+
+fn check_beat_analysis_render(s: &Session, id: &str, track: &soundcraft_model::Track, range: Range) -> Result<()> {
+    // Check the same material-bounded span that transient detection passes to render_clips.
+    // A full selection may exceed the frame budget even though the track's material fits.
+    let rendered = crate::io::bounded_to_track(s, track.id, range);
+    crate::io::refuse_longer(s, id, &track.name, "analyze", rendered.len(), crate::io::render_limit(track.channels()))
 }
 
 fn apply_beat_analysis(
@@ -1117,6 +1126,44 @@ mod tests {
         let r = e.execute("event.beat_detective", &json!({"tracks": [kick.id.0], "start": c.start, "end": c.start + 48_000 * 8})).unwrap();
         assert!(r["count"].as_u64().unwrap() > 4, "{r}");
         assert!(r["bpm"].as_f64().is_some());
+    }
+
+    #[test]
+    fn beat_analysis_refuses_only_ranges_truncated_by_the_clip_renderer() {
+        let mut session = Session::default();
+        session.sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        let wide = session.add_track(TrackKind::Audio, ChannelFormat::Surround71, Some("Wide"));
+        let short = session.add_track(TrackKind::Audio, ChannelFormat::Surround71, Some("Short"));
+        let source = crate::io::add_source(
+            &mut session,
+            "Synthetic sample",
+            craft_audio::AudioBuffer { sample_rate: 96_000, channels: vec![vec![0.0]] },
+            None,
+            soundcraft_model::FileFormat::Wav,
+        );
+        let cap = (soundcraft_mix::MAX_RENDER_SAMPLES / 8) as Samples;
+        for (track, length) in [(wide, cap + 1), (short, 1)] {
+            let id = session.new_clip_id();
+            crate::edit::place_clip(&mut session, track, Clip::audio(id, "Synthetic clip", source, 0, 0, length));
+        }
+        assert!(cap + 1 < session.sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0));
+        let at_limit = Range::new(0, cap);
+        let over_limit = Range::new(0, cap + 1);
+        // Validate the exact boundary without allocating either full render.
+        assert!(check_beat_analysis_render(&session, "event.beat_detective", session.track(wide).unwrap(), at_limit).is_ok());
+        assert!(check_beat_analysis_render(&session, "event.beat_detective", session.track(short).unwrap(), over_limit).is_ok());
+
+        let mut engine = Engine::new(session);
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        for (id, apply) in [("event.beat_detective", false), ("event.beat_detective_apply", true)] {
+            let params = json!({"tracks": [short.0, wide.0], "start": 0, "end": cap + 1, "separate": apply, "set_tempo": apply});
+            let error = engine.execute(id, &params).unwrap_err();
+            assert!(error.to_string().contains("`Wide` is too long to analyze"), "{error}");
+            assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+            assert_eq!(engine.revision, revision);
+            assert!(!engine.can_undo());
+        }
     }
 
     #[test]
