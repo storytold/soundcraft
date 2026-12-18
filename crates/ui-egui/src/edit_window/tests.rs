@@ -100,6 +100,7 @@ fn a_settled_timeline_clip_describes_mute_and_both_lock_states() {
         assert!(!node.data().supports_action(Action::Click));
     }
 
+    crate::fonts::add_bundled_han_for_test(&h.ctx);
     for (language, translated_mute) in
         [(crate::localization::Language::PortugueseBrazil, "Silenciar"), (crate::localization::Language::SimplifiedChinese, "\u{9759}\u{97f3}")]
     {
