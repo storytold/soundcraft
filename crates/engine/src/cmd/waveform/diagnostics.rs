@@ -90,36 +90,49 @@ pub(super) fn dehum(x: &mut [f32], rate: u32, f: f32) {
     if x.len() < rate as usize / 10 {
         return;
     }
-    for harmonic in 1..=4 {
-        let w = std::f64::consts::TAU * f64::from(f) * harmonic as f64 / rate as f64;
-        let n = x.len() as f64;
-        let (mut ss, mut cc, mut sc, mut sx, mut cx, mut sm, mut cm, mut sum) = (0., 0., 0., 0., 0., 0., 0., 0.);
-        for (i, &v) in x.iter().enumerate() {
-            let (s, c) = (w * i as f64).sin_cos();
-            ss += s * s;
-            cc += c * c;
-            sc += s * c;
-            sx += s * v as f64;
-            cx += c * v as f64;
-            sm += s;
-            cm += c;
-            sum += v as f64;
+    let step = std::f64::consts::TAU * f64::from(f) / rate as f64;
+    let basis = |i: usize| {
+        let (s, c) = (step * i as f64).sin_cos();
+        let mut row = [1.; 9];
+        let (mut a, mut b) = (s, c);
+        for pair in row[1..].as_chunks_mut::<2>().0 {
+            pair[0] = a;
+            pair[1] = b;
+            (a, b) = (a * c + b * s, b * c - a * s);
         }
-        ss -= sm * sm / n;
-        cc -= cm * cm / n;
-        sc -= sm * cm / n;
-        sx -= sm * sum / n;
-        cx -= cm * sum / n;
-        let det = ss * cc - sc * sc;
-        if det <= 1e-10 {
-            continue;
+        row
+    };
+    // Fit DC and four harmonic pairs jointly, including partial cycles.
+    let mut m = [[0f64; 10]; 9];
+    for (i, &sample) in x.iter().enumerate() {
+        let row = basis(i);
+        for (j, r) in m.iter_mut().enumerate() {
+            for k in 0..9 {
+                r[k] += row[j] * row[k];
+            }
+            r[9] += row[j] * sample as f64;
         }
-        let a = (sx * cc - cx * sc) / det;
-        let b = (cx * ss - sx * sc) / det;
-        for (i, v) in x.iter_mut().enumerate() {
-            let (s, c) = (w * i as f64).sin_cos();
-            *v -= (a * s + b * c) as f32;
+    }
+    for i in 0..9 {
+        let divisor = m[i][i];
+        if divisor.abs() < 1e-10 {
+            return;
         }
+        for v in &mut m[i] {
+            *v /= divisor;
+        }
+        let pivot = m[i];
+        for (j, r) in m.iter_mut().enumerate() {
+            if i != j {
+                let scale = r[i];
+                for (v, w) in r.iter_mut().zip(pivot) {
+                    *v -= scale * w;
+                }
+            }
+        }
+    }
+    for (i, v) in x.iter_mut().enumerate() {
+        *v -= basis(i).into_iter().zip(&m).skip(1).map(|(x, r)| x * r[9]).sum::<f64>() as f32;
     }
 }
 
