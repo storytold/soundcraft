@@ -2499,6 +2499,45 @@ fn midi_played_during_the_count_off_is_heard_and_written_just_before_the_start()
     assert!(got[3].2 >= 48_000, "{got:?}");
 }
 
+/// With an output latency the player still hears the count-off for that long after the
+/// transport starts. A key played during the count-off but read once the transport runs, and one
+/// played after the start but heard before it, both go just before the start, outside the take,
+/// never onto the start itself; a key heard after the start is in place.
+#[test]
+fn count_off_midi_is_not_recorded_at_the_start_with_an_output_latency() {
+    let (mut st, tx, feed, s, _) = keyboard_session();
+    // 960 session frames of output latency at 48 kHz.
+    st.shared.output_latency.observe(Some(std::time::Duration::from_millis(20)));
+    feed.set_clock(1);
+    tx.send(Cmd::Recording(true, 0)).unwrap();
+    feed.begin_pass();
+    tx.send(Cmd::Play { from: 48_000, end: None, looped: None, countoff: Some(CountOff::at(&s, 48_000, 1)) }).unwrap();
+    let mut out = vec![0.0f32; 2048];
+    // The 94th callback ends the count-off 768 frames in.
+    (0..94).for_each(|_| st.fill(&mut out, 2));
+    let pos = st.shared.position.load(Ordering::Relaxed);
+    assert!((48_000 + 256..48_000 + 256 + 512).contains(&pos), "the transport has just started: {pos}");
+    // 900 frames before the callback: during the count-off.
+    feed.set_clock(100_000 - 18_750);
+    feed.receive(0, &[0x90, 60, 100]);
+    // 200 frames before the callback: the transport ran, but the player still heard the count-off.
+    feed.set_clock(100_000 - 4_167);
+    feed.receive(0, &[0x90, 62, 100]);
+    feed.set_clock(100_000);
+    st.fill(&mut out, 2);
+    (0..2).for_each(|_| st.fill(&mut out, 2));
+    // Well after the start, as heard.
+    feed.set_clock(200_000);
+    feed.receive(0, &[0x90, 64, 100]);
+    st.fill(&mut out, 2);
+    let mut rec = Vec::new();
+    feed.take_recorded(&mut rec);
+    let got: Vec<_> = rec.iter().filter(|e| e.status == 0x90).map(|e| (e.data1, e.at)).collect();
+    assert_eq!(got.len(), 3, "{got:?}");
+    assert!(got[..2].iter().all(|&(_, at)| at < 48_000), "count-off keys stay before the start, out of the take: {got:?}");
+    assert!(got[2].1 > 48_000, "a key heard after the start is in place: {got:?}");
+}
+
 /// Once the count-off is over its start bounds nothing: after a locate back past it while
 /// recording, what is played is written where it was played, not just before the old start.
 #[test]
