@@ -143,7 +143,13 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 
 impl Editor {
     fn new(app: &SoundApp, clip: ClipId) -> Result<Self, String> {
-        let key = key(app, clip).ok_or_else(|| text("Select one audio clip").to_owned())?;
+        let key = key(app, clip).ok_or_else(|| {
+            if app.engine.session().find_clip(clip).is_some_and(|(_, c)| c.is_audio() && c.stretch != 1.) {
+                text("Consolidate stretched audio before editing its samples").to_owned()
+            } else {
+                text("Select one audio clip").to_owned()
+            }
+        })?;
         let audio = soundcraft_engine::cmd::waveform::samples(app.engine.session(), clip).map_err(|e| e.to_string())?;
         let n = key.2 as usize;
         Ok(Self {
@@ -281,7 +287,7 @@ impl Editor {
                         ("fade_in", "Fade In"),
                         ("fade_out", "Fade Out"),
                         ("reverse", "Reverse"),
-                        ("trim", "Trim to selection"),
+                        ("trim", "Trim to selection (all channels)"),
                     ] {
                         if ui.button(text(name)).clicked() {
                             op = Some(id);
@@ -361,7 +367,7 @@ impl Editor {
     fn select(
         &mut self,
         res: &egui::Response,
-        spec: Rect,
+        (wave, spec): (Rect, Rect),
         sample: impl Fn(f32) -> usize,
         frequency: impl Fn(f32) -> f32,
         nyquist: f32,
@@ -373,7 +379,7 @@ impl Editor {
         // Keep the anchor until the control channel completes or cancels its drag.
         let down = down || scripted_drag;
         if pressed {
-            self.anchor = point.filter(|p| res.contains_pointer() && res.rect.contains(*p));
+            self.anchor = point.filter(|p| res.contains_pointer() && (wave.contains(*p) || spec.contains(*p)));
             if let Some(pt) = self.anchor {
                 self.anchor_sample = sample(pt.x);
             }
@@ -384,8 +390,9 @@ impl Editor {
             && origin.distance(pt) > 2.0
         {
             let (a, b) = (self.anchor_sample, sample(pt.x));
-            let start = a.min(b).min(end - 1);
-            self.selection = start..a.max(b).max(start + 1).min(end);
+            let limit = self.audio[0].len();
+            let start = a.min(b).min(limit - 1);
+            self.selection = start..a.max(b).max(start + 1).min(limit);
             self.band = spec.contains(origin).then(|| {
                 let (f, v) = (frequency(origin.y), frequency(pt.y));
                 let lo = f.min(v).min(nyquist - 1.0);
@@ -393,6 +400,7 @@ impl Editor {
             });
         } else if res.clicked()
             && let Some(pt) = point
+            && (wave.contains(pt) || spec.contains(pt))
         {
             self.selection = sample(pt.x).min(end - 1)..end;
             self.band = None;
@@ -436,7 +444,7 @@ impl Editor {
         let sample = |x: f32| view.start + (fraction(x) * view.len() as f32).round() as usize;
         let time_x = |i: usize| left + area.width() * ((i as f64 - view.start as f64) / view.len() as f64) as f32;
         let freq_y = |f: f32| spec.bottom() - (f / nyquist).sqrt() * spec.height();
-        self.select(&res, spec, sample, frequency, nyquist, scripted_drag);
+        self.select(&res, (wave, spec), sample, frequency, nyquist, scripted_drag);
         self.envelopes();
         self.analyse(ui.ctx());
         let bg = Color32::from_rgb(10, 21, 30);

@@ -421,7 +421,14 @@ impl SoundApp {
         // With the Mix window in its own native window, the main window keeps Edit.
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
-            MainWindow::Mix => mix_window::show(self, ui),
+            MainWindow::Mix => {
+                ui.ctx().data_mut(|d| {
+                    let id = egui::Id::unique("spot_epoch");
+                    let n = d.get_temp::<u64>(id).unwrap_or_default();
+                    d.insert_temp(id, n.wrapping_add(1));
+                });
+                mix_window::show(self, ui)
+            }
         }
         status_live_region(ui, &self.ui, false);
         if self.ui.mix_separate {

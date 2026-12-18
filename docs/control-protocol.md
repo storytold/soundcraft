@@ -185,3 +185,9 @@ For open-window agent requests only, read the numeric `waveform_revision` from `
 the command's inner `params` for `clip.wave*` and `file.wave*`. Inspect again
 after a change. Use the local editor for selection gestures. Personal control binds queued commands automatically and accepts an explicit inspected revision. Scripted
 processor launches require the same opt-in as direct requests.
+
+
+Open-window agents cannot open or close the waveform editor or start local audio processors.
+Personal clients should include the inspected revision for deferred edits and exports.
+After admission, the server can report an unknown outcome if the second reply interval expires.
+Check the session and destination before retrying.
