@@ -607,6 +607,9 @@ pub struct SoundApp {
     system_fonts: bool,
     /// The palette last applied to the context (light?), so visuals are set only on a change.
     theme_applied: Option<bool>,
+    /// The OS theme Follow System uses, as `before_input` read it, and the frame (`cumulative_frame_nr`) it is for. None
+    /// when that hook ran in Dark or Light, which read no OS theme.
+    frame_os_theme: Option<(u64, Option<egui::Theme>)>,
     /// Last panel host context, used to cancel renderer-owned gestures on explicit replacement.
     pub(crate) docking_context: Option<egui::Context>,
     /// The workspaces and panel specs the Edit and Mix docks show.
