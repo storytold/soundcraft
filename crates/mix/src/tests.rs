@@ -543,6 +543,130 @@ impl Plugin for Ears {
     }
 }
 
+/// An instrument that writes down, in call order, the notes and MIDI messages it gets.
+struct Order {
+    inner: Box<dyn Plugin>,
+    seen: Arc<std::sync::Mutex<Vec<(usize, String)>>>,
+}
+
+impl Plugin for Order {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.inner.process(io, frames);
+    }
+    fn note_on(&mut self, offset: usize, note: u8, _: u8) {
+        self.seen.lock().unwrap().push((offset, format!("on {note}")));
+    }
+    fn note_off(&mut self, offset: usize, note: u8) {
+        self.seen.lock().unwrap().push((offset, format!("off {note}")));
+    }
+    fn midi(&mut self, offset: usize, msg: [u8; 3]) {
+        self.seen.lock().unwrap().push((offset, format!("midi {:02X} {}", msg[0], msg[1])));
+    }
+}
+
+/// What the instrument gets, in call order with its offset, for the block starting at `start` of
+/// the clips (all on one instrument track, each from sample 0, 48 000 samples long).
+fn heard_in_block(seqs: Vec<soundcraft_midi::Sequence>, start: i64) -> Vec<(usize, String)> {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.order"));
+    for seq in seqs {
+        let cid = s.new_clip_id();
+        s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 48_000, seq));
+    }
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let order = Order { inner: soundcraft_dsp::create("gain").unwrap(), seen: Arc::clone(&seen) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.order".into(), ch: 2, plugin: Box::new(order) }]);
+    render_block(&mut eng, &s, start);
+    let heard = seen.lock().unwrap();
+    heard.clone()
+}
+
+/// What the instrument gets, in order, for the sample at tick 960 (sample 24 000) of a clip.
+fn heard_at_tick_960(seq: soundcraft_midi::Sequence) -> Vec<String> {
+    // The block starts at sample 23 808, so tick 960 is 192 samples in.
+    let heard = heard_in_block(vec![seq], 23_808);
+    heard.into_iter().filter(|(offset, _)| *offset == 192).map(|(_, what)| what).collect()
+}
+
+fn index_of(heard: &[String], what: &str) -> usize {
+    heard.iter().position(|h| h == what).unwrap_or_else(|| panic!("{what:?} not heard in {heard:?}"))
+}
+
+#[test]
+fn bank_and_program_on_a_notes_tick_reach_the_instrument_before_the_note() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 960, length: 240 });
+    for (kind, value) in [(CtrlKind::Cc(0), 127), (CtrlKind::Cc(32), 0), (CtrlKind::Program, 24)] {
+        seq.ctrls.push(CtrlEvent { tick: 960, channel: 0, kind, value });
+    }
+    let heard = heard_at_tick_960(seq);
+    let note = index_of(&heard, "on 60");
+    assert!(["midi B0 0", "midi B0 32", "midi C0 24"].iter().all(|m| index_of(&heard, m) < note), "{heard:?}");
+}
+
+#[test]
+fn a_pedal_down_on_the_tick_of_a_note_off_does_not_sustain_that_note() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    let mut seq = Sequence::default();
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 });
+    seq.ctrls.push(CtrlEvent { tick: 960, channel: 0, kind: CtrlKind::Cc(64), value: 127 });
+    let heard = heard_at_tick_960(seq);
+    assert!(index_of(&heard, "off 60") < index_of(&heard, "midi B0 64"), "{heard:?}");
+}
+
+#[test]
+fn a_note_off_and_a_note_on_of_one_pitch_on_one_tick_release_before_they_strike() {
+    use soundcraft_midi::{Note, Sequence};
+    let mut seq = Sequence::default();
+    // The note that starts is listed first, so list order alone would strike it before the release.
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 960, length: 240 });
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 960 });
+    let heard = heard_at_tick_960(seq);
+    assert!(index_of(&heard, "off 60") < index_of(&heard, "on 60"), "{heard:?}");
+}
+
+#[test]
+fn a_note_on_and_off_inside_one_block_keep_their_offsets() {
+    use soundcraft_midi::{Note, Sequence};
+    let mut seq = Sequence::default();
+    // Ticks 955..960: the block starts at tick 952.3, so both ends are in it, 67 and 192 samples in.
+    seq.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 955, length: 5 });
+    let heard = heard_in_block(vec![seq], 23_808);
+    let at = |what: &str| heard.iter().find(|(_, h)| h == what).unwrap_or_else(|| panic!("{what:?} not heard in {heard:?}")).0;
+    assert!(at("on 60") < at("off 60"), "{heard:?}");
+}
+
+#[test]
+fn a_program_change_in_an_overlapping_clip_reaches_the_instrument_before_the_note() {
+    use soundcraft_midi::{CtrlEvent, CtrlKind, Note, Sequence};
+    let mut notes = Sequence::default();
+    notes.notes.push(Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 960, length: 240 });
+    let mut patch = Sequence::default();
+    patch.ctrls.push(CtrlEvent { tick: 960, channel: 0, kind: CtrlKind::Program, value: 24 });
+    // The clip with the note comes first, so clip order alone would strike it on the old patch.
+    let heard: Vec<String> = heard_in_block(vec![notes, patch], 23_808).into_iter().filter(|(o, _)| *o == 192).map(|(_, w)| w).collect();
+    assert!(index_of(&heard, "midi C0 24") < index_of(&heard, "on 60"), "{heard:?}");
+}
+
 #[test]
 fn notes_held_across_a_seek_are_struck_again() {
     let mut s = Session::default();
