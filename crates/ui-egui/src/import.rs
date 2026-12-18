@@ -223,6 +223,7 @@ enum ImportResult {
     PlacedWithWarning,
 }
 fn announce_import(app: &mut SoundApp) {
+    crate::wave_editor::import_finished(app);
     app.ui.announcement.clone_from(&app.ui.status);
     app.ui.announcements += 1;
 }
@@ -255,8 +256,7 @@ fn place_import(app: &mut SoundApp, params: Value) -> ImportResult {
         Ok(v) => {
             if switch && let Some(id) = v["imported"][0]["clip"].as_u64() {
                 let result = crate::wave_editor::open(app, &serde_json::json!({"clip":id}));
-                // A completion does not supersede other queued requests from this editor.
-                app.wave_generation = generation;
+
                 if let Err(msg) = result {
                     app.ui.status = format!("{} — {}", crate::localization::text("Import complete"), msg);
                     return ImportResult::PlacedWithWarning;

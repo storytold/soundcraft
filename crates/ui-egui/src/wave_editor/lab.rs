@@ -29,6 +29,7 @@ pub(super) struct Lab {
     job: Option<Job>,
     pub live_note: Option<(usize, f32)>,
     pub master_path: String,
+    export: Option<mpsc::Receiver<Result<Value, String>>>,
     pub order: String,
     pub subtitle_path: String,
     pub config: Value,
@@ -47,8 +48,14 @@ pub(super) fn check(ui: &mut Ui, p: &mut Value, key: &str, label: &str, default:
 }
 
 impl Lab {
+    pub(super) fn reset_results(&mut self) {
+        let master_path = std::mem::take(&mut self.master_path);
+        let export = self.export.take();
+        let config = std::mem::take(&mut self.config);
+        *self = Self { config, master_path, export, ..Default::default() };
+    }
     pub(super) fn running(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.export.is_some()
     }
 }
 impl Editor {
@@ -65,6 +72,9 @@ impl Editor {
     pub(super) fn process_buttons(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str) {
         ui.horizontal_wrapped(|ui| {
             if ui.button(text("Original")).clicked() {
+                if self.studio.lab.job.as_ref().is_some_and(|job| matches!(job.action, Action::Preview)) {
+                    self.studio.lab.job = None;
+                }
                 let mut original = self.params(tool);
                 original["channel"] = json!("both");
                 self.listen(app, &original, "before");
@@ -84,7 +94,7 @@ impl Editor {
             self.message = text("Start offline processing locally").to_string();
             return;
         }
-        if self.studio.lab.job.is_some() {
+        if self.studio.lab.running() {
             return;
         }
         let mut params = self.params(tool);
@@ -112,6 +122,23 @@ impl Editor {
         }
     }
     pub(super) fn poll_lab(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        if let Some(rx) = self.studio.lab.export.take() {
+            self.message = match rx.try_recv() {
+                Ok(Ok(r)) => crate::localized_format!(
+                    "Verified WAV, {} LUFS and {} dBTP",
+                    format!("{:.2}", r["lufs"].as_f64().unwrap_or_default()),
+                    format!("{:.2}", r["true_peak"].as_f64().unwrap_or_default())
+                ),
+                Ok(Err(msg)) => msg,
+                Err(mpsc::TryRecvError::Disconnected) => text("Check the output before retrying").to_owned(),
+                Err(mpsc::TryRecvError::Empty) => {
+                    self.studio.lab.export = Some(rx);
+                    ui.spinner();
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                    return;
+                }
+            };
+        }
         let Some(job) = self.studio.lab.job.take() else { return };
         if ui.button(text("Cancel processing")).clicked() {
             return;
@@ -134,7 +161,9 @@ impl Editor {
             Ok(Ok(v)) => v,
         };
         let p = &job.params;
-        if !render.current(&app.engine)
+        if self.band.is_some()
+            || self.tools.mode != super::Mode::Rectangle
+            || !render.current(&app.engine)
             || p["page"] != self.page
             || p["start"] != self.selection.start
             || p["end"] != self.selection.end
@@ -148,19 +177,27 @@ impl Editor {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
             return;
         }
+        if self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| p.get(k) != Some(v))) {
+            self.message = text("Processor settings changed").to_owned();
+            return;
+        }
         self.studio.lab.reports[tool] = render.report.clone();
         self.message = match job.action {
             Action::Analyze => String::new(),
-            Action::Export => render.export_master(std::path::Path::new(p["export_path"].as_str().unwrap_or_default())).map_or_else(
-                |e| e.to_string(),
-                |r| {
-                    crate::localized_format!(
-                        "Verified WAV, {} LUFS and {} dBTP",
-                        format!("{:.2}", r["lufs"].as_f64().unwrap_or_default()),
-                        format!("{:.2}", r["true_peak"].as_f64().unwrap_or_default())
-                    )
-                },
-            ),
+            Action::Export => {
+                let path = std::path::PathBuf::from(p["export_path"].as_str().unwrap_or_default());
+                let (tx, rx) = mpsc::channel();
+                match std::thread::Builder::new().spawn(move || {
+                    let _ = tx.send(render.export_master(&path).map_err(|e| e.to_string()));
+                }) {
+                    Ok(_) => {
+                        self.studio.lab.export = Some(rx);
+                        ui.ctx().request_repaint();
+                        text("Exporting WAV").to_owned()
+                    }
+                    Err(err) => err.to_string(),
+                }
+            }
             Action::Preview => render.preview().map_err(|e| e.to_string()).and_then(|(s, r)| app.monitor_wave(s, r)).err().unwrap_or_default(),
             Action::Apply => render.install(&mut app.engine).map_or_else(|e| e.to_string(), |_| text("Applied").to_string()),
         };
