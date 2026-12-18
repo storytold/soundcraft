@@ -113,6 +113,12 @@ impl MidiEditorTool {
         let code = s.edit.value(TOOL_KEY, 0.0);
         Self::ALL.into_iter().find(|t| f64::from(*t as u8) == code).unwrap_or(MidiEditorTool::Select)
     }
+
+    /// Whether the tool does anything in `view`. The Fretboard view writes the note of the fret
+    /// clicked, with Select as with Draw; it has nothing for Erase to do.
+    pub fn works_in(self, view: MidiEditorView) -> bool {
+        !(self == MidiEditorTool::Erase && view == MidiEditorView::Fretboard)
+    }
 }
 
 /// The key in the session's view settings that keeps the MIDI Editor's tool.
@@ -131,6 +137,9 @@ fn editor_tool(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad("midi.editor_tool", "tool must be a string: select, draw or erase"));
     };
     let tool = MidiEditorTool::from_id(id).ok_or_else(|| bad("midi.editor_tool", "unknown tool; use select, draw or erase"))?;
+    if !tool.works_in(MidiEditorView::current(e.session())) {
+        return Err(bad("midi.editor_tool", "the Erase tool does nothing in the Fretboard view: use Select or Draw there"));
+    }
     if MidiEditorTool::current(e.session()) != tool {
         e.session_mut().edit.values.insert(TOOL_KEY.to_string(), f64::from(tool as u8));
     }
@@ -225,7 +234,13 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         at
     } else {
-        i64_or(p, "start_ticks", 0).max(0)
+        // An explicit start has to be inside the clip too, as the insertion point does: a note
+        // written past the clip's end would be stored where nothing plays or shows it.
+        let at = p.get("start_ticks").and_then(Value::as_i64).ok_or_else(|| bad(CMD, "start_ticks must be a whole number of ticks"))?;
+        if !(0..len_ticks).contains(&at) {
+            return Err(bad(CMD, format!("start_ticks {at} is outside the clip: use 0 to {}", len_ticks - 1)));
+        }
+        at
     };
     let length = i64_or(p, "length_ticks", grid_ticks(s, base.saturating_add(start))).max(1);
     let velocity = i64_or(p, "velocity", 100);
@@ -480,6 +495,35 @@ mod tests {
         let at = e.session().edit.selection;
         e.execute("midi.fret_write", &json!({"clip": clip, "string": 6, "fret": 3, "start_ticks": 240})).unwrap();
         assert_eq!(e.session().edit.selection, at);
+    }
+
+    #[test]
+    fn erase_is_refused_in_the_fretboard_view() {
+        let mut e = Engine::default();
+        e.execute("midi.editor_view", &json!({"view": "fretboard"})).unwrap();
+        assert!(e.execute("midi.editor_tool", &json!({"tool": "erase"})).is_err(), "Erase has nothing to do on the neck");
+        assert_eq!(MidiEditorTool::current(e.session()), MidiEditorTool::Select, "the tool is kept");
+        assert!(e.execute("midi.editor_tool", &json!({"tool": "draw"})).is_ok());
+        e.execute("midi.editor_view", &json!({"view": "piano_roll"})).unwrap();
+        assert!(e.execute("midi.editor_tool", &json!({"tool": "erase"})).is_ok(), "the piano roll takes Erase");
+    }
+
+    #[test]
+    fn an_explicit_start_outside_the_clip_writes_nothing() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        let s = e.session();
+        let (_, c) = s.find_clip(ClipId(clip)).unwrap();
+        let len = s.tempo.samples_to_ticks(c.end(), s.sample_rate) - s.tempo.samples_to_ticks(c.start, s.sample_rate);
+        for start in [len, len + 1160, -1] {
+            let r = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0, "start_ticks": start}));
+            assert!(r.is_err(), "start_ticks {start} is outside a clip of {len} ticks");
+        }
+        assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(0));
+        assert!(
+            e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0, "start_ticks": len - 1})).is_ok(),
+            "the clip's last tick is inside it"
+        );
     }
 
     #[test]

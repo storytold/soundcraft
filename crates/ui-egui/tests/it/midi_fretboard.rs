@@ -164,3 +164,73 @@ fn a_written_fret_keeps_the_piano_rolls_selection_on_the_same_note() {
     assert_eq!(selected.len(), 1, "the selection survives a control write: {selected:?}");
     assert_eq!(pitches(&h, clip)[selected[0]], later, "and still names the note that was selected");
 }
+
+/// Whether the fret's button says a note is written there.
+fn written(h: &Harness<'_, SoundApp>, string: u8, fret: u8) -> bool {
+    fret_button(h, string, fret).accesskit_node().label().unwrap_or_default().contains("written")
+}
+
+/// What the editor said last through its live region.
+fn said(h: &Harness<'_, SoundApp>) -> Vec<String> {
+    h.query_all_by_role(Role::Label).filter(|n| n.accesskit_node().live() == Live::Polite).filter_map(|n| n.accesskit_node().label()).collect()
+}
+
+#[test]
+fn erase_does_not_write_a_fret_and_shows_as_unavailable_on_the_neck() {
+    let (mut h, clip) = harness();
+    // Erase chosen in the piano roll, then the Fretboard view.
+    h.state_mut().run("midi.editor_view", json!({"view": "piano_roll"})).unwrap();
+    h.state_mut().run("midi.editor_tool", json!({"tool": "erase"})).unwrap();
+    h.state_mut().run("midi.editor_view", json!({"view": "fretboard"})).unwrap();
+    h.run_steps(3);
+    assert!(h.get_by_role_and_label(Role::RadioButton, "Erase").accesskit_node().is_disabled(), "Erase is shown unavailable on the neck");
+    assert!(!h.get_by_role_and_label(Role::RadioButton, "Draw").accesskit_node().is_disabled(), "Draw works on the neck");
+    fret_button(&h, 6, 3).click();
+    h.run_steps(3);
+    assert!(pitches(&h, clip).is_empty(), "a click with Erase writes nothing");
+    assert!(said(&h).iter().any(|w| w.contains("Erase")), "and says why: {:?}", said(&h));
+    // Choosing Draw makes the neck write again.
+    h.get_by_role_and_label(Role::RadioButton, "Draw").click();
+    h.run_steps(3);
+    fret_button(&h, 6, 3).click();
+    h.run_steps(3);
+    assert_eq!(pitches(&h, clip), [fret_pitch(6, 3).unwrap()]);
+}
+
+#[test]
+fn an_undone_fret_note_forgets_its_string() {
+    let (mut h, clip) = harness();
+    // E4 on string 2, fret 5, where the open high E plays it too.
+    let e4 = fret_pitch(2, 5).unwrap();
+    assert_eq!(fret_pitch(1, 0), Some(e4));
+    fret_button(&h, 2, 5).click();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5), "the note shows on the string it was written on");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    // The same pitch at the same tick, added in the piano roll's way.
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": e4, "start_ticks": 0})).unwrap();
+    h.run_steps(3);
+    assert!(!written(&h, 2, 5), "the undone note's string is forgotten");
+    assert!(written(&h, 1, 0), "the new note shows at the lowest fret that plays it");
+}
+
+#[test]
+fn near_the_insertion_point_reaches_back_a_bar_of_the_meter() {
+    let (mut h, clip) = harness();
+    let pitch = fret_pitch(6, 3).unwrap();
+    h.state_mut().run("midi.note_add", json!({"clip": clip, "pitch": pitch, "start_ticks": 0, "length_ticks": 240})).unwrap();
+    let near_in = |h: &mut Harness<'_, SoundApp>, beats: u32| {
+        h.state_mut().engine.session_mut().tempo = soundcraft_time::TempoMap::new(120.0, beats, 4).unwrap();
+        // Three and a half quarter notes after the note starts: inside a 4/4 bar, past a 3/4 one.
+        let at = {
+            let s = h.state().engine.session();
+            s.tempo.tick_to_samples(soundcraft_time::TICKS_PER_QUARTER * 7 / 2, s.sample_rate)
+        };
+        // The insertion point (the clip is selected in the harness, so a locate would not move it).
+        h.state_mut().engine.session_mut().edit.selection = soundcraft_time::Range::point(at);
+        h.run_steps(3);
+        fret_button(h, 6, 3).accesskit_node().label().unwrap_or_default().contains("near the insertion point")
+    };
+    assert!(near_in(&mut h, 4), "a note started within the last 4/4 bar is near");
+    assert!(!near_in(&mut h, 3), "the same note is more than a 3/4 bar back");
+}

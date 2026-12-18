@@ -145,6 +145,19 @@ impl MidiEditorState {
     }
 }
 
+impl MidiEditorState {
+    /// Forget the strings remembered for Fretboard notes that are no longer in their clip (taken
+    /// back by Undo, deleted, moved), so a later note of the same pitch at the same tick shows at
+    /// the lowest fret that plays it rather than where the gone one was written.
+    pub(crate) fn forget_gone_fingerings(&mut self, s: &Session) {
+        if self.fingering.is_empty() {
+            return;
+        }
+        self.fingering
+            .retain(|&(clip, start, pitch), _| clip_notes(s, ClipId(clip)).is_some_and(|ns| ns.iter().any(|n| n.start == start && n.pitch == pitch)));
+    }
+}
+
 fn clip_notes(session: &Session, id: ClipId) -> Option<&[Note]> {
     let (_, clip) = session.find_clip(id)?;
     let ClipContent::Midi { sequence } = &clip.content else { return None };
@@ -333,6 +346,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
     let fretboard_view = MidiEditorView::current(app.engine.session()) == MidiEditorView::Fretboard;
     let hint = match MidiEditorTool::current(app.engine.session()) {
+        MidiEditorTool::Erase if fretboard_view => crate::localized_format!(
+            "{name} · {notes} notes · Erase does nothing on the neck: choose Select or Draw to write a fret",
+            name = name,
+            notes = notes
+        ),
         _ if fretboard_view => crate::localized_format!(
             "{name} · {notes} notes · click a fret, or use the arrows and Enter, to write it at the insertion point",
             name = name,
@@ -489,18 +507,23 @@ fn tool_icon_and_name(tool: MidiEditorTool) -> (&'static str, &'static str) {
 /// `midi.editor_tool`. Returns where the header's text goes next.
 fn tool_palette(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 {
     let current = MidiEditorTool::current(app.engine.session());
+    // A tool with nothing to do in this view (Erase on the neck) shows as unavailable but stays in
+    // the Tab order; choosing it runs `midi.editor_tool`, whose refusal is announced.
+    let view = MidiEditorView::current(app.engine.session());
     let mut x = left;
     let mut chosen = None;
     for tool in MidiEditorTool::ALL {
         let (icon, name) = tool_icon_and_name(tool);
         let r = Rect::from_min_size(pos2(x, header.center().y - SWITCH_BUTTON.y / 2.0), SWITCH_BUTTON);
         x = r.max.x + 2.0;
-        if header_radio(ui, r, ("midi_tool", tool.id()), icon, name, tool == current, true).clicked() {
+        if header_radio(ui, r, ("midi_tool", tool.id()), icon, name, tool == current, tool.works_in(view)).clicked() {
             chosen = Some(tool);
         }
     }
-    if let Some(tool) = chosen {
-        let _ = app.run("midi.editor_tool", json!({"tool": tool.id()}));
+    if let Some(tool) = chosen
+        && let Err(e) = app.run("midi.editor_tool", json!({"tool": tool.id()}))
+    {
+        announce(app, e);
     }
     x + SWITCH_GAP
 }

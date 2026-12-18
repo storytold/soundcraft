@@ -18,10 +18,9 @@ use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
 use egui::{Align2, Id, Key, Modifiers, Painter, Pos2, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use serde_json::json;
-use soundcraft_engine::cmd::{MAX_FRET, STANDARD_TUNING, fret_pitch, scientific_note_name};
+use soundcraft_engine::cmd::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, scientific_note_name};
 use soundcraft_midi::Note;
 use soundcraft_model::ClipId;
-use soundcraft_time::TICKS_PER_QUARTER;
 use std::collections::{BTreeMap, HashMap};
 
 /// The width of the column of open-string names left of the neck.
@@ -98,10 +97,11 @@ enum Written {
     Near,
 }
 
-/// Whether `n` is near the insertion point `at` (in the clip's ticks).
-fn near(n: &Note, at: i64) -> bool {
+/// Whether `n` is near the insertion point `at` (in the clip's ticks), given a bar of `bar` ticks
+/// there.
+fn near(n: &Note, at: i64, bar: i64) -> bool {
     let end = n.start.saturating_add(n.length);
-    (n.start <= at && at < end) || (n.start < at && n.start >= at.saturating_sub(TICKS_PER_QUARTER * 4))
+    (n.start <= at && at < end) || (n.start < at && n.start >= at.saturating_sub(bar))
 }
 
 /// The clip's notes as the neck and keyboard show them: each fret with a written note, and each
@@ -111,10 +111,10 @@ struct Marks {
     pitches: BTreeMap<u8, Written>,
 }
 
-fn marks(notes: &[Note], at: i64, clip: ClipId, fingering: &HashMap<(u64, i64, u8), usize>) -> Marks {
+fn marks(notes: &[Note], (at, bar): (i64, i64), clip: ClipId, fingering: &HashMap<(u64, i64, u8), usize>) -> Marks {
     let mut m = Marks { frets: BTreeMap::new(), pitches: BTreeMap::new() };
     for n in notes {
-        let w = if near(n, at) { Written::Near } else { Written::Elsewhere };
+        let w = if near(n, at, bar) { Written::Near } else { Written::Elsewhere };
         let e = m.pitches.entry(n.pitch).or_insert(w);
         *e = (*e).max(w);
         if let Some(pos) = position_of(n.pitch, fingering.get(&(clip.0, n.start, n.pitch)).copied()) {
@@ -212,7 +212,12 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, not
     let t = Tokens::current();
     let base = ui.scope_id().with("midi_fretboard");
     keyboard(app, ui, base);
-    let marks = marks(notes, at, cid, &app.midi.fingering);
+    // "Near" reaches back a bar of the meter at the insertion point.
+    let bar = {
+        let s = app.engine.session();
+        s.tempo.meter_at_tick(s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate)).ticks_per_bar()
+    };
+    let marks = marks(notes, (at, bar), cid, &app.midi.fingering);
     let cursor = app.midi.fret;
     let view = Rect::from_min_size(
         pos2(body.min.x + LABEL_W, body.min.y + GAP),
@@ -268,7 +273,12 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, body: Rect, cid: ClipId, not
     if let Some(at) = chosen {
         app.midi.fret = at;
         ui.memory_mut(|m| m.request_focus(cell_id(base, at)));
-        write(app, cid, at);
+        if MidiEditorTool::current(app.engine.session()).works_in(MidiEditorView::Fretboard) {
+            write(app, cid, at);
+        } else {
+            // Erase, chosen in the piano roll: the neck has no note to erase, and writes nothing.
+            announce(app, crate::localization::text("The Erase tool does nothing on the neck: choose Select or Draw to write a fret").to_string());
+        }
     }
 }
 
