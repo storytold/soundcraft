@@ -6,6 +6,8 @@ use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
+pub use track_paths::{PathRef, PathView, path_view, tracks_using_path};
+
 mod aaf;
 mod audio_midi;
 mod audiosuite;
@@ -26,20 +28,25 @@ mod mix;
 mod more_util;
 mod options;
 mod plugin_state;
+mod plugins;
 mod query;
+mod room_tone;
 pub(crate) mod sampler;
 mod setup_more;
 mod strip_silence;
 mod surround;
 mod tab;
-mod track;
+pub(crate) mod track;
 mod track_more;
+mod track_paths;
 mod transport;
 mod video;
 mod view;
 mod view_more;
 mod vst3;
 mod zoom_toggle;
+
+pub use mix::{send_level_target, send_slot_target};
 
 #[cfg(test)]
 mod panic_probe {
@@ -62,7 +69,11 @@ mod panic_probe {
     }
 }
 
+pub use clip_more::is_looped;
+pub use event_more::BEAT_ANALYSIS_MAX_MINUTES;
 pub use file::bounce_job;
+pub(crate) use midi::KEPT_BY_UNDO as MIDI_EDITOR_KEPT_BY_UNDO;
+pub use midi::{MidiEditorTool, MidiEditorView};
 
 pub(crate) use edit::remember_selection;
 pub use options::WAIT_FOR_NOTE;
@@ -152,6 +163,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(midi::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
+        v.extend(track_paths::specs());
         v.extend(clip_more::specs());
         v.extend(clip_list::specs());
         v.extend(auto_rename::specs());
@@ -161,11 +173,13 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(vst3::specs());
         v.extend(surround::specs());
         v.extend(plugin_state::specs());
+        v.extend(plugins::specs());
         v.extend(instrument::specs());
         v.extend(sampler::specs());
         v.extend(video::specs());
         v.extend(zoom_toggle::specs());
         v.extend(strip_silence::specs());
+        v.extend(room_tone::specs());
         #[cfg(test)]
         v.extend(panic_probe::specs());
         v
@@ -174,6 +188,16 @@ pub fn command_specs() -> &'static [CommandSpec] {
 
 pub fn find_command(id: &str) -> Option<&'static CommandSpec> {
     command_specs().iter().find(|c| c.id == id)
+}
+
+/// Commands only the open desktop window runs, as it is their subject: this registry doesn't
+/// have them. The UI crate checks that it registers each one.
+pub const WINDOW_ONLY: &[&str] = &["window.plugin", "window.plugin_close", "window.plugin_keep"];
+
+/// Whether `id` is one of [`WINDOW_ONLY`]. A caller without the window (the CLI, headless MCP)
+/// says so instead of calling it an unknown command; any other unknown id stays unknown.
+pub fn needs_window(id: &str) -> bool {
+    WINDOW_ONLY.contains(&id)
 }
 
 // ---- enablement --------------------------------------------------------------------------
