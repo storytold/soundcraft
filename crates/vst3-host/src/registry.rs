@@ -240,8 +240,9 @@ fn read_in_process(bundles: &[PathBuf]) -> Vec<Result<Vec<Vst3Descriptor>, Vst3E
 }
 
 /// Reads `bundles` with the registry unlocked (the UI can keep asking how far a scan got, and a helper may take
-/// minutes on a plugin's licence dialog). While it reads, every other scan, rescan or folder change waits
-/// ([`wait_idle`]), so what the caller decided under the lock still holds when it takes the results.
+/// minutes on a plugin's licence dialog). While it reads, every other scan, rescan, file reread, `add_search_dir` and
+/// `forget_unsearched` waits ([`wait_idle`]), so what the caller decided under the lock still holds when it takes the
+/// results (`set_search_dirs` only records the folders, for the next scan).
 fn read_files(
     r: MutexGuard<'static, Registry>,
     bundles: &[PathBuf],
@@ -295,7 +296,7 @@ fn ensure_scanned(r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Regis
         return r;
     }
     let force = std::mem::take(&mut r.force_next);
-    scan_into(r, false, force)
+    scan_into(r, false, force).0
 }
 
 fn modified(path: &Path) -> Option<SystemTime> {
@@ -305,8 +306,19 @@ fn modified(path: &Path) -> Option<SystemTime> {
 /// Scans the standard folders and the added ones into the registry. With `keep_known` a file read before whose
 /// modified time hasn't changed is not read again (nor is one that failed before and hasn't changed). With `force`
 /// the helpers' cache on disk isn't used for the files read (a rescan).
-fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) -> MutexGuard<'static, Registry> {
-    let (r, plan, whole) = plan_walked(r, keep_known, force, walk);
+/// Also says what it read.
+fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) -> (MutexGuard<'static, Registry>, crate::ScanRead) {
+    scan_into_with(r, keep_known, force, walk)
+}
+
+/// [`scan_into`], walking the folders with `walk_with` ([`walk`], or a test's).
+fn scan_into_with(
+    r: MutexGuard<'static, Registry>,
+    keep_known: bool,
+    force: bool,
+    walk_with: impl FnOnce(&[PathBuf], &[PathBuf]) -> Walk,
+) -> (MutexGuard<'static, Registry>, crate::ScanRead) {
+    let (r, plan, whole) = plan_walked(r, keep_known, force, walk_with);
     let cache_use = match (whole, force) {
         (true, false) => crate::isolated::CacheUse::ReadWrite,
         (true, true) => crate::isolated::CacheUse::WriteOnly,
@@ -315,8 +327,9 @@ fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) ->
     };
     let todo: Vec<PathBuf> = plan.todo.iter().map(|(p, _)| p.clone()).collect();
     let (mut r, results) = read_files(r, &todo, cache_use, force);
+    let read = crate::ScanRead { files: todo.len(), plugins: results.iter().flatten().map(Vec::len).sum() };
     apply_scan(&mut r, plan, results, !crate::isolated::enabled(), Bundle::is_loaded);
-    r
+    (r, read)
 }
 
 /// What a walk of the plugin folders found: each file with its stamp, the places out of reach (see
@@ -514,10 +527,24 @@ pub fn scan_new() -> Vec<Vst3Descriptor> {
     let mut r = wait_idle(lock());
     let known = r.scanned.is_some();
     let force = !known && std::mem::take(&mut r.force_next);
-    scan_into(r, known, force).scanned.clone().unwrap_or_default()
+    scan_into(r, known, force).0.scanned.clone().unwrap_or_default()
 }
 
-/// Reads one file again, whatever its modified time. Returns how many plugins it holds, or why it failed.
+/// [`scan_new`], or with `all` [`rescan`], saying what it read rather than listing the whole catalog.
+pub fn scan_reporting(all: bool) -> crate::ScanRead {
+    let mut r = wait_idle(lock());
+    if all {
+        r.scanned = None;
+        r.failed.clear();
+        r.force_next = true;
+    }
+    let known = r.scanned.is_some();
+    let force = !known && std::mem::take(&mut r.force_next);
+    scan_into(r, known, force).1
+}
+
+/// Reads one file again, whatever its modified time, unless it changed while its code is loaded (then it isn't read,
+/// and the error says a restart is needed). Returns how many plugins it holds, or why it failed.
 pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
     let r = ensure_scanned(lock());
     let fixed = in_fixed_folder(path, paths::default_search_paths().into_iter().chain(r.extra_dirs.iter().cloned()));
@@ -604,6 +631,26 @@ fn record_rescan(r: &mut Registry, path: &Path, stamp: Stamp, result: &Result<Ve
 /// Sets the folders searched on top of the standard ones. Nothing is scanned or loaded here: the next scan reads them.
 pub fn set_search_dirs(dirs: Vec<PathBuf>) {
     lock().user_dirs = dirs;
+}
+
+/// Drops what the scans found in folders no longer searched (a folder the user removed), reading and loading nothing.
+/// Waits for a scan that is reading, which would otherwise publish the removed folder's plugins again.
+pub fn forget_unsearched() {
+    let mut r = wait_idle(lock());
+    let mut searched = paths::default_search_paths();
+    searched.extend(added(&r));
+    forget_outside(&mut r, &searched);
+}
+
+/// Keeps only the files (and failures) in one of the `searched` folders, and lists what is left.
+fn forget_outside(r: &mut Registry, searched: &[PathBuf]) {
+    let kept = |p: &Path| searched.iter().any(|d| p.starts_with(d));
+    let before = (r.files.len(), r.failures.len());
+    r.files.retain(|p, _| kept(p));
+    r.failures.retain(|p, _| kept(p));
+    if r.scanned.is_some() && (r.files.len(), r.failures.len()) != before {
+        r.scanned = Some(merged(&r.files));
+    }
 }
 
 /// The standard folders, then the added ones.
@@ -1015,6 +1062,42 @@ mod tests {
     }
 
     /// Reading one file again keeps the plugins of every other file, whichever way they were found.
+    /// A scan for new plugins that finds every file unchanged reports nothing read, however many plugins are listed.
+    #[test]
+    fn a_scan_that_reads_nothing_says_so() {
+        let dir = std::env::temp_dir().join(format!("sc-vst3-read-nothing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Kept.vst3");
+        std::fs::write(&file, b"kept").unwrap();
+        let s = stamp(&file);
+        let mut r = lock();
+        let before = (r.files.clone(), r.scanned.clone());
+        r.files.insert(file.clone(), (s.clone(), vec![desc("vst3:kept", &file)]));
+        r.scanned = Some(merged(&r.files));
+        let found = vec![(file.clone(), s)];
+        let (mut r, read) = scan_into_with(r, true, false, move |_, _| Walk { found, ..Walk::default() });
+        let listed = r.scanned.iter().flatten().any(|d| d.id == "vst3:kept");
+        (r.files, r.scanned) = before;
+        drop(r);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(listed, "the unchanged file's plugin stays listed");
+        assert_eq!(read, crate::ScanRead::default(), "and nothing counts as read");
+    }
+
+    /// A folder no longer searched loses its plugins and failures with nothing read; the searched folders keep theirs.
+    #[test]
+    fn a_folder_no_longer_searched_loses_its_plugins_without_a_read() {
+        let (kept, gone, broken) = (PathBuf::from("kept/A.vst3"), PathBuf::from("gone/B.vst3"), PathBuf::from("gone/C.vst3"));
+        let mut r = Registry::default();
+        let _ = read_one(&mut r, &kept, at(1), false, |p| Ok(vec![desc("vst3:a", p)]));
+        let _ = read_one(&mut r, &gone, at(1), false, |p| Ok(vec![desc("vst3:b", p)]));
+        let _ = read_one(&mut r, &broken, at(1), false, |p| Err(Vst3Error::Load(p.display().to_string(), "broken".into())));
+        forget_outside(&mut r, &[PathBuf::from("kept")]);
+        let ids: Vec<&str> = r.scanned.iter().flatten().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, ["vst3:a"], "only the searched folder's plugin is listed");
+        assert!(!r.failures.contains_key(&broken), "nor is the removed folder's failure");
+    }
+
     #[test]
     fn reading_one_file_keeps_the_other_files_plugins() {
         let (a, b) = (PathBuf::from("A.vst3"), PathBuf::from("B.vst3"));
