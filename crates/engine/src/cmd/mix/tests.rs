@@ -565,6 +565,235 @@ fn live_input_states_of_restored_tracks_start_disabled() {
     assert!(e.session().track(b).unwrap().mixer.input_monitor);
 }
 
+/// Vox has a compressor on A (state "SA", threshold automated); Gtr has another compressor
+/// on B with its own settings, state "SB" and automation on two parameters.
+fn two_compressors() -> (Engine, Insert, Insert) {
+    let mut e = Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox", "format": "mono"})).unwrap();
+    e.execute("track.new", &json!({"count": 1, "name": "Gtr", "format": "mono"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0, "ratio": 8.0}})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Gtr", "slot": "b", "plugin": "compressor", "params": {"threshold": -10.0, "ratio": 2.0}})).unwrap();
+    e.execute("mix.insert_bypass", &json!({"track": "Gtr", "slot": "b", "value": true})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": "Vox", "slot": "a", "state": soundcraft_model::b64::encode(b"SA")})).unwrap();
+    e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SB")})).unwrap();
+    let s = e.session_mut();
+    let vox = s.track_by_name("Vox").unwrap().id;
+    let gtr = s.track_by_name("Gtr").unwrap().id;
+    s.track_mut(vox).unwrap().lane_mut(&AutoParam::Plugin { slot: 0, param: "threshold".into() }).set_point(100, -40.0);
+    let g = s.track_mut(gtr).unwrap();
+    g.lane_mut(&AutoParam::Plugin { slot: 1, param: "threshold".into() }).set_point(200, -5.0);
+    g.lane_mut(&AutoParam::Plugin { slot: 1, param: "ratio".into() }).set_point(300, 3.0);
+    let a = insert_at(&e, "Vox", 0).unwrap();
+    let b = insert_at(&e, "Gtr", 1).unwrap();
+    assert_ne!(a, b);
+    (e, a, b)
+}
+
+fn insert_at(e: &Engine, track: &str, slot: usize) -> Option<Insert> {
+    e.session().track_by_name(track).and_then(|t| t.mixer.inserts[slot].clone())
+}
+
+/// The plugin lanes of `slot` on `track`, as (param, points).
+fn lanes(e: &Engine, track: &str, slot: u8) -> Vec<(String, Vec<(i64, f32)>)> {
+    let t = e.session().track_by_name(track).unwrap();
+    t.automation
+        .iter()
+        .filter_map(|l| match &l.param {
+            AutoParam::Plugin { slot: s, param } if *s == slot => Some((param.clone(), l.points.iter().map(|p| (p.at, p.value)).collect())),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn moving_an_insert_to_another_track_takes_its_settings_and_automation() {
+    let (mut e, a, _) = two_compressors();
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b"})).unwrap();
+    assert_eq!(insert_at(&e, "Vox", 0), None);
+    assert!(lanes(&e, "Vox", 0).is_empty());
+    assert_eq!(insert_at(&e, "Gtr", 1), Some(a), "params, state and the rest replace what B held");
+    assert_eq!(lanes(&e, "Gtr", 1), vec![("threshold".to_string(), vec![(100, -40.0)])], "the replaced plugin's lanes go with it");
+}
+
+#[test]
+fn the_shown_lane_follows_a_moved_insert() {
+    let (mut e, _, _) = two_compressors();
+    e.execute("track.view", &json!({"tracks": ["Vox", "Gtr"], "view": "plugin:a:threshold"})).unwrap();
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    let view = |e: &Engine, t: &str| e.session().track_by_name(t).unwrap().view.clone();
+    assert_eq!(view(&e, "Vox"), "plugin:a:threshold", "a copy leaves the original's lane shown");
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "c"})).unwrap();
+    assert_eq!(view(&e, "Vox"), "volume", "the emptied slot's lane is no longer shown");
+    assert_eq!(view(&e, "Gtr"), "plugin:c:threshold");
+}
+
+#[test]
+fn copying_an_insert_leaves_the_original_in_place() {
+    let (mut e, a, _) = two_compressors();
+    let vox_lanes = lanes(&e, "Vox", 0);
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    assert_eq!(insert_at(&e, "Vox", 0), Some(a.clone()));
+    assert_eq!(lanes(&e, "Vox", 0), vox_lanes);
+    assert_eq!(insert_at(&e, "Gtr", 1), Some(a));
+    assert_eq!(lanes(&e, "Gtr", 1), vox_lanes);
+}
+
+#[test]
+fn moving_within_a_track_renames_the_lanes() {
+    let (mut e, _, b) = two_compressors();
+    e.execute("mix.insert", &json!({"track": "Gtr", "slot": "e", "plugin": "gain", "params": {"gain": -6.0}})).unwrap();
+    e.execute("mix.insert_transfer", &json!({"track": "Gtr", "slot": "b", "to_slot": "e"})).unwrap();
+    assert_eq!(insert_at(&e, "Gtr", 1), None);
+    assert_eq!(insert_at(&e, "Gtr", 4), Some(b));
+    assert!(lanes(&e, "Gtr", 1).is_empty());
+    assert_eq!(lanes(&e, "Gtr", 4).len(), 2);
+}
+
+#[test]
+fn a_move_is_one_undo_step_for_both_tracks() {
+    let (mut e, a, b) = two_compressors();
+    let (vox, gtr) = (lanes(&e, "Vox", 0), lanes(&e, "Gtr", 1));
+    let steps = e.undo_history().len();
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b"})).unwrap();
+    assert_eq!(e.undo_history().len(), steps + 1);
+    assert!(e.undo());
+    assert_eq!((insert_at(&e, "Vox", 0), insert_at(&e, "Gtr", 1)), (Some(a.clone()), Some(b)));
+    assert_eq!((lanes(&e, "Vox", 0), lanes(&e, "Gtr", 1)), (vox.clone(), gtr));
+    assert!(e.redo());
+    assert_eq!((insert_at(&e, "Vox", 0), insert_at(&e, "Gtr", 1)), (None, Some(a)));
+    assert_eq!(lanes(&e, "Gtr", 1), vox);
+}
+
+/// An instrument plugin gets no MIDI in an insert slot, whatever the track (a MIDI track included,
+/// which the transfer rule once allowed), so no transfer puts one there.
+#[test]
+fn an_instrument_insert_only_goes_to_a_midi_track() {
+    let mut e = many_track_session();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
+    let synth_id = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
+    let id = e.session().track_by_name("A").unwrap().id;
+    e.session_mut().track_mut(id).unwrap().mixer.inserts[0] = Some(Insert::new(synth_id));
+    let steps = e.undo_history().len();
+    // A host reads the state of the plugins a command names as moving before it runs: none for a
+    // transfer the command refuses, so the refusal it reports is the real one.
+    for to in ["Keys", "C", "Synth"] {
+        let p = json!({"track": "A", "slot": "a", "to_track": to, "to_slot": "d", "copy": true});
+        assert!(e.plugin_slots_moved("mix.insert_transfer", &p).is_empty(), "{to}");
+        let err = e.execute("mix.insert_transfer", &p).unwrap_err();
+        let why = if to == "Keys" { "no inserts on this kind of track" } else { "instrument slot" };
+        assert!(err.to_string().contains(why), "{to}: {err}");
+    }
+    assert_eq!(insert_at(&e, "C", 3), None);
+    assert_eq!(insert_at(&e, "Keys", 3), None);
+    assert_eq!(insert_at(&e, "Synth", 3), None);
+    assert_eq!(e.undo_history().len(), steps);
+}
+
+#[test]
+fn a_transfer_only_goes_to_a_track_that_takes_inserts() {
+    let mut e = many_track_session();
+    let steps = e.undo_history().len();
+    // The effect (B's slot c) can't go to a MIDI or VCA track, which take no inserts.
+    for (to, copy) in [("Keys", false), ("V", true)] {
+        let p = json!({"track": "B", "slot": "c", "to_track": to, "to_slot": "d", "copy": copy});
+        assert!(e.plugin_slots_moved("mix.insert_transfer", &p).is_empty(), "{to}");
+        let err = e.execute("mix.insert_transfer", &p).unwrap_err();
+        assert!(err.to_string().contains("no inserts on this kind of track"), "{to}: {err}");
+    }
+    assert_eq!(e.undo_history().len(), steps);
+    e.execute("mix.insert_transfer", &json!({"track": "B", "slot": "c", "to_track": "C", "to_slot": "d", "copy": true})).unwrap();
+    assert!(insert_at(&e, "C", 3).is_some());
+}
+
+#[test]
+fn a_transfer_needs_a_plugin_and_another_slot() {
+    let (mut e, _, _) = two_compressors();
+    let steps = e.undo_history().len();
+    for p in [
+        json!({"track": "Vox", "slot": "a", "to_slot": "a"}),
+        json!({"track": "Vox", "slot": "a", "to_track": "Vox", "to_slot": "a", "copy": true}),
+        json!({"track": "Vox", "slot": "c", "to_track": "Gtr", "to_slot": "a"}),
+        json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "k"}),
+        json!({"track": "Vox", "slot": "a", "to_track": "Nobody", "to_slot": "a"}),
+    ] {
+        assert!(e.execute("mix.insert_transfer", &p).is_err(), "{p}");
+    }
+    assert_eq!(e.undo_history().len(), steps);
+}
+
+/// A copy dropped on a slot is a state given on purpose: the slot's state generation changes, so
+/// the player replaces its live instance, and Undo and Redo bring back the generation that went
+/// with each document.
+#[test]
+fn a_transfer_gives_the_destination_a_new_state_generation_that_undo_restores() {
+    let (mut e, _, _) = two_compressors();
+    let gtr = e.session().track_by_name("Gtr").unwrap().id;
+    let before = e.state_generation(gtr, 1);
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    let copied = e.state_generation(gtr, 1);
+    assert_ne!(copied, before);
+    assert!(e.undo());
+    assert_eq!(e.state_generation(gtr, 1), before);
+    assert!(e.redo());
+    assert_eq!(e.state_generation(gtr, 1), copied);
+}
+
+/// A state read back from the live instance keeps the slot's generation; one read from an
+/// instance the slot has since been given another state for is not stored; a state stored without
+/// a generation replaces the slot's, even with the bytes it already holds.
+#[test]
+fn a_state_read_back_is_told_from_a_state_given_on_purpose() {
+    let (mut e, _, _) = two_compressors();
+    let gtr = e.session().track_by_name("Gtr").unwrap().id;
+    let state = |e: &Engine| e.session().track(gtr).unwrap().mixer.inserts[1].as_ref().unwrap().state_bytes();
+    let g = e.state_generation(gtr, 1);
+
+    let r = e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SB2"), "generation": g}));
+    assert_eq!(r.unwrap()["stored"], true);
+    assert_eq!((state(&e).as_deref(), e.state_generation(gtr, 1)), (Some(&b"SB2"[..]), g), "its own state read back");
+
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    let r = e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SB2"), "generation": g}));
+    assert_eq!(r.unwrap()["stored"], false);
+    assert_eq!(state(&e).as_deref(), Some(&b"SA"[..]), "a read from the replaced instance does not undo the copy");
+
+    let copied = e.state_generation(gtr, 1);
+    e.execute("mix.insert_state", &json!({"track": "Gtr", "slot": "b", "state": soundcraft_model::b64::encode(b"SA")})).unwrap();
+    assert_ne!(e.state_generation(gtr, 1), copied, "a caller's state is loaded even when the slot already stores those bytes");
+}
+
+/// The receiving track showed a lane of the plugin a transfer replaces: the plugin moved in may
+/// not have that parameter, so the track goes back to its volume lane; one that has it keeps it.
+#[test]
+fn a_transfer_leaves_no_lane_on_show_for_a_parameter_the_new_plugin_lacks() {
+    let mut e = Engine::default();
+    for name in ["Vox", "Gtr"] {
+        e.execute("track.new", &json!({"count": 1, "name": name})).unwrap();
+    }
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "chorus"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "c", "plugin": "compressor"})).unwrap();
+    e.execute("mix.insert", &json!({"track": "Gtr", "slot": "b", "plugin": "compressor"})).unwrap();
+    let gtr = e.session().track_by_name("Gtr").unwrap().id;
+    let view = |e: &Engine| e.session().track(gtr).unwrap().view.clone();
+    e.session_mut().track_mut(gtr).unwrap().view = "plugin:b:ratio".into();
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "c", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    assert_eq!(view(&e), "plugin:b:ratio", "a compressor has a ratio too");
+    e.execute("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": true})).unwrap();
+    assert_ne!(view(&e), "plugin:b:ratio", "a chorus has none");
+}
+
+/// A transfer the command would refuse for its destination names no plugin it would move, so a
+/// caller checking those first reports the real refusal.
+#[test]
+fn a_transfer_to_a_bad_destination_moves_no_plugin() {
+    let (e, _, _) = two_compressors();
+    let moved = |to: Value| e.plugin_slots_moved("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": to}));
+    assert!(!moved(json!("b")).is_empty(), "a good destination names the source");
+    assert!(moved(json!("z")).is_empty(), "no such slot");
+    let same = e.plugin_slots_moved("mix.insert_transfer", &json!({"track": "Vox", "slot": "a", "to_slot": "a"}));
+    assert!(same.is_empty(), "the slot it is already in");
+}
+
 #[test]
 fn cleanq_bands_are_set_through_the_parameter_commands() {
     // The tone is about 535 Hz. With every band off CleanQ is transparent; one bell set through
@@ -848,4 +1077,34 @@ fn the_reply_reports_the_width_the_strip_processes() {
     let format = |name: &str| r["inserted"].as_array().unwrap().iter().find(|t| t["name"] == name).unwrap()["format"].as_str().unwrap().to_string();
     assert_eq!(format("Synth"), ChannelFormat::Stereo.label());
     assert_eq!(format("Vox"), ChannelFormat::Mono.label());
+}
+
+/// A plugin inserted on many tracks at once is a new instance on each, as on one track.
+#[test]
+fn inserting_on_many_tracks_gives_each_slot_a_new_state_generation() {
+    let mut e = many_track_session();
+    let before: Vec<_> = e.session().tracks.iter().map(|t| (t.id, e.state_generation(t.id, 3))).collect();
+    let r = e.execute("mix.insert", &json!({"tracks": "all", "slot": 3, "plugin": "gain"})).unwrap();
+    let took: Vec<u64> = r["inserted"].as_array().unwrap().iter().filter_map(|t| t["track"].as_u64()).collect();
+    assert!(!took.is_empty());
+    for (t, g) in before {
+        assert_eq!(e.state_generation(t, 3) != g, took.contains(&t.0), "only the tracks that took it change");
+    }
+}
+
+/// A copy flag that isn't true or false (a string, a number, null) is refused before anything
+/// changes: neither slot, nor their automation, nor the undo history.
+#[test]
+fn a_malformed_copy_flag_moves_and_copies_nothing() {
+    let (mut e, a, b) = two_compressors();
+    let lanes_before = (lanes(&e, "Vox", 0), lanes(&e, "Gtr", 1));
+    let undo_before = e.undo_history();
+    for flag in [json!("true"), json!("false"), json!(1), Value::Null] {
+        let p = json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b", "copy": flag});
+        assert!(e.plugin_slots_moved("mix.insert_transfer", &p).is_empty(), "no plugin is named as moving for {flag}");
+        assert!(e.execute("mix.insert_transfer", &p).is_err(), "{flag} is refused");
+        assert_eq!((insert_at(&e, "Vox", 0), insert_at(&e, "Gtr", 1)), (Some(a.clone()), Some(b.clone())));
+        assert_eq!((lanes(&e, "Vox", 0), lanes(&e, "Gtr", 1)), lanes_before);
+        assert_eq!(e.undo_history(), undo_before);
+    }
 }

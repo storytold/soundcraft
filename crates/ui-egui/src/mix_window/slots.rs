@@ -131,7 +131,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     let t = Tokens::current();
     let id = track.id;
     let ins = track.mixer.inserts.get(slot).cloned().flatten();
-    let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), Sense::click());
+    let resp = ui.interact(r, ui.scope_id().with(("ins", id.0, slot)), super::insert_drag::sense(ins.is_some()));
     // A short track's square is all mark: it stays one button, with the list on right-click.
     let dot = (ins.is_some() && r.width() >= COMPACT_SLOT).then(|| insert_dot(ui, track, slot, r));
     let info = ins.as_ref().and_then(|i| plugin_info(&i.plugin));
@@ -156,6 +156,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         crate::plugin_windows::slot_drawn(app, &resp);
     }
     note_slot(ui, id, slot, r, used);
+    super::insert_drag::drag_and_drop(app, ui, &resp, r, crate::InsertDrag { track: id, slot }, used);
     let command = ui.input(|i| i.modifiers.command);
     // Only a plain click is the dot's own: with Cmd/Ctrl, or a right-click, it acts as the rest of the slot.
     let dot_clicked = dot.as_ref().is_some_and(egui::Response::clicked);
@@ -300,6 +301,10 @@ mod tests {
 /// on several tracks (`many`).
 fn slot_tip(name: &str, mac: bool, many: &str) -> String {
     let mut tip = crate::localized_format!("{}: click to open or close · Shift-click to keep an extra window · right-click to change", name);
+    // A plain drag moves the plugin and an Alt drag copies it; with the bypass keys held, a drag is
+    // the bypass gesture's (see `insert_drag`).
+    tip.push('\n');
+    tip.push_str(&crate::localized_format!("drag to move · {alt}drag to copy", alt = if mac { "⌥" } else { "Alt+" }));
     for g in &modifiers::BYPASS {
         tip.push('\n');
         tip.push_str(&crate::localization::text(g.help).replace("{keys}", &g.keys.label(mac)));

@@ -10,6 +10,8 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
+mod drop_notice;
+mod insert_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
@@ -96,6 +98,20 @@ pub(crate) fn separate_viewport() -> egui::ViewportId {
 pub fn separate_closed(app: &mut SoundApp) {
     app.ui.mix_separate = false;
     app.ui.window = crate::MainWindow::Mix;
+}
+
+/// A `Move to` or `Copy to` list of destinations, scrolled when it is taller than the window
+/// (a menu doesn't scroll by itself, so the last ones would be out of reach).
+pub(super) fn scrolled_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let max_h = (ui.ctx().content_rect().height() - 80.0).max(160.0);
+    egui::ScrollArea::vertical().id_salt("destinations").max_height(max_h).show(ui, add);
+}
+
+/// Scrolls an entry of a [`scrolled_menu`] into view when the keyboard moves to it.
+pub(super) fn keep_in_view(entry: &egui::Response) {
+    if entry.gained_focus() {
+        entry.scroll_to_me(None);
+    }
 }
 
 /// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),

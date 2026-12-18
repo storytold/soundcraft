@@ -29,6 +29,7 @@ mod hide_floating;
 mod idle;
 mod import_browse;
 mod insert_bypass_gestures;
+mod insert_drag;
 mod insert_on_many_tracks;
 mod key_families;
 mod long_menu_scroll;

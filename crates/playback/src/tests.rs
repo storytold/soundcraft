@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "../../clap-host/tests/common/mod.rs"]
+mod clap_fixture;
+
 /// A stream that builds; `starts` says whether the device lets it play (it can refuse after a
 /// reconnect).
 struct Fake {
@@ -633,13 +636,81 @@ fn side_creates_each_missing_instance_once() {
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
     s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:does.not.exist"));
     s.track_mut(t).unwrap().mixer.inserts[1] = Some(Insert::new("gain"));
-    assert!(side.prepare(&s).is_empty(), "the plugin is not installed; built-ins stay with the engine");
+    assert!(side.prepare(&s, &StateGenerations::new()).is_empty(), "the plugin is not installed; built-ins stay with the engine");
     assert_eq!(side.shadow.get(&(t, 0)), Some(&("clap:does.not.exist".to_string(), 1, false)));
-    assert!(side.prepare(&s).is_empty());
+    assert!(side.prepare(&s, &StateGenerations::new()).is_empty());
     assert_eq!(side.shadow.len(), 1, "failures are remembered, not retried every update");
     s.track_mut(t).unwrap().mixer.inserts[0] = None;
-    side.prepare(&s);
+    side.prepare(&s, &StateGenerations::new());
     assert!(side.shadow.is_empty());
+}
+
+/// The test CLAP gain's state: its gain, then its mode, as little-endian f64s.
+fn gain_state(gain: f64) -> Vec<u8> {
+    [gain, 0.0].into_iter().flat_map(f64::to_le_bytes).collect()
+}
+
+/// What a live instance does to a steady 1.0 on both channels.
+fn gain_of(plugin: &mut dyn soundcraft_dsp::Plugin) -> f32 {
+    let mut io = vec![vec![1.0_f32; 64]; 2];
+    plugin.process(&mut io, 64);
+    io[0][32]
+}
+
+/// FredApps' case on #659: a slot's instance held state A, was edited to B (read back and stored),
+/// and then another insert's state A is copied onto the slot. The copy must win: the slot gets an
+/// instance playing A, and the next read stores A, not B, though A is a state it held before.
+#[test]
+fn a_state_given_on_purpose_replaces_the_live_instance_even_when_it_held_those_bytes_before() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    clap_fixture::fixture_dir();
+    let (a, b) = (gain_state(0.5), gain_state(1.5));
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    let store = |s: &mut soundcraft_model::Session, state: &[u8]| {
+        let mut ins = Insert::new("clap:org.soundcraft.test.gain");
+        ins.set_state_bytes(state);
+        s.track_mut(t).unwrap().mixer.inserts[0] = Some(ins);
+    };
+    let mut gens = StateGenerations::from([((t, 0), 1)]);
+    store(&mut s, &a);
+    let mut live = side.prepare(&s, &gens).pop().expect("the test plugin loads").plugin;
+    let at_a = gain_of(live.as_mut());
+
+    // Edited in its editor to B; B is read back and stored on the insert under the same generation.
+    assert!(live.set_param("7", 1.5));
+    let at_b = gain_of(live.as_mut());
+    assert!(at_b > at_a);
+    assert_eq!(side.capture_states(), vec![(t, 0, b.clone())]);
+    store(&mut s, &b);
+    assert!(side.prepare(&s, &gens).is_empty(), "its own state read back keeps the live instance");
+
+    // Another insert's A copied onto the slot: a new generation, with bytes this instance once had.
+    store(&mut s, &a);
+    gens.insert((t, 0), 2);
+    let mut copy = side.prepare(&s, &gens).pop().expect("the copy gets its own instance").plugin;
+    assert!((gain_of(copy.as_mut()) - at_a).abs() < 1e-6, "the slot plays the copied settings");
+    assert_eq!(side.capture_states(), vec![(t, 0, a)], "the next read stores the copy's state, not B");
+}
+
+/// A slot given a new state whose new instance can't be made: the audio thread, which still runs
+/// an instance of the same plugin there, is told to stop playing it.
+#[test]
+fn a_new_instance_that_cannot_be_made_unloads_the_old_one() {
+    use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    let id = "clap:org.soundcraft.test.not-installed";
+    let mut side = Side::new(48_000.0, channel().1);
+    let mut s = soundcraft_model::Session::default();
+    let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new(id));
+    // An instance of this plugin is live there (as one would be before it went missing).
+    side.shadow.insert((t, 0), (id.to_string(), 2, true));
+    side.prepare(&s, &StateGenerations::from([((t, 0), 1)]));
+    assert_eq!(side.take_failed(), vec![(t, 0)]);
+    // Never made, nothing to unload.
+    side.prepare(&s, &StateGenerations::from([((t, 0), 2)]));
+    assert!(side.take_failed().is_empty());
 }
 
 #[test]

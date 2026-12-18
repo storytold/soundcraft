@@ -46,6 +46,11 @@ mod view_more;
 mod vst3;
 mod zoom_toggle;
 
+/// See [`Engine::plugin_slots_moved`].
+pub(crate) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
+    mix::plugin_slots_moved(e, id, p)
+}
+
 pub use mix::{send_level_target, send_slot_target};
 
 #[cfg(test)]
@@ -255,6 +260,17 @@ pub fn i64_or(p: &Value, key: &str, d: i64) -> i64 {
 
 pub fn bool_or(p: &Value, key: &str, d: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(d)
+}
+
+/// A yes-or-no parameter read strictly: absent or `false` is false, `true` is true, and anything
+/// else (a string such as `"true"`, a number, null) is refused, so a command can check it before
+/// changing anything rather than reading a malformed value as false.
+pub fn flag_param(p: &Value, cmd: &str, key: &str) -> Result<bool> {
+    match p.get(key) {
+        None | Some(Value::Bool(false)) => Ok(false),
+        Some(Value::Bool(true)) => Ok(true),
+        Some(_) => Err(bad(cmd, format!("`{key}` must be true or false"))),
+    }
 }
 
 pub fn str_param<'a>(p: &'a Value, key: &str) -> Option<&'a str> {
