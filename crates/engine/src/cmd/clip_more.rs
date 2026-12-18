@@ -272,7 +272,9 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
 
         let now = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(c.start, s.sample_rate));
         let src_bpm = given.unwrap_or_else(|| s.edit.value(&bpm_key, now));
-        let len0 = super::clip::source_frames(s, &c)? as f64;
+        super::clip::normalize_legacy(s, cid, c.length)?;
+        let frames = super::clip::source_frames(s, &c)?;
+        let len0 = if s.edit.values.contains_key(&len_key) { frames as f64 } else { (c.length as f64 / c.stretch).max(1.) };
         s.edit.values.insert(bpm_key, src_bpm);
         s.edit.values.insert(len_key, len0);
         let ratio = (src_bpm / now).clamp(0.05, 20.0);
