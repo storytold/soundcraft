@@ -151,8 +151,8 @@ fn enclosing_folders(s: &Session, id: TrackId) -> Vec<TrackId> {
     chain
 }
 
-/// Draw the horizontal Mix window strips for visible non-video tracks, with a frame round each open folder's
-/// members, scroll one requested strip into view and open New Tracks when the space past the last strip is
+/// Draw the horizontal Mix window strips for visible non-video tracks, with a frame round each folder's own strip
+/// and its members (a closed or empty folder's frame holds only its strip), scroll one requested strip into view and open New Tracks when the space past the last strip is
 /// double-clicked.
 pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
     let s = app.engine.session();
@@ -336,7 +336,8 @@ fn band_line(level: usize) -> f32 {
     FRAME_INSET + gutter + row * level.min(BAND_ROWS - 1) as f32 + past_rows
 }
 
-/// A folder's frame in its colour, round its members' strips and inside their margin. It is decoration; its node names the folder and the members it holds, and each
+/// A folder's frame in its colour, round its own strip and its members' strips, inside their margin; a closed or
+/// empty folder's frame holds only its strip. It is decoration; its node names the folder and the members it holds, and each
 /// member strip's name says its folder, so colour isn't the only sign of who belongs.
 fn folder_frame(ui: &mut Ui, tracks: &std::collections::HashMap<TrackId, &Track>, frame: &FolderFrame) {
     let Some(folder) = tracks.get(&frame.folder) else { return };
