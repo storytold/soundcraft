@@ -190,9 +190,9 @@ fn with_channel_names(label: String, names: &[String], first: usize, width: usiz
 }
 
 /// The route a selector shows, followed by the device's names for its channels: "In 15 (ADAT 1)",
-/// "Cue (Phones 9-10)". The closed selector keeps the path name, as Pro Tools' path selectors do;
-/// this is its tooltip, where Pro Tools gives a path's details. `None` for a bus, a MIDI input, or
-/// when the device names none of the channels. `names` are the device's names in that direction.
+/// "Cue (Phones 9-10)". The closed selector keeps showing the path name alone, so it reads the same
+/// on any interface; the device's names appear in this tooltip instead. `None` for a bus, a MIDI
+/// input, or when the device names none of the channels. `names` are the device's names in that direction.
 pub(crate) fn route_details(app: &SoundApp, track: &Track, input: bool, names: &[String]) -> Option<String> {
     let session = app.engine.session();
     let (label, first, width) = if input {
