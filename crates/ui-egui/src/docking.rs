@@ -707,10 +707,10 @@ impl DockPanels<Panel> for Panels<'_> {
             Panel::Clips => crate::panels::clip_list(app, ui),
             Panel::Midi => {
                 let body = ui.max_rect();
-                if ui.input(|input| input.pointer.any_pressed()) {
-                    app.midi.keyboard_focus = ui.input(|input| input.pointer.press_origin()).is_some_and(|at| body.contains(at));
-                }
-                ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+                let layer = ui.layer_id();
+                let ctx = ui.ctx().clone();
+                ctx.data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), body));
+                ctx.data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-layer"), layer));
                 minimum_body(ui, vec2(420.0, 260.0), |ui| crate::midi_editor::show(app, ui));
             }
             Panel::Memory => crate::panels::memory_locations(app, ui),
@@ -767,6 +767,7 @@ pub fn show(app: &mut crate::SoundApp, ui: &mut egui::Ui, window: crate::MainWin
     // frame that draws the panel records one: open behind another tab, the old rect is gone.
     if edit {
         ui.ctx().data_mut(|data| data.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
+        ui.ctx().data_mut(|data| data.remove::<egui::Rect>(egui::Id::unique("soundcraft-midi-keyboard-area")));
     }
     refresh_specs(app);
     let shown = app.docks.shown(edit, &workspace);

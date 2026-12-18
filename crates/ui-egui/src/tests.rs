@@ -31,6 +31,7 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
             events: vec![
                 egui::Event::PointerMoved(at),
                 egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key: egui::Key::T, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE },
             ],
             ..Default::default()
         },
@@ -39,24 +40,14 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
         &mut app,
         egui::RawInput {
             screen_rect: Some(rect),
-            events: vec![egui::Event::PointerButton {
-                pos: at,
-                button: egui::PointerButton::Primary,
-                pressed: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
+            events: vec![
+                egui::Event::PointerButton { pos: at, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                egui::Event::Key { key: egui::Key::T, physical_key: None, pressed: false, repeat: false, modifiers: egui::Modifiers::NONE },
+            ],
             ..Default::default()
         },
     );
     let edit_zoom = app.engine.session().edit.zoom.samples_per_px;
-    frame(
-        &mut app,
-        egui::RawInput {
-            screen_rect: Some(rect),
-            events: vec![egui::Event::Key { key: egui::Key::T, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE }],
-            ..Default::default()
-        },
-    );
     assert_eq!(app.midi.horizontal_zoom, 2.0, "T zooms the focused piano roll on its first use");
     assert_eq!(app.engine.session().edit.zoom.samples_per_px, edit_zoom, "MIDI zoom leaves the Edit timeline alone");
 
@@ -65,6 +56,22 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
     frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::R, true)], ..Default::default() });
     assert_eq!(app.midi.horizontal_zoom, 1.0, "R returns to the whole-clip view");
     frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::R, false)], ..Default::default() });
+
+    let toolbar = egui::pos2(body.min.x + 2.0, body.min.y + 2.0);
+    frame(
+        &mut app,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(toolbar),
+                egui::Event::PointerButton { pos: toolbar, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+                key_event(egui::Key::T, true),
+            ],
+            ..Default::default()
+        },
+    );
+    assert_eq!(app.midi.horizontal_zoom, 1.0, "toolbar presses do not take piano-roll shortcut focus");
+    frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::T, false)], ..Default::default() });
 
     let before_text_key = app.midi.horizontal_zoom;
     let mut text = String::new();

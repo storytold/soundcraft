@@ -33,6 +33,7 @@ pub struct MidiEditorState {
     pub horizontal_zoom: f32,
     pub horizontal_scroll: f32,
     pub keyboard_focus: bool,
+    pub pending_zoom: Vec<(ClipId, bool)>,
 }
 
 impl MidiEditorState {
@@ -47,8 +48,11 @@ impl MidiEditorState {
     }
 
     pub(crate) fn zoom_horizontal_for_clip(&mut self, clip: ClipId, len_ticks: i64, zoom_in: bool) {
-        self.switch_clip(clip);
-        self.zoom_horizontal(len_ticks, zoom_in);
+        if self.clip == Some(clip) {
+            self.zoom_horizontal(len_ticks, zoom_in);
+        } else {
+            self.pending_zoom.push((clip, zoom_in));
+        }
     }
 
     /// Start editing `id`. Note indices only mean something inside one clip, so the selection and
@@ -96,6 +100,10 @@ pub struct NoteDrag {
     /// The end being trimmed, or `None` when the drag moves the notes.
     pub trim: Option<NoteEnd>,
     pub start: egui::Pos2,
+    /// Note edge or start under the pointer when the gesture began.
+    pub anchor_tick: i64,
+    /// Pointer offset from the anchor in timeline ticks, preserved as the view scrolls or zooms.
+    pub pointer_tick_offset: f32,
     pub dx_ticks: i64,
     pub dy_semi: i64,
 }
@@ -249,6 +257,10 @@ impl Roll<'_> {
         self.roll.min.x + (tick as f32 - self.start_tick) * self.px_per_tick
     }
 
+    fn tick_at(&self, x: f32) -> f32 {
+        self.start_tick + (x - self.roll.min.x) / self.px_per_tick
+    }
+
     fn y_of(&self, pitch: i32) -> f32 {
         self.roll.min.y + (127 - pitch) as f32 * ROW_H - self.scroll
     }
@@ -277,11 +289,6 @@ impl Roll<'_> {
             };
             r.contains(pos).then_some((i, end))
         })
-    }
-
-    /// `tk` ticks, rounded to the grid.
-    fn snap(&self, tk: f32) -> i64 {
-        ((tk / self.grid_ticks as f32).round() as i64) * self.grid_ticks
     }
 }
 
@@ -368,6 +375,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let roll = Rect::from_min_max(pos2(full.min.x + KEY_W, body_top), pos2(full.max.x - 4.0, full.max.y - VEL_H - 4.0));
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
+    ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-keyboard-area"), roll.union(keys).union(vel)));
     // Vertical range: centre on the notes the first time.
     let rows = (roll.height() / ROW_H).floor() as i32;
     if app.midi.clip != Some(cid) {
@@ -375,6 +383,11 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
         app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
         app.midi.switch_clip(cid);
+        for (target, zoom_in) in std::mem::take(&mut app.midi.pending_zoom) {
+            if target == cid {
+                app.midi.zoom_horizontal(len_ticks, zoom_in);
+            }
+        }
     }
     app.midi.horizontal_zoom = app.midi.horizontal_zoom.clamp(1.0, 16.0);
     let visible_ticks = (len_ticks as f32 / app.midi.horizontal_zoom).max(1.0);
@@ -795,6 +808,20 @@ fn midi_scroll_deltas(delta: egui::Vec2, shift: bool) -> (f32, f32) {
     if shift { (if delta.x != 0.0 { delta.x } else { delta.y }, 0.0) } else { (delta.x, delta.y) }
 }
 
+fn snap_tick(tick: f32, grid_ticks: i64) -> i64 {
+    let grid = grid_ticks.max(1);
+    (tick.floor() as i64 / grid) * grid
+}
+
+fn snap_delta(tick: f32, grid_ticks: i64) -> i64 {
+    let grid = grid_ticks.max(1);
+    ((tick / grid as f32).round() as i64) * grid
+}
+
+fn drag_delta(current_pointer_tick: f32, pointer_tick_offset: f32, anchor_tick: i64, grid_ticks: i64) -> i64 {
+    snap_delta(current_pointer_tick - pointer_tick_offset - anchor_tick as f32, grid_ticks)
+}
+
 /// Ticks between grid lines: the grid when its lines are more than [`MIN_GRID_PX`] apart, else
 /// as few common multiples of the grid and a bar as keep that spacing (so every line is a snap
 /// position and falls on a bar). The lines drawn are then bounded by the roll's width, however long
@@ -847,7 +874,7 @@ fn draw_notes(app: &SoundApp, painter: &egui::Painter, g: &Roll<'_>, base: Color
 
 /// Pointer interaction on the roll: note and band selection, drags and clicks.
 fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool: MidiEditorTool, edit_pencil: bool) {
-    let Roll { sequence, roll, px_per_tick, grid_ticks, .. } = *g;
+    let Roll { sequence, roll, grid_ticks, .. } = *g;
     // Interaction.
     let resp = ui.interact(roll, ui.scope_id().with(("roll", cid.0)), Sense::click_and_drag());
     if tool == MidiEditorTool::Erase {
@@ -866,10 +893,24 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
         && let Some(p) = ui.input(|i| i.pointer.press_origin()).or_else(|| resp.interact_pointer_pos())
     {
         if let Some((i, trim)) = g.hit(p) {
+            let note = &sequence.notes[i];
+            let anchor_tick = match trim {
+                Some(NoteEnd::Start) => note.start,
+                Some(NoteEnd::End) => note.start.saturating_add(note.length),
+                None => note.start,
+            };
             if !app.midi.selected.contains(&i) {
                 app.midi.selected = vec![i];
             }
-            app.midi.drag = Some(NoteDrag { index: i, trim, start: p, dx_ticks: 0, dy_semi: 0 });
+            app.midi.drag = Some(NoteDrag {
+                index: i,
+                trim,
+                start: p,
+                anchor_tick,
+                pointer_tick_offset: g.tick_at(p.x) - anchor_tick as f32,
+                dx_ticks: 0,
+                dy_semi: 0,
+            });
         } else {
             app.midi.band = Some(p);
         }
@@ -904,7 +945,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
     if resp.dragged()
         && let (Some(d), Some(p)) = (&mut app.midi.drag, resp.interact_pointer_pos())
     {
-        d.dx_ticks = g.snap((p.x - d.start.x) / px_per_tick);
+        d.dx_ticks = drag_delta(g.tick_at(p.x), d.pointer_tick_offset, d.anchor_tick, grid_ticks);
         d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
     }
     if resp.drag_stopped()
@@ -951,7 +992,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
             }
             None if pencil => {
                 let pitch = g.pitch_at(p.y).clamp(0, 127);
-                let start = ((g.start_tick as i64 + ((p.x - roll.min.x) / px_per_tick) as i64) / grid_ticks) * grid_ticks;
+                let start = snap_tick(g.tick_at(p.x), grid_ticks);
                 let _ = app.run(
                     "midi.note_add",
                     json!({"clip": cid.0, "pitch": pitch, "start_ticks": start.max(0), "length_ticks": grid_ticks, "velocity": 100}),
@@ -1180,6 +1221,36 @@ mod tests {
         assert_eq!(midi_scroll_deltas(vec2(0.0, 12.0), true), (12.0, 0.0));
         assert_eq!(midi_scroll_deltas(vec2(12.0, 4.0), true), (12.0, 0.0));
         assert_eq!(midi_scroll_deltas(vec2(0.0, 12.0), false), (0.0, 12.0));
+    }
+
+    #[test]
+    fn midi_note_start_snapping_keeps_fractional_view_origin_until_after_mapping() {
+        assert_eq!(snap_tick(129.8 + 0.4, 10), 130, "fractional viewport origin and pointer offset combine before snapping");
+    }
+
+    #[test]
+    fn a_note_drag_keeps_its_timeline_anchor_when_view_transform_changes() {
+        let offset = 37.5;
+        let anchor = 1_200;
+        assert_eq!(drag_delta(1_237.5, offset, anchor, 120), 0);
+        assert_eq!(drag_delta(1_357.5, offset, anchor, 120), 120, "current pointer tick tracks a scroll or zoom without dropping the grab offset");
+        assert_eq!(snap_delta(70.0, 120), 120, "positive drag deltas retain nearest-grid snapping");
+        assert_eq!(snap_delta(-70.0, 120), -120, "negative drag deltas retain symmetric nearest-grid snapping");
+    }
+
+    #[test]
+    fn a_zoom_requested_before_target_clip_draw_is_applied_after_clip_reset() {
+        let mut view = MidiEditorState { clip: Some(ClipId(1)), horizontal_zoom: 4.0, horizontal_scroll: 400.0, ..Default::default() };
+        view.zoom_horizontal_for_clip(ClipId(2), 4_800, true);
+        assert_eq!(view.clip, Some(ClipId(1)), "the viewport reset waits for drawing the new target");
+        assert_eq!(view.pending_zoom, [(ClipId(2), true)]);
+        view.switch_clip(ClipId(2));
+        for (target, zoom_in) in std::mem::take(&mut view.pending_zoom) {
+            if target == ClipId(2) {
+                view.zoom_horizontal(4_800, zoom_in);
+            }
+        }
+        assert_eq!(view.horizontal_zoom, 2.0, "the requested zoom survives the target reset");
     }
 
     #[test]

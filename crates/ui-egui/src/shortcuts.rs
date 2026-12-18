@@ -186,11 +186,71 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
     !dialog_open(app) && soundcraft_engine::cmd::tab_stop_ahead(app.engine.session())
 }
 
+#[derive(Clone, Copy)]
+enum ShortcutInputEvent {
+    PointerPress(egui::Pos2),
+    Key { index: usize, key: Key, physical: Option<Key>, modifiers: Modifiers, repeat: bool },
+}
+
+fn shortcut_input_events(ctx: &egui::Context) -> Vec<ShortcutInputEvent> {
+    ctx.input(|input| {
+        input
+            .events
+            .iter()
+            .enumerate()
+            .filter_map(|(index, event)| match event {
+                egui::Event::PointerButton { pos, pressed: true, .. } => Some(ShortcutInputEvent::PointerPress(*pos)),
+                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
+                    Some(ShortcutInputEvent::Key { index, key: *key, physical: *physical_key, modifiers: *modifiers, repeat: *repeat })
+                }
+                _ => None,
+            })
+            .collect()
+    })
+}
+
+fn ordered_shortcut_events(
+    app: &mut SoundApp,
+    ctx: &egui::Context,
+    active: bool,
+    body: Option<egui::Rect>,
+    keyboard_area: Option<egui::Rect>,
+    layer: Option<egui::LayerId>,
+    scripted: &[usize],
+    input_events: Vec<ShortcutInputEvent>,
+) -> Vec<(Key, Option<Key>, Modifiers, bool, bool)> {
+    let mut midi_focus = app.midi.keyboard_focus && active;
+    app.midi.keyboard_focus = midi_focus;
+    let mut events = Vec::new();
+    for event in input_events {
+        match event {
+            ShortcutInputEvent::PointerPress(pos) => {
+                midi_focus = active
+                    && body.zip(keyboard_area).zip(layer).is_some_and(|((body, keyboard_area), layer)| {
+                        body.contains(pos) && keyboard_area.contains(pos) && ctx.layer_id_at(pos) == Some(layer)
+                    });
+                app.midi.keyboard_focus = midi_focus;
+            }
+            ShortcutInputEvent::Key { index, key, physical, modifiers, repeat } => {
+                events.push((key, physical, modifiers, repeat && !scripted.contains(&index), midi_focus));
+            }
+        }
+    }
+    events
+}
+
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
 /// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
+    let midi_body = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body")));
+    let midi_keyboard_area = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-keyboard-area")));
+    let midi_layer = ctx.data(|data| data.get_temp::<egui::LayerId>(egui::Id::unique("soundcraft-midi-layer")));
+    let midi_panel_active = app.ui.window == crate::MainWindow::Edit && midi_editor_drawn(app);
+    let scripted = app.scripted_key_press_indices();
+    let events =
+        ordered_shortcut_events(app, ctx, midi_panel_active, midi_body, midi_keyboard_area, midi_layer, &scripted, shortcut_input_events(ctx));
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
     // A floating window leaves the shortcuts working while one of its controls has the focus, even
     // a value box being typed in (below). Any other focused widget blocks them, with or without a
@@ -214,19 +274,6 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     // addition to the scripted one, while a host auto-repeat runs only a zoom command: egui rewrites
     // an event's `repeat` flag from the physical key state, which says nothing about whether that
     // particular event was injected.
-    let scripted = app.scripted_key_press_indices();
-    let events: Vec<(Key, Option<Key>, Modifiers, bool)> = ctx.input(|i| {
-        i.events
-            .iter()
-            .enumerate()
-            .filter_map(|(index, e)| match e {
-                egui::Event::Key { key, physical_key, pressed: true, repeat, modifiers } => {
-                    Some((*key, *physical_key, *modifiers, *repeat && !scripted.contains(&index)))
-                }
-                _ => None,
-            })
-            .collect()
-    });
     // Cmd and Ctrl are separate keys only on macOS (asked at runtime so the web build in a Mac browser agrees).
     let mac = ctx.os() == egui::os::OperatingSystem::Mac;
     let windows = ctx.os() == egui::os::OperatingSystem::Windows;
@@ -240,7 +287,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let focused = floating && crate::framework::widget_has_keyboard(ctx);
     let typing = in_window && ctx.text_edit_focused();
-    for (key, physical, mods, repeat) in events {
+    for (key, physical, mods, repeat, midi_focus) in events {
         // A shortcut that opened a dialog holding back the shortcuts (Ctrl+S asking where to save
         // a new session) ends the pass: the keys after it belong to that dialog, not to the session
         // behind it, and the focus state read above no longer applies.
@@ -257,7 +304,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if floating && (matches!(key, Key::Enter | Key::Escape) || focus_tab || (focused && kept_by_focus(key, mods, typing))) {
             continue;
         }
-        let midi_zoom = midi_editor_zoom_key(app, key, mods);
+        let midi_zoom = midi_editor_zoom_key(app, key, mods, midi_focus);
         let ran = if let Some(zoom_in) = midi_zoom {
             let Some(cid) = crate::midi_editor::target_clip(app) else { continue };
             let Some((_, clip)) = app.engine.session().find_clip(cid) else { continue };
@@ -294,11 +341,11 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// R/T zoom the MIDI piano roll while its front dock owns keyboard focus. Otherwise the existing
 /// Edit-window shortcut remains unchanged. Widget focus is checked by `handle` before this route.
-fn midi_editor_zoom_key(app: &SoundApp, key: Key, mods: Modifiers) -> Option<bool> {
+fn midi_editor_zoom_key(app: &SoundApp, key: Key, mods: Modifiers, focused: bool) -> Option<bool> {
     if app.ui.window != crate::MainWindow::Edit || !midi_editor_drawn(app) {
         return None;
     }
-    midi_zoom_direction(key, mods, app.midi.keyboard_focus, crate::midi_editor::target_clip(app).is_some())
+    midi_zoom_direction(key, mods, focused, crate::midi_editor::target_clip(app).is_some())
 }
 
 fn midi_zoom_direction(key: Key, mods: Modifiers, focused: bool, has_clip: bool) -> Option<bool> {
