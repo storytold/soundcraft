@@ -226,7 +226,9 @@ fn fret_write(e: &mut Engine, p: &Value) -> Result<Value> {
     let len_ticks = s.tempo.samples_to_ticks(clip_end, sr) - base;
     let at_insertion = p.get("start_ticks").is_none();
     let start = if at_insertion {
-        if e.transport.recording {
+        // Also a Record still waiting in this pass: it starts the take before the Locate this
+        // write would queue.
+        if e.transport.recording || e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Record)) {
             return Err(bad(CMD, "can't write at the insertion point while recording: stop recording first, or pass start_ticks"));
         }
         // Check the sample position first: rounding to ticks can pull a point just outside an
@@ -485,6 +487,17 @@ mod tests {
         assert_eq!(e.execute("midi.notes", &json!({"clip": clip})).unwrap()["notes"].as_array().map(Vec::len), Some(1));
         assert_eq!((e.session().edit.selection, e.session().edit.playhead), (at, playhead));
         assert!(!e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Locate(_))), "nothing seeks the take");
+    }
+
+    #[test]
+    fn a_fret_write_after_a_record_in_the_same_pass_is_refused_too() {
+        let mut e = Engine::default();
+        let clip = guitar_clip(&mut e);
+        e.transport_requests.clear();
+        e.execute("transport.record", &json!({})).unwrap();
+        let refused = e.execute("midi.fret_write", &json!({"clip": clip, "string": 1, "fret": 0}));
+        assert!(refused.as_ref().is_err_and(|m| m.to_string().contains("recording")), "a Record waiting in this pass counts: {refused:?}");
+        assert!(!e.transport_requests.iter().any(|r| matches!(r, crate::TransportRequest::Locate(_))), "nothing will seek the take");
     }
 
     #[test]
