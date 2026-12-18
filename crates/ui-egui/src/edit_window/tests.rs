@@ -402,7 +402,7 @@ fn painted_rows(h: &Harness<SoundApp>, y_of: impl Fn(&Shape) -> Option<f32>) -> 
 
 fn highlighted_rows(h: &Harness<SoundApp>) -> Vec<usize> {
     painted_rows(h, |shape| match shape {
-        Shape::Rect(r) if r.fill == Tokens::current().selection => Some(r.rect.center().y),
+        Shape::Rect(r) if r.fill == Tokens::current().selection_veil => Some(r.rect.center().y),
         _ => None,
     })
 }
@@ -2280,6 +2280,40 @@ fn name_pill_is_as_wide_as_its_text_and_cut_cleanly_on_short_clips() {
     assert_eq!(name_pill_width(100.0, -40.0), Some(2.0 * PILL_PAD));
 }
 
+/// The gain pill, the time label and the FX pill share a clip's bottom row: on a clip with room
+/// for the gain and FX pills but not the whole time label too, the label is cut short before the
+/// FX pill instead of running under it.
+#[test]
+fn the_time_label_is_cut_before_the_fx_pill_beside_the_gain_pill() {
+    use super::clips::bottom_row;
+    let lane = Rect::from_min_max(pos2(0.0, 0.0), pos2(1000.0, 80.0));
+    let clip = |w: f32| Rect::from_min_max(pos2(100.0, 1.0), pos2(100.0 + w, 79.0));
+    let gain = Rect::from_min_max(pos2(102.0, 66.0), pos2(152.0, 78.0));
+    let fx = vec2(18.0, 13.0);
+    // About as wide as a timecode label in 9 pt.
+    let time_w = 60.0;
+
+    let row = bottom_row(clip(110.0), lane, Some(gain), Some(fx));
+    let f = row.fx.expect("room for the gain and FX pills");
+    let (x, right) = row.time.expect("room for some of the time label");
+    assert!(x + time_w > f.min.x, "set-up: the whole label would reach the FX pill");
+    assert!(gain.max.x <= f.min.x, "the FX pill keeps off the gain pill");
+    assert!(gain.max.x < x, "the label starts past the gain pill");
+    assert!(right <= f.min.x, "the label is cut before the FX pill ({right} vs {})", f.min.x);
+
+    // With no room left between the two pills, the label is left out.
+    let row = bottom_row(clip(80.0), lane, Some(gain), Some(fx));
+    let f = row.fx.expect("the FX pill still fits");
+    assert!(row.time.is_none_or(|(x, right)| x < right && right <= f.min.x));
+    // Too narrow for the FX pill beside the gain pill: the FX pill goes and the label runs to the clip's end.
+    let row = bottom_row(clip(60.0), lane, Some(gain), Some(fx));
+    assert!(row.fx.is_none());
+    assert!(row.time.is_some_and(|(_, right)| right >= clip(60.0).max.x - 1.0));
+    // No FX on the clip: the label is not cut for one.
+    let wide = bottom_row(clip(110.0), lane, Some(gain), None);
+    assert!(wide.time.is_some_and(|(_, right)| right >= clip(110.0).max.x - 1.0));
+}
+
 #[test]
 fn marks_list_the_rating_and_the_lock() {
     let mut clip = test_clip(1, 0, 100);
@@ -2309,7 +2343,8 @@ fn the_clip_name_is_a_pill_over_the_waveform_not_a_bar() {
         let pills: Vec<Rect> = shapes
             .iter()
             .filter_map(|shape| match &shape.shape {
-                Shape::Rect(r) if r.fill == PILL_BG && clip_rect.contains_rect(r.rect) => Some(r.rect),
+                // The pills along the clip's top: the gain value and FX mark sit on pills at its bottom.
+                Shape::Rect(r) if r.fill == PILL_BG && clip_rect.contains_rect(r.rect) && r.rect.min.y < clip_rect.center().y => Some(r.rect),
                 _ => None,
             })
             .collect();
@@ -2864,6 +2899,431 @@ fn contrast(a: Color32, b: Color32) -> f32 {
     (hi + 0.05) / (lo + 0.05)
 }
 
+/// A selected clip shows its own colour with a dark waveform that reads on it, even for a track
+/// colour too dark for that waveform as it is.
+#[test]
+fn a_selected_clips_waveform_reads_on_its_body_for_every_colour() {
+    let dark = [[0, 0, 0], [20, 20, 60], [60, 10, 10], [40, 40, 44]];
+    for c in soundcraft_model::TRACK_COLORS.iter().chain(&dark) {
+        let (body, _, wave) = clip_colors(*c, true);
+        let ratio = contrast(body, wave);
+        assert!(ratio >= 4.5, "{c:?}: selected waveform {wave:?} on {body:?} is only {ratio:.2}:1");
+    }
+}
+
+/// The selection's edge reads against the lane and against every selected clip body: one of its
+/// two lines does wherever the other cannot.
+#[test]
+fn the_selection_edge_reads_on_the_lane_and_on_every_clip_colour() {
+    for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+        for lane in [t.playlist_bg, t.playlist_alt] {
+            let ratio = contrast(t.selection_edge, lane);
+            assert!(ratio >= 3.0, "{name}: edge on lane {lane:?} is only {ratio:.2}:1");
+        }
+        for c in soundcraft_model::TRACK_COLORS {
+            let (body, _, _) = clip_colors(c, true);
+            let best = contrast(t.selection_edge, body).max(contrast(t.selection_edge_inner, body));
+            assert!(best >= 3.0, "{name}: neither edge line reads on {body:?} ({best:.2}:1)");
+        }
+    }
+}
+
+/// A selection that runs part-way into a clip: no veil or wash lies over the clip, each point of
+/// it is painted by one body fill (the covered part in other colours, inside the range only), and
+/// the edge marks the range. With transparency on, a translucent fill painted twice would read
+/// differently from a clip the selection covers whole.
+fn partly_selected_clip_case(transparent: bool) {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    if transparent {
+        engine.session_mut().edit.flags.insert("view.clip.transparency".into());
+    }
+    engine.execute("edit.tool", &json!({"tool": "smart"})).unwrap();
+    let mut h = harness_with(engine);
+    let (clip, lane) = clip_on_screen(&h, |a, b| b - a > 200.0);
+    let tid = h.state().engine.session().find_clip(clip.id).unwrap().0;
+    let (start, end) = (clip.start.saturating_sub(1_000), clip.start + clip.length / 2);
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [tid.0], "start": start, "end": end})).unwrap();
+    h.run_steps(2);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let r = Rect::from_x_y_ranges(x_of(s, tl, clip.start)..=x_of(s, tl, clip.end()), lane.y_range());
+    let (sx0, sx1) = (x_of(s, tl, start), x_of(s, tl, end));
+    let shapes = &h.output().shapes;
+    let near = |a: Rect, b: Rect| (a.min - b.min).length() < 1.5 && (a.max - b.max).length() < 1.5;
+    // The clip's body fills, with the area each one may paint.
+    let bodies: Vec<(usize, Color32, Rect)> = shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::Rect(b) if b.fill.a() > 0 && near(b.rect, r) => Some((i, b.fill, c.clip_rect)),
+            _ => None,
+        })
+        .collect();
+    let fills_at = |x: f32| -> Vec<Color32> {
+        let p = pos2(x, r.center().y);
+        bodies.iter().filter(|(_, _, clip)| clip.contains(p)).map(|(_, fill, _)| *fill).collect()
+    };
+    let (inside, outside) = (fills_at((r.min.x + sx1) / 2.0), fills_at((sx1 + r.max.x) / 2.0));
+    assert_eq!(inside.len(), 1, "the covered part is painted by one body fill: {inside:?}");
+    assert_eq!(outside.len(), 1, "the part past the range is painted by one body fill: {outside:?}");
+    assert_ne!(inside, outside, "the covered part is drawn in its selected colours");
+    let covered = bodies.iter().find(|(_, fill, _)| *fill == inside[0]).map(|b| b.2).unwrap_or(Rect::NOTHING);
+    assert!(covered.min.x >= sx0.max(r.min.x) - 1.0 && covered.max.x <= sx1 + 1.0, "the selected colours stay inside the range: {covered:?}");
+    // The veil keeps to the empty lane: under a translucent clip it would show through.
+    let veil = Tokens::current().selection_veil;
+    for c in shapes {
+        if let Shape::Rect(b) = &c.shape
+            && b.fill == veil
+        {
+            assert!(b.rect.intersect(r).width() <= 1.0, "the veil {:?} lies under the clip {r:?}", b.rect);
+        }
+    }
+    // Nothing translucent the height of the lane lies over the clip once its body is down.
+    let first = bodies.first().map_or(shapes.len(), |b| b.0);
+    for c in &shapes[first..] {
+        if let Shape::Rect(b) = &c.shape
+            && b.fill.a() > 0
+            && b.fill.a() < 255
+            && !near(b.rect, r)
+            && b.rect.height() >= r.height() - 1.0
+            && b.rect.intersect(r).width() > 1.0
+        {
+            panic!("a wash {:?} is painted over the clip {r:?}", b.fill);
+        }
+    }
+    // The range's edge: a vertical line where it starts and ends, in the edge colour.
+    assert!(edge_lines(&h).iter().any(|p| (p.x - sx0).abs() < 1.5 && lane.contains(*p)), "the selection's edge is drawn where it starts");
+    assert!(edge_lines(&h).iter().any(|p| (p.x - sx1).abs() < 1.5 && lane.contains(*p)), "the selection's edge is drawn where it ends");
+}
+
+/// The top end of every vertical line drawn in the selection's edge colour.
+fn edge_lines(h: &Harness<SoundApp>) -> Vec<Pos2> {
+    edge_lines_in(h, Tokens::current().selection_edge)
+}
+
+/// The top end of every vertical line drawn in `edge`.
+fn edge_lines_in(h: &Harness<SoundApp>, edge: Color32) -> Vec<Pos2> {
+    h.output()
+        .shapes
+        .iter()
+        .filter_map(|c| match &c.shape {
+            Shape::LineSegment { points, stroke } if stroke.color == edge && (points[0].x - points[1].x).abs() < 0.1 => Some(points[0]),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_time_selection_paints_covered_clip_parts_and_an_edge_instead_of_a_wash() {
+    partly_selected_clip_case(false);
+}
+
+#[test]
+fn with_transparency_a_partly_selected_clip_is_painted_once_per_point() {
+    partly_selected_clip_case(true);
+}
+
+/// A narrow selection still gets an edge on its track, in the middle of the view and where it
+/// straddles either edge of the view, with a line in each tone so it reads on a bright clip as
+/// well as on the lane: narrower than a point, and too narrow for an inner line on each side.
+#[test]
+fn a_narrow_selection_still_shows_its_edge_in_both_tones() {
+    let mut h = harness(1);
+    h.state_mut().engine.session_mut().edit.zoom.scroll = 480_000;
+    h.run_steps(2);
+    let tl = timeline(&h);
+    for width in [0.5, 2.0, 2.5, 3.0] {
+        for (place, x) in [("middle", tl.center().x), ("left edge", tl.min.x), ("right edge", tl.max.x)] {
+            let s = h.state().engine.session();
+            let spp = s.edit.zoom.samples_per_px;
+            assert!(spp > 4.0, "the test needs more than four samples per point");
+            let at = sample_at(s, tl, x);
+            let half = (spp * width / 2.0) as Samples;
+            let id = s.tracks[0].id.0;
+            h.state_mut().engine.execute("edit.select", &json!({"tracks": [id], "start": at - half, "end": at + half})).unwrap();
+            h.run_steps(2);
+            let lane = row(&h, 0);
+            let shown = |p: &Pos2| lane.contains(*p) && (tl.min.x..=tl.max.x).contains(&p.x);
+            let outer: Vec<Pos2> = edge_lines(&h).into_iter().filter(shown).collect();
+            assert!(!outer.is_empty(), "{place}, {width} pt: a narrow selection draws an edge on its track");
+            let inner = edge_lines_in(&h, Tokens::current().selection_edge_inner);
+            assert!(
+                inner.iter().any(|p| shown(p) && outer.iter().any(|o| (o.x - p.x).abs() <= 1.5)),
+                "{place}, {width} pt: the narrow edge has a line in the other tone beside it"
+            );
+        }
+    }
+}
+
+/// A wide selection scrolled almost out of view, with only a sliver of it showing, keeps its edge
+/// where its end really is: the outer tone outermost, on the side that shows, as when more of it
+/// shows.
+#[test]
+fn a_selection_scrolled_almost_out_keeps_its_edge_at_its_end() {
+    let mut h = harness(1);
+    h.state_mut().engine.session_mut().edit.zoom.scroll = 480_000;
+    h.run_steps(2);
+    let tl = timeline(&h);
+    let lane = row(&h, 0);
+    for shown in [1.5_f32, 2.5, 3.0] {
+        for left_open in [true, false] {
+            let s = h.state().engine.session();
+            let spp = s.edit.zoom.samples_per_px;
+            let far = (spp * 200.0) as Samples;
+            // The selection's one end in view, `shown` points inside the timeline's edge.
+            let (start, end) = if left_open {
+                let end = sample_at(s, tl, tl.min.x + shown);
+                ((end - far).max(0), end)
+            } else {
+                let start = sample_at(s, tl, tl.max.x - shown);
+                (start, start + far)
+            };
+            let id = s.tracks[0].id.0;
+            h.state_mut().engine.execute("edit.select", &json!({"tracks": [id], "start": start, "end": end})).unwrap();
+            h.run_steps(2);
+            let s = h.state().engine.session();
+            let at = if left_open { x_of(s, tl, end) } else { x_of(s, tl, start) };
+            let in_lane = |p: &Pos2| lane.contains(*p) && (tl.min.x..=tl.max.x).contains(&p.x);
+            let outer: Vec<f32> = edge_lines(&h).iter().filter(|p| in_lane(p)).map(|p| p.x).collect();
+            let inner: Vec<f32> = edge_lines_in(&h, Tokens::current().selection_edge_inner).iter().filter(|p| in_lane(p)).map(|p| p.x).collect();
+            let place = if left_open { "start scrolled out" } else { "end scrolled out" };
+            assert!(!inner.is_empty(), "{place}, {shown} pt: the inner line is drawn");
+            assert!(outer.iter().any(|x| (x - at).abs() <= 1.0), "{place}, {shown} pt: the edge stands at the selection's end {at}: {outer:?}");
+            let outermost = |o: &f32| inner.iter().all(|i| if left_open { o > i } else { o < i });
+            assert!(outer.iter().any(outermost), "{place}, {shown} pt: the outer tone is outside the inner line ({outer:?}, {inner:?})");
+        }
+    }
+}
+
+/// With Clip Transparency on, a selected clip's see-through body over its lane is what shows:
+/// the waveform keeps 4.5:1 on that, even for a black clip on the dark theme's dark lane.
+#[test]
+fn with_transparency_a_selected_clips_waveform_reads_on_what_shows() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.flags.insert("view.clip.transparency".into());
+    let mut h = harness_with(engine);
+    let (clip, lane) = clip_on_screen(&h, |a, b| b - a > 50.0);
+    let s = h.state_mut().engine.session_mut();
+    let tid = s.find_clip(clip.id).unwrap().0;
+    for c in s.track_mut(tid).and_then(Track::playlist_mut).unwrap().clips.iter_mut() {
+        if c.id == clip.id {
+            c.color = Some([0, 0, 0]);
+        }
+    }
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [tid.0], "start": clip.start, "end": clip.end()})).unwrap();
+    h.run_steps(2);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let r = Rect::from_x_y_ranges(x_of(s, tl, clip.start)..=x_of(s, tl, clip.end()), lane.y_range());
+    let track = s.track(tid).unwrap();
+    let (_, lane_bg) = crate::theme::track_backgrounds(track.color, true, h.state().ui.track_tint);
+    let wave = clip_colors([0, 0, 0], true).2;
+    let near = |a: Rect, b: Rect| (a.min - b.min).length() < 1.5 && (a.max - b.max).length() < 1.5;
+    let body = h.output().shapes.iter().find_map(|c| match &c.shape {
+        Shape::Rect(b) if b.fill.a() > 0 && near(b.rect, r) => Some(b.fill),
+        _ => None,
+    });
+    let body = body.expect("the selected clip's body is drawn");
+    assert!(body.a() < 255, "the body is see-through with Clip Transparency on: {body:?}");
+    let shows = crate::theme::composite(body, lane_bg);
+    let ratio = contrast(shows, wave);
+    assert!(ratio >= 4.5, "waveform {wave:?} on {shows:?} ({body:?} over {lane_bg:?}) is only {ratio:.2}:1");
+}
+
+/// A note too short to see is drawn 2 points wide; when that carries it across the selection's
+/// start, the selected part draws it too.
+#[test]
+fn a_short_note_reaching_into_the_selection_is_drawn_there() {
+    let mut h = harness(1);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let clip_start = sample_at(s, tl, tl.min.x + 50.0);
+    let base = s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+    // A one-tick note 100 points into the clip.
+    let at = sample_at(s, tl, tl.min.x + 150.0);
+    let tick = s.tempo.samples_to_ticks(at, s.sample_rate) - base;
+    let note_x = x_of(s, tl, s.tempo.tick_to_samples(base + tick, s.sample_rate));
+    let sel_start = sample_at(s, tl, note_x + 1.0);
+    let s = h.state_mut().engine.session_mut();
+    let mut seq = soundcraft_midi::Sequence::default();
+    seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: tick, length: 1 });
+    let clip = Clip::midi(s.new_clip_id(), "Notes", clip_start, 480_000, seq);
+    let track = s.tracks[0].id;
+    s.track_mut(track).and_then(Track::playlist_mut).unwrap().clips.push(clip);
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [track.0], "start": sel_start, "end": sel_start + 96_000})).unwrap();
+    h.run_steps(2);
+    let sel_x = x_of(h.state().engine.session(), tl, sel_start);
+    let in_selected_part = h.output().shapes.iter().any(|c| match &c.shape {
+        Shape::Rect(r) => {
+            (r.rect.min.x - note_x).abs() < 0.6 && r.rect.width() < 3.0 && c.clip_rect.min.x >= sel_x - 1.0 && r.rect.max.x > c.clip_rect.min.x
+        }
+        _ => false,
+    });
+    assert!(in_selected_part, "the note's 2-point mark reaches into the selected part and is drawn there");
+}
+
+/// A clip's name and marks are white text on a dark pill over the clip body. The selected bodies
+/// are lifted bright for their dark waveform, so the pill must keep its text readable on any body
+/// the clip palette gives, selected or not.
+#[test]
+fn clip_name_pills_read_on_every_clip_body() {
+    let steps = [0u8, 85, 170, 255];
+    for rgb in steps.into_iter().flat_map(|r| steps.into_iter().flat_map(move |g| steps.into_iter().map(move |b| [r, g, b]))) {
+        for selected in [false, true] {
+            let body = clip_colors(rgb, selected).0;
+            let pill = crate::theme::composite(PILL_BG, body);
+            // White for the name, the marks, the gain value and the offline notice; the FX mark's yellow.
+            for ink in [Color32::WHITE, super::clips::FX_MARK] {
+                let ratio = contrast(ink, pill);
+                assert!(ratio >= 4.5, "{ink:?} on the pill over {body:?} (selected: {selected}) is only {ratio:.2}:1");
+            }
+        }
+    }
+}
+
+/// The gain line and the fade curves are drawn straight on the clip body: over every selected
+/// body, solid or see-through over its lane, their dark core keeps 3:1, and where they cross the
+/// selected clip's near-black waveform, their light halo keeps 3:1 against it.
+#[test]
+fn the_gain_line_reads_on_every_selected_body() {
+    let steps = [0u8, 85, 170, 255];
+    for rgb in steps.into_iter().flat_map(|r| steps.into_iter().flat_map(move |g| steps.into_iter().map(move |b| [r, g, b]))) {
+        let solid = clip_colors(rgb, true).0;
+        let see_through = [0u8, 40, 128, 230].map(|v| {
+            let lane = Color32::from_rgb(v, v, v);
+            crate::theme::composite(crate::theme::selected_body_over(rgb, lane, super::clips::CLIP_TRANSPARENCY), lane)
+        });
+        for body in std::iter::once(solid).chain(see_through) {
+            let ink = crate::theme::composite(super::clips::MARK_CORE, body);
+            let ratio = contrast(ink, body);
+            assert!(ratio >= 3.0, "the gain line over {body:?} is only {ratio:.2}:1");
+        }
+        let wave = clip_colors(rgb, true).2;
+        let ratio = contrast(crate::theme::composite(super::clips::MARK_HALO, wave), wave);
+        assert!(ratio >= 3.0, "the gain line's halo over the waveform {wave:?} is only {ratio:.2}:1");
+    }
+}
+
+/// A selected clip's gain line is painted as a light halo stroke under a dark core stroke, so it
+/// reads on the bright body and across the dark waveform (see the contrast test above).
+#[test]
+fn a_selected_clips_gain_line_is_drawn_with_a_halo_under_its_core() {
+    let mut h = smart_demo();
+    let (clip, lane) = clip_on_screen(&h, |a, b| b - a > 100.0);
+    {
+        let s = h.state_mut().engine.session_mut();
+        s.edit.set_flag("view.clip.gain_line", true);
+        s.find_clip_mut(clip.id).unwrap().gain_env = vec![(clip.length / 2, -6.0)];
+    }
+    h.state_mut().engine.execute("edit.select", &json!({"clips": [clip.id.0]})).unwrap();
+    h.run_steps(2);
+    let strokes: Vec<(usize, f32, Color32)> = h
+        .output()
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::Path(p) if p.points.iter().any(|q| lane.contains(*q)) => match p.stroke.color {
+                egui::epaint::ColorMode::Solid(col) if col == super::clips::MARK_HALO || col == super::clips::MARK_CORE => {
+                    Some((i, p.stroke.width, col))
+                }
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    let halo = strokes.iter().find(|s| s.2 == super::clips::MARK_HALO).expect("a halo stroke");
+    let core = strokes.iter().find(|s| s.2 == super::clips::MARK_CORE).expect("a core stroke");
+    assert!(halo.1 > core.1, "the halo is wider than the core ({} vs {})", halo.1, core.1);
+    assert!(halo.0 < core.0, "the halo is painted under the core");
+}
+
+/// Where a crossfade's overlap lies on a selected clip, the neighbour's waveform is drawn over the
+/// selected body: on every selected body, solid or see-through over its lane, it keeps 3:1 and
+/// stays fainter than the clip's own waveform.
+#[test]
+fn a_crossfade_tail_reads_on_every_selected_body() {
+    let steps = [0u8, 85, 170, 255];
+    for rgb in steps.into_iter().flat_map(|r| steps.into_iter().flat_map(move |g| steps.into_iter().map(move |b| [r, g, b]))) {
+        let solid = clip_colors(rgb, true).0;
+        let see_through = [0u8, 40, 128, 230].map(|v| {
+            let lane = Color32::from_rgb(v, v, v);
+            crate::theme::composite(crate::theme::selected_body_over(rgb, lane, super::clips::CLIP_TRANSPARENCY), lane)
+        });
+        for body in std::iter::once(solid).chain(see_through) {
+            let tail = contrast(crate::theme::composite(crate::theme::crossfade_tail(rgb, true), body), body);
+            let own = contrast(clip_colors(rgb, true).2, body);
+            assert!(tail >= 3.0, "the crossfade tail over {body:?} is only {tail:.2}:1");
+            assert!(tail < own, "the crossfade tail over {body:?} ({tail:.2}:1) is no fainter than the clip's own waveform ({own:.2}:1)");
+        }
+    }
+}
+
+/// Where a tick is shorter than a sample and the view is zoomed in past one sample a point, a
+/// note's start can round onto a sample the tick cull reads back as the tick before. A note that
+/// starts inside the view, just short of its right edge, is still drawn.
+#[test]
+fn a_note_starting_just_inside_the_views_right_edge_is_drawn() {
+    let mut h = harness(1);
+    {
+        let s = h.state_mut().engine.session_mut();
+        s.sample_rate = soundcraft_time::SampleRate::new(8_000).unwrap();
+        s.tempo = soundcraft_time::TempoMap::new(900.0, 4, 4).unwrap();
+    }
+    let track = h.state().engine.session().tracks[0].id;
+    let mut missing = Vec::new();
+    // Zooms and scrolls that put the right edge at many places between two samples.
+    for (spp, scroll) in [0.25, 0.3, 0.37, 0.45].into_iter().flat_map(|spp| (0..8).map(move |scroll| (spp, scroll))) {
+        h.state_mut().engine.execute("view.zoom_set", &json!({"samples_per_px": spp})).unwrap();
+        h.state_mut().engine.session_mut().edit.zoom.scroll = scroll;
+        h.run_steps(2);
+        let tl = timeline(&h);
+        let s = h.state().engine.session();
+        let clip_start = sample_at(s, tl, tl.min.x + 20.0);
+        let base = s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+        let at = |t: i64| x_of(s, tl, s.tempo.tick_to_samples(base + t, s.sample_rate));
+        // Every one-tick note starting within 40 points of the view's right edge.
+        let first = s.tempo.samples_to_ticks(sample_at(s, tl, tl.max.x - 40.0), s.sample_rate) - base;
+        let ticks: Vec<_> = (first..first + 60).filter(|&t| at(t) < tl.max.x - 0.05).collect();
+        let xs: Vec<f32> = ticks.iter().map(|&t| at(t)).collect();
+        let s = h.state_mut().engine.session_mut();
+        let mut seq = soundcraft_midi::Sequence::default();
+        for &start in &ticks {
+            seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start, length: 1 });
+        }
+        let clip = Clip::midi(s.new_clip_id(), "Notes", clip_start, 4_000, seq);
+        s.track_mut(track).and_then(Track::playlist_mut).unwrap().clips = vec![clip];
+        h.run_steps(2);
+        // Two ticks can start on the same sample, so the notes are counted, not looked up by x.
+        let near_edge =
+            |r: &egui::epaint::RectShape| r.rect.height() <= 6.01 && r.rect.width() < 6.0 && xs.iter().any(|&x| (r.rect.min.x - x).abs() < 0.01);
+        let drawn = h.output().shapes.iter().filter(|c| matches!(&c.shape, Shape::Rect(r) if near_edge(r))).count();
+        if drawn < xs.len() {
+            missing.push((spp, scroll, xs.len() - drawn, tl.max.x));
+        }
+        assert!(!xs.is_empty(), "{spp}: some notes start near the right edge");
+    }
+    assert!(missing.is_empty(), "notes not drawn (zoom, scroll, how many, view's right edge): {missing:?}");
+}
+
+/// On a track in Playlists view, the selection shows on the alternate lanes too.
+#[test]
+fn the_selection_edge_shows_on_alternate_playlist_lanes() {
+    let mut h = harness(1);
+    let (s, tl) = (h.state().engine.session(), timeline(&h));
+    let (a, b) = (sample_at(s, tl, tl.min.x + 100.0), sample_at(s, tl, tl.min.x + 300.0));
+    let s = h.state_mut().engine.session_mut();
+    let mut alt = soundcraft_model::Playlist::new("alt");
+    alt.clips = vec![test_clip(s.new_clip_id().0, a + (b - a) / 2, b - a)];
+    let track = s.tracks.first_mut().unwrap();
+    (track.view, track.active_playlist) = ("playlists".into(), 0);
+    track.playlists.push(alt);
+    let id = track.id.0;
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [id], "start": a, "end": b})).unwrap();
+    h.run_steps(3);
+    let main = lane_rect(h.state().engine.session(), h.state().engine.session().track(TrackId(id)).unwrap(), row(&h, 0), tl);
+    let lines = edge_lines(&h);
+    assert!(lines.iter().any(|p| main.contains(*p)), "the edge shows on the main lane");
+    assert!(lines.iter().any(|p| p.y > main.max.y), "the edge shows on the alternate lane under it: {lines:?}");
+}
+
 /// The edit cursor stands still beside the moving playback line while playing: in both themes
 /// they must be two clearly different greys, and the line must still read on the lanes.
 #[test]
@@ -3098,13 +3558,15 @@ fn a_trim_drag_draws_no_gain_line_past_the_previewed_edge() {
     let preview = super::clips::trim_drag_preview(&s, &old_a, h.state().gesture.as_ref()).unwrap();
     assert!(preview.end() < old_a.start + 80_000, "the breakpoint is past the previewed end");
     let end = clip_x(&h, preview.end());
-    let gain = Color32::from_rgba_unmultiplied(255, 255, 255, 170);
+    // The gain line's ink on an unselected and on a selected body.
+    let inks = [super::clips::mark_ink(super::clips::GAIN_LINE_ALPHA), super::clips::MARK_CORE, super::clips::MARK_HALO];
+    let gain = |c: Color32| inks.contains(&c);
     let r = row(&h, 0);
     let mut drawn = 0;
     for c in &h.output().shapes {
         let ours = match &c.shape {
-            Shape::Circle(k) => k.fill == gain && r.contains(k.center),
-            Shape::Path(p) => p.stroke.color == egui::epaint::ColorMode::Solid(gain) && p.points.iter().any(|q| r.contains(*q)),
+            Shape::Circle(k) => gain(k.fill) && r.contains(k.center),
+            Shape::Path(p) => matches!(p.stroke.color, egui::epaint::ColorMode::Solid(c) if gain(c)) && p.points.iter().any(|q| r.contains(*q)),
             _ => false,
         };
         if ours {
