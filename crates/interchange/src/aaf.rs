@@ -65,12 +65,18 @@ const CLASS_SOURCE_CLIP: &str = "0d010101-0101-1100-060e-2b3402060101";
 const CLASS_FILLER: &str = "0d010101-0101-0900-060e-2b3402060101";
 const CLASS_TIMECODE: &str = "0d010101-0101-1400-060e-2b3402060101";
 const CLASS_TRANSITION: &str = "0d010101-0101-1700-060e-2b3402060101";
+const CLASS_OPERATION_GROUP: &str = "0d010101-0101-0a00-060e-2b3402060101";
 const CLASS_WAVE_DESCRIPTOR: &str = "0d010101-0101-2c00-060e-2b3402060101";
 
 const PID_HEADER: u16 = 0x0002;
 const PID_COMPONENT_DATADEF: u16 = 0x0201;
 const PID_COMPONENT_LENGTH: u16 = 0x0202;
+const PID_OPERATION: u16 = 0x0B01;
+const PID_OPERATION_INPUTS: u16 = 0x0B02;
+const PID_OPERATION_PARAMETERS: u16 = 0x0B03;
 const PID_SEQUENCE_COMPONENTS: u16 = 0x1001;
+const PID_CONTROL_VALUE: u16 = 0x1A02;
+const PID_CONTROL_TIME: u16 = 0x1A03;
 const PID_SOURCE_ID: u16 = 0x1101;
 const PID_SOURCE_SLOT_ID: u16 = 0x1102;
 const PID_START_TIME: u16 = 0x1201;
@@ -94,6 +100,28 @@ const PID_SLOT_SEGMENT: u16 = 0x4803;
 const PID_SLOT_PHYSICAL: u16 = 0x4804;
 const PID_SLOT_EDIT_RATE: u16 = 0x4B01;
 const PID_SLOT_ORIGIN: u16 = 0x4B02;
+const PID_PARAMETER_DEFINITION: u16 = 0x4C01;
+const PID_VARYING_INTERPOLATION: u16 = 0x4E01;
+const PID_VARYING_POINTS: u16 = 0x4E02;
+/// The Level parameter (e4962321-2267-11d3-8a4c-0050040ef7d2) in on-disk byte order: linear
+/// gain, 1 for the source's own level.
+const LEVEL_PARAMETER: [u8; 16] = [0x21, 0x23, 0x96, 0xe4, 0x67, 0x22, 0xd3, 0x11, 0x8a, 0x4c, 0x00, 0x50, 0x04, 0x0e, 0xf7, 0xd2];
+/// Linear interpolation (5b6c85a4-0ede-11d3-80a9-006008143e6f), as a weak reference stores it.
+const LINEAR_INTERPOLATION: [u8; 16] = [0xa4, 0x85, 0x6c, 0x5b, 0xde, 0x0e, 0xd3, 0x11, 0x80, 0xa9, 0x00, 0x60, 0x08, 0x14, 0x3e, 0x6f];
+/// What comes before an indirect value that is a Rational: the little-endian mark and the
+/// Rational type (03010100-0000-0000-060e-2b3401040101). Two 32-bit integers follow.
+const INDIRECT_RATIONAL: [u8; 17] = [0x4c, 0x00, 0x01, 0x01, 0x03, 0, 0, 0, 0, 0x06, 0x0e, 0x2b, 0x34, 0x01, 0x04, 0x01, 0x01];
+/// A gain line's range in dB (`clip.gain_point`); the floor stands for silence.
+const LINE_DB: (f32, f32) = (-144.0, 36.0);
+/// A point of a level envelope is left out when the line between its neighbours passes within
+/// this many dB of it. Logic Pro writes a ramp as a step every few milliseconds.
+const THIN_DB: f32 = 0.1;
+
+/// The Mono Audio Gain operation (9d2ea894-0968-11d3-8a38-0050040ef7d2), as a weak reference
+/// names it.
+const MONO_AUDIO_GAIN: [u8; 16] = [0x94, 0xa8, 0x2e, 0x9d, 0x68, 0x09, 0xd3, 0x11, 0x8a, 0x38, 0x00, 0x50, 0x04, 0x0e, 0xf7, 0xd2];
+/// A timecode slot clocked at least this fast is clocked in samples, not frames.
+const SLOWEST_SAMPLE_CLOCK: i128 = 8000;
 
 const SF_DATA: u16 = 0x82;
 const SF_STRONG_REF: u16 = 0x22;
@@ -148,7 +176,7 @@ const CLASS_NAMES: &[(&str, &str)] = &[
     (CLASS_TIMECODE, "Timecode"),
     (CLASS_TRANSITION, "Transition"),
     (CLASS_WAVE_DESCRIPTOR, "WAVEDescriptor"),
-    ("0d010101-0101-0a00-060e-2b3402060101", "OperationGroup"),
+    (CLASS_OPERATION_GROUP, "OperationGroup"),
     ("0d010101-0101-0e00-060e-2b3402060101", "Selector"),
     ("0d010101-0101-0b00-060e-2b3402060101", "NestedScope"),
     ("0d010101-0101-0d00-060e-2b3402060101", "ScopeReference"),
@@ -489,6 +517,14 @@ impl<F: Read + Seek> Store<F> {
         Ok(objects)
     }
 
+    /// How many objects a strong reference vector holds, without reading them; `None` when the
+    /// property is absent.
+    fn vector_len(&mut self, parent: &Obj, pid: u16, what: &str) -> Result<Option<usize>> {
+        let Some(name) = Self::reference(parent, pid, SF_STRONG_VECTOR) else { return Ok(None) };
+        let index = self.stream(&Self::child_path(parent, &format!("{name} index")))?.ok_or_else(|| fail(format!("missing {what} index")))?;
+        Ok(Some(read_u32(&index, 0)? as usize))
+    }
+
     /// Strong reference set: (key bytes, child storage path) in stored order.
     fn set_entries(&mut self, parent: &Obj, pid: u16, what: &str) -> Result<Vec<(Vec<u8>, String)>> {
         let Some(name) = Self::reference(parent, pid, SF_STRONG_SET) else { return Ok(Vec::new()) };
@@ -547,6 +583,115 @@ impl<F: Read + Seek> Store<F> {
 
 // ---------------------------------------------------------------------------------------------
 // Plan construction (same rules and messages as the original pyaaf2 adapter).
+
+/// The identifier a weak reference property names (a definition's AUID), if `pid` is one.
+/// What the gain effect around an edit says of its level.
+enum EditLevel {
+    /// Nothing: the edit plays at its source's level.
+    Source,
+    /// A level envelope: (position in the edit, in its units; gain).
+    Envelope(Vec<(i64, f64)>),
+    /// A level this reader does not carry.
+    LeftOut,
+}
+
+/// What became of the level envelopes of a composition, for its notes.
+#[derive(Default)]
+struct Levels {
+    /// Edits whose envelope became a gain line.
+    lines: usize,
+    /// Their control points as read, and as kept.
+    read: usize,
+    kept: usize,
+    /// Edits with a point above the gain line's range.
+    limited: usize,
+    /// Edits with a level that is not carried.
+    left_out: usize,
+}
+
+impl Levels {
+    /// The gain line of an edit from its level, with positions as times at edit rate `rr`.
+    fn line(&mut self, level: EditLevel, rr: Q) -> Result<Vec<crate::LevelPoint>> {
+        let points = match level {
+            EditLevel::Source => return Ok(Vec::new()),
+            EditLevel::LeftOut => {
+                self.left_out += 1;
+                return Ok(Vec::new());
+            }
+            EditLevel::Envelope(points) => points,
+        };
+        let (floor, ceiling) = LINE_DB;
+        let db: Vec<(i64, f32)> = points.iter().map(|&(at, gain)| (at, if gain > 0.0 { (20.0 * gain.log10()) as f32 } else { floor })).collect();
+        self.limited += usize::from(db.iter().any(|(_, db)| *db > ceiling));
+        let db: Vec<(i64, f32)> = db.into_iter().map(|(at, db)| (at, db.clamp(floor, ceiling))).collect();
+        let kept = thin(&db, THIN_DB);
+        self.lines += 1;
+        self.read += points.len();
+        self.kept += kept.len();
+        kept.into_iter().map(|(at, db)| Ok(crate::LevelPoint { at: Q::int(at).div(rr)?.plan()?, db })).collect()
+    }
+
+    fn notes(&self, warnings: &mut Vec<String>) {
+        if self.lines > 0 {
+            warnings.push(format!(
+                "Level envelopes became clip gain lines on {} edit(s) (Logic Pro writes volume automation this way): {} control points, {} kept, each of the others within {THIN_DB} dB of the line.",
+                self.lines, self.read, self.kept
+            ));
+        }
+        if self.limited > 0 {
+            let (_, ceiling) = LINE_DB;
+            warnings.push(format!("Levels above the gain line's range (+{ceiling} dB) were limited to it on {} edit(s).", self.limited));
+        }
+        if self.left_out > 0 {
+            warnings.push(format!(
+                "Clip levels are not transferred: {} edit(s) carry a level that is not an envelope of the Level parameter and play at their source level.",
+                self.left_out
+            ));
+        }
+    }
+}
+
+/// `points` (position, dB), in order, without those the line between the kept ones passes within
+/// `tolerance` dB of. Of points at one position the last stays: a gain line has one level at a
+/// position.
+fn thin(points: &[(i64, f32)], tolerance: f32) -> Vec<(i64, f32)> {
+    let mut line: Vec<(i64, f32)> = Vec::with_capacity(points.len());
+    for &point in points {
+        if line.last().is_some_and(|last| last.0 == point.0) {
+            line.pop();
+        }
+        line.push(point);
+    }
+    let Some(end) = line.len().checked_sub(1) else { return line };
+    let mut keep = vec![false; line.len()];
+    let mut spans = vec![(0, end)];
+    while let Some((a, b)) = spans.pop() {
+        let (Some(&(xa, ya)), Some(&(xb, yb))) = (line.get(a), line.get(b)) else { continue };
+        for at in [a, b] {
+            if let Some(k) = keep.get_mut(at) {
+                *k = true;
+            }
+        }
+        // The point of the span farthest from the line between its ends, if beyond the tolerance.
+        let off = |&(x, y): &(i64, f32)| (y - (ya + (yb - ya) * ((x - xa) as f64 / (xb - xa) as f64) as f32)).abs();
+        let inner = line.get(a + 1..b).unwrap_or_default().iter().enumerate();
+        let worst = inner.map(|(i, p)| (off(p), a + 1 + i)).fold((tolerance, None), |w, (d, i)| if d > w.0 { (d, Some(i)) } else { w });
+        if let (_, Some(i)) = worst {
+            spans.push((a, i));
+            spans.push((i, b));
+        }
+    }
+    line.into_iter().zip(keep).filter_map(|(p, k)| k.then_some(p)).collect()
+}
+
+fn weak_key(obj: &Obj, pid: u16) -> Option<&[u8]> {
+    let (form, d) = obj.props.get(&pid)?;
+    if *form != SF_WEAK_REF {
+        return None;
+    }
+    let size = usize::from(*d.get(4)?);
+    d.get(5..5 + size)
+}
 
 fn rate(slot: &Obj) -> Result<Q> {
     if !slot.is(CLASS_TIMELINE_SLOT) || slot.i64(PID_SLOT_ORIGIN, "slot Origin")? != 0 {
@@ -716,12 +861,93 @@ impl<F: Read + Seek> Builder<'_, F> {
         if offset.lt(Q::int(0)) || slot_end.lt(window_end) {
             return Err(fail(format!("SourceClip exceeds master slot: {}", name.unwrap_or_default())));
         }
-        let segment = self.store.strong(&slot, PID_SLOT_SEGMENT, "slot Segment")?;
+        let mut segment = self.store.strong(&slot, PID_SLOT_SEGMENT, "slot Segment")?;
+        // Logic Pro stores a master's one clip as a Sequence, between two empty Fillers.
+        if segment.is(CLASS_SEQUENCE) {
+            let mut clips = Vec::new();
+            for part in self.store.vector(&segment, PID_SEQUENCE_COMPONENTS, "sequence components", true)? {
+                if !(part.is(CLASS_FILLER) && part.length()? == 0) {
+                    clips.push(part);
+                }
+            }
+            if clips.len() == 1 {
+                segment = clips.remove(0);
+            }
+        }
         if !segment.is(CLASS_SOURCE_CLIP) {
             return Err(fail(format!("Unsupported master segment: {}", segment.kind())));
         }
         seen.push((key_urn, slot_id));
         self.resolve(&segment, rr, offset, seen)
+    }
+
+    /// The clip of an edit. Logic Pro wraps every edit in a Mono Audio Gain effect on the one
+    /// clip; that clip is returned, with what the effect says of its level. Any other effect is
+    /// refused, as before.
+    fn through_gain(&mut self, item: Obj, track: &str) -> Result<(Obj, EditLevel)> {
+        if !item.is(CLASS_OPERATION_GROUP) {
+            return Ok((item, EditLevel::Source));
+        }
+        let refused = || fail(format!("Unsupported component in {track}: {}", item.kind()));
+        if weak_key(&item, PID_OPERATION) != Some(MONO_AUDIO_GAIN.as_slice()) {
+            return Err(refused());
+        }
+        let mut inputs = self.store.vector(&item, PID_OPERATION_INPUTS, "operation inputs", true)?;
+        if inputs.len() != 1 {
+            return Err(refused());
+        }
+        let clip = inputs.remove(0);
+        let length = item.length()?;
+        if !clip.is(CLASS_SOURCE_CLIP) || clip.length()? != length {
+            return Err(refused());
+        }
+        let mut level = EditLevel::Source;
+        for parameter in self.store.set(&item, PID_OPERATION_PARAMETERS, "operation parameters")? {
+            // An envelope without points is no level at all; a constant has no point list.
+            let points = self.store.vector_len(&parameter, PID_VARYING_POINTS, "control points")?;
+            if points == Some(0) {
+                continue;
+            }
+            let of_level = parameter.data(PID_PARAMETER_DEFINITION) == Some(LEVEL_PARAMETER.as_slice());
+            level = match level {
+                EditLevel::Source if points.is_some() && of_level => EditLevel::Envelope(self.envelope(&parameter, length, track)?),
+                // A constant, another parameter, or a second envelope: not read.
+                _ => EditLevel::LeftOut,
+            };
+        }
+        Ok((clip, level))
+    }
+
+    /// The control points of a level envelope over an edit `length` long: where in the edit (in
+    /// its own units) and the gain there.
+    fn envelope(&mut self, parameter: &Obj, length: i64, track: &str) -> Result<Vec<(i64, f64)>> {
+        if weak_key(parameter, PID_VARYING_INTERPOLATION) != Some(LINEAR_INTERPOLATION.as_slice()) {
+            return Err(fail(format!("Unsupported level envelope in {track}: only linear interpolation is read")));
+        }
+        let bad = |what: &str| fail(format!("Level envelope in {track}: {what}"));
+        let mut points: Vec<(i64, f64)> = Vec::new();
+        for point in self.store.vector(parameter, PID_VARYING_POINTS, "control points", true)? {
+            // Time runs from 0 at the start of the edit to 1 at its end.
+            let time = point.rational(PID_CONTROL_TIME, "control point Time")?;
+            if time.n < 0 || time.n > time.d {
+                return Err(bad("a control point lies outside its edit"));
+            }
+            let at = time.n.checked_mul(i128::from(length)).ok_or_else(|| bad("time overflow")).and_then(|n| Q::new(n, time.d))?;
+            let at = i64::try_from(at.round_half_even()).map_err(|_| bad("time overflow"))?;
+            if points.last().is_some_and(|(before, _)| at < *before) {
+                return Err(bad("control points are out of order"));
+            }
+            let value = point.data(PID_CONTROL_VALUE).and_then(|d| d.strip_prefix(INDIRECT_RATIONAL.as_slice()));
+            let value: [u8; 8] = value.and_then(|d| d.try_into().ok()).ok_or_else(|| bad("a control point's value is not a rational"))?;
+            let [a, b, c, d, e, f, g, h] = value;
+            let (n, d) = (i32::from_le_bytes([a, b, c, d]), i32::from_le_bytes([e, f, g, h]));
+            let gain = f64::from(n) / f64::from(d);
+            if d == 0 || gain < 0.0 {
+                return Err(bad("a control point's value is not a level"));
+            }
+            points.push((at, gain));
+        }
+        Ok(points)
     }
 
     fn file_source(&mut self, mob: &Obj, slot: &Obj, desc: &Obj, key: String, offset: Q) -> Result<(String, Q)> {
@@ -847,6 +1073,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     let mut frame_rate = None;
     let mut timecode_start = Rational(0, 1);
     let mut count = 0usize;
+    let mut levels = Levels::default();
     let slots = b.store.vector(&comp, PID_MOB_SLOTS, "composition slots", true)?;
     for slot in slots {
         if plan_tracks.len() >= MAX_ITEMS {
@@ -861,15 +1088,26 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
             }
             let fps = u16::from_le_bytes(seg.bytes::<2>(PID_TIMECODE_FPS, "Timecode FPS")?);
             let drop = seg.bytes::<1>(PID_TIMECODE_DROP, "Timecode Drop")?[0] != 0;
-            if rr.round_half_even() != i128::from(fps) {
+            let tc_rate = if rr.round_half_even() == i128::from(fps) {
+                rr
+            } else if rr.d == 1 && rr.n >= SLOWEST_SAMPLE_CLOCK {
+                // Logic Pro clocks the timecode slot in samples: the rate is the Timecode's own,
+                // and its start, below, is still in the slot's units.
+                b.warnings.push(format!(
+                    "Timecode is clocked in samples: its rate is read as {fps} fps{}, so a pulled-down rate (23.976 for 24) is not told apart.",
+                    if drop { " drop-frame" } else { "" }
+                ));
+                if drop && matches!(fps, 30 | 60) { Q::new(i128::from(fps) * 1000, 1001)? } else { Q::int(i64::from(fps)) }
+            } else {
                 return Err(fail("Timecode FPS disagrees with edit rate"));
-            }
-            frame_rate = Some(TimecodeRate { rate: rr.plan()?, drop });
+            };
+            frame_rate = Some(TimecodeRate { rate: tc_rate.plan()?, drop });
             timecode_start = Q::int(seg.i64(PID_TIMECODE_START, "Timecode Start")?).div(rr)?.plan()?;
             continue;
         }
         let kind = b.store.media_kind(&b.root, &seg)?;
-        if kind.as_deref() != Some("Sound") {
+        // "LegacySound" is the older definition of the same thing; Logic Pro writes it.
+        if !matches!(kind.as_deref(), Some("Sound" | "LegacySound")) {
             b.warnings.push(format!("Skipped non-audio slot {slot_id}: {}", kind.as_deref().unwrap_or("None")));
             continue;
         }
@@ -900,6 +1138,8 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 cursor = cursor.checked_add(len).ok_or_else(|| fail("length overflow"))?;
                 continue;
             }
+            let (item, level) = b.through_gain(item, &name)?;
+            let level = levels.line(level, rr)?;
             if !item.is(CLASS_SOURCE_CLIP) {
                 return Err(fail(format!("Unsupported component in {name}: {}", item.kind())));
             }
@@ -927,6 +1167,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
                 start: Q::int(cursor).div(rr)?.plan()?,
                 end: Q::int(end).div(rr)?.plan()?,
                 offset: offset.plan()?,
+                level,
             });
             cursor = end;
         }
@@ -945,6 +1186,7 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
         };
         plan_tracks.push(ImportTrack { name, channels, clips });
     }
+    levels.notes(&mut b.warnings);
     for m in &b.missing {
         b.warnings.push(format!("Missing media: {}; locator={}; {} edit(s) skipped", m.path, m.url, m.edits));
     }
@@ -1065,7 +1307,14 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
                 return Err(fail(format!("Mixed channel layouts in track: {}", t.name)));
             }
             let name = if c.name.is_empty() { src.name.clone() } else { c.name };
-            clips.push(ImportClip { name, source: src.key.clone(), start: rational(c.start), end: rational(c.end), offset: rational(c.offset) });
+            clips.push(ImportClip {
+                name,
+                source: src.key.clone(),
+                start: rational(c.start),
+                end: rational(c.end),
+                offset: rational(c.offset),
+                level: Vec::new(),
+            });
         }
         tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips });
     }
@@ -1258,5 +1507,20 @@ mod tests {
         assert_eq!(info, WavInfo { channels: 2, sample_rate: 48000, frames: 1000 });
         assert!(wav_info(std::io::Cursor::new(wav(3, 1, 32, 400, 0))).is_err());
         assert!(wav_info(std::io::Cursor::new(b"RIFX\0\0\0\0WAVE".to_vec())).is_err());
+    }
+
+    #[test]
+    fn thinning_keeps_the_points_that_shape_the_line() {
+        // A straight ramp in steps, a corner, a level stretch.
+        let mut points: Vec<(i64, f32)> = (0..=50).map(|i| (i * 192, -0.5 * i as f32)).collect();
+        points.extend((51..=100).map(|i| (i * 192, -25.0)));
+        assert_eq!(thin(&points, 0.1), [(0, 0.0), (9600, -25.0), (19200, -25.0)]);
+        // A dip smaller than the tolerance goes; one larger stays.
+        assert_eq!(thin(&[(0, 0.0), (10, -0.05), (20, 0.0)], 0.1), [(0, 0.0), (20, 0.0)]);
+        assert_eq!(thin(&[(0, 0.0), (10, -0.5), (20, 0.0)], 0.1), [(0, 0.0), (10, -0.5), (20, 0.0)]);
+        // Of two points at one position the later one stays.
+        assert_eq!(thin(&[(0, 0.0), (10, -6.0), (10, -12.0), (20, -12.0)], 0.1), [(0, 0.0), (10, -12.0), (20, -12.0)]);
+        assert_eq!(thin(&[(5, -3.0)], 0.1), [(5, -3.0)]);
+        assert_eq!(thin(&[], 0.1), []);
     }
 }
