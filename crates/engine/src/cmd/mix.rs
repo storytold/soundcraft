@@ -516,6 +516,10 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         InsertTargets::One(t) => {
             let s = e.session_mut();
             let tr = s.track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
+            // As for many tracks: a track that can't take the plugin is refused, not given an insert that does nothing.
+            if let Some(reason) = insert_unsuitable(tr, info) {
+                return Err(bad("mix.insert", reason));
+            }
             let slot = explicit
                 .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
                 .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?;
@@ -524,7 +528,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             // A new insert is a new instance, even of the plugin the slot held.
             e.replace_plugin_state(t, slot);
-            return Ok(json!({"track": t, "slot": slot, "plugin": info.id}));
+            return Ok(with_recent(e, info.id, json!({"track": t, "slot": slot, "plugin": info.id})));
         }
         InsertTargets::Many(ids) => ids,
     };
@@ -560,7 +564,19 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped}))
+    let took = !inserted.is_empty();
+    let reply = json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped});
+    // Recent only when a track took it.
+    Ok(if took { with_recent(e, info.id, reply) } else { reply })
+}
+
+/// Notes an inserted plugin in the plugin windows' Recent list; a save that fails keeps it for this run and says so
+/// in the reply's `warnings`.
+fn with_recent(e: &mut Engine, plugin: &str, mut reply: Value) -> Value {
+    if let Some(warning) = super::plugins::note_recent(e, plugin) {
+        reply["warnings"] = json!([warning]);
+    }
+    reply
 }
 
 fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -787,10 +803,15 @@ fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (
     }
     let s = e.session();
     let ins = s.track(t).ok_or_else(|| bad(CMD, "no track"))?.mixer.inserts.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
-    let to_kind = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?.kind;
-    // An instrument insert plays the MIDI of a MIDI track; anywhere else it would get none.
-    if super::clap::plugin_info(&ins.plugin).is_some_and(|i| i.is_instrument) && to_kind != TrackKind::Midi {
-        return Err(bad(CMD, "an instrument plugin can only go on a MIDI track"));
+    let to_track = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    // The same rule as `mix.insert`: only audio-path tracks have inserts, and those get audio only,
+    // so an instrument plugin there would play nothing.
+    let reason = match super::clap::plugin_info(&ins.plugin) {
+        Some(info) => insert_unsuitable(to_track, info),
+        None => (!to_track.kind.is_audio_path()).then_some("no inserts on this kind of track"),
+    };
+    if let Some(reason) = reason {
+        return Err(bad(CMD, reason));
     }
     Ok(((t, from), (to_t, to), copy))
 }

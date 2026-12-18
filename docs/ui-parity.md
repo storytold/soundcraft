@@ -44,7 +44,7 @@ Legend: ✅ matches · 🟡 partial · ❌ missing.
 | Window | Status | Notes |
 |---|---|---|
 | Edit window: rulers, track headers, view columns, Clip List, Groups, Tracks list | ✅ | Track Pin (new in 2026.4) ✅ (`track.pin`); Tracks and Groups and the Clip List sit in full-height dock columns at the window's sides |
-| Mix window: strips, views (inserts, sends, I/O, comments, EQ curve, preamps, instruments, object) | ✅ | Narrow Mix ✅; Mix and Edit on screen at once (Window › Mix in Separate Window, its own native window) ✅; drag an insert to another slot or track to move it, Option/Alt-drag to copy it, or the insert menu's Move to / Copy to (#2000) ✅; the same for sends, dragged by their letter, refusing a drop that would loop (#2000) ✅; and for an instrument track's instrument, onto another instrument track (#2000) ✅; Delay Compensation view and HEAT missing |
+| Mix window: strips, views (inserts, sends, I/O, comments, EQ curve, preamps, instruments) | ✅ | Narrow Mix ✅; Mix and Edit on screen at once (Window › Mix in Separate Window, its own native window) ✅; drag an insert to another slot or track to move it, Option/Alt-drag to copy it, or the insert menu's Move to / Copy to (#2000) ✅; the same for sends, dragged by their letter, refusing a drop that would loop (#2000) ✅; and for an instrument track's instrument, onto another instrument track (#2000) ✅; Delay Compensation view, HEAT and the Object view (no object routing yet) missing |
 | MIDI Editor, Score Editor, Event List | 🟡 | Dock height bug fixed (#113); notation editing shallow |
 | Transport, Big Counter, Memory Locations, Automation, Video, Universe, Renderer, UI Customization | ✅ present | |
 | Workspace / sound browser with previews | ❌ | G-16 |

@@ -1,5 +1,6 @@
-//! The notice under a slot that says why a drop (or a menu move) onto it was refused. The Mix
-//! window has no status line, so this is where the reason shows. It is an alert in a live region,
+//! The notice under a slot that says why a drop onto it, or a move from its menu, was refused:
+//! under the slot dropped on, or under the slot whose menu it is (the one moved to may be in the
+//! hidden section). The Mix window has no status line, so this is where the reason shows. It is an alert in a live region,
 //! so a screen reader says it; a click anywhere, or a few seconds, takes it away.
 
 use super::{Stroke, Tokens, Ui};
@@ -22,9 +23,11 @@ fn notice_id() -> egui::Id {
 /// What a refusal from the engine says, for the notice: the reason without the command's name,
 /// which means nothing to someone dragging, in the interface language. The engine's messages
 /// are English, `bad parameters for `id`: reason`, so the split doesn't depend on the language.
+/// The refusals the interface makes itself are in the interface catalogue, not the error one.
 pub(super) fn reason(engine_error: &str) -> String {
     let why = engine_error.split_once("`: ").map_or(engine_error, |(_, reason)| reason);
-    crate::localization::error_text(why)
+    let ui_text = crate::localization::text(why);
+    if ui_text != why { ui_text.to_string() } else { crate::localization::error_text(why) }
 }
 
 /// Puts up the notice of a refused move onto the slot `at`, replacing any other. `why` is shown

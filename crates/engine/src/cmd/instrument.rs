@@ -81,7 +81,12 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     // A new instrument is a new instance, even of the plugin the track had.
     e.replace_plugin_state(t, soundcraft_mix::INSTRUMENT_SLOT);
-    Ok(json!({"track": t, "plugin": info.id}))
+    // The plugin windows' Recent list; a save that fails keeps it for this run and says so.
+    let mut reply = json!({"track": t, "plugin": info.id});
+    if let Some(warning) = super::plugins::note_recent(e, info.id) {
+        reply["warnings"] = json!([warning]);
+    }
+    Ok(reply)
 }
 
 /// Drag (or Option-drag) of an instrument onto another instrument track's instrument slot. Only
