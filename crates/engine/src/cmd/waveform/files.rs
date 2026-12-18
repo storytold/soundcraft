@@ -109,6 +109,9 @@ pub(super) fn interval(s: &Session, p: &Value) -> Result<AudioBuffer> {
         .and_then(|v| v.checked_add(base + a))
         .filter(|v| v.saturating_add(b - a) <= soundcraft_mix::source_frames(audio))
         .ok_or_else(|| bad(EDIT, "Invalid offset"))?;
+    if let Some(st) = soundcraft_mix::streamed(audio) {
+        super::authorize_stream(&st)?;
+    }
     let count = soundcraft_mix::streamed(audio).map_or_else(|| audio.buffer.channels.len(), |st| st.channels());
     if !(1..=2).contains(&count) {
         return Err(bad(EDIT, "Expected mono or stereo"));
@@ -126,6 +129,9 @@ pub(super) fn page_number(p: &Value) -> Result<usize> {
     }
 }
 pub(super) fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
+    if crate::file_access::current().is_some() {
+        return Err(bad(EDIT, "Copy waveform samples locally"));
+    }
     let data = interval(e.session(), p)?;
     let frames = data.channels[0].len();
     e.wave_copy = Some(std::sync::Arc::new(data));
@@ -135,14 +141,17 @@ pub(super) fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
 pub(super) fn save(e: &mut Engine, p: &Value) -> Result<Value> {
     let data = interval(e.session(), p)?;
     let path = p["path"].as_str().ok_or_else(|| bad(EDIT, "Specify a new WAV path"))?;
-    write_new(std::path::Path::new(path), &data)?;
+    let warning = write_new(std::path::Path::new(path), &data)?;
+    if let Some(msg) = warning {
+        return Ok(json!({"path":path,"frames":data.channels[0].len(),"export_warning":msg}));
+    }
     if cfg!(target_arch = "wasm32") {
         return Ok(json!({"download_requested":true,"frames":data.channels[0].len()}));
     }
     Ok(json!({"path":path,"frames":data.channels[0].len()}))
 }
 
-pub(super) fn write_new(path: &std::path::Path, data: &AudioBuffer) -> Result<()> {
+pub(super) fn write_new(path: &std::path::Path, data: &AudioBuffer) -> Result<Option<String>> {
     if !path.extension().is_some_and(|x| x.eq_ignore_ascii_case("wav")) {
         return Err(bad(EDIT, "Use a .wav extension"));
     }
