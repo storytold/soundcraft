@@ -826,7 +826,7 @@ mod tests {
 
         video.record_access_denial(AccessDenial::Frame { key, scope: denied_scope.clone(), error: "read authority is absent".into() });
         video.last_req = Some((key, 0, denied_scope.clone()));
-        assert!(video.infos.get(&key).is_none(), "access denial is not a cached media failure");
+        assert!(!video.infos.contains_key(&key), "access denial is not a cached media failure");
         assert!(video.current_err.is_none(), "access denial is not a decode failure");
         assert!(video.frame_request_is_cached(key, 0, &denied_scope));
         assert!(!video.frame_request_is_cached(key, 0, &allowed_scope), "a later local request may retry the same frame");
@@ -848,10 +848,10 @@ mod tests {
         video.record_access_denial(AccessDenial::Thumb { key: thumb, scope: denied_scope.clone(), error: "read authority is absent".into() });
         let Some(cached_scope) = video.thumb_denials.get(&thumb) else { panic!("expected separate denial cache") };
         assert_eq!(cached_scope, &denied_scope);
-        assert!(video.thumbs.get(&thumb).is_none(), "a denied pending request must not become a decode failure");
+        assert!(!video.thumbs.contains_key(&thumb), "a denied pending request must not become a decode failure");
         assert!(video.thumb_slot_blocks_request(thumb, &denied_scope));
         assert!(!video.thumb_slot_blocks_request(thumb, &allowed_scope));
-        assert!(video.thumb_denials.get(&thumb).is_none());
+        assert!(!video.thumb_denials.contains_key(&thumb));
 
         let texture = ctx.load_texture("valid-thumb", egui::ColorImage::new([1, 1], vec![Color32::WHITE]), egui::TextureOptions::LINEAR);
         video.thumbs.insert(successful_thumb, Slot::Ready { texture, scope: allowed_scope.clone() });
@@ -862,6 +862,6 @@ mod tests {
         });
         assert!(matches!(video.thumbs.get(&successful_thumb), Some(Slot::Ready { scope, .. }) if *scope == allowed_scope));
         assert_eq!(video.thumb_denials.get(&successful_thumb), Some(&denied_scope));
-        assert!(video.infos.get(&key).is_none(), "thumbnail access denial must not populate movie info");
+        assert!(!video.infos.contains_key(&key), "thumbnail access denial must not populate movie info");
     }
 }
