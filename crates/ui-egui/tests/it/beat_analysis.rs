@@ -228,8 +228,13 @@ fn manual_clear_is_preserved_when_the_window_reopens() {
     app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
     let track = app.engine.session().tracks[0].id;
     let mut h = harness(app);
+    h.run_steps(2);
+    for label in ["Start", "End"] {
+        assert!(h.get_by_role_and_label(Role::TextInput, label).value().is_none_or(|value| value.is_empty()));
+    }
     select(&mut h, track, (100, 200));
     retype(&mut h, "Start", "150");
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, "Start").value().as_deref(), Some("150"));
     retype(&mut h, "Start", "");
     retype(&mut h, "End", "");
     h.state_mut().ui.show_beat_detective = false;
