@@ -1,6 +1,6 @@
 # File-format parity
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-10 · **Change:** minor (audio linked in place, and found again in Media Folders) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-14 · **Change:** minor (AAF from Logic Pro imports its tracks and edits; previously minor: audio linked in place, and found again in Media Folders) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every format Pro Tools reads or writes, and ours. The Pro Tools list comes from the document types
 its bundle declares (`CFBundleDocumentTypes` in Info.plist: names only, nothing else read) and its
@@ -19,7 +19,7 @@ Legend: ✅ supported and tested · 🟡 partial · ❌ missing · — not appli
 |---|---|---|---|---|
 | Pro Tools session `.ptx` (and `.ptf` from 7–9) | native | ❌ | ❌ | Proprietary, undocumented. Owner decision needed on black-box format study (G-03) |
 | Session templates `.ptxt` | read/write | ❌ | ❌ | We have no templates at all (G-16) |
-| AAF (Advanced Authoring Format) | import/export | 🟡 | ❌ | #40, #1952. External mono/stereo PCM WAV edits retain full source handles and relink. Embedded packed PCM imports copy complete sources for the selected tracks, with static gain and equal-power transition fades. SoundCraft links mono OP-Atom MXF recordings (#1946) by file package, searches the selected media folder and configured Media Folders, and keeps edits offline until it finds the recordings. Long matching-rate mono MXF recordings stream from disk. Import budgets their caches and waveform data and still verifies the entire file. Import uses one path per composition. If the composition uses embedded audio, tracks that reference external WAV or MXF are unavailable for import. Both paths support timecode mapping. Plugin processing, mixed sample rates and export remain open (G-03). |
+| AAF (Advanced Authoring Format) | import/export | 🟡 | ❌ | #40, #1952. External mono/stereo PCM WAV edits retain full source handles and relink. Embedded packed PCM imports copy complete sources for the selected tracks, with static gain and equal-power transition fades. SoundCraft links mono OP-Atom MXF recordings (#1946) by file package, searches the selected media folder and configured Media Folders, and keeps edits offline until it finds the recordings. Long matching-rate mono MXF recordings stream from disk. Import budgets their caches and waveform data and still verifies the entire file. Import uses one path per composition. If the composition uses embedded audio, tracks that reference external WAV or MXF are unavailable for import. Both paths support timecode mapping. Logic Pro exports import their tracks and edits (#2504): a stereo track arrives as its two mono tracks, and the level envelopes Logic writes on each edit (its volume automation) are reported and left out. Plugin processing, mixed sample rates and export remain open (G-03). |
 | OMF | import/export | ❌ | ❌ | Legacy, still delivered by some editors |
 | Media Composer–compatible session | export | ❌ | ❌ | AAF variant |
 | ADM BWF (Dolby Atmos master) | import/export | ❌ | ❌ | G-12 |
@@ -90,6 +90,7 @@ complete MIDI or XG playback parity.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-14 | minor | AAF exported by Logic Pro imports its tracks and edits; its level envelopes are reported and left out (#2504); readiness estimate unchanged |
 | 2026-12-10 | minor | AAF edits of MXF recordings, found by file package and kept when offline (#1946); readiness estimate unchanged |
 | 2026-12-10 | minor | Audio linked in place, and identified recordings found again in the Media Folders (#1946); readiness estimate unchanged |
 | 2026-11-18 | minor | Retain SMF SysEx packets through MIDI import/export and session saves, including SysEx-only tracks; playback forwarding remains unsupported |
