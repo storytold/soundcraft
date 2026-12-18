@@ -6,6 +6,8 @@ use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::{Range, Samples};
 use std::sync::OnceLock;
 
+pub use track_paths::{PathRef, PathView, path_view, tracks_using_path};
+
 mod aaf;
 mod audio_midi;
 mod audiosuite;
@@ -36,6 +38,7 @@ mod surround;
 mod tab;
 pub(crate) mod track;
 mod track_more;
+mod track_paths;
 mod transport;
 mod video;
 mod view;
@@ -159,6 +162,7 @@ pub fn command_specs() -> &'static [CommandSpec] {
         v.extend(midi::specs());
         v.extend(view_more::specs());
         v.extend(track_more::specs());
+        v.extend(track_paths::specs());
         v.extend(clip_more::specs());
         v.extend(clip_list::specs());
         v.extend(auto_rename::specs());
