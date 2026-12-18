@@ -139,6 +139,10 @@ pub struct Dialogs {
     strip_rectangles: StripRectangles,
     /// True while a dialog was drawn on the previous frame.
     shown: bool,
+    /// The control that opened the dialog, which takes the keyboard focus back when it closes.
+    return_focus: Option<egui::Id>,
+    /// The group an open Create Group dialog copies: its OK makes the copy, with the group's other settings.
+    duplicate_of: Option<GroupId>,
     /// The layer of the floating window drawn last frame, so the shortcuts can tell its own
     /// controls from the rest of the app's.
     pub(crate) floating_layer: Option<egui::LayerId>,
@@ -278,6 +282,14 @@ impl Dialogs {
         true
     }
 
+    /// Create Group, with `tracks` already in the group: Cmd+G and the Groups list's New Group button pass the
+    /// selection, a track name's Group… the tracks it acts on.
+    pub fn open_group(&mut self, e: &Engine, tracks: &[TrackId]) {
+        let s = e.session();
+        let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), tracks.contains(&t.id))).collect();
+        self.set(Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members });
+    }
+
     /// Clip List › Clear: confirm before clips and files leave the session. False when there is nothing to clear.
     pub fn open_clear(&mut self, e: &Engine, clips: Vec<ClipId>, sources: Vec<SourceId>) -> bool {
         let Some(message) = clear_message(e.session(), &clips, &sources) else { return false };
@@ -293,14 +305,24 @@ impl Dialogs {
         true
     }
 
-    /// Undo or Redo ran. They roll the session's id counter back, so a track or clip made afterwards can take the id of
-    /// one an open Delete Track question or rename form names: close it rather than let it delete or rename the wrong
-    /// one, and drop an OK a host client gave the rename form before this pass, which would otherwise still be applied.
+    /// Undo or Redo ran. They roll the session's id counter back, so a track, clip or group made afterwards can take the
+    /// id of one an open Delete Track question, rename form or group dialog (Create, Modify or Duplicate) names: close it
+    /// rather than let it delete, rename or change the wrong one, and drop an OK a host client gave the rename form
+    /// before this pass, which would otherwise still be applied.
     pub(crate) fn history_moved(&mut self) {
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
-        if matches!(self.open, Some(Dialog::DeleteTracks { .. } | Dialog::RenameTrack { .. } | Dialog::RenameClip { .. } | Dialog::AutoRename { .. }))
-        {
+        if matches!(
+            self.open,
+            Some(
+                Dialog::DeleteTracks { .. }
+                    | Dialog::Group { .. }
+                    | Dialog::RenameTrack { .. }
+                    | Dialog::RenameClip { .. }
+                    | Dialog::AutoRename { .. }
+            )
+        ) {
             self.open = None;
+            self.duplicate_of = None;
         }
     }
 
@@ -310,6 +332,28 @@ impl Dialogs {
         self.in_place = setup_forms::stays_open(self.hosted, &self.hosted_closed, &d, self.ids_epoch);
         self.open = Some(d);
         self.shown = false;
+        self.duplicate_of = None;
+    }
+
+    /// Gives the keyboard focus back to `opener` once the open dialog closes, so a keyboard user carries on from the
+    /// control they started at.
+    pub(crate) fn return_focus_to(&mut self, opener: egui::Id) {
+        if self.open.is_some() {
+            self.return_focus = Some(opener);
+        }
+    }
+
+    /// Groups list › Duplicate…: Create Group, filled in from group `source` (its tracks, linking and a free name).
+    /// Nothing is made until OK, which copies the group with these values and its other settings. False when the
+    /// group is gone.
+    pub fn open_duplicate_group(&mut self, e: &Engine, source: GroupId) -> bool {
+        let s = e.session();
+        let Some(g) = s.group(source) else { return false };
+        let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), g.members.contains(&t.id))).collect();
+        let name = soundcraft_engine::cmd::duplicate_group_name(s, &g.name);
+        self.set(Dialog::Group { id: None, name, edit: g.edit, mix: g.mix, members });
+        self.duplicate_of = Some(source);
+        true
     }
 
     /// After a command changed the session: an open memory-location dialog checks its values against the session as it is
@@ -397,9 +441,8 @@ impl Dialogs {
                 Dialog::StripSilence { threshold, min_ms, pre_ms, post_ms }
             }
             "track.group" => {
-                let s = e.session();
-                let members = s.tracks.iter().map(|t| (t.id.0, t.name.clone(), s.edit.selected_tracks.contains(&t.id))).collect();
-                Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members }
+                self.open_group(e, &e.session().edit.selected_tracks);
+                return true;
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
             "file.score_setup" => {
@@ -428,6 +471,20 @@ impl Dialogs {
         };
         self.set(d);
         true
+    }
+}
+
+fn group_dialog_command(id: Option<GroupId>, duplicate_of: Option<GroupId>, params: &mut Value) -> &'static str {
+    match (id, duplicate_of) {
+        (Some(group), _) => {
+            params["group"] = json!(group.0);
+            "track.group_modify"
+        }
+        (None, Some(source)) => {
+            params["group"] = json!(source.0);
+            "track.group_duplicate"
+        }
+        (None, None) => "track.group",
     }
 }
 
@@ -667,6 +724,15 @@ fn strip_silence_form(
     (action, rename_from)
 }
 
+/// With no dialog open, forget the last one and give the keyboard focus back to the control that opened it.
+fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
+    app.dialogs.shown = false;
+    app.dialogs.duplicate_of = None;
+    if let Some(opener) = app.dialogs.return_focus.take() {
+        ctx.memory_mut(|m| m.request_focus(opener));
+    }
+}
+
 fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bool) {
     if !floating {
         return;
@@ -684,41 +750,9 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
     }
 }
 
-/// Show the open dialog, if any.
-pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
-    let ctx = &ui.ctx().clone();
-    audiosuite_window(app, ctx);
-    crate::bounce::show(app, ctx);
-    crate::import::show(app, ctx);
-    // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
-    if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
-        app.dialogs.strip_rectangles = StripRectangles::default();
-    }
-    setup_forms::finish(app);
-    setup_forms::close_stale(app);
-    let Some(mut d) = app.dialogs.open.take() else {
-        app.dialogs.shown = false;
-        return;
-    };
-    // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
-    // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
-    let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
-    if first_frame {
-        ctx.memory_mut(|m| {
-            m.stop_text_input();
-            m.data.remove::<bool>(name_field_focused_id());
-        });
-    }
-    let mut keep = true;
-    let mut action: Option<(String, Value)> = None;
-    let mut bounce_params: Option<Value> = None;
-    let mut save_first: Option<(String, Value)> = None;
-    let confirmed = matches!(d, Dialog::SaveChanges { .. });
-    // Strip Silence's Rename button, and the naming scheme its dialog's OK keeps.
-    let mut rename_from: Option<[f64; 4]> = None;
-    let mut renamed: Option<StripNames> = None;
-    let strip_names = app.dialogs.strip_names.clone();
-    let title = match &d {
+/// The title bar text of dialog `d`, in English: the window translates it.
+fn dialog_title(d: &Dialog) -> &str {
+    match d {
         Dialog::NewTracks(_) => "New Tracks",
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
@@ -746,7 +780,43 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
         Dialog::SaveChanges { .. } => "Unsaved Changes",
     }
-    .to_string();
+}
+
+/// Show the open dialog, if any.
+pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let ctx = &ui.ctx().clone();
+    audiosuite_window(app, ctx);
+    crate::bounce::show(app, ctx);
+    crate::import::show(app, ctx);
+    // Whichever window shows, closing Strip Silence drops its rectangles and stops their scan.
+    if !matches!(app.dialogs.open, Some(Dialog::StripSilence { .. } | Dialog::StripSilenceRename { .. })) {
+        app.dialogs.strip_rectangles = StripRectangles::default();
+    }
+    setup_forms::finish(app);
+    setup_forms::close_stale(app);
+    let Some(mut d) = app.dialogs.open.take() else {
+        no_dialog_open(app, ctx);
+        return;
+    };
+    // On the first frame a dialog is drawn, clear the keyboard focus a widget outside it may still hold, and ignore Enter:
+    // an Enter in that frame is the one that opened the dialog from a menu item or the command palette.
+    let first_frame = !std::mem::replace(&mut app.dialogs.shown, true);
+    if first_frame {
+        ctx.memory_mut(|m| {
+            m.stop_text_input();
+            m.data.remove::<bool>(name_field_focused_id());
+        });
+    }
+    let mut keep = true;
+    let mut action: Option<(String, Value)> = None;
+    let mut bounce_params: Option<Value> = None;
+    let mut save_first: Option<(String, Value)> = None;
+    let confirmed = matches!(d, Dialog::SaveChanges { .. });
+    // Strip Silence's Rename button, and the naming scheme its dialog's OK keeps.
+    let mut rename_from: Option<[f64; 4]> = None;
+    let mut renamed: Option<StripNames> = None;
+    let strip_names = app.dialogs.strip_names.clone();
+    let title = dialog_title(&d).to_string();
     // egui treats Enter on a focused button, checkbox, radio button or combo box as a click, so Enter presses the default
     // button only when no widget has the keyboard focus or a text field has it. A held Enter's repeats do not press it.
     let fresh_enter =
@@ -919,13 +989,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     // Both commands reject an empty group, so don't offer an OK that can only fail.
                     if buttons_enabled(ui, "OK", enter, !ids.is_empty()) {
                         let mut params = json!({"name": name, "edit": edit, "mix": mix, "tracks": ids});
-                        let cmd = match id {
-                            Some(g) => {
-                                params["group"] = json!(g.0);
-                                "track.group_modify"
-                            }
-                            None => "track.group",
-                        };
+                        let cmd = group_dialog_command(*id, app.dialogs.duplicate_of, &mut params);
                         action = Some((cmd.into(), params));
                     }
                 }
@@ -1032,19 +1096,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     }
     let saving = action.as_ref().is_some_and(|(cmd, _)| cmd.starts_with("session.save"));
     if let Some((cmd, params)) = action {
-        keep = d.floats();
-        if cmd == "file.import_audio" {
-            // Decoded in the background so a long file doesn't freeze the app (#597).
-            crate::import::start(app, params);
-        } else {
-            match run_then(app, &cmd, params) {
-                Ok(v) if cmd == "file.export_clips" => {
-                    app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
-                }
-                Ok(_) => {}
-                Err(e) => app.ui.status = e,
-            }
-        }
+        keep = run_dialog_action(app, &d, &cmd, params);
     }
     if saving
         && let Some((then, params)) = app.dialogs.after_save.take()
@@ -1057,6 +1109,29 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.open = Some(d);
     }
     setup_forms::close_stale(app);
+}
+
+/// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
+fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -> bool {
+    if cmd == "file.import_audio" {
+        // Decoded in the background so a long file doesn't freeze the app (#597).
+        crate::import::start(app, params);
+        return d.floats();
+    }
+    match run_then(app, cmd, params) {
+        Ok(v) if cmd == "file.export_clips" => {
+            app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+        }
+        Ok(_) => {}
+        Err(e) => {
+            app.ui.status = e;
+            // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be
+            // corrected. A group the command refuses (a name already in use) keeps its form, so what was typed and
+            // ticked can be corrected instead of entered again.
+            return d.floats() || matches!(d, Dialog::Group { .. });
+        }
+    }
+    d.floats()
 }
 
 /// The whole-number range a number dialog's command takes, if it takes only whole numbers.

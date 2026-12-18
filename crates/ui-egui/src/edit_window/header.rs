@@ -16,7 +16,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     if bg.clicked() {
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
-    bg.context_menu(|ui| track_context_menu(app, ui, id));
+    bg.context_menu(|ui| track_context_menu(app, ui, id, bg.id));
     // A nested track's strip sits right of its folder bands; its click area and buttons go with it.
     let strip = strip_rect(app.engine.session(), track, head);
     color_strip(app, ui, id, strip);
@@ -65,7 +65,7 @@ fn color_strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, strip: Rect) {
     } else if resp.clicked() && !(selected && mods.is_none()) {
         click_track(app, id, mods, in_edit_window);
     }
-    resp.context_menu(|ui| track_context_menu(app, ui, id));
+    resp.context_menu(|ui| track_context_menu(app, ui, id, resp.id));
 }
 
 /// Drag the bottom edge of the header to resize the track (snaps to the height presets).
@@ -122,7 +122,8 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     // It opens a menu, and reports whether the menu is open: the popup closes itself on Escape,
     // an outside click or a choice, and the next frame reads it shut.
     let rresp = rresp.on_hover_text(options);
-    let open = egui::Popup::menu(&rresp).show(|ui| track_context_menu(app, ui, id)).is_some();
+    let opener = rresp.id;
+    let open = egui::Popup::menu(&rresp).show(|ui| track_context_menu(app, ui, id, opener)).is_some();
     rresp.ctx.accesskit_node_builder(rresp.id, |node| {
         node.set_has_popup(egui::accesskit::HasPopup::Menu);
         node.set_expanded(open);
@@ -198,7 +199,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     } else if nresp.clicked() {
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
-    nresp.context_menu(|ui| track_context_menu(app, ui, id));
+    nresp.context_menu(|ui| track_context_menu(app, ui, id, nresp.id));
     crate::track_reorder::begin(app, &nresp, id, crate::track_reorder::View::Edit);
 }
 
