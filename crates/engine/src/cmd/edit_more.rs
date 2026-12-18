@@ -1,8 +1,7 @@
 //! More Edit menu commands: Cut/Copy/Clear Special variants, Paste Special, selection helpers,
 //! Space Clips, Snap to, Copy/Move Selection to playlists, TCE, and automation coalesce/trim/glide.
 use super::{
-    CommandSpec, always, bad, clip_ids_param, has_clipboard, has_range, has_selection, position_param, range_param, sample_amount_param, str_param,
-    tracks_required,
+    CommandSpec, always, bad, clip_ids_param, has_clipboard, has_range, has_selection, position_param, range_param, str_param, tracks_required,
 };
 
 use super::more_util::{clip_db, render_stretched, replace_clip, set_clip_env, target_playlist};
@@ -662,7 +661,7 @@ fn marker_lane(e: &mut Engine, dir: i64, extend: bool) -> Result<Value> {
 fn space_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.space_clips";
     let ids = clip_ids_param(e, p);
-    let gap = sample_amount_param(e, id, p, "gap")?.unwrap_or(0);
+    let gap = super::sample_amount_param(e, id, p, "gap")?.unwrap_or(0);
     let s2s = match str_param(p, "mode") {
         None | Some("end_to_start") => false,
         Some("start_to_start") => true,

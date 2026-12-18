@@ -1,7 +1,5 @@
 //! Clip menu commands.
-use super::{
-    CommandSpec, always, bad, clip_ids_param, f64_or, has_range, has_selection, i64_or, position_param, sample_amount_param, str_param, track_param,
-};
+use super::{CommandSpec, always, bad, clip_ids_param, f64_or, has_range, has_selection, i64_or, position_param, str_param, track_param};
 use soundcraft_model::ClipId;
 use soundcraft_time::Samples;
 
@@ -326,7 +324,7 @@ const MAX_LOOPS: i64 = 1000;
 fn loop_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let ids = clip_ids_param(e, p);
     let count = i64_or(p, "count", 4).clamp(1, MAX_LOOPS);
-    let total = sample_amount_param(e, "clip.loop", p, "length")?;
+    let total = super::sample_amount_param(e, "clip.loop", p, "length")?;
     let fill = p.get("fill").and_then(Value::as_bool).unwrap_or(false);
     let s = e.session_mut();
     let session_end = s.content_end();

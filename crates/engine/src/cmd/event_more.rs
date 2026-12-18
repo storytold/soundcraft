@@ -4,7 +4,7 @@
 //! Retrospective Record.
 use super::{
     CommandSpec, always, bad, bool_or, clip_ids_param, f32_or, f64_or, has_range, has_selection, has_tracks, i64_or, position_param, range_param,
-    sample_amount_param, str_param, track_param, tracks_param, tracks_required,
+    str_param, track_param, tracks_param, tracks_required,
 };
 
 use super::more_util::{store_value, track_key, values_with_prefix};
@@ -280,7 +280,7 @@ fn tempo_stretch(e: &mut Engine, p: &Value) -> Result<Value> {
         m.remove("length");
     }
     let (r, t0, t1) = selection_ticks(e, &range_params, id)?;
-    let factor = match sample_amount_param(e, id, p, "length")? {
+    let factor = match super::sample_amount_param(e, id, p, "length")? {
         Some(l) if l > 0 => l as f64 / r.len() as f64,
         _ => f64_or(p, "factor", f64::NAN),
     };
@@ -487,7 +487,7 @@ fn performance(e: &mut Engine, p: &Value, flatten: bool) -> Result<Value> {
 fn midi_offsets(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.midi_track_offsets";
     let t = track_param(e, id, p, "track")?;
-    let off = sample_amount_param(e, id, p, "offset")?;
+    let off = super::sample_amount_param(e, id, p, "offset")?;
     let s = e.session_mut();
     if let (Some(t), Some(o)) = (t, off) {
         let lim = s.sample_rate.samples(10.0);
