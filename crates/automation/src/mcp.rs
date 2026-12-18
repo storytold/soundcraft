@@ -75,19 +75,26 @@ pub fn tool_definitions() -> Vec<Value> {
         tool(
             "new_session",
             "New Session",
-            "Start a new session (optionally the built-in demo).",
+            "Start a new session: blank, the built-in demo, or from a saved template.",
             json!({
                 "name": {"type": "string"},
-                "sample_rate": {"type": "integer"},
-                "template": {"type": "string", "enum": ["blank", "demo"]},
+                "sample_rate": {
+                    "type": ["integer", "null"],
+                    "description": "Sample rate in Hz. A saved template keeps its own rate: leave it out or pass null.",
+                },
+                "template": {
+                    "type": "string",
+                    "description": "\"blank\" (default), \"demo\" for the built-in demo, or the path of a saved template (.scraft).",
+                },
                 "bit_depth": {
                     "anyOf": [{"type": "integer"}, {"type": "string"}],
                     "enum": [16, 24, 32, "16", "24", "32", "32f"],
-                    "description": "Session bit depth: 16, 24 (default), or 32 (float, also \"32f\").",
+                    "description": "Session bit depth: 16, 24, or 32 (float, also \"32f\"). Left out, a blank or demo session is 24-bit and a saved template keeps its own depth.",
                 },
             }),
             &[],
-            Effect::Replaces,
+            // A saved template is a session file read from disk, as `open_session` reads one.
+            Effect::Files,
         ),
         tool("open_session", "Open Session", "Open a .scraft session file.", json!({"path": {"type": "string"}}), &["path"], Effect::Files),
         tool(
@@ -347,7 +354,7 @@ mod tests {
         assert_eq!(tools.len(), tool_definitions().len());
         let lookers = ["list_commands", "inspect_session", "parity", AGENT_FOLDERS_TOOL, "ui_inspect"];
         let writers = ["execute", "batch", "new_session", "open_session", "save_session", "bounce_mix", "screenshot", "menu_invoke", "ui_set"];
-        let file_readers = ["open_session", "import_audio"];
+        let file_readers = ["new_session", "open_session", "import_audio"];
         for t in tools {
             let name = t["name"].as_str().unwrap();
             assert!(t["title"].as_str().is_some_and(|s| !s.is_empty()), "{name} has no title");

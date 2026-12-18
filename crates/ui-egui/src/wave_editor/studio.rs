@@ -12,6 +12,7 @@ pub(super) struct Studio {
 
 impl Editor {
     pub(super) fn studio_window(&mut self, app: &mut SoundApp, ctx: &egui::Context) {
+        self.poll_batch(app, ctx);
         let mut visible = self.studio.visible;
         if !visible {
             return;
