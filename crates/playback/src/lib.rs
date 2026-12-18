@@ -136,6 +136,8 @@ enum Cmd {
     /// Recording on or off. Switching it off carries the number of the pass that ends
     /// (`MidiFeed::end_pass`; 0: nobody waits for it), which the callback acknowledges.
     Recording(bool, u64),
+    /// The range a recording punches into ([`Player::set_punch`]).
+    Punch(Option<Range>),
     Play {
         from: Samples,
         end: Option<Samples>,
@@ -587,6 +589,14 @@ impl Player {
     /// ([`midi::MidiFeed::captured`]).
     pub fn end_recording(&self, pass: u64) {
         let _ = self.tx.send(Cmd::Recording(false, pass));
+    }
+
+    /// The range the recording under way punches into (after [`Player::set_recording`], which
+    /// clears it, and before Play): record-armed tracks play their clips through the pre- and
+    /// post-roll and, inside it, hear their input with Options > Monitor Input on Record-Enabled
+    /// Tracks on, or nothing with it off. The whole pass is still captured.
+    pub fn set_punch(&self, punch: Option<Range>) {
+        let _ = self.tx.send(Cmd::Punch(punch));
     }
 
     pub fn stop(&self) {

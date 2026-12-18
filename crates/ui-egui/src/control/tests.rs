@@ -957,3 +957,129 @@ fn shared_base64_retains_control_wire_bytes() {
         assert_eq!(craft_mime::base64::STANDARD.decode(&encoded).unwrap(), bytes[..len]);
     }
 }
+
+/// A request on the person's own channel may write anywhere on this computer, but a path on
+/// another computer is refused from its text before anything opens it: an export command's and a
+/// screenshot's alike. `127.0.0.1` is this computer, so the test reaches no other host.
+/// Whether `error` is the roots' refusal of a network path from its text, rather than an error from looking the
+/// share up (which would have contacted that computer).
+#[cfg(windows)]
+fn refused_as_a_network_path(error: &str) -> bool {
+    error.starts_with("automation path rejected: UNC paths are refused")
+}
+
+#[cfg(windows)]
+#[test]
+fn the_control_channel_refuses_paths_on_another_computer() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    warm(&mut a, &ctx);
+    let remote = r"\\127.0.0.1\no-such-share";
+    let params = json!({"command": "file.export_session_text", "params": {"path": format!(r"{remote}\info.txt")}});
+    let (req, reply) = ControlRequest::new("engine.execute", params);
+    run_request(&mut a, &ctx, &req);
+    let v = reply.try_recv().expect("the export replies at once");
+    assert!(v["error"].as_str().is_some_and(refused_as_a_network_path), "{v}");
+
+    let reply = request(&mut a, Some(&PathBuf::from(format!(r"{remote}\shot.png"))));
+    let out = frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192));
+    let callback = take_callback(&out).expect("the screenshot is admitted");
+    callback.complete(Arc::new(ColorImage::filled([800, 600], Color32::BLUE)));
+    let _ = ctx.run_logic(&raw_input(800.0, 600.0, 8192), |ctx| a.logic(ctx));
+    let v = reply.try_recv().expect("one screenshot reply");
+    assert!(v["error"].as_str().is_some_and(refused_as_a_network_path), "{v}");
+}
+
+/// A scripted Cmd/Ctrl+C or X in a text field acts on the field, but what it copies never reaches the OS clipboard
+/// (#1473): the copy from a host key press does.
+#[test]
+fn a_scripted_selection_in_a_text_field_is_not_published_for_primary() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let keys = a.engine.session().track_by_name("Keys").unwrap().id;
+    a.dialogs.open_rename_track(keys, "Keys");
+    warm(&mut a, &ctx);
+    let settled =
+        |out: &egui::FullOutput| out.platform_output.commands.iter().filter(|c| matches!(c, egui::OutputCommand::TextSelectionSettled(_))).count();
+    let command = if ctx.os() == egui::os::OperatingSystem::Mac {
+        egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE }
+    } else {
+        egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }
+    };
+    // A user's End then Ctrl+A reselects the name, and the finished frame reports it.
+    let mut host = 0;
+    for (key, modifiers) in [(egui::Key::End, egui::Modifiers::NONE), (egui::Key::A, command)] {
+        let mut raw = raw_input(800.0, 600.0, 8192);
+        for pressed in [true, false] {
+            raw.events.push(egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers });
+        }
+        host += settled(&frame(&mut a, &ctx, raw));
+    }
+    assert!(host > 0, "a user's selection is reported");
+    // The same keys through `ui.key` reselect it too, but no frame reports it.
+    let mut scripted = 0;
+    for params in [json!({"key": "End"}), json!({"key": "A", "cmd": true})] {
+        let (req, reply) = ControlRequest::new("ui.key", params);
+        assert!(handle(&mut a, &ctx, &req).is_none());
+        for _ in 0..64 {
+            if !gesture_pending(&a) {
+                break;
+            }
+            scripted += settled(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+        }
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+    }
+    for _ in 0..4 {
+        scripted += settled(&frame(&mut a, &ctx, raw_input(800.0, 600.0, 8192)));
+    }
+    assert_eq!(scripted, 0, "a scripted selection was published for PRIMARY");
+}
+
+#[test]
+fn a_scripted_clipboard_chord_puts_nothing_on_the_system_clipboard() {
+    let (mut a, ctx) = (app(), egui::Context::default());
+    crate::framework::install_headless(&ctx);
+    a.advance_test_clock(Duration::ZERO);
+    warm(&mut a, &ctx);
+    let keys = a.engine.session().track_by_name("Keys").unwrap().id;
+    // The Rename Track field opens focused with the old name selected.
+    a.dialogs.open_rename_track(keys, "Keys");
+    warm(&mut a, &ctx);
+    let copies = |out: &egui::FullOutput| {
+        out.platform_output.commands.iter().filter(|c| matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_))).count()
+    };
+    let modifiers = if ctx.os() == egui::os::OperatingSystem::Mac {
+        egui::Modifiers { mac_cmd: true, command: true, ..egui::Modifiers::NONE }
+    } else {
+        egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE }
+    };
+    let mut raw = raw_input(800.0, 600.0, 8192);
+    for pressed in [true, false] {
+        raw.events.push(egui::Event::Key { key: egui::Key::C, physical_key: None, pressed, repeat: false, modifiers });
+    }
+    assert_eq!(copies(&frame(&mut a, &ctx, raw)), 1, "a host Ctrl+C in the field copies its text");
+    let scripted = |a: &mut SoundApp, key: &str| {
+        let (req, reply) = ControlRequest::new("ui.key", json!({"key": key, "cmd": true}));
+        assert!(handle(a, &ctx, &req).is_none());
+        let mut published = 0;
+        for _ in 0..64 {
+            if !gesture_pending(a) {
+                break;
+            }
+            published += copies(&frame(a, &ctx, raw_input(800.0, 600.0, 8192)));
+        }
+        assert_eq!(reply.try_recv().unwrap()["ok"], true);
+        assert_eq!(published, 0, "scripted {key} published a copy");
+    };
+    for key in ["c", "x"] {
+        scripted(&mut a, key);
+    }
+    // A scripted chord stays a key in the field: it is no clipboard event, so the cut did nothing.
+    assert!(matches!(&a.dialogs.open, Some(crate::dialogs::Dialog::RenameTrack { name, .. }) if name == "Keys"));
+    // With nothing focused the chord runs Edit › Copy on the clips, and still writes no system clipboard.
+    a.dialogs.open = None;
+    warm(&mut a, &ctx);
+    scripted(&mut a, "c");
+}

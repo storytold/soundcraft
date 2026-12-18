@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-11 · **Change:** minor (G-02: `setup.midi_input_devices` switches the devices in the app; previously trivial: G-05: embedded CLAP editors on macOS; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-18 · **Change:** trivial (G-05: embedded CLAP editors on macOS; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -30,7 +30,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-13 | Sidechain inputs, ARA, out-of-process plugin sandboxing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 30–50 |
 | G-14 | Windows/Linux/Web exercised only lightly at runtime; no PR CI running the tests | Platforms / Stability | this file | 20–40 |
 | G-15 | Elastic Audio depth: one algorithm, no Elastic Pitch | Features | [target-app-parity.md](target-app-parity.md) | 30–45 |
-| G-16 | Session templates, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
+| G-16 | Template browser, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
 | G-17 | Video: HEVC/DNx decode, video export, external timecode | Features / Formats | [file-format-parity.md](file-format-parity.md) | 30–50 |
 | G-18 | Speech-to-text transcription | AI | this file | 30–50 |
 | G-19 | UI feel: shared craft-libs UI layer, generic plugin windows, shortcut collisions, pro-grade meters and scaling | UI/UX | [ui-parity.md](ui-parity.md) | 60–100 |
@@ -71,7 +71,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   in official builds (owner decision: Steinberg's SDK is proprietary or GPLv3), JACK, and
   verification on Linux. The mix still runs in fixed 512-sample blocks.
 - **Evidence:** code above; Playback Engine window says "Mix block size: 512 samples"; issue #42
-  (no input device selection, forced monitoring feedback with virtual routing).
+  (feedback with virtual routing; record-enable no longer forces input monitoring unless Options > Monitor Input on
+  Record-Enabled Tracks is on).
 - **Impact:** blocks tracking with any multichannel interface; latency makes overdubs hard.
 - **Estimate:** ≈ 25–40 h (device enumeration and selection, buffer size, duplex stream with one
   clock, ASIO feature build, per-channel I/O mapping into I/O Setup, latency reporting and
@@ -241,10 +242,10 @@ varispeed, high-quality offline) plus Elastic Pitch and warp-marker editing dept
 
 ### G-16. Session management
 
-Session templates, track-preset recall UI and browser, workspace/sound browser with previews,
-batch rename (new in 2026.4), disk-usage and relink depth remain. Track-preset saves capture the
-current hosted-plugin state before writing (#661); recall UI, partial recall and preset browsing remain
-tracked in #639. ≈ 25–40 h.
+A session template browser (Save As Template and New from a saved template are in), track-preset
+recall UI and browser, workspace/sound browser with previews, batch rename (new in 2026.4),
+disk-usage and relink depth remain. Track-preset saves capture the current hosted-plugin state before
+writing (#661); recall UI, partial recall and preset browsing remain tracked in #639. ≈ 25–40 h.
 
 ### G-17. Video and post
 
@@ -265,8 +266,9 @@ See [`ui-parity.md`](ui-parity.md). ≈ 60–100 h.
   `DockArea` (`docking.rs`), the framework dialog host, font loading, the Preferences draft, and
   from `craft-keymap` and `craft-theme` the chord types, shortcut overrides and the light or dark
   mode. Still SoundCraft's own: the menu bar (`menus.rs`; `craft-menu` is not a dependency yet),
-  the shortcut table (`shortcuts.rs`), the app's dialog windows, the `Tokens` colours
-  (`theme.rs`), the toolbar and the generic widgets (`widgets.rs`). Moving those onto
+  the shortcut table (`shortcuts.rs`), the app's dialog windows, most of the `Tokens` colours
+  (`theme.rs`; sixteen of them already resolve from a `craft-theme` definition), the toolbar
+  and the generic widgets (`widgets.rs`). Moving those onto
   `craft-menu`, `craft-keymap`, `craft-ui-panels`/`-patterns` and `craft-theme` takes six
   phases, each one PR or a short series that keeps behaviour: repin craft-libs, egui and winit
   (≈ 2 h, measured); shell and window (3–6 h); menus and keymap (18–28 h); dialogs (20–30 h);
@@ -298,8 +300,9 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-18 | trivial | G-05: embedded CLAP editors are hosted on macOS (#485) |
+| 2026-12-15 | trivial | G-01: record-enable no longer turns on input monitoring (only I does, or Options > Monitor Input on Record-Enabled Tracks), so the #42 evidence no longer cites forced monitoring; estimates unchanged |
 | 2026-12-11 | minor | G-02: `setup.midi_input_devices` switches the devices in the app (#1753); estimates unchanged |
-| 2026-12-10 | trivial | G-05: embedded CLAP editors are hosted on macOS (#485) |
 | 2026-12-09 | minor | G-19: add the shared craft-libs UI layer (menus, keymap, dialogs, theme tokens, generic widgets) in six phases, ≈ 70–115 h, none an alpha blocker; what is shared already is listed; Phases 0–2 (≈ 25–35 h) are inside G-19's estimate, Phases 3–5 (≈ 50–80 h) come on top. G-19 estimate unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |

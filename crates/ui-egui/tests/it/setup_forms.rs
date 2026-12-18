@@ -336,3 +336,31 @@ fn a_setup_form_opened_after_a_host_cancel_of_another_stays_open() {
         assert!(h.state().framework_dialogs.open_dialogs().iter().any(|d| d.key.as_deref() == Some(cmd)), "{cmd} is on the dialog host");
     }
 }
+
+#[test]
+fn a_template_of_spaces_leaves_the_rate_and_demo_rows_enabled() {
+    let mut h = harness(|app| menus::invoke_menu(app, "session.new", "File > New Session..."));
+    tab_to(&mut h, "Template");
+    type_over(&mut h, "   ");
+    h.run_steps(2);
+    for (role, label) in [(Role::ComboBox, "Sample Rate"), (Role::CheckBox, "Start from the demo session")] {
+        let row = h.query_by(|n| n.role() == role && n.label().is_some_and(|l| l.starts_with(label))).expect("the row");
+        assert!(!row.accesskit_node().is_disabled(), "{label} stays enabled: Create reads spaces as no template");
+    }
+}
+
+#[test]
+fn a_host_clients_ok_right_after_new_session_is_opened_again_creates_it() {
+    let mut h = harness(|app| menus::invoke_menu(app, "session.new", "File > New Session..."));
+    let id = h.state().framework_dialogs.open_dialogs().iter().find(|d| d.key.as_deref() == Some("session.new")).expect("New Session is open").id;
+    let ctx = h.ctx.clone();
+    // Between passes: a menu opens New Session again, which keeps the open form, and a host client names it and presses OK.
+    menus::invoke_menu(h.state_mut(), "session.new", "File > New Session...");
+    h.state_mut().framework_dialogs.set_json_field(&ctx, id, "name", json!("From the host")).unwrap();
+    // New Session holds its Create, so the press files the answer rather than closing the form: `session.new` answers it
+    // in the next pass, and the form closes only once the session is made.
+    assert!(!h.state_mut().framework_dialogs.confirm_by_id(&ctx, id), "the host presses Create, which waits for `session.new`");
+    h.run_steps(4);
+    assert_eq!(h.state().dialogs.open_name(), None, "Create closes New Session");
+    assert_eq!(h.state().engine.session().name, "From the host", "and makes the session the client named");
+}

@@ -9,10 +9,14 @@ use soundcraft_model::FileFormat;
 use soundcraft_model::{Clip, ClipContent, EditState, Session, SourceId, TrackId};
 use soundcraft_time::Samples;
 
-/// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state.
+/// Toggle (or set from `value`) a flag in `edit.flags`; returns the new state. Toggles only when
+/// `value` is left out: any other non-boolean (`"false"`, `0`, `null`) is an error that changes nothing.
 pub fn toggle_flag(e: &mut Engine, p: &Value, id: &str) -> Result<Value> {
+    let on = match p.get("value") {
+        None => !e.session().edit.flag(id),
+        Some(v) => v.as_bool().ok_or_else(|| bad(id, "value must be true or false, or left out to toggle"))?,
+    };
     let s = e.session_mut();
-    let on = p.get("value").and_then(Value::as_bool).unwrap_or(!s.edit.flag(id));
     s.edit.set_flag(id, on);
     Ok(json!({"flag": id, "value": on}))
 }

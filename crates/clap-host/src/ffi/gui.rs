@@ -270,6 +270,8 @@ impl GuiLink {
             set_size: vt.set_size,
         };
         sizer.set_target(Some(target), resizable);
+        #[cfg(any(windows, target_os = "macos", test))]
+        sizer.set_host(Arc::clone(&self.host));
         if let Some(win) = &mut g.window {
             win.set_sizer(&sizer);
             // The frame change of the new sizing border is not a user resize: the window gives
@@ -388,10 +390,12 @@ impl GuiLink {
                     s.requested(w, h);
                 }
                 if let Some(f) = GuiLink::vt(&g).and_then(|v| v.set_size) {
+                    // A request for this size from inside the call (an echo) is dropped, or each
+                    // idle would apply it and ask again.
                     // SAFETY: live plugin with a created embedded GUI, main thread. The size is
                     // the plugin's own request, which it may already have applied and so decline
                     // here: its answer changes nothing.
-                    unsafe { f(g.plugin, w, h) };
+                    self.host.tell_size(w, h, || unsafe { f(g.plugin, w, h) });
                 }
             }
             if g.window.as_ref().is_some_and(|w| !w.is_visible()) {

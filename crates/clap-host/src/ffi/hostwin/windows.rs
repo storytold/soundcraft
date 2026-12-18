@@ -529,6 +529,9 @@ mod tests {
                     let _applying = sizer.applying();
                     window.set_resizable(true);
                 }
+                // A new window is hidden: show it, so that the close has something to hide.
+                window.raise();
+                assert!(window.is_visible(), "the window shows before it is closed");
                 // SAFETY: WM_SIZE to our own window, with the client size packed as Windows does.
                 unsafe { SendMessageW(h, WM_SIZE, 0, (1000 | (900 << 16)) as LPARAM) };
                 assert!(!window.is_visible(), "the close hid the window");

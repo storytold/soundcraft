@@ -1,5 +1,7 @@
 #[cfg(any(windows, target_os = "macos", test))]
-use super::clap_plugin;
+use super::host::HostState;
+#[cfg(any(windows, target_os = "macos", test))]
+use super::{Arc, clap_plugin};
 use super::{AtomicBool, AtomicU32, AtomicU64, Mutex, Ordering, PoisonError};
 
 // ---- editor resizes --------------------------------------------------------------------------
@@ -30,6 +32,10 @@ pub(crate) struct GuiSizer {
     /// Teardown that had to wait for the call under `with_target` to return (the instance was
     /// dropped from inside it): run right after that call, on the same thread.
     after: Mutex<Option<Teardown>>,
+    /// The plugin's host state: a `request_resize` echoed from a user resize's `set_size` is
+    /// dropped there (see `HostState::tell_size`).
+    #[cfg(any(windows, target_os = "macos", test))]
+    host: std::sync::OnceLock<Arc<HostState>>,
     /// Tests: told once when a `set_target` from another thread is about to wait for the lock.
     #[cfg(test)]
     pub(super) on_wait: Mutex<Option<std::sync::mpsc::Sender<()>>>,
@@ -81,6 +87,8 @@ impl GuiSizer {
             applying: AtomicU32::new(0),
             last: AtomicU64::new(0),
             after: Mutex::new(None),
+            #[cfg(any(windows, target_os = "macos", test))]
+            host: std::sync::OnceLock::new(),
             #[cfg(test)]
             on_wait: Mutex::new(None),
         };
@@ -94,6 +102,13 @@ impl GuiSizer {
 
     fn pending(&self) -> std::sync::MutexGuard<'_, Option<Option<SizeTarget>>> {
         self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Names the plugin's host state, for dropping the echo of a `request_resize` made from
+    /// inside a user resize's `set_size`.
+    #[cfg(any(windows, target_os = "macos", test))]
+    pub(super) fn set_host(&self, host: Arc<HostState>) {
+        let _ = self.host.set(host);
     }
 
     /// Runs `f` on the plugin under the target lock (`None` without one). A target change
@@ -232,7 +247,12 @@ impl GuiSizer {
                     // SAFETY: live plugin with a created, parented GUI (the editor link takes the
                     // target away before destroying it, deferred to here when that happens inside
                     // this call); main thread.
-                    Some(f) => unsafe { f(t.plugin, aw, ah) },
+                    // A request for this size from inside the call (the plugin echoing it) is
+                    // dropped, or the next `idle` would apply it and call `set_size` again.
+                    Some(f) => match self.host.get() {
+                        Some(host) => host.tell_size(aw, ah, || unsafe { f(t.plugin, aw, ah) }),
+                        None => unsafe { f(t.plugin, aw, ah) },
+                    },
                     None => false,
                 };
             // So may `set_size`: the window is then left to the close, and the size forgotten.
@@ -306,6 +326,30 @@ mod tests {
             s.set_target(None, false);
         }
         !REFUSE.load(Ordering::Relaxed)
+    }
+
+    /// The host state the echoing fake plugin below requests its size through.
+    static ECHO_HOST: Mutex<Option<Arc<HostState>>> = Mutex::new(None);
+
+    /// Answers `set_size` by requesting the same size back.
+    unsafe extern "C" fn echoing_set_size(_p: *const clap_plugin, w: u32, h: u32) -> bool {
+        if let Some(host) = ECHO_HOST.lock().unwrap().clone() {
+            host.request_resize(w, h);
+        }
+        true
+    }
+
+    #[test]
+    fn a_size_echoed_from_set_size_of_a_user_resize_is_dropped() {
+        let host = Arc::new(HostState::default());
+        *ECHO_HOST.lock().unwrap() = Some(Arc::clone(&host));
+        let sizer = GuiSizer::new(320, 240);
+        sizer.set_host(Arc::clone(&host));
+        sizer.set_target(Some(SizeTarget { plugin: std::ptr::null(), adjust_size: Some(fake_adjust), set_size: Some(echoing_set_size) }), true);
+        sizer.user_resized(500.0, 400.0, |_, _| panic!("accepted as is"));
+        assert_eq!(sizer.last(), (500, 400));
+        assert_eq!(host.gui_resize.load(Ordering::Relaxed), 0, "the echo is not left for the next idle");
+        *ECHO_HOST.lock().unwrap() = None;
     }
 
     #[test]

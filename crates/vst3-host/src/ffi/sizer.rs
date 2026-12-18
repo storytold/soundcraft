@@ -226,7 +226,8 @@ impl ViewSizer {
 
     /// Whether a user resize is being negotiated with the view: a `resizeView` from inside it
     /// (a plugin pumping a nested event loop in `checkSizeConstraint`) is refused, since the
-    /// window is about to take the negotiated size instead.
+    /// window is about to take the negotiated size instead. Not while the view takes the size
+    /// in `onSize`: a resize it asks for there is its correction of that size.
     pub(super) fn user_negotiating(&self) -> bool {
         self.negotiating.load(Ordering::Relaxed)
     }
@@ -265,7 +266,7 @@ impl ViewSizer {
             return;
         }
         let _guard = self.applying();
-        let _negotiating = self.negotiate();
+        let negotiating = self.negotiate();
         self.with_view(|view| {
             let (cw, ch) = constrain_view(view, w, h);
             // `checkSizeConstraint` may pump a nested event loop that closes the editor: the
@@ -287,12 +288,19 @@ impl ViewSizer {
             if self.last() == (cw, ch) {
                 return;
             }
+            // The negotiation is over: a `resizeView` from inside `onSize` is the plugin
+            // correcting its size to the one it was just given, and is served.
+            drop(negotiating);
+            let before = self.last();
             // The size is remembered only once the view took it: a refused size is offered again.
             // SAFETY: valid, attached view (the editor link takes it away before `removed`,
             // deferred to here when that happens inside this call); main thread; `r` is a
             // writable local rect.
             if unsafe { view.onSize(&mut r) } == sb::kResultOk {
-                self.set_last(cw, ch);
+                // A size the plugin set itself from inside `onSize` stays the view's size.
+                if self.last() == before {
+                    self.set_last(cw, ch);
+                }
                 return;
             }
             // Refused: the window goes back to the size the view last took, as for a plugin
@@ -831,6 +839,24 @@ mod tests {
         let mut r = sb::ViewRect { left: 0, top: 0, right: 333, bottom: 222 };
         // SAFETY: our own frame, called with the attached view and a valid rect.
         assert_eq!(unsafe { f.resizeView(view.as_ptr(), &mut r) }, sb::kResultOk);
+    }
+
+    /// A plugin `resizeView` from inside the `onSize` of a user resize (the view correcting the
+    /// size it was just given) is served, and its size is the one the view keeps.
+    #[test]
+    fn a_plugin_resize_from_on_size_of_a_user_resize_is_served() {
+        let fake = ComWrapper::new(SizedView::new());
+        let view = fake.to_com_ptr::<sb::IPlugView>().unwrap();
+        let sizer = Arc::new(ViewSizer::new(320.0, 240.0));
+        // No window (null): only the negotiation runs.
+        let frame = ComWrapper::new(PlugFrame::new(std::ptr::null_mut(), sizer.clone()));
+        let f = frame.to_com_ptr::<sb::IPlugFrame>().unwrap();
+        sizer.set_view(Some(view.clone()), true);
+        *fake.frame.lock().unwrap() = Some((f.clone(), view.as_ptr() as usize));
+        sizer.user_resized(500.0, 400.0, |_, _| panic!("accepted as is"));
+        assert_eq!(*fake.answers.lock().unwrap(), vec![sb::kResultOk], "the view's own resize was refused");
+        assert_eq!(*fake.sizes.lock().unwrap(), vec![(500, 400), (333, 222)]);
+        assert_eq!(sizer.last(), (333.0, 222.0), "the size the view corrected to is the one it keeps");
     }
 
     /// A size the view refuses in `onSize` is not remembered as given, and the window goes back at

@@ -6,6 +6,11 @@
 //! through MasterMobs to SourceMobs with a WAVE or PCM descriptor and one external NetworkLocator.
 //! Anything else in an audio slot aborts instead of producing a misleading montage.
 //!
+//! [`read_turnover_from`] is a second, more permissive reader (craft-libs' turnover reader) that
+//! the engine tries first. For linked WAV and OP-Atom MXF edits it bypasses clip gain, pan and
+//! inserts, turns dissolves into hard cuts at their cut points and keeps selected silence, and
+//! says so in a per-track warning; only when it refuses a file does [`read_aaf`] get a turn.
+//!
 //! No filesystem access happens here: the caller passes the opened AAF and a [`MediaResolver`]
 //! that turns a decoded locator path into checked media properties.
 //!
@@ -31,6 +36,12 @@
 //! - locator URLs are data: only local `file:` or scheme-less paths, never `..`, and a relative
 //!   locator resolves under the AAF's folder (see `locator_path`). A file that cannot be found
 //!   is reported and its edits skipped; it does not abort the import.
+//!
+//! These caps are [`read_aaf`]'s. [`read_turnover_from`] parses with craft-libs' own bounds:
+//! at most 400,000 directory entries, 32 MiB per stream and 100,000 audio components, with the
+//! file length measured once on open and no read past it. Its mob walk is bounded by the
+//! directory cap. The locator rules above apply to both readers, as both resolve through
+//! `locator_path` and the caller's [`MediaResolver`].
 use crate::{ImportClip, ImportError, ImportTrack, Media, Plan, Rational, TimecodeRate};
 use craft_aaf::aaf::linked_audio::{AudioFileDescriptor, DescriptorFieldError, DescriptorKind, DescriptorProperty};
 use craft_aaf::aaf::properties::{Properties, Property, PropertyError};
@@ -45,6 +56,18 @@ use std::{
 type Result<T> = std::result::Result<T, ImportError>;
 fn fail(s: impl Into<String>) -> ImportError {
     ImportError(s.into())
+}
+
+fn no_audio_sources<'a>(mut paths: impl Iterator<Item = &'a str>) -> ImportError {
+    let Some(first) = paths.next() else {
+        return fail("AAF composition contains no audio sources to import");
+    };
+    let mut message = format!("Missing media: none of the referenced files were found: {first}");
+    for path in paths {
+        message.push_str(", ");
+        message.push_str(path);
+    }
+    fail(message)
 }
 
 /// Upper bound on mobs, slots, components and collection entries.
@@ -106,7 +129,8 @@ const SF_WEAK_REF: u16 = 0x02;
 pub struct MediaInfo {
     /// Absolute, resolved path of the file that will be imported.
     pub path: String,
-    /// The resolved locator path when the caller substituted another file (explicit relink).
+    /// The locator's path as the AAF gives it (decoded, not looked up) when the caller substituted
+    /// another file (explicit relink).
     pub relinked_from: Option<String>,
     pub channels: u16,
     pub frames: u64,
@@ -948,9 +972,8 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     for m in &b.missing {
         b.warnings.push(format!("Missing media: {}; locator={}; {} edit(s) skipped", m.path, m.url, m.edits));
     }
-    if b.sources.is_empty() && !b.missing.is_empty() {
-        let names: Vec<&str> = b.missing.iter().map(|m| m.path.as_str()).collect();
-        return Err(fail(format!("Missing media: none of the referenced files were found: {}", names.join(", "))));
+    if b.sources.is_empty() {
+        return Err(no_audio_sources(b.missing.iter().map(|m| m.path.as_str())));
     }
     let mut rates: Vec<u32> = b.sources.iter().map(|s| s.sample_rate).collect();
     rates.sort_unstable();
@@ -973,14 +996,14 @@ pub fn read_aaf<F: Read + Seek>(file: F, options: &AafOptions, media: &mut dyn M
     })
 }
 
-/// Reads a turnover whose sound is in MXF files: one mono OP-Atom file per recording, named by its
-/// file package. `None` when the AAF has no such sound (or the shared reader can't read it), and
-/// [`read_aaf`] reads it instead. A recording is not looked for here, so its edits are kept even
-/// when no drive that holds it is connected; the turnover's WAVs are found and checked as
-/// [`read_aaf`] does.
-pub fn read_turnover(bytes: &[u8], options: &AafOptions, media: &mut dyn MediaResolver) -> Option<Result<Plan>> {
-    let cut = turnover::read(bytes, options.composition).ok()?;
-    cut.sources.iter().any(op_atom).then(|| turnover_plan(cut, options, media))
+/// Read linked WAV and OP-Atom edits from an open AAF. Leave the file handle and
+/// media access policy to the host, which can retry older WAV files via [`read_aaf`].
+/// An OP-Atom recording (one mono MXF file, named by its file package) is not looked for here,
+/// so its edits are kept even when no drive that holds it is connected; the turnover's WAVs are
+/// found and checked as [`read_aaf`] does.
+pub fn read_turnover_from(reader: impl Read + Seek + Send + 'static, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
+    let cut = turnover::read_from(reader, options.composition).map_err(|e| fail(e.to_string()))?;
+    turnover_plan(cut, options, media)
 }
 
 /// Whether the descriptor names an MXF file. The locator can only say so for a file the descriptor
@@ -991,6 +1014,9 @@ fn op_atom(src: &turnover::FileSource) -> bool {
 }
 
 fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn MediaResolver) -> Result<Plan> {
+    // Preserve the old WAV-only channel rules. Mixed MXF turnovers already allow
+    // editorial channel numbers on independent mono recordings.
+    let wav_only = !cut.sources.iter().any(op_atom);
     let mut warnings = cut.warnings;
     warnings.push("AAF imports audio edits. Plugins, routing and automation are not transferred.".into());
     let mut sources: Vec<Media> = Vec::new();
@@ -1014,26 +1040,41 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
             (path, 1, Some(identity))
         } else {
             let locator = locator.ok_or_else(|| fail(format!("{}: no file locator", src.name)))??;
+            if wav_only && src.physical_track.unwrap_or(0) > 1 {
+                // Name the linked file, which an unnamed source still has, as the checks below do.
+                let file = locator.display().to_string();
+                let file = if src.name.is_empty() { file } else { format!("{file} ({})", src.name) };
+                return Err(fail(format!("Physical channel selection / split stereo unsupported: {file}")));
+            }
             let info = match media.resolve(&locator) {
                 Ok(info) => info,
                 Err(MediaError::Missing(path)) => {
-                    missing.push((i, path));
+                    missing.push((i, path, src.locator.clone().unwrap_or_default()));
                     placed.push(None);
                     continue;
                 }
                 Err(MediaError::Invalid(msg)) => return Err(fail(msg)),
             };
-            if let Some(from) = info.relinked_from {
+            if let Some(from) = &info.relinked_from {
                 warnings.push(format!("Relinked {from} -> {}", info.path));
             }
-            if info.sample_rate != src.sample_rate || info.frames != src.frames {
-                return Err(fail("Descriptor/file sample rates or lengths differ"));
+            // Name the resolved file, so a turnover of many files says which one to fix; the
+            // source's own name, when it has one, follows as context.
+            let file = if src.name.is_empty() { info.path.clone() } else { format!("{} ({})", info.path, src.name) };
+            if !matches!(info.channels, 1 | 2) {
+                return Err(fail(format!("Only mono/stereo PCM WAV supported: {file}")));
+            }
+            if info.sample_rate != src.sample_rate {
+                return Err(fail(format!("Descriptor/file sample rates differ: {file}")));
+            }
+            if info.frames != src.frames {
+                return Err(fail(format!("Descriptor/file lengths differ: {file}")));
             }
             if src.channels.is_some_and(|n| n != u32::from(info.channels)) {
-                return Err(fail("Descriptor/file channel counts differ"));
+                return Err(fail(format!("Descriptor/file channel counts differ: {file}")));
             }
             if src.physical_track.unwrap_or(0) > 0 && info.channels != 1 {
-                return Err(fail("Physical channel selection unsupported"));
+                return Err(fail(format!("Physical channel selection unsupported: {file}")));
             }
             (info.path, info.channels, None)
         };
@@ -1043,7 +1084,7 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         sources.push(Media { file_reference, key: i.to_string(), name, path, channels, frames: src.frames, sample_rate: src.sample_rate });
     }
     let Some(sample_rate) = sources.first().map(|s| s.sample_rate) else {
-        return Err(fail("Missing media: none of the referenced files were found"));
+        return Err(no_audio_sources(missing.iter().map(|(_, path, _)| path.as_str())));
     };
     if sources.iter().any(|s| s.sample_rate != sample_rate) {
         return Err(fail("Require at least one source and a single source sample rate; no resampling yet"));
@@ -1069,8 +1110,8 @@ fn turnover_plan(cut: turnover::Turnover, options: &AafOptions, media: &mut dyn 
         }
         tracks.push(ImportTrack { name: t.name, channels: channels.unwrap_or(1), clips });
     }
-    for (i, path) in missing {
-        warnings.push(format!("Missing media: {path}; {} edit(s) skipped", skipped.get(i).copied().unwrap_or(0)));
+    for (i, path, url) in missing {
+        warnings.push(format!("Missing media: {path}; locator={url}; {} edit(s) skipped", skipped.get(i).copied().unwrap_or(0)));
     }
     let (timecode_start, frame_rate) = match cut.timecode {
         Some((start, rate, drop)) => (rational(start), Some(TimecodeRate { rate: rational(rate), drop })),
