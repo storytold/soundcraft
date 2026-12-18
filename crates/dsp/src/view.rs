@@ -1,8 +1,8 @@
 //! What a built-in plugin's window can draw beyond its parameter list.
 //!
 //! The description is plain data beside each plugin's parameter table: which parameters make up an
-//! equalizer band, and how to compute the curve the window draws. The plugin window and the Mix
-//! window's EQ curve read the same description, and nothing here depends on a UI toolkit.
+//! equalizer band, and how to compute the curve the window draws. The plugin window reads it, and
+//! nothing here depends on a UI toolkit.
 
 use crate::PluginInfo;
 

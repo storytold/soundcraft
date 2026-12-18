@@ -14,6 +14,13 @@
 //! units (Hz, dB, Q, ms), converts them with the engine's own knob maps, packs them and pushes the
 //! ones that moved before each block. The magnitude response for drawing ([`cleanq_response`],
 //! [`cleanq_band_response`]) goes through the same filter design as the audio.
+//!
+//! A fresh instance filters from sample zero: its first block with audio first seats the current
+//! settings through the live reset, so the bands, output, invert, solo and auto gain start at
+//! their targets. This is an intentional departure from CleanQ's FreeDAWm version, where a fresh instance
+//! passes its first 15 samples dry (until the first control step) and glides its smoothed values
+//! from their defaults. Later blocks are unchanged: parameter changes reach the engine before the
+//! block and take effect at its control steps, every 16 samples.
 
 pub mod dsp;
 
@@ -238,7 +245,8 @@ pub struct CleanQ {
     channels: usize,
     sample_rate: f64,
     /// It has processed audio: `prepare` and `reset` are then live resets ([`CleanQ::live`]);
-    /// before that they are a fresh start.
+    /// before that they are a fresh start, and the first block with audio seats the settings with
+    /// a live reset before its first sample. An empty block does not count.
     processed: bool,
 }
 
@@ -331,8 +339,6 @@ impl Plugin for CleanQ {
         self.channels = sane_channels(channels);
         self.sample_rate = f64::from(sane_sr(sample_rate));
         if self.processed {
-            // Reseed in the channel mode it will play in, so the first block decodes as it should.
-            self.dsp.set_mono(self.channels == 1);
             self.live();
             return;
         }
@@ -351,23 +357,17 @@ impl Plugin for CleanQ {
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
         let nc = self.channels.min(io.len());
-        // An empty block plays nothing, so it must not count as the first one.
-        if nc == 0 || frames == 0 || io[..nc].iter().all(Vec::is_empty) {
+        if nc == 0 {
             return;
         }
-        let mono = nc == 1;
-        if self.processed && self.dsp.mono() != mono {
-            // Fewer channels than prepared for: decode the bands for them before this block.
-            self.dsp.set_mono(mono);
-            self.live();
-        } else if self.processed {
-            self.push_params();
-        } else {
-            // The first block starts from the settings, not from the defaults gliding to them
-            // after the first control tick: as a reset does on an insert that has played.
+        let has_audio = frames > 0 && io.iter().take(nc).any(|ch| !ch.is_empty());
+        if has_audio && !self.processed {
+            // The first block with audio: every value pushed and seated at its target, so the
+            // bands filter from sample zero (the FreeDAWm version passes its first 15 samples dry).
             self.processed = true;
-            self.dsp.set_mono(mono);
             self.live();
+        } else {
+            self.push_params();
         }
         flush_non_finite(io, nc, frames);
         self.dsp.process(io, nc, frames);

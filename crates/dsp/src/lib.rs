@@ -149,6 +149,53 @@ impl ParamInfo {
             Unit::None => format!("{v:.2}"),
         }
     }
+
+    /// Reads a typed value the way [`format`](Self::format) writes it: a number with this parameter's
+    /// unit or none ("-6 dB", "-6", "2.5 kHz", "2.5k", "120 ms", "50%", "4:1"), seconds and
+    /// milliseconds for each other, "-inf" for the bottom of a decibel range, and a choice's label or
+    /// On/Off. The value is not held to the range; [`clamp`](Self::clamp) does that. Text that is no
+    /// number, names a unit that doesn't fit, or is a number too large for an `f32` ("1e40 Hz") is
+    /// `None`.
+    pub fn parse(&self, text: &str) -> Option<f32> {
+        self.parse_with_decimal(text, '.')
+    }
+
+    /// Like [`parse`](Self::parse), with `decimal` read as the decimal mark as well as '.', so a field
+    /// that writes "-6,5 dB" in a decimal-comma region reads that text back.
+    pub fn parse_with_decimal(&self, text: &str, decimal: char) -> Option<f32> {
+        let text = text.trim().to_lowercase();
+        match self.unit {
+            Unit::Choice => {
+                return self.choices.iter().position(|c| c.to_lowercase() == text).map(|i| i as f32);
+            }
+            Unit::Toggle => match text.as_str() {
+                "on" => return Some(1.0),
+                "off" => return Some(0.0),
+                _ => {}
+            },
+            Unit::Db if text.strip_suffix("db").unwrap_or(&text).trim_end() == "-inf" => return Some(self.min),
+            _ => {}
+        }
+        let text = if decimal == '.' { text } else { text.replace(decimal, ".") };
+        let end = text.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | '-' | '+' | 'e'))).unwrap_or(text.len());
+        let (number, unit) = text.split_at(end);
+        if number.is_empty() || !number.starts_with(|c: char| c.is_ascii_digit() || matches!(c, '.' | '-' | '+')) {
+            return None;
+        }
+        let n: f64 = number.parse().ok()?;
+        let scale = match (self.unit, unit.trim()) {
+            (_, "") => 1.0,
+            (Unit::Db, "db") | (Unit::Hz, "hz") | (Unit::Ms, "ms") | (Unit::Percent, "%") | (Unit::Ratio, ":1") => 1.0,
+            (Unit::Hz, "k" | "khz") => 1000.0,
+            (Unit::Ms, "s") => 1000.0,
+            (Unit::Seconds, "s") => 1.0,
+            (Unit::Seconds, "ms") => 0.001,
+            (Unit::Semitones, "st") | (Unit::Cents, "ct") => 1.0,
+            _ => return None,
+        };
+        let v = (n * scale) as f32;
+        v.is_finite().then_some(v)
+    }
 }
 
 /// Static description of a plugin.
@@ -285,9 +332,11 @@ pub trait PluginEditor: Send {
     /// Closes the editor window.
     fn close(&mut self);
     fn is_open(&self) -> bool;
-    /// Call every UI frame while open: services the plugin's GUI requests, notices a window the
-    /// user closed, and returns parameter edits made in the editor as `(param id, value)` in
-    /// SoundCraft units (ids and ranges of [`PluginInfo::params`]).
+    /// Call every UI frame while the handle exists, not only while [`PluginEditor::is_open`]:
+    /// services the plugin's GUI requests, notices a window the user closed, finishes a close
+    /// that had to wait for a plugin call to return (the editor reads as closed meanwhile), and
+    /// returns parameter edits made in the editor as `(param id, value)` in SoundCraft units (ids
+    /// and ranges of [`PluginInfo::params`]).
     fn idle(&mut self) -> Vec<(String, f32)>;
     /// True once after the plugin said its state changed in a way its parameters don't show
     /// (CLAP `state.mark_dirty`), so the session stores the new state.

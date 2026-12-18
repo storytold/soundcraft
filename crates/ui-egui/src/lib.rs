@@ -37,6 +37,9 @@ mod name_fit;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
+pub mod plugin_browser;
+pub mod plugin_manager;
+pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
@@ -73,6 +76,7 @@ mod capture;
 mod services;
 mod solo_mute;
 mod state;
+mod track_reorder;
 
 #[cfg(test)]
 mod exit_hook_tests;
@@ -81,7 +85,8 @@ mod exit_hook_tests;
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
-pub use state::{DragSource, MainWindow};
+pub use state::{DragSource, InsertDrag, MainWindow};
+pub use track_reorder::DROP_MARKER_WIDTH;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
 /// (a Nightly build's exact feed version), so About and diagnostics never guess it.
@@ -116,6 +121,12 @@ pub struct UiState {
     pub show_memory_locations: bool,
     pub show_big_counter: bool,
     pub show_undo_history: bool,
+    /// The Plugin Manager window.
+    pub show_plugins: bool,
+    /// The Plugin Browser window.
+    pub show_plugin_browser: bool,
+    /// The slot panel, filling an empty insert slot.
+    pub show_plugin_slot: bool,
     pub show_session_info: bool,
     pub show_audio_health: bool,
     pub show_about: bool,
@@ -155,6 +166,18 @@ pub struct UiState {
     pub announcements: u64,
     pub show_automation: bool,
     pub show_color_palette: bool,
+    /// Color Palette's Hold: the swatch marked as chosen stays on `color_palette_held` while the selection changes.
+    #[serde(skip)]
+    pub color_palette_hold: bool,
+    /// The colour Hold keeps marked: the selected track's when Hold went on, then whatever the palette applies.
+    #[serde(skip)]
+    pub color_palette_held: Option<[u8; 3]>,
+    /// What the Color Palette colours.
+    #[serde(skip)]
+    pub color_palette_target: crate::panels::PaletteTarget,
+    /// The group or memory location id the Color Palette colours, when it colours one.
+    #[serde(skip)]
+    pub color_palette_item: Option<u64>,
     pub show_disk_usage: bool,
     pub show_system_usage: bool,
     pub show_task_manager: bool,
@@ -210,6 +233,15 @@ pub struct UiState {
     pub midi_inputs_off: Vec<String>,
 }
 
+impl UiState {
+    /// Has screen readers hear the status line's current message (see `app::status_live_region`),
+    /// again even when it is the same as the last one.
+    pub(crate) fn announce_status(&mut self) {
+        self.announcement.clone_from(&self.status);
+        self.announcements += 1;
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
         UiState {
@@ -224,6 +256,9 @@ impl Default for UiState {
             show_memory_locations: false,
             show_big_counter: false,
             show_undo_history: false,
+            show_plugins: false,
+            show_plugin_browser: false,
+            show_plugin_slot: false,
             show_session_info: false,
             show_audio_health: false,
             show_about: false,
@@ -244,6 +279,10 @@ impl Default for UiState {
             announcements: 0,
             show_automation: false,
             show_color_palette: false,
+            color_palette_hold: false,
+            color_palette_held: None,
+            color_palette_target: crate::panels::PaletteTarget::Tracks,
+            color_palette_item: None,
             show_disk_usage: false,
             show_system_usage: false,
             show_task_manager: false,
@@ -419,8 +458,26 @@ pub enum Gesture {
     },
 }
 
+/// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
+/// instance a command just gave `key`. The request holds for that instance only: once the document
+/// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
+pub(crate) struct DeferredOpen {
+    pub(crate) key: (TrackId, usize),
+    /// Whether the SoundCraft window opens (a kept one when `kept`), or only the plugin's own
+    /// editor, which was open without a window.
+    pub(crate) window: bool,
+    pub(crate) kept: bool,
+    epoch: u64,
+    generation: u64,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
+    /// The Plugin Manager.s table, search and settings.
+    pub plugin_manager: plugin_manager::PluginManager,
+    /// The Plugin Browser's filters, cards and keyboard place.
+    pub plugin_browser: plugin_browser::PluginBrowser,
+    pub plugin_slot: plugin_slot::SlotPanel,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,
@@ -492,6 +549,8 @@ pub struct SoundApp {
     pub preferences: preferences::PreferencesState,
     /// Bring the separate Mix window to the front on the next frame.
     pub(crate) focus_mix: bool,
+    /// The first PRE value per changed send, to speak only its final state on the next focused draw.
+    pending_send_pre_fader: HashMap<(TrackId, usize), bool>,
     /// Scroll Into View: the track each window brings to its top (Edit) or left (Mix) when it
     /// next draws, so a window not on screen catches up when it is shown.
     pub(crate) edit_scroll_into_view: Option<TrackId>,
@@ -573,8 +632,13 @@ pub struct SoundApp {
     /// When the last settled UI pass (a rendered frame) ran. Frame statistics describe rendered
     /// frames, not layout passes or hidden logic ticks.
     last_rendered_tick: Option<web_time::Instant>,
-    /// An insert just picked from its menu, opened once the audio engine has its instance.
-    pub(crate) pending_open: Option<(TrackId, usize)>,
+    /// A plugin just picked or moved, opened once the audio engine has its instance (see
+    /// [`DeferredOpen`]).
+    pub(crate) pending_open: Option<DeferredOpen>,
+    /// The document epoch, and what the source held, when the current insert drag
+    /// started: a drop after either changed (another session opened, an Undo
+    /// mid-drag) moves nothing.
+    pub(crate) drag_origin: Option<(u64, String)>,
     last_rev: u64,
     /// The auditions playback was last given (`Engine::auditions_rev`).
     last_audition_rev: u64,
@@ -583,12 +647,17 @@ pub struct SoundApp {
     pub(crate) held_auditions: Vec<u64>,
     /// The plugin windows open last frame, so one that closed stops its audition.
     shown_plugin_windows: Vec<(TrackId, usize)>,
+    /// `Engine::state_generation_count` as of the last session handed to the player.
+    last_gen_count: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
     system_fonts: bool,
     /// The palette last applied to the context (light?), so visuals are set only on a change.
     theme_applied: Option<bool>,
+    /// The OS theme Follow System uses, as `before_input` read it, and the frame (`cumulative_frame_nr`) it is for. None
+    /// when that hook ran in Dark or Light, which read no OS theme.
+    frame_os_theme: Option<(u64, Option<egui::Theme>)>,
     /// Last panel host context, used to cancel renderer-owned gestures on explicit replacement.
     pub(crate) docking_context: Option<egui::Context>,
     /// The workspaces and panel specs the Edit and Mix docks show.

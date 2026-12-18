@@ -55,7 +55,7 @@ fn a_lone_band_shapes_the_curve_at_its_node() {
                         let mut set = params.clone();
                         set.push((gain, g));
                         let at = resp(&set, f);
-                        // At the node the curve has moved at least half way to the band's gain, in its direction, and no further.
+                        // At the node the curve has moved at least 45% of the way to the band's gain, in its direction, and no further.
                         assert!(
                             at * g.signum() >= 0.45 * g.abs() && at * g.signum() <= g.abs() + 0.1,
                             "{} {} at {f} Hz: {at} for {g}",

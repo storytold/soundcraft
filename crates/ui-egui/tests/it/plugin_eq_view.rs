@@ -1,5 +1,5 @@
 //! The EQ's response plot in its plugin window: each band's node edits that band's parameters and
-//! nothing else, through the same command as the parameter list, as one undo step per gesture.
+//! nothing else, through `mix.insert_params` (the command presets use), as one undo step per gesture.
 
 use egui::accesskit::Role;
 use egui::{Event, Modifiers, PointerButton, Pos2, Rect, vec2};

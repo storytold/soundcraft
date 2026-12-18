@@ -941,10 +941,11 @@ fn the_window_shows_only_the_editor() {
     h.state_mut().ui.plugin_windows.push((track, other));
     h.run_steps(3);
     // `get_by` also fails unless exactly one such window is open.
+    // A row can carry its label on more than one node (its name and its control), so any count.
     let rows_in = |h: &Harness<'_, SoundApp>, name: &str| {
         // A plugin window's title is "place · plugin · role".
         let w = h.get_by(|n| n.role() == Role::Window && n.label().is_some_and(|l| l.contains(&format!(" · {name} · "))));
-        ["Output", "Phase Invert", "Solo Band", "Band 1 Freq"].into_iter().filter(|l| w.query_by_label(l).is_some()).count()
+        ["Output", "Phase Invert", "Solo Band", "Band 1 Freq"].into_iter().filter(|l| w.query_all_by_label(l).next().is_some()).count()
     };
     assert_eq!(rows_in(&h, "CleanQ"), 0, "no generic rows under CleanQ's editor");
     assert!(rows_in(&h, "Auto Pan") > 0, "another plugin's window keeps its parameter list");

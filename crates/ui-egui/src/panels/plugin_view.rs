@@ -1,8 +1,9 @@
 //! The view drawn above a built-in plugin's parameters, from the plugin's own description
 //! (`soundcraft_dsp::PluginView`): an equalizer's response with a node per band.
 //!
-//! Every change goes through `mix.insert_params`, the command the parameter list and presets use, so
-//! the control channel, the CLI and agents reach the same values; a node's drag is one undo step.
+//! Every change goes through `mix.insert_params`, the command presets use (the parameter list's
+//! sliders use its one-value form, `mix.insert_param`), so the control channel, the CLI and agents
+//! reach the same values; a node's drag is one undo step.
 
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
@@ -76,7 +77,9 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
             // The wheel's turns are one step for as long as the pointer stays on the node.
             let run = if change.what == "q" { wheeled } else { 0 };
             let merge = format!("eq_node:{}:{slot}:{}:{}:{run}", tid.0, band.freq, change.what);
-            let _ = app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge);
+            if let Err(e) = app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge) {
+                app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+            }
         }
         if change.ends {
             app.engine.end_merge();
