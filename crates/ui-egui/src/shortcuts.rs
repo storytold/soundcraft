@@ -192,6 +192,23 @@ enum ShortcutInputEvent {
     Key { index: usize, key: Key, physical: Option<Key>, modifiers: Modifiers, repeat: bool },
 }
 
+#[derive(Clone, Copy)]
+struct MidiFocusRegion {
+    active: bool,
+    body: Option<egui::Rect>,
+    keyboard_area: Option<egui::Rect>,
+    layer: Option<egui::LayerId>,
+}
+
+impl MidiFocusRegion {
+    fn contains(self, ctx: &egui::Context, pos: egui::Pos2) -> bool {
+        self.active
+            && self.body.zip(self.keyboard_area).zip(self.layer).is_some_and(|((body, keyboard_area), layer)| {
+                body.contains(pos) && keyboard_area.contains(pos) && ctx.layer_id_at(pos) == Some(layer)
+            })
+    }
+}
+
 fn shortcut_input_events(ctx: &egui::Context) -> Vec<ShortcutInputEvent> {
     ctx.input(|input| {
         input
@@ -212,23 +229,17 @@ fn shortcut_input_events(ctx: &egui::Context) -> Vec<ShortcutInputEvent> {
 fn ordered_shortcut_events(
     app: &mut SoundApp,
     ctx: &egui::Context,
-    active: bool,
-    body: Option<egui::Rect>,
-    keyboard_area: Option<egui::Rect>,
-    layer: Option<egui::LayerId>,
+    focus_region: MidiFocusRegion,
     scripted: &[usize],
     input_events: Vec<ShortcutInputEvent>,
 ) -> Vec<(Key, Option<Key>, Modifiers, bool, bool)> {
-    let mut midi_focus = app.midi.keyboard_focus && active;
+    let mut midi_focus = app.midi.keyboard_focus && focus_region.active;
     app.midi.keyboard_focus = midi_focus;
     let mut events = Vec::new();
     for event in input_events {
         match event {
             ShortcutInputEvent::PointerPress(pos) => {
-                midi_focus = active
-                    && body.zip(keyboard_area).zip(layer).is_some_and(|((body, keyboard_area), layer)| {
-                        body.contains(pos) && keyboard_area.contains(pos) && ctx.layer_id_at(pos) == Some(layer)
-                    });
+                midi_focus = focus_region.contains(ctx, pos);
                 app.midi.keyboard_focus = midi_focus;
             }
             ShortcutInputEvent::Key { index, key, physical, modifiers, repeat } => {
@@ -249,8 +260,13 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
     let midi_layer = ctx.data(|data| data.get_temp::<egui::LayerId>(egui::Id::unique("soundcraft-midi-layer")));
     let midi_panel_active = app.ui.window == crate::MainWindow::Edit && midi_editor_drawn(app);
     let scripted = app.scripted_key_press_indices();
-    let events =
-        ordered_shortcut_events(app, ctx, midi_panel_active, midi_body, midi_keyboard_area, midi_layer, &scripted, shortcut_input_events(ctx));
+    let events = ordered_shortcut_events(
+        app,
+        ctx,
+        MidiFocusRegion { active: midi_panel_active, body: midi_body, keyboard_area: midi_keyboard_area, layer: midi_layer },
+        &scripted,
+        shortcut_input_events(ctx),
+    );
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
     // A floating window leaves the shortcuts working while one of its controls has the focus, even
     // a value box being typed in (below). Any other focused widget blocks them, with or without a

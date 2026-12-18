@@ -33,7 +33,7 @@ pub struct MidiEditorState {
     pub horizontal_zoom: f32,
     pub horizontal_scroll: f32,
     pub keyboard_focus: bool,
-    pub pending_zoom: Vec<(ClipId, bool)>,
+    pub needs_pitch_centering: bool,
 }
 
 impl MidiEditorState {
@@ -48,11 +48,8 @@ impl MidiEditorState {
     }
 
     pub(crate) fn zoom_horizontal_for_clip(&mut self, clip: ClipId, len_ticks: i64, zoom_in: bool) {
-        if self.clip == Some(clip) {
-            self.zoom_horizontal(len_ticks, zoom_in);
-        } else {
-            self.pending_zoom.push((clip, zoom_in));
-        }
+        self.switch_clip(clip);
+        self.zoom_horizontal(len_ticks, zoom_in);
     }
 
     /// Start editing `id`. Note indices only mean something inside one clip, so the selection and
@@ -62,6 +59,7 @@ impl MidiEditorState {
             self.clear_note_interaction();
             self.horizontal_zoom = 1.0;
             self.horizontal_scroll = 0.0;
+            self.needs_pitch_centering = true;
         }
         self.clip = Some(id);
     }
@@ -376,18 +374,17 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     let keys = Rect::from_min_max(pos2(full.min.x, roll.min.y), pos2(roll.min.x, roll.max.y));
     let vel = Rect::from_min_max(pos2(roll.min.x, roll.max.y + 4.0), pos2(roll.max.x, full.max.y - 2.0));
     ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-keyboard-area"), roll.union(keys).union(vel)));
-    // Vertical range: centre on the notes the first time.
-    let rows = (roll.height() / ROW_H).floor() as i32;
     if app.midi.clip != Some(cid) {
+        app.midi.switch_clip(cid);
+    }
+    // Vertical range: centre on the notes when the target changes, including a keyboard zoom
+    // before this draw pass has seen the new clip.
+    if app.midi.needs_pitch_centering {
+        let rows = (roll.height() / ROW_H).floor() as i32;
         let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
         let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
         app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
-        app.midi.switch_clip(cid);
-        for (target, zoom_in) in std::mem::take(&mut app.midi.pending_zoom) {
-            if target == cid {
-                app.midi.zoom_horizontal(len_ticks, zoom_in);
-            }
-        }
+        app.midi.needs_pitch_centering = false;
     }
     app.midi.horizontal_zoom = app.midi.horizontal_zoom.clamp(1.0, 16.0);
     let visible_ticks = (len_ticks as f32 / app.midi.horizontal_zoom).max(1.0);
@@ -1239,18 +1236,12 @@ mod tests {
     }
 
     #[test]
-    fn a_zoom_requested_before_target_clip_draw_is_applied_after_clip_reset() {
+    fn a_zoom_requested_before_target_clip_draw_keeps_the_target_pitch_recentering() {
         let mut view = MidiEditorState { clip: Some(ClipId(1)), horizontal_zoom: 4.0, horizontal_scroll: 400.0, ..Default::default() };
         view.zoom_horizontal_for_clip(ClipId(2), 4_800, true);
-        assert_eq!(view.clip, Some(ClipId(1)), "the viewport reset waits for drawing the new target");
-        assert_eq!(view.pending_zoom, [(ClipId(2), true)]);
-        view.switch_clip(ClipId(2));
-        for (target, zoom_in) in std::mem::take(&mut view.pending_zoom) {
-            if target == ClipId(2) {
-                view.zoom_horizontal(4_800, zoom_in);
-            }
-        }
-        assert_eq!(view.horizontal_zoom, 2.0, "the requested zoom survives the target reset");
+        assert_eq!(view.clip, Some(ClipId(2)));
+        assert_eq!(view.horizontal_zoom, 2.0, "the requested zoom applies immediately");
+        assert!(view.needs_pitch_centering, "the next draw still recenters the new target");
     }
 
     #[test]

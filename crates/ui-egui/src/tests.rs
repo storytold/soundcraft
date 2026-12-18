@@ -24,6 +24,7 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
     assert!(crate::midi_editor::target_clip(&app).is_some(), "the demo provides a MIDI clip");
     let body = ctx.data(|data| data.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).expect("the MIDI panel is front and drawn");
     let at = body.center();
+    let edit_zoom_before_midi_shortcut = app.engine.session().edit.zoom.samples_per_px;
     frame(
         &mut app,
         egui::RawInput {
@@ -49,7 +50,7 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
     );
     let edit_zoom = app.engine.session().edit.zoom.samples_per_px;
     assert_eq!(app.midi.horizontal_zoom, 2.0, "T zooms the focused piano roll on its first use");
-    assert_eq!(app.engine.session().edit.zoom.samples_per_px, edit_zoom, "MIDI zoom leaves the Edit timeline alone");
+    assert_eq!(edit_zoom, edit_zoom_before_midi_shortcut, "MIDI zoom leaves the Edit timeline alone");
 
     let key_event = |key, pressed| egui::Event::Key { key, physical_key: None, pressed, repeat: false, modifiers: egui::Modifiers::NONE };
     frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::T, false)], ..Default::default() });
@@ -71,9 +72,21 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
         },
     );
     assert_eq!(app.midi.horizontal_zoom, 1.0, "toolbar presses do not take piano-roll shortcut focus");
-    frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::T, false)], ..Default::default() });
+    assert!(app.engine.session().edit.zoom.samples_per_px < edit_zoom, "T remains the Edit timeline zoom outside the piano roll");
+    frame(
+        &mut app,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerButton { pos: toolbar, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+                key_event(egui::Key::T, false),
+            ],
+            ..Default::default()
+        },
+    );
 
     let before_text_key = app.midi.horizontal_zoom;
+    let edit_zoom_before_text_key = app.engine.session().edit.zoom.samples_per_px;
     let mut text = String::new();
     let mut out = ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| {
         app.logic(ui.ctx());
@@ -83,6 +96,7 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
     out.textures_delta.clear();
     frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::T, true)], ..Default::default() });
     assert_eq!(app.midi.horizontal_zoom, before_text_key, "a focused text field keeps T");
+    assert_eq!(app.engine.session().edit.zoom.samples_per_px, edit_zoom_before_text_key, "a focused text field also keeps the Edit zoom shortcut");
 }
 
 #[test]
