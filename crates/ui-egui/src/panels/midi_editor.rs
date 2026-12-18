@@ -819,6 +819,10 @@ fn drag_delta(current_pointer_tick: f32, pointer_tick_offset: f32, anchor_tick: 
     snap_delta(current_pointer_tick - pointer_tick_offset - anchor_tick as f32, grid_ticks)
 }
 
+fn drag_pointer_pos(response: &egui::Response) -> Option<egui::Pos2> {
+    (response.dragged() || response.drag_stopped()).then(|| response.interact_pointer_pos()).flatten()
+}
+
 /// Ticks between grid lines: the grid when its lines are more than [`MIN_GRID_PX`] apart, else
 /// as few common multiples of the grid and a bar as keep that spacing (so every line is a snap
 /// position and falls on a bar). The lines drawn are then bounded by the roll's width, however long
@@ -939,9 +943,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
             app.midi.band = None;
         }
     }
-    if resp.dragged()
-        && let (Some(d), Some(p)) = (&mut app.midi.drag, resp.interact_pointer_pos())
-    {
+    if let (Some(d), Some(p)) = (&mut app.midi.drag, drag_pointer_pos(&resp)) {
         d.dx_ticks = drag_delta(g.tick_at(p.x), d.pointer_tick_offset, d.anchor_tick, grid_ticks);
         d.dy_semi = -((p.y - d.start.y) / ROW_H).round() as i64;
     }
@@ -1233,6 +1235,50 @@ mod tests {
         assert_eq!(drag_delta(1_357.5, offset, anchor, 120), 120, "current pointer tick tracks a scroll or zoom without dropping the grab offset");
         assert_eq!(snap_delta(70.0, 120), 120, "positive drag deltas retain nearest-grid snapping");
         assert_eq!(snap_delta(-70.0, 120), -120, "negative drag deltas retain symmetric nearest-grid snapping");
+    }
+
+    #[test]
+    fn a_note_drag_uses_the_release_pass_pointer_after_a_view_change() {
+        let ctx = egui::Context::default();
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0));
+        let widget = Rect::from_min_size(Pos2::ZERO, vec2(120.0, 100.0));
+        let id = egui::Id::new("release_pass_drag");
+        let mut pass = |events| {
+            let mut response_state = (false, false, None);
+            let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
+                let response = ui.interact(widget, id, Sense::click_and_drag());
+                response_state = (response.dragged(), response.drag_stopped(), drag_pointer_pos(&response));
+            });
+            output.textures_delta.clear();
+            response_state
+        };
+
+        let start = pos2(20.0, 20.0);
+        let mid_drag = pos2(40.0, 20.0);
+        let release = pos2(72.0, 20.0);
+        pass(vec![
+            egui::Event::PointerMoved(start),
+            egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
+        ]);
+        let (dragged, stopped, mid_pointer) = pass(vec![egui::Event::PointerMoved(mid_drag)]);
+        assert!(dragged && !stopped);
+        assert_eq!(mid_pointer, Some(mid_drag));
+        let (dragged, stopped, release_pointer) = pass(vec![
+            egui::Event::PointerMoved(release),
+            egui::Event::PointerButton { pos: release, button: egui::PointerButton::Primary, pressed: false, modifiers: egui::Modifiers::NONE },
+        ]);
+        assert!(!dragged && stopped, "egui reports the release pass as stopped, not dragged");
+        let release_pointer = release_pointer.expect("the stopped response retains the release interaction position");
+        assert_eq!(release_pointer, release);
+
+        // The view mapping changed after the intermediate frame. Applying the release coordinate
+        // in the current mapping yields a different snapped move than committing the stale delta.
+        let pointer_tick_offset = 5.0;
+        let anchor_tick = 100;
+        let old_tick_at = |x| 100.0 + (x - 10.0) / 2.0;
+        let current_tick_at = |x| 600.0 + (x - 10.0) / 4.0;
+        assert_eq!(drag_delta(old_tick_at(mid_pointer.unwrap().x), pointer_tick_offset, anchor_tick, 120), 0);
+        assert_eq!(drag_delta(current_tick_at(release_pointer.x), pointer_tick_offset, anchor_tick, 120), 480);
     }
 
     #[test]
