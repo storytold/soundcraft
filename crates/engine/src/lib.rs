@@ -253,6 +253,8 @@ pub struct Engine {
     pub last_selection: Option<(soundcraft_time::Range, Vec<TrackId>)>,
     /// Audio decoded off the UI thread, waiting for its `file.import_audio` (see `offer_import`).
     imports: Vec<io::DecodedImport>,
+    /// Movies prepared off the UI thread and offered for the next `file.import_video` ([`Engine::offer_movie`]).
+    movies: Vec<io::PreparedMovie>,
     /// The heights Zoom Toggle fits tracks to (see `shown_height`).
     pub(crate) zoom_fit: ZoomFit,
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
@@ -376,6 +378,7 @@ impl Engine {
             messages: Vec::new(),
             last_selection: None,
             imports: Vec::new(),
+            movies: Vec::new(),
             zoom_fit: ZoomFit::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
@@ -404,9 +407,32 @@ impl Engine {
         self.refreshed.take()
     }
 
-    /// Drops audio offered for imports that never ran (the command failed or was not sent).
+    /// Drops what was offered for imports that never ran (the command failed or was not sent).
     pub fn drop_offered_imports(&mut self) {
         self.imports.clear();
+        self.movies.clear();
+    }
+
+    /// Hands over a movie [`io::prepare_movie`] read off the UI thread: the next `file.import_video` of the same
+    /// file at the session's rate places it instead of reading the file again, unless the file was written in
+    /// between. The command still checks the path may be read. Only the few newest are kept.
+    pub fn offer_movie(&mut self, m: io::PreparedMovie) {
+        self.movies.retain(|x| x.key != m.key);
+        self.movies.push(m);
+        let extra = self.movies.len().saturating_sub(MAX_OFFERED_IMPORTS);
+        self.movies.drain(..extra);
+    }
+
+    /// The offered movie of the file at `path`, if it was prepared for the session's current rate and the file
+    /// has not been written since.
+    pub(crate) fn take_movie(&mut self, path: &std::path::Path) -> Option<io::PreparedMovie> {
+        let key = io::file_key(path);
+        let rate = self.session().sample_rate.hz();
+        let i = self.movies.iter().position(|m| m.key == key && m.rate == rate)?;
+        let movie = self.movies.remove(i);
+        // The clip plays the picture from the file: an offer read from an earlier version of it is dropped,
+        // and the command reads the file as it is now.
+        movie.read_from_the_file_as_it_is(path).then_some(movie)
     }
 
     /// The offered audio of the file at `path`, if it was decoded for the session's current rate

@@ -1022,6 +1022,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         if cmd == "file.import_audio" {
             // Decoded in the background so a long file doesn't freeze the app (#597).
             crate::import::start(app, params);
+        } else if cmd == "file.import_video" {
+            // Read, and its soundtrack decoded, in the background too (#2252).
+            crate::import::start_video(app, params);
         } else {
             match run_then(app, &cmd, params) {
                 Ok(v) if cmd == "file.export_clips" => {
