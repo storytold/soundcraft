@@ -227,6 +227,15 @@ pub struct UiState {
     pub midi_inputs_off: Vec<String>,
 }
 
+impl UiState {
+    /// Has screen readers hear the status line's current message (see `app::status_live_region`),
+    /// again even when it is the same as the last one.
+    pub(crate) fn announce_status(&mut self) {
+        self.announcement.clone_from(&self.status);
+        self.announcements += 1;
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
         UiState {

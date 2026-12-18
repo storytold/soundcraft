@@ -275,6 +275,8 @@ pub struct Engine {
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
+    /// The undo label the running command chose for this call (see [`Engine::name_undo`]).
+    undo_name: Option<&'static str>,
     /// What the current gesture's step displaced; dropped when the gesture ends or the history
     /// changes otherwise.
     merge_start: Option<MergeStart>,
@@ -426,6 +428,7 @@ impl Engine {
             dirty_at: Cell::new((0, false)),
             merge_key: None,
             merge_hold: None,
+            undo_name: None,
             merge_start: None,
             merge_capture: None,
             journaled: 0,
@@ -779,6 +782,12 @@ impl Engine {
         }
     }
 
+    /// Name the undo step of the command now running, where one command does two kinds of edit
+    /// (`edit.move_clips` with `copy` is "Copy Clips"). Unnamed steps take the command's label.
+    pub(crate) fn name_undo(&mut self, label: &'static str) {
+        self.undo_name = Some(label);
+    }
+
     /// Undo and Redo keep Options > Monitor Input on Record-Enabled Tracks as it is now: it
     /// decides whether armed tracks feed live input to the outputs, so a restored snapshot must
     /// not switch it back on after it was turned off (nor off after it was turned on).
@@ -847,6 +856,7 @@ impl Engine {
         let gens = Arc::clone(&self.state_gens);
         let rev = self.revision;
         let dirty = self.dirty;
+        self.undo_name = None;
         let side_effects = (self.clipboard.clone(), self.messages.clone(), self.transport_requests.clone(), self.last_selection.clone());
         let messages_total = self.messages_total;
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (spec.run)(self, params)));
@@ -887,7 +897,8 @@ impl Engine {
                     self.zoom_fit.forget_gone(&before, &self.doc);
                 }
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
-                    self.push_history(spec.label, before, gens);
+                    let label = self.undo_name.take().unwrap_or(spec.label);
+                    self.push_history(label, before, gens);
                 }
                 if spec.journal {
                     self.journal_append(id, params);
