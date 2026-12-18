@@ -2351,7 +2351,7 @@ fn onsets(left: &[f32]) -> Vec<(usize, f32)> {
     out
 }
 
-/// Count Off, 2 bars of 4/4 at 120 bpm (Pro Tools Reference Guide p. 767, p. 788 step 9): the
+/// Count Off, 2 bars of 4/4 at 120 bpm: the
 /// transport stands at the start for exactly 4 s while 8 clicks sound, the first of each bar
 /// accented, and starts there on the sample the count-off ends, where the metronome's own
 /// downbeat follows on.
@@ -2386,9 +2386,8 @@ fn a_count_off_clicks_with_the_transport_standing_and_starts_it_on_the_sample_it
 }
 
 /// The count-off follows Options › Click: with the click off it is silent but still waits its
-/// bars (Pro Tools Reference Guide p. 767 steps 2-3); "only during record" sounds it only before
-/// a record pass, and "only during countoff" sounds the count-off and nothing after it (p. 768
-/// step 4).
+/// bars; with the click kept for recording it sounds only before a record pass, and with the
+/// click kept for the count-off it sounds the count-off and nothing after it.
 #[test]
 fn the_count_off_sounds_as_options_click_says() {
     let run = |click: bool, flag: Option<&str>, recording: bool| -> (Vec<usize>, i64) {
@@ -2461,8 +2460,8 @@ fn stop_during_the_count_off_drops_its_unplayed_frames_while_an_input_is_monitor
 }
 
 /// MIDI played during the count-off is heard, and written down just before the start, in the
-/// order it came (the UI then keeps only a note still held at the start, from the start, as for a
-/// punch-in: Pro Tools Reference Guide p. 822); so is what the callback takes in only after the
+/// order it came (the UI then keeps only a note still held at the start, from the start, the same
+/// way it treats notes from before a punch-in); so is what the callback takes in only after the
 /// transport has started but was played before. What is played from the start on is in place.
 #[test]
 fn midi_played_during_the_count_off_is_heard_and_written_just_before_the_start() {

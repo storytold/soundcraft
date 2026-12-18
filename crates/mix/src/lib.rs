@@ -688,9 +688,9 @@ impl MixEngine {
         // through any track, send or insert. Only the playback engine sets `metronome`.
         // Not while monitoring only (transport stopped): the position does not advance there, so the
         // start of the same beat would repeat every block as a buzz. A count-off has its own beats.
-        // Both follow Options › Click and its "only during record" choice, for the pass the
-        // count-off leads into (Pro Tools Reference Guide p. 767 steps 2-3, p. 768 step 4);
-        // "only during countoff" leaves the click for the count-off alone.
+        // Both follow Options › Click and the choice to click only while recording, judged by the
+        // pass the count-off leads into; the choice to click only for the count-off leaves the
+        // click to the count-off alone.
         let click_on = self.metronome && s.edit.click && (!s.edit.flag("click.only_during_record") || self.recording);
         if let Some((c, elapsed)) = self.countoff {
             if click_on {

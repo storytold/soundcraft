@@ -1,6 +1,5 @@
 //! Count Off: with Options › Count Off on, a start from stop clicks the bars Setup ›
-//! Click/Countoff sets before the transport rolls, and recording starts at the end of them (Pro
-//! Tools Reference Guide p. 271, p. 767, p. 788 step 9, p. 818 step 5).
+//! Click/Countoff sets before the transport rolls, and recording starts at the end of them.
 use egui::{Event, Key, Modifiers, vec2};
 use egui_kittest::{Harness, kittest::Queryable};
 use serde_json::json;
@@ -104,7 +103,7 @@ fn f12_and_play_count_off_too_unless_the_count_off_is_only_for_recording() {
     assert!(h.state().engine.transport.recording);
     click(&mut h, "transport.stop");
     click(&mut h, "transport.play");
-    assert!(counting_off(&mut h), "Play counts off (p. 767: \"when recording or playing\")");
+    assert!(counting_off(&mut h), "Play counts off too, not only a record pass");
     assert!(!h.state().engine.transport.recording);
     click(&mut h, "transport.stop");
     h.state_mut().run("setup.click_countoff", json!({"countoff_only_record": true})).unwrap();
@@ -136,8 +135,8 @@ fn stop_during_the_count_off_records_nothing_and_leaves_no_undo_step() {
     assert_eq!(h.state().ui.status, "Stopped during the count-off: nothing was recorded.");
 }
 
-/// Count-off, then the pre-roll, then recording at the punch-in point (Pro Tools forums: "count-in
-/// click first, then click during pre-roll, punch-in, and post-roll"; the guide is silent).
+/// Count-off, then the pre-roll, then recording at the punch-in point: the count-off leads into
+/// the transport start, and the pre-roll is played from there.
 #[test]
 fn the_count_off_comes_before_the_pre_roll_and_the_punch() {
     let mut h = counting();
@@ -208,7 +207,7 @@ fn loop_record_counts_off_only_before_the_first_pass() {
     }
 }
 
-/// With the click off the count-off still waits its bars, as Pro Tools does, and says the click
+/// With the click off the count-off still waits its bars, and says the click
 /// is off rather than leaving a silent wait unexplained.
 #[test]
 fn with_the_click_off_the_count_off_waits_and_says_the_click_is_off() {

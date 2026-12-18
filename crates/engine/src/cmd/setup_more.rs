@@ -488,8 +488,8 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
     if let Some(v) = p.get("countoff_only_record").and_then(Value::as_bool) {
         s.edit.set_flag("click.countoff_only_record", v);
     }
-    // One of three (Pro Tools Reference Guide p. 768 step 4): during play and record, only
-    // during record, or only during the count-off. Choosing one clears the other.
+    // The click sounds in one of three ways: during play and record, only during record, or
+    // only during the count-off. Choosing one clears the other.
     if let Some(v) = p.get("only_during_record").and_then(Value::as_bool) {
         s.edit.set_flag("click.only_during_record", v);
         if v {
@@ -809,9 +809,8 @@ mod tests {
         assert!(e.session().edit.countoff);
     }
 
-    /// The click is heard during play and record, only during record or only during the count-off
-    /// (Pro Tools Reference Guide p. 768 step 4): one of the three. The count-off can be kept for
-    /// record passes only (step 5).
+    /// The click is heard during play and record, only during record or only during the count-off:
+    /// one of the three at a time. Separately, the count-off can be kept for record passes only.
     #[test]
     fn click_countoff_modes_exclude_each_other() {
         let mut e = Engine::default();

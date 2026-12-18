@@ -635,7 +635,7 @@ fn menu_modifier(ui: &mut Ui, app: &mut SoundApp, cmd: &str, selected: bool, lab
 }
 
 /// Whether a Record button is lit this frame: steadily while recording, and in Record Ready on
-/// and off twice a second, the flashing Record button of Pro Tools (Reference Guide p. 788 step 7).
+/// and off twice a second, so an armed transport stands out from one that records.
 pub(crate) fn record_lit(app: &SoundApp, ctx: &egui::Context) -> bool {
     if app.engine.transport.recording {
         return true;
