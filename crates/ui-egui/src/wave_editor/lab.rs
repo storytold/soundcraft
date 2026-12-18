@@ -46,7 +46,14 @@ pub(super) fn check(ui: &mut Ui, p: &mut Value, key: &str, label: &str, default:
 
 impl Lab {
     pub(super) fn reset_results(&mut self) {
-        let config = std::mem::take(&mut self.config);
+        let mut config = std::mem::take(&mut self.config);
+        if let Some(tune) = config.get_mut("tune").and_then(Value::as_object_mut) {
+            tune.remove("offsets");
+            tune.remove("note");
+        }
+        if let Some(words) = config.get_mut("word_cuts").and_then(Value::as_object_mut) {
+            words.remove("words");
+        }
         *self = Self { config, ..Default::default() };
     }
     pub(super) fn running(&self) -> bool {
@@ -154,7 +161,7 @@ impl Editor {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
             return;
         }
-        if self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| p.get(k) != Some(v))) {
+        if self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| k != "inspect" && p.get(k) != Some(v))) {
             self.message = text("Processor settings changed").to_owned();
             return;
         }

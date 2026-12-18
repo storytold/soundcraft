@@ -11,7 +11,7 @@ fn masks(history: &[Vec<f32>], frame: usize, spectra: &[Vec<Complex32>], rate: u
     let energy = &history[frame % 9];
     (0..=HOP)
         .map(|k| {
-            let persistent = median(std::array::from_fn(|i| history[(frame + i).saturating_sub(4) % 9][k]));
+            let persistent = median(std::array::from_fn(|i| (frame + i).checked_sub(4).map_or(0., |idx| history[idx % 9][k])));
             let broad = median(std::array::from_fn(|i| energy[(k + i).saturating_sub(4).min(HOP)]));
             let attack = broad.min(energy[k]);
             let drum = attack.powi(2) / (attack.powi(2) + persistent.powi(2) + 1e-16);
@@ -29,7 +29,7 @@ fn masks(history: &[Vec<f32>], frame: usize, spectra: &[Vec<Complex32>], rate: u
 /// Voice, drums, bass, residual. Memory for analysis is independent of duration.
 pub fn separate(input: &[Vec<f32>], rate: u32, cancel: impl Fn() -> bool) -> Option<[Vec<Vec<f32>>; 4]> {
     let n = input.first()?.len();
-    if n == 0 || input.len() > 2 || rate == 0 || input.iter().any(|c| c.len() != n) {
+    if cancel() || n == 0 || input.len() > 2 || rate == 0 || input.iter().any(|c| c.len() != n) {
         return None;
     }
     let mut output = std::array::from_fn(|_| vec![vec![0.; n]; input.len()]);
@@ -74,6 +74,9 @@ pub fn separate(input: &[Vec<f32>], rate: u32, cancel: impl Fn() -> bool) -> Opt
     }
     for (c, ch) in input.iter().enumerate() {
         for (i, &x) in ch.iter().enumerate() {
+            if i % 4096 == 0 && cancel() {
+                return None;
+            }
             output[3][c][i] = x - output[0][c][i] - output[1][c][i] - output[2][c][i];
         }
     }

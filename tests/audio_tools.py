@@ -1,4 +1,5 @@
 """Run with the optional audio-tools environment, from the repository root."""
+import threading
 import json
 from pathlib import Path
 import struct
@@ -16,6 +17,9 @@ def render(tool, x, **settings):
     code = (ROOT / "io/processor.py").read_text() + "\n" + (ROOT / f"cmd/waveform/{tool}.py").read_text()
     p = subprocess.Popen([sys.executable, "-I", "-B", "-c", code + "\nrun()", *map(str, x.shape), str(SR)],
                          stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    # The worker treats EOF on stdin as cancellation, so keep the pipe open through reply.
+    deadline = threading.Timer(45, p.kill)
+    deadline.start()
     try:
         config = json.dumps(settings).encode()
         p.stdin.write(struct.pack("<I", len(config)) + config + x.astype("<f4").tobytes())
@@ -28,11 +32,13 @@ def render(tool, x, **settings):
         assert np.isfinite(y).all() and p.wait(timeout=45) == 0
         return y, meta
     finally:
-        p.stdin.close()
-        p.stdout.close()
+        deadline.cancel()
+        deadline.join()
         if p.poll() is None:
             p.kill()
-            p.wait()
+        p.wait()
+        p.stdin.close()
+        p.stdout.close()
 
 
 class AudioTests(unittest.TestCase):

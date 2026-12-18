@@ -49,10 +49,13 @@ impl Editor {
                     ui.label(text("Stop recording and select a time range on the waveform."));
                 }
                 self.poll_lab(ui, app);
+                ui.add_enabled_ui(!app.engine.transport.recording, |ui| {
+                    ui.collapsing(text("Batch and quality"), |ui| self.batch_panel(ui, app));
+                });
                 ui.add_enabled_ui(allow, |ui| {
                     ui.collapsing(text("Effect rack"), |ui| self.rack_panel(ui, app));
                     ui.collapsing(text("Speech and ducking"), |ui| self.voice_panel(ui, app));
-                    ui.collapsing(text("Batch and quality"), |ui| self.batch_panel(ui, app));
+
                     ui.collapsing(text("Learned separation and remix"), |ui| self.unmix_panel(ui, app));
                     ui.collapsing(text("Automatic separation"), |ui| self.stems_panel(ui, app));
                     ui.collapsing(text("Beat grid"), |ui| self.rhythm_panel(ui, app.engine.session().sample_rate.hz()));
@@ -82,7 +85,9 @@ impl Editor {
                 }
             }
             if ui.button(text("Apply")).clicked() {
+                self.attempts = self.attempts.wrapping_add(1);
                 self.message = match app.run("clip.waveform_edit", p.clone()) {
+                    Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
                     Ok(_) => text("Applied").to_owned(),
                     Err(e) => e,
                 };
@@ -118,14 +123,21 @@ impl Editor {
                         for offset in hits.iter().filter_map(Value::as_u64) {
                             let at = start + offset;
                             if ui.small_button(format!("#{at}")).clicked() {
-                                focus = Some(at as usize);
+                                focus = Some((at as usize, i));
                             }
                         }
                     });
                 }
             }
         }
-        if let Some(i) = focus {
+        if let Some((i, channel)) = focus {
+            self.tools.channel = if self.audio.len() == 1 {
+                "both"
+            } else if channel == 0 {
+                "left"
+            } else {
+                "right"
+            };
             let count = self.audio[0].len();
             self.selection = i.saturating_sub(256)..(i + 257).min(count);
             self.set_view(i.saturating_sub(2048)..(i + 2049).min(count));

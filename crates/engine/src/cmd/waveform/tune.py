@@ -33,7 +33,7 @@ def process(x, rate, p):
         nearest = min(allowed,key=lambda k:abs(k-base))
         delta = wet*(nearest-base)+number(p.get("offsets") or {},str(i),0.,-12,12)
         value = base+delta+(midi[a:b]-base)*number(p,"vibrato",1.,0.,2.)
-        target[a:b] = np.where(f0[a:b]>0, np.clip(440*2**((value-69)/12),50,1700),0)
+        target[a:b] = np.where(f0[a:b]>0, 440*2**((value-69)/12),0)
         report.append([float(t[a]),float(b*.005),base,float(wet*(nearest-base))])
     meta = dict(notes=report,key=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"][root]+[" major"," minor"][mode])
     if p.get("inspect"):

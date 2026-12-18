@@ -11,6 +11,9 @@ pub struct Prepared {
 }
 
 pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
+    if cancel() {
+        return Err(bad(ID, "Separation cancelled"));
+    }
     let data = files::interval(&source, &params)?;
     let (_, clip) = source.find_clip(clip_id(&params, ID)?).ok_or_else(|| bad(ID, "Missing clip"))?;
     let offset = files::page_number(&params)? * files::PAGE + params["start"].as_u64().unwrap_or_default() as usize;
@@ -55,7 +58,7 @@ pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let prepared = match e.prepared_stems.take() {
         Some(job) => job,
-        None => prepare(e.session_arc(), p.clone(), || false)?,
+        None => prepare(e.session_arc(), p.clone(), synchronous_deadline())?,
     };
     let start = prepared.start;
     let s = e.session_mut();
@@ -75,4 +78,21 @@ pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
         ids.push(json!({"name":name,"track":tid.0,"clip":id.0}));
     }
     Ok(json!({"stems":ids,"start":start}))
+}
+
+// Synchronous automation shares the dispatch loop. Leave headroom for the reply.
+// Background jobs use their own cancellation token instead.
+fn synchronous_deadline() -> impl Fn() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    move || {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            start.elapsed() >= std::time::Duration::from_secs(80)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
 }

@@ -544,6 +544,9 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
+    if placed > 0 {
+        super::waveform::collect_private(e);
+    }
     Ok(json!({"merged": merged, "placed": placed}))
 }
 

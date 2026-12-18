@@ -1,11 +1,20 @@
 """Neural foreground isolation followed by adjustable speech restoration."""
 def foreground(x, rate):
+    if (x.shape[1] * 44100 + rate - 1) // rate > 8388608:
+        raise ValueError("Select less audio for neural isolation")
     import torch
     from torchaudio.models import hdemucs_high
     torch.set_num_threads(min(4, os.cpu_count() or 1))
     path = checked("hdemucs.pt", "a004b2790d73ffeaa535db458a1a79b539dfdbafbccc31f275d07e632ebd7816")
     model = hdemucs_high(sources=["drums", "bass", "other", "vocals"])
-    model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True))
+    import io
+    import hashlib as digest
+    with path.open("rb") as source:
+        weights = source.read(334697255 + 1)
+    if digest.sha256(weights).hexdigest() != "a004b2790d73ffeaa535db458a1a79b539dfdbafbccc31f275d07e632ebd7816":
+        raise ValueError("Check model checksum")
+    model.load_state_dict(torch.load(io.BytesIO(weights), map_location="cpu", weights_only=True))
+    del weights
     model.eval()
     a = torch.from_numpy(convert(x.copy(), rate, 44100))
     if len(a) == 1:
