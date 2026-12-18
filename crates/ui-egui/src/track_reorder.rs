@@ -52,7 +52,6 @@ pub(crate) fn update(
 
     let y = p.y.clamp(viewport.min.y, viewport.max.y);
     let mut marker = viewport.min.y;
-    let mut previous = None;
     let mut rows = rows.peekable();
     rows.peek()?;
     let before = rows.find_map(|(id, top, bottom)| {
@@ -61,21 +60,24 @@ pub(crate) fn update(
             Some(id)
         } else {
             marker = bottom;
-            previous = Some(id);
             None
         }
     });
     let s = app.engine.session();
-    let from = s.track_index(drag.track)?;
+    s.track_index(drag.track)?;
     let gap = before.and_then(|track| s.track_index(track)).unwrap_or(s.tracks.len());
 
     if released {
         DragAndDrop::clear_payload(ctx);
-        let to = if gap > from { gap - 1 } else { gap };
-        // A listed gap just after the source is still adjacent, even if it hides folder members.
-        let stays_in_list = matches!(view, View::Tracks(_)) && previous == Some(drag.track);
-        if to != from && !stays_in_list {
-            let _ = app.run("track.move", json!({"track": drag.track.0, "to": to}));
+        // The engine moves a folder with its members and sets membership from the drop position, and
+        // a selected track brings the rest of the selection. `drop_index` leaves the dragged row where
+        // it is when dropped in the gap just above it. The one just below lands before the next listed
+        // row, which takes a folder's last member out of the folder (a closed folder's hidden members
+        // move with it, so it can't land after them).
+        let moving = soundcraft_engine::folders::dragged_tracks(s, drag.track);
+        if let Some(to) = soundcraft_engine::folders::drop_index(s, &moving, gap) {
+            let ids: Vec<u64> = moving.iter().map(|track| track.0).collect();
+            let _ = app.run("track.move", json!({"tracks": ids, "to": to}));
         }
         return None;
     }
@@ -112,6 +114,8 @@ mod tests {
     fn same_viewport_release_uses_the_originating_tracks_pane_gap() -> soundcraft_engine::Result<()> {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 6}))?;
+        // `track.new` selects the tracks it makes, and a selected track brings the whole selection.
+        engine.session_mut().edit.selected_tracks.clear();
         let mut app = SoundApp::new(engine, None, crate::Services::default());
         let order = |app: &SoundApp| app.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
         let before = order(&app);
@@ -183,6 +187,8 @@ mod tests {
     fn release_over_a_pane_too_short_for_a_marker_still_drops() -> soundcraft_engine::Result<()> {
         let mut engine = soundcraft_engine::Engine::default();
         engine.execute("track.new", &json!({"count": 4}))?;
+        // `track.new` selects the tracks it makes, and a selected track brings the whole selection.
+        engine.session_mut().edit.selected_tracks.clear();
         let mut app = SoundApp::new(engine, None, crate::Services::default());
         let order = |app: &SoundApp| app.engine.session().tracks.iter().map(|track| track.id).collect::<Vec<_>>();
         let before = order(&app);
