@@ -1505,6 +1505,27 @@ fn eighth_note_click_accents_only_the_bar_downbeat_and_is_block_continuous() {
 }
 
 #[test]
+fn click_timing_ignores_saturating_bar_numbers_across_meter_changes() {
+    let mut session = Session::default();
+    session.tempo.set_meter(4 * soundcraft_time::TICKS_PER_QUARTER, 6, 8).unwrap();
+    session.edit.click = true;
+    for (denominator, next_click) in [(None, 108_000), (Some(4.0), 132_000)] {
+        if let Some(denominator) = denominator {
+            session.edit.values.insert("click.note_value".into(), denominator);
+            session.edit.set_flag("click.dotted", true);
+        }
+        let ordinary = render_playback(&session, 144_000, 512, false);
+        for at in [0, 96_000, next_click] {
+            assert!(ordinary[0][at..at + 200].iter().any(|sample| sample.abs() > 0.1), "expected click at {at}");
+        }
+        let mut renumbered = session.clone();
+        renumbered.tempo.set_first_bar(i64::MAX);
+        let actual = render_playback(&renumbered, 144_000, 97, false);
+        assert_eq!(actual, ordinary, "display labels must not change the click grid or its accents");
+    }
+}
+
+#[test]
 fn click_only_during_record_follows_recording() {
     let mut s = Session::default();
     s.edit.click = true;
