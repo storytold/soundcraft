@@ -276,7 +276,7 @@ impl SoundApp {
             }
         }
         // Auditions go after the session that has their track.
-        self.forward_auditions();
+        self.forward_auditions_in_frame();
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();

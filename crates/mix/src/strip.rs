@@ -1,7 +1,7 @@
 use super::automation::{Level, apply_gain, transport_at, volume_level};
 use super::clips::{ClipFx, clip_fx_params, render_clip};
 use super::instances::{INSTRUMENT_SLOT, PluginFailures, PreparedInstance, create_instance_for, is_third_party};
-use super::live_midi::{AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
+use super::live_midi::{AUDITION_QUIET_SECS, AUDITION_RING_CAP_SECS, AUDITION_TAIL_SECS, Audition, LiveMidi, LiveNotes, MidiPorts, midi_thru};
 use super::midi::{chase_controllers, schedule_notes};
 use super::pan::{PanSpec, apply_matrix, build_matrix, identity_matrix};
 use super::routing::solo_muted;
@@ -467,15 +467,15 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
         if contain_failure(inst, &mut strip.buf, frames) {
             strip.failures.record(INSTRUMENT_SLOT);
         }
-        // After an audition's tail, a stopped track that would otherwise not render goes on
-        // while its instrument is still heard, so a long release rings out instead of freezing
-        // where it was cut and sounding again with the next audition. Past the cap it is faded
-        // out over this block and the instrument reset.
+        // After an audition's tail, a stopped track goes on rendering while its instrument is
+        // still heard, so a long release rings out instead of freezing where it was cut and
+        // sounding again with the next audition. When that ends, this block is faded out and
+        // the instrument reset.
         if strip.live.auditioning() {
-            let watched = live.monitor_only && !midi_thru(t) && !strip.live.touched();
             let peak = strip.buf.iter().flat_map(|c| c.iter().take(frames)).fold(0.0f32, |m, x| m.max(x.abs()));
-            let cap = (s.sample_rate.as_f64() * AUDITION_RING_CAP_SECS) as usize;
-            if strip.live.audition_rendered(watched, peak, frames, cap) {
+            let sr = s.sample_rate.as_f64();
+            let limits = ((sr * AUDITION_QUIET_SECS) as usize, (sr * AUDITION_RING_CAP_SECS) as usize);
+            if strip.live.audition_rendered(!live.monitor_only, peak, frames, limits) {
                 let step = 1.0 / frames.max(1) as f32;
                 for c in strip.buf.iter_mut() {
                     for (i, x) in c.iter_mut().take(frames).enumerate() {

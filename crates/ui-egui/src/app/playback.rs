@@ -449,6 +449,25 @@ impl SoundApp {
         if self.engine.revision != self.last_rev {
             return true;
         }
+        self.send_auditions()
+    }
+
+    /// Whether an audition queued now would go straight to the player: the player has the
+    /// engine's session and no other transport request waits before it (a Stop asked for first
+    /// has to reach the player first, or it would cancel the note).
+    pub(crate) fn auditions_can_go_now(&self) -> bool {
+        self.engine.revision == self.last_rev && self.engine.transport_requests.iter().all(|r| matches!(r, TransportRequest::Audition { .. }))
+    }
+
+    /// The frame's forward, after the transport and the session update: a note dropped here was
+    /// told to its caller as pending, so the editor's lit key goes dark and the status says why.
+    pub(crate) fn forward_auditions_in_frame(&mut self) {
+        if !self.forward_auditions() {
+            crate::panels::midi_editor::audition_dropped(self);
+        }
+    }
+
+    fn send_auditions(&mut self) -> bool {
         let mut all = true;
         let mut reqs = std::mem::take(&mut self.engine.transport_requests);
         reqs.retain(|r| match *r {

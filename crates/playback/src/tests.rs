@@ -962,8 +962,9 @@ fn an_audition_plays_on_a_stopped_track_that_is_not_armed_and_its_release_lets_t
     assert!(heard(&mut st, 4), "the auditioned note sounds while stopped");
     assert!(heard(&mut st, 40), "and is held until its release");
     assert!(st.shared.audition.push(Audition { track: t, event: AuditionEvent::Off { note: 60 } }));
-    // Past the tail (a callback is 1024 frames at 48 kHz) the engine goes idle again.
-    let tail = (soundcraft_mix::AUDITION_TAIL_SECS * 48_000.0 / 1024.0) as usize + 2;
+    // Past the tail and the quiet run after it (a callback is 1024 frames at 48 kHz) the engine
+    // goes idle again.
+    let tail = ((soundcraft_mix::AUDITION_TAIL_SECS + soundcraft_mix::AUDITION_QUIET_SECS) * 48_000.0 / 1024.0) as usize + 2;
     assert!(!heard(&mut st, tail), "the release ended the note");
     assert!(!st.mix.auditioning());
     // A dropped audition (here: a full queue) releases what is held.

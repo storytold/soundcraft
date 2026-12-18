@@ -73,7 +73,8 @@ fn sound(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8, until: Opt
     release(app);
     let pass = app.midi.audition.pass;
     match app.run("midi.audition", json!({"track": track.0, "note": pitch, "velocity": velocity.clamp(1, 127), "on": true})) {
-        Ok(v) if v["sent"] == true => {
+        // Pending: it goes to the player at the end of the frame ([`dropped`] if it does not fit).
+        Ok(v) if v["sent"] == true || v["pending"] == true => {
             app.midi.audition.held = Some(Held { track, pitch, until, claimed: pass });
             app.midi.audition.told = None;
         }
@@ -95,6 +96,16 @@ fn sound(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8, until: Opt
         Err(_) => {}
     }
     app.forward_auditions();
+}
+
+/// The player's audition queue was full when the frame's waiting auditions went out: they were
+/// dropped and the engine releases every auditioned note, so no key stays lit as sounding.
+pub(crate) fn dropped(app: &mut SoundApp) {
+    if app.midi.audition.held.take().is_some() {
+        let why = crate::localization::text("Too many notes at once: the note is not heard").to_string();
+        app.ui.status.clone_from(&why);
+        app.midi.audition.told = Some(why);
+    }
 }
 
 /// Release the note that sounds, if any.
@@ -278,6 +289,52 @@ mod tests {
             app.midi.audition.sounding(a).is_none()
         });
         assert!(dropped, "a key whose note was dropped is not lit as playing");
+        assert!(app.ui.status.contains("not heard"), "and the status line says so: {}", app.ui.status);
+    }
+
+    #[test]
+    fn a_note_asked_for_after_a_stop_goes_out_after_it_and_is_not_told_as_sent_before() {
+        let (mut app, a, _) = app();
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        // One drain pass: Stop, then a note. The Stop has to reach the player first, or it would
+        // cancel the note it was asked before.
+        app.run("transport.stop", json!({})).unwrap();
+        let reply = app.run("midi.audition", json!({"track": a.0, "note": 60, "on": true})).unwrap();
+        assert_ne!(reply["sent"], true, "not in the player's queue yet: {reply}");
+        assert_eq!(reply["pending"], true, "{reply}");
+        let cuts = app.player.as_ref().map(soundcraft_playback::Player::audition_cuts);
+        app.handle_transport(0.0);
+        assert_ne!(app.player.as_ref().map(soundcraft_playback::Player::audition_cuts), cuts, "the Stop went out");
+        assert!(
+            app.engine.transport_requests.iter().any(|r| matches!(r, soundcraft_engine::TransportRequest::Audition { .. })),
+            "and the note, asked for after it, still waits"
+        );
+        app.forward_auditions_in_frame();
+        assert!(app.engine.transport_requests.is_empty(), "then it goes");
+    }
+
+    #[test]
+    fn a_pending_note_the_full_queue_drops_later_does_not_stay_lit() {
+        let (mut app, a, _) = app();
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.engine.live_audio = true;
+        let ctx = egui::Context::default();
+        let dropped = (60..65).any(|pitch| {
+            // The engine is a revision ahead of the player: the note waits for the frame.
+            app.last_rev = app.engine.revision.wrapping_sub(1);
+            pass(&mut app, &ctx, true, |app| hold(app, a, pitch));
+            assert_eq!(app.midi.audition.sounding(a), Some(pitch), "a pending note is lit while it waits");
+            assert!(calls(&app).last().is_some_and(|c| c.2), "and was asked for");
+            // At the end of the frame it goes after the session, into a queue that is full.
+            app.last_rev = app.engine.revision;
+            let p = app.player.as_ref().expect("a player");
+            while p.audition(a, soundcraft_mix::AuditionEvent::AllOff) {}
+            app.forward_auditions_in_frame();
+            app.midi.audition.sounding(a).is_none()
+        });
+        assert!(dropped, "a note dropped after it was told as pending is not lit as playing");
         assert!(app.ui.status.contains("not heard"), "and the status line says so: {}", app.ui.status);
     }
 }

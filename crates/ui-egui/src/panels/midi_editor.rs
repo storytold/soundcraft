@@ -77,6 +77,11 @@ pub(crate) fn tick_audition(app: &mut SoundApp, hidden: bool) {
     audition::tick(app, hidden);
 }
 
+/// The frame's waiting auditions did not fit in the player's queue (see [`audition`]).
+pub(crate) fn audition_dropped(app: &mut SoundApp) {
+    audition::dropped(app);
+}
+
 /// An Erase drag: the notes crossed so far, each with its index and the note itself so a change to
 /// the clip during the drag is noticed, and where the pointer was last frame, so a fast drag takes
 /// the notes between two frames too.
