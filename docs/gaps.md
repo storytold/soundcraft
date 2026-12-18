@@ -1,6 +1,6 @@
 # Where SoundCraft falls short of Pro Tools
 
-> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-11-28 · **Change:** minor (G-01: sends go to output paths as well as busses; I/O Setup's Default restores the default output paths; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-14 · **Last updated:** 2026-12-18 · **Change:** minor (G-01: Setup › I/O routes named output paths to hardware channels, sends go to output paths as well as busses, and I/O Setup's Default restores the default output paths; previously trivial: G-01: record-enable no longer forces input monitoring; Options > Monitor Input on Record-Enabled Tracks turns it back on, #42; previously minor: G-02: `setup.midi_input_devices` switches the devices in the app; previously minor: G-19: the shared craft-libs UI layer is listed, with its phases; previously minor: G-09: the zh-Hans catalog now covers the fixed UI strings, with a Han fallback and a web subset; previously minor: G-05: the signed macOS app and CLI carry the plugin-loading entitlements; previously minor: G-01: the Playback Engine shows the current device choice after a command changes it, and a buffer size the driver does not take is reported; previously trivial: G-04: Number of Loops accepts up to 1,000; crossfade remains open; previously minor: G-06: recording to disk is done (#84, long takes #888); streaming sources remain; previously minor: G-02 shrunk: MIDI input devices work; G-03: strict external-WAV AAF import; previously minor: G-05: plugin editors on Linux/X11; previously trivial: G-09: the pt-BR catalog now covers helper-passed tooltips, the status bar, the remove-session prompt and engine error text; G-08: Frequency Shifter, 28 processors; G-04: volume automation read at every sample, #1354; G-01: `setup.playback_engine` applies the device buffer in the desktop app; G-04: Clip Looping crossfade and loop count) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 Every known shortfall, one entry each, ranked by how much it stops a Pro Tools user from doing
 real work in SoundCraft. This is the work list: pick from the top. Rows marked **alpha blocker**
@@ -30,10 +30,10 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
 | G-13 | Sidechain inputs, ARA, out-of-process plugin sandboxing | Ecosystem | [plugin-parity.md](plugin-parity.md) | 30–50 |
 | G-14 | Windows/Linux/Web exercised only lightly at runtime; no PR CI running the tests | Platforms / Stability | this file | 20–40 |
 | G-15 | Elastic Audio depth: one algorithm, no Elastic Pitch | Features | [target-app-parity.md](target-app-parity.md) | 30–45 |
-| G-16 | Session templates, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
+| G-16 | Template browser, track presets, workspace browser, batch rename | Features | [target-app-parity.md](target-app-parity.md) | 25–40 |
 | G-17 | Video: HEVC/DNx decode, video export, external timecode | Features / Formats | [file-format-parity.md](file-format-parity.md) | 30–50 |
 | G-18 | Speech-to-text transcription | AI | this file | 30–50 |
-| G-19 | UI feel: generic plugin windows, shortcut collisions, pro-grade meters and scaling | UI/UX | [ui-parity.md](ui-parity.md) | 60–100 |
+| G-19 | UI feel: shared craft-libs UI layer, generic plugin windows, shortcut collisions, pro-grade meters and scaling | UI/UX | [ui-parity.md](ui-parity.md) | 60–100 |
 | G-20 | MIDI/instrument depth: MIDI learn, notation editing | Features | [target-app-parity.md](target-app-parity.md) | 40–60 |
 | G-21 | Compressed export (MP3, AAC/M4A, Ogg/Opus) | File formats | [file-format-parity.md](file-format-parity.md) | 10–20 |
 | G-22 | Avid cloud services (collaboration, Sketch, Splice, sign-in) | Ecosystem | — | not estimated (owner decision) |
@@ -62,14 +62,19 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   The assignment survives save and reopen. With a 2-channel output device, I/O Setup marks the
   path Unavailable and playback goes on. Other hosts open only the main mix's width, so a path
   there must fit within it.
+  A bounce of the main mix (File › Bounce Mix, `soundcraft-cli run --bounce`) renders what reaches
+  the main path and nothing else: tracks and sends assigned to other paths are left out, even a
+  path that shares the main path's channels, so such a bounce can differ from what playback
+  plays. **Missing:** choosing a named output path or a hardware output as the bounce source.
 - **Done (2026-11-25):** Track input selectors use the selected device's usable recording width.
-  Track output selectors list the output paths in I/O Setup and no others, as in Pro Tools; an
+  Track output selectors list the output paths in I/O Setup and no others; an
   interface pair's default name (`Out 9-10`) with no path is an unknown name in `track.output`.
   Track input and output lists scroll in the existing Edit and Mix selectors.
-- **Done (2026-11-27):** Sends go to output paths as well as busses, as in Pro Tools: the send
+- **Done (2026-11-27):** Sends go to output paths as well as busses: the send
   selector lists the output paths in I/O Setup as the track output selector does, then the
   busses, and `mix.send` takes `output` (a path's name; no path is made). A send to a path plays on that path's
-  hardware channels in the path's width (a mono path's send has no panner). I/O Setup's Default
+  hardware channels in the path's width (a mono path's send has no panner). It waits for delay
+  compensation as a track output to that path does. I/O Setup's Default
   deletes unused output paths, restores default names and the main path on channels 1-2, and makes
   a path for every pair of the device's outputs.
 - **Done (2026-11-25):** the Playback Engine shows the current choice when `ui.audio_device` or
@@ -92,7 +97,8 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   Steinberg's SDK is proprietary or GPLv3), JACK, and verification on Linux. The mix
   still runs in fixed 512-sample blocks.
 - **Evidence:** code above; Playback Engine window says "Mix block size: 512 samples"; issue #42
-  (no input device selection, forced monitoring feedback with virtual routing).
+  (feedback with virtual routing; record-enable no longer forces input monitoring unless Options > Monitor Input on
+  Record-Enabled Tracks is on).
 - **Impact:** blocks tracking with any multichannel interface; latency makes overdubs hard.
 - **Estimate:** ≈ 25–40 h (device enumeration and selection, buffer size, duplex stream with one
   clock, ASIO feature build, per-channel input mapping into I/O Setup, latency reporting and
@@ -109,11 +115,14 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   preferences. User guide: [midi-input.md](midi-input.md). On Linux, live play was checked with
   a hardware keyboard (Akai MPK mini 3) and recording with a virtual one;
   **not yet on macOS or Windows** (type-checked only).
+- **Done (2026-11-25):** in the app, `setup.midi_input_devices` switches the devices themselves, as
+  the Playback Engine's switches do, and replies with each device's state (#1753). Headless, it
+  still only stores the names in the session and replies `applied: false`.
 - **Missing:** MIDI output (external synths, MIDI tracks without an instrument), MIDI clock/MTC
   out, loop and merge recording (a MIDI take replaces what it covers; a loop pass piles every
   pass into one clip), audition from the MIDI editor (`midi_editor.rs:288`), MIDI
-  input on FreeBSD and the web. `setup.midi_input_devices` and `setup.midi_studio` still only
-  store names in the session; the real device switches are app preferences.
+  input on FreeBSD and the web. `setup.midi_studio` still only stores names
+  in the session.
 - **Impact:** you can play and record a keyboard, not drive hardware synths or sync other gear.
 - **Estimate:** ≈ 12–22 h (output tracks and thru, clock out, merge/loop takes, controller path).
 
@@ -123,11 +132,16 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   mono/stereo PCM WAV media. It creates editable clips with source handles, relink and absolute or
   relative timecode mapping. The reader bounds cached property data to 128 MiB and rejects duplicate
   local references before expanding objects.
-- **Missing:** gain, fades, transitions, embedded essence, split channels and mixed sample rates in
-  AAF; AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
+- Embedded packed PCM turnovers can be previewed from disk and imported by track. The session
+  copies each referenced source with all available handles, preserves static clip gain, and maps transition lengths to equal-power fades.
+- Edits of mono OP-Atom MXF recordings are linked by file package (#1946). The recording is found in
+  the chosen media folder or the Media Folders. One that isn't there keeps its edits and comes online later.
+- **Missing:** for AAFs with external media, clip gain, fades, transitions and split channels
+  (one channel of a stereo file); for embedded media, compressed essence, nested compositions with
+  more than one edit or with gaps, and varying gain (bypassed; only static gain is kept); original
+  transition curves, plugin and pan automation, mixed-rate AAF import, AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
-- **Impact:** a main-format requirement for beta. Only the strict AAF subset can come in; other AAFs
-  and handing a session back remain blocked for post-production interchange.
+- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
   from it but not share code). `.ptx` is proprietary and undocumented: owner decision on whether
   black-box format study is in the clean-room rules; not included in the estimate.
@@ -254,10 +268,10 @@ varispeed, high-quality offline) plus Elastic Pitch and warp-marker editing dept
 
 ### G-16. Session management
 
-Session templates, track-preset recall UI and browser, workspace/sound browser with previews,
-batch rename (new in 2026.4), disk-usage and relink depth remain. Track-preset saves capture the
-current hosted-plugin state before writing (#661); recall UI, partial recall and preset browsing remain
-tracked in #639. ≈ 25–40 h.
+A session template browser (Save As Template and New from a saved template are in), track-preset
+recall UI and browser, workspace/sound browser with previews, batch rename (new in 2026.4),
+disk-usage and relink depth remain. Track-preset saves capture the current hosted-plugin state before
+writing (#661); recall UI, partial recall and preset browsing remain tracked in #639. ≈ 25–40 h.
 
 ### G-17. Video and post
 
@@ -272,6 +286,26 @@ settings command only. Needs an openly licensed local speech model. ≈ 30–50 
 ### G-19. UI feel
 
 See [`ui-parity.md`](ui-parity.md). ≈ 60–100 h.
+
+- **Shared craft-libs UI layer.** Part of it is shared already: the craft-ui runtime and shell
+  (`framework.rs`: commands, focus, keys, overlays, window embedding), panel docking through
+  `DockArea` (`docking.rs`), the framework dialog host, font loading, the Preferences draft, and
+  from `craft-keymap` and `craft-theme` the chord types, shortcut overrides and the light or dark
+  mode. Still SoundCraft's own: the menu bar (`menus.rs`; `craft-menu` is not a dependency yet),
+  the shortcut table (`shortcuts.rs`), the app's dialog windows, most of the `Tokens` colours
+  (`theme.rs`; sixteen of them already resolve from a `craft-theme` definition), the toolbar
+  and the generic widgets (`widgets.rs`). Moving those onto
+  `craft-menu`, `craft-keymap`, `craft-ui-panels`/`-patterns` and `craft-theme` takes six
+  phases, each one PR or a short series that keeps behaviour: repin craft-libs, egui and winit
+  (≈ 2 h, measured); shell and window (3–6 h); menus and keymap (18–28 h); dialogs (20–30 h);
+  theme tokens (10–16 h); generic widgets (20–35 h); ≈ 70–115 h in all. These are our own
+  estimates, from the size of each file and the open PRs that touch it (#2162 lists the steps).
+  None blocks the alpha: the repin may land any time, the other phases follow the G-01, G-02,
+  G-03 and G-06 PRs.
+  - **How this relates to the ≈ 60–100 h above:** Phases 0–2 (≈ 25–35 h) are the first part of
+    the UI feel pass and also answer its shortcut part, so they are inside G-19's estimate.
+    Phases 3–5 (≈ 50–80 h) move existing dialogs, colours and widgets without new parity, so
+    they come on top of it and are not counted in the 60–100 h.
 
 ### G-20. MIDI and instrument depth
 
@@ -292,9 +326,11 @@ missing. Out of scope unless the owner decides otherwise.
 
 | Date | Change | Summary |
 |---|---|---|
+| 2026-12-18 | minor | G-01: Setup › I/O routes named output paths to hardware channels (verified on Core Audio with an RME UFX); Core Audio opens every output of an interface; output selectors list the output paths in I/O Setup; input selectors follow the device's recording width; sends go to output paths as well as busses and wait for delay compensation as track outputs to them do; I/O Setup's Default restores the default output paths |
+| 2026-12-15 | trivial | G-01: record-enable no longer turns on input monitoring (only I does, or Options > Monitor Input on Record-Enabled Tracks), so the #42 evidence no longer cites forced monitoring; estimates unchanged |
+| 2026-12-11 | minor | G-02: `setup.midi_input_devices` switches the devices in the app (#1753); estimates unchanged |
+| 2026-12-09 | minor | G-19: add the shared craft-libs UI layer (menus, keymap, dialogs, theme tokens, generic widgets) in six phases, ≈ 70–115 h, none an alpha blocker; what is shared already is listed; Phases 0–2 (≈ 25–35 h) are inside G-19's estimate, Phases 3–5 (≈ 50–80 h) come on top. G-19 estimate unchanged |
 | 2026-11-28 | minor | G-05: library-validation and unsigned-executable-memory entitlements for the macOS app and CLI, so signed builds load third-party plugins (#153, #149); G-05 estimate ≈ 9–14 h |
-| 2026-11-27 | minor | G-01: sends go to output paths (the paths in I/O Setup) as well as busses; I/O Setup's Default restores the default output paths |
-| 2026-11-25 | minor | G-01: Setup › I/O routes named output paths to hardware channels (verified on Core Audio with an RME UFX); Core Audio opens every output of an interface; output selectors list the output paths in I/O Setup; input selectors follow the device's recording width |
 | 2026-11-25 | minor | G-01: the Playback Engine shows the current device choice after a command changes it, and Apply keeps it; a buffer size the driver does not take is reported, with the driver's range (#1757); estimates unchanged |
 | 2026-11-23 | trivial | G-04: Clip Looping Number of Loops accepts up to 1,000; crossfade remains open; estimates unchanged |
 | 2026-11-14 | minor | G-03: strict external-WAV AAF import with bounded property caching; AAF/OMF export, OMF import and `.ptx` remain; estimates unchanged |

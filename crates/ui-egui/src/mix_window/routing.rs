@@ -7,13 +7,18 @@ pub(crate) fn route_name(app: &SoundApp, r: &Route) -> String {
         Route::Main => app.engine.session().outputs.first().map_or_else(|| crate::localization::text("Out 1-2").to_string(), |o| o.name.clone()),
         Route::Bus(b) => app.engine.session().bus(*b).map_or_else(|| "bus?".into(), |b| b.name.clone()),
         Route::Hardware(h) => h.clone(),
+        // Input-side only: a multi-out instrument's auxiliary bus picked as a track input
+        // (craft-libs scraft-format). Named by its track and output number.
+        Route::Instrument { track, bus } => {
+            let name = app.engine.session().track(*track).map_or_else(|| "?".into(), |t| t.name.clone());
+            format!("{name} — Out {}", u16::from(*bus) + 1)
+        }
     }
 }
 
 /// The name an output or send selector shows for `r`. A route to an output path this session does
 /// not have (a deleted path in an older session, or an imported track's), or to one that does not
-/// fit the device, is marked unavailable: it plays nothing, as Pro Tools shows an inactive path in
-/// italics (Reference Guide, "Making Paths Active or Inactive", printed p. 85).
+/// fit the device, is marked unavailable: it plays nothing.
 pub(crate) fn output_name(app: &SoundApp, r: &Route) -> String {
     let name = route_name(app, r);
     let Route::Hardware(path) = r else { return name };
@@ -137,9 +142,8 @@ pub(crate) fn route_popup(app: &mut SoundApp, resp: &egui::Response, id: TrackId
 }
 
 /// The output paths a track output or send selector lists, as (label, the name `track.output` or
-/// `mix.send` is given): the main path, then the other paths in I/O Setup. As in Pro Tools, only
-/// the paths I/O Setup holds are offered (Reference Guide, "Paths in Sessions", printed p. 57;
-/// "Assigning Audio Outputs", p. 358); Default there makes one for every pair of the device.
+/// `mix.send` is given): the main path, then the other paths in I/O Setup. Only the paths I/O
+/// Setup holds are offered; Default there makes one for every pair of the device.
 pub(crate) fn output_path_choices(app: &SoundApp) -> Vec<(String, String)> {
     let session = app.engine.session();
     let main_name = session.outputs.first().map_or_else(|| "Out 1-2".to_string(), |o| o.name.clone());
@@ -260,7 +264,7 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool, channel
     let mut fixed = vec![(crate::localization::text(if input { "no input" } else { "no output" }).to_string(), "none".to_string())];
     if input {
         let width = app.engine.session().track(id).map_or(1, |track| track.channels().max(1));
-        let channels = if channels == 0 { 8 } else { channels };
+        let channels = if channels == 0 { soundcraft_engine::no_input::NUMBERED_INPUT_COUNT } else { channels };
         fixed.extend((width..=channels).map(|last| {
             let first = last + 1 - width;
             let (label, value) = if width == 1 {
@@ -353,8 +357,7 @@ mod tests {
         assert_eq!(super::output_name(&app, &soundcraft_model::Route::Main), "Out 1-2");
     }
 
-    /// As in Pro Tools, the output selector lists the paths I/O Setup holds and no others
-    /// (Reference Guide, "Paths in Sessions", printed p. 57; "Assigning Audio Outputs", p. 358):
+    /// The output selector lists the paths I/O Setup holds and no others:
     /// an interface pair with no path is not offered, and once I/O Setup has its path, it is
     /// listed and chosen by its name.
     #[test]
@@ -454,14 +457,22 @@ mod tests {
                 assert!(h.query_by_label(&last).is_none_or(|node| node.rect().top() >= 290.0), "{last} is beyond the initial viewport");
                 h.hover_at(h.get_by_label(first).rect().center());
                 h.run();
-                h.event(egui::Event::MouseWheel {
-                    unit: egui::MouseWheelUnit::Line,
-                    delta: egui::vec2(0.0, -100.0),
-                    phase: egui::TouchPhase::Move,
-                    source: egui::MouseWheelSource::Wheel,
-                    modifiers: egui::Modifiers::NONE,
-                });
-                h.run();
+                // One wheel event scrolls at most about a window's height, so the wheel turns until
+                // the list stops moving: scrolled to its end (a few turns at most).
+                for _ in 0..8 {
+                    let before = h.query_by_label(&last).map(|node| node.rect().top());
+                    h.event(egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Line,
+                        delta: egui::vec2(0.0, -100.0),
+                        phase: egui::TouchPhase::Move,
+                        source: egui::MouseWheelSource::Wheel,
+                        modifiers: egui::Modifiers::NONE,
+                    });
+                    h.run();
+                    if h.query_by_label(&last).map(|node| node.rect().top()) == before {
+                        break;
+                    }
+                }
                 h.get_by_label(&last).click();
                 h.run();
                 let track = h.state().engine.session().track(id).unwrap();

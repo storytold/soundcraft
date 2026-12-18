@@ -164,6 +164,29 @@ fn closing_during_a_plugin_editor_gesture_keeps_the_autosave() {
     }
 }
 
+/// Play Edit (`transport.play_selection`) plays a range once, and plays on from an insertion
+/// point instead of playing a single sample and stopping.
+#[test]
+fn play_selection_plays_on_from_an_insertion_point() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut session = app.engine.session().clone();
+    session.edit.selection = soundcraft_time::Range::new(48_000, 48_000);
+    app.engine.replace_session(session);
+    app.run("transport.play_selection", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((48_000, None, None)), "an insertion point plays on");
+    app.handle_transport(0.25);
+    assert!(app.is_playing(), "still playing after a quarter second");
+
+    app.stop_play();
+    let mut session = app.engine.session().clone();
+    session.edit.selection = soundcraft_time::Range::new(12_000, 24_000);
+    app.engine.replace_session(session);
+    app.run("transport.play_selection", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert_eq!(app.sim, Some((12_000, Some(24_000), None)), "a range plays once to its end");
+}
+
 #[test]
 fn session_reset_does_not_apply_old_stop_edits_to_the_new_session() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
@@ -191,6 +214,70 @@ fn clear_all_clip_indicators_clears_every_meter() {
     app.main_meter.clip = true;
     app.run("track.clear_clip_indicators", json!({})).unwrap();
     assert!(!app.meters[&kick].clip && !app.main_meter.clip);
+}
+
+/// The demo session in the Edit window, with Kick's and Snare's clip lights lit; returns their ids.
+fn clipped_kick_and_snare() -> (egui_kittest::Harness<'static, SoundApp>, TrackId, TrackId) {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap().id;
+    let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    {
+        use egui_kittest::kittest::{NodeT, Queryable};
+        assert!(h.get_by_label("Kick clip light").accesskit_node().is_disabled(), "an unlit light takes no press");
+    }
+    for t in [kick, snare] {
+        h.state_mut().meters.entry(t).or_default().clip = true;
+    }
+    h.run_steps(2);
+    (h, kick, snare)
+}
+
+/// A lit clip light is a button: pressing it clears the clip lights, as Clear All Clip Indicators does. Screen readers
+/// hear which meter it belongs to and whether it is lit; an unlit light can't be pressed.
+#[test]
+fn clicking_a_lit_clip_light_clears_the_clip_lights() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let (mut h, kick, snare) = clipped_kick_and_snare();
+    let light = h.get_by_label("Kick clip light");
+    assert!(!light.accesskit_node().is_disabled());
+    assert_eq!(light.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the light says it is lit");
+    light.click();
+    h.run_steps(2);
+    assert!(!h.state().meters[&kick].clip && !h.state().meters[&snare].clip, "the press clears every clip light");
+    assert_ne!(h.get_by_label("Kick clip light").accesskit_node().toggled(), Some(egui::accesskit::Toggled::True));
+}
+
+/// Pressing a focused clip light by keyboard clears it and leaves the focus on it, now dark, so the screen reader hears
+/// the change on the focused control and Tab carries on from the light instead of from the top of the window.
+#[test]
+fn pressing_a_clip_light_by_keyboard_keeps_the_focus_on_it() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let (mut h, kick, snare) = clipped_kick_and_snare();
+    h.get_by_label("Kick clip light").focus();
+    h.run_steps(2);
+    assert!(h.get_by_label("Kick clip light").is_focused());
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+    assert!(!h.state().meters[&kick].clip && !h.state().meters[&snare].clip, "Enter clears the clip lights");
+    let light = h.get_by_label("Kick clip light");
+    assert!(light.is_focused(), "the focus stays on the light it pressed");
+    assert!(!light.accesskit_node().is_disabled(), "the focused light is not reported as disabled");
+    assert_ne!(light.accesskit_node().toggled(), Some(egui::accesskit::Toggled::True), "the focused light says it is dark");
+    h.key_press(egui::Key::Tab);
+    h.run_steps(2);
+    assert!(!h.get_by_label("Kick clip light").is_focused());
+    assert!(h.ctx.memory(|m| m.focused()).is_some(), "Tab moves on to another control");
+    h.run_steps(2);
+    assert!(h.get_by_label("Kick clip light").accesskit_node().is_disabled(), "once the focus leaves, the dark light is inert again");
 }
 
 #[test]
@@ -904,8 +991,8 @@ fn holding_a_zoom_chord_keeps_zooming() {
     assert_eq!(app.engine.session().edit.zoom.waveform_zoom, waveform * 8.0, "Cmd+Alt+] and two repeats raise the waveform three steps");
 }
 
-/// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once and a held
-/// `fixed` key (Enter) still adds one marker.
+/// Only the zoom commands repeat: a held registry chord (Cmd+Z) still undoes once, and a held
+/// `fixed` key (Enter) opens the new-marker dialog once without its repeats pressing OK.
 #[test]
 fn holding_cmd_z_or_enter_still_runs_once() {
     let (ctx, mut app) = app_for_keys();
@@ -917,7 +1004,21 @@ fn holding_cmd_z_or_enter_still_runs_once() {
     assert_eq!(app.engine.undo_history().len(), depth - 1, "auto-repeats of Cmd+Z are ignored");
     let markers = app.engine.session().markers.len();
     hold_key(&ctx, &mut app, egui::Key::Enter, egui::Modifiers::NONE);
-    assert_eq!(app.engine.session().markers.len(), markers + 1, "auto-repeats of Enter are ignored");
+    assert_eq!(app.dialogs.open_name(), Some("new_memory_location"), "Enter opens the new-marker dialog");
+    assert_eq!(app.engine.session().markers.len(), markers, "auto-repeats of Enter do not press its OK");
+    key_pass(
+        &ctx,
+        &mut app,
+        vec![egui::Event::Key {
+            key: egui::Key::Enter,
+            physical_key: Some(egui::Key::Enter),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }],
+    );
+    key_pass(&ctx, &mut app, Vec::new());
+    assert_eq!(app.engine.session().markers.len(), markers + 1, "a fresh Enter presses OK once");
 }
 
 /// A fresh physical Cmd+Z and an identical scripted Cmd+Z in one frame are distinct actions.
@@ -1712,4 +1813,121 @@ fn assert_history_unchanged(
     assert_eq!(app.engine.undo_history().len(), undo);
     assert_eq!(app.engine.undo_history(), history);
     assert_eq!(&app.engine.journal, journal);
+}
+
+/// A setting changed in a plugin's own editor, not yet taken by the session's (throttled) poll,
+/// goes with the plugin when a command moves it, however the command came.
+#[test]
+fn a_moved_plugin_takes_the_edit_its_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let mut e = soundcraft_engine::Engine::default();
+    for name in ["Vox", "Gtr"] {
+        e.execute("track.new", &json!({"count": 1, "name": name})).unwrap();
+    }
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let reports = Rc::new(RefCell::new(vec![(vox, 0, "threshold".to_string(), -12.0)]));
+    let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+    app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+    app.editor_poll_due = false;
+    app.run("mix.insert_transfer", json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b"})).unwrap();
+    let gtr = app.engine.session().track_by_name("Gtr").unwrap();
+    let threshold = gtr.mixer.inserts[1].as_ref().and_then(|i| i.params.get("threshold").copied());
+    assert_eq!(threshold, Some(-12.0));
+}
+
+/// A window queued to open on a slot once the player has its new plugin opens only for that
+/// plugin: an Undo, or another plugin given the slot, before it opens drops it.
+#[test]
+fn a_deferred_window_opens_only_for_the_plugin_it_was_queued_for() {
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox"})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let pick = |app: &mut SoundApp, plugin: &str| {
+        app.run("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": plugin})).unwrap();
+        app.defer_open((vox, 0), true, false);
+    };
+    pick(&mut app, "compressor");
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_some(), "unchanged, it opens");
+    app.close_plugin_window((vox, 0));
+    pick(&mut app, "chorus");
+    app.run("edit.undo", json!({})).unwrap();
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_none(), "not after an Undo");
+    pick(&mut app, "chorus");
+    app.run("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": "compressor"})).unwrap();
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_none(), "not for a plugin given the slot since");
+}
+
+#[test]
+fn an_idle_main_window_keeps_a_bypass_gesture_one_undo_step() {
+    // A drag in the separate Mix window: the main window's pointer is up all along.
+    let mut app = bypass_app();
+    app.ui.mix_separate = true;
+    let steps = app.engine.undo_history().len();
+    for slot in [0, 1] {
+        bypass_then_logic(&mut app, slot);
+    }
+    assert_eq!(app.engine.undo_history().len(), steps + 1, "both slots are one undo step");
+}
+
+#[test]
+fn closing_the_separate_mix_window_ends_its_bypass_gestures_undo_step() {
+    let mut app = bypass_app();
+    app.ui.mix_separate = true;
+    bypass_then_logic(&mut app, 0);
+    // Closed (by a command) while its button was still down: that window draws no more passes.
+    app.ui.mix_separate = false;
+    let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+    assert_eq!(app.engine.merge_key(), None, "nothing later joins the gesture's undo step");
+}
+
+/// Track "One" with plugins in A and B.
+fn bypass_app() -> SoundApp {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"name": "One"})).unwrap();
+    for slot in [0, 1] {
+        app.run("mix.insert", json!({"track": "One", "slot": slot, "plugin": "gain"})).unwrap();
+    }
+    app
+}
+
+/// Bypass a slot of "One" as a mouse gesture's step does, then run a logic pass with the main
+/// window's pointer up.
+fn bypass_then_logic(app: &mut SoundApp, slot: usize) {
+    let one = app.engine.session().track_by_name("One").unwrap().id;
+    app.engine.execute_merged("mix.insert_bypass", &json!({"track": one.0, "slot": slot}), "insert_bypass:7").unwrap();
+    let _ = egui::Context::default().run_logic(&egui::RawInput::default(), |ctx| app.logic(ctx));
+}
+
+#[test]
+fn a_cancelled_synthetic_release_is_no_bypass_click() {
+    use egui_kittest::kittest::Queryable;
+    let mut app = bypass_app();
+    app.ui.window = crate::MainWindow::Mix;
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(4);
+    let a = h.get_by_label("Insert A for One").rect().center();
+    let mods = egui::Modifiers { shift: true, ..egui::Modifiers::COMMAND };
+    let button = |pressed| egui::Event::PointerButton { pos: a, button: egui::PointerButton::Primary, pressed, modifiers: mods };
+    h.input_mut().events.extend([egui::Event::ModifiersChanged(mods), egui::Event::PointerMoved(a), button(true)]);
+    h.run_steps(1);
+    // The release reached this pass, and then its request ran out of time.
+    h.input_mut().events.push(button(false));
+    h.state_mut().cancel_synthetic_pointer = true;
+    h.run_steps(1);
+    let bypassed: Vec<bool> = h.state().engine.session().tracks[0].mixer.inserts[..2].iter().flatten().map(|i| i.bypass).collect();
+    assert_eq!(bypassed, [false, false], "the cancelled release did not run the slot-and-below click");
 }

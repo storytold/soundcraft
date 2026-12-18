@@ -1,7 +1,7 @@
 //! Secondary floating windows (Window menu).
 
 use crate::SoundApp;
-use crate::theme::{Tokens, mono, rgb};
+use crate::theme::{Tokens, mono};
 use egui::{Color32, Sense, vec2};
 use serde_json::{Value, json};
 use soundcraft_model::{AutomationMode, ClipContent, SESSION_EXTENSION};
@@ -12,7 +12,7 @@ use std::sync::Arc;
 pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
     audio_health(app, ctx);
     automation(app, ctx);
-    color_palette(app, ctx);
+    super::color_palette::show(app, ctx);
     disk_usage(app, ctx);
     system_usage(app, ctx);
     task_manager(app, ctx);
@@ -81,7 +81,7 @@ fn audio_health(app: &mut SoundApp, ctx: &egui::Context) {
     }
 }
 
-fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body: impl FnOnce(&mut egui::Ui)) {
+pub(super) fn win(ctx: &egui::Context, open: &mut bool, title: &str, size: egui::Vec2, body: impl FnOnce(&mut egui::Ui)) {
     if !*open {
         return;
     }
@@ -129,31 +129,6 @@ fn automation(app: &mut SoundApp, ctx: &egui::Context) {
         }
     });
     app.ui.show_automation = open;
-}
-
-fn color_palette(app: &mut SoundApp, ctx: &egui::Context) {
-    let mut open = app.ui.show_color_palette;
-    win(ctx, &mut open, "Color Palette", vec2(300.0, 140.0), |ui| {
-        ui.label(crate::localization::text("Apply to selected tracks (Shift: selected clips)"));
-        ui.horizontal_wrapped(|ui| {
-            for (i, c) in soundcraft_model::TRACK_COLORS.iter().enumerate() {
-                let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
-                ui.painter().rect_filled(r, 3.0, rgb(*c));
-                if resp.clicked() {
-                    if ui.input(|x| x.modifiers.shift) {
-                        let _ = app.run("clip.color", json!({"color": c}));
-                    } else {
-                        let _ = app.run("track.color", json!({"color": i}));
-                    }
-                }
-            }
-        });
-        ui.separator();
-        ui.add(
-            egui::Slider::new(&mut app.ui.track_tint, 0.0..=1.0).show_value(false).text(crate::localization::text("Track tint in the Edit window")),
-        );
-    });
-    app.ui.show_color_palette = open;
 }
 
 fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
@@ -448,6 +423,16 @@ pub fn recall_configuration(app: &mut SoundApp, saved: &Value) -> Result<(), Str
     st.reduce_visual_effects = app.ui.reduce_visual_effects;
     st.undo_levels = app.ui.undo_levels.clamp(1, 64);
     st.sends_default = app.ui.sends_default;
+    // The palette's Hold and what it colours aren't saved with a configuration, so recalling one keeps them, as
+    // `ui.set` does.
+    st.color_palette_hold = app.ui.color_palette_hold;
+    st.color_palette_held = app.ui.color_palette_held;
+    st.color_palette_target = app.ui.color_palette_target;
+    st.color_palette_item = app.ui.color_palette_item;
+    #[cfg(any(unix, windows))]
+    {
+        st.media_catalog = app.ui.media_catalog.clone();
+    }
     st.show_configurations = true;
     crate::docking::cancel_replaced_state(app, &st);
     app.engine.set_history_limit(st.undo_levels);
@@ -709,9 +694,13 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
                 if p.silent {
                     crate::localization::text("no device (silent clock)").to_string()
                 } else {
-                    let buf = p
-                        .device_buffer
-                        .map_or(crate::localization::text("default buffer").to_string(), |b| crate::localized_format!("{} samples", b));
+                    // On the device default, the size it runs at: on Core Audio not always the size
+                    // it started with, so "default" alone would not say what the device does.
+                    let buf = match (p.device_buffer, p.device_buffer_running) {
+                        (Some(b), _) => crate::localized_format!("{} samples", b),
+                        (None, Some(n)) => crate::localized_format!("Device default ({} samples)", n),
+                        (None, None) => crate::localization::text("default buffer").to_string(),
+                    };
                     crate::localized_format!("{} · {} Hz · {} ch · {}", p.device_name, p.device_rate, p.device_channels, buf)
                 }
             }));
@@ -850,8 +839,10 @@ fn buffer_note_text(note: soundcraft_playback::devices::BufferNote) -> String {
 /// `buffer_size` is any integer 16..=8192 or null (not rounded to the window's power-of-two list);
 /// both go through [`audio_device_command`]. Delay compensation still goes through the engine
 /// command, and only after the device change has been accepted. The result is the open device:
-/// its name, the buffer actually in use (`buffer_size`, null for the device default), a
-/// `buffer_note` when that is not the chosen size, its sample rate, and delay compensation.
+/// its name, the buffer actually in use (`buffer_size`: the chosen size, or on the device default
+/// the size the open stream runs at, null when it reports none), `buffer_default` (true when the
+/// output is open in Device default mode, with no fixed size chosen), a `buffer_note` when that is not the chosen size, its
+/// sample rate, and delay compensation.
 /// `applied` is true only when an audio device is open.
 pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     use serde_json::Value;
@@ -874,20 +865,20 @@ pub fn setup_audio_command(app: &mut SoundApp, id: &str, p: &serde_json::Value) 
         app.engine.execute("setup.playback_engine", &json!({"delay_compensation": on})).map_err(|e| e.to_string())?;
     }
     let applied = app.player.as_ref().is_some_and(|player| !player.silent);
-    let (device, buffer_size, sample_rate) = match app.player.as_ref() {
-        Some(player) => {
-            let buffer = match player.device_buffer {
-                Some(n) => json!(n),
-                None => Value::Null,
-            };
-            (json!(player.device_name), buffer, json!(player.device_rate))
-        }
-        None => (Value::Null, Value::Null, json!(app.engine.session().sample_rate.hz())),
+    let (device, buffer_size, buffer_default, sample_rate) = match app.player.as_ref() {
+        Some(player) => (
+            json!(player.device_name),
+            json!(player.device_buffer.or(player.device_buffer_running)),
+            json!(!player.silent && player.device_buffer.is_none()),
+            json!(player.device_rate),
+        ),
+        None => (Value::Null, Value::Null, Value::Null, json!(app.engine.session().sample_rate.hz())),
     };
     Ok(json!({
         "applied": applied,
         "device": device,
         "buffer_size": buffer_size,
+        "buffer_default": buffer_default,
         "buffer_note": buffer_note(app).map(|n| n.english()),
         "sample_rate": sample_rate,
         "bit_depth": app.engine.session().bit_depth,
@@ -960,7 +951,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
     let (new_output, default) = ui
         .horizontal(|ui| {
             let new_output = ui.button(crate::localization::text("New Output")).clicked();
-            // Pro Tools' Default (Reference Guide, printed p. 58 and 82–83): delete the paths not in
+            // Default: delete the paths not in
             // use, restore default names, and make a path for every pair of the device's outputs.
             let default = ui
                 .button(crate::localization::text("Default"))
@@ -1005,7 +996,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     let id = ui.scope_id().with(("output_name", &path.name));
                     let mut name: String = ui.ctx().memory(|memory| memory.data.get_temp(id)).unwrap_or_else(|| path.name.clone());
                     let field = ui.add_sized([155.0, ui.spacing().interact_size.y], egui::TextEdit::singleline(&mut name));
-                    let edit = crate::widgets::named_text_field(field, crate::localization::text("Output path name"));
+                    let edit = crate::widgets::named_text_field(field, &crate::localized_format!("Output path name: {name}", name = path.name));
                     ui.ctx().memory_mut(|memory| memory.data.insert_temp(id, name.clone()));
                     if edit.lost_focus() && name != row_name {
                         if io_run(app, ui.ctx(), "setup.io", json!({"action": "rename_output", "name": row_name, "new_name": name})).is_ok() {
@@ -1036,7 +1027,7 @@ fn output_paths(app: &mut SoundApp, ui: &mut egui::Ui, channels: usize) {
                     .horizontal(|ui| {
                         let channel = crate::widgets::named_text_field(
                             ui.add(egui::DragValue::new(&mut first).range(1..=upper).update_while_editing(false)),
-                            crate::localization::text("First channel"),
+                            &crate::localized_format!("First channel: {name}", name = path.name),
                         );
                         // The interface's own name for the path's channels, when it gives one.
                         if let Some(name) = crate::mix_window::channel_span(&names, first.saturating_sub(1), format.channels()) {
@@ -1072,8 +1063,8 @@ fn io_error_id() -> egui::Id {
 }
 
 /// Run an I/O Setup edit. A refusal is said in the window until an edit succeeds, and in the
-/// status line, without the command's name: Pro Tools tells you in the I/O Setup what to correct
-/// (Reference Guide, printed p. 55, 77 and 87).
+/// status line, without the command's name, so the window itself says what to correct. It is
+/// announced as well: focus stays in the field just left, away from the message.
 fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Result<Value, String> {
     let result = app.run(id, args);
     match &result {
@@ -1081,6 +1072,7 @@ fn io_run(app: &mut SoundApp, ctx: &egui::Context, id: &str, args: Value) -> Res
         Err(error) => {
             let text = crate::localization::error_text(plain_error(error));
             app.ui.status = text.clone();
+            craft_ui::contract::announce(ctx, text.clone(), craft_ui::contract::Politeness::Assertive);
             ctx.data_mut(|data| data.insert_temp(io_error_id(), text));
         }
     }
@@ -1164,13 +1156,17 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                             .show(col);
                         v = wide as f32;
                         if (v - before).abs() > f32::EPSILON {
+                            let gesture = format!("cfx:{}:{key}", cid.0);
+                            // An Alt-click that resets the value is its own undo step, even
+                            // right after typing in the value box, which keeps the merge open.
+                            // During an automation pass the merge holds the pass's key, and the
+                            // reset joins the pass's undo step.
+                            if col.input(|i| i.modifiers.alt && i.pointer.any_released()) && app.engine.merge_key() == Some(gesture.as_str()) {
+                                app.engine.end_merge();
+                            }
                             let mut m = serde_json::Map::new();
                             m.insert(key.clone(), json!(v));
-                            let _ = app.engine.execute_merged(
-                                "clip.effects_set",
-                                &json!({"clips": [cid.0], "params": m}),
-                                &format!("cfx:{}:{key}", cid.0),
-                            );
+                            let _ = app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": m}), &gesture);
                         }
                     }
                 }
@@ -1184,8 +1180,12 @@ pub fn clip_effects(app: &mut SoundApp, ctx: &egui::Context) {
                 .show(ui);
             g = wide as f32;
             if (g - before).abs() > f32::EPSILON {
-                let _ =
-                    app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": {"gain": g}}), &format!("cfx:{}:gain", cid.0));
+                let gesture = format!("cfx:{}:gain", cid.0);
+                // An Alt-click that resets the gain is its own undo step, as on the parameters above.
+                if ui.input(|i| i.modifiers.alt && i.pointer.any_released()) && app.engine.merge_key() == Some(gesture.as_str()) {
+                    app.engine.end_merge();
+                }
+                let _ = app.engine.execute_merged("clip.effects_set", &json!({"clips": [cid.0], "params": {"gain": g}}), &gesture);
             }
         });
     });

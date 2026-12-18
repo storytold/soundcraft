@@ -35,6 +35,12 @@ asio = ["cpal/asio"]
 
 [dev-dependencies]
 serde_json.workspace = true
+# The test CLAP plugin (crates/clap-host/tests/fixture), for live-instance tests.
+soundcraft-clap-host.workspace = true
 
 [lints]
 workspace = true
+
+# GhostBSD ships a PulseAudio server.
+[target.'cfg(target_os = "freebsd")'.dependencies]
+cpal = { workspace = true, features = ["pulseaudio"] }

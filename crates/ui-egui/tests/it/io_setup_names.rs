@@ -22,12 +22,11 @@ fn a_bus_name_field_is_wide_enough_for_its_name() {
         h.step();
     }
     let bus = h.get_by_label("Bus name: Verb Bus").rect();
-    let output = h.get_by_label("Output path name").rect();
+    let output = h.get_by_label("Output path name: Out 1-2").rect();
     assert!(bus.width() >= output.width() - 0.5, "bus name field {:.0} pt, output path name field {:.0} pt", bus.width(), output.width());
 }
 
-/// Setup › I/O's Default restores Pro Tools' default output paths (Reference Guide, printed p. 58
-/// and 82–83): the unused path is deleted and the main path is "Out 1-2" on channels 1-2 again.
+/// Setup › I/O's Default restores the default output paths: the unused path is deleted and the main path is "Out 1-2" on channels 1-2 again.
 #[test]
 fn default_restores_the_default_output_paths() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -83,9 +82,9 @@ fn new_bus_skips_an_output_path_name() {
     assert_eq!(busses, ["Bus 2"]);
 }
 
-/// Setup › I/O says why it refused an edit in its own window, in plain words, as Pro Tools tells
-/// you in the I/O Setup what to correct (Reference Guide, printed p. 55, 77 and 87). The field
-/// goes back to the path's name.
+/// Setup › I/O says why it refused an edit in its own window, in plain words, so the window
+/// itself says what to correct, and announces it, as focus stays in the field. The field goes
+/// back to the path's name. Each row's fields are named after its path.
 #[test]
 fn a_refused_edit_is_explained_in_the_io_setup_window() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -104,7 +103,8 @@ fn a_refused_edit_is_explained_in_the_io_setup_window() {
     for _ in 0..3 {
         h.step();
     }
-    h.get_all_by_label("Output path name").nth(1).expect("the Cue row").click();
+    assert!(h.query_by_label("First channel: Cue").is_some(), "each row's channel field names its path");
+    h.get_by_label("Output path name: Cue").click();
     h.step();
     let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
     h.input_mut().events.push(key(egui::Key::A, egui::Modifiers::COMMAND));
@@ -112,7 +112,10 @@ fn a_refused_edit_is_explained_in_the_io_setup_window() {
     h.input_mut().events.push(egui::Event::Text("Verb".into()));
     h.step();
     h.input_mut().events.push(key(egui::Key::Enter, egui::Modifiers::NONE));
-    for _ in 0..3 {
+    h.step();
+    let said = craft_ui::runtime::frame::take_output(&h.ctx).announcements;
+    assert!(said.iter().any(|text| text.contains("a bus named `Verb` exists")), "the refusal is announced: {said:?}");
+    for _ in 0..2 {
         h.step();
     }
     assert_eq!(h.state().engine.session().outputs[1].name, "Cue");
