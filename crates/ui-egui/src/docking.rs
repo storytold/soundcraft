@@ -530,6 +530,11 @@ fn publish_visibility(app: &mut crate::SoundApp, workspace: &Workspace, edit: bo
         app.plugin_browser.empty_only = false;
         app.plugin_browser.opened();
     }
+    if shown(Panel::PluginSlot) && !app.ui.show_plugin_slot {
+        // Put back on its own (closed with the dock's close, or restored from a saved layout): aimed at no slot, with
+        // the user's saved grouping and view, as opening it from the menu does.
+        crate::plugin_slot::SlotPanel::put_back(app);
+    }
     app.ui.show_plugins = layout.contains(&Panel::Plugins);
     app.ui.show_plugin_browser = layout.contains(&Panel::PluginBrowser);
     if !slot_panel_elsewhere(app, workspace, edit) {
@@ -791,7 +796,10 @@ impl DockPanels<Panel> for Panels<'_> {
         match panel {
             // The session view is its group's `group_view`.
             Panel::Canvas => {}
-            Panel::Tracks => crate::panels::tracks_and_groups(app, ui),
+            Panel::Tracks => {
+                let window = if self.edit { crate::MainWindow::Edit } else { crate::MainWindow::Mix };
+                crate::panels::tracks_and_groups(app, ui, window);
+            }
             Panel::Clips => crate::panels::clip_list(app, ui),
             Panel::Midi => {
                 ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));

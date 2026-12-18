@@ -30,7 +30,15 @@
 //! closing it hides it until the link tears it down); on Linux and the BSDs it is embedded into
 //! an X11 window of ours (`kPlatformTypeX11EmbedWindowID`, through XWayland on Wayland desktops),
 //! and the frame is also the view's `Linux::IRunLoop`, whose descriptors and timers the handle's
-//! `idle` services.
+//! `idle` services. On macOS and Windows, when the view `canResize`, the window gets a resize
+//! handle: user resizes are constrained live by `checkSizeConstraint` (the window delegate's
+//! `windowWillResize:toSize:` / `WM_SIZING`) and applied with `onSize` once the window has its
+//! new size (`windowDidResize:` / `WM_SIZE`); the zoom button zooms to a constrained size. Window
+//! notifications caused by the host's own resizes (a plugin's `resizeView`, or snapping the
+//! window to a constrained size) are not negotiated again, and `resizeView` is accepted only
+//! from the attached view and refused (`kResultFalse`) while another one is in progress, so
+//! neither side can make resizes recurse. X11 windows keep the plugin's size. Content scaling
+//! (`IPlugViewContentScaleSupport`) is not hosted yet.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
 //! main thread while the instance processes on the audio thread (VST3's own threading model:
 //! the controller and its views live on the UI thread). Parameter edits made in the editor
@@ -118,13 +126,13 @@ pub enum Vst3Error {
 
 #[cfg(not(target_arch = "wasm32"))]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, Vst3Descriptor, Vst3Error, ffi, registry};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         registry::cached()
     }
-    pub fn generation() -> u64 {
-        registry::generation()
+    pub fn published_version() -> u64 {
+        registry::published_version()
     }
     pub fn scan() -> Vec<Vst3Descriptor> {
         registry::scan()
@@ -135,11 +143,17 @@ mod api {
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         registry::scan_new()
     }
+    pub fn scan_reporting(all: bool) -> ScanRead {
+        registry::scan_reporting(all)
+    }
     pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
         registry::rescan_file(path)
     }
     pub fn set_search_dirs(dirs: Vec<PathBuf>) {
         registry::set_search_dirs(dirs);
+    }
+    pub fn forget_unsearched() {
+        registry::forget_unsearched();
     }
     pub fn set_user_path_check(check: fn(&Path) -> bool) {
         registry::set_user_path_check(check);
@@ -175,12 +189,12 @@ mod api {
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{Path, PathBuf, Plugin, PluginInfo, ScanState, Vst3Descriptor, Vst3Error};
+    use super::{Path, PathBuf, Plugin, PluginInfo, ScanRead, ScanState, Vst3Descriptor, Vst3Error};
 
     pub fn cached() -> Option<Vec<Vst3Descriptor>> {
         Some(Vec::new())
     }
-    pub fn generation() -> u64 {
+    pub fn published_version() -> u64 {
         0
     }
     pub fn scan() -> Vec<Vst3Descriptor> {
@@ -192,10 +206,14 @@ mod api {
     pub fn scan_new() -> Vec<Vst3Descriptor> {
         Vec::new()
     }
+    pub fn scan_reporting(_all: bool) -> ScanRead {
+        ScanRead::default()
+    }
     pub fn rescan_file(_path: &Path) -> Result<usize, Vst3Error> {
         Err(Vst3Error::Unsupported)
     }
     pub fn set_search_dirs(_dirs: Vec<PathBuf>) {}
+    pub fn forget_unsearched() {}
     pub fn set_user_path_check(_check: fn(&Path) -> bool) {}
     pub fn search_dirs() -> (Vec<PathBuf>, Vec<PathBuf>) {
         (Vec::new(), Vec::new())
@@ -225,7 +243,7 @@ mod api {
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
-/// [`add_search_dir`]. Scanned on first call (loads each binary and reads its factory, but
+/// [`add_search_dir`] or [`set_search_dirs`]. Scanned on first call (loads each binary and reads its factory, but
 /// creates no plugin instances), then cached in memory.
 pub fn scan() -> Vec<Vst3Descriptor> {
     api::scan()
@@ -242,15 +260,40 @@ pub fn scan_new() -> Vec<Vst3Descriptor> {
     api::scan_new()
 }
 
-/// Reads one plugin file again, whatever its modified time: how many plugins it holds, or why it failed.
+/// [`scan_new`], or with `all` [`rescan`], saying what it took in (how many files, and the plugins they hold) rather
+/// than listing the whole catalog.
+pub fn scan_reporting(all: bool) -> ScanRead {
+    api::scan_reporting(all)
+}
+
+/// What a scan took in: the plugin files it read or the helpers' cache answered for, how many plugins they hold and
+/// how many of them couldn't be loaded. A file kept from an earlier scan, unchanged, isn't counted (nor is a failure
+/// kept with it).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ScanRead {
+    pub files: usize,
+    pub plugins: usize,
+    /// How many of those files couldn't be loaded.
+    pub failures: usize,
+}
+
+/// Reads one plugin file again, whatever its modified time, unless it changed while its code is loaded (then it isn't
+/// read, and the error says a restart is needed): how many plugins it holds, or why it failed.
 pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
     api::rescan_file(path)
 }
 
 /// Sets the folders searched on top of the standard ones (those [`add_search_dir`] added stay). Nothing is scanned
-/// here: the next scan reads new folders, and drops the plugins found only in removed ones.
+/// here: the next scan reads new folders, and drops the plugins found only in removed ones ([`forget_unsearched`] drops
+/// them at once).
 pub fn set_search_dirs(dirs: Vec<PathBuf>) {
     api::set_search_dirs(dirs);
+}
+
+/// Drops the plugins (and failures) found in folders no longer searched, reading and loading nothing: a removed
+/// folder's plugins leave the list without a scan. Waits for a scan that is reading.
+pub fn forget_unsearched() {
+    api::forget_unsearched();
 }
 
 /// Sets the check a scan applies to the user's folders ([`set_search_dirs`]) and to each plugin file in them, on the
@@ -286,8 +329,8 @@ pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
 }
 
-/// Adds a folder to the search path and merges its plugins into the cache. Returns how many
-/// plugins the folder holds.
+/// Adds a folder to the search path and merges its plugins into the cache. Returns how many plugins the files read
+/// hold (a file that changed while its code is loaded isn't read again, and isn't counted).
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
 }
@@ -302,10 +345,10 @@ pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     api::cached()
 }
 
-/// A number that changes whenever [`cached`] would return a different list (a scan, a rescan or
-/// an added folder): a cheap way to notice a new scan without copying the list.
-pub fn generation() -> u64 {
-    api::generation()
+/// How many times the list of the last scan was replaced: a window that shows the catalog compares two of these to see
+/// that a scan, run from anywhere (a menu's background scan, a script's rescan), published again, whatever it found.
+pub fn published_version() -> u64 {
+    api::published_version()
 }
 
 /// Shuts plugin hosting down: runs the module exit of every loaded binary that has no live

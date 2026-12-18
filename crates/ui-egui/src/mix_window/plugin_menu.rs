@@ -2,7 +2,7 @@ use super::modifiers::{ALL_TRACKS, SELECTED_TRACKS};
 use super::{Color32, Rect, SoundApp, TrackId, Ui, json, pos2, vec2};
 
 /// An insert's menu: a search field that takes typing at once, then (until something is typed)
-/// Bypass and removal and the plugins by category and format.
+/// Bypass, removal, moving and copying, and the plugins by category and format.
 pub fn plugin_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, occupied: bool) {
     plugin_menu_with_search(app, ui, id, slot, occupied, "plugin-search");
 }
@@ -35,6 +35,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }
         capture_item(app, ui, id, json!(slot), slot);
+        move_or_copy_menus(app, ui, id, slot);
         ui.separator();
     }
     if let Some(plugin) = favorites(ui, &marks, false) {
@@ -80,6 +81,14 @@ struct Hosted {
     format: &'static str,
 }
 
+impl Hosted {
+    /// The name with its vendor and format, so the builds of one plugin, and plugins of one name, are told apart.
+    fn full_name(&self) -> String {
+        let format = self.format;
+        if self.vendor.is_empty() { format!("{} ({format})", self.name) } else { format!("{} — {} ({format})", self.name, self.vendor) }
+    }
+}
+
 /// The hosts' plugin lists for an open menu; `None` for a host that hasn't scanned yet. Each list
 /// is read again only when its host's scan generation moves.
 #[derive(Default)]
@@ -91,7 +100,7 @@ struct HostLists {
 }
 
 fn generations() -> (u64, u64) {
-    (soundcraft_clap_host::generation(), soundcraft_vst3_host::generation())
+    (soundcraft_clap_host::published_version(), soundcraft_vst3_host::published_version())
 }
 
 impl HostLists {
@@ -208,7 +217,7 @@ fn favorites(ui: &mut Ui, marks: &MenuMarks, instruments: bool) -> Option<String
     let wanted = |id: &str, instrument: bool| instrument == instruments && marks.favorite(id) && !marks.hidden(id);
     let mut list: Vec<(String, String)> =
         soundcraft_dsp::plugins().iter().filter(|p| wanted(p.id, p.is_instrument)).map(|p| (p.id.to_string(), p.name.to_string())).collect();
-    list.extend(marks.hosted().filter(|d| wanted(&d.id, d.instrument)).map(|d| (d.id.clone(), d.name.clone())));
+    list.extend(marks.hosted().filter(|d| wanted(&d.id, d.instrument)).map(|d| (d.id.clone(), d.full_name())));
     if list.is_empty() {
         return None;
     }
@@ -226,6 +235,54 @@ fn favorites(ui: &mut Ui, marks: &MenuMarks, instruments: bool) -> Option<String
     });
     ui.separator();
     picked
+}
+
+/// `Move to` and `Copy to`: each lists the tracks the Mix window shows, and each track its insert
+/// slots, so the moves a drag makes (see `insert_drag`) are there without a pointer.
+fn move_or_copy_menus(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize) {
+    let from = crate::InsertDrag { track: id, slot };
+    for (label, copy) in [(crate::localization::text("Move to"), false), (crate::localization::text("Copy to"), true)] {
+        ui.menu_button(label, |ui| {
+            // Built only while the submenu is open.
+            let s = app.engine.session();
+            let tracks: Vec<(TrackId, String, Vec<Option<String>>)> = s
+                .tracks
+                .iter()
+                .filter(|t| super::in_mix(s, t))
+                .map(|t| {
+                    let names = t
+                        .mixer
+                        .inserts
+                        .iter()
+                        .map(|i| i.as_ref().map(|i| plugin_info(&i.plugin).map_or(i.plugin.clone(), |p| p.short_name.to_string())));
+                    (t.id, t.name.clone(), names.collect())
+                })
+                .collect();
+            super::scrolled_menu(ui, |ui| {
+                for (t, name, slots) in &tracks {
+                    let entry = ui.menu_button(name.as_str(), |ui| {
+                        for (k, used) in slots.iter().enumerate().filter(|(k, _)| (*t, *k) != (id, slot)) {
+                            let letter = char::from(b'A'.saturating_add(k as u8));
+                            let text = match used {
+                                Some(p) => crate::localized_format!("Insert {letter}: {plugin}", letter = letter, plugin = p),
+                                None => crate::localized_format!("Insert {letter}", letter = letter),
+                            };
+                            if ui.button(text).clicked() {
+                                let to = crate::InsertDrag { track: *t, slot: k };
+                                // The refusal shows under the slot whose menu this is: the one moved to
+                                // may be in a section the Mix window hides.
+                                if let Err(e) = super::insert_drag::drop_insert(app, from, to, copy) {
+                                    super::drop_notice::refuse(ui, super::insert_drag::notice_at(from), super::drop_notice::reason(&e));
+                                }
+                                ui.close();
+                            }
+                        }
+                    });
+                    super::keep_in_view(&entry.response);
+                }
+            });
+        });
+    }
 }
 
 /// The instrument picker of an instrument track: a search field that takes typing at once, then
@@ -313,7 +370,7 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
     };
     match tracks {
         None => match app.run("mix.insert", json!({"track": id.0, "slot": slot, "plugin": plugin})) {
-            Ok(_) => app.pending_open = Some((id, slot, plugin.to_string())),
+            Ok(_) => app.defer_open((id, slot), true, false),
             Err(e) => app.ui.status = e,
         },
         Some(tracks) => match app.run("mix.insert", json!({"tracks": tracks, "slot": slot, "plugin": plugin})) {
@@ -332,6 +389,15 @@ fn pick_insert(app: &mut SoundApp, ui: &Ui, id: TrackId, slot: usize, plugin: &s
 pub(super) fn many_tracks_hint(mac: bool) -> String {
     crate::localized_format!(
         "Hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
+        selected = SELECTED_TRACKS.label(mac),
+        all = ALL_TRACKS.label(mac)
+    )
+}
+
+/// The same hint for a slot, which a click doesn't honour: only the quick menu it opens with a right-click does.
+pub(super) fn quick_menu_many_tracks_hint(mac: bool) -> String {
+    crate::localized_format!(
+        "In the quick menu, hold {selected} while choosing a plugin to insert it on the selected tracks, {all} on all tracks",
         selected = SELECTED_TRACKS.label(mac),
         all = ALL_TRACKS.label(mac)
     )
@@ -422,9 +488,8 @@ fn plugin_search(ui: &mut Ui, search: &mut MenuSearch, instruments: bool, marks:
     let picked = search.rows(ui, n, 320.0, |ui, i, highlighted| match order[i] {
         (true, k) => menu_row(ui, highlighted, &marks.label(built_in[k].id, built_in[k].name)),
         (false, k) => {
-            let (p, format) = (hosted[k], hosted[k].format);
-            let label = if p.vendor.is_empty() { format!("{} ({format})", p.name) } else { format!("{} — {} ({format})", p.name, p.vendor) };
-            menu_row(ui, highlighted, &marks.label(&p.id, &label))
+            let p = hosted[k];
+            menu_row(ui, highlighted, &marks.label(&p.id, &p.full_name()))
         }
     });
     if n == 0 {

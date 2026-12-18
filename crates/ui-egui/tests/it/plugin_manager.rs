@@ -5,6 +5,14 @@ use egui_kittest::kittest::{NodeT, Queryable};
 use serde_json::json;
 use soundcraft_ui_egui::{Services, SoundApp, plugin_manager};
 
+/// The hosts' scan lists are shared by every test in this binary: a test that changes them, or that counts on the
+/// window staying idle, holds this so the others' scans don't count as changes under it.
+static HOSTS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+fn hosts_to_itself() -> std::sync::MutexGuard<'static, ()> {
+    HOSTS.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn harness(app: SoundApp) -> Harness<'static, SoundApp> {
     let mut h =
         Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
@@ -28,6 +36,7 @@ fn opened(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
 
 #[test]
 fn it_opens_with_the_search_focused_and_reads_the_list_once() {
+    let _hosts = hosts_to_itself();
     let mut h = opened(soundcraft_engine::Engine::default());
     assert_eq!(h.ctx.memory(|m| m.focused()), Some(plugin_manager::search_id()));
     let before = h.state().plugin_manager.lists_read();
@@ -61,8 +70,9 @@ fn hiding_a_plugin_puts_the_result_in_the_status_line_too() {
     h.get_by_role_and_label(egui::accesskit::Role::CheckBox, &format!("Hide {name}")).click();
     h.run_steps(4);
     let note = h.state().plugin_manager.note.clone();
-    assert!(note.starts_with(&format!("{name} hidden")), "{note}");
-    assert_eq!(h.state().ui.status, note, "the status line has the result, not an older one");
+    assert_eq!(h.state().ui.status, format!("{name} hidden"), "the status line has the result, not an older one");
+    // The live region says the result, then how many rows match after it.
+    assert!(note.starts_with(&h.state().ui.status) && note.ends_with("1 match"), "{note}");
 }
 
 #[test]
@@ -98,6 +108,7 @@ fn a_search_announces_how_many_match() {
 
 #[test]
 fn a_plugin_command_from_elsewhere_shows_without_reopening() {
+    let _hosts = hosts_to_itself();
     let mut h = opened(soundcraft_engine::Engine::default());
     let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let before = h.state().plugin_manager.lists_read();
@@ -109,6 +120,45 @@ fn a_plugin_command_from_elsewhere_shows_without_reopening() {
     let again = h.state().plugin_manager.lists_read();
     h.run_steps(10);
     assert_eq!(h.state().plugin_manager.lists_read(), again, "and then stays idle");
+}
+
+#[test]
+fn a_scan_run_elsewhere_shows_in_the_open_window() {
+    let _hosts = hosts_to_itself();
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.run_steps(10);
+    let before = h.state().plugin_manager.lists_read();
+    // As the insert menu's background scan does: the host's list changes, and no `plugins.*` command runs.
+    let dir = std::env::temp_dir().join(format!("sc-manager-host-scan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Broken.clap"), b"not a plugin").unwrap();
+    soundcraft_clap_host::add_search_dir(&dir);
+    h.run_steps(3);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(h.state().plugin_manager.lists_read() > before, "the window read the list again");
+    let again = h.state().plugin_manager.lists_read();
+    h.run_steps(10);
+    assert_eq!(h.state().plugin_manager.lists_read(), again, "and then stays idle");
+}
+
+#[test]
+fn a_rescan_from_elsewhere_that_finds_the_same_counts_shows_in_the_open_window() {
+    let _hosts = hosts_to_itself();
+    let dir = std::env::temp_dir().join(format!("sc-manager-host-rescan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Swapped.clap");
+    std::fs::write(&file, b"not a plugin").unwrap();
+    soundcraft_clap_host::add_search_dir(&dir);
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.run_steps(10);
+    let before = h.state().plugin_manager.lists_read();
+    // As a script's `engine.clap_plugins {rescan: true}` would: the file fails again, for another reason, so no count
+    // moves, and no `plugins.*` command runs.
+    std::fs::write(&file, b"still not a plugin, but other bytes").unwrap();
+    assert!(soundcraft_clap_host::rescan_file(&file).is_err());
+    h.run_steps(3);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(h.state().plugin_manager.lists_read() > before, "the window read the list again");
 }
 
 #[test]

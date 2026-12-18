@@ -89,6 +89,40 @@ fn a_plugin_dropped_on_insert_c_goes_into_insert_c() {
 }
 
 #[test]
+fn a_plugin_dropped_on_a_filled_slot_says_which_plugin_it_replaced() {
+    let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
+    let effects: Vec<_> = soundcraft_dsp::plugins().iter().copied().filter(|p| !p.is_instrument).collect();
+    let (old, new) = (effects[0], effects[1]);
+    h.state_mut().engine.execute("mix.insert", &json!({"track": 1, "slot": 2, "plugin": old.id})).unwrap();
+    h.run_steps(2);
+    browse(&mut h, new.name);
+    let from = centre(&h, &format!("{}, ", new.name));
+    let b = h.get_by_label("Insert C for Voice").accesskit_node().bounding_box().unwrap();
+    let to = egui::pos2(((b.x0 + b.x1) / 2.0) as f32, ((b.y0 + b.y1) / 2.0) as f32);
+    drag(&mut h, from, to);
+    let inserts = h.state().engine.session().tracks[0].mixer.inserts.clone();
+    assert_eq!(inserts.get(2).cloned().flatten().map(|i| i.plugin), Some(new.id.to_string()), "{inserts:?}");
+    let note = h.state().plugin_browser.note.clone();
+    assert!(note.contains(new.name) && note.contains(old.name), "the replaced plugin is named: {note}");
+}
+
+#[test]
+fn a_plugin_dropped_on_a_midi_track_is_refused_not_announced_as_inserted() {
+    // Notes comes last, so its header is below the floating Plugin Browser.
+    let mut tracks: Vec<(&str, &str)> = ["Voice", "Bass", "Keys", "Pad", "Lead", "Choir"].map(|n| (n, "audio")).to_vec();
+    tracks.push(("Notes", "midi"));
+    let mut h = harness(engine_with(&tracks), MainWindow::Edit);
+    let p = built_in(false);
+    browse(&mut h, p.name);
+    let (from, to) = (centre(&h, &format!("{}, ", p.name)), centre(&h, "Mute for Notes"));
+    drag(&mut h, from, to);
+    let notes = h.state().engine.session().tracks.iter().find(|t| t.name == "Notes").unwrap().mixer.inserts.clone();
+    let note = h.state().plugin_browser.note.clone();
+    assert!(notes.iter().all(Option::is_none), "nothing stored on the track: {notes:?} ({note})");
+    assert!(note.contains("not inserted"), "{note}");
+}
+
+#[test]
 fn an_instrument_dropped_on_an_insert_says_where_it_goes_instead_of_failing_quietly() {
     let mut h = harness(engine_with(&[("Voice", "audio")]), MainWindow::Mix);
     let p = built_in(true);
@@ -240,7 +274,7 @@ fn a_plugin_dropped_on_a_mix_strip_name_goes_into_its_first_free_insert() {
     let from = centre(&h, &format!("{}, ", p.name));
     // The name sits in the strip's foot, below the fader and just above the window's bottom edge.
     let fader = h.get_by_role_and_label(Role::Slider, "Voice level").accesskit_node().bounding_box().unwrap();
-    let to = egui::pos2(((fader.x0 + fader.x1) / 2.0) as f32 + 18.0, 1400.0 - 25.0);
+    let to = egui::pos2(((fader.x0 + fader.x1) / 2.0) as f32 + 18.0, 1400.0 - 38.0);
     assert!(f64::from(to.y) > fader.y1, "below the fader");
     drag(&mut h, from, to);
     let inserts = h.state().engine.session().tracks[0].mixer.inserts.clone();
@@ -301,7 +335,7 @@ fn a_hidden_plugin_found_by_a_scan_after_the_menu_opened_stays_hidden() {
     h.run_steps(3);
     let names: Vec<String> = h.get_all_by_role(Role::Button).filter_map(|n| n.accesskit_node().label()).collect();
     assert!(names.iter().any(|l| l == "Fixture Synth" || l.starts_with("Fixture Wide")), "the scan's plugins are listed: {names:?}");
-    assert!(!names.iter().any(|l| l == "Fixture Gain"), "but not the hidden one: {names:?}");
+    assert!(!names.iter().any(|l| l.starts_with("Fixture Gain")), "but not the hidden one: {names:?}");
     // The same open picker's search finds it, from the scan, and says it is hidden.
     h.get_by_role(Role::TextInput).click();
     h.run_steps(3);
@@ -344,13 +378,16 @@ fn a_format_switched_off_leaves_the_quick_menu_until_switched_on() {
     e.execute("plugins.set_format", &json!({"format": "clap", "on": false})).unwrap();
     let mut h = harness(e, MainWindow::Mix);
     let names = insert_menu(&mut h);
-    assert!(!names.iter().any(|l| l == "Fixture Gain"), "a switched-off format's favorite isn't offered: {names:?}");
+    assert!(!names.iter().any(|l| l.starts_with("Fixture Gain")), "a switched-off format's favorite isn't offered: {names:?}");
     assert!(h.query_by_label("CLAP").is_none(), "nor its submenu");
     h.key_press(egui::Key::Escape);
     h.run_steps(3);
     h.state_mut().engine.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
     let names = insert_menu(&mut h);
-    assert!(names.iter().any(|l| l == "Fixture Gain"), "switched on again, the favorite is back: {names:?}");
+    assert!(
+        names.iter().any(|l| l.starts_with("Fixture Gain") && l.contains("(CLAP)")),
+        "switched on again, the favorite is back, with its format: {names:?}"
+    );
 }
 
 /// The keyboard opens a slot's quick menu: Shift+F10 on the focused slot, as a right-click does.

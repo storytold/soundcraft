@@ -192,6 +192,31 @@ fn marks_and_settings_commands_never_scan_the_saved_folders() {
     let _ = std::fs::remove_dir_all(&settings);
 }
 
+/// Adding or removing a folder reads no plugin file, even with the format on and scanned: an added folder is read by
+/// the next scan, and a removed one's plugins leave the list without one.
+#[test]
+fn folder_settings_read_no_plugin_file() {
+    install_fixture();
+    soundcraft_clap_host::scan();
+    let settings = std::env::temp_dir().join(format!("sc-clap-folder-no-read-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&settings);
+    std::fs::create_dir_all(&settings).unwrap();
+    let (kept, dropped) = (folder_with_junk("folder-kept"), folder_with_junk("folder-dropped"));
+    let mut e = Engine::default();
+    e.set_settings_dir(&settings);
+    for folder in [&kept, &dropped] {
+        e.execute("plugins.add_folder", &json!({"format": "clap", "path": folder.display().to_string()})).unwrap();
+    }
+    let added = walked(&kept) || walked(&dropped);
+    e.execute("plugins.remove_folder", &json!({"format": "clap", "path": dropped.display().to_string()})).unwrap();
+    let removed = walked(&kept);
+    let _ = std::fs::remove_dir_all(&kept);
+    let _ = std::fs::remove_dir_all(&dropped);
+    let _ = std::fs::remove_dir_all(&settings);
+    assert!(!added, "adding a folder reads nothing");
+    assert!(!removed, "removing one reads nothing in the others");
+}
+
 /// An agent's scan doesn't walk a saved folder outside its roots, though the settings it may read name it.
 #[test]
 fn an_agents_scan_skips_saved_folders_outside_its_roots() {

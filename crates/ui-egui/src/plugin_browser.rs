@@ -176,14 +176,15 @@ pub struct PluginBrowser {
     recount: Option<Vec<String>>,
     /// The lines the list drew last frame, so the keyboard scrolls only to a line out of view.
     shown: std::ops::Range<usize>,
-    /// The last read ran under an agent's roots: what they kept out (presets, saved state) is read again once they
-    /// are gone.
-    scoped: bool,
     /// The name typed for a preset being saved or renamed (and the preset being renamed).
     preset_name: String,
     renaming: Option<String>,
     /// The plugins' kept pictures, read again with the list.
     pub(crate) thumbs: crate::plugin_thumbnails::Thumbs,
+    /// The read roots the last read ran under (`None` with no roots in force), which decide which preset folders were in
+    /// reach: the first read under other roots (leaving them, entering them, or another set) reads again, so the list
+    /// shows what the caller in force may see.
+    read_roots: Option<Vec<std::path::PathBuf>>,
 }
 
 /// A slot the browser inserts into.
@@ -318,6 +319,10 @@ pub(crate) fn drop_target(app: &mut SoundApp, ui: &Ui, resp: &egui::Response, ta
         let t = Tokens::current();
         ui.painter().rect_stroke(resp.rect, 2.0, egui::Stroke::new(2.0, t.accent), egui::StrokeKind::Inside);
     }
+    // Only for a plugin: taking the payload of another type would drop it (a track being dragged to a new place).
+    if !egui::DragAndDrop::has_payload_of_type::<PluginDrag>(ui.ctx()) {
+        return false;
+    }
     let Some(drag) = resp.dnd_release_payload::<PluginDrag>() else { return false };
     drop_plugin(app, &drag, target);
     true
@@ -337,6 +342,17 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
         app.plugin_browser.note = note;
         return;
     }
+    // A drop on a filled slot replaces what is there: the note says which plugin went.
+    let replaced = match target {
+        DropTarget::Insert(t, slot) => app
+            .engine
+            .session()
+            .track(t)
+            .and_then(|tr| tr.mixer.inserts.get(slot))
+            .and_then(Option::as_ref)
+            .map(|i| crate::mix_window::plugin_info(&i.plugin).map_or_else(|| i.plugin.clone(), |p| p.name.to_string())),
+        _ => None,
+    };
     let (command, params, track) = match target {
         DropTarget::Insert(t, slot) => ("mix.insert", json!({"track": t.0, "slot": slot, "plugin": drag.plugin}), t),
         DropTarget::Instrument(t) => ("mix.instrument", json!({"track": t.0, "plugin": drag.plugin}), t),
@@ -347,7 +363,13 @@ fn drop_plugin(app: &mut SoundApp, drag: &PluginDrag, target: DropTarget) {
     let note = match result {
         Ok(v) => {
             warnings.extend(reply_warnings(&v));
-            with_warnings(crate::localized_format!("{plugin} inserted on {track}", plugin = drag.name, track = name(app, track)), &warnings)
+            let note = match replaced {
+                Some(old) => {
+                    crate::localized_format!("{plugin} inserted on {track}, replacing {old}", plugin = drag.name, track = name(app, track), old = old)
+                }
+                None => crate::localized_format!("{plugin} inserted on {track}", plugin = drag.name, track = name(app, track)),
+            };
+            with_warnings(note, &warnings)
         }
         Err(e) => crate::localized_format!("{plugin} not inserted: {e}", plugin = drag.name, e = crate::localization::error_text(&e)),
     };
@@ -383,8 +405,15 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     if app.plugin_browser.reads == 0 || app.engine.plugin_changes() != app.plugin_browser.changes_read {
         app.plugin_browser.stale = true;
     }
-    let confined = soundcraft_engine::file_access::current().is_some();
-    if app.plugin_browser.scoped && !confined {
+    // Read under other read roots than now (an agent's, another agent's, or none): the preset names it found may not be
+    // the ones in reach.
+    let roots = soundcraft_engine::file_access::current();
+    let same_roots = match (&app.plugin_browser.read_roots, &roots) {
+        (None, None) => true,
+        (Some(was), Some(now)) => now.read_folders().eq(was.iter().map(std::path::PathBuf::as_path)),
+        _ => false,
+    };
+    if !same_roots {
         app.plugin_browser.stale = true;
     }
     if !app.plugin_browser.stale {
@@ -392,7 +421,7 @@ pub(crate) fn refresh(app: &mut SoundApp) {
     }
     let messages_before = app.engine.messages_total();
     app.plugin_browser.stale = false;
-    app.plugin_browser.scoped = confined;
+    app.plugin_browser.read_roots = roots.map(|r| r.read_folders().map(std::path::Path::to_path_buf).collect());
     app.plugin_browser.reads += 1;
     let mut plugins: Vec<Plugin> = Vec::new();
     for hidden in [false, true] {
@@ -1175,9 +1204,9 @@ fn act(app: &mut SoundApp, ask: Ask) {
         }
         Ask::Insert(i, preset) => {
             let Some(p) = plugins.get(i) else { return };
-            // What was inserted is what is selected, preset and all: a plain line clears the preset picked before.
-            app.plugin_browser.selected = Some(p.id.clone());
-            app.plugin_browser.selected_preset.clone_from(&preset);
+            let b = &mut app.plugin_browser;
+            b.selected = Some(p.id.clone());
+            b.selected_preset.clone_from(&preset);
             insert(app, p, preset.as_deref());
         }
         Ask::Mark(i, command) => {
@@ -1199,12 +1228,12 @@ fn act(app: &mut SoundApp, ask: Ask) {
                 crate::panels::preset_dir(app, &p.id).ok_or_else(|| crate::localization::text("no presets folder").to_string()).and_then(|dir| {
                     let source = crate::panels::preset_file(&dir, &from, true).map_err(|e| e.to_string())?;
                     let target = dir.join(format!("{to}.json"));
-                    crate::panels::rename_preset(&source, &target).map_err(|e| {
-                        if e.kind() == std::io::ErrorKind::AlreadyExists {
-                            crate::localized_format!("{preset} already exists", preset = to)
-                        } else {
-                            e.to_string()
-                        }
+                    if std::fs::symlink_metadata(&target).is_ok() {
+                        return Err(crate::localized_format!("{preset} already exists", preset = to));
+                    }
+                    rename_without_replacing(&source, &target).map_err(|e| match e.kind() {
+                        std::io::ErrorKind::AlreadyExists => crate::localized_format!("{preset} already exists", preset = to),
+                        _ => e.to_string(),
                     })
                 });
             app.plugin_browser.note = match &done {
@@ -1240,6 +1269,12 @@ fn act(app: &mut SoundApp, ask: Ask) {
             app.plugin_browser.stale = true;
         }
     }
+}
+
+/// Moves `source` to `target` and never replaces a file that is already there, also one created after the caller looked
+/// (see [`crate::panels::rename_preset`]).
+fn rename_without_replacing(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    crate::panels::rename_preset(source, target)
 }
 
 /// Save the settings of the plugin's insert on the destination track as a user preset.
@@ -1278,22 +1313,59 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// What a read under an agent's roots got isn't kept: the first frame outside them reads again, then stays idle.
+    /// A first read under an agent's roots that leave the presets folder out isn't what the desktop keeps: the first
+    /// read outside them lists the user's presets again, then stays idle.
     #[test]
-    fn a_read_under_an_agents_roots_is_read_again_outside_them() {
+    fn presets_hidden_by_an_agents_roots_come_back_on_the_desktop() {
         use soundcraft_engine::file_access::{AutomationRoots, confine};
-        let dir = std::env::temp_dir().join(format!("sc-browser-scoped-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let base = std::env::temp_dir().join(format!("sc-browser-scoped-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (presets, elsewhere) = (base.join("presets"), base.join("agent"));
+        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let folder = presets.join(crate::preset_folder_name(effect));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(folder.join("Hall.json"), b"{\"params\": {}}").unwrap();
+        let roots = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
         let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(presets.clone());
         confine(Some(&roots), || super::refresh(&mut app));
-        let agents = app.plugin_browser.reads;
+        assert!(app.plugin_browser.presets.get(effect).is_none(), "the agent's roots leave the presets out");
         super::refresh(&mut app);
-        assert!(app.plugin_browser.reads > agents, "read again outside the roots");
-        let again = app.plugin_browser.reads;
+        let shown = app.plugin_browser.presets.get(effect).cloned().unwrap_or_default();
+        assert!(shown.iter().any(|n| n == "Hall"), "the desktop lists the preset again: {shown:?}");
+        let reads = app.plugin_browser.lists_read();
         super::refresh(&mut app);
-        assert_eq!(app.plugin_browser.reads, again, "then idle");
-        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(app.plugin_browser.lists_read(), reads, "then idle");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Two agents' roots aren't one scope: after a read under roots that leave the presets folder out, the first read
+    /// under other roots that hold it lists the user's presets, then stays idle while those roots stay.
+    #[test]
+    fn a_second_agents_roots_list_the_presets_they_reach() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let base = std::env::temp_dir().join(format!("sc-browser-two-roots-presets-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let (presets, elsewhere) = (base.join("presets"), base.join("agent"));
+        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        let folder = presets.join(crate::preset_folder_name(effect));
+        std::fs::create_dir_all(&folder).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(folder.join("Hall.json"), b"{\"params\": {}}").unwrap();
+        let first = AutomationRoots::new(&[elsewhere.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
+        let second = AutomationRoots::new(&[presets.as_path()], &[elsewhere.as_path()]).unwrap().unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.preset_dir = Some(presets.clone());
+        confine(Some(&first), || super::refresh(&mut app));
+        assert!(app.plugin_browser.presets.get(effect).is_none(), "the first agent's roots leave the presets out");
+        confine(Some(&second), || super::refresh(&mut app));
+        let shown = app.plugin_browser.presets.get(effect).cloned().unwrap_or_default();
+        assert!(shown.iter().any(|n| n == "Hall"), "the second agent's roots reach the preset: {shown:?}");
+        let reads = app.plugin_browser.lists_read();
+        confine(Some(&second), || super::refresh(&mut app));
+        assert_eq!(app.plugin_browser.lists_read(), reads, "then idle under the same roots");
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     /// An insert, picked or dropped, whose Recent list couldn't be saved says so beside the result.
@@ -1386,6 +1458,83 @@ mod tests {
         super::act(&mut app, super::Ask::RenamePreset(i, "Alpha".into(), "Beta".into()));
         assert!(app.plugin_browser.note.contains("already exists"), "{}", app.plugin_browser.note);
         assert_eq!(app.plugin_browser.selected_preset.as_deref(), Some("Alpha"), "Insert still applies Alpha, not Beta");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_rename_never_replaces_a_file_that_is_already_there() {
+        let dir = std::env::temp_dir().join(format!("sc-browser-rename-keep-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (from, to) = (dir.join("Alpha.json"), dir.join("Beta.json"));
+        std::fs::write(&from, b"alpha").unwrap();
+        std::fs::write(&to, b"beta").unwrap();
+        let e = super::rename_without_replacing(&from, &to).unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(std::fs::read(&to).unwrap(), b"beta");
+        assert!(from.exists(), "the refused rename leaves the old file");
+        std::fs::remove_file(&to).unwrap();
+        super::rename_without_replacing(&from, &to).unwrap();
+        assert_eq!(std::fs::read(&to).unwrap(), b"alpha");
+        assert!(!from.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inserting_another_plugin_drops_the_preset_chosen_for_the_first() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let first = app.plugin_browser.plugins.iter().position(|p| !p.instrument()).unwrap();
+        let second = app.plugin_browser.plugins.iter().rposition(|p| !p.instrument()).unwrap();
+        assert_ne!(first, second);
+        super::act(&mut app, super::Ask::Select(first, Some("Alpha".into())));
+        super::act(&mut app, super::Ask::Insert(second, None));
+        assert_eq!(app.plugin_browser.selected_preset, None);
+    }
+
+    #[test]
+    fn saved_marks_stay_in_the_window_when_a_refresh_cant_read_the_settings() {
+        use serde_json::json;
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let dir = std::env::temp_dir().join(format!("sc-browser-held-marks-{}", std::process::id()));
+        let agent = std::env::temp_dir().join(format!("sc-browser-held-marks-agent-{}", std::process::id()));
+        for d in [&dir, &agent] {
+            let _ = std::fs::remove_dir_all(d);
+            std::fs::create_dir_all(d).unwrap();
+        }
+        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
+        std::fs::write(dir.join(soundcraft_engine::plugin_catalog::PREFS_FILE), json!({"favorites": [effect]}).to_string()).unwrap();
+        let mut engine = soundcraft_engine::Engine::default();
+        engine.set_settings_dir(&dir);
+        let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
+        app.plugin_browser.stale = true;
+        super::refresh(&mut app);
+        let fav = |app: &crate::SoundApp| app.plugin_browser.plugins.iter().find(|p| p.id == effect).is_some_and(|p| p.favorite);
+        assert!(fav(&app), "read unconfined, the favorite shows");
+        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
+        app.plugin_browser.stale = true;
+        confine(Some(&roots), || super::refresh(&mut app));
+        assert!(fav(&app), "a refresh during an agent's turn keeps the window's favorite");
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    /// What a read under an agent's roots got isn't kept: the first frame outside them reads again, then stays idle.
+    #[test]
+    fn a_read_under_an_agents_roots_is_read_again_outside_them() {
+        use soundcraft_engine::file_access::{AutomationRoots, confine};
+        let dir = std::env::temp_dir().join(format!("sc-browser-scoped-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        confine(Some(&roots), || super::refresh(&mut app));
+        let agents = app.plugin_browser.reads;
+        super::refresh(&mut app);
+        assert!(app.plugin_browser.reads > agents, "read again outside the roots");
+        let again = app.plugin_browser.reads;
+        super::refresh(&mut app);
+        assert_eq!(app.plugin_browser.reads, again, "then idle");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1494,33 +1643,6 @@ mod tests {
         assert!(app.plugin_browser.note.contains("renamed"), "{}", app.plugin_browser.note);
         assert_eq!(app.plugin_browser.selected_preset.as_deref(), Some("Alpha"), "the other plugin's Alpha is still the one selected");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn saved_marks_stay_in_the_window_when_a_refresh_cant_read_the_settings() {
-        use serde_json::json;
-        use soundcraft_engine::file_access::{AutomationRoots, confine};
-        let dir = std::env::temp_dir().join(format!("sc-browser-held-marks-{}", std::process::id()));
-        let agent = std::env::temp_dir().join(format!("sc-browser-held-marks-agent-{}", std::process::id()));
-        for d in [&dir, &agent] {
-            let _ = std::fs::remove_dir_all(d);
-            std::fs::create_dir_all(d).unwrap();
-        }
-        let effect = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().id;
-        std::fs::write(dir.join(soundcraft_engine::plugin_catalog::PREFS_FILE), json!({"favorites": [effect]}).to_string()).unwrap();
-        let mut engine = soundcraft_engine::Engine::default();
-        engine.set_settings_dir(&dir);
-        let mut app = crate::SoundApp::new(engine, None, crate::Services::default());
-        app.plugin_browser.stale = true;
-        super::refresh(&mut app);
-        let fav = |app: &crate::SoundApp| app.plugin_browser.plugins.iter().find(|p| p.id == effect).is_some_and(|p| p.favorite);
-        assert!(fav(&app), "read unconfined, the favorite shows");
-        let roots = AutomationRoots::new(&[agent.as_path()], &[agent.as_path()]).unwrap().unwrap();
-        app.plugin_browser.stale = true;
-        confine(Some(&roots), || super::refresh(&mut app));
-        assert!(fav(&app), "a refresh during an agent's turn keeps the window's favorite");
-        let _ = std::fs::remove_dir_all(&dir);
-        let _ = std::fs::remove_dir_all(&agent);
     }
 
     /// Text on a category colour stays readable in both themes.
