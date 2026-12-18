@@ -2,9 +2,30 @@
 //! musical positions instead of their sample positions.
 
 use super::{ClipId, Engine, Result, Samples, Value};
-use soundcraft_model::{ClipContent, Session};
+use soundcraft_model::{ClipContent, Session, TrackId};
 use soundcraft_time::TempoMap;
 use std::collections::HashSet;
+
+#[derive(Clone, Copy)]
+struct ClipAddress {
+    track: TrackId,
+    playlist: usize,
+    id: ClipId,
+}
+
+struct PendingStretch {
+    at: ClipAddress,
+    length: Samples,
+    varispeed: bool,
+}
+
+fn clip_at(s: &Session, at: ClipAddress) -> Option<&soundcraft_model::Clip> {
+    s.track(at.track)?.playlists.get(at.playlist)?.clip(at.id)
+}
+
+fn clip_at_mut(s: &mut Session, at: ClipAddress) -> Option<&mut soundcraft_model::Clip> {
+    s.track_mut(at.track)?.playlists.get_mut(at.playlist)?.clip_mut(at.id)
+}
 
 /// Run a tempo edit, then re-anchor the clips on tick-timebase tracks to the new tempo map.
 pub(super) fn following_tempo(e: &mut Engine, edit: impl FnOnce(&mut Engine) -> Result<Value>) -> Result<Value> {
@@ -27,11 +48,12 @@ pub(super) fn follow_tempo(s: &mut Session, old: &TempoMap) -> Result<()> {
     let sr = s.sample_rate;
     let new = s.tempo.clone();
     let overlapping = overlapping_pairs(s);
-    // (clip, new length) for audio that must be stretched once every clip has moved.
-    let mut stretch: Vec<(ClipId, Samples, bool)> = Vec::new();
+    // Audio that must be stretched once every clip has moved.
+    let mut stretch: Vec<PendingStretch> = Vec::new();
     for tr in s.tracks.iter_mut().filter(|t| t.ticks_timebase && t.kind.has_playlist()) {
+        let track = tr.id;
         let algorithm = tr.elastic.clone();
-        for pl in &mut tr.playlists {
+        for (playlist, pl) in tr.playlists.iter_mut().enumerate() {
             for c in pl.clips.iter_mut().filter(|c| !c.time_locked) {
                 let t0 = old.samples_to_ticks_f(c.start, sr);
                 let t1 = old.samples_to_ticks_f(c.start.saturating_add(c.length), sr);
@@ -40,22 +62,27 @@ pub(super) fn follow_tempo(s: &mut Session, old: &TempoMap) -> Result<()> {
                 c.start = start;
                 match (&c.content, algorithm.as_deref()) {
                     (ClipContent::Midi { .. }, _) => c.length = length,
-                    (ClipContent::Audio { .. }, Some(alg)) if length != c.length => stretch.push((c.id, length, alg == "varispeed")),
+                    (ClipContent::Audio { .. }, Some(alg)) if length != c.length => {
+                        stretch.push(PendingStretch { at: ClipAddress { track, playlist, id: c.id }, length, varispeed: alg == "varispeed" })
+                    }
                     _ => {}
                 }
             }
             pl.sort();
         }
     }
-    for (id, length, varispeed) in stretch {
+    for pending in stretch {
         // Audio that cannot be rendered (its source is offline) changes speed instead, so the clip
         // still ends where the next musical position begins. A stretch the renderer refuses fails
         // the command, which restores the document.
-        let warped = !varispeed && super::clip::warp_clip(s, id, |base| length as f64 / base.length as f64, true)?;
+        let warped = !pending.varispeed
+            && super::clip::warp_clip_in_playlist(s, pending.at.track, pending.at.playlist, pending.at.id, |base| {
+                pending.length as f64 / base.length as f64
+            })?;
         // A clamped warp ends short of the target.
-        let off_target = s.find_clip(id).is_some_and(|(_, c)| (c.length - length).abs() > 2);
+        let off_target = clip_at(s, pending.at).is_some_and(|c| (c.length - pending.length).abs() > 2);
         if !warped || off_target {
-            change_speed(s, id, length);
+            change_speed(s, pending.at, pending.length);
         }
     }
     trim_new_overlaps(s, &overlapping);
@@ -105,8 +132,8 @@ fn trim_warp_source(values: &mut std::collections::BTreeMap<String, f64>, id: Cl
 }
 
 /// Give a clip a new length by changing its speed, without rendering.
-fn change_speed(s: &mut Session, id: ClipId, length: Samples) {
-    if let Some(c) = s.find_clip_mut(id) {
+fn change_speed(s: &mut Session, at: ClipAddress, length: Samples) {
+    if let Some(c) = clip_at_mut(s, at) {
         c.stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 } * length as f64 / c.length.max(1) as f64;
         c.length = length;
         c.clamp_fades();
@@ -283,6 +310,82 @@ mod tests {
         assert_eq!(values.len(), 2);
     }
 
+    #[test]
+    fn inactive_elastic_playlist_is_warped_for_slower_and_faster_tempos() {
+        for bpm in [60.0, 240.0] {
+            let (mut e, t, _) = engine_with_clips(Some("rhythmic"));
+            let alternates = add_inactive_alternate(&mut e, t);
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("track.playlist_select", &json!({"track": t.0, "index": 1})).unwrap();
+
+            for (id, start, length, source, _offset) in &alternates {
+                let c = e.session().find_clip(*id).unwrap().1.clone();
+                assert!((c.start - scaled(*start, bpm)).abs() <= 2, "bpm {bpm}: start {} from {start}", c.start);
+                assert!((c.length - scaled(*length, bpm)).abs() <= 2, "bpm {bpm}: length {} from {length}", c.length);
+                assert!((c.stretch - 1.0).abs() < 1e-3, "bpm {bpm}: stretch {}", c.stretch);
+                let rendered = c.source().unwrap();
+                assert_ne!(rendered, *source, "bpm {bpm}: the elastic render replaces the source");
+                assert!(e.session().source(rendered).is_some(), "bpm {bpm}: the rendered source is retained");
+                assert!(e.session().edit.values.contains_key(&format!("elastic.{}.src", id.0)), "bpm {bpm}: the original is retained");
+            }
+            let clips = &e.session().track(t).unwrap().playlist().unwrap().clips;
+            assert!(clips[0].end() <= clips[1].start + 2, "bpm {bpm}: the tempo move did not trim the wrong audio");
+
+            let ids: Vec<ClipId> = alternates.iter().map(|a| a.0).collect();
+            let r = e.execute("clip.remove_warp", &json!({"clips": ids})).unwrap();
+            assert_eq!(r["restored"], alternates.len());
+            for (id, _, length, source, offset) in &alternates {
+                let c = e.session().find_clip(*id).unwrap().1;
+                assert_eq!(c.source(), Some(*source));
+                assert_eq!(c.length, *length);
+                assert!(matches!(c.content, ClipContent::Audio { offset: off, .. } if off == *offset));
+            }
+        }
+    }
+
+    #[test]
+    fn inactive_varispeed_playlist_changes_speed_for_slower_and_faster_tempos() {
+        for bpm in [60.0, 240.0] {
+            let (mut e, t, _) = engine_with_clips(Some("varispeed"));
+            let alternates = add_inactive_alternate(&mut e, t);
+            e.execute("event.tempo", &json!({"bpm": bpm})).unwrap();
+            e.execute("track.playlist_select", &json!({"track": t.0, "index": 1})).unwrap();
+
+            for (id, start, length, source, offset) in &alternates {
+                let c = e.session().find_clip(*id).unwrap().1;
+                assert!((c.start - scaled(*start, bpm)).abs() <= 2, "bpm {bpm}: start {} from {start}", c.start);
+                assert!((c.length - scaled(*length, bpm)).abs() <= 2, "bpm {bpm}: length {} from {length}", c.length);
+                assert!((c.stretch - 120.0 / bpm).abs() < 1e-3, "bpm {bpm}: stretch {}", c.stretch);
+                assert_eq!(c.source(), Some(*source), "bpm {bpm}: varispeed keeps its source");
+                assert!(matches!(c.content, ClipContent::Audio { offset: off, .. } if off == *offset));
+            }
+            let clips = &e.session().track(t).unwrap().playlist().unwrap().clips;
+            assert!(clips[0].end() <= clips[1].start + 2, "bpm {bpm}: the tempo move did not trim the wrong audio");
+        }
+    }
+
+    fn scaled(v: Samples, bpm: f64) -> Samples {
+        (v as f64 * 120.0 / bpm).round() as Samples
+    }
+
+    /// Copy the active playlist into an inactive alternate, with fresh clip ids. Returns
+    /// (clip, start, length, source, offset) before the tempo change.
+    fn add_inactive_alternate(e: &mut Engine, t: TrackId) -> Vec<(ClipId, Samples, Samples, SourceId, Samples)> {
+        let mut clips = e.session().track(t).unwrap().clips().to_vec();
+        let mut out = Vec::new();
+        for c in &mut clips {
+            c.id = e.session_mut().new_clip_id();
+            c.name = format!("{} alternate", c.name);
+            if let ClipContent::Audio { source, offset } = c.content {
+                out.push((c.id, c.start, c.length, source, offset));
+            }
+        }
+        if let Some(tr) = e.session_mut().track_mut(t) {
+            tr.playlists.push(soundcraft_model::Playlist { name: "Alternate".into(), clips });
+        }
+        out
+    }
+
     fn span(e: &Engine, id: ClipId) -> (Samples, Samples) {
         let c = e.session().find_clip(id).unwrap().1;
         (c.start, c.length)
@@ -293,8 +396,8 @@ mod tests {
         let mut s = Session::default();
         let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
         let tone: Vec<f32> = (0..SOURCE_LEN).map(|i| (i as f32 * 0.05).sin() * 0.4).collect();
-        let buf = soundcraft_audio_io::AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
-        let src: SourceId = crate::io::add_source(&mut s, "tone", buf, None, soundcraft_audio_io::FileFormat::Wav);
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![tone] };
+        let src: SourceId = crate::io::add_source(&mut s, "tone", buf, None, soundcraft_model::FileFormat::Wav);
         let half = SOURCE_LEN as Samples / 2;
         let mut ids = Vec::new();
         for i in 0..2 {

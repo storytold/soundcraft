@@ -1,6 +1,6 @@
 //! Clip menu commands.
 use super::{CommandSpec, always, bad, clip_ids_param, f64_or, has_range, has_selection, i64_or, position_param, str_param, track_param};
-use soundcraft_model::ClipId;
+use soundcraft_model::{ClipId, TrackId};
 use soundcraft_time::Samples;
 
 use crate::{Engine, Result, cmd};
@@ -226,6 +226,28 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"ratio": ratio, "rendered": rendered}))
 }
 
+#[derive(Clone, Copy)]
+enum WarpTarget {
+    Active(ClipId),
+    Playlist { track: TrackId, playlist: usize, id: ClipId },
+}
+
+impl WarpTarget {
+    fn clip(self, s: &soundcraft_model::Session) -> Option<(TrackId, &soundcraft_model::Clip)> {
+        match self {
+            WarpTarget::Active(id) => s.find_clip(id),
+            WarpTarget::Playlist { track, playlist, id } => s.track(track)?.playlists.get(playlist)?.clip(id).map(|c| (track, c)),
+        }
+    }
+
+    fn clip_mut(self, s: &mut soundcraft_model::Session) -> Option<&mut soundcraft_model::Clip> {
+        match self {
+            WarpTarget::Active(id) => s.find_clip_mut(id),
+            WarpTarget::Playlist { track, playlist, id } => s.track_mut(track)?.playlists.get_mut(playlist)?.clip_mut(id),
+        }
+    }
+}
+
 /// Warp one clip. `ratio_for` gets the unwarped clip and returns the stretch ratio to apply to it.
 /// Elastic tracks render the stretched audio and return `true`; other tracks only set the
 /// varispeed ratio. With `in_place` the clip keeps its neighbours (`place_clip` would overwrite
@@ -236,7 +258,27 @@ pub(super) fn warp_clip(
     ratio_for: impl FnOnce(&soundcraft_model::Clip) -> f64,
     in_place: bool,
 ) -> Result<bool> {
-    let Some((t, c)) = s.find_clip(id).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
+    warp_clip_target(s, WarpTarget::Active(id), ratio_for, in_place)
+}
+
+pub(super) fn warp_clip_in_playlist(
+    s: &mut soundcraft_model::Session,
+    track: TrackId,
+    playlist: usize,
+    id: ClipId,
+    ratio_for: impl FnOnce(&soundcraft_model::Clip) -> f64,
+) -> Result<bool> {
+    warp_clip_target(s, WarpTarget::Playlist { track, playlist, id }, ratio_for, true)
+}
+
+fn warp_clip_target(
+    s: &mut soundcraft_model::Session,
+    target: WarpTarget,
+    ratio_for: impl FnOnce(&soundcraft_model::Clip) -> f64,
+    in_place: bool,
+) -> Result<bool> {
+    let Some((t, c)) = target.clip(s).map(|(t, c)| (t, c.clone())) else { return Ok(false) };
+    let id = c.id;
     let elastic = s.track(t).and_then(|x| x.elastic.clone()).filter(|a| a != "varispeed");
     // Start from the unwarped original if this clip was warped before.
     let key = |k: &str| format!("elastic.{}.{k}", id.0);
@@ -249,7 +291,7 @@ pub(super) fn warp_clip(
     }
     let ratio = ratio_for(&base).clamp(0.05, 20.0);
     if elastic.is_none() || !base.is_audio() {
-        if let Some(cm) = s.find_clip_mut(id) {
+        if let Some(cm) = target.clip_mut(s) {
             cm.stretch = ratio;
         }
         return Ok(false);
@@ -270,7 +312,7 @@ pub(super) fn warp_clip(
     nc.stretch = 1.0;
     nc.clamp_fades();
     if in_place {
-        if let Some(cm) = s.find_clip_mut(id) {
+        if let Some(cm) = target.clip_mut(s) {
             *cm = nc;
         }
     } else {
