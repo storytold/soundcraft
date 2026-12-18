@@ -18,11 +18,9 @@ const KNOWN_UNREACHED: &[&str] = &[
     "markers.next",
     "markers.previous",
     "mix.clear_mutes",
-    "mix.clear_solos",
     "mix.insert_move",
     "mix.phase_invert",
     "mix.send_surround_pan",
-    "mix.solo_safe",
     "options.post_roll",
     "options.pre_roll",
     "setup.reset_edit_state",
@@ -108,6 +106,22 @@ fn new_midi_clip_is_in_the_clip_menu() {
 }
 
 #[test]
+fn room_tone_follows_strip_silence_in_the_edit_menu() {
+    let extra = menus::ui_aliases();
+    for (label, id) in
+        [("Set Room Tone", "edit.room_tone_set"), ("Fill Gaps with Room Tone", "edit.room_tone_fill"), ("Clear Room Tone", "edit.room_tone_clear")]
+    {
+        assert_eq!(catalog::implemented_by(&format!("Edit > Room Tone > {label}"), &extra).as_deref(), Some(id));
+        assert!(menu_commands().contains(id), "{id}");
+    }
+    let tree = menus::tree();
+    let edit = tree.iter().find(|n| n.label == "Edit").unwrap();
+    let labels: Vec<&str> = edit.children.iter().map(|n| n.label.as_str()).collect();
+    let at = labels.iter().position(|l| *l == "Strip Silence").unwrap();
+    assert_eq!(labels.get(at + 1), Some(&"Room Tone"));
+}
+
+#[test]
 fn remove_sync_point_follows_identify_and_is_greyed_out_without_a_point() {
     let tree = menus::tree();
     let clip = tree.iter().find(|n| n.label == "Clip").unwrap();
@@ -123,4 +137,24 @@ fn remove_sync_point_follows_identify_and_is_greyed_out_without_a_point() {
     assert!(!menus::item_state(&app, path, id.as_deref()).0, "the selected Kick clip has no sync point yet");
     app.engine.execute("clip.identify_sync_point", &serde_json::json!({})).unwrap();
     assert!(menus::item_state(&app, path, id.as_deref()).0);
+}
+
+#[test]
+fn monitor_input_on_record_enabled_tracks_follows_low_latency_monitoring_and_shows_its_state() {
+    let id = "options.monitor_record_enabled_input";
+    assert!(menu_commands().contains(id), "the option is a leaf of the Options menu, not only a literal in the UI source");
+    let tree = menus::tree();
+    let options = tree.iter().find(|n| n.label == "Options").unwrap();
+    let labels: Vec<&str> = options.children.iter().map(|n| n.label.as_str()).collect();
+    let at = labels.iter().position(|l| *l == "Low Latency Monitoring").unwrap();
+    assert_eq!(labels.get(at + 1), Some(&"Monitor Input on Record-Enabled Tracks"));
+    let path = &options.children[at + 1].path;
+    assert_eq!(menus::command_for_path(path, &menus::ui_aliases()).as_deref(), Some(id));
+
+    let mut app = soundcraft_ui_egui::SoundApp::new(soundcraft_engine::demo::demo_engine(), None, soundcraft_ui_egui::Services::default());
+    let (enabled, checked) = menus::item_state(&app, path, Some(id));
+    assert!(enabled);
+    assert!(!checked, "off by default");
+    app.engine.execute(id, &serde_json::json!({})).unwrap();
+    assert!(menus::item_state(&app, path, Some(id)).1, "the check mark follows the option");
 }

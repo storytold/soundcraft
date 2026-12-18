@@ -700,7 +700,10 @@ impl DockPanels<Panel> for Panels<'_> {
         match panel {
             // The session view is its group's `group_view`.
             Panel::Canvas => {}
-            Panel::Tracks => crate::panels::tracks_and_groups(app, ui),
+            Panel::Tracks => {
+                let window = if self.edit { crate::MainWindow::Edit } else { crate::MainWindow::Mix };
+                crate::panels::tracks_and_groups(app, ui, window);
+            }
             Panel::Clips => crate::panels::clip_list(app, ui),
             Panel::Midi => {
                 ui.ctx().data_mut(|data| data.insert_temp(egui::Id::unique("soundcraft-midi-body"), ui.max_rect()));
