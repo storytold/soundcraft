@@ -12,7 +12,7 @@
 
 use crate::ClapDescriptor;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -582,6 +582,10 @@ pub(crate) enum CacheUse {
 /// [`enable`].
 pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<Vec<ClapDescriptor>, String>> {
     let Some(config) = CONFIG.get() else { return bundles.iter().map(|_| Err("the plugin scan helpers are off".into())).collect() };
+    // Nothing to read (a scan for new plugins that found none): no worker starts, and the cache on disk is left as it is.
+    if bundles.is_empty() {
+        return Vec::new();
+    }
     let started = Instant::now();
     start_progress(bundles.len());
     let cache = match (&config.cache, cache_use) {
@@ -693,7 +697,8 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
             // Some of the files: every other file's entry is kept as it is on disk now.
             CacheUse::Update | CacheUse::Refresh => {
                 let mut kept = read_cache(p);
-                kept.retain(|path, _| !bundles.contains(path));
+                let read: HashSet<&PathBuf> = bundles.iter().collect();
+                kept.retain(|path, _| !read.contains(path));
                 write_cache(p, kept.into_values().chain(entries).collect());
             }
         }
