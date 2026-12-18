@@ -351,7 +351,12 @@ fn take_key(ctx: &egui::Context, key: Key, mods: Modifiers) {
 /// Run the registry or UI command whose shortcut is this chord. Returns whether one matched.
 fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
     if let Some(id) = command_for(key, mods, mac) {
-        if !crate::menus::invoke_shortcut_dialog(app, id) {
+        if id == "setup.preferences" {
+            // A native menu accelerator may also deliver this press. Opening is idempotent.
+            if crate::menus::item_state(app, "Setup > Preferences...", Some(id)).0 {
+                let _ = app.run(id, json!({"value": true}));
+            }
+        } else if !crate::menus::invoke_shortcut_dialog(app, id) {
             let _ = app.run(id, json!({}));
         }
         true
@@ -424,6 +429,10 @@ fn repeating_command(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> Op
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    // The UI can run on a different OS from the engine's compile target (notably on the web).
+    if key == Key::Comma && mods_match(Modifiers::COMMAND, mods, mac) {
+        return Some(if mac { "setup.preferences" } else { "clip.identify_sync_point" });
+    }
     soundcraft_engine::command_specs()
         .iter()
         .find(|c| c.shortcut.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
@@ -1153,6 +1162,15 @@ mod tests {
         assert!(!mods_match(want("Cmd+X"), Modifiers { ctrl: true, ..MAC_CMD }, true), "Cmd+Ctrl+X is not Cut");
         assert!(!search_chord(MAC_CMD, true));
         assert!(search_chord(Modifiers { ctrl: true, ..MAC_CMD }, true));
+    }
+
+    #[test]
+    fn comma_follows_the_runtime_platform() {
+        let mac_cmd = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
+        let pc_ctrl = Modifiers { ctrl: true, command: true, ..Modifiers::NONE };
+        assert_eq!(command_for(Key::Comma, mac_cmd, true), Some("setup.preferences"));
+        assert_ne!(command_for(Key::Comma, Modifiers::CTRL, true), Some("setup.preferences"));
+        assert_eq!(command_for(Key::Comma, pc_ctrl, false), Some("clip.identify_sync_point"));
     }
 
     #[test]

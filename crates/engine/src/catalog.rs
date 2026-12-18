@@ -69,6 +69,7 @@ pub const ALIASES: &[(&str, &str)] = &[
 // keeps its original command and enablement rather than becoming a direct edit.
 const LEGACY_LABEL_ALIASES: &[(&str, &str)] = &[
     // Historical catalog paths remain valid when their display names change.
+    ("Setup > Preferences...", "setup.preferences"),
     ("Clip > Elastic Properties", "clip.elastic_properties"),
     ("Options > QuickPunch", "options.quickpunch"),
     ("Options > TrackPunch", "options.trackpunch"),
@@ -188,6 +189,8 @@ pub fn catalog() -> Vec<&'static str> {
 
 /// Command id implementing a catalog entry, if any.
 pub fn implemented_by(entry: &str, extra: &[(&str, &str)]) -> Option<String> {
+    // The catalog retains the historical path; the visible menu uses Settings.
+    let entry = if entry == "Setup > Settings..." { "Setup > Preferences..." } else { entry };
     if let Some((_, id)) = ALIASES
         .iter()
         .chain(crate::catalog_more::ALIASES_MORE.iter())
