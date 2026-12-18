@@ -383,8 +383,10 @@ fn mark_seen(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(Value::Array(a)) => {
             let ids: Vec<String> =
                 a.iter().map(|v| v.as_str().map(str::to_string).ok_or_else(|| bad(ID, "`plugins` must list ids"))).collect::<Result<_>>()?;
-            // Checked as a favorite is: a plugin the catalog knows, or a hosted one no scan has listed yet.
-            if let Some(unknown) = ids.iter().find(|id| plugin_catalog::known(id) == Known::Unknown) {
+            // Checked as a favorite is: a plugin the catalog knows, or a hosted one no scan has listed yet. The scans
+            // are taken once for the whole list.
+            let known = plugin_catalog::KnownIds::now();
+            if let Some(unknown) = ids.iter().find(|id| known.of(id) == Known::Unknown) {
                 return Err(bad(ID, format!("unknown plugin `{unknown}` (plugins.list)")));
             }
             ids
@@ -1628,6 +1630,18 @@ mod tests {
         drop(held);
         assert!(!policy.format_on(Format::Vst3), "still switched off");
         assert_eq!(policy.folders(Format::Clap), vec![extra.clone()], "still searched");
+        // With the lock free the broken file is moved aside; the scan after that finds no file, which is that move,
+        // not settings taken away.
+        e.execute("plugins.list", &json!({})).unwrap();
+        assert!(!file.exists(), "moved aside");
+        let _ = e.execute("plugins.scan", &json!({"plugin": "compressor"}));
+        let policy = e.plugin_marks.in_force();
+        assert!(!policy.format_on(Format::Vst3), "still switched off after the move");
+        assert_eq!(policy.folders(Format::Clap), vec![extra.clone()], "still searched after the move");
+        // The next save writes them back.
+        e.execute("plugins.set_format", &json!({"format": "clap", "on": true})).unwrap();
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.contains("vst3") && text.contains(&extra.file_name().unwrap().to_string_lossy().to_string()), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&extra);
     }

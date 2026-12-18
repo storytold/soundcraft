@@ -3,7 +3,7 @@
 //! `plugins.json` in the settings folder, never in the session.
 use serde::{Deserialize, Serialize};
 use soundcraft_dsp::Category;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 
 /// The file the marks are kept in, inside the settings folder.
@@ -288,6 +288,9 @@ pub struct PluginMarks {
     content: Option<u64>,
     /// Could the last call read the settings folder? Its marks show only when it could.
     readable: bool,
+    /// This run moved an unusable file aside: until a file is there again, its absence is that move, not a reset, and
+    /// the settings last read stay in force.
+    moved_aside: bool,
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
     /// laid over the file's marks for the rest of the run.
     unsaved: Vec<(Mark, String, bool)>,
@@ -317,7 +320,8 @@ impl PluginMarks {
     /// can't be used (too large, not JSON) is moved aside as `plugins.json.unreadable` (or the next
     /// free name), unread when too large, so the next save doesn't lose what the user had; the
     /// reason comes back to tell them. While another save holds the lock it is left in place, for a later read. A
-    /// file that can't be read keeps the settings last read in force ([`Self::in_force`]).
+    /// file that can't be read keeps the settings last read in force ([`Self::in_force`]), and so does its absence
+    /// after this run moved it aside, until a file is there again.
     pub fn refresh(&mut self, force: bool) -> Option<String> {
         // Counted when what this engine shows changed, whatever the cause: another window's save, a file that went
         // away, or a file the caller can (or no longer can) read.
@@ -342,7 +346,12 @@ impl PluginMarks {
             Err(e) => return Some(format!("plugin favorites not read: {e}")),
         };
         let Some((len, _)) = stamp else {
-            (self.disk, self.content, self.readable) = (SavedMarks::default(), None, true);
+            // Gone because this run moved it aside: the settings last read stay (the next save writes them back).
+            // Otherwise the file was taken away, and with it its settings.
+            if !self.moved_aside {
+                self.disk = SavedMarks::default();
+            }
+            (self.content, self.readable) = (None, true);
             return None;
         };
         // The size skips a file already known to be too large; the bounded read catches one that grew.
@@ -354,7 +363,7 @@ impl PluginMarks {
         }
         match bytes.and_then(|b| serde_json::from_slice::<SavedMarks>(&b).map_err(|e| e.to_string())) {
             Ok(marks) => {
-                (self.disk, self.content, self.readable) = (marks, content, true);
+                (self.disk, self.content, self.readable, self.moved_aside) = (marks, content, true, false);
                 None
             }
             Err(e) => {
@@ -367,7 +376,10 @@ impl PluginMarks {
                 let aside = if held || lock.is_some() { free_aside_name(&dir) } else { None };
                 let kept = match aside {
                     Some(aside) if unusable(&path) => match crate::io::rename_path(&path, &aside) {
-                        Ok(()) => format!("; kept as {}", aside.display()),
+                        Ok(()) => {
+                            self.moved_aside = true;
+                            format!("; kept as {}", aside.display())
+                        }
                         Err(_) => String::new(),
                     },
                     _ => String::new(),
@@ -568,7 +580,7 @@ impl PluginMarks {
         let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!("{PREFS_FILE}.{}.{n}.tmp", std::process::id()));
         crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
-        self.disk = next;
+        (self.disk, self.moved_aside) = (next, false);
         self.content = Some(hash(text.as_bytes()));
         // A permitted insert now saved settles one of the same plugin that a call's roots kept out of the file.
         let written = std::mem::take(&mut self.unsaved_recent);
@@ -721,26 +733,51 @@ pub enum Known {
 }
 
 /// What the catalog knows of `id`, from the built-in plugins and the hosts' last scans only:
-/// nothing is scanned or loaded to answer.
+/// nothing is scanned or loaded to answer. A command checking many ids takes one [`KnownIds`] instead.
 pub fn known(id: &str) -> Known {
-    let clap = soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| d.id).collect::<Vec<_>>());
-    let vst3 = soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| d.id).collect::<Vec<_>>());
-    known_in(id, clap.as_deref(), vst3.as_deref())
+    KnownIds::now().of(id)
+}
+
+/// The hosts' last scans, taken once, for checking many ids in one command.
+pub struct KnownIds {
+    clap: Option<HashSet<String>>,
+    vst3: Option<HashSet<String>>,
+}
+
+impl KnownIds {
+    /// The CLAP and VST3 ids the hosts' last scans listed (`None`: not scanned yet).
+    pub fn now() -> Self {
+        Self {
+            clap: soundcraft_clap_host::cached().map(|l| l.into_iter().map(|d| d.id).collect()),
+            vst3: soundcraft_vst3_host::cached().map(|l| l.into_iter().map(|d| d.id).collect()),
+        }
+    }
+
+    /// What the catalog knows of `id`: [`known`], from this snapshot.
+    pub fn of(&self, id: &str) -> Known {
+        classify(id, self.clap.as_ref().map(|s| s.contains(id)), self.vst3.as_ref().map(|s| s.contains(id)))
+    }
 }
 
 /// [`known`], with the CLAP and VST3 scans given (`None`: not scanned yet).
 pub fn known_in(id: &str, clap: Option<&[String]>, vst3: Option<&[String]>) -> Known {
-    let in_scan = |scan: Option<&[String]>| match scan {
+    let listed = |scan: Option<&[String]>| scan.map(|ids| ids.iter().any(|i| i == id));
+    classify(id, listed(clap), listed(vst3))
+}
+
+/// `in_clap` and `in_vst3`: whether that host's last scan listed `id` (`None`: not scanned yet).
+fn classify(id: &str, in_clap: Option<bool>, in_vst3: Option<bool>) -> Known {
+    let in_scan = |listed: Option<bool>| match listed {
         None => Known::Unchecked,
-        Some(ids) if ids.iter().any(|i| i == id) => Known::Listed,
-        Some(_) => Known::Unknown,
+        Some(true) => Known::Listed,
+        Some(false) => Known::Unknown,
     };
     if soundcraft_dsp::plugin_info(id).is_some() {
         Known::Listed
     } else if id.starts_with("clap:") {
-        in_scan(clap)
+        in_scan(in_clap)
     } else if id.starts_with("vst3:") {
-        in_scan(vst3)
+        in_scan(in_vst3)
     } else if id.starts_with("au:") {
         Known::Unchecked
     } else {
