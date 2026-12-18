@@ -100,7 +100,7 @@ impl eframe::App for App {
     /// shell.
     fn raw_input_hook(&mut self, ctx: &egui::Context, raw: &mut egui::RawInput) {
         self.0.raw_input_hook(ctx, raw);
-        self.0.before_input(ctx);
+        self.0.before_input(ctx, raw);
     }
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
@@ -159,7 +159,7 @@ fn services() -> Services {
         pick_open: Some(Box::new(|purpose: &str, _exts: &[&str]| {
             let d = rfd::FileDialog::new();
             let d = match purpose {
-                "session.open" => d.add_filter("SoundCraft Session", &["scraft"]),
+                "session.open" | "session.new" => d.add_filter("SoundCraft Session", &["scraft"]),
                 "file.import_aaf" => d.add_filter("AAF session data", &["aaf"]),
                 "file.import_midi" => d.add_filter("MIDI", &["mid", "midi", "smf"]),
                 _ => d.add_filter("Audio", craft_audio::DECODE_EXTENSIONS),
@@ -397,6 +397,9 @@ fn main() -> eframe::Result {
             .with_min_inner_size([960.0, 600.0])
             .with_drag_and_drop(true)
             .with_app_id(os_window::app_id()),
+        // Cmd/Ctrl+X/C/V arrive as keys, for Edit › Cut, Copy and Paste on clips; text fields get
+        // them back as clipboard events from `shortcuts::clipboard_keys` (#1473).
+        clipboard_shortcuts: false,
         ..Default::default()
     };
     if let Some(icon) = app_icon() {

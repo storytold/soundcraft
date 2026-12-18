@@ -758,6 +758,46 @@ fn a_quick_drag_from_a_clip_edge_trims_it() {
 }
 
 #[test]
+fn trim_tool_keeps_the_selected_clip_and_range_together() {
+    for left in [true, false] {
+        let mut h = smart_demo();
+        let tl = timeline(&h);
+        let (clip, lane) = clip_on_screen(&h, |xs, xe| xs > tl.min.x + 20.0 && xe < tl.max.x - 20.0 && xe - xs > 100.0);
+        let app = h.state_mut();
+        app.run("options.link_timeline_edit", json!({"value": true})).unwrap();
+        app.run("edit.select", json!({"clips": [clip.id]})).unwrap();
+        app.run("edit.tool", json!({"tool": "trim"})).unwrap();
+        let s = app.engine.session();
+        let edge = if left { clip.start } else { clip.end() };
+        let direction = if left { 1.0 } else { -1.0 };
+        let press = pos2(x_of(s, tl, edge) + 2.0 * direction, lane.min.y + lane.height() * 0.75);
+        assert_eq!(s.edit.selection, clip.range());
+        assert_eq!(s.edit.timeline_selection, clip.range());
+        quick_drag(&mut h, press, press + vec2(40.0 * direction, 0.0));
+
+        let s = h.state().engine.session();
+        let after = s.find_clip(clip.id).unwrap().1;
+        if left {
+            assert!(after.start > clip.start);
+            assert_eq!(after.end(), clip.end());
+        } else {
+            assert_eq!(after.start, clip.start);
+            assert!(after.end() < clip.end());
+        }
+        assert_eq!(s.edit.selection, after.range());
+        assert_eq!(s.edit.timeline_selection, after.range());
+        assert_eq!(s.edit.selected_clips, [clip.id]);
+
+        assert!(h.state_mut().engine.undo());
+        let restored = h.state().engine.session();
+        assert_eq!(restored.find_clip(clip.id).unwrap().1.range(), clip.range());
+        assert_eq!(restored.edit.selection, clip.range());
+        assert_eq!(restored.edit.timeline_selection, clip.range());
+        assert_eq!(restored.edit.selected_clips, [clip.id]);
+    }
+}
+
+#[test]
 fn a_quick_clip_drag_keeps_the_clip_under_the_pointer() {
     let mut h = smart_demo();
     let tl = timeline(&h);
@@ -1866,10 +1906,25 @@ fn dragging_a_name_plate_down_drops_it_where_released() {
     let mut h = harness(4);
     let order = |h: &Harness<SoundApp>| -> Vec<TrackId> { h.state().engine.session().tracks.iter().map(|t| t.id).collect() };
     let before = order(&h);
+    // `track.new` selects the tracks it makes, and a selected plate brings the whole selection.
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![before[0]];
     let grab = row(&h, 0).min + vec2(40.0, 12.0);
     let release = pos2(grab.x, row(&h, 2).min.y);
     drag(&mut h, grab, release);
     let want: Vec<TrackId> = [1, 0, 2, 3].iter().map(|&i| before[i]).collect();
+    assert_eq!(order(&h), want);
+}
+
+#[test]
+fn dragging_a_selected_name_plate_brings_the_selection_in_order() {
+    let mut h = harness(4);
+    let order = |h: &Harness<SoundApp>| -> Vec<TrackId> { h.state().engine.session().tracks.iter().map(|t| t.id).collect() };
+    let before = order(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![before[0], before[1]];
+    let grab = row(&h, 0).min + vec2(40.0, 12.0);
+    let release = pos2(grab.x, row(&h, 3).min.y);
+    drag(&mut h, grab, release);
+    let want: Vec<TrackId> = [2, 0, 1, 3].iter().map(|&i| before[i]).collect();
     assert_eq!(order(&h), want);
 }
 
@@ -2856,14 +2911,50 @@ fn alt_click_on_a_marker_deletes_it() {
     assert!(!h.state().engine.session().markers.iter().any(|m| m.name == "Alt-delete me"));
 }
 
+/// An Alt-click deletes the marker; it doesn't pick it for the Color Palette, so the one picked before stays picked.
+/// A plain click, which recalls the marker, does pick it.
 #[test]
-fn short_track_name_is_centered_and_long_name_is_left_aligned() {
+fn alt_click_delete_leaves_the_palette_pick_alone() {
+    let mut engine = soundcraft_engine::demo::demo_engine();
+    engine.session_mut().edit.rulers = vec!["markers".into()];
+    engine.execute("markers.add", &json!({"at": 1_200_000, "name": "Alt-delete me"})).unwrap();
+    engine.execute("markers.add", &json!({"at": 1_300_000, "name": "Pick me"})).unwrap();
+    let mut h = harness_with(engine);
+    // Both are well right of the palette window, which opens over the left of the timeline.
+    let id_of = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().markers.iter().find(|m| m.name == name).map(|m| m.id.0);
+    // Where the marker's flag is, measured with the palette open, since it can move the timeline.
+    let at_of = |h: &Harness<'_, SoundApp>, name: &str| {
+        let s = h.state().engine.session_arc();
+        let m = s.markers.iter().find(|m| m.name == name).unwrap();
+        pos2(x_of(&s, timeline(h), m.start), timeline(h).min.y - 11.5)
+    };
+    let picked = id_of(&h, "Pick me");
+    let app = h.state_mut();
+    app.ui.show_color_palette = true;
+    app.ui.color_palette_target = crate::panels::PaletteTarget::Markers;
+    app.ui.color_palette_item = picked;
+    h.run_steps(2);
+
+    let at = at_of(&h, "Alt-delete me");
+    click_with(&mut h, at, egui::Modifiers::ALT);
+    assert_eq!(id_of(&h, "Alt-delete me"), None, "the Alt-click deleted the marker");
+    assert_eq!(h.state().ui.color_palette_item, picked, "and left the palette's pick alone");
+
+    h.state_mut().ui.color_palette_item = None;
+    let at = at_of(&h, "Pick me");
+    click_with(&mut h, at, egui::Modifiers::NONE);
+    assert_eq!(h.state().ui.color_palette_item, picked, "a plain click picks the marker");
+}
+
+#[test]
+fn short_track_name_is_centered_and_long_name_is_shortened_and_centered() {
     let mut h = harness(2);
     let s = h.state().engine.session_arc();
     let first = s.tracks[0].id.0;
     let second = s.tracks[1].id.0;
+    let long = "A Very Long Track Name That Exceeds Header Width";
     h.state_mut().run("track.rename", json!({"track": first, "name": "Vocal"})).unwrap();
-    h.state_mut().run("track.rename", json!({"track": second, "name": "A Very Long Track Name That Exceeds Header Width"})).unwrap();
+    h.state_mut().run("track.rename", json!({"track": second, "name": long})).unwrap();
     h.step();
 
     let r0 = row(&h, 0);
@@ -2873,15 +2964,19 @@ fn short_track_name_is_centered_and_long_name_is_left_aligned() {
         Shape::Text(t) if t.galley.text() == "Vocal" && s.clip_rect.intersects(r0) => Some((t.pos, t.galley.size())),
         _ => None,
     });
+    // The long name's plate is its clip rect: the one text in the second header clipped to less than it.
     let long_text = h.output().shapes.iter().find_map(|s| match &s.shape {
-        Shape::Text(t) if t.galley.text() == "A Very Long Track Name That Exceeds Header Width" && s.clip_rect.intersects(r1) => Some(t.pos),
+        Shape::Text(t) if t.galley.text().starts_with("AV") && s.clip_rect.intersects(r1) => Some((t, s.clip_rect)),
         _ => None,
     });
 
     let (first_pos, first_size) = first_text.expect("short track name should be rendered in edit header");
-    let long_pos = long_text.expect("long track name should be rendered in edit header");
+    let (long_text, plate) = long_text.expect("long track name should be rendered shortened in edit header");
 
-    assert_eq!(long_pos.x, r1.min.x + 17.5);
+    assert!(long_text.galley.text().len() < long.len(), "{:?} is shortened", long_text.galley.text());
+    assert!(plate.contains_rect(long_text.visual_bounding_rect()), "{:?} fits its plate", long_text.galley.text());
+    let long_center_x = long_text.visual_bounding_rect().center().x;
+    assert!((long_center_x - plate.center().x).abs() <= 1.0, "shortened name should be centered (center was at {long_center_x})");
     let first_center_x = first_pos.x + first_size.x * 0.5;
     assert!((first_center_x - (r0.min.x + 64.5)).abs() <= 0.1, "short name should be centered (center was at {first_center_x})");
 }
@@ -3137,6 +3232,315 @@ fn a_trim_onto_a_neighbours_start_keeps_the_stacking_release_gives() {
     h.step();
     assert_eq!(h.state().engine.session().find_clip(a2).unwrap().1.start, edge);
     assert_eq!(a_on_top(&h), during, "the stacking does not flip on release");
+}
+
+#[test]
+fn only_ruler_markers_draw_full_height_marker_lines() {
+    let mut h = harness(3);
+    let tl = timeline(&h);
+    let at = |x: f32| sample_at(h.state().engine.session(), tl, tl.min.x + x);
+    let (ruler_at, track_at) = (at(200.0), at(400.0));
+    let (ruler_colour, track_colour) = ([200, 40, 40], [40, 80, 220]);
+    let e = &mut h.state_mut().engine;
+    let track = e.session().tracks[0].id;
+    let s = e.session_mut();
+    s.edit.set_flag("view.marker.ruler_lines", true);
+    point_marker(s, "On the ruler", ruler_at, 1, ruler_colour);
+    let id = s.add_marker("On a track", soundcraft_model::MarkerKind::Marker, track_at, track_at);
+    let m = s.markers.iter_mut().find(|m| m.id == id).unwrap();
+    m.track = Some(track);
+    m.color = Some(track_colour);
+    h.run_steps(3);
+    let s = h.state().engine.session();
+    let rows = &h.state().edit_layout.rows;
+    let tallest_row = rows.iter().map(|(_, r)| r[3] - r[1]).fold(0.0, f32::max);
+    // The tallest line painted at `x` in the colour marker lines use for `colour`.
+    let line = |x: f32, colour: [u8; 3]| {
+        h.output()
+            .shapes
+            .iter()
+            .filter_map(|c| match &c.shape {
+                Shape::LineSegment { points: [p, q], stroke } if stroke.color == rgb(colour).gamma_multiply(0.4) && (p.x - x).abs() < 0.5 => {
+                    Some((p.y - q.y).abs())
+                }
+                _ => None,
+            })
+            .fold(0.0, f32::max)
+    };
+    assert!(line(x_of(s, tl, ruler_at), ruler_colour) > tallest_row, "a ruler marker's line runs down past a track");
+    assert!(line(x_of(s, tl, track_at), track_colour) <= tallest_row, "a track's marker draws no line across the other tracks");
+}
+
+#[test]
+fn marker_lines_show_over_folder_lanes_and_gutters_but_go_under_clips() {
+    let (mut h, a, _) = trim_harness("slip", 96_000);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.new", &json!({"count": 1})).unwrap();
+    let second = e.session().tracks[1].id;
+    let folder = TrackId(e.execute("track.move_to_new_folder", &json!({"tracks": [second.0]})).unwrap()["folder"].as_u64().unwrap());
+    let s = e.session_mut();
+    s.edit.set_flag("view.marker.ruler_lines", true);
+    // Inside clip A, which runs from 48 000 to 144 000.
+    s.add_marker("Mid", soundcraft_model::MarkerKind::Marker, 96_000, 96_000);
+    h.run_steps(3);
+    assert_eq!(row_ids(&h)[1], folder, "the folder sits below the clip's track");
+    let x = clip_x(&h, 96_000);
+    let colour = Color32::from_rgba_unmultiplied(232, 200, 64, 70);
+    // Index and top and bottom of every marker line painted at the marker.
+    let lines: Vec<(usize, f32, f32)> = h
+        .output()
+        .shapes
+        .iter()
+        .enumerate()
+        .filter_map(|(i, c)| match &c.shape {
+            Shape::LineSegment { points: [p, q], stroke } if stroke.color == colour && (p.x - x).abs() < 0.5 => Some((i, p.y.min(q.y), p.y.max(q.y))),
+            _ => None,
+        })
+        .collect();
+    let (top, folder_row) = (row(&h, 0), row(&h, 1));
+    let a_start = clip_x(&h, h.state().engine.session().find_clip(a).unwrap().1.start);
+    let (body_i, body) = *clip_bodies(&h, a_start).first().expect("clip A's body is painted");
+    assert!(body.min.x < x && x < body.max.x, "the marker falls inside clip A");
+    let across_body: Vec<_> = lines.iter().filter(|(_, y0, y1)| *y0 < body.max.y && *y1 > body.min.y).collect();
+    // The window-wide line runs past the row, so only a line inside the row is the lane's own.
+    assert!(
+        across_body.iter().any(|(_, y0, y1)| *y0 >= top.min.y - 0.5 && *y1 <= top.max.y + 0.5),
+        "the clip's lane gets its own marker line: {lines:?}"
+    );
+    assert!(across_body.iter().all(|(i, _, _)| *i < body_i), "clip A covers every marker line behind it: {lines:?}, body at {body_i}");
+    assert!(lines.iter().any(|(_, y0, y1)| *y0 >= folder_row.min.y && *y1 <= folder_row.max.y + 0.5), "the folder lane shows the line: {lines:?}");
+    assert!(lines.iter().any(|(_, y0, y1)| *y0 <= top.max.y && *y1 >= folder_row.min.y), "the line runs through the gutter between them: {lines:?}");
+    // The top row's border, painted across the gutter below it.
+    let gutter_y = top.max.y + 0.5;
+    let border = Tokens::current().border;
+    let border_i = h
+        .output()
+        .shapes
+        .iter()
+        .rposition(|c| match &c.shape {
+            Shape::LineSegment { points: [p, q], stroke } => {
+                stroke.color == border && (p.y - gutter_y).abs() < 0.1 && (q.y - gutter_y).abs() < 0.1 && p.x.min(q.x) < x && p.x.max(q.x) > x
+            }
+            _ => false,
+        })
+        .expect("the top row's border crosses the gutter");
+    assert!(
+        lines.iter().any(|(i, y0, y1)| *i > border_i && *y0 <= gutter_y && *y1 >= gutter_y),
+        "the line is painted over the row border in the gutter: {lines:?}, border at {border_i}"
+    );
+}
+
+#[test]
+fn marker_lines_show_through_empty_alternate_playlist_lanes() {
+    let (mut h, _, _) = trim_harness("slip", 96_000);
+    let s = h.state_mut().engine.session_mut();
+    s.edit.set_flag("view.marker.ruler_lines", true);
+    s.add_marker("Mid", soundcraft_model::MarkerKind::Marker, 96_000, 96_000);
+    s.tracks[0].playlists.push(soundcraft_model::Playlist::new("Alt"));
+    s.tracks[0].view = "playlists".into();
+    h.run_steps(3);
+    let x = clip_x(&h, 96_000);
+    let colour = Color32::from_rgba_unmultiplied(232, 200, 64, 70);
+    let t = Tokens::current();
+    let shapes = &h.output().shapes;
+    let r0 = row(&h, 0);
+    let main_bottom = r0.min.y + h.state().engine.session().tracks[0].height.points();
+    // The alternate lane's background: the lane-coloured rect in row 0 below the main lane.
+    let (bg_i, lane) = shapes
+        .iter()
+        .enumerate()
+        .find_map(|(i, c)| match &c.shape {
+            Shape::Rect(r)
+                if r.fill == t.playlist_lane
+                    && r.rect.min.y >= main_bottom - 0.5
+                    && r.rect.max.y <= r0.max.y + 0.5
+                    && r.rect.x_range().contains(x) =>
+            {
+                Some((i, r.rect))
+            }
+            _ => None,
+        })
+        .expect("the alternate playlist lane is painted in the track's row");
+    let over = shapes.iter().enumerate().any(|(i, c)| {
+        i > bg_i
+            && matches!(&c.shape, Shape::LineSegment { points: [p, q], stroke }
+                if stroke.color == colour && (p.x - x).abs() < 0.5 && p.y.min(q.y) <= lane.min.y + 0.5 && p.y.max(q.y) >= lane.max.y - 0.5)
+    });
+    assert!(over, "a marker line is painted over the empty alternate lane's background");
+}
+
+#[test]
+fn marker_lines_cross_track_marker_lanes() {
+    let colour = [200, 40, 40];
+    let mut h = track_lane_harness(|e, _| {
+        e.session_mut().edit.set_flag("view.marker.ruler_lines", true);
+    });
+    let at = sample_at(h.state().engine.session(), timeline(&h), timeline(&h).min.x + 300.0);
+    point_marker(h.state_mut().engine.session_mut(), "On the ruler", at, 1, colour);
+    h.run_steps(3);
+    let x = x_of(h.state().engine.session(), timeline(&h), at);
+    let lane = marker_lane_rect(&h, 0);
+    let shapes = &h.output().shapes;
+    // The marker lane's background, which covers whatever was painted under it.
+    let bg_i = shapes
+        .iter()
+        .rposition(|c| matches!(&c.shape, Shape::Rect(r) if r.fill.a() == 255 && (r.rect.min - lane.min).length() < 0.5 && (r.rect.max - lane.max).length() < 0.5))
+        .expect("track 1's marker lane is painted");
+    let over = shapes.iter().enumerate().any(|(i, c)| {
+        i > bg_i
+            && matches!(&c.shape, Shape::LineSegment { points: [p, q], stroke }
+                if stroke.color == rgb(colour).gamma_multiply(0.4) && (p.x - x).abs() < 0.5 && p.y.min(q.y) <= lane.min.y + 0.5 && p.y.max(q.y) >= lane.max.y - 0.5)
+    });
+    assert!(over, "the ruler marker's line is painted over the track's marker lane");
+}
+
+/// Zoomed far out a Grid stays drawn, stepping to a coarser spacing rather than disappearing. No two
+/// lines are closer than the spacing at which a Grid is drawn at all (including the uneven gaps of
+/// dotted and triplet values, which restart at each bar), and every line is a line of the Grid's
+/// kind, counted from the same origin as the ruler's labels (not necessarily on its ticks): once
+/// lines are a foot, a second or a bar apart, they fall on whole feet, timecode seconds or bars.
+#[test]
+fn grid_stays_visible_at_every_zoom_without_drawing_denser_lines() {
+    use soundcraft_time::{FeetFramesValue, FrameRate, TimecodeValue};
+    let width = 1600.0;
+    let note = |value, dotted, triplet| GridValue::Note { value, dotted, triplet };
+    // Plain values of each kind, finest first; the lines of the coarsest one no longer than the widest
+    // gap must include the drawn lines (drop-frame seconds have a short gap at each minute).
+    let kind_values = |g: GridValue| match g {
+        GridValue::Note { .. } => NoteValue::ALL.iter().rev().map(|&value| note(value, false, false)).collect(),
+        GridValue::FeetFrames(_) => FeetFramesValue::ALL.iter().rev().map(|&v| GridValue::FeetFrames(v)).collect(),
+        GridValue::Timecode(_) => TimecodeValue::ALL.iter().rev().map(|&v| GridValue::Timecode(v)).collect(),
+        g => vec![g],
+    };
+    let grids = [
+        note(NoteValue::Sixteenth, false, false),
+        note(NoteValue::Eighth, true, false),
+        note(NoteValue::Sixteenth, false, true),
+        GridValue::Seconds(0.001),
+        GridValue::Samples(1),
+        GridValue::Timecode(TimecodeValue::SubFrame),
+        GridValue::FeetFrames(FeetFramesValue::Frame),
+    ];
+    // Timecode also at fractional rates, where real seconds drift off the timecode seconds.
+    let fractional = [FrameRate::Fps23_976, FrameRate::Fps29_97Drop].map(|rate| (GridValue::Timecode(TimecodeValue::SubFrame), rate));
+    for (grid, rate) in grids.map(|g| (g, Session::default().frame_rate)).into_iter().chain(fractional) {
+        // Includes 4,600-9,100 samples/pt, where a dotted or triplet Bar-sized value is nominally wide enough.
+        for spp in [10.0, 1_000.0, 4_800.0, 6_000.0, 9_000.0, 100_000.0, 1_000_000.0] {
+            let mut s = Session::default();
+            (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px, s.frame_rate) = (grid, true, spp, rate);
+            s.timecode_start = 12_345;
+            s.edit.values.insert(soundcraft_model::FEET_FRAMES_START.into(), 7.0);
+            let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+            let lines = super::clips::visible_grid(&s, view, width as usize);
+            let step = |g: GridValue| g.step_samples(0, s.sample_rate, &s.tempo, s.frame_rate);
+            if step(grid) as f64 / spp > super::clips::GRID_MIN_PX {
+                // Wide enough to draw as it is: the Grid itself, as before.
+                assert_eq!(lines, s.grid_lines(view.start, view.end, width as usize), "{grid:?} at {spp}");
+                continue;
+            }
+            assert!(lines.len() >= 2, "{grid:?} at {spp} samples/pt: {} lines", lines.len());
+            let gaps: Vec<Samples> = lines.windows(2).map(|pair| pair[1] - pair[0]).collect();
+            for gap in &gaps {
+                let pt = *gap as f64 / spp;
+                assert!(pt > super::clips::GRID_MIN_PX, "{grid:?} at {spp} samples/pt: lines {pt} pt apart");
+            }
+            let widest = gaps.iter().copied().max().unwrap_or(0);
+            let mut kind = s.clone();
+            kind.edit.grid = kind_values(grid).into_iter().rev().find(|g| step(*g) <= widest).unwrap_or(grid);
+            for &at in &lines {
+                assert_eq!(kind.grid_lines(at, at + 1, 1), [at], "{grid:?} at {rate:?}, {spp} samples/pt: {at} is not a {:?} line", kind.edit.grid);
+            }
+        }
+    }
+}
+
+/// Scrolled far into a long session, a Grid coarsened to every 2nd, 4th… timecode second still draws
+/// the line at the left edge of the view: the lines are counted by their timecode labels, not by
+/// dividing a late position by a rounded second, which drifts by whole seconds at fractional rates.
+#[test]
+fn coarse_timecode_grid_keeps_the_line_at_a_late_left_edge() {
+    use soundcraft_time::{FrameRate, SampleRate, TimecodeValue};
+    let second = GridValue::Timecode(TimecodeValue::Second);
+    let width = 1600.0;
+    for rate in [FrameRate::Fps23_976, FrameRate::Fps29_97Drop, FrameRate::Fps59_94Drop] {
+        for origin in [0, 12_345] {
+            let mut s = Session::default();
+            (s.sample_rate, s.frame_rate, s.timecode_start) = (SampleRate::HZ_44100, rate, origin);
+            // Too dense at one second a line (about 4.4 pt), so lines are every 2nd second or wider.
+            (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) = (GridValue::Timecode(TimecodeValue::SubFrame), true, 10_000.0);
+            // Late positions: near timecode second 1,200,000, and 4 s before minute 60,001, which drops frames.
+            for late in [52_972_920_000_i64, 158_762_469_600] {
+                let mut line = second.line_at_or_before(late, s.sample_rate, &s.tempo, rate);
+                // Start the view on several consecutive one-second lines, so some fall on a drawn line.
+                for _ in 0..8 {
+                    let start = line - origin;
+                    let view = Range::new(start, start + soundcraft_time::to_samples(width * 10_000.0));
+                    let lines = super::clips::visible_grid(&s, view, width as usize);
+                    assert!(lines.len() >= 2, "{rate:?} from {start}: {} lines", lines.len());
+                    let gap = lines[1] - lines[0];
+                    assert!(
+                        lines[0] - start < gap,
+                        "{rate:?} from {start}: the first line is {} samples in, a full gap ({gap}) late",
+                        lines[0] - start
+                    );
+                    let mut seconds = s.clone();
+                    seconds.edit.grid = second;
+                    for &at in &lines {
+                        assert_eq!(seconds.grid_lines(at, at + 1, 1), [at], "{rate:?} from {start}: {at} is not a timecode second");
+                    }
+                    line = second.next_line(line, s.sample_rate, &s.tempo, rate);
+                }
+            }
+        }
+    }
+}
+
+/// After a tempo change the bars a coarsened Grid steps over are not all as long as the one at the
+/// view's start. The Grid takes the smallest stride whose real gaps are wide enough, so a fast first
+/// bar followed by slow ones still shows every 2nd bar rather than skipping to every 4th.
+#[test]
+fn coarse_bar_grid_measures_real_gaps_across_a_tempo_change() {
+    let mut s = Session::default();
+    let sr = s.sample_rate;
+    s.tempo.set_tempo(0, 240.0).unwrap();
+    let bar2 = s.tempo.bar_start_tick(s.tempo.first_bar() + 1);
+    s.tempo.set_tempo(bar2, 60.0).unwrap();
+    // One 240 BPM bar is under the drawing spacing (and two of them nominally too), while a bar and
+    // a 60 BPM bar together are well over it.
+    let spp = sr.as_f64() / 2.4;
+    (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) =
+        (GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: false }, true, spp);
+    let width = 1600.0;
+    let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+    let lines = super::clips::visible_grid(&s, view, width as usize);
+    let bar = |n: i64| s.tempo.tick_to_samples(s.tempo.bar_start_tick(s.tempo.first_bar() + n), sr);
+    assert!(lines.windows(2).all(|p| (p[1] - p[0]) as f64 / spp > super::clips::GRID_MIN_PX), "{lines:?}");
+    assert_eq!(&lines[..2], [bar(0), bar(2)], "every 2nd bar is wide enough here, so it is the spacing drawn");
+}
+
+/// The same tempo map with the view starting halfway through the short first bar: the bar's length
+/// at the view's start is under the drawing spacing, but the bar lines actually visible are wide
+/// enough apart, so every bar is drawn from the next one on rather than every 2nd.
+#[test]
+fn coarse_bar_grid_measures_visible_lines_when_scrolled_into_a_short_bar() {
+    let mut s = Session::default();
+    let sr = s.sample_rate;
+    s.tempo.set_tempo(0, 240.0).unwrap();
+    let bar2 = s.tempo.bar_start_tick(s.tempo.first_bar() + 1);
+    s.tempo.set_tempo(bar2, 60.0).unwrap();
+    let spp = sr.as_f64() / 2.4;
+    (s.edit.grid, s.edit.grid_lines, s.edit.zoom.samples_per_px) =
+        (GridValue::Note { value: NoteValue::Sixteenth, dotted: false, triplet: false }, true, spp);
+    let bar = |n: i64| s.tempo.tick_to_samples(s.tempo.bar_start_tick(s.tempo.first_bar() + n), sr);
+    let width = 1600.0;
+    let start = bar(1) / 2;
+    let view = Range::new(start, start + soundcraft_time::to_samples(width * spp));
+    let lines = super::clips::visible_grid(&s, view, width as usize);
+    assert!(lines.windows(2).all(|p| (p[1] - p[0]) as f64 / spp > super::clips::GRID_MIN_PX), "{lines:?}");
+    assert_eq!(&lines[..2], [bar(1), bar(2)], "each visible bar is wide enough apart, so none is skipped");
+    // Starting at zero still rejects the short first bar.
+    let view = Range::new(0, soundcraft_time::to_samples(width * spp));
+    assert_eq!(&super::clips::visible_grid(&s, view, width as usize)[..2], [bar(0), bar(2)]);
 }
 
 fn point_marker(s: &mut Session, name: &str, at: Samples, ruler: u8, color: [u8; 3]) {

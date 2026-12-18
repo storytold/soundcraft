@@ -12,6 +12,44 @@ pub(super) fn playhead_colour(t: &Tokens, recording: bool) -> Color32 {
     if recording { t.playhead } else { t.playback }
 }
 
+/// The marker lines of one frame, when View > Marker Displays > Ruler Lines is on: the ruler
+/// markers in the horizontal view, with their x and colour, worked out once and drawn many times. They
+/// are painted with the backgrounds: once over the window behind the tracks, where they show in
+/// the gutters and below the last track, and once on each lane (alternate playlist lanes and
+/// track marker lanes too) before its clips, so clips cover them and a waveform is never crossed
+/// by one.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct MarkerLines(Vec<(f32, Color32)>);
+
+impl MarkerLines {
+    pub(super) fn new(s: &Session, tl: Rect) -> Self {
+        if !s.edit.flag("view.marker.ruler_lines") {
+            return Self(Vec::new());
+        }
+        let colour = |c: Option<[u8; 3]>| c.map_or(Color32::from_rgba_unmultiplied(232, 200, 64, 70), |c| rgb(c).gamma_multiply(0.4));
+        // A track's own markers show in its marker lane only, so only ruler markers draw a line.
+        Self(
+            s.markers
+                .iter()
+                .filter(|m| m.track.is_none())
+                .map(|m| (x_of(s, tl, m.start), colour(m.color)))
+                .filter(|(x, _)| *x > tl.min.x && *x < tl.max.x)
+                .collect(),
+        )
+    }
+
+    /// Draw the lines down `area`; nothing when `area` is outside the painter's clip, as for a row
+    /// scrolled out of view.
+    pub(super) fn draw(&self, painter: &egui::Painter, area: Rect) {
+        if !painter.clip_rect().intersects(area) {
+            return;
+        }
+        for &(x, colour) in &self.0 {
+            painter.line_segment([pos2(x, area.min.y), pos2(x, area.max.y)], Stroke::new(1.0, colour));
+        }
+    }
+}
+
 /// Selection overlay, insertion point and playhead across rulers and tracks.
 /// The insertion point stays drawn while playing, beside the moving playhead.
 /// While playing, auto-scroll keeps the playhead in view for the follow
@@ -25,17 +63,6 @@ pub(super) fn overlay(app: &mut SoundApp, ui: &mut Ui, tl: Rect, area: Rect) {
     let mut scroll_to: Option<Samples> = None;
     let s = app.engine.session();
     let painter = ui.painter().with_clip_rect(area);
-    if s.edit.flag("view.marker.ruler_lines") {
-        for m in &s.markers {
-            let x = x_of(s, tl, m.start);
-            if x > tl.min.x && x < tl.max.x {
-                painter.line_segment(
-                    [pos2(x, tl.min.y), pos2(x, tl.max.y)],
-                    Stroke::new(1.0, m.color.map_or(Color32::from_rgba_unmultiplied(232, 200, 64, 70), |c| rgb(c).gamma_multiply(0.4))),
-                );
-            }
-        }
-    }
     marker_notches(&painter.with_clip_rect(tl), s, tl, &app.edit_layout.rows);
     let sel = s.edit.selection;
     // The insertion point blinks while playing too, standing still at its place

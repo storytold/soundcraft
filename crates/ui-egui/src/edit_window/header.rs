@@ -148,11 +148,11 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
     if selected {
         ui.painter().rect_filled(name_r, 2.0, t.name_field_sel);
     }
-    let shown_name = if app.engine.session().edit.flag("edit_view.track_number") {
+    let number = if app.engine.session().edit.flag("edit_view.track_number") {
         let n = app.engine.session().track_index(id).map_or(0, |i| i + 1);
-        format!("{n}  {}", track.name)
+        format!("{n}  ")
     } else {
-        track.name.clone()
+        String::new()
     };
     // A folder's name sits on its lighter tab, so it takes the full text ink to keep its contrast.
     let name_color = if selected {
@@ -163,20 +163,18 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
         t.text.lerp_to_gamma(t.text_dim, 0.4)
     };
     let font = bold(12.5);
-    let galley = ui.painter().layout_no_wrap(shown_name.clone(), font.clone(), name_color);
-    let overflows = galley.size().x > name_r.width() - 3.0;
-    let (text_pos, align) =
-        if overflows { (pos2(name_r.min.x + 1.5, name_r.center().y), Align2::LEFT_CENTER) } else { (name_r.center(), Align2::CENTER_CENTER) };
-    ui.painter().with_clip_rect(name_r).text(text_pos, align, &shown_name, font, name_color);
+    let number_w = if number.is_empty() { 0.0 } else { ui.painter().layout_no_wrap(number.clone(), font.clone(), name_color).size().x };
+    let fitted = crate::name_fit::fit_to(ui.painter(), &track.name, &font, name_r.width() - 3.0 - number_w);
+    let shown_name = format!("{number}{fitted}");
+    ui.painter().with_clip_rect(name_r).text(name_r.center(), Align2::CENTER_CENTER, &shown_name, font, name_color);
     let mut nresp = ui.interact(name_r, ui.scope_id().with(("name", id.0)), Sense::click_and_drag());
-    if overflows {
-        nresp = nresp.on_hover_ui(|ui| {
-            ui.label(&shown_name);
-        });
+    nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), crate::localized_format!("{} track name", track.name)));
+    if fitted != track.name {
+        nresp = nresp.on_hover_text(&track.name);
     }
     // A folder's name plate says what its tab shape shows, so a screen reader hears it is a folder.
     if track.is_folder() {
-        let label = crate::localized_format!("{name}, folder track", name = shown_name);
+        let label = crate::localized_format!("{name}, folder track", name = format!("{number}{}", track.name));
         nresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &label));
     }
     if nresp.double_clicked() {
@@ -185,37 +183,7 @@ fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, select
         click_track(app, id, ui.input(|i| i.modifiers), in_edit_window);
     }
     nresp.context_menu(|ui| track_context_menu(app, ui, id));
-    // Drag the name plate to reorder tracks.
-    if nresp.dragged()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
-    {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
-        let line_y = app
-            .edit_layout
-            .rows
-            .iter()
-            .map(|(_, r)| r[1])
-            .chain(app.edit_layout.rows.last().map(|(_, r)| r[3]))
-            .min_by_key(|y| ((y - p.y).abs() * 10.0) as i64)
-            .unwrap_or(p.y);
-        ui.ctx()
-            .layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("reorder")))
-            .line_segment([pos2(head.min.x, line_y), pos2(head.max.x + 600.0, line_y)], Stroke::new(3.0, Tokens::current().accent));
-    }
-    if nresp.drag_stopped()
-        && let Some(p) = ui.ctx().pointer_latest_pos()
-    {
-        let rows = app.edit_layout.rows.clone();
-        let target_row = rows.iter().position(|(_, r)| p.y < (r[1] + r[3]) * 0.5).unwrap_or(rows.len());
-        // Convert the visible-row index to a session index.
-        let s = app.engine.session();
-        let to = rows.get(target_row).and_then(|(tid, _)| s.track_index(TrackId(*tid))).unwrap_or(s.tracks.len());
-        let from = s.track_index(id).unwrap_or(0);
-        let to = if to > from { to - 1 } else { to };
-        if to != from {
-            let _ = app.run("track.move", json!({"track": id.0, "to": to}));
-        }
-    }
+    crate::track_reorder::begin(app, &nresp, id, crate::track_reorder::View::Edit);
 }
 
 /// The playlist menu button beside the name.
@@ -493,6 +461,14 @@ pub(crate) fn arrow(p: &egui::Painter, c: Pos2, down: bool, color: Color32) {
 /// in the top-right corner. `name` is the accessible meaning of the value (for example
 /// "Automation mode"), not the short text painted inside the slot.
 pub(super) fn header_selector(ui: &Ui, r: Rect, id: egui::Id, text: &str, color: Color32, menu: bool, name: &str) -> egui::Response {
+    let resp = header_selector_frame(ui, r, id, text, menu, name);
+    let tr = if menu { r.with_max_x(r.max.x - 7.0) } else { r };
+    ui.painter().with_clip_rect(tr.shrink(1.0)).text(tr.center(), Align2::CENTER_CENTER, text, bold(10.0), color);
+    resp
+}
+
+/// Register and draw the selector itself, so compact I/O can fit its own label.
+fn header_selector_frame(ui: &Ui, r: Rect, id: egui::Id, text: &str, menu: bool, name: &str) -> egui::Response {
     let resp = ui.interact(r, id, Sense::click());
     resp.widget_info(|| {
         let mut info = egui::WidgetInfo::labeled(egui::accesskit::Role::ComboBox, ui.is_enabled(), name);
@@ -501,8 +477,6 @@ pub(super) fn header_selector(ui: &Ui, r: Rect, id: egui::Id, text: &str, color:
         info
     });
     raised_key(ui.painter(), r, Tokens::current().slot_face, resp.hovered());
-    let tr = if menu { r.with_max_x(r.max.x - 7.0) } else { r };
-    ui.painter().with_clip_rect(tr.shrink(1.0)).text(tr.center(), Align2::CENTER_CENTER, text, bold(10.0), color);
     if menu {
         arrow(ui.painter(), pos2(r.max.x - 5.5, r.min.y + 5.75), true, Tokens::current().text);
     }
@@ -629,14 +603,42 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
     let id = track.id;
     ui.painter().rect_filled(r, 0.0, t.slot_well);
     let ui = column_ui(ui, "io", r);
-    let row = |y: f32, h: f32| (r.height() >= y + h + 1.0).then_some(Rect::from_min_size(r.min + vec2(7.0, y), vec2(r.width() - 14.0, h)));
-    if let Some(input) = row(4.0, 15.0).filter(|_| crate::mix_window::has_input_selector(track.kind)) {
+    // Screen coordinates can measure slightly short during fractional scrolling.
+    let height = super::layout::track_height(&app.engine, track);
+    let row = |y: f32, h: f32| (height >= y + h + 1.0).then_some(Rect::from_min_size(r.min + vec2(7.0, y), vec2(r.width() - 14.0, h)));
+    let has_input = crate::mix_window::has_input_selector(track.kind);
+    let stacked_readouts = row(45.0, 30.0);
+    let compact_readouts = row(17.0, 28.0);
+    // Small tracks fit both routes above the readouts if the selectors share one row.
+    let compact = stacked_readouts.is_none() && compact_readouts.is_some();
+    let split_routes = compact && has_input;
+    let (input, output) = match row(1.0, 15.0) {
+        Some(routes) if compact => {
+            if has_input {
+                let routes = routes.expand2(vec2(6.0, 0.0));
+                // Give the Output selector a little more room for its separate fader button.
+                let split = routes.center().x - 1.5;
+                (Some(routes.with_max_x(split - 0.5)), Some(routes.with_min_x(split + 0.5)))
+            } else {
+                (None, Some(routes))
+            }
+        }
+        _ => (row(4.0, 15.0).filter(|_| has_input), row(21.0, 17.0)),
+    };
+    if let Some(input) = input {
         let input_name = crate::mix_window::input_name(app, track);
         let name = crate::localized_format!("Input for {}", track.name);
-        let resp = header_selector(&ui, input, ui.scope_id().with(("in", id.0)), &input_name, t.text, true, &name);
-        crate::mix_window::route_popup(app, &resp.on_hover_text(crate::localization::text("Input")), id, true);
+        let input_id = ui.scope_id().with(("in", id.0));
+        let resp = if split_routes {
+            let resp = header_selector_frame(&ui, input, input_id, &input_name, true, &name);
+            compact_route_label(ui.painter(), input.with_max_x(input.max.x - 7.0), &input_name, t.text);
+            resp.on_hover_text(input_name)
+        } else {
+            header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(crate::localization::text("Input"))
+        };
+        crate::mix_window::route_popup(app, &resp, id, true);
     }
-    if let Some(out) = row(21.0, 17.0) {
+    if let Some(out) = output {
         let (sel, fader) = (out.with_max_x(out.max.x - 11.0), out.with_min_x(out.max.x - 11.0));
         let resp = ui.interact(sel, ui.scope_id().with(("out", id.0)), Sense::click());
         let output_name = crate::mix_window::route_name(app, &track.mixer.output);
@@ -652,20 +654,25 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         });
         raised_key(ui.painter(), out, t.slot_face, resp.hovered() || fresp.hovered());
         groove(ui.painter(), fader.min.x - 0.5, out.min.y + 1.0..=out.max.y - 1.0, t.slot_face[0]);
-        ui.painter().with_clip_rect(sel.shrink(1.0)).text(sel.center(), Align2::CENTER_CENTER, &output_name, bold(10.0), t.text);
+        if split_routes {
+            compact_route_label(ui.painter(), sel, &output_name, t.text);
+        } else {
+            ui.painter().with_clip_rect(sel.shrink(1.0)).text(sel.center(), Align2::CENTER_CENTER, &output_name, bold(10.0), t.text);
+        }
         let c = fader.center() + vec2(0.5, 0.0);
         ui.painter().vline(c.x, c.y - 5.0..=c.y + 5.0, Stroke::new(1.0, t.text));
         ui.painter().rect_filled(Rect::from_center_size(c + vec2(0.0, -1.5), vec2(5.0, 2.5)), 0.5, t.text);
         if shown {
             ui.painter().rect_stroke(fader.shrink(0.5), 1.0, Stroke::new(1.5, t.accent), StrokeKind::Inside);
         }
-        crate::mix_window::route_popup(app, &resp.on_hover_text(crate::localization::text("Output")), id, false);
+        let resp = if split_routes { resp.on_hover_text(output_name) } else { resp.on_hover_text(crate::localization::text("Output")) };
+        crate::mix_window::route_popup(app, &resp, id, false);
         // As in Pro Tools, the fader button opens the track's Output window, not the Mix window (#1392).
         if fresp.on_hover_text(crate::localization::text("Output window")).clicked() {
             crate::mix_window::toggle_output_window(app, id);
         }
     }
-    if let Some(vr) = row(45.0, 30.0).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
+    if let Some(vr) = stacked_readouts.or(compact_readouts).map(|vr| vr.shrink2(vec2(1.0, 0.0))) {
         ui.painter().rect_filled(vr, 2.0, Color32::from_gray(15));
         ui.painter().rect_filled(vr.shrink(1.5), 1.5, Color32::BLACK);
         let m = &track.mixer;
@@ -718,6 +725,28 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             readout_popup(resp, !alt).show(|ui| pan_sliders(app, ui, track));
         }
     }
+}
+
+/// Fit the compact route's text beside the selector arrow or Output window button.
+fn compact_route_label(p: &egui::Painter, rect: Rect, text: &str, color: Color32) {
+    let inner = rect.shrink(1.0);
+    let layout = |size| {
+        let mut job = egui::text::LayoutJob::simple(text.to_owned(), regular(size), color, inner.width() - 1.0);
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        job.wrap.overflow_character = Some('…');
+        p.layout_job(job)
+    };
+    let normal = layout(9.0);
+    let galley = if normal.elided {
+        // Retain the full name on wider system fonts when it fits at the smaller size.
+        let smaller = layout(8.0);
+        if smaller.elided { normal } else { smaller }
+    } else {
+        normal
+    };
+    let pos = inner.center() - galley.size() * 0.5;
+    p.with_clip_rect(inner).galley(pos, galley, color);
 }
 
 /// A readout row of the I/O column as a button, named `name` (the track's, so two tracks showing the same value differ) and its value. It lights up under the pointer, with the keyboard focus or while its popup is open,

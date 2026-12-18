@@ -189,6 +189,10 @@ impl SoundApp {
             self.record_start = from;
             self.punch = (!sel.is_empty()).then_some(sel);
             let end = (!sel.is_empty()).then_some(sel.end + post);
+            // Armed tracks play their clips through the pre- and post-roll.
+            if let Some(p) = &self.player {
+                p.set_punch(self.punch);
+            }
             self.start_play(from, end, None);
             self.plan_recording(takes, None);
         }
@@ -616,19 +620,24 @@ mod tests {
     /// nothing else changed, and the next launch places the take once, where it was recorded.
     #[test]
     fn a_media_folder_take_stop_cant_read_is_placed_at_the_next_launch() {
-        stop_an_unread_take_then_relaunch(false);
+        stop_an_unread_take_then_relaunch(false, false);
     }
 
     /// The same after Stop and then SoundCraft's own Quit, which lets unsaved edits go: the plan
     /// of the unread take isn't an edit and stays for the next launch.
     #[test]
     fn a_media_folder_take_stop_cant_read_outlives_quit() {
-        stop_an_unread_take_then_relaunch(true);
+        stop_an_unread_take_then_relaunch(true, false);
     }
 
-    fn stop_an_unread_take_then_relaunch(quit: bool) {
+    #[test]
+    fn a_media_folder_take_stop_cant_read_outlives_switching_sessions() {
+        stop_an_unread_take_then_relaunch(false, true);
+    }
+
+    fn stop_an_unread_take_then_relaunch(quit: bool, switch: bool) {
         use soundcraft_engine::io::{Recording, Take};
-        let dir = std::env::temp_dir().join(format!("soundcraft-stop-unread-take-{quit}-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("soundcraft-stop-unread-take-{quit}-{switch}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let (media, root, song) = (dir.join("Stage"), dir.join("Autosave"), dir.join("Song.scraft"));
         std::fs::create_dir_all(&media).unwrap();
@@ -666,7 +675,23 @@ mod tests {
             crate::dialogs::run_or_ask(&mut app, "app.quit", json!({})).unwrap();
             assert!(app.quit_requested && app.dialogs.open.is_none());
         }
-        app.close_autosave();
+        if switch {
+            // A successful save must not delete the recovery plan either.
+            app.run("session.save", json!({})).unwrap();
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+            assert!(std::fs::read_dir(&root).unwrap().flatten().any(|entry| entry.path().join("recording.json").is_file()));
+            let before = app.engine.path.clone();
+            app.autosave_dir = None;
+            assert!(app.run("session.new", json!({})).is_err(), "cannot switch if the unplaced take cannot be saved");
+            assert_eq!(app.engine.path, before);
+            assert!(app.take_plan.is_some());
+            app.autosave_dir = Some(root.clone());
+            app.run("session.new", json!({})).unwrap();
+            assert!(app.take_plan.is_none(), "the replacement must not inherit the old track IDs");
+            app.autosaver.as_ref().unwrap().flush().unwrap();
+        } else {
+            app.close_autosave();
+        }
 
         let mut next = launch();
         let left = soundcraft_engine::autosave::leftovers(&root);
