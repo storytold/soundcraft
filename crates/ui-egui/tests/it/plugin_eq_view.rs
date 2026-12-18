@@ -114,6 +114,29 @@ fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
         assert_eq!(h.state().engine.undo_history().len(), steps, "cancelling the drag must restore history");
     }
 }
+
+#[test]
+fn escape_after_an_intervening_insert_edit_restores_the_band_and_keeps_that_edit() {
+    let (mut h, track) = harness();
+    let before = params(&h, track);
+    let from = node(&h, "3 LMF").center();
+    move_to(&mut h, from);
+    pointer(&mut h, from, true);
+    move_to(&mut h, from + vec2(40.0, -35.0));
+    let intermediate = params(&h, track);
+    assert_eq!(changed(&before, &intermediate), vec!["low_mid_freq", "low_mid_gain"]);
+
+    h.state_mut().engine.execute("mix.insert_param", &json!({"track": track.0, "slot": SLOT, "param": "high_mid_q", "value": 1.5})).unwrap();
+    move_to(&mut h, from + vec2(60.0, -50.0));
+    assert_ne!(params(&h, track)["low_mid_freq"], before["low_mid_freq"]);
+    h.key_press(egui::Key::Escape);
+    h.run_steps(1);
+
+    let after = params(&h, track);
+    assert_eq!(changed(&before, &after), vec!["high_mid_q"]);
+    assert!((after["high_mid_q"] - 1.5).abs() <= f32::EPSILON);
+}
+
 #[test]
 fn a_pass_filter_node_moves_only_its_frequency() {
     let (mut h, track) = harness();

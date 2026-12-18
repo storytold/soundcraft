@@ -78,7 +78,10 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let run = if change.what == "q" { wheeled } else { 0 };
         let merge = format!("eq_node:{}:{slot}:{}:{}:{run}", tid.0, band.freq, change.what);
         let escaped = change.what == "move" && matches!(out.edit.events.ended(), Some(EditEvent::Cancel { reason: CancelReason::Escape, .. }));
-        if escaped {
+        let move_id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
+        let (mut wrote_move, mut split_move) = ui.data(|d| d.get_temp::<(bool, bool)>(move_id)).unwrap_or_default();
+        split_move |= change.what == "move" && wrote_move && app.engine.merge_key() != Some(merge.as_str());
+        if escaped && !split_move {
             let selection = app.engine.session().edit.selection;
             if app.engine.cancel_merge(&merge) {
                 // A live playback stop can move the insertion point during this gesture. The
@@ -86,13 +89,23 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
                 if app.engine.session().edit.selection != selection {
                     app.engine.session_mut().edit.selection = selection;
                 }
+                ui.data_mut(|d| d.remove::<(bool, bool)>(move_id));
                 continue;
             }
         }
         if !change.params.is_empty() {
             // If the engine no longer owns the merge, keep the plotted restoration as an ordinary change.
-            if let Err(e) = app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge) {
-                app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
+            match app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge) {
+                Ok(_) if change.what == "move" => wrote_move = true,
+                Err(e) => app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string())),
+                _ => {}
+            }
+        }
+        if change.what == "move" {
+            if escaped || change.ends {
+                ui.data_mut(|d| d.remove::<(bool, bool)>(move_id));
+            } else if wrote_move {
+                ui.data_mut(|d| d.insert_temp(move_id, (wrote_move, split_move)));
             }
         }
         if change.ends {
