@@ -9,7 +9,9 @@ the AI models named in `Co-Authored-By` trailers.
   disk or the network at run time; the web build has them too):
   - [`contributors/contributors.json`](../contributors/contributors.json): commit stats per GitHub
     username. Never hand-edit. Release builds regenerate it for the release commit
-    (`.github/workflows/release.yml`, `credits` job); the copy in the repository is not updated.
+    (`.github/workflows/release.yml`, `credits` job). The copy in the repository is replaced now
+    and then, in its own PR, with the file a successful `credits` job produced, so source builds
+    show recent credits offline.
   - [`contributors/people.toml`](../contributors/people.toml): the names people chose for
     themselves. **Each contributor adds only their own entry**, in their own PR.
 - Each contributor gets one line: GitHub username (always), display name (opt-in, or their synced
