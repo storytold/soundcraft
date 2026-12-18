@@ -157,6 +157,19 @@ fn spike_session(spike_at: usize) -> (Arc<Shared>, AudioState, std::sync::mpsc::
 }
 
 #[test]
+fn waveform_project_start_waits_for_its_own_callback() {
+    let (shared, mut state, tx, _) = spike_session(0);
+    let mut out = vec![0.; 256];
+    shared.requested.store(2, Ordering::Relaxed);
+    tx.send(Cmd::StartAudition(Arc::new(soundcraft_model::Session::default()), Range::new(0, 20), None, 1, vec![])).unwrap();
+    state.fill(&mut out, 2);
+    assert_eq!(shared.acknowledged.load(Ordering::Acquire), 1);
+    tx.send(Cmd::ProjectPlay(0, Some(4096), None, 2)).unwrap();
+    state.fill(&mut out, 2);
+    assert_eq!(shared.acknowledged.load(Ordering::Acquire), 2);
+    assert!(shared.playing.load(Ordering::Relaxed));
+}
+#[test]
 fn waveform_audition_acknowledges_only_after_installing_the_new_pass() {
     let (shared, mut state, tx, _) = spike_session(0);
     tx.send(Cmd::Stop).unwrap();
