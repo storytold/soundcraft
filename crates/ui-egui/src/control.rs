@@ -605,15 +605,32 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
     {
         return Some(err(e));
     }
+    if req.agent.is_some() && app.wave_editor.is_some() && matches!(req.method.as_str(), "ui.key" | "ui.text") {
+        return Some(err("Use a revision-bound command while the waveform editor is open"));
+    }
     let p = &req.params;
     let f = |k: &str| p.get(k).and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let pos = egui::pos2(f("x"), f("y"));
     if req.agent.is_some() && app.wave_editor.is_some() && matches!(req.method.as_str(), "ui.move" | "ui.click" | "ui.drag" | "ui.scroll" | "ui.zoom")
     {
         let end = if req.method == "ui.drag" { egui::pos2(f("to_x"), f("to_y")) } else { pos };
-        let area = egui::Rect::from_two_pos(pos, end);
+        let touches = |r: egui::Rect| {
+            let (mut enter, mut exit) = (0f32, 1f32);
+            for (a, b, lo, hi) in [(pos.x, end.x, r.left(), r.right()), (pos.y, end.y, r.top(), r.bottom())] {
+                if a == b {
+                    if a < lo || a > hi {
+                        return false;
+                    }
+                    continue;
+                }
+                let (x, y) = ((lo - a) / (b - a), (hi - a) / (b - a));
+                enter = enter.max(x.min(y));
+                exit = exit.min(x.max(y));
+            }
+            enter <= exit
+        };
         let windows = [egui::Id::unique("waveform_editor"), egui::Id::unique("wave-studio")];
-        if ctx.memory(|m| windows.into_iter().any(|id| m.area_rect(id).is_some_and(|r| r.intersects(area)))) {
+        if ctx.memory(|m| windows.into_iter().any(|id| m.area_rect(id).is_some_and(&touches))) {
             return Some(err("Use a waveform command or operate the editor locally"));
         }
     }
@@ -622,7 +639,20 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.execute" | "command" => {
             let id = p.get("command").or_else(|| p.get("id")).and_then(Value::as_str).unwrap_or("");
             let params = p.get("params").cloned().unwrap_or(json!({}));
-            if req.agent.is_some()
+            if id == "file.wave_batch"
+                && params["clips"].as_array().is_some_and(|ids| {
+                    ids.len() > 1
+                        && ids
+                            .iter()
+                            .filter_map(|v| app.engine.session().find_clip(soundcraft_model::ClipId(v.as_u64()?)))
+                            .map(|(_, c)| c.length.clamp(0, 1 << 23))
+                            .sum::<i64>()
+                            > 1 << 23
+                })
+            {
+                return Some(err("Analyze smaller groups of clips"));
+            }
+            if (req.agent.is_some() || params.get("waveform_revision").is_some())
                 && (id.starts_with("clip.wave") || id.starts_with("file.wave"))
                 && params["waveform_revision"].as_u64() != Some(app.engine.revision)
             {

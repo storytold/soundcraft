@@ -11,11 +11,50 @@ fn measure(data: &craft_audio::AudioBuffer) -> (f32, f32) {
     (loudness, meter.true_peak_db())
 }
 
-fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -> Result<Value> {
+pub struct Ready {
+    row: Value,
+    export: Option<(crate::io::StagedWave, std::path::PathBuf)>,
+}
+impl Ready {
+    pub fn publish(mut self) -> Result<Value> {
+        if let Some((temp, path)) = self.export
+            && let Some(msg) = temp.publish(&path)?
+        {
+            self.row["export_warning"] = json!(msg);
+        }
+        Ok(self.row)
+    }
+}
+pub fn prepare(s: &Session, p: &Value) -> Result<Ready> {
+    let slots = match p.get("rack") {
+        None => Vec::new(),
+        Some(v) => rack::parse(v)?,
+    };
+    let target = p["target_lufs"].as_f64().filter(|v| (-36.0..=-8.0).contains(v)).ok_or_else(|| bad(EDIT, "Invalid target"))? as f32;
+    let id = p["clips"][0].as_u64().ok_or_else(|| bad(EDIT, "Missing clip"))?;
+    item(s, ClipId(id), p, &slots, target)
+}
+fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -> Result<Ready> {
     let (_, clip) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing batch clip"))?;
     if clip.length > files::PAGE as i64 {
         return Err(bad(EDIT, "Split long clips into pages before batch export"));
     }
+    let mut name = crate::io::sanitize_name(&clip.name);
+    name.truncate(name.floor_char_boundary(220));
+    let path = if let Some(dir) = p.get("dir") {
+        let folder = if cfg!(target_arch = "wasm32") {
+            ""
+        } else {
+            dir.as_str().filter(|d| !d.trim().is_empty()).ok_or_else(|| bad(EDIT, "Choose a folder"))?
+        };
+        let path = std::path::Path::new(folder).join(format!("{}-{}.wav", id.0, name));
+        if !cfg!(target_arch = "wasm32") {
+            crate::io::preflight_wave(&path)?;
+        }
+        Some(path)
+    } else {
+        None
+    };
     let mut data = files::interval(s, &json!({"clip":id.0}))?;
     let clipped = data.channels.iter().flatten().filter(|v| v.abs() >= 0.999).count();
     rack::run(&mut data.channels, data.sample_rate, slots)?;
@@ -27,23 +66,17 @@ fn item(s: &Session, id: ClipId, p: &Value, slots: &[rack::Slot], target: f32) -
     }
     let (output, tp) = measure(&data);
     let mut result = json!({"clip":id.0,"name":clip.name,"input_clipped":clipped,"gain_db":gain,"lufs":if output>=-70.{Some(output)}else{None},"true_peak_db":tp,"target_met":output>=-70.&&(output-target).abs()<0.5,"peak_ok":tp<=-0.99});
-    if let Some(dir) = p.get("dir") {
-        let path = std::path::Path::new(if cfg!(target_arch = "wasm32") {
-            ""
-        } else {
-            dir.as_str().filter(|d| !d.trim().is_empty()).ok_or_else(|| bad(EDIT, "Choose a folder"))?
-        })
-        .join(format!("{}-{}.wav", id.0, crate::io::sanitize_name(&clip.name)));
-        if let Some(msg) = files::write_new(&path, &data)? {
-            result["export_warning"] = json!(msg);
-        }
+    let mut export = None;
+    if let Some(path) = path {
         if cfg!(target_arch = "wasm32") {
+            files::write_new(&path, &data)?;
             result["download_requested"] = json!(true);
         } else {
             result["path"] = json!(path.to_string_lossy());
+            export = Some((crate::io::StagedWave::create(&path, &data)?, path));
         }
     }
-    Ok(result)
+    Ok(Ready { row: result, export })
 }
 
 pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
@@ -54,6 +87,12 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
     if ids.len() > 1 && p.get("dir").is_some() && crate::file_access::current().is_some() {
         return Err(bad(EDIT, "Submit one batch clip at a time through automation"));
     }
+    if crate::file_access::current().is_some()
+        && ids.iter().filter_map(|v| e.session().find_clip(ClipId(v.as_u64()?))).map(|(_, c)| c.length.clamp(0, files::PAGE as i64)).sum::<i64>()
+            > files::PAGE as i64
+    {
+        return Err(bad(EDIT, "Submit smaller groups of clips for analysis"));
+    }
     let slots = match p.get("rack") {
         None => Vec::new(),
         Some(v) => rack::parse(v)?,
@@ -62,7 +101,10 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
         p["target_lufs"].as_f64().filter(|v| (-36.0..=-8.0).contains(v)).ok_or_else(|| bad(EDIT, "Set a target between -36 and -8 LUFS"))? as f32;
     let mut report = Vec::new();
     for id in ids {
-        let r = id.as_u64().ok_or_else(|| bad(EDIT, "Invalid clip ID")).and_then(|n| item(e.session(), ClipId(n), p, &slots, target));
+        let r = id
+            .as_u64()
+            .ok_or_else(|| bad(EDIT, "Invalid clip ID"))
+            .and_then(|n| item(e.session(), ClipId(n), p, &slots, target).and_then(Ready::publish));
         report.push(r.unwrap_or_else(|e| json!({"clip":id,"error":e.to_string()})));
     }
     Ok(json!({"items":report}))
