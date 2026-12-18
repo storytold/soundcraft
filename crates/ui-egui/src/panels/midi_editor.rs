@@ -379,8 +379,8 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     // Vertical range: centre on the notes when the target changes, including a keyboard zoom
     // before this draw pass has seen the new clip.
+    let rows = (roll.height() / ROW_H).floor() as i32;
     if app.midi.needs_pitch_centering {
-        let rows = (roll.height() / ROW_H).floor() as i32;
         let hi = sequence.notes.iter().map(|n| i32::from(n.pitch)).max().unwrap_or(72);
         let lo = sequence.notes.iter().map(|n| i32::from(n.pitch)).min().unwrap_or(48);
         app.midi.scroll = (127 - (hi + lo) / 2 - rows / 2) as f32 * ROW_H;
