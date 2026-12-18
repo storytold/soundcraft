@@ -73,7 +73,9 @@ impl Manager {
 }
 impl Editor {
     pub(super) fn manager(&mut self, ui: &mut Ui, app: &mut SoundApp) {
-        if soundcraft_engine::file_access::current().is_some() {
+        if soundcraft_engine::file_access::current().is_some()
+            || (crate::control::gesture_pending(app) && std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1"))
+        {
             ui.label(text("Start model setup or separation locally"));
             return;
         }

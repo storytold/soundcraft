@@ -43,22 +43,27 @@ impl super::suite::Render {
         let frames = self.audio[0].len();
         let count = self.audio.len();
         let rendered = AudioBuffer { sample_rate: rate, channels: self.audio };
-        files::write_new(path, &rendered)?;
-        let bytes = crate::io::read_file(path)?;
-        let expected = craft_audio::encode(&rendered, &craft_audio::EncodeOptions::default()).map_err(|e| bad(EDIT, e.to_string()))?;
-        if expected != bytes {
-            return Err(bad(EDIT, "WAV verification failed: export content changed"));
+        if let Some(msg) = files::write_new(path, &rendered)? {
+            return Err(bad(EDIT, msg));
         }
-        drop(expected);
-        let (_, decoded) = craft_audio::decode(&bytes, Some("wav")).map_err(|e| bad(EDIT, e.to_string()))?;
-        if decoded.sample_rate != rate
-            || decoded.channels.len() != count
-            || decoded.channels.iter().any(|c| c.len() != frames || c.iter().any(|v| !v.is_finite()))
-        {
-            return Err(bad(EDIT, "WAV verification failed"));
-        }
-        let (l, tp, _) = measure(&decoded.channels, rate);
-        Ok(json!({"lufs":l,"true_peak":tp,"frames":frames}))
+        let verify = || -> Result<Value> {
+            let bytes = crate::io::read_file(path)?;
+            let expected = craft_audio::encode(&rendered, &craft_audio::EncodeOptions::default()).map_err(|e| bad(EDIT, e.to_string()))?;
+            if expected != bytes {
+                return Err(bad(EDIT, "WAV verification failed: export content changed"));
+            }
+            drop(expected);
+            let (_, decoded) = craft_audio::decode(&bytes, Some("wav")).map_err(|e| bad(EDIT, e.to_string()))?;
+            if decoded.sample_rate != rate
+                || decoded.channels.len() != count
+                || decoded.channels.iter().any(|c| c.len() != frames || c.iter().any(|v| !v.is_finite()))
+            {
+                return Err(bad(EDIT, "WAV verification failed"));
+            }
+            let (l, tp, _) = measure(&decoded.channels, rate);
+            Ok(json!({"lufs":l,"true_peak":tp,"frames":frames}))
+        };
+        verify().map_err(|err| bad(EDIT, format!("Master WAV published but verification failed. Inspect the output before retrying. {err}")))
     }
 }
 #[cfg(test)]
