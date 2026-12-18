@@ -188,14 +188,17 @@ fn a_soloed_vcas_member_feeds_its_send_return() {
 }
 
 #[test]
-fn soloing_a_nested_folder_keeps_descendants_and_their_return_audible() {
+fn soloing_a_nested_folder_keeps_descendants_and_a_solo_safe_return_audible() {
     let (mut s, child) = session_with_dc(0.5, 4800);
     let other = add_dc_track(&mut s, 0.5, 4800);
     let outer = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Outer"));
     let inner = s.add_track(TrackKind::Folder, ChannelFormat::Stereo, Some("Inner"));
     let bus = s.add_bus("Verb", ChannelFormat::Stereo);
     let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, Some("Verb"));
-    s.track_mut(aux).unwrap().mixer.input = Route::Bus(bus);
+    let return_track = s.track_mut(aux).unwrap();
+    return_track.mixer.input = Route::Bus(bus);
+    // An Aux fed by a soloed source is muted unless explicitly Solo Safe.
+    return_track.mixer.solo_safe = true;
     let outer_track = s.track_mut(outer).unwrap();
     outer_track.mixer.solo = true;
     let inner_track = s.track_mut(inner).unwrap();
