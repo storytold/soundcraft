@@ -123,10 +123,13 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
     let mut picked = None;
     for (label, value) in &fixed {
         if !input && value == "main" {
-            ui.menu_button(crate::localization::text("Output"), |ui| {
+            let output = ui.menu_button(crate::localization::text("Output"), |ui| {
                 if ui.button(label).clicked() {
                     picked = Some(value);
                 }
+            });
+            ui.ctx().accesskit_node_builder(output.response.id, |node| {
+                node.set_expanded(output.inner.is_some());
             });
         } else if ui.button(label).clicked() {
             picked = Some(value);
@@ -146,7 +149,10 @@ fn route_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, input: bool) {
         ui.strong(bus_label);
         bus_rows(ui);
     } else if !busses.is_empty() {
-        ui.menu_button(bus_label, bus_rows);
+        let bus = ui.menu_button(bus_label, bus_rows);
+        ui.ctx().accesskit_node_builder(bus.response.id, |node| {
+            node.set_expanded(bus.inner.is_some());
+        });
     }
     if let Some(value) = picked {
         let _ = app.run(cmd, json!({"track": id.0, key: value}));
