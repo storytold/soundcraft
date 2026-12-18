@@ -32,6 +32,10 @@ pub struct ClapPlugin {
     /// CLAP id of each `info.params` entry (same order).
     ids: Vec<u32>,
     values: Vec<f32>,
+    /// Whether each of `values` came from the plugin (read at creation or after a state load, or
+    /// set by us). One the plugin could not report holds the reported default for display, and
+    /// `param` does not pass it off as the plugin's own value.
+    known: Vec<bool>,
     /// Pending events, kept sorted by time (stable for equal times). Never grows past `EVENT_CAP`.
     queue: Vec<Event>,
     inputs: PortBuffers,
@@ -54,12 +58,15 @@ pub struct ClapPlugin {
 impl ClapPlugin {
     pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
         let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
-        let values = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map_or(p.default, |v| p.clamp(v as f32))).collect();
+        let read: Vec<Option<f32>> = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map(|v| p.clamp(v as f32))).collect();
+        let known = read.iter().map(Option::is_some).collect();
+        let values = read.iter().zip(info.params).map(|(r, p)| r.unwrap_or(p.default)).collect();
         ClapPlugin {
             inst,
             info,
             ids,
             values,
+            known,
             queue: Vec::with_capacity(EVENT_CAP),
             inputs: PortBuffers::new(&[], 0),
             outputs: PortBuffers::new(&[], 0),
@@ -79,9 +86,10 @@ impl ClapPlugin {
 
     /// Re-reads every parameter value from the plugin (after a state load).
     fn refresh_values(&mut self) {
-        for ((v, p), id) in self.values.iter_mut().zip(self.info.params).zip(&self.ids) {
+        for (((v, k), p), id) in self.values.iter_mut().zip(self.known.iter_mut()).zip(self.info.params).zip(&self.ids) {
             if let Some(x) = self.inst.param_value(*id) {
                 *v = p.clamp(x as f32);
+                *k = true;
             }
         }
         // Pending changes from before the load would undo it.
@@ -298,6 +306,9 @@ impl Plugin for ClapPlugin {
         if let Some(slot) = self.values.get_mut(i) {
             *slot = v;
         }
+        if let Some(k) = self.known.get_mut(i) {
+            *k = true;
+        }
         // Coalesce with a pending change of the same parameter.
         if let Some(Event::Param { value, .. }) = self.queue.iter_mut().find(|e| matches!(e, Event::Param { id, .. } if *id == cid)) {
             *value = f64::from(v);
@@ -309,7 +320,7 @@ impl Plugin for ClapPlugin {
 
     fn param(&self, id: &str) -> Option<f32> {
         let i = self.info.params.iter().position(|p| p.id == id)?;
-        self.values.get(i).copied()
+        self.known.get(i).copied().unwrap_or(false).then(|| self.values.get(i).copied()).flatten()
     }
 
     fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {

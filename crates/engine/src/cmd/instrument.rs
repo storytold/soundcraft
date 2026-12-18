@@ -61,8 +61,13 @@ fn set_instrument(e: &mut Engine, p: &Value) -> Result<Value> {
         }
     }
     let mut ins = Insert::new(info.id);
-    for pi in info.params {
-        ins.params.insert(pi.id.to_string(), pi.default);
+    // A hosted instrument starts from its own state, as on a track made with one: the defaults it
+    // reports need not be what it loads with (a plugin that reports 0 for every parameter would
+    // be silenced), so only the values given are stored (#2681).
+    if !soundcraft_mix::is_third_party(info.id) {
+        for pi in info.params {
+            ins.params.insert(pi.id.to_string(), pi.default);
+        }
     }
     for (k, v) in values {
         ins.params.insert(k, v);
