@@ -88,7 +88,7 @@ fn params(d: &Dialog, can_pick: bool) -> Vec<Param> {
                 .iter()
                 .map(|(id, label)| ((*id).to_owned(), text(label).into()))
                 .collect();
-            let mut rows = vec![Param::new("mode", text("Mode"), ParamKind::choice(modes, Some(mode.clone())))];
+            let mut rows = vec![Param::new("mode", text("Mode"), ParamKind::radio(modes, Some(mode.clone())))];
             for (i, (key, label)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
                 rows.push(Param::new(*key, text(label), ParamKind::bool(kinds[i])));
             }

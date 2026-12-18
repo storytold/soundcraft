@@ -784,6 +784,10 @@ mod tests {
         assert_eq!(r["filtered"], json!([]));
         assert!(e.session().edit.flag("midi.filter.all"));
         assert!(!e.session().edit.flag("midi.filter.mode.all_except"));
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": ["program"]})).unwrap();
+        assert_eq!(r["filtered"], json!(["program"]), "All Except retains the selected Program Change filter");
+        assert!(e.session().edit.flag("midi.filter.mode.all_except"), "All Except with a selection remains explicit");
+        e.execute("setup.midi_input_filter", &json!({"mode": "all"})).unwrap();
         let before = e.session().edit.flags.clone();
         assert!(e.execute("setup.midi_input_filter", &json!({"mode": "invalid"})).is_err());
         assert_eq!(e.session().edit.flags, before, "invalid mode is rejected before mutation");

@@ -113,7 +113,9 @@ fn midi_input_filter_menu_stages_edits_and_escape_discards_them() {
     });
     assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
     let names = names_under(&h, "MIDI Input Filter");
-    assert!(names.iter().any(|(role, name)| *role == Role::ComboBox && name.starts_with("Mode")), "mode selector is accessible: {names:?}");
+    for label in ["All", "Only", "All Except"] {
+        assert!(names.iter().any(|(role, name)| *role == Role::RadioButton && name == label), "{label} mode is an accessible radio: {names:?}");
+    }
     assert!(names.iter().any(|(role, name)| *role == Role::CheckBox && name.starts_with("Notes")), "message kind is accessible: {names:?}");
     let before = h.state().engine.session().edit.flags.clone();
     h.get_by_role_and_label(Role::CheckBox, "Notes").click();
@@ -131,8 +133,7 @@ fn midi_input_filter_ok_applies_the_selected_kind_once() {
     });
     assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
     h.get_by_role_and_label(Role::CheckBox, "Notes").click();
-    tab_to(&mut h, "OK");
-    press(&mut h, Key::Enter);
+    h.get_by_role_and_label(Role::Button, "OK").click();
     assert_eq!(h.state().dialogs.open_name(), None, "OK closes the hosted form");
     assert!(h.state().engine.session().edit.flag("midi.filter.notes"), "OK applies the selected filter");
     assert!(h.state().engine.session().edit.flag("midi.filter.mode.all_except"), "the selected mode remains explicit");
