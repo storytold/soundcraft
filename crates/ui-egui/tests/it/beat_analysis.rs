@@ -221,3 +221,24 @@ fn reopening_fills_the_range_when_the_first_open_had_no_valid_selection() {
     assert_eq!(h.get_by_role_and_label(Role::TextInput, "End").value().as_deref(), Some("4100"));
     assert!(!h.get_by_role_and_label(Role::Button, "Analyze").accesskit_node().data().is_disabled());
 }
+
+#[test]
+fn manual_clear_is_preserved_when_the_window_reopens() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+    let track = app.engine.session().tracks[0].id;
+    let mut h = harness(app);
+    select(&mut h, track, (100, 200));
+    retype(&mut h, "Start", "150");
+    retype(&mut h, "Start", "");
+    retype(&mut h, "End", "");
+    h.state_mut().ui.show_beat_detective = false;
+    h.run_steps(2);
+    select(&mut h, track, (300, 400));
+    menus::invoke_menu(h.state_mut(), "window.beat_detective", "Event > Beat Detective");
+    h.run_steps(2);
+    for label in ["Start", "End"] {
+        assert!(h.get_by_role_and_label(Role::TextInput, label).value().is_none_or(|value| value.is_empty()));
+    }
+    assert!(h.get_by_role_and_label(Role::Button, "Analyze").accesskit_node().data().is_disabled());
+}

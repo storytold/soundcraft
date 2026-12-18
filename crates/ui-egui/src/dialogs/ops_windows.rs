@@ -137,6 +137,7 @@ fn beat_analysis_range(ui: &mut egui::Ui, app: &mut SoundApp) -> Option<(Samples
             if captured {
                 let selection = app.engine.session().edit.selection;
                 app.ops.set_beat_analysis_bounds(selection.start, selection.end);
+                app.ops.beat_range_initialized = true;
             }
             ui.label(crate::localization::text("Samples"));
             captured
@@ -150,6 +151,7 @@ fn beat_analysis_range(ui: &mut egui::Ui, app: &mut SoundApp) -> Option<(Samples
             })
             .inner;
         if changed {
+            app.ops.beat_range_initialized = true;
             app.ops.beat_result.clear();
             app.ops.beat_capture = None;
         }
