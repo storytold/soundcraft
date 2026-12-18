@@ -777,7 +777,7 @@ mod tests {
     }
 
     #[test]
-    fn a_transient_settings_failure_retries_marks_on_the_next_authorized_save() {
+    fn an_unreadable_settings_baseline_stays_run_only_after_later_saves() {
         use crate::file_access::{AutomationRoots, confine};
         let dir = settings_dir("transient-write");
         let prefs = dir.join(crate::plugin_catalog::PREFS_FILE);
@@ -807,7 +807,7 @@ mod tests {
         assert!(!list(&mut e, json!({"favorites": true})).contains(&"compressor".to_string()), "the run-only override remains visible");
         let mut later = Engine::default();
         later.set_settings_dir(&dir);
-        assert!(list(&mut later, json!({"favorites": true})).contains(&"compressor".to_string()));
+        assert!(list(&mut later, json!({"favorites": true})).is_empty(), "unreadable settings never establish retry authority");
         assert!(list(&mut later, json!({"hidden": true})).contains(&"room_reverb".to_string()));
         let _ = std::fs::remove_dir_all(&dir);
     }
