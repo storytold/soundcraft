@@ -313,15 +313,17 @@ impl Dialogs {
     }
 
     /// Undo or Redo ran. They roll the session's id counter back, so a track, clip or group made afterwards can take the
-    /// id of one an open Delete Track question, rename form or group dialog (Create, Modify or Duplicate) names: close it
-    /// rather than let it delete, rename or change the wrong one, and drop an OK a host client gave the rename form
-    /// before this pass, which would otherwise still be applied.
+    /// id of one an open Delete Track, Clear or Unloop question, rename form or group dialog (Create, Modify or
+    /// Duplicate) names: close it rather than let it delete, unloop, rename or change the wrong one, and drop an OK a
+    /// host client gave the rename form before this pass, which would otherwise still be applied.
     pub(crate) fn history_moved(&mut self) {
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
         if matches!(
             self.open,
             Some(
                 Dialog::DeleteTracks { .. }
+                    | Dialog::ClearClips { .. }
+                    | Dialog::Unloop { .. }
                     | Dialog::Group { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
@@ -2123,6 +2125,37 @@ mod tests {
         assert!(app.dialogs.open.is_none());
         assert!(app.engine.session().track(kick).is_some(), "Delete must not remove a track the question did not name");
         assert!(!app.ui.status.is_empty(), "the refusal is reported");
+    }
+
+    /// Undo and Redo roll the id counter back, so a clip made afterwards can take the id an open Clear or Unloop question
+    /// names. The question closes when they run, so its answer never reaches the new clip.
+    #[test]
+    fn undo_closes_a_clear_or_unloop_question_whose_clips_a_new_clip_can_take() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        let clip = app.engine.session().track(snare).unwrap().clips()[0].id;
+        app.run("clip.loop", json!({"clip": clip.0, "count": 3})).unwrap();
+        app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+        let clips = |app: &SoundApp| app.engine.session().track(snare).map_or(0, |t| t.clips().len());
+        for (name, open) in [("clear_clips", "clip.clear"), ("unloop", "clip.unloop")] {
+            let looped = app.engine.session().track(snare).unwrap().clips().iter().map(|c| c.id).collect::<Vec<_>>();
+            let newest = *looped.iter().max_by_key(|c| c.0).unwrap();
+            if open == "clip.clear" {
+                assert!(app.dialogs.open_clear(&app.engine, vec![newest], vec![]));
+            } else {
+                assert!(app.dialogs.open_for_command(&app.engine, open));
+            }
+            dialog_frame(&ctx, &mut app, vec![]);
+            assert_eq!(app.dialogs.open_name(), Some(name));
+            let before = clips(&app);
+            app.run("edit.undo", json!({})).unwrap();
+            assert!(app.dialogs.open.is_none(), "{name}: Undo must close a question about clips it may have taken away");
+            app.run("edit.redo", json!({})).unwrap();
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+            assert_eq!(clips(&app), before, "{name}: no answer reaches the clips after Undo");
+        }
     }
 
     /// An Enter still held from the action that opened Delete Track repeats into the dialog; only a fresh press deletes.

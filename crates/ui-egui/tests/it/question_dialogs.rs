@@ -141,9 +141,14 @@ fn enter_on_a_focused_cancel_and_escape_answer_nothing() {
             let mut h = asked(q);
             let before = session(&h);
             if cancel_by_enter {
-                while focused_name(&h).as_deref() != Some("Cancel") {
+                // One cycle through the question: its answers and the title bar's Close.
+                for _ in 0..=q.answers.len() {
+                    if focused_name(&h).as_deref() == Some("Cancel") {
+                        break;
+                    }
                     press(&mut h, Modifiers::NONE, Key::Tab);
                 }
+                assert_eq!(focused_name(&h).as_deref(), Some("Cancel"), "{}: Tab reaches Cancel", q.name);
                 press(&mut h, Modifiers::NONE, Key::Enter);
             } else {
                 press(&mut h, Modifiers::NONE, Key::Escape);
