@@ -246,7 +246,6 @@ impl SoundApp {
             }
         }
         self.watch_output();
-        self.await_output();
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
@@ -256,6 +255,10 @@ impl SoundApp {
                 p.update_session(self.engine.session_arc());
             }
         }
+        // After the player has the session as it is now: the plugin states a late output takes
+        // over are read from the player's instances and stored by track and slot, so they must
+        // be the instances of the plugins the session has there, not of ones just replaced.
+        self.await_output();
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();
