@@ -503,7 +503,7 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
             if let Some(sl) = tr.mixer.inserts.get_mut(slot) {
                 *sl = Some(ins);
             }
-            return Ok(json!({"track": t, "slot": slot, "plugin": info.id}));
+            return Ok(with_recent(e, info.id, json!({"track": t, "slot": slot, "plugin": info.id})));
         }
         InsertTargets::Many(ids) => ids,
     };
@@ -538,7 +538,19 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
-    Ok(json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped}))
+    let took = !inserted.is_empty();
+    let reply = json!({"plugin": info.id, "slot": slot, "inserted": inserted, "skipped": skipped});
+    // Recent only when a track took it.
+    Ok(if took { with_recent(e, info.id, reply) } else { reply })
+}
+
+/// Notes an inserted plugin in the plugin windows' Recent list; a save that fails keeps it for this run and says so
+/// in the reply's `warnings`.
+fn with_recent(e: &mut Engine, plugin: &str, mut reply: Value) -> Value {
+    if let Some(warning) = super::plugins::note_recent(e, plugin) {
+        reply["warnings"] = json!([warning]);
+    }
+    reply
 }
 
 fn insert_remove(e: &mut Engine, p: &Value) -> Result<Value> {
