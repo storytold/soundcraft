@@ -310,11 +310,13 @@ pub(crate) struct ConnProxy {
     target: Mutex<Option<ComPtr<sv::IConnectionPoint>>>,
     /// Undelivered messages, in order (preallocated: pushing never allocates).
     queue: Mutex<VecDeque<ComPtr<sv::IMessage>>>,
+    /// Set once a full queue has been reported, so a chatty sender doesn't spam the log.
+    warned_full: AtomicBool,
 }
 
 impl Default for ConnProxy {
     fn default() -> Self {
-        ConnProxy { target: Mutex::new(None), queue: Mutex::new(VecDeque::with_capacity(CONN_CAP)) }
+        ConnProxy { target: Mutex::new(None), queue: Mutex::new(VecDeque::with_capacity(CONN_CAP)), warned_full: AtomicBool::new(false) }
     }
 }
 
@@ -369,6 +371,9 @@ impl IConnectionPointTrait for ConnProxy {
         } else {
             // The bound protects the audio path; a dropped message the sender believes
             // delivered is worse than a failure it can see and retry.
+            if !self.warned_full.swap(true, Ordering::Relaxed) {
+                log::warn!("vst3: a plugin's connection message queue is full ({CONN_CAP}); messages are being refused");
+            }
             sb::kOutOfMemory
         }
     }

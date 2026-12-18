@@ -5,8 +5,11 @@
 //!   (plain 0..2, linear, units dB), 3 "Mode" (3 steps: A/B/C), 12 "Freq" (20..20000 Hz, log),
 //!   9 hidden, 11 bypass. Starts at gain 0.5 (its state) although the declared default is 1.0.
 //!   Reports 3 samples of latency. State: the component stores the gain (one LE f64), the
-//!   controller the Freq value (one LE f64). Its controller has an editor view (`IPlugView`,
-//!   320×240, no real drawing) supporting NSView/HWND/X11.
+//!   controller the Freq value (one LE f64). In an offline `process` the component posts a
+//!   message to the controller through its connection point (like NI's content-driven
+//!   processors); the controller's `notify` reports the thread it ran on as a Level edit —
+//!   1.0 on the module's UI thread, 0.0 anywhere else. Its controller has an editor view
+//!   (`IPlugView`, 320×240, no real drawing) supporting NSView/HWND/X11.
 //! - "Fixture Synth" (`Instrument|Synth`): a single-component instrument (the component is also
 //!   its edit controller). No audio input, one stereo output, one event input; every output
 //!   sample is the velocity of the held note (sample-accurate), 0 when none. Poly pressure, and
@@ -26,10 +29,11 @@
 #![allow(non_snake_case, clippy::missing_safety_doc)]
 
 use std::ffi::{c_char, c_int, c_void};
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use vst3::Steinberg::Vst::*;
 use vst3::Steinberg::*;
-use vst3::{Class, ComRef, ComWrapper, uid};
+use vst3::{Class, ComPtr, ComRef, ComWrapper, uid};
 
 const GAIN_CID: TUID = uid(0x5C0A1D00, 0x11112222, 0x33334444, 0x55556666);
 const GAIN_CTRL_CID: TUID = uid(0x5C0A1D01, 0x11112222, 0x33334444, 0x55556666);
@@ -74,10 +78,32 @@ unsafe fn channels<'a>(bus: &AudioBusBuffers, frames: usize) -> Vec<&'a mut [f32
 
 // ---- gain ----------------------------------------------------------------------------------
 
+/// The gain processor's own `IMessage`: real plugins often use the host's, but the interface
+/// is the plugin's to implement when it posts through its connection point.
+struct FixtureMessage;
+
+impl Class for FixtureMessage {
+    type Interfaces = (IMessage,);
+}
+
+impl IMessageTrait for FixtureMessage {
+    unsafe fn getMessageID(&self) -> FIDString {
+        c"FixtureSync".as_ptr()
+    }
+    unsafe fn setMessageID(&self, _id: FIDString) {}
+    unsafe fn getAttributes(&self) -> *mut IAttributeList {
+        std::ptr::null_mut()
+    }
+}
+
 struct GainProcessor {
     /// Normalized gain (plain = 2 × normalized).
     gain: AtomicU64,
     arrangement: AtomicU64,
+    /// The peer connection point and the reusable message posted to it, as a content-driven
+    /// processor does (NI instruments post once per `process` call — #1358). `connect` and
+    /// `disconnect` run on the UI thread, `process` reads it on the render thread.
+    conn: Mutex<Option<(ComPtr<IConnectionPoint>, ComPtr<IMessage>)>>,
     _live: Live,
 }
 
@@ -91,15 +117,23 @@ impl IPluginBaseTrait for GainProcessor {
         kResultOk
     }
     unsafe fn terminate(&self) -> tresult {
+        *self.conn.lock().unwrap() = None;
         kResultOk
     }
 }
 
 impl IConnectionPointTrait for GainProcessor {
     unsafe fn connect(&self, other: *mut IConnectionPoint) -> tresult {
-        if other.is_null() { kInvalidArgument } else { kResultOk }
+        let Some(peer) = (unsafe { ComRef::from_raw(other) }) else { return kInvalidArgument };
+        let Some(message) = ComWrapper::new(FixtureMessage).to_com_ptr::<IMessage>() else { return kOutOfMemory };
+        *self.conn.lock().unwrap() = Some((peer.to_com_ptr(), message));
+        kResultOk
     }
-    unsafe fn disconnect(&self, _other: *mut IConnectionPoint) -> tresult {
+    unsafe fn disconnect(&self, other: *mut IConnectionPoint) -> tresult {
+        let mut conn = self.conn.lock().unwrap();
+        if conn.as_ref().is_some_and(|(p, _)| p.as_ptr() == other) {
+            *conn = None;
+        }
         kResultOk
     }
     unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
@@ -214,6 +248,13 @@ impl IAudioProcessorTrait for GainProcessor {
                 *y = g * x;
             }
         }
+        // Offline renders have no UI idle loop of their own: post the sync message here, like
+        // NI's processors do every block, so the tests can check which thread delivers it.
+        if d.processMode == ProcessModes_::kOffline as i32
+            && let Some((peer, message)) = &*self.conn.lock().unwrap()
+        {
+            unsafe { peer.notify(message.as_ptr()) };
+        }
         kResultOk
     }
     unsafe fn getTailSamples(&self) -> u32 {
@@ -224,6 +265,8 @@ impl IAudioProcessorTrait for GainProcessor {
 struct GainController {
     gain: AtomicU64,
     freq: AtomicU64,
+    /// The host's component handler, kept so `notify` can report back as an edit.
+    handler: Mutex<Option<ComPtr<IComponentHandler>>>,
     _live: Live,
 }
 
@@ -304,6 +347,13 @@ impl IConnectionPointTrait for GainController {
         kResultOk
     }
     unsafe fn notify(&self, _message: *mut IMessage) -> tresult {
+        // `notify` is a UI-thread call in the VST3 contract. Report the thread it ran on as a
+        // Level edit the host's tests read back: 1.0 on the module's UI thread (the one its
+        // entry ran on), 0.0 anywhere else.
+        let on_ui_thread = os_thread() == ENTRY_THREAD.load(Ordering::SeqCst);
+        if let Some(h) = &*self.handler.lock().unwrap() {
+            unsafe { h.performEdit(13, if on_ui_thread { 1.0 } else { 0.0 }) };
+        }
         kResultOk
     }
 }
@@ -410,6 +460,7 @@ impl IEditControllerTrait for GainController {
     unsafe fn setComponentHandler(&self, handler: *mut IComponentHandler) -> tresult {
         // Exercise the host's handler: an edit from the "plugin GUI" must be accepted.
         if let Some(h) = unsafe { ComRef::from_raw(handler) } {
+            *self.handler.lock().unwrap() = Some(h.to_com_ptr());
             assert_eq!(unsafe { h.beginEdit(7) }, kResultOk);
             assert_eq!(unsafe { h.performEdit(7, 0.9) }, kResultOk);
             assert_eq!(unsafe { h.endEdit(7) }, kResultOk);
@@ -780,6 +831,7 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(GainProcessor {
                 gain: AtomicU64::new(0.25f64.to_bits()),
                 arrangement: AtomicU64::new(SpeakerArr::kStereo),
+                conn: Mutex::new(None),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()
@@ -787,6 +839,7 @@ impl IPluginFactoryTrait for Factory {
             ComWrapper::new(GainController {
                 gain: AtomicU64::new(0.5f64.to_bits()),
                 freq: AtomicU64::new(0.5f64.to_bits()),
+                handler: Mutex::new(None),
                 _live: Live::new(&OBJECTS),
             })
             .to_com_ptr::<FUnknown>()

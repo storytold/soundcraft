@@ -224,10 +224,15 @@ impl EditorLink {
         }
     }
 
-    /// Delivers queued `component ↔ controller` messages (#1358). `idle` runs this on the
-    /// main thread; an offline render runs it on its render thread between blocks — no UI
-    /// idle loop reaches a bounce, and blocking delivery is safe there.
+    /// Delivers queued `component ↔ controller` messages (#1358), on the main thread only:
+    /// `IConnectionPoint::notify` is a UI-thread call in the VST3 interface contract, offline
+    /// rendering included. SoundCraft's offline renders are driven on the main thread, where
+    /// this runs between blocks; called from any other thread the messages stay queued for the
+    /// next main-thread `idle` rather than breaking the plugin's thread contract.
     pub fn deliver_conn(&self) {
+        if !window::on_main_thread() {
+            return;
+        }
         let g = self.lock();
         if let Some((to_ctrl, to_comp)) = &g.conn {
             to_ctrl.deliver();

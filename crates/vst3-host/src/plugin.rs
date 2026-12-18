@@ -266,6 +266,8 @@ impl Plugin for Vst3Plugin {
 
     fn render_idle(&mut self) {
         // Offline render blocks have no UI idle: deliver the conn proxy queues here (#1358).
+        // `deliver_conn` runs the delivery on the main thread only — `IConnectionPoint::notify`
+        // is a UI-thread call — so an offline render must be driven there.
         if let Some(link) = self.inst.editor() {
             link.deliver_conn();
         }

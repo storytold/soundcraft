@@ -2,8 +2,9 @@ use std::ffi::{c_char, c_void};
 
 pub const PLATFORM_TYPE: Option<*const c_char> = None;
 
+/// Rust names the process's first thread "main"; the app runs its UI there, as on Windows.
 pub fn on_main_thread() -> bool {
-    true
+    std::thread::current().name() == Some("main")
 }
 
 pub struct HostWindow;

@@ -28,6 +28,10 @@ objc2-app-kit = { version = "0.3", default-features = false, features = ["std", 
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [[test]]
+name = "conn_offline_main_thread"
+harness = false
+
+[[test]]
 name = "editor_main_thread"
 harness = false
 
