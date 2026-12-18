@@ -430,7 +430,9 @@ pub struct SoundApp {
     /// Where the takes being recorded go, autosaved with the session so a crash can't lose them.
     take_plan: Option<soundcraft_engine::io::Recording>,
     pub ui: UiState,
-    /// Text last emitted for invalid parameters on a document edit command.
+    /// The status text of the last invalid-parameter error from a document edit command, which
+    /// a session replacement should clear. A later command error, an explicit status or a
+    /// replacement resets it.
     document_command_status: Option<String>,
     pub audio_health_report: Option<Result<Value, String>>,
     pub services: Services,

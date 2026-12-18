@@ -908,9 +908,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                     app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
                 }
                 Ok(_) => {}
-                // The registered rename command has already recorded its localized status.
-                Err(_) if cmd == "track.rename" => {}
-                Err(e) => app.ui.status = e,
+                Err(e) => app.ui.status = crate::localization::error_text(&e),
             }
         }
     }
@@ -919,7 +917,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
         && !app.engine.is_dirty()
         && let Err(e) = run_then(app, &then, params)
     {
-        app.ui.status = e;
+        app.ui.status = crate::localization::error_text(&e);
     }
     if keep {
         app.dialogs.open = Some(d);
