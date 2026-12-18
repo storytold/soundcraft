@@ -3,7 +3,7 @@
 //! `plugins.json` in the settings folder, never in the session.
 use serde::{Deserialize, Serialize};
 use soundcraft_dsp::Category;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 /// The file the marks are kept in, inside the settings folder.
@@ -266,6 +266,29 @@ impl SavedMarks {
             set.insert(id.clone());
         } else {
             set.remove(id);
+        }
+    }
+}
+
+fn advance_revisions(marks: &mut SavedMarks, changed_keys: &[String]) {
+    if marks.lineage.is_none() {
+        marks.lineage = Some(PluginMarks::next_lineage());
+    }
+    if marks.revision_seq == u64::MAX {
+        marks.lineage = Some(PluginMarks::next_lineage());
+        marks.revision_floor = 0;
+        marks.revision_seq = 0;
+        marks.mark_revisions.clear();
+    }
+    marks.revision_seq += 1;
+    let sequence = marks.revision_seq;
+    if marks.mark_revisions.len().saturating_add(changed_keys.len()) > MAX_MARK_REVISIONS {
+        marks.revision_floor = sequence;
+        marks.mark_revisions.clear();
+    }
+    if changed_keys.len() <= MAX_MARK_REVISIONS {
+        for key in changed_keys {
+            marks.mark_revisions.insert(key.clone(), sequence);
         }
     }
 }
@@ -608,10 +631,12 @@ impl PluginMarks {
     /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
     /// written the change still holds for this run, and the reason comes back.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
-        // A toggle uses the latest in-run value, including a run-only override.
-        let value = value.or_else(|| Some(!self.current().has(mark, id)));
         let pending: Vec<_> = self.unsaved.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
         let run_only: Vec<_> = self.run_only.iter().filter(|p| p.mark == mark && p.id == id).cloned().collect();
+        // Resolve only an in-run override here. Without one, leave the toggle undecided until
+        // `write_through` has reread the file while holding SaveLock.
+        let in_run = run_only.last().or_else(|| pending.last()).map(|p| !p.value);
+        let value = value.or(in_run);
         self.unsaved.retain(|p| !(p.mark == mark && p.id == id));
         self.run_only.retain(|p| !(p.mark == mark && p.id == id));
         let temp = self.dir.as_ref().map(|dir| Self::temp_path(dir));
@@ -632,13 +657,12 @@ impl PluginMarks {
                     self.run_only.extend(run_only);
                     return SetOutcome::Refused;
                 }
-                if retryable {
-                    let pending = self.pending(mark, id, value, true);
-                    self.unsaved.push(pending);
+                let pending_mark = self.pending(mark, id, value, retryable);
+                if pending_mark.retryable {
+                    self.unsaved.push(pending_mark);
                 } else {
                     self.unsaved.extend(pending);
-                    let pending = self.pending(mark, id, value, false);
-                    self.run_only.push(pending);
+                    self.run_only.push(pending_mark);
                 }
                 (value, Err(why))
             }
@@ -722,12 +746,11 @@ impl PluginMarks {
             // Failed calls still affect this run. Keep retry authority separate from this newer
             // display value when this call could not write.
             for (id, value) in changes {
-                if can_retry {
-                    let pending = self.pending(mark, id, *value, true);
+                let pending = self.pending(mark, id, *value, can_retry);
+                if pending.retryable {
                     self.unsaved.push(pending);
                 } else {
                     self.unsaved.extend(previous.iter().filter(|p| p.id == *id).cloned());
-                    let pending = self.pending(mark, id, *value, false);
                     self.run_only.push(pending);
                 }
             }
@@ -757,26 +780,7 @@ impl PluginMarks {
         changed_keys.extend(included.iter().map(|p| Self::revision_key(p.mark, &p.id)));
         changed_keys.sort();
         changed_keys.dedup();
-        if with_pending.lineage.is_none() {
-            with_pending.lineage = Some(Self::next_lineage());
-        }
-        if with_pending.revision_seq == u64::MAX {
-            with_pending.lineage = Some(Self::next_lineage());
-            with_pending.revision_floor = 0;
-            with_pending.revision_seq = 0;
-            with_pending.mark_revisions.clear();
-        }
-        with_pending.revision_seq += 1;
-        let next_seq = with_pending.revision_seq;
-        if with_pending.mark_revisions.len().saturating_add(changed_keys.len()) > MAX_MARK_REVISIONS {
-            with_pending.revision_floor = next_seq;
-            with_pending.mark_revisions.clear();
-        }
-        if changed_keys.len() <= MAX_MARK_REVISIONS {
-            for key in changed_keys {
-                with_pending.mark_revisions.insert(key, next_seq);
-            }
-        }
+        advance_revisions(&mut with_pending, &changed_keys);
         let serialize = |candidate: &SavedMarks| -> Result<String, Refusal> {
             let text = serde_json::to_string(candidate).map_err(|e| Refusal::NotSaved(e.to_string()))?;
             if text.len() as u64 > MAX_PREFS_BYTES {
@@ -789,26 +793,40 @@ impl PluginMarks {
             Ok(text) => (with_pending, text, true),
             Err(Refusal::TooLarge(_)) => {
                 let mut current_only = next;
-                if current_only.lineage.is_none() {
-                    current_only.lineage = Some(Self::next_lineage());
-                }
-                if current_only.revision_seq == u64::MAX {
-                    current_only.lineage = Some(Self::next_lineage());
-                    current_only.revision_floor = 0;
-                    current_only.revision_seq = 0;
-                    current_only.mark_revisions.clear();
-                }
-                current_only.revision_seq += 1;
-                if current_only.mark_revisions.len().saturating_add(changed.len()) > MAX_MARK_REVISIONS {
-                    current_only.revision_floor = current_only.revision_seq;
-                    current_only.mark_revisions.clear();
-                }
-                if changed.len() <= MAX_MARK_REVISIONS {
-                    for (mark, id) in changed {
-                        current_only.mark_revisions.insert(Self::revision_key(*mark, id), current_only.revision_seq);
+                let mut current_keys: Vec<_> = changed.iter().map(|(mark, id)| Self::revision_key(*mark, id)).collect();
+                current_keys.sort();
+                current_keys.dedup();
+                advance_revisions(&mut current_only, &current_keys);
+                let text = match serialize(&current_only) {
+                    Ok(text) => text,
+                    Err(Refusal::TooLarge(_)) => {
+                        // Keep the pre-existing user-data cap authoritative. A bounded ledger
+                        // may be compacted with a fresh lineage, which invalidates old proofs.
+                        current_only.lineage = Some(Self::next_lineage());
+                        current_only.revision_floor = current_only.revision_seq;
+                        current_only.mark_revisions.clear();
+                        if current_keys.len() <= MAX_MARK_REVISIONS {
+                            for key in &current_keys {
+                                current_only.mark_revisions.insert(key.clone(), current_only.revision_seq);
+                            }
+                        }
+                        match serialize(&current_only) {
+                            Ok(text) => text,
+                            Err(Refusal::TooLarge(_)) => {
+                                // The user's payload still fits the original cap, but even an
+                                // empty proof ledger does not. Preserve that payload and drop
+                                // retry proof so every older pending intent fails closed.
+                                current_only.lineage = None;
+                                current_only.revision_seq = 0;
+                                current_only.revision_floor = 0;
+                                current_only.mark_revisions.clear();
+                                serialize(&current_only)?
+                            }
+                            Err(other) => return Err(other),
+                        }
                     }
-                }
-                let text = serialize(&current_only)?;
+                    Err(other) => return Err(other),
+                };
                 (current_only, text, false)
             }
             Err(other) => return Err(other),
@@ -933,7 +951,7 @@ mod retry_order_tests {
     }
 
     #[test]
-    fn stale_same_key_write_does_not_replay_even_when_it_clears_the_mark() {
+    fn stale_retry_does_not_override_a_newer_same_value_write() {
         let dir = settings_dir("stale-same-key");
         std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
         let (mut retrying, mut other) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
@@ -950,6 +968,21 @@ mod retry_order_tests {
         assert!(!fresh.current().is_favorite("compressor"));
         assert!(fresh.current().is_hidden("room_reverb"));
         assert!(retrying.current().is_favorite("compressor"), "the stale value remains a run-only view for its origin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn simultaneous_toggles_decide_from_the_locked_disk_value() {
+        let dir = settings_dir("serialized-toggles");
+        std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
+        let (mut first, mut second) = (PluginMarks::new(&dir), PluginMarks::new(&dir));
+        assert!(first.read(true, false).is_none());
+        assert!(second.read(true, false).is_none());
+        assert!(matches!(first.set(Mark::Favorite, "compressor", None, true), SetOutcome::Done { value: true, saved: Ok(()) }));
+        assert!(matches!(second.set(Mark::Favorite, "compressor", None, true), SetOutcome::Done { value: false, saved: Ok(()) }));
+        let mut fresh = PluginMarks::new(&dir);
+        assert!(fresh.read(true, false).is_none());
+        assert!(!fresh.current().is_favorite("compressor"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -986,18 +1019,19 @@ mod retry_order_tests {
             std::fs::write(dir.join(PREFS_FILE), r#"{"favorites":[],"hidden":[],"seen":[],"formats_off":[],"folders":[],"views":[],"recent":[]}"#)
                 .unwrap();
         }
-        save(&mut retrying, &dir, &[(Mark::Hidden, "room_reverb", true)]);
-        let mut fresh = PluginMarks::new(&dir);
-        assert!(fresh.read(true, false).is_none());
-        assert!(!fresh.current().is_favorite("compressor"));
-        assert!(fresh.current().is_hidden("room_reverb"));
-        assert!(retrying.unsaved.is_empty(), "metadata loss invalidates stale retry authority");
         let mut legacy_reader = PluginMarks::new(&dir);
         {
             let _lock = SaveLock::take(&dir).unwrap();
             assert!(legacy_reader.read(true, true).is_none());
             assert!(!legacy_reader.pending(Mark::Favorite, "compressor", true, true).retryable, "legacy baseline is unknown");
         }
+        save(&mut retrying, &dir, &[(Mark::Hidden, "room_reverb", true)]);
+        let mut fresh = PluginMarks::new(&dir);
+        assert!(fresh.read(true, false).is_none());
+        assert!(!fresh.current().is_favorite("compressor"));
+        assert!(fresh.current().is_hidden("room_reverb"));
+        assert!(retrying.unsaved.is_empty(), "metadata loss invalidates stale retry authority");
+        assert_ne!(retrying.disk.lineage.as_deref(), Some("test-lineage"), "the new writer creates a new lineage after legacy reset");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1011,6 +1045,31 @@ mod retry_order_tests {
         assert!(fresh.read(true, false).is_none());
         assert!(fresh.current().is_favorite("compressor"));
         assert!(fresh.current().is_hidden("room_reverb"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revision_floor_compacts_history_without_dropping_user_marks() {
+        let dir = settings_dir("revision-floor");
+        let revisions = (0..MAX_MARK_REVISIONS).map(|n| (format!("old-key-{n:05}-{}", "x".repeat(180)), 1)).collect();
+        let marks = SavedMarks {
+            lineage: Some("bounded-history".into()),
+            revision_seq: 1,
+            mark_revisions: revisions,
+            favorites: BTreeSet::from(["compressor".into()]),
+            ..SavedMarks::default()
+        };
+        let bytes = serde_json::to_vec(&marks).unwrap();
+        assert!((bytes.len() as u64) < MAX_PREFS_BYTES);
+        std::fs::write(dir.join(PREFS_FILE), bytes).unwrap();
+        let mut store = PluginMarks::new(&dir);
+        save(&mut store, &dir, &[(Mark::Hidden, "room_reverb", true)]);
+        let mut fresh = PluginMarks::new(&dir);
+        assert!(fresh.read(true, false).is_none());
+        assert!(fresh.current().is_favorite("compressor"));
+        assert!(fresh.current().is_hidden("room_reverb"));
+        assert_eq!(fresh.disk.revision_floor, 2);
+        assert_eq!(fresh.disk.mark_revisions.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
