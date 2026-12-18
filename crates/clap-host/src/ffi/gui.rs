@@ -252,6 +252,8 @@ impl GuiLink {
             set_size: vt.set_size,
         };
         sizer.set_target(Some(target), resizable);
+        #[cfg(any(windows, test))]
+        sizer.set_host(Arc::clone(&self.host));
         if let Some(win) = &mut g.window {
             win.set_sizer(&sizer);
             // The frame change of the new sizing border is not a user resize: the window gives
