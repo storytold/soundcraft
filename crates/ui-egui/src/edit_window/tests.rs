@@ -99,6 +99,36 @@ fn a_settled_timeline_clip_describes_mute_and_both_lock_states() {
         assert!(!node.is_focused() && !node.data().supports_action(Action::Focus));
         assert!(!node.data().supports_action(Action::Click));
     }
+
+    for (language, translated_mute) in
+        [(crate::localization::Language::PortugueseBrazil, "Silenciar"), (crate::localization::Language::SimplifiedChinese, "\u{9759}\u{97f3}")]
+    {
+        let localized_label = {
+            let session = h.state().engine.session();
+            let clip = &session.track_by_name("Kick").unwrap().clips()[0];
+            let format = session.edit.main_counter;
+            let start = session.format_position(clip.start, format);
+            let length = soundcraft_time::format_length(clip.start, clip.length, format, session.sample_rate, &session.tempo, session.frame_rate);
+            format!("{}, {}, {}: {}, {}: {}", clip.name, language.text("Audio"), language.text("Start"), start, language.text("Length"), length)
+        };
+        h.state_mut().ui.language = language;
+        let clip = h.state_mut().engine.session_mut().find_clip_mut(id).unwrap();
+        clip.muted = true;
+        clip.edit_locked = true;
+        clip.time_locked = true;
+        h.run_steps(2);
+        let items = h.query_all_by_role_and_label(Role::ListItem, &localized_label).collect::<Vec<_>>();
+        assert_eq!(items.len(), 1, "the localized Kick clip label is unique");
+        let item = items.into_iter().next().unwrap();
+        let node = item.accesskit_node();
+        let expected = format!("{translated_mute}, Edit locked, Time locked");
+        assert_eq!(node.description().as_deref(), Some(expected.as_str()));
+        assert_eq!(node.id(), original);
+        assert_ne!(translated_mute, "Mute");
+        assert!(node.is_read_only());
+        assert!(!node.is_focused() && !node.data().supports_action(Action::Focus));
+        assert!(!node.data().supports_action(Action::Click));
+    }
 }
 
 #[test]
