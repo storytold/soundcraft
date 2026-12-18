@@ -1240,8 +1240,8 @@ mod tests {
     #[test]
     fn a_note_drag_uses_the_release_pass_pointer_after_a_view_change() {
         let ctx = egui::Context::default();
-        let screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0));
-        let widget = Rect::from_min_size(Pos2::ZERO, vec2(120.0, 100.0));
+        let screen = Rect::from_min_size(egui::Pos2::ZERO, vec2(200.0, 120.0));
+        let widget = Rect::from_min_size(egui::Pos2::ZERO, vec2(120.0, 100.0));
         let id = egui::Id::unique("release_pass_drag");
         let pass = |events| {
             let mut response_state = (false, false, None);
