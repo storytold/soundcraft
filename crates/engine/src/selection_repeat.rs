@@ -218,7 +218,7 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     // Per-clip effect, elastic and saved-performance settings describe the whole clip,
     // so a piece can't carry them.
     if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some()) {
-        return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be repeated safely"));
+        return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
     }
     Ok(())
 }
@@ -439,8 +439,16 @@ fn lane_plan(lane: &AutomationLane, source: Range, destination: Range, count: us
         if p.at < destination.start {
             points.insert(p.at, p.value);
         } else if shuffle {
-            // `cost_lane` refused any point that would move onto or past the barrier.
-            points.insert(if p.at < limit { add(p.at, destination.len())? } else { p.at }, p.value);
+            if p.at >= limit {
+                points.insert(p.at, p.value);
+            } else {
+                // A point that would move onto or past the barrier is dropped: the moved curve is
+                // pinned just before the barrier and the barrier keeps its own value (below).
+                let moved = add(p.at, destination.len())?;
+                if moved < limit {
+                    points.insert(moved, p.value);
+                }
+            }
         } else if p.at >= destination.end {
             points.insert(p.at, p.value);
         }
@@ -607,10 +615,10 @@ fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget)
         add(end, destination.len())?;
         return Ok(());
     }
-    if c.start < destination.start {
-        check_fragment(s, c, Range::new(c.start, destination.start))?;
-    }
-    if shuffle || end > destination.end {
+    // In Slip a piece that keeps the clip's own identity keeps its per-clip settings and saved
+    // performance, as when Clear or Paste trim a clip. Only a piece that gets a new identity (the
+    // suffix of a clip the destination cuts in two, or the one Shuffle moves) must be copyable.
+    if shuffle || (c.start < destination.start && end > destination.end) {
         let start = if shuffle { destination.start } else { destination.end };
         check_fragment(s, c, Range::new(start, end))?;
         if shuffle {
@@ -638,9 +646,7 @@ fn cost_lane(lane: &AutomationLane, span: Span, limit: i64, budget: &mut Budget)
     }
     if span.shuffle {
         for point in lane.points.iter().filter(|p| p.at >= destination.start && p.at < limit) {
-            if add(point.at, destination.len())? >= limit {
-                return Err(unsupported("automation would cross a locked clip boundary"));
-            }
+            add(point.at, destination.len())?;
         }
     }
     // An empty lane stays empty (`lane_plan`), so it costs only the lane itself, no events.

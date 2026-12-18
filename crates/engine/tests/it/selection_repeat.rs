@@ -682,7 +682,7 @@ fn shuffle_fits_before_a_locked_barrier_and_preserves_its_automation_tail() {
 #[test]
 fn shuffle_tight_gaps_crossfades_and_automation_barrier_collisions_are_atomic() {
     for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
-        for problem in ["gap", "crossfade", "automation"] {
+        for problem in ["gap", "crossfade"] {
             let (mut e, track, locked, _, _) = barrier_fixture(1, false, true);
             let s = e.session_mut();
             let expected = match problem {
@@ -697,10 +697,6 @@ fn shuffle_tight_gaps_crossfades_and_automation_barrier_collisions_are_atomic() 
                     clip.fade_out = soundcraft_model::Fade { len: 20, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
                     "crossfade"
                 }
-                "automation" => {
-                    s.track_mut(track).unwrap().automation[0].set_point(400, -7.0);
-                    "automation would cross a locked clip boundary"
-                }
                 _ => unreachable!(),
             };
             e.execute("mix.volume", &json!({"track": track, "db": -2.0})).unwrap();
@@ -712,6 +708,70 @@ fn shuffle_tight_gaps_crossfades_and_automation_barrier_collisions_are_atomic() 
             assert!(error.contains(expected), "{command} {problem}: {error}");
             assert_refused(e, command, params);
         }
+    }
+}
+
+#[test]
+fn shuffle_drops_automation_points_that_would_cross_the_barrier_and_keeps_what_the_barrier_hears() {
+    for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
+        let (mut e, track, locked, tail, moving) = barrier_fixture(1, false, true);
+        // Points at 400 and 450 land on or past the barrier (500) once moved by 100.
+        for lane in &mut e.session_mut().track_mut(track).unwrap().automation {
+            let (a, b) = if matches!(lane.param, AutoParam::Mute) { (1.0, 0.0) } else { (-7.0, -8.0) };
+            lane.set_point(400, a);
+            lane.set_point(450, b);
+        }
+        let before = e.session().clone();
+        let barrier = before.find_clip(locked).unwrap().1;
+        let tail_clip = before.find_clip(tail).unwrap().1;
+        e.execute(command, &json!({"count": 1})).unwrap();
+        assert_eq!(e.session().find_clip(locked).unwrap().1, barrier);
+        assert_eq!(e.session().find_clip(tail).unwrap().1, tail_clip);
+        assert_eq!(e.session().find_clip(moving.unwrap()).unwrap().1.start, 200);
+        let old_lanes = &before.track(track).unwrap().automation;
+        let new_lanes = &e.session().track(track).unwrap().automation;
+        for (old, new) in old_lanes.iter().zip(new_lanes) {
+            assert!(new.points.iter().all(|p| p.at != 500 || old.points.contains(p)));
+            for point in old.points.iter().filter(|p| p.at >= barrier.start) {
+                assert!(new.points.contains(point));
+            }
+            // Moved material hears what it heard before, up to the barrier.
+            for at in [100, 120, 150, 250, 399] {
+                assert!((new.value_at(at + 100, 0.0) - old.value_at(at, 0.0)).abs() < 0.00002, "{command} {at}");
+            }
+            for at in [500, 520, 700, 899, 900] {
+                assert!((new.value_at(at, 0.0) - old.value_at(at, 0.0)).abs() < 0.00002);
+            }
+        }
+        assert_eq!(e.undo_history().len(), 1);
+        assert!(e.undo());
+        assert_eq!(e.session(), &before);
+    }
+}
+
+#[test]
+fn slip_overwriting_the_start_of_a_clip_with_clip_effects_keeps_its_settings() {
+    for command in ["edit.duplicate", "edit.repeat", "edit.duplicate_extend"] {
+        let mut s = Session::default();
+        let track = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let source = io::add_source(&mut s, "fx", AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 4000]] }, None, FileFormat::Wav);
+        let (a, b) = (s.new_clip_id(), s.new_clip_id());
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips =
+            vec![Clip::audio(a, "a", source, 0, 0, 1000), Clip::audio(b, "b", source, 1500, 1500, 2500)];
+        s.edit.values.insert(format!("clip_fx.{}.gain", b.0), -6.0);
+        s.edit.selected_tracks = vec![track];
+        s.edit.selection = Range::new(0, 1000);
+        s.edit.edit_mode = EditMode::Slip;
+        let mut e = Engine::new(s);
+        let before = e.session().clone();
+        e.execute(command, &json!({"count": 1})).unwrap();
+        // The destination [1000, 2000) covers the start of B; what is left of it keeps its identity and settings.
+        let rest = e.session().find_clip(b).unwrap().1;
+        assert_eq!((rest.start, rest.end()), (2000, 4000));
+        assert_eq!(e.session().edit.values.get(&format!("clip_fx.{}.gain", b.0)), Some(&-6.0));
+        assert_eq!(e.undo_history().len(), 1);
+        assert!(e.undo());
+        assert_eq!(e.session(), &before);
     }
 }
 

@@ -1,6 +1,6 @@
 # Selection Duplicate and Repeat
 
-Last reviewed: 2026-12-17. Last updated: 2026-12-17.
+Last reviewed: 2026-12-18. Last updated: 2026-12-18.
 
 `edit.duplicate`, `edit.repeat` and `edit.duplicate_extend` capture an arrangement selection
 once and prepare a bounded immutable plan before changing the document. Each repetition uses
@@ -20,7 +20,10 @@ fractions and out-of-range counts are rejected before document mutation.
 
 In Slip, the entire destination time range is replaced, including copied silence. Existing
 destination material cannot remain inside the selection's leading, interior or trailing gaps.
-Outside material is retained when it can be represented safely.
+Outside material is retained when it can be represented safely. A clip the destination trims
+keeps its identity, per-clip settings and saved performance, as when Clear trims it; only a clip
+the destination cuts in two gets a new identity for its later part, so that part is refused when
+the clip has such settings.
 
 In Shuffle, the original selection end is one insertion point. Later material on selected tracks
 moves once by the aggregate inserted duration, up to the first locked barrier. That barrier and
@@ -41,7 +44,7 @@ curve. Copies include the start and final included sample values and interior br
 Boundary anchors preserve surrounding curves; Mute and SendMute retain stepped interpolation.
 Shuffle also moves later automation points before the locked barrier. Original points at or after
 the barrier stay fixed, with an anchor preserving the original curve from that boundary onward.
-A preceding point that would move to or beyond the barrier is refused before mutation. The moved
+A preceding point that would move to or beyond the barrier is dropped. The moved
 curve is pinned just before the barrier at the value it had there before it moved, so moved material
 hears the same automation it heard before, instead of a ramp squeezed toward the barrier. Empty lanes
 stay empty (and cost nothing toward the event limit), and lane enabled states are retained. With the option disabled, automation lane objects
@@ -105,6 +108,7 @@ path or repository-wide contributor rule.
 
 ## Revision history
 
+- 2026-12-18: Shuffle drops automation points that would cross the locked barrier instead of refusing; Slip no longer refuses a destination that only trims a clip with per-clip settings or a saved performance.
 - 2026-12-17: Every clip view is a target (Clip Gain and Playlists were refused); a clip with gain-line points past its end, as Separate leaves them, copies again; a hidden MIDI event stays hidden in a whole copy whose start rounds to another tick.
 
 - 2026-12-11 (fifth round): Sample-based event ownership is described for both edges of a piece: the start is included and the end excluded.
