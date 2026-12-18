@@ -1126,6 +1126,8 @@ fn menu_translate(source: &str) -> Option<&'static str> {
         "Enter a start and an end in samples, with the end after the start." => {
             "Informe o início e o fim em amostras. O fim deve ser posterior ao início."
         }
+        "The start cannot be negative." => "O início não pode ser negativo.",
+        "The end cannot be beyond {max} samples." => "O fim não pode passar de {max} amostras.",
         "The start is not a position." => "O início não é uma posição.",
         "The end is not a position." => "O fim não é uma posição.",
         "The end is before the start." => "O fim está antes do início.",

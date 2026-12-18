@@ -90,6 +90,8 @@ Beat Analysis	Analyze at most {minutes} minutes at a time.	每次最多分析 {m
 Beat Analysis	Captured analysis range from {start} to {end} samples.	已捕获分析范围：从 {start} 到 {end} 个采样。
 Beat Analysis	Capture Selection	捕获选区
 Beat Analysis	Enter a start and an end in samples, with the end after the start.	请以采样为单位输入起点和终点，终点必须在起点之后。
+Beat Analysis	The start cannot be negative.	起点不能为负数。
+Beat Analysis	The end cannot be beyond {max} samples.	终点不能超过 {max} 个采样。
 	Cascade	层叠
 	Center Playhead	播放头居中
 	Change Duration...	更改时长...

@@ -19,10 +19,18 @@ pub struct OpsState {
     beat_start: String,
     #[serde(skip)]
     beat_end: String,
+    /// The last Capture Selection outcome, kept as data so the live text follows the interface language.
     #[serde(skip)]
-    beat_capture_status: String,
+    beat_capture: Option<Result<(Samples, Samples), BeatRangeError>>,
+    /// How many captures this window has made; its parity picks the live node, so a repeated
+    /// capture with an unchanged message is still announced.
+    #[serde(skip)]
+    beat_capture_count: u32,
     #[serde(skip)]
     beat_range_initialized: bool,
+    /// Whether the window was drawn last frame, to tell when it has just opened.
+    #[serde(skip)]
+    beat_window_shown: bool,
     pub tempo_curve: String,
     pub tempo_start: f64,
     pub tempo_end: f64,
@@ -56,8 +64,10 @@ impl Default for OpsState {
             beat_result: String::new(),
             beat_start: String::new(),
             beat_end: String::new(),
-            beat_capture_status: String::new(),
+            beat_capture: None,
+            beat_capture_count: 0,
             beat_range_initialized: false,
+            beat_window_shown: false,
             tempo_curve: "linear".into(),
             tempo_start: 100.0,
             tempo_end: 120.0,
@@ -106,7 +116,7 @@ impl OpsState {
     pub(crate) fn clear_beat_analysis_range(&mut self) {
         self.beat_start.clear();
         self.beat_end.clear();
-        self.beat_capture_status.clear();
+        self.beat_capture = None;
         self.beat_result.clear();
         self.beat_range_initialized = false;
     }
@@ -141,41 +151,77 @@ fn beat_analysis_range(ui: &mut egui::Ui, app: &mut SoundApp) -> Option<(Samples
             .inner;
         if changed {
             app.ops.beat_result.clear();
-            app.ops.beat_capture_status.clear();
+            app.ops.beat_capture = None;
         }
     }
 
     let bounds = app.ops.beat_start.trim().parse::<Samples>().ok().zip(app.ops.beat_end.trim().parse::<Samples>().ok());
     let range = checked_beat_analysis_range(bounds, app.engine.session().sample_rate);
     if captured {
-        app.ops.beat_capture_status = match &range {
-            Ok((start, end)) => crate::localized_format!("Captured analysis range from {start} to {end} samples.", start = start, end = end),
-            Err(guidance) => guidance.clone(),
-        };
+        app.ops.beat_capture = Some(range);
+        app.ops.beat_capture_count = app.ops.beat_capture_count.wrapping_add(1);
     }
-    // Keep one live node with the same text on idle frames, without moving keyboard focus.
-    let id = ui.scope_id().with("beat_capture_status");
+    // Keep one live node with the same text on idle frames, without moving keyboard focus. Each
+    // capture moves it to the other of two ids: a node that is new to the tree counts as a change,
+    // while an unchanged label on the same node would not be announced again.
+    let status = match app.ops.beat_capture {
+        Some(Ok((start, end))) => crate::localized_format!("Captured analysis range from {start} to {end} samples.", start = start, end = end),
+        Some(Err(error)) => error.guidance(),
+        None => String::new(),
+    };
+    let id = ui.scope_id().with(("beat_capture_status", app.ops.beat_capture_count % 2));
     ui.ctx().register_accesskit_parent(id, ui.unique_id());
     ui.ctx().accesskit_node_builder(id, |node| {
         node.set_role(egui::accesskit::Role::Label);
-        node.set_label(app.ops.beat_capture_status.as_str());
+        node.set_label(status);
         node.set_live(egui::accesskit::Live::Polite);
     });
     match range {
         Ok(range) => Some(range),
-        Err(guidance) => {
-            ui.label(guidance);
+        Err(error) => {
+            ui.label(error.guidance());
             None
         }
     }
 }
 
-fn checked_beat_analysis_range(bounds: Option<(Samples, Samples)>, sample_rate: SampleRate) -> Result<(Samples, Samples), String> {
-    let (start, end) = bounds
-        .filter(|&(start, end)| start >= 0 && end > start && end <= MAX_POSITION)
-        .ok_or_else(|| crate::localization::text("Enter a start and an end in samples, with the end after the start.").to_owned())?;
+/// Why the Start and End fields do not give a range Beat Analysis can use.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BeatRangeError {
+    /// A field is empty or not a whole number of samples.
+    Missing,
+    NegativeStart,
+    EndNotAfterStart,
+    EndBeyondMax,
+    TooLong,
+}
+
+impl BeatRangeError {
+    fn guidance(self) -> String {
+        match self {
+            BeatRangeError::Missing | BeatRangeError::EndNotAfterStart => {
+                crate::localization::text("Enter a start and an end in samples, with the end after the start.").to_owned()
+            }
+            BeatRangeError::NegativeStart => crate::localization::text("The start cannot be negative.").to_owned(),
+            BeatRangeError::EndBeyondMax => crate::localized_format!("The end cannot be beyond {max} samples.", max = MAX_POSITION),
+            BeatRangeError::TooLong => crate::localized_format!("Analyze at most {minutes} minutes at a time.", minutes = BEAT_ANALYSIS_MAX_MINUTES),
+        }
+    }
+}
+
+fn checked_beat_analysis_range(bounds: Option<(Samples, Samples)>, sample_rate: SampleRate) -> Result<(Samples, Samples), BeatRangeError> {
+    let (start, end) = bounds.ok_or(BeatRangeError::Missing)?;
+    if start < 0 {
+        return Err(BeatRangeError::NegativeStart);
+    }
+    if end <= start {
+        return Err(BeatRangeError::EndNotAfterStart);
+    }
+    if end > MAX_POSITION {
+        return Err(BeatRangeError::EndBeyondMax);
+    }
     if end - start > sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0) {
-        return Err(crate::localized_format!("Analyze at most {minutes} minutes at a time.", minutes = BEAT_ANALYSIS_MAX_MINUTES));
+        return Err(BeatRangeError::TooLong);
     }
     Ok((start, end))
 }
@@ -184,16 +230,23 @@ fn checked_beat_analysis_range(bounds: Option<(Samples, Samples)>, sample_rate: 
 fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_beat_detective;
     if !open {
-        app.ops.beat_capture_status.clear();
+        app.ops.beat_capture = None;
+        app.ops.beat_window_shown = false;
         return;
     }
-    // Seed once for this document. Empty fields may later be a deliberate edit.
-    if !app.ops.beat_range_initialized {
-        app.ops.beat_range_initialized = true;
-        let session = app.engine.session();
-        let selection = session.edit.selection;
-        if let Ok((start, end)) = checked_beat_analysis_range(Some((selection.start, selection.end)), session.sample_rate) {
-            app.ops.set_beat_analysis_bounds(start, end);
+    // Seed once for this document, when the window opens on a valid selection. Once a field holds
+    // text or was filled, empty fields may be a deliberate edit and stay empty.
+    let just_opened = !std::mem::replace(&mut app.ops.beat_window_shown, true);
+    if just_opened && !app.ops.beat_range_initialized {
+        if !app.ops.beat_start.is_empty() || !app.ops.beat_end.is_empty() {
+            app.ops.beat_range_initialized = true;
+        } else {
+            let session = app.engine.session();
+            let selection = session.edit.selection;
+            if let Ok((start, end)) = checked_beat_analysis_range(Some((selection.start, selection.end)), session.sample_rate) {
+                app.ops.set_beat_analysis_bounds(start, end);
+                app.ops.beat_range_initialized = true;
+            }
         }
     }
     egui::Window::new(crate::localization::text("Beat Analysis"))

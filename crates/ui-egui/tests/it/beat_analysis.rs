@@ -100,14 +100,24 @@ fn captured_range_announces_with_focus_and_enforces_the_duration_limit() {
         assert!(h.get_by_role_and_label(Role::Button, "Capture Selection").accesskit_node().is_focused());
     }
 
+    capture_with_keyboard(&mut h);
+    let repeated = polite_capture(&h, &valid).expect("capturing the same range again announces it");
+    assert_ne!(repeated, announced, "an unchanged message needs a new live node to be announced");
+
     select(&mut h, track, (start, end + 1));
     capture_with_keyboard(&mut h);
     let invalid = "Analyze at most 20 minutes at a time.";
     assert_eq!(polite_capture(&h, &valid), None);
-    assert_eq!(polite_capture(&h, invalid), Some(announced), "capture updates the same live region");
+    let refused = polite_capture(&h, invalid).expect("an invalid capture is announced");
+    assert_ne!(refused, repeated);
     for label in ["Analyze", "Apply"] {
         assert!(h.get_by_role_and_label(Role::Button, label).accesskit_node().data().is_disabled());
     }
+
+    retype(&mut h, "Start", "-100");
+    retype(&mut h, "End", "500");
+    h.get_by_label("The start cannot be negative.");
+    assert!(h.get_by_role_and_label(Role::Button, "Analyze").accesskit_node().data().is_disabled());
 }
 
 #[test]
@@ -190,4 +200,24 @@ fn beat_analysis_uses_captured_edited_and_recaptured_bounds() {
     h.run_steps(2);
     assert!(h.state().ops.beat_result.is_empty());
     h.get_by_label("Enter a start and an end in samples, with the end after the start.");
+}
+
+#[test]
+fn reopening_fills_the_range_when_the_first_open_had_no_valid_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+    let track = app.engine.session().tracks[0].id;
+    let mut h = harness(app);
+    h.run_steps(2);
+    let start = h.get_by_role_and_label(Role::TextInput, "Start");
+    assert!(start.value().is_none_or(|value| value.is_empty()));
+
+    select(&mut h, track, (100, 4_100));
+    h.state_mut().ui.show_beat_detective = false;
+    h.run_steps(2);
+    menus::invoke_menu(h.state_mut(), "window.beat_detective", "Event > Beat Detective");
+    h.run_steps(2);
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, "Start").value().as_deref(), Some("100"));
+    assert_eq!(h.get_by_role_and_label(Role::TextInput, "End").value().as_deref(), Some("4100"));
+    assert!(!h.get_by_role_and_label(Role::Button, "Analyze").accesskit_node().data().is_disabled());
 }

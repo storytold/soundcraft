@@ -405,6 +405,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "End to Insertion" => "结尾到插入点",
         "English" => "英语",
         "Enter a start and an end in samples, with the end after the start." => "请以采样为单位输入起点和终点，终点必须在起点之后。",
+        "The start cannot be negative." => "起点不能为负数。",
+        "The end cannot be beyond {max} samples." => "终点不能超过 {max} 个采样。",
         "Equal Power" => "等功率",
         "Event" => "事件",
         "Expanded" => "展开",
