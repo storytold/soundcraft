@@ -107,16 +107,21 @@ fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
         assert_eq!(h.state().engine.undo_history().len(), steps + 1);
         let insertion = soundcraft_time::Range::point(12_345);
         h.state_mut().engine.session_mut().edit.selection = insertion;
+        h.state_mut().engine.execute("view.waveform_zoom", &json!({"value": 3.0})).unwrap();
+        h.state_mut().engine.execute("view.zoom_set", &json!({"samples_per_px": 512.0})).unwrap();
+        h.state_mut().engine.execute("view.zoom_preset", &json!({"preset": 2, "store": true})).unwrap();
+        let zoom = h.state().engine.session().edit.zoom;
         h.key_press(egui::Key::Escape);
         h.run_steps(1);
         assert!(changed(&before, &params(&h, track)).is_empty());
         assert_eq!(h.state().engine.session().edit.selection, insertion, "cancelling the EQ drag must retain an independent insertion point");
+        assert_eq!(h.state().engine.session().edit.zoom, zoom, "cancelling must retain independent view state");
         assert_eq!(h.state().engine.undo_history().len(), steps, "cancelling the drag must restore history");
     }
 }
 
 #[test]
-fn escape_after_an_intervening_insert_edit_restores_the_band_and_keeps_that_edit() {
+fn escape_after_intervening_edits_restores_the_band_and_keeps_the_edits() {
     let (mut h, track) = harness();
     let before = params(&h, track);
     let from = node(&h, "3 LMF").center();
