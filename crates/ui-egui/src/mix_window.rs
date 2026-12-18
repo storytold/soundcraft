@@ -1333,6 +1333,8 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
         app.dialogs.open_rename_track(id, &track.name);
     }
     nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id, nresp.id));
+    // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
+    crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));
 }
 

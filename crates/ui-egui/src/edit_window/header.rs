@@ -45,6 +45,8 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     if crate::widgets::clip_light(ui, meter, ui.scope_id().with(("clip_light", id.0)), md.clip, &track.name) {
         let _ = app.run("track.clear_clip_indicators", json!({}));
     }
+    // Last, so a slot inside the header takes a drop on it first.
+    crate::plugin_browser::drop_target(app, ui, &bg, crate::plugin_browser::DropTarget::Track(id));
 }
 
 /// The colour strip: a click selects the track as the header does, a double click opens the Color
@@ -428,6 +430,14 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
         if matches!(track.kind, TrackKind::Audio | TrackKind::Instrument) {
             let resp = ui.interact(field, ui.scope_id().with(("field", id.0)), Sense::click());
             ui.painter().rect_filled(field, 2.0, shade(head_bg, if resp.hovered() { -0.02 } else { -0.1 }));
+            // The field takes the pointer from the header beneath it, so it takes a dropped plugin too: on an instrument
+            // track's Instrument field as its instrument, elsewhere as a drop on the track.
+            let target = if track.kind == TrackKind::Instrument {
+                crate::plugin_browser::DropTarget::Instrument(id)
+            } else {
+                crate::plugin_browser::DropTarget::Track(id)
+            };
+            crate::plugin_browser::drop_target(app, ui, &resp, target);
             if track.kind == TrackKind::Instrument {
                 let name = track
                     .instrument

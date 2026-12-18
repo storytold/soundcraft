@@ -1243,4 +1243,31 @@ mod tests {
         let plan = plan_scan(&r, vec![(path.clone(), at(1))], &[], true, |_| false);
         assert!(plan.todo.is_empty() && plan.failures.contains_key(&path), "a failure of its own stays until the file changes");
     }
+
+    /// A scanner that could not start says nothing about the file: a scan for new files reads it again, while a file
+    /// that really failed is skipped until it changes.
+    #[test]
+    fn a_scanner_that_failed_to_start_is_retried_but_a_failed_file_is_not() {
+        let dir = std::env::temp_dir().join(format!("sc-clap-not-started-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("P.clap");
+        std::fs::write(&path, b"x").unwrap();
+        let mut r = Registry::default();
+        let shown = path.display().to_string();
+        let not_started = || Err(ClapError::Load(shown.clone(), "was not scanned: cannot start the plugin scanner: no process".into()));
+        scan_found(&mut r, vec![path.clone()], &[], true, |_| not_started(), |_| false);
+        assert!(r.failures.contains_key(&path), "the file is still reported");
+        let reads = std::cell::Cell::new(0);
+        let read = |_: &Path| {
+            reads.set(reads.get() + 1);
+            Ok(Vec::new())
+        };
+        scan_found(&mut r, vec![path.clone()], &[], true, read, |_| false);
+        assert_eq!(reads.get(), 1, "the next scan for new files reads it again");
+        scan_found(&mut r, vec![path.clone()], &[], false, |_| Err(ClapError::Load(shown.clone(), "broken".into())), |_| false);
+        scan_found(&mut r, vec![path.clone()], &[], true, read, |_| false);
+        assert_eq!(reads.get(), 1, "a file that failed itself is skipped while it is unchanged");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

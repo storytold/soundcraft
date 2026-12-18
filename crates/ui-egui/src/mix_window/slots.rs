@@ -34,6 +34,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
     }
     crate::sampler_window::drop_target(app, ui.ctx(), r, id);
+    crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Instrument(id));
 }
 
 /// What a plugin slot shows at its left: a dot for inserts, the send's letter, or an arrow for
@@ -182,13 +183,13 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
                 }
                 _ if used => crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id),
                 // An empty slot opens the plugin browser for it.
-                _ => crate::plugin_slot::SlotPanel::open_for(app, id, slot),
+                _ => crate::plugin_slot::SlotPanel::open_for_here(app, ui.ctx(), id, slot),
             }
         }
         Some(true) if mouse_gesture_owns_press(ui.ctx()) => bypass_owns_click = true,
         // A non-bypass press follows the standard plugin window click behavior.
         Some(true) if used => crate::plugin_windows::slot_click(app, (id, slot), OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers)), resp.id),
-        Some(true) => crate::plugin_slot::SlotPanel::open_for(app, id, slot),
+        Some(true) => crate::plugin_slot::SlotPanel::open_for_here(app, ui.ctx(), id, slot),
         None => {}
     }
     // Built only when asked for: the description while an accessibility client listens, the tooltip
@@ -203,11 +204,13 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
         };
         ui.label(tip);
     });
-    // A slot's menu is a right-click away (a click on an empty slot opens the plugin browser); Shift+F10 on the
-    // focused slot opens it from the keyboard, under the slot, as the platforms' context-menu shortcut does.
+    // A slot's menu is a right-click away (a click on an empty slot opens the plugin browser); the Menu key or
+    // Shift+F10 on the focused slot opens it from the keyboard, under the slot, as the platforms' context-menu
+    // shortcuts do.
     let popup_id = egui::Popup::default_response_id(&menu_resp);
     let keyed = popup_id.with("keyboard");
-    let by_keyboard = resp.has_focus() && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10));
+    let by_keyboard = resp.has_focus()
+        && ui.input_mut(|i| i.consume_key(egui::Modifiers::SHIFT, egui::Key::F10) || i.consume_key(egui::Modifiers::NONE, egui::Key::Menu));
     if by_keyboard || resp.secondary_clicked() || dot_secondary {
         ui.data_mut(|d| d.insert_temp(keyed, by_keyboard));
     }
@@ -225,6 +228,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     if popup.show(|ui| plugin_menu(app, ui, id, slot, ins.is_some())).is_some() {
         app.ui.plugin_window_focus.menu_slot = Some(((id, slot), resp.id));
     }
+    crate::plugin_browser::drop_target(app, ui, &resp, crate::plugin_browser::DropTarget::Insert(id, slot));
     if let Some(dot) = dot {
         // Keys let go of before the button still make a press a bypass gesture's, not the dot's.
         dot_list(app, ui, id, slot, &dot, dot_clicked && !command && !bypass_owns_click && !mouse_gesture_owns_press(ui.ctx()));
