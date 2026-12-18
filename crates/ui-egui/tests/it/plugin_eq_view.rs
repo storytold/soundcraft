@@ -105,9 +105,12 @@ fn escape_cancels_a_held_band_drag_without_adding_an_undo_step() {
             assert_eq!(changed(&before, &params(&h, track)), vec!["low_mid_freq", "low_mid_gain"]);
         }
         assert_eq!(h.state().engine.undo_history().len(), steps + 1);
+        let insertion = soundcraft_time::Range::point(12_345);
+        h.state_mut().engine.session_mut().edit.selection = insertion;
         h.key_press(egui::Key::Escape);
         h.run_steps(1);
         assert!(changed(&before, &params(&h, track)).is_empty());
+        assert_eq!(h.state().engine.session().edit.selection, insertion, "cancelling the EQ drag must retain an independent insertion point");
         assert_eq!(h.state().engine.undo_history().len(), steps, "cancelling the drag must restore history");
     }
 }

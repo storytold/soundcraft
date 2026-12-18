@@ -78,8 +78,16 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let run = if change.what == "q" { wheeled } else { 0 };
         let merge = format!("eq_node:{}:{slot}:{}:{}:{run}", tid.0, band.freq, change.what);
         let escaped = change.what == "move" && matches!(out.edit.events.ended(), Some(EditEvent::Cancel { reason: CancelReason::Escape, .. }));
-        if escaped && app.engine.cancel_merge(&merge) {
-            continue;
+        if escaped {
+            let selection = app.engine.session().edit.selection;
+            if app.engine.cancel_merge(&merge) {
+                // A live playback stop can move the insertion point during this gesture. The
+                // merge restores its starting document, so retain the current independent selection.
+                if app.engine.session().edit.selection != selection {
+                    app.engine.session_mut().edit.selection = selection;
+                }
+                continue;
+            }
         }
         if !change.params.is_empty() {
             // If the engine no longer owns the merge, keep the plotted restoration as an ordinary change.
