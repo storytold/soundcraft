@@ -1130,8 +1130,7 @@ mod tests {
 
     #[test]
     fn beat_analysis_refuses_only_ranges_truncated_by_the_clip_renderer() {
-        let mut session = Session::default();
-        session.sample_rate = soundcraft_time::SampleRate::new(96_000).unwrap();
+        let mut session = Session { sample_rate: soundcraft_time::SampleRate::new(96_000).unwrap(), ..Session::default() };
         let wide = session.add_track(TrackKind::Audio, ChannelFormat::Surround71, Some("Wide"));
         let short = session.add_track(TrackKind::Audio, ChannelFormat::Surround71, Some("Short"));
         let source = crate::io::add_source(
