@@ -484,10 +484,14 @@ fn render_instrument(s: &Session, t: &Track, strip: &mut Strip, live: &LiveInput
                 }
                 inst.plugin.all_notes_off();
                 inst.plugin.reset();
-                // The reset also cleared the controllers: live input's (a bend held, the mod
-                // wheel) are sent again; the clips' are chased when playback starts.
+                // The reset also cleared the controllers: set them again now, as when a live
+                // source goes away (the clips' values here, then live input's, a held bend or the
+                // mod wheel), and not by a chase in a later block, whose controller reset would
+                // undo live input's. Stopped, the clips' pedal is not held (as above).
+                let from_clips = chase_controllers(s, t, pos, inst);
+                inst.plugin.midi(0, [0xB0, 64, 0]);
+                strip.live.restore_defaults(from_clips, inst.plugin.as_mut());
                 strip.live.resend_controllers(inst.plugin.as_mut());
-                strip.chase = true;
             }
         }
     }

@@ -489,10 +489,12 @@ impl SoundApp {
     }
 
     /// The player cancelled the auditions sent before a Stop or Locate since it had `cuts`: the
-    /// ones still waiting (asked for before that command) go too.
-    fn drop_cut_auditions(&self, cuts: Option<u64>, waiting: &mut Vec<TransportRequest>) {
-        if self.audition_cuts() != cuts {
+    /// ones still waiting (asked for before that command) go too, and the note the editor shows
+    /// as sounding (pending) with them.
+    fn drop_cut_auditions(&mut self, cuts: Option<u64>, waiting: &mut Vec<TransportRequest>) {
+        if self.audition_cuts() != cuts && !waiting.is_empty() {
             waiting.clear();
+            crate::panels::midi_editor::audition_cancelled(self);
         }
     }
 

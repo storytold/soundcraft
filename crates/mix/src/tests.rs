@@ -2357,9 +2357,17 @@ fn a_held_bend_is_sent_again_after_the_ringing_reset() {
         blocks += 1;
         assert!(blocks < 48_000 * 40 / 512, "the ring ends");
     }
+    // The blocks after it are monitored too (the track is record-enabled): nothing in them
+    // undoes the bend.
+    audition_peak(&mut eng, &s, &[], 4);
     let log = log.lock().unwrap();
     let reset = log.iter().rposition(|m| *m == [0xFF, 0, 0]).expect("the ring ended with a reset");
-    assert!(log[reset..].contains(&bend), "the bend still held is sent again after the reset: {log:?}");
+    let after = &log[reset..];
+    let bent = after.iter().rposition(|m| *m == bend).expect("the bend still held is sent again after the reset");
+    assert!(
+        !after[bent..].iter().any(|m| *m == [0xB0, 121, 0] || m[0] & 0xF0 == 0xE0 && *m != bend),
+        "and nothing after it resets the controllers or moves the bend: {after:?}"
+    );
 }
 
 #[test]
@@ -2388,7 +2396,7 @@ fn a_release_playback_runs_to_its_end_on_rings_out_then_resets() {
         blocks += 1;
         assert!(blocks < 48_000 * 40 / 512, "the ring ends");
     }
-    assert_eq!(log.lock().unwrap().last(), Some(&[0xFF, 0, 0]), "stopped, it rang out and the instrument was reset");
+    assert!(log.lock().unwrap().contains(&[0xFF, 0, 0]), "stopped, it rang out and the instrument was reset");
     // Nothing is left to sound with the next audition: a new note's release is the only ring.
     let first = audition_peak(&mut eng, &s, &[Audition { track: t, event: AuditionEvent::AllOff }], 1);
     assert!(first <= AUDITION_SILENT, "no frozen voice resumes ({first})");

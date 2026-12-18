@@ -77,6 +77,11 @@ pub(crate) fn tick_audition(app: &mut SoundApp, hidden: bool) {
     audition::tick(app, hidden);
 }
 
+/// A Stop or Locate cancelled the auditions still waiting (see [`audition`]).
+pub(crate) fn audition_cancelled(app: &mut SoundApp) {
+    audition::cancelled(app);
+}
+
 /// The frame's waiting auditions did not fit in the player's queue (see [`audition`]).
 pub(crate) fn audition_dropped(app: &mut SoundApp) {
     audition::dropped(app);

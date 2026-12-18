@@ -109,6 +109,12 @@ pub(crate) fn dropped(app: &mut SoundApp) {
     }
 }
 
+/// A Stop or Locate cancelled the auditions that were still waiting to go to the player: the
+/// note shown as sounding (pending) never sounds, so its key goes dark. Nothing to release.
+pub(crate) fn cancelled(app: &mut SoundApp) {
+    app.midi.audition.held = None;
+}
+
 /// Release the note that sounds, if any.
 pub(crate) fn release(app: &mut SoundApp) {
     if let Some(h) = app.midi.audition.held.take() {
@@ -368,5 +374,23 @@ mod tests {
         });
         assert!(dropped, "a pressed key whose note was dropped is not lit");
         assert!(app.ui.status.contains("not heard"), "{}", app.ui.status);
+    }
+
+    #[test]
+    fn a_pending_key_a_second_stop_cancels_goes_dark() {
+        let (mut app, a, _) = app();
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        let ctx = egui::Context::default();
+        // Stop, a key (pending behind it), Stop again, all before the frame sends them.
+        app.run("transport.stop", json!({})).unwrap();
+        pass(&mut app, &ctx, true, |app| hold(app, a, 60));
+        assert_eq!(app.midi.audition.sounding(a), Some(60), "lit while it waits");
+        app.run("transport.stop", json!({})).unwrap();
+        app.handle_transport(0.0);
+        app.forward_auditions_in_frame();
+        assert!(app.engine.transport_requests.is_empty(), "the second Stop cancelled the note");
+        assert_eq!(app.midi.audition.sounding(a), None, "so its key is not lit");
     }
 }
