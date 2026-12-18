@@ -1815,6 +1815,103 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
+/// The whole window in a headless harness. `hold` moves the app's clock and egui's input time on
+/// together, so a press can be held as long as a person would.
+fn transport_harness(app: SoundApp) -> egui_kittest::Harness<'static, SoundApp> {
+    let mut h =
+        egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(egui::vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.input_mut().time = Some(0.0);
+    h.run_steps(4);
+    h
+}
+
+/// Press the primary button at `at`, keep it down `secs` seconds, then let go there. Returns
+/// whether a pass was still recording just before the release.
+fn hold(h: &mut egui_kittest::Harness<'static, SoundApp>, at: egui::Pos2, secs: f64) -> bool {
+    use egui::{Event, Modifiers, PointerButton};
+    let tick = 0.1;
+    let step = |h: &mut egui_kittest::Harness<'static, SoundApp>, event: Option<Event>| {
+        let t = h.input().time.unwrap_or(0.0) + tick;
+        h.input_mut().time = Some(t);
+        h.state_mut().advance_test_clock(std::time::Duration::from_secs_f64(tick));
+        if let Some(e) = event {
+            h.event(e);
+        }
+        h.step();
+    };
+    step(h, Some(Event::PointerMoved(at)));
+    step(h, Some(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: true, modifiers: Modifiers::NONE }));
+    for _ in 0..(secs / tick).round() as usize {
+        step(h, None);
+    }
+    let recording = h.state().engine.transport.recording;
+    step(h, Some(Event::PointerButton { pos: at, button: PointerButton::Primary, pressed: false, modifiers: Modifiers::NONE }));
+    for _ in 0..3 {
+        step(h, None);
+    }
+    recording
+}
+
+/// The centre of the toolbar key named `label`.
+fn toolbar_key(h: &egui_kittest::Harness<'static, SoundApp>, label: &str) -> egui::Pos2 {
+    use egui_kittest::kittest::Queryable;
+    h.get_by_label(label).rect().center()
+}
+
+/// The toolbar's Rewind and Fast Forward held down for two seconds act once when let go: stopped
+/// at 4 s, the insertion moves one step, and does not move again.
+#[test]
+fn holding_rewind_or_fast_forward_steps_once_on_release() {
+    for (label, step) in [("Rewind", -48_000), ("Fast Forward", 48_000)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("transport.locate", json!({"at": 192_000})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        let mut h = transport_harness(app);
+        let at = toolbar_key(&h, label);
+        hold(&mut h, at, 2.0);
+        assert_eq!(h.state().position(), 192_000 + step, "{label}: one step on release");
+        h.run_steps(10);
+        assert_eq!(h.state().position(), 192_000 + step, "{label}: no repeat");
+        assert!(!h.state().is_playing());
+    }
+}
+
+/// The toolbar's Rewind or Fast Forward held down during a record pass leaves the pass running
+/// while held; the release ends the take there and stops a step away.
+#[test]
+fn holding_rewind_or_fast_forward_during_a_pass_ends_the_take_on_release() {
+    use soundcraft_playback::midi::{MidiInputs, RecordedMidi};
+    for (label, step) in [("Rewind", -48_000), ("Fast Forward", 48_000)] {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.run("track.new", json!({"name": "Keys", "kind": "instrument", "format": "mono"})).unwrap();
+        app.run("mix.record_arm", json!({"value": true})).unwrap();
+        app.midi_inputs = Some(MidiInputs::with_port_names(Vec::new(), vec!["Keys".to_string()]));
+        app.run("transport.locate", json!({"at": 192_000})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.run("transport.record", json!({})).unwrap();
+        app.handle_transport(1.0 / 60.0);
+        app.midi_take.push(RecordedMidi { at: 196_800, port: 0, status: 0x90, data1: 60, data2: 100 });
+        app.midi_take.push(RecordedMidi { at: 199_200, port: 0, status: 0x80, data1: 60, data2: 0 });
+        let mut h = transport_harness(app);
+        assert!(h.state().engine.transport.recording);
+        let at = toolbar_key(&h, label);
+        assert!(hold(&mut h, at, 2.0), "{label}: the pass goes on while the key is held");
+        let app = h.state();
+        assert!(!app.engine.transport.recording && !app.is_playing(), "{label}: the release ends the pass and stops");
+        let clips: Vec<_> = app.engine.session().tracks[0].clips().iter().map(|c| (c.range().start, c.range().end)).collect();
+        assert_eq!(clips.len(), 1, "{label}: one take");
+        let released = clips[0].1;
+        assert!(released >= 192_000 + 96_000, "{label}: the take runs through the hold, to {released}");
+        assert_eq!(app.position(), released + step, "{label}: a step from the release");
+    }
+}
+
 #[test]
 fn an_idle_main_window_keeps_a_bypass_gesture_one_undo_step() {
     // A drag in the separate Mix window: the main window's pointer is up all along.

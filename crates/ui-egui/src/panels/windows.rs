@@ -290,15 +290,7 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         if let Some(p) = clicked
             && let Some(cid) = crate::midi_editor::target_clip(app)
         {
-            // Step input: add the note at the insertion point (relative to the clip) and advance.
-            let s = app.engine.session();
-            let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
-            let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
-            let len = soundcraft_time::TICKS_PER_QUARTER / 2;
-            let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": p, "start_ticks": rel.max(0), "length_ticks": len}));
-            let s = app.engine.session();
-            let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
-            let _ = app.run("transport.locate", json!({"at": next}));
+            step_input(app, cid, p);
         }
         ui.label(
             egui::RichText::new(crate::localization::text("Click keys to step-enter notes into the selected MIDI clip at the insertion point."))
@@ -306,6 +298,19 @@ fn midi_keyboard(app: &mut SoundApp, ctx: &egui::Context) {
         );
     });
     app.ui.show_midi_keyboard = open;
+}
+
+/// Step input from the MIDI keyboard: add note `pitch` to clip `cid` at the insertion point and move
+/// the insertion past it, as an edit of the insertion (during a record pass recording goes on).
+pub(crate) fn step_input(app: &mut SoundApp, cid: soundcraft_model::ClipId, pitch: u8) {
+    let s = app.engine.session();
+    let (clip_start, at) = (s.find_clip(cid).map_or(0, |(_, c)| c.start), s.edit.selection.start);
+    let rel = s.tempo.samples_to_ticks(at, s.sample_rate) - s.tempo.samples_to_ticks(clip_start, s.sample_rate);
+    let len = soundcraft_time::TICKS_PER_QUARTER / 2;
+    let _ = app.run("midi.note_add", json!({"clip": cid.0, "pitch": pitch, "start_ticks": rel.max(0), "length_ticks": len}));
+    let s = app.engine.session();
+    let next = s.tempo.tick_to_samples(s.tempo.samples_to_ticks(at, s.sample_rate) + len, s.sample_rate);
+    let _ = app.run("transport.locate", json!({"at": next, "cue": true}));
 }
 
 fn workspace(app: &mut SoundApp, ctx: &egui::Context) {

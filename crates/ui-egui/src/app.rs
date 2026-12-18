@@ -47,6 +47,8 @@ impl SoundApp {
             record_start: 0,
             record_heard_lag: 0,
             punch: None,
+            selection_cued: false,
+            record_selection: None,
             recorder_failed: false,
             midi_inputs: None,
             midi_scan_at: 0.0,

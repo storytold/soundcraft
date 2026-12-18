@@ -53,7 +53,7 @@ fn tab(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if !extend {
         s.edit.playhead = r.start;
-        e.transport_requests.push(TransportRequest::Locate(r.start));
+        e.transport_requests.push(TransportRequest::Cue(r.start));
     }
     Ok(json!({"selection": r}))
 }
@@ -249,7 +249,7 @@ mod tests {
         e.execute("edit.select", &json!({"tracks": [t.0], "start": 0})).unwrap();
         assert_eq!(walk(&mut e, false), [1.0, 3.0, 5.0, 6.0, 8.0].map(at));
         assert_eq!(walk(&mut e, true), [6.0, 5.0, 3.0, 1.0].map(at));
-        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::Locate(at(1.0))));
+        assert_eq!(e.transport_requests.last(), Some(&crate::TransportRequest::Cue(at(1.0))));
 
         assert_eq!(tab(&mut e, false, true), (at(1.0), at(3.0)));
         assert_eq!(tab(&mut e, false, true), (at(1.0), at(5.0)));

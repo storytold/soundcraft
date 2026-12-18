@@ -502,14 +502,18 @@ fn recall_marker(e: &mut Engine, p: &Value) -> Result<Value> {
     let i = marker_index(e, p, "markers.recall")?;
     let s = e.session();
     let Some(m) = s.markers.get(i).cloned() else { return Err(bad("markers.recall", "gone")) };
+    let recording = e.transport.recording;
     let s = e.session_mut();
     match m.kind {
         MarkerKind::Marker => s.edit.selection = soundcraft_time::Range::point(m.start),
         MarkerKind::Selection => s.edit.selection = soundcraft_time::Range::new(m.start, m.end),
+        // During a record pass a location without a place leaves the selection and the transport
+        // alone: a cue would mark the selection as moved, and Stop would not follow playback.
+        MarkerKind::None if recording => return Ok(json!({"at": m.start})),
         MarkerKind::None => {}
     }
     s.edit.playhead = m.start;
-    e.transport_requests.push(crate::TransportRequest::Locate(m.start));
+    e.transport_requests.push(crate::TransportRequest::Cue(m.start));
     Ok(json!({"at": m.start}))
 }
 
@@ -525,7 +529,7 @@ fn step_marker(e: &mut Engine, dir: i64) -> Result<Value> {
     let s = e.session_mut();
     s.edit.selection = soundcraft_time::Range::point(t);
     s.edit.playhead = t;
-    e.transport_requests.push(crate::TransportRequest::Locate(t));
+    e.transport_requests.push(crate::TransportRequest::Cue(t));
     Ok(json!({"at": t}))
 }
 
