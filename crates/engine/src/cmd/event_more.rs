@@ -131,9 +131,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Beat Analysis",
             ["Event"],
             None,
-            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample], limit_separation_to_preview?: false} — supplied points replace detected cuts; tempo still comes from detection. The optional limit refuses more than 2000 cuts.",
+            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false}",
             has_range,
             beat_detective
+        ),
+        cmd!(
+            "event.beat_detective_apply",
+            "Apply Beat Analysis",
+            [],
+            None,
+            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample]} — supplied points replace detected cuts when separating; tempo still comes from detection. Refuses more than 2000 cuts.",
+            has_range,
+            beat_detective_apply
         ),
         cmd!(
             "event.identify_beat",
@@ -694,8 +703,34 @@ fn beat_separation_points(id: &str, range: Range, separate: bool, points: Option
 pub const BEAT_ANALYSIS_MAX_MINUTES: u32 = 20;
 pub const BEAT_ANALYSIS_PREVIEW_LIMIT: usize = 2000;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BeatAnalysisCommand {
+    Legacy,
+    PreviewApply,
+}
+
+impl BeatAnalysisCommand {
+    fn id(self) -> &'static str {
+        match self {
+            Self::Legacy => "event.beat_detective",
+            Self::PreviewApply => "event.beat_detective_apply",
+        }
+    }
+}
+
 fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
-    let id = "event.beat_detective";
+    if p.get("separation_points").is_some() || p.get("limit_separation_to_preview").is_some() {
+        return Err(bad(BeatAnalysisCommand::Legacy.id(), "use `event.beat_detective_apply` for preview-limited separation"));
+    }
+    run_beat_analysis(e, p, BeatAnalysisCommand::Legacy)
+}
+
+fn beat_detective_apply(e: &mut Engine, p: &Value) -> Result<Value> {
+    run_beat_analysis(e, p, BeatAnalysisCommand::PreviewApply)
+}
+
+fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) -> Result<Value> {
+    let id = command.id();
     let tracks = tracks_required(e, id, p)?;
     let r = range_param(e, id, p)?;
     if r.is_empty() {
@@ -723,14 +758,22 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
             beats.push(h);
         }
     }
-    apply_beat_analysis(e, p, &tracks, r, &beats, edited.as_deref())
+    apply_beat_analysis(e, p, command, &tracks, r, &beats, edited.as_deref())
 }
 
-fn apply_beat_analysis(e: &mut Engine, p: &Value, tracks: &[TrackId], range: Range, beats: &[Samples], edited: Option<&[Samples]>) -> Result<Value> {
-    let id = "event.beat_detective";
+fn apply_beat_analysis(
+    e: &mut Engine,
+    p: &Value,
+    command: BeatAnalysisCommand,
+    tracks: &[TrackId],
+    range: Range,
+    beats: &[Samples],
+    edited: Option<&[Samples]>,
+) -> Result<Value> {
+    let id = command.id();
     let separate = bool_or(p, "separate", false);
     let split_points = edited.unwrap_or(beats);
-    if separate && bool_or(p, "limit_separation_to_preview", false) && split_points.len() > BEAT_ANALYSIS_PREVIEW_LIMIT {
+    if separate && command == BeatAnalysisCommand::PreviewApply && split_points.len() > BEAT_ANALYSIS_PREVIEW_LIMIT {
         return Err(bad(id, "Too many edit points to separate. Analyze a shorter range."));
     }
     let set_tempo = bool_or(p, "set_tempo", false);
@@ -1098,12 +1141,18 @@ mod tests {
         params["separate"] = json!(true);
         params["set_tempo"] = json!(true);
         params["separation_points"] = json!([cut, bounds["end"]]);
-        assert!(engine.execute("event.beat_detective", &params).is_err());
+        assert!(engine.execute("event.beat_detective_apply", &params).is_err());
         assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
         assert_eq!(engine.undo_history(), history);
 
         params["separation_points"] = json!([cut]);
-        let applied = engine.execute("event.beat_detective", &params).unwrap();
+        assert!(engine.execute("event.beat_detective", &params).unwrap_err().to_string().contains("event.beat_detective_apply"));
+        let mut obsolete_limit = bounds;
+        obsolete_limit["separate"] = json!(true);
+        obsolete_limit["limit_separation_to_preview"] = json!(true);
+        assert!(engine.execute("event.beat_detective", &obsolete_limit).unwrap_err().to_string().contains("event.beat_detective_apply"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        let applied = engine.execute("event.beat_detective_apply", &params).unwrap();
         assert_eq!(applied["separated"], 1);
         assert_eq!(applied["bpm"], analysis["bpm"]);
         assert_eq!(applied["beats"], analysis["beats"]);
@@ -1127,16 +1176,29 @@ mod tests {
         let range = Range::new(clip.start, beats[beats.len() - 1] + 1);
         let before = engine.session_arc();
         let revision = engine.revision;
-        let switches = json!({"separate": true, "set_tempo": true, "limit_separation_to_preview": true});
-        let error = apply_beat_analysis(&mut engine, &switches, &[track], range, &beats, None).unwrap_err();
+        let switches = json!({"separate": true, "set_tempo": true});
+        let error = apply_beat_analysis(&mut engine, &switches, BeatAnalysisCommand::PreviewApply, &[track], range, &beats, None).unwrap_err();
         assert!(error.to_string().contains("Analyze a shorter range"));
         assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
         assert_eq!(engine.revision, revision);
 
-        let small = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + sr.samples(8.0),
-            "separate": true, "limit_separation_to_preview": true});
-        let result = engine.execute("event.beat_detective", &small).unwrap();
-        assert!(result["separated"].as_u64().unwrap() > 0, "a small direct Apply still separates its detections");
+        let small = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + sr.samples(8.0), "separate": true});
+        let applied = engine.execute("event.beat_detective_apply", &small).unwrap();
+        assert!(applied["separated"].as_u64().unwrap() > 0, "a small direct Apply still separates its detections");
+        assert!(engine.undo());
+        assert_eq!(engine.execute("event.beat_detective", &small).unwrap(), applied, "legacy Apply keeps the same small-range results");
+    }
+
+    #[test]
+    fn beat_analysis_apply_has_its_own_discoverable_contract() {
+        let mut engine = Engine::default();
+        let commands = engine.execute("engine.commands", &json!({"filter": "event.beat_detective"})).unwrap();
+        let commands = commands.as_array().unwrap();
+        let analysis = commands.iter().find(|command| command["id"] == "event.beat_detective").unwrap();
+        let apply = commands.iter().find(|command| command["id"] == "event.beat_detective_apply").unwrap();
+        assert!(!analysis["params"].as_str().unwrap().contains("separation_points"));
+        assert!(apply["params"].as_str().unwrap().contains("separation_points"));
+        assert_eq!(apply["menu"], json!([]));
     }
 
     #[test]

@@ -139,13 +139,12 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
             let mut params = params(&source, value);
             params["separate"] = json!(app.ops.beat_separate);
             params["set_tempo"] = json!(app.ops.beat_set_tempo);
-            params["limit_separation_to_preview"] = json!(true);
             if app.ops.beat_separate
                 && let Some(preview) = &app.ops.beat_preview
             {
                 params["separation_points"] = json!(preview.points);
             }
-            app.ops.beat_result = app.run("event.beat_detective", params).map_or_else(|e| e, |v| v.to_string());
+            app.ops.beat_result = app.run("event.beat_detective_apply", params).map_or_else(|e| e, |v| v.to_string());
         }
         if let Some(preview) = &mut app.ops.beat_preview {
             if current(preview) && !sensitivity.dragged() {
