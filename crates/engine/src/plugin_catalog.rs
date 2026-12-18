@@ -327,6 +327,8 @@ pub struct PluginMarks {
     /// True only after observing that plugins.json is absent, distinct from unreadable/legacy data.
     known_missing: bool,
     save_observed: bool,
+    /// A versioned readable snapshot was available before waiting for the save lock.
+    lock_snapshot: bool,
     /// Changes this run couldn't save (no folder, a folder the roots leave out, a failed write),
     /// laid over the file's marks for the rest of the run.
     unsaved: Vec<PendingMark>,
@@ -394,7 +396,7 @@ impl PluginMarks {
 
     fn pending(&self, mark: Mark, id: &str, value: bool, retryable: bool) -> PendingMark {
         let key = Self::revision_key(mark, id);
-        let known_baseline = self.save_observed && (self.known_missing || self.disk.lineage.is_some());
+        let known_baseline = (self.save_observed || self.lock_snapshot) && (self.known_missing || self.disk.lineage.is_some());
         PendingMark {
             mark,
             id: id.to_string(),
@@ -687,9 +689,16 @@ impl PluginMarks {
 
     fn write_through(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool, temp: Option<&Path>) -> Result<bool, Refusal> {
         self.save_observed = false;
+        self.lock_snapshot = self.readable && self.disk.lineage.is_some();
         let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
         let Some(temp) = temp else { return Err(Refusal::NotSaved("no settings folder".into())) };
-        let _lock = SaveLock::take(&dir).map_err(Refusal::NotSaved)?;
+        let _lock = match SaveLock::take(&dir) {
+            Ok(lock) => {
+                self.lock_snapshot = false;
+                lock
+            }
+            Err(why) => return Err(Refusal::NotSaved(why)),
+        };
         if let Some(note) = self.read(true, true) {
             return Err(Refusal::NotSaved(note));
         }
@@ -725,8 +734,15 @@ impl PluginMarks {
         self.run_only.retain(|p| !(p.mark == mark && ids.contains(p.id.as_str())));
         let saved = (|| -> Result<(), Refusal> {
             self.save_observed = false;
+            self.lock_snapshot = self.readable && self.disk.lineage.is_some();
             let Some(dir) = self.dir.clone() else { return Err(Refusal::NotSaved("no settings folder".into())) };
-            let _lock = SaveLock::take(&dir).map_err(Refusal::NotSaved)?;
+            let _lock = match SaveLock::take(&dir) {
+                Ok(lock) => {
+                    self.lock_snapshot = false;
+                    lock
+                }
+                Err(why) => return Err(Refusal::NotSaved(why)),
+            };
             if let Some(note) = self.read(true, true) {
                 return Err(Refusal::NotSaved(note));
             }
@@ -997,6 +1013,41 @@ mod retry_order_tests {
 
         save(&mut other, &dir, &[(Mark::Hidden, "room_reverb", true)]);
         save(&mut retrying, &dir, &[(Mark::Seen, "vendor:plugin", true)]);
+        let mut fresh = PluginMarks::new(&dir);
+        assert!(fresh.read(true, false).is_none());
+        assert!(fresh.current().is_favorite("compressor"));
+        assert!(fresh.current().is_hidden("room_reverb"));
+        assert!(fresh.current().is_seen("vendor:plugin"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lock_timeout_can_retry_from_a_previously_observed_versioned_snapshot() {
+        let dir = settings_dir("lock-timeout-retry");
+        std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
+        let mut retrying = PluginMarks::new(&dir);
+        assert!(retrying.read(true, false).is_none());
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let lock_dir = dir.clone();
+        let holder = std::thread::spawn(move || {
+            let held = SaveLock::take(&lock_dir).unwrap();
+            locked_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            drop(held);
+        });
+        locked_rx.recv().unwrap();
+        let outcome = retrying.set(Mark::Favorite, "compressor", Some(true), true);
+        assert!(matches!(outcome, SetOutcome::Done { saved: Err(_), .. }));
+        assert_eq!(retrying.unsaved.len(), 1);
+        assert!(retrying.unsaved[0].retryable, "only the positively observed versioned snapshot supports retry");
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+
+        let mut other = PluginMarks::new(&dir);
+        assert!(other.read(true, false).is_none());
+        save(&mut other, &dir, &[(Mark::Hidden, "room_reverb", true)]);
+        assert!(matches!(retrying.set(Mark::Seen, "vendor:plugin", Some(true), true), SetOutcome::Done { saved: Ok(()), .. }));
         let mut fresh = PluginMarks::new(&dir);
         assert!(fresh.read(true, false).is_none());
         assert!(fresh.current().is_favorite("compressor"));
