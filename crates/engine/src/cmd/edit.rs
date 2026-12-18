@@ -1077,6 +1077,10 @@ fn trim_clip_grouped(e: &mut Engine, p: &Value) -> Result<Value> {
         _ => Vec::new(),
     };
     let sh = shuffle(e.session());
+    if e.session().find_clip(id).is_none_or(|(_, c)| c.edit_locked) {
+        // The clip itself can't be trimmed: say that, not the group's `exact` hint.
+        return trim_clip(e, p);
+    }
     let (start, end) = if partners.is_empty() {
         (start, end)
     } else {
@@ -1122,25 +1126,35 @@ fn grouped_trim_plan(
     let old = before(id)?;
     let (mut start, mut end) = (start, end);
     for _ in 0..8 {
-        let mut scratch = s.clone();
-        ops::trim_clip(&mut scratch, id, start, end, sh)?;
-        let moved: Vec<Aligned> = partners
-            .iter()
-            .copied()
-            .filter(|&(x, st, en)| ops::trim_clip(&mut scratch, x, start.filter(|_| st), end.filter(|_| en), sh).is_some())
-            .collect();
-        let clips = std::iter::once((id, true, true)).chain(moved);
-        // Where each clip's start and end edges ended up. In Shuffle a start trim keeps the clip's
-        // start and takes the material off its head, so there the edge is the old start plus that.
+        // Where each start edge goes, on the timeline: the head a start trim takes off (its length
+        // change, which is in timeline samples whatever the stretch) from the old start. Shuffle
+        // keeps the start and slides the material, so the start alone tells nothing there.
         let mut starts = Vec::new();
-        let mut ends = Vec::new();
-        for (x, st, en) in clips {
-            let (Some(was), Some((_, now))) = (before(x), scratch.find_clip(x)) else { return None };
-            if st {
-                starts.push(if sh { old.start.saturating_add(now.source_offset().saturating_sub(was.source_offset())) } else { now.start });
+        if let Some(at) = start {
+            let mut scratch = s.clone();
+            let head = |sc: &Session, x: ClipId| before(x).zip(sc.find_clip(x)).map(|(was, (_, now))| old.start + was.length - now.length);
+            ops::trim_clip(&mut scratch, id, Some(at), None, sh)?;
+            let moved: Vec<ClipId> = partners
+                .iter()
+                .filter(|&&(x, st, _)| st && ops::trim_clip(&mut scratch, x, Some(at), None, sh).is_some())
+                .map(|&(x, ..)| x)
+                .collect();
+            for x in std::iter::once(id).chain(moved) {
+                starts.push(head(&scratch, x)?);
             }
-            if en {
-                ends.push(now.end());
+        }
+        // Where each end edge goes, after every trim the real edit makes, in its order.
+        let mut ends = Vec::new();
+        if end.is_some() {
+            let mut scratch = s.clone();
+            ops::trim_clip(&mut scratch, id, start, end, sh)?;
+            let moved: Vec<ClipId> = partners
+                .iter()
+                .filter(|&&(x, st, en)| ops::trim_clip(&mut scratch, x, start.filter(|_| st), end.filter(|_| en), sh).is_some() && en)
+                .map(|&(x, ..)| x)
+                .collect();
+            for x in std::iter::once(id).chain(moved) {
+                ends.push(scratch.find_clip(x)?.1.end());
             }
         }
         let settle = |at: Option<Samples>, got: &[Samples]| match at {
@@ -1658,6 +1672,27 @@ mod tests {
         assert_eq!(e.session().tracks, before);
     }
 
+    /// An edit-locked named clip gets the single clip's refusal, not the group's `exact` hint.
+    #[test]
+    fn a_grouped_trim_of_an_edit_locked_clip_says_it_is_locked() {
+        let (mut e, t, ids) = grouped_session();
+        e.session_mut().track_mut(t[0]).unwrap().playlist_mut().unwrap().clip_mut(ids[0]).unwrap().edit_locked = true;
+        let m = e.execute("edit.trim_clip", &json!({"clip": ids[0].0, "end": 18_000})).unwrap_err().to_string();
+        assert!(m.contains("edit-locked") && !m.contains("exact"), "{m}");
+    }
+
+    /// A stretched member's start edge is measured on the timeline, like the trim itself moves it.
+    #[test]
+    fn a_grouped_shuffle_start_trim_with_a_stretched_member() {
+        let (mut e, t, ids) = group_of(&[&[(10_000, 10_000, 2_000, 60_000)], &[(10_000, 10_000, 1_000, 60_000)]]);
+        e.session_mut().track_mut(t[1]).unwrap().playlist_mut().unwrap().clip_mut(ids[1][0]).unwrap().stretch = 2.0;
+        e.execute("edit.mode", &json!({"mode": "shuffle"})).unwrap();
+        let r = e.execute("edit.trim_clip", &json!({"clip": ids[0][0].0, "start": 8_000})).unwrap();
+        let len = |e: &Engine, id: ClipId| e.session().find_clip(id).map(|(_, c)| c.length).unwrap();
+        assert_eq!([len(&e, ids[0][0]), len(&e, ids[1][0])], [12_000; 2]);
+        assert_eq!(r["grouped"], json!([ids[1][0].0]));
+    }
+
     /// Over many layouts, modes and edges: a grouped trim either is refused and changes nothing, or
     /// leaves every clip it lists in `grouped` with its moved edges where the named clip's are.
     #[test]
@@ -1691,8 +1726,17 @@ mod tests {
                 })
                 .collect();
             let refs: Vec<&[(Samples, Samples, Samples, usize)]> = layout.iter().map(Vec::as_slice).collect();
-            let (mut e, _, ids) = group_of(&refs);
+            let (mut e, ts, ids) = group_of(&refs);
             let Some(&named) = ids[0].first() else { continue };
+            // Stretched clips, and now and then an edit-locked one (the named clip too).
+            for (t, on) in ts.iter().zip(&ids) {
+                let pl = e.session_mut().track_mut(*t).unwrap().playlist_mut().unwrap();
+                for id in on {
+                    let c = pl.clip_mut(*id).unwrap();
+                    c.stretch = [1.0, 1.0, 2.0, 0.5][rnd(4) as usize];
+                    c.edit_locked = rnd(10) == 0;
+                }
+            }
             let sh = rnd(2) == 0;
             e.execute("edit.mode", &json!({"mode": if sh { "shuffle" } else { "slip" }})).unwrap();
             let pick = || rnd(70) as Samples * 1_000;
@@ -1710,22 +1754,30 @@ mod tests {
             if let Some(at) = end {
                 p["end"] = json!(at);
             }
-            let Ok(r) = e.execute("edit.trim_clip", &p) else {
+            let r = e.execute("edit.trim_clip", &p);
+            if clip(&was, named).edit_locked {
+                assert!(r.as_ref().is_err_and(|m| m.to_string().contains("edit-locked")), "a locked clip says so {p}");
+            }
+            let Ok(r) = r else {
                 assert_eq!(e.session().tracks, was.tracks, "a refused trim changes nothing");
                 continue;
             };
             let (n0, n1) = (clip(&was, named), clip(e.session(), named));
             for g in r["grouped"].as_array().unwrap().iter().map(|v| ClipId(v.as_u64().unwrap())) {
                 let (g0, g1) = (clip(&was, g), clip(e.session(), g));
+                assert!(!g0.edit_locked, "a locked clip isn't trimmed {p}");
+                let end_aligned = end.is_some() && g0.end() == n0.end();
                 if start.is_some() && g0.start == n0.start {
-                    if sh {
-                        let shift = |a: &Clip, b: &Clip| b.source_offset() - a.source_offset();
-                        assert_eq!(shift(&g0, &g1), shift(&n0, &n1), "start material {p}");
-                    } else {
+                    if !sh {
                         assert_eq!(g1.start, n1.start, "start {p}");
+                    } else if end.is_none() {
+                        // Shuffle keeps the start and takes the same length off every head.
+                        assert_eq!(g0.length - g1.length, n0.length - n1.length, "start material {p}");
+                    } else if end_aligned {
+                        assert_eq!(g1.length, n1.length, "start material {p}");
                     }
                 }
-                if end.is_some() && g0.end() == n0.end() {
+                if end_aligned {
                     assert_eq!(g1.end(), n1.end(), "end {p}");
                 }
                 checked += 1;
