@@ -39,6 +39,10 @@ same-file.workspace = true
 [target.'cfg(windows)'.dependencies]
 winsafe = { version = "0.0.29", features = ["kernel"] }
 
+# Extended attributes (POSIX access-control lists, security labels) of a file an export replaces.
+[target.'cfg(any(target_os = "linux", target_os = "android"))'.dependencies]
+rustix = { version = "1", features = ["fs"] }
+
 [dev-dependencies]
 tempfile = "3"
 cfb.workspace = true
