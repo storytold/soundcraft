@@ -16,7 +16,8 @@ pub(crate) struct Fault {
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// The UI has been told.
-    pub(super) reported: AtomicBool,
+    reported: AtomicBool,
+    pub(super) inactive: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -50,6 +51,7 @@ impl Fault {
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
         } else if stalled {
+            self.inactive.store(true, Ordering::Release);
             OutputTrouble::Stalled
         } else {
             return None;
@@ -122,6 +124,9 @@ pub(crate) fn stalled(seen: &mut Option<(u64, std::time::Instant)>, beats: u64, 
 /// Fill one block with `fill`. If it panics, the block and every later one are silent and the
 /// transport stops, rather than the panic taking the app down.
 pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fill: impl FnOnce(&mut [f32])) {
+    if fault.inactive.swap(false, Ordering::AcqRel) {
+        fault.reported.store(false, Ordering::Release);
+    }
     fault.beats.fetch_add(1, Ordering::Relaxed);
     if fault.failed.load(Ordering::Relaxed) || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(out))).is_err() {
         fault.failed.store(true, Ordering::Relaxed);
@@ -139,6 +144,7 @@ pub(crate) struct AudioState {
     mix_rate: f32,
     other_rate: f32,
     other_mix: Box<MixEngine>,
+    project: Option<Arc<Session>>,
     audition: bool,
     audition_channel: Option<usize>,
     pos: Samples,
@@ -153,6 +159,10 @@ pub(crate) struct AudioState {
     read: f64,
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
+    /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
+    /// holds may be older than the device period, so the first callback that reads it again keeps
+    /// only the newest input ([`record::InputRing::keep_latest`]).
+    input_unread: bool,
     recording: bool,
     /// The range the recording punches into ([`crate::Player::set_punch`]).
     punch: Option<Range>,
@@ -255,6 +265,7 @@ impl AudioState {
             other_mix: Box::new(new_engine(sr)),
             mix_rate: sr,
             other_rate: sr,
+            project: None,
             audition: false,
             audition_channel: None,
             session,
@@ -267,6 +278,7 @@ impl AudioState {
             read: 0.0,
             device_rate,
             input: None,
+            input_unread: false,
             recording: false,
             punch: None,
             midi: None,
@@ -293,6 +305,7 @@ impl AudioState {
     }
 
     fn begin_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.shared.position.store(from, Ordering::Relaxed);
         self.pos = from;
         self.heard_from = from;
         self.end = end;
@@ -309,6 +322,11 @@ impl AudioState {
         let mut changed = false;
         let mut accepted = None;
         while let Ok(c) = self.rx.try_recv() {
+            let restore = match &c {
+                Cmd::ProjectPlay(from, end, looped, id) if self.audition => Some((*from, *end, *looped, *id)),
+                _ => None,
+            };
+            let c = if restore.is_some() { if let Some(doc) = self.project.take() { Cmd::Session(doc, Vec::new()) } else { c } } else { c };
             let preview = matches!(c, Cmd::Audition(..) | Cmd::StartAudition(..));
             let start = if let Cmd::StartAudition(_, range, looped, id, _) = &c { Some((*range, *looped, *id)) } else { None };
             match c {
@@ -349,7 +367,7 @@ impl AudioState {
                     self.midi_stopped = None;
                     // The pass has begun here: its start is no longer waited for.
                     if r && let Some(feed) = &self.midi {
-                        self.midi_started = self.playing && feed.begin_pending();
+                        self.midi_started = !self.audition && self.playing && feed.begin_pending();
                         feed.pass_begun();
                     }
                     // The UI thread waits for this pass before it builds the clips. It is told
@@ -365,6 +383,14 @@ impl AudioState {
                     if preview != self.audition {
                         std::mem::swap(&mut self.mix, &mut *self.other_mix);
                         std::mem::swap(&mut self.mix_rate, &mut self.other_rate);
+                        if preview {
+                            self.project = Some(self.session.clone());
+                        } else {
+                            self.project = None;
+                            self.mix.reset();
+                            self.pending_len = 0;
+                            self.read = 0.;
+                        }
                         self.audition = preview;
                     }
                     self.audition_channel = if preview { s.edit.values.get("wave_monitor_channel").map(|v| *v as usize) } else { None };
@@ -391,6 +417,10 @@ impl AudioState {
                         self.begin_play(range.start, Some(range.end), looped);
                         accepted = Some(id);
                     }
+                    if let Some((from, end, looped, id)) = restore {
+                        self.begin_play(from, end, looped);
+                        accepted = Some(id);
+                    }
                     let old = std::mem::replace(&mut self.session, s);
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
@@ -404,6 +434,8 @@ impl AudioState {
                 #[cfg(test)]
                 Cmd::Play { from, end, looped } => self.begin_play(from, end, looped),
                 Cmd::Stop => {
+                    self.pending_len = 0;
+                    self.read = 0.;
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
@@ -757,7 +789,13 @@ impl AudioState {
             if self.mix.input.len() != ch {
                 self.mix.input = vec![vec![0.0; BLOCK]; ch];
             }
-            ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
+            if self.input_unread {
+                // Stale input could not be trimmed yet (the device held the lock): silence
+                // rather than old frames, until `keep_latest` succeeds.
+                self.mix.input.iter_mut().for_each(|c| c.iter_mut().take(n).for_each(|x| *x = 0.0));
+            } else {
+                ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
+            }
         }
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
@@ -771,6 +809,12 @@ impl AudioState {
                 r[..n].copy_from_slice(&l[..n]);
             } else {
                 l[..n].copy_from_slice(&r[..n]);
+            }
+            let peak = l[..n].iter().fold(0f32, |p, x| p.max(x.abs()));
+            let m = &mut self.mix.main_meter;
+            m.peak = [peak; 2];
+            for value in m.peaks.iter_mut().take(2) {
+                *value = peak;
             }
         }
         self.send_garbage();
@@ -816,12 +860,12 @@ impl AudioState {
         // A pass runs while playing and recording, and on through a transport stop until the
         // command that ends it. One the UI has begun during playback counts from when it began,
         // though the command that starts it is only read below.
-        let running = self.recording && (self.playing || self.midi_stopped.is_some());
+        let running = !self.audition && self.recording && (self.playing || self.midi_stopped.is_some());
         let begun = self.midi.as_ref().is_some_and(|f| f.begin_pending());
         let pass = Pass {
-            record: running || (self.playing && begun),
+            record: running || (!self.audition && self.playing && begun),
             running,
-            playing: self.playing,
+            playing: self.playing && !self.audition,
             begun,
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
@@ -876,9 +920,36 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
-        let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
+        // Record-enable alone does not make the input heard (#42): only the input-monitor switch,
+        // or Options > Monitor Input on Record-Enabled Tracks.
+        let armed_heard = soundcraft_mix::monitors_armed_input(&self.session);
+        let audio_monitoring =
+            self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard));
+        if !self.playing && !audio_monitoring {
+            // Nothing reads the monitor input now; keep it from piling up into latency.
+            if let Some(ring) = &self.input {
+                ring.clear();
+            }
+            self.input_unread = true;
+        } else if self.input_unread {
+            // Reading it again: the input device may have refilled it after the last clear, or
+            // that clear was skipped while the device held the lock. Keep only this callback's
+            // worth of the newest input (in session frames: the callback's device frames at this
+            // step), so monitoring starts fresh. If the device holds the lock now, the input reads
+            // as silence (`render_next`) and this is tried again next time.
+            let session_rate = self.session.sample_rate.hz();
+            let session_frames = (callback_frames as f64 * step).ceil() as usize;
+            self.input_unread = !self.input.as_ref().is_none_or(|ring| ring.keep_latest(session_frames, session_rate));
+        }
+        let monitoring = midi_live || audio_monitoring;
         if !self.playing && !monitoring {
             self.drop_midi();
+            // Tracks that were hearing their input drop what their delay compensation still
+            // holds of it, so monitoring that starts again does not replay it; others keep theirs.
+            self.mix.forget_live_input();
+            // Rendered frames not yet played are stale too: monitoring that starts again begins fresh.
+            self.pending_len = 0;
+            self.read = 0.0;
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
