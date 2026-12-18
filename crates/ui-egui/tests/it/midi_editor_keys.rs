@@ -31,7 +31,8 @@ fn harness(rename: bool) -> Harness<'static, SoundApp> {
 
 fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
     h.input_mut().events.push(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
-    h.step();
+    // The rename form is on the dialog host, whose edits reach the dialog's values in the pass after the key.
+    h.run_steps(2);
 }
 
 #[test]

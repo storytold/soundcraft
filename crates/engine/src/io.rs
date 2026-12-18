@@ -322,6 +322,13 @@ const O_NONBLOCK: i32 = if cfg!(all(
     ))
 )) {
     0x800
+} else if cfg!(all(
+    any(target_os = "linux", target_os = "android"),
+    any(target_arch = "mips", target_arch = "mips32r6", target_arch = "mips64", target_arch = "mips64r6")
+)) {
+    0x80
+} else if cfg!(all(any(target_os = "linux", target_os = "android"), any(target_arch = "sparc", target_arch = "sparc64"))) {
+    0x4000
 } else if cfg!(any(
     target_os = "macos",
     target_os = "ios",
@@ -470,6 +477,13 @@ pub fn file_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_file()
 }
 
+/// Is there a folder at `path` the automation read root lets us see? Like [`file_found`], a path outside the root
+/// is reported as not found.
+pub fn folder_found(path: impl AsRef<Path>) -> bool {
+    let path = path.as_ref();
+    crate::file_access::check_read(path).is_ok() && path.is_dir()
+}
+
 /// A Media Folder may be on a disconnected drive. Reject a known non-directory,
 /// checking the caller's read scope before inspecting the path.
 #[cfg(any(unix, windows))]
@@ -515,6 +529,71 @@ pub(crate) fn canonical_path(path: impl AsRef<Path>) -> Result<PathBuf> {
     let checked = if path.as_os_str().is_empty() { Path::new(".") } else { path };
     crate::file_access::check_read(checked).map_err(EngineError::Io)?;
     std::fs::canonicalize(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
+/// The size and last change of the regular file at `path`, inside the automation read root when
+/// there is one; `None` when nothing is there. A caller can check a file's size before reading it.
+pub(crate) fn file_stamp(path: impl AsRef<Path>) -> Result<Option<(u64, std::time::SystemTime)>> {
+    let path = path.as_ref();
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    match std::fs::metadata(path) {
+        Ok(m) if m.is_file() => Ok(Some((m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))),
+        Ok(_) => Err(EngineError::Io(format!("{}: not a file", path.display()))),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
+/// Takes the operating system's exclusive lock on the file `path` (created empty if missing,
+/// never truncated), inside the automation write root when there is one, without waiting:
+/// `Ok(None)` when someone else holds it. The lock lasts as long as the returned file and dies
+/// with its process, so a run that stops mid-save leaves no lock behind; the file itself stays.
+pub(crate) fn try_lock_file(path: impl AsRef<Path>) -> Result<Option<FileLock>> {
+    let path = path.as_ref();
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let file = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path).map_err(err)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(FileLock { _held: file })),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(err(e)),
+    }
+}
+
+/// A lock [`try_lock_file`] took; let go when dropped.
+pub(crate) struct FileLock {
+    _held: std::fs::File,
+}
+
+/// Reads the file at `path`, inside the automation read root when there is one, but never more
+/// than `limit` + 1 bytes: a result longer than `limit` means the file is larger, however it grew.
+/// Only a regular file is read: the open doesn't wait for a FIFO's writer, and the type is checked
+/// on the opened handle, so nothing swapped in after a check by name can make the read hang.
+pub(crate) fn read_file_capped(path: impl AsRef<Path>, limit: u64) -> Result<Vec<u8>> {
+    use std::io::Read as _;
+    let path = path.as_ref();
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(EngineError::Io(format!("{}: not a regular file", path.display())));
+    }
+    let mut data = Vec::new();
+    file.take(limit.saturating_add(1)).read_to_end(&mut data).map_err(err)?;
+    Ok(data)
+}
+
+/// Moves the file at `from` to `to` (replacing it), both inside the automation write root when
+/// there is one. Nothing is read, so a file of any size moves at once.
+pub(crate) fn rename_path(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Result<()> {
+    let (from, to) = (from.as_ref(), to.as_ref());
+    crate::file_access::check_write(from).map_err(EngineError::Io)?;
+    crate::file_access::check_write(to).map_err(EngineError::Io)?;
+    std::fs::rename(from, to).map_err(|err| EngineError::Io(format!("{}: {err}", from.display())))
 }
 
 /// Write `bytes` to the file at `path`, inside the automation write root when there is one.
@@ -1876,6 +1955,31 @@ mod exclusive_tests {
             let err = read_file_inside(&inside.join("pipe.wav"), &root).unwrap_err().to_string();
             assert!(err.contains("not a regular file"), "{err}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A capped read (settings, thumbnails) refuses a FIFO with no writer instead of waiting on it.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_capped_read_refuses_a_pipe_instead_of_waiting() {
+        let dir = scratch("capped-pipe");
+        let pipe = dir.join("plugins.json");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status().is_ok_and(|s| s.success());
+        // Every Linux system has `mkfifo`: there the check never goes unrun.
+        assert!(made || !cfg!(target_os = "linux"), "mkfifo failed");
+        if made {
+            // On a worker, so a read that waits for a writer fails the test instead of hanging the suite.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let at = pipe.clone();
+            std::thread::spawn(move || {
+                let _ = tx.send(read_file_capped(&at, 64).map_err(|e| e.to_string()));
+            });
+            let read = rx.recv_timeout(std::time::Duration::from_secs(10)).expect("the read waited on the pipe");
+            let err = read.unwrap_err();
+            assert!(err.contains("not a regular file"), "{err}");
+        }
+        std::fs::write(dir.join("ok.json"), b"{}").unwrap();
+        assert_eq!(read_file_capped(dir.join("ok.json"), 64).unwrap(), b"{}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
