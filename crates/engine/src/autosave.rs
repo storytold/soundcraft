@@ -460,7 +460,7 @@ fn unfinished_takes(
 thread_local! {
     /// A test's Media Folder and where to move it while recovery looks for the next part of a
     /// take, once: as a drive that goes away for that moment and is back before placement.
-    static AWAY_FOR_NEXT_PART: std::cell::RefCell<Option<(PathBuf, PathBuf)>> = const { std::cell::RefCell::new(None) };
+    static AWAY_FOR_NEXT_PART: std::cell::RefCell<Option<(PathBuf, PathBuf, bool)>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Whether the take whose file before it is `previous` goes on in `part`. In a Media Folder
@@ -468,29 +468,48 @@ thread_local! {
 /// isn't either, or the folder can't be looked in, the folder isn't available, which is an error.
 fn next_part(part: &Path, previous: &Path, managed: bool) -> std::io::Result<bool> {
     #[cfg(test)]
-    if let Some((folder, away)) = AWAY_FOR_NEXT_PART.take() {
+    if let Some((folder, away, reconnect)) = AWAY_FOR_NEXT_PART.take() {
         std::fs::rename(&folder, &away).expect("the test moves its Media Folder away");
-        let found = find_next_part(part, previous, managed);
-        std::fs::rename(&away, &folder).expect("the test moves its Media Folder back");
+        let mut reconnected = false;
+        let found = find_next_part(part, previous, managed, |path| {
+            let found = take_file(path).0.try_exists();
+            if reconnect && !reconnected {
+                std::fs::rename(&away, &folder).expect("the test reconnects after the first lookup");
+                reconnected = true;
+            }
+            found
+        });
+        if !reconnected {
+            std::fs::rename(&away, &folder).expect("the test moves its Media Folder back");
+        }
         return found;
     }
-    find_next_part(part, previous, managed)
+    find_next_part(part, previous, managed, |path| take_file(path).0.try_exists())
 }
 
 /// [`next_part`].
-fn find_next_part(part: &Path, previous: &Path, managed: bool) -> std::io::Result<bool> {
-    let found = take_file(part).0.try_exists();
+fn find_next_part(part: &Path, previous: &Path, managed: bool, mut exists: impl FnMut(&Path) -> std::io::Result<bool>) -> std::io::Result<bool> {
+    let found = exists(part);
     if !managed {
         return Ok(found.unwrap_or(false));
     }
     if found? {
         return Ok(true);
     }
-    if take_file(previous).0.try_exists()? {
-        Ok(false)
-    } else {
-        Err(std::io::Error::new(std::io::ErrorKind::NotFound, "its Media Folder isn't available"))
+    let unavailable = || std::io::Error::new(std::io::ErrorKind::NotFound, "its Media Folder isn't available");
+    if !exists(previous)? {
+        return Err(unavailable());
     }
+
+    // The first miss may have happened during an outage that ended before the previous file
+    // was checked. Recheck the next part while the previous file is visible.
+    if exists(part)? {
+        return Ok(true);
+    }
+    if !exists(previous)? {
+        return Err(unavailable());
+    }
+    Ok(false)
 }
 
 /// The plan of the recording that never finished in `left`.
@@ -1033,8 +1052,17 @@ mod tests {
     /// that take, which really ends, gives up the plan.
     #[test]
     fn a_media_folder_away_while_looking_for_a_later_part_keeps_the_plan() {
+        recover_split_take_across_an_outage(false);
+    }
+
+    #[test]
+    fn a_media_folder_reconnecting_between_part_checks_recovers_both_parts() {
+        recover_split_take_across_an_outage(true);
+    }
+
+    fn recover_split_take_across_an_outage(reconnect: bool) {
         use crate::io::Take;
-        let dir = folder("autosave-managed-part-away");
+        let dir = folder(if reconnect { "autosave-managed-part-reconnect" } else { "autosave-managed-part-away" });
         let _gone = Gone(dir.clone());
         let (media, away, root) = (dir.join("Stage"), dir.join("Unmounted"), dir.join("Autosave"));
         std::fs::create_dir_all(&media).unwrap();
@@ -1060,17 +1088,23 @@ mod tests {
         let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length)).collect::<Vec<_>>();
 
         let mut first = engine();
-        AWAY_FOR_NEXT_PART.set(Some((media.clone(), away.clone())));
+        AWAY_FOR_NEXT_PART.set(Some((media.clone(), away.clone(), reconnect)));
         let recovered = recover_with_status(&mut first, &left);
         AWAY_FOR_NEXT_PART.set(None);
         let (missing, keep_plan) = recovered.unwrap();
-        assert!(keep_plan, "the rest of the take is recovered later");
-        assert!(missing.len() == 1 && missing[0].contains("isn't available"), "{missing:?}");
-        assert_eq!(clips(&first), [(120, 1_200)]);
         assert!(media.is_dir() && !away.exists());
 
-        let mut retried = engine();
-        assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), false), "the take ends after its second part");
+        let retried = if reconnect {
+            assert!(!keep_plan && missing.is_empty(), "both parts were available after reconnect: {missing:?}");
+            first
+        } else {
+            assert!(keep_plan, "the rest of the take is recovered later");
+            assert!(missing.len() == 1 && missing[0].contains("isn't available"), "{missing:?}");
+            assert_eq!(clips(&first), [(120, 1_200)]);
+            let mut retried = engine();
+            assert_eq!(recover_with_status(&mut retried, &left).unwrap(), (Vec::<String>::new(), false), "the take ends after its second part");
+            retried
+        };
         assert_eq!(clips(&retried), [(120, 1_200), (1_320, 400)], "each part once, where it was recorded");
         let s = retried.session();
         let heard: Vec<f32> = s.sources.iter().flat_map(|src| s.pool.get(src.id).unwrap().buffer.channels[0].clone()).collect();
