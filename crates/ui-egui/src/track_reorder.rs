@@ -285,11 +285,15 @@ mod tests {
                 ui.ctx(),
                 TrackDrag { track: ids[1], view, viewport_id: ViewportId::ROOT, document: app.doc_epoch, focused: false },
             );
-        });
+        })
+        .textures_delta
+        .clear();
         ctx.run_ui(input(false), |ui| {
             assert!(ui.input(|i| i.pointer.button_released(PointerButton::Primary)));
             update(&mut app, ui.ctx(), view, pane, rows(), (0.0, 0.0));
-        });
+        })
+        .textures_delta
+        .clear();
         let s = app.engine.session();
         let destination = soundcraft_model::TrackId(folder);
         assert_eq!(s.track(ids[1]).unwrap().folder, Some(destination));
