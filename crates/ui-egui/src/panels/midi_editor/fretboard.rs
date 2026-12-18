@@ -258,6 +258,7 @@ fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -
     }
     let mut hovered = None;
     let mut chosen = None;
+    let mut focused_cell = None;
     let mut child = ui.new_child(egui::UiBuilder::new().max_rect(view).layout(egui::Layout::left_to_right(egui::Align::Min)));
     egui::ScrollArea::horizontal().id_salt(base.with("scroll")).auto_shrink([false, true]).show(&mut child, |ui| {
         let width = Neck::width_for(view.width());
@@ -283,6 +284,7 @@ fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -
                 }
                 if resp.gained_focus() {
                     resp.scroll_to_me(None);
+                    focused_cell = Some(resp.rect);
                 }
                 if resp.hovered() {
                     hovered = Some(at);
@@ -294,6 +296,11 @@ fn draw_body(app: &SoundApp, ui: &mut Ui, body: Rect, base: Id, marks: &Marks) -
         }
         draw_pointer_marks(ui, &neck, cursor, hovered, ui.memory(|m| m.has_focus(cell_id(base, cursor))));
     });
+    if let Some(cell) = focused_cell {
+        // The neck's sideways area takes the whole request but keeps only its sideways part,
+        // so ask again out here for the body to scroll the focused fret into view up and down.
+        ui.scroll_to_rect(cell, None);
+    }
     let shown = hovered.unwrap_or(cursor);
     let keys = Rect::from_min_size(pos2(view.min.x, view.max.y + GAP), vec2(view.width(), KEYS_H));
     draw_keyboard(ui, keys, shown.pitch(), &marks.pitches);

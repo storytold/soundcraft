@@ -331,3 +331,44 @@ fn a_short_editor_scrolls_the_fretboard_to_its_status_line() {
     let after = status(&h);
     assert!(editor.contains_rect(after), "the status line scrolls into the editor: {after:?} in {editor:?}");
 }
+
+#[test]
+fn a_short_editor_scrolls_the_body_up_to_a_fret_focused_above_it() {
+    let (mut h, _) = harness();
+    // The editor at its smallest, floating, with the focus on string 2.
+    h.state_mut().run("ui.dock", json!({"operation": "float", "panel": "midi", "rect": [100, 100, 420, 260]})).unwrap();
+    h.run_steps(4);
+    fret_button(&h, 1, 0).focus();
+    h.run_steps(2);
+    press(&mut h, Key::ArrowDown);
+    assert!(focused_fret(&h).contains("string 2 "), "Down reaches string 2: {}", focused_fret(&h));
+    // The body's own scroll bar runs down its side: the body shows from its top.
+    let body_top = |h: &Harness<'_, SoundApp>| {
+        h.query_all_by_role(Role::ScrollBar).map(|n| n.rect()).filter(|r| r.height() > r.width()).map(|r| r.top()).fold(f32::MIN, f32::max)
+    };
+    // The wheel scrolls the body down, so string 1 goes above it.
+    h.hover_at(fret_button(&h, 2, 1).rect().center());
+    for _ in 0..10 {
+        h.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: vec2(0.0, -3.0),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        h.run_steps(1);
+    }
+    h.run_steps(10);
+    let before = fret_button(&h, 1, 0).rect();
+    assert!(before.bottom() <= body_top(&h), "string 1 starts above the scrolled body: {before:?}, body from {}", body_top(&h));
+    press(&mut h, Key::ArrowUp);
+    h.run_steps(10);
+    assert!(focused_fret(&h).contains("string 1 "), "Up moves the focus to string 1: {}", focused_fret(&h));
+    let after = fret_button(&h, 1, 0).rect();
+    let editor = h.get_by_role_and_label(Role::TabPanel, "MIDI Editor").rect();
+    assert!(
+        after.top() >= body_top(&h) && editor.contains_rect(after),
+        "and the body scrolls it back into view: {after:?}, body from {} in {editor:?}",
+        body_top(&h)
+    );
+}
