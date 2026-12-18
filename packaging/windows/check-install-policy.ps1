@@ -278,8 +278,24 @@ try {
     }
   }
   if ($policy.id -eq 'soundcraft') {
-    $component = @(Read-Rows $database 'SELECT `Condition`, `KeyPath` FROM `Component` WHERE `Component` = ''SoundcraftDesktop''' 2)
+    $component = @(Read-Rows $database 'SELECT `Condition`, `KeyPath`, `Attributes` FROM `Component` WHERE `Component` = ''SoundcraftDesktop''' 3)
     if ($component.Count -ne 1) { throw 'Missing desktop component.' }
+    # Component 0x100 and RegLocator 0x10 select the 64-bit registry view.
+    if ([int]$component[0][2] -band 0x100) { throw 'Desktop consent must be written to the 32-bit registry view on every architecture.' }
+    $desktopSearches = @(Read-Rows $database 'SELECT `Signature_`, `Root`, `Key`, `Name`, `Type` FROM `RegLocator`' 5 |
+      Where-Object { $_[0] -in 'SoundcraftUserDesktop', 'SoundcraftMachineDesktop' } |
+      ForEach-Object { $_ -join '|' })
+    $desktopProperties = @(Read-Rows $database 'SELECT `Property`, `Signature_` FROM `AppSearch`' 2 |
+      Where-Object { $_[0] -in 'SC_USER_DESKTOP', 'SC_MACHINE_DESKTOP' } |
+      ForEach-Object { $_ -join '|' })
+    if ($desktopSearches.Count -ne 2 -or
+        'SoundcraftUserDesktop|1|Software\SoundCraft|DesktopShortcut|2' -notin $desktopSearches -or
+        'SoundcraftMachineDesktop|2|Software\SoundCraft|DesktopShortcut|2' -notin $desktopSearches -or
+        $desktopProperties.Count -ne 2 -or
+        'SC_USER_DESKTOP|SoundcraftUserDesktop' -notin $desktopProperties -or
+        'SC_MACHINE_DESKTOP|SoundcraftMachineDesktop' -notin $desktopProperties) {
+      throw 'Desktop consent searches must read the same 32-bit registry view as the component and match the selected hive.'
+    }
     $key = @(Read-Rows $database ("SELECT ``Root``, ``Key``, ``Name``, ``Value`` FROM ``Registry`` WHERE ``Registry`` = '{0}'" -f $component[0][1]) 4)
     if ($key.Count -ne 1 -or ($key[0] -join '|') -ne '-1|Software\SoundCraft|DesktopShortcut|#1') {
       throw 'Desktop consent must use a context-sensitive registry key path.'
