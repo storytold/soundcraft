@@ -127,7 +127,7 @@ fn midi_input_filter_menu_stages_edits_and_escape_discards_them() {
 
 #[test]
 fn midi_input_filter_ok_applies_the_selected_kind_once() {
-    let mut h = harness(|app| {
+    let h = harness(|app| {
         app.engine.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": []})).unwrap();
         menus::invoke_menu(app, "setup.midi_input_filter", "Setup > MIDI > MIDI Input Filter...");
     });
