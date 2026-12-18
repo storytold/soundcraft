@@ -1242,8 +1242,8 @@ mod tests {
         let ctx = egui::Context::default();
         let screen = Rect::from_min_size(Pos2::ZERO, vec2(200.0, 120.0));
         let widget = Rect::from_min_size(Pos2::ZERO, vec2(120.0, 100.0));
-        let id = egui::Id::new("release_pass_drag");
-        let mut pass = |events| {
+        let id = egui::Id::unique("release_pass_drag");
+        let pass = |events| {
             let mut response_state = (false, false, None);
             let mut output = ctx.run_ui(egui::RawInput { screen_rect: Some(screen), events, ..Default::default() }, |ui| {
                 let response = ui.interact(widget, id, Sense::click_and_drag());
@@ -1256,6 +1256,7 @@ mod tests {
         let start = pos2(20.0, 20.0);
         let mid_drag = pos2(40.0, 20.0);
         let release = pos2(72.0, 20.0);
+        let _ = pass(Vec::new());
         pass(vec![
             egui::Event::PointerMoved(start),
             egui::Event::PointerButton { pos: start, button: egui::PointerButton::Primary, pressed: true, modifiers: egui::Modifiers::NONE },
