@@ -726,6 +726,19 @@ impl PluginMarks {
     /// off). When the file can't be written the changes still hold for this run, and the reason comes back.
     pub fn set_changes(&mut self, mark: Mark, changes: &[(String, bool)]) -> Result<(), String> {
         self.changes += 1;
+        // Keep the last explicit value for each key, represented once. Repeated input ids
+        // must not multiply pending overlays or their retry authority.
+        let mut normalized: Vec<(String, bool)> = Vec::new();
+        let mut positions = std::collections::HashMap::new();
+        for (id, value) in changes {
+            if let Some(position) = positions.get(id.as_str()).copied() {
+                normalized[position].1 = *value;
+            } else {
+                positions.insert(id.as_str(), normalized.len());
+                normalized.push((id.clone(), *value));
+            }
+        }
+        let changes = normalized.as_slice();
         let temp = self.dir.as_ref().map(|dir| Self::temp_path(dir));
         let retryable = temp.as_deref().is_some_and(|tmp| self.may_retry(tmp));
         let ids: std::collections::HashSet<&str> = changes.iter().map(|(id, _)| id.as_str()).collect();
@@ -813,9 +826,19 @@ impl PluginMarks {
                 current_keys.sort();
                 current_keys.dedup();
                 advance_revisions(&mut current_only, &current_keys);
+                if included.iter().any(|pending| !self.pending_matches(pending, &current_only)) {
+                    return Err(Refusal::TooLarge(format!(
+                        "plugin favorites would be larger than {MAX_PREFS_BYTES} bytes while preserving pending marks"
+                    )));
+                }
                 let text = match serialize(&current_only) {
                     Ok(text) => text,
                     Err(Refusal::TooLarge(_)) => {
+                        if !included.is_empty() {
+                            return Err(Refusal::TooLarge(format!(
+                                "plugin favorites would be larger than {MAX_PREFS_BYTES} bytes while preserving pending marks"
+                            )));
+                        }
                         // Keep the pre-existing user-data cap authoritative. A bounded ledger
                         // may be compacted with a fresh lineage, which invalidates old proofs.
                         current_only.lineage = Some(Self::next_lineage());
@@ -1125,6 +1148,55 @@ mod retry_order_tests {
     }
 
     #[test]
+    fn cap_fallback_preserves_an_eligible_retry_for_a_later_smaller_save() {
+        let lengths = |recent_len: usize| {
+            let mut baseline = versioned_settings();
+            baseline.recent = vec!["x".repeat(recent_len)];
+            let mut current_only = baseline.clone();
+            current_only.apply(&(Mark::Hidden, "room_reverb".into(), true));
+            advance_revisions(&mut current_only, &[PluginMarks::revision_key(Mark::Hidden, "room_reverb")]);
+            let mut with_retry = baseline.clone();
+            with_retry.apply(&(Mark::Hidden, "room_reverb".into(), true));
+            with_retry.apply(&(Mark::Favorite, "compressor".into(), true));
+            advance_revisions(
+                &mut with_retry,
+                &[PluginMarks::revision_key(Mark::Hidden, "room_reverb"), PluginMarks::revision_key(Mark::Favorite, "compressor")],
+            );
+            (baseline, serde_json::to_vec(&current_only).unwrap().len(), serde_json::to_vec(&with_retry).unwrap().len())
+        };
+        let (mut low, mut high) = (0, MAX_PREFS_BYTES as usize);
+        while low < high {
+            let mid = low + (high - low + 1) / 2;
+            if lengths(mid).1 as u64 <= MAX_PREFS_BYTES {
+                low = mid;
+            } else {
+                high = mid - 1;
+            }
+        }
+        let (baseline, current_size, combined_size) = lengths(low);
+        assert!((current_size as u64) <= MAX_PREFS_BYTES);
+        assert!((combined_size as u64) > MAX_PREFS_BYTES, "retry changes the fallback branch");
+        let dir = settings_dir("cap-pending-retention");
+        std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&baseline).unwrap()).unwrap();
+        let mut marks = PluginMarks::new(&dir);
+        assert!(marks.read(true, false).is_none());
+        defer_favorite(&mut marks, &dir);
+        save(&mut marks, &dir, &[(Mark::Hidden, "room_reverb", true)]);
+        assert_eq!(marks.unsaved.len(), 1, "current-only cap fallback leaves eligible retry queued");
+        assert!(marks.unsaved[0].retryable);
+
+        assert!(marks.note_recent("delay").is_ok(), "smaller later save can serialize the pending retry");
+        assert!(marks.unsaved.is_empty());
+        let mut fresh = PluginMarks::new(&dir);
+        assert!(fresh.read(true, false).is_none());
+        assert!(fresh.current().is_favorite("compressor"));
+        assert!(fresh.current().is_hidden("room_reverb"));
+        assert_eq!(fresh.current().recent().first().map(String::as_str), Some("delay"));
+        assert!(fresh.current().recent().len() <= RECENT_CAP);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn denied_same_key_override_keeps_retry_authority_separate() {
         let dir = settings_dir("run-only-override");
         std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
@@ -1144,12 +1216,36 @@ mod retry_order_tests {
         assert!(fresh.current().is_favorite("compressor"), "the original authorized retry was retained");
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn repeated_batch_ids_keep_last_value_and_one_authorized_retry() {
+        let dir = settings_dir("duplicate-batch-ids");
+        std::fs::write(dir.join(PREFS_FILE), serde_json::to_vec(&versioned_settings()).unwrap()).unwrap();
+        let roots = crate::file_access::AutomationRoots::new(&[dir.as_path()], &[dir.as_path()]).unwrap().unwrap();
+        let read_only = crate::file_access::AutomationRoots::denying_writes_in(&roots, &dir);
+        let mut marks = PluginMarks::new(&dir);
+        assert!(marks.read(true, false).is_none());
+        defer_favorite(&mut marks, &dir);
+        crate::file_access::confine(Some(&read_only), || {
+            assert!(marks.set_changes(Mark::Favorite, &[("compressor".into(), false), ("compressor".into(), true)]).is_err());
+            assert!(marks.current().is_favorite("compressor"), "last repeated value is shown");
+            assert_eq!(marks.unsaved.len(), 1, "one prior authorized retry is retained");
+            assert_eq!(marks.run_only.len(), 1, "the repeated batch contributes one display override");
+            assert!(marks.unsaved[0].retryable);
+            assert!(marks.run_only[0].value);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 /// The file's bytes, read no further than one byte past [`MAX_PREFS_BYTES`].
 fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = crate::io::read_file_capped(path, MAX_PREFS_BYTES).map_err(|e| e.to_string())?;
-    if bytes.len() as u64 > MAX_PREFS_BYTES { Err(too_large()) } else { Ok(bytes) }
+    if bytes.len() as u64 > MAX_PREFS_BYTES {
+        Err(too_large())
+    } else {
+        Ok(bytes)
+    }
 }
 
 /// Tells one file's contents from another's within this run.
