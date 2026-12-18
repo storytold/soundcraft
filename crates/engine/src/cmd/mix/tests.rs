@@ -664,25 +664,45 @@ fn a_move_is_one_undo_step_for_both_tracks() {
     assert_eq!(lanes(&e, "Gtr", 1), vox);
 }
 
+/// An instrument plugin gets no MIDI in an insert slot, whatever the track (a MIDI track included,
+/// which the transfer rule once allowed), so no transfer puts one there.
 #[test]
 fn an_instrument_insert_only_goes_to_a_midi_track() {
-    let mut e = Engine::default();
-    e.execute("track.new", &json!({"count": 1, "name": "Keys", "kind": "midi"})).unwrap();
-    e.execute("track.new", &json!({"count": 1, "name": "Pad", "kind": "midi"})).unwrap();
-    e.execute("track.new", &json!({"count": 1, "name": "Gtr"})).unwrap();
-    e.execute("mix.insert", &json!({"track": "Keys", "slot": "a", "plugin": "subtractive_synth"})).unwrap();
-    let synth = insert_at(&e, "Keys", 0);
+    let mut e = many_track_session();
+    e.execute("track.new", &json!({"kind": "instrument", "name": "Synth"})).unwrap();
+    let synth_id = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap().id;
+    let id = e.session().track_by_name("A").unwrap().id;
+    e.session_mut().track_mut(id).unwrap().mixer.inserts[0] = Some(Insert::new(synth_id));
+    let steps = e.undo_history().len();
     // A host reads the state of the plugins a command names as moving before it runs: none for a
     // transfer the command refuses, so the refusal it reports is the real one.
-    let moved =
-        |e: &Engine, to: &str| e.plugin_slots_moved("mix.insert_transfer", &json!({"track": "Keys", "slot": "a", "to_track": to, "to_slot": "a"}));
-    assert!(moved(&e, "Gtr").is_empty(), "not onto an audio track");
-    assert!(!moved(&e, "Pad").is_empty(), "onto a MIDI track");
-    let err = e.execute("mix.insert_transfer", &json!({"track": "Keys", "slot": "a", "to_track": "Gtr", "to_slot": "a", "copy": true})).unwrap_err();
-    assert!(err.to_string().contains("MIDI"), "{err}");
-    assert_eq!(insert_at(&e, "Gtr", 0), None);
-    e.execute("mix.insert_transfer", &json!({"track": "Keys", "slot": "a", "to_track": "Pad", "to_slot": "a", "copy": true})).unwrap();
-    assert_eq!(insert_at(&e, "Pad", 0), synth);
+    for to in ["Keys", "C", "Synth"] {
+        let p = json!({"track": "A", "slot": "a", "to_track": to, "to_slot": "d", "copy": true});
+        assert!(e.plugin_slots_moved("mix.insert_transfer", &p).is_empty(), "{to}");
+        let err = e.execute("mix.insert_transfer", &p).unwrap_err();
+        let why = if to == "Keys" { "no inserts on this kind of track" } else { "instrument slot" };
+        assert!(err.to_string().contains(why), "{to}: {err}");
+    }
+    assert_eq!(insert_at(&e, "C", 3), None);
+    assert_eq!(insert_at(&e, "Keys", 3), None);
+    assert_eq!(insert_at(&e, "Synth", 3), None);
+    assert_eq!(e.undo_history().len(), steps);
+}
+
+#[test]
+fn a_transfer_only_goes_to_a_track_that_takes_inserts() {
+    let mut e = many_track_session();
+    let steps = e.undo_history().len();
+    // The effect (B's slot c) can't go to a MIDI or VCA track, which take no inserts.
+    for (to, copy) in [("Keys", false), ("V", true)] {
+        let p = json!({"track": "B", "slot": "c", "to_track": to, "to_slot": "d", "copy": copy});
+        assert!(e.plugin_slots_moved("mix.insert_transfer", &p).is_empty(), "{to}");
+        let err = e.execute("mix.insert_transfer", &p).unwrap_err();
+        assert!(err.to_string().contains("no inserts on this kind of track"), "{to}: {err}");
+    }
+    assert_eq!(e.undo_history().len(), steps);
+    e.execute("mix.insert_transfer", &json!({"track": "B", "slot": "c", "to_track": "C", "to_slot": "d", "copy": true})).unwrap();
+    assert!(insert_at(&e, "C", 3).is_some());
 }
 
 #[test]

@@ -593,8 +593,8 @@ pub struct SoundApp {
     /// A plugin just picked or moved, opened once the audio engine has its instance (see
     /// [`DeferredOpen`]).
     pub(crate) pending_open: Option<DeferredOpen>,
-    /// The document epoch, and what the source held, when the current insert, send or
-    /// instrument drag started: a drop after either changed (another session opened, an Undo
+    /// The document epoch, and what the source held, when the current insert drag
+    /// started: a drop after either changed (another session opened, an Undo
     /// mid-drag) moves nothing.
     pub(crate) drag_origin: Option<(u64, String)>,
     last_rev: u64,

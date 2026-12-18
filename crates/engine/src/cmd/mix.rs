@@ -6,7 +6,7 @@ use super::{
 
 use crate::{Engine, EngineError, Result, cmd};
 use serde_json::{Value, json};
-use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId, TrackKind};
+use soundcraft_model::{AutoParam, AutomationLane, AutomationMode, INSERT_SLOTS, Insert, SEND_SLOTS, SendSlot, Session, TrackId};
 
 /// Commands for mixer controls, with live input toggles kept outside document history.
 pub fn specs() -> Vec<CommandSpec> {
@@ -754,10 +754,15 @@ fn insert_transfer_checked(e: &Engine, p: &Value) -> Result<((TrackId, usize), (
     }
     let s = e.session();
     let ins = s.track(t).ok_or_else(|| bad(CMD, "no track"))?.mixer.inserts.get(from).cloned().flatten().ok_or_else(|| bad(CMD, "empty slot"))?;
-    let to_kind = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?.kind;
-    // An instrument insert plays the MIDI of a MIDI track; anywhere else it would get none.
-    if super::clap::plugin_info(&ins.plugin).is_some_and(|i| i.is_instrument) && to_kind != TrackKind::Midi {
-        return Err(bad(CMD, "an instrument plugin can only go on a MIDI track"));
+    let to_track = s.track(to_t).ok_or_else(|| bad(CMD, "no track"))?;
+    // The same rule as `mix.insert`: only audio-path tracks have inserts, and those get audio only,
+    // so an instrument plugin there would play nothing.
+    let reason = match super::clap::plugin_info(&ins.plugin) {
+        Some(info) => insert_unsuitable(to_track, info),
+        None => (!to_track.kind.is_audio_path()).then_some("no inserts on this kind of track"),
+    };
+    if let Some(reason) = reason {
+        return Err(bad(CMD, reason));
     }
     Ok(((t, from), (to_t, to), copy))
 }

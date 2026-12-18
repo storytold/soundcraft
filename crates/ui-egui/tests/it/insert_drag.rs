@@ -257,23 +257,44 @@ fn a_drop_onto_a_plugin_whose_state_cant_be_read_is_refused() {
     }
 }
 
-/// An instrument plugin on a MIDI track's insert goes on no audio track: the drop changes nothing
-/// and says why under the slot (the Mix window has no status line), announced as an alert.
+/// An instrument plugin gets no MIDI in an insert slot, so a drop of one onto another slot changes
+/// nothing and says why under the slot (the Mix window has no status line), announced as an alert.
 #[test]
 fn a_refused_drop_says_why_under_the_slot() {
     let mut h = mix();
-    h.state_mut().run("track.new", json!({"count": 1, "name": "Keys", "kind": "midi"})).unwrap();
-    h.state_mut().run("mix.insert", json!({"track": "Keys", "slot": "a", "plugin": "drum_synth"})).unwrap();
+    put_synth(&mut h, "Gtr", 0);
     h.run_steps(3);
     let before = insert(&h, "Vox", 2);
-    let (from, to) = (slot(&h, 'A', "Keys"), slot(&h, 'C', "Vox"));
+    let (from, to) = (slot(&h, 'A', "Gtr"), slot(&h, 'C', "Vox"));
     drag(&mut h, from, to);
     drop(&mut h, to);
     assert_eq!(insert(&h, "Vox", 2), before, "nothing moves");
-    assert!(insert(&h, "Keys", 0).is_some());
-    let notice = h.get_by_label_contains("MIDI track");
+    assert!(insert(&h, "Gtr", 0).is_some());
+    let notice = h.get_by_label_contains("instrument slot");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= to.bottom(), "the reason shows under the slot it was dropped on");
+}
+
+/// A move or copy that goes through is said to screen readers: the slots it changes may be away
+/// from the focus.
+#[test]
+fn a_move_is_announced() {
+    let mut h = mix();
+    let before = h.state().ui.announcements;
+    let (from, to) = (slot(&h, 'A', "Vox"), slot(&h, 'B', "Gtr"));
+    drag(&mut h, from, to);
+    drop(&mut h, to);
+    let ui = &h.state().ui;
+    assert!(ui.announcements > before);
+    assert_eq!(ui.announcement, ui.status);
+    assert!(ui.status.starts_with("Moved"), "{}", ui.status);
+}
+
+/// Puts an instrument plugin in an insert slot, which no command does (it would play nothing there).
+fn put_synth(h: &mut Harness<'_, SoundApp>, track: &str, slot: usize) {
+    let e = &mut h.state_mut().engine;
+    let id = e.session().track_by_name(track).unwrap().id;
+    e.session_mut().track_mut(id).unwrap().mixer.inserts[slot] = Some(Insert::new("drum_synth"));
 }
 
 /// A drag with the secondary button (the one that opens the menu) moves nothing.
@@ -362,12 +383,11 @@ fn a_moved_kept_window_stays_kept() {
 #[test]
 fn a_menu_move_refused_onto_a_hidden_slot_says_why() {
     let mut h = mix();
-    h.state_mut().run("track.new", json!({"count": 1, "name": "Keys", "kind": "midi"})).unwrap();
-    h.state_mut().run("mix.insert", json!({"track": "Keys", "slot": "a", "plugin": "drum_synth"})).unwrap();
+    put_synth(&mut h, "Gtr", 0);
     h.run_steps(3);
     assert!(h.query_by_label("Insert F for Vox").is_none(), "F to J are hidden");
-    let source = slot(&h, 'A', "Keys");
-    h.get_by_label("Insert A for Keys").click_secondary();
+    let source = slot(&h, 'A', "Gtr");
+    h.get_by_label("Insert A for Gtr").click_secondary();
     h.run_steps(3);
     let menu = h.get_by_label("Move to").rect();
     h.get_by_label("Move to").hover();
@@ -377,7 +397,7 @@ fn a_menu_move_refused_onto_a_hidden_slot_says_why() {
     h.query_all_by_label_contains("Insert F").find(|n| n.accesskit_node().label().is_some_and(|l| !l.contains(" for "))).unwrap().click();
     h.run_steps(3);
     assert_eq!(insert(&h, "Vox", 5), None, "nothing moves");
-    let notice = h.get_by_label_contains("MIDI track");
+    let notice = h.get_by_label_contains("instrument slot");
     assert_eq!(notice.accesskit_node().role(), egui::accesskit::Role::Alert);
     assert!(notice.rect().top() >= source.bottom(), "the reason shows under the slot whose menu it is");
 }

@@ -96,8 +96,6 @@ pub fn separate_closed(app: &mut SoundApp) {
     app.ui.window = crate::MainWindow::Mix;
 }
 
-/// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
-/// less video tracks, which have no mixer.
 /// A `Move to` or `Copy to` list of destinations, scrolled when it is taller than the window
 /// (a menu doesn't scroll by itself, so the last ones would be out of reach).
 pub(super) fn scrolled_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
@@ -112,6 +110,8 @@ pub(super) fn keep_in_view(entry: &egui::Response) {
     }
 }
 
+/// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
+/// less video tracks, which have no mixer.
 pub(crate) fn in_mix(s: &Session, t: &Track) -> bool {
     t.kind != TrackKind::Video && s.track_shown(t)
 }

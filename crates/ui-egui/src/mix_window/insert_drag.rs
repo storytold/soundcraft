@@ -4,8 +4,8 @@
 //! cancels a drag, and so does a change under it (an Undo, another session opened): the drop then
 //! moves nothing. A drag takes the primary button only, and only its release drops. A drag
 //! doesn't start with Cmd/Ctrl or Shift held: those keys belong to the slot's bypass gestures,
-//! a Cmd/Ctrl drag over slots among them (#2233). A move the engine refuses (an instrument plugin onto a track that isn't
-//! a MIDI track) changes nothing and says why in a notice under the slot. Without a pointer, the
+//! a Cmd/Ctrl drag over slots among them (#2233). A move the engine refuses (a track that takes no inserts, or an instrument
+//! plugin, which gets no MIDI in an insert slot) changes nothing and says why in a notice under the slot. Without a pointer, the
 //! insert's menu has the same moves (`Move to` and `Copy to`, see `plugin_menu`).
 
 use super::{SoundApp, Stroke, Tokens, TrackId, Ui, json};
@@ -46,10 +46,17 @@ pub(super) fn drag_and_drop(app: &mut SoundApp, ui: &Ui, resp: &Response, r: Rec
     }
 }
 
-/// What `slot` holds, as it was when a drag picked it up.
+/// What `slot` holds, as it was when a drag picked it up. The plugin's stored state is left out:
+/// a plugin reporting a change in its own state during the drag is no change to what was picked
+/// up (the move reads the live state anyway), and the state may be large. A state given to the
+/// slot on purpose (another session, a caller replacing it) changes the slot's state generation,
+/// which is in the snapshot instead.
 fn picked_up(app: &SoundApp, slot: InsertDrag) -> String {
-    let ins = app.engine.session().track(slot.track).and_then(|t| t.mixer.inserts.get(slot.slot).cloned().flatten());
-    serde_json::to_string(&ins).unwrap_or_default()
+    let mut ins = app.engine.session().track(slot.track).and_then(|t| t.mixer.inserts.get(slot.slot).cloned().flatten());
+    if let Some(ins) = ins.as_mut() {
+        ins.state = None;
+    }
+    serde_json::to_string(&(ins, app.engine.state_generation(slot.track, slot.slot))).unwrap_or_default()
 }
 
 /// The refusal of a drop whose source changed while it was dragged, put on the status line too.
@@ -90,6 +97,9 @@ pub(crate) fn drop_insert(app: &mut SoundApp, from: InsertDrag, to: InsertDrag, 
     } else {
         crate::localized_format!("Moved {name} to {place}", name = name(app), place = place)
     };
+    // The slot a move empties, or fills, may be away from the focus: say it.
+    app.ui.announcement = app.ui.status.clone();
+    app.ui.announcements += 1;
     if !copy {
         follow(app, src, dst);
     }
