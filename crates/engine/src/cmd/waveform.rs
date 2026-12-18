@@ -16,7 +16,7 @@ pub fn specs() -> Vec<CommandSpec> {
         "Edit Waveform",
         [],
         None,
-        "{clip, start, end, operation: gain|silence|reverse|fade_in|fade_out|trim|band|repair, db?, low_hz?, high_hz?, points?, brush_ms?, brush_hz?, strength?} — clip-relative sample range [start, end). Band and gain require db (-96..24). Band and repair use frequency limits or [sample, Hz] points. Repair strength 0..1.",
+        "{clip, start, end, channel?, operation: gain|silence|reverse|fade_in|fade_out|trim|band|repair, db?, low_hz?, high_hz?, points?, additional?, brush_ms?, brush_hz?, strength?} — clip-relative sample range [start, end). Band and gain require db (-96..24). Band and repair use frequency limits or [sample, Hz] points. Repair strength 0..1.",
         has_selection,
         edit
     )]
@@ -149,6 +149,9 @@ pub fn monitor(s: &Session, p: &Value, mode: &str) -> Result<(Session, soundcraf
     }
     let channels: Vec<_> =
         data.into_iter().enumerate().filter(|(i, _)| selected.is_none_or(|c| c == *i)).map(|(_, ch)| ch[range.clone()].to_vec()).collect();
+    if channels.iter().flatten().any(|x| !x.is_finite()) {
+        return Err(bad(EDIT, "Non-finite preview audio"));
+    }
     let mut out = Session { sample_rate: s.sample_rate, ..Session::default() };
     let format = if channels.len() == 1 { ChannelFormat::Mono } else { ChannelFormat::Stereo };
     let src = crate::io::add_source(&mut out, "Preview", AudioBuffer { sample_rate: s.sample_rate.hz(), channels }, None, FileFormat::Wav);
@@ -340,7 +343,7 @@ pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session) {
     for (id, source) in stale {
         let s = e.session_mut();
         super::clip::clear_warp(s, id);
-        s.edit.values.remove(&format!("wave_private.{source}"));
+        retire_private(e, Some(soundcraft_model::SourceId(source)));
     }
 }
 
@@ -398,6 +401,9 @@ pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_m
 fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate::ClipboardAudio, detached: bool) -> Result<()> {
     let ids = || std::iter::once(id).chain(media.2.iter().rev().map(|(key, _)| *key));
     if !detached && s.pool.get(id).is_some_and(|a| std::sync::Arc::ptr_eq(a, &media.1)) {
+        if let Some(stream) = soundcraft_mix::streamed(&media.1) {
+            authorize_stream(&stream)?;
+        }
         return Ok(());
     }
     if let Some(roots) = crate::file_access::current()
@@ -460,7 +466,7 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
     }
     let mut remap = std::collections::BTreeMap::new();
     for (old, media) in std::mem::take(&mut cb.retained_audio) {
-        if !cb.tracks.iter().flatten().any(|c| matches!(c.content,ClipContent::Audio{source,..} if source==old)) {
+        if !checked.contains(&old) {
             continue;
         }
         let same = |id| e.session().pool.get(id).is_some_and(|audio| std::sync::Arc::ptr_eq(audio, &media.1));
@@ -519,7 +525,7 @@ fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
             // different project must never keep unused private media alive.
             && !e.clipboard.retained_audio.iter().any(|(key,media)|{
               let used=*key==old || media.2.iter().any(|(n,_)|*n==old);
-              used && (e.clipboard.audio_detached || e.clipboard.cut_from.is_some()) && s.pool.get(old).is_some_and(|a|media.knows(a)||e.clipboard.audio_detached)
+              used && (e.clipboard.audio_detached || e.clipboard.cut_from.is_some()) && s.pool.get(old).is_some_and(|a|media.knows(a))
             })
             && (e.clipboard.audio_detached || e.clipboard.retained_audio.contains_key(&old)
                 || !e.clipboard.tracks.iter().flatten().any(|c|c.source()==Some(old)))
