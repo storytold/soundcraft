@@ -9,7 +9,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
 use craft_audio::ui::response::{NodeOutput, PlotAxis, PlotCurve, PlotKind, PlotNode, ResponsePlot};
-use craft_behavior::Mixed;
+use craft_behavior::{CancelReason, Mixed};
 use craft_ui::contract::{Bind, Show as _, Validity};
 use serde_json::{Map, Value, json};
 use soundcraft_dsp::{EqBand, EqView, PluginInfo};
@@ -69,25 +69,19 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         .nodes(nodes)
         .show(ui);
     let wheeled = wheel_run(ui, (tid, slot), view, &shown.nodes);
-    // The response plot reports Escape as a cancellation on the node that owned the gesture.
-    // Match only that band's move key, so wheel, keyboard, ended, and other-insert steps stay intact.
-    let cancelled_move = view
-        .bands
-        .iter()
-        .zip(&shown.nodes)
-        .find_map(|(band, out)| out.edit.escaped.then(|| format!("eq_node:{}:{slot}:{}:move:0", tid.0, band.freq)));
-    if let Some(key) = cancelled_move {
-        app.engine.cancel_merge(&key);
-        return;
-    }
-    let changes: Vec<(&EqBand, Change)> =
-        view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|c| (band, c))).collect();
-    for (band, change) in changes {
+    let changes: Vec<(&EqBand, &NodeOutput, Change)> =
+        view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|change| (band, out, change))).collect();
+    for (band, out, change) in changes {
         // A change that sets nothing (a drag held at a band's end) is no edit: it only closes the step.
         if !change.params.is_empty() {
-            // The wheel's turns are one step for as long as the pointer stays on the node.
+            // Escape cancels only this node's move gesture. If the engine no longer owns that
+            // merge, keep the plotted restoration as an ordinary parameter change.
             let run = if change.what == "q" { wheeled } else { 0 };
             let merge = format!("eq_node:{}:{slot}:{}:{}:{run}", tid.0, band.freq, change.what);
+            let escaped = change.what == "move" && out.edit.events.cancel_reason() == Some(CancelReason::Escape);
+            if escaped && app.engine.cancel_merge(&merge) {
+                continue;
+            }
             if let Err(e) = app.engine.execute_merged("mix.insert_params", &json!({"track": tid.0, "slot": slot, "params": change.params}), &merge) {
                 app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
             }
