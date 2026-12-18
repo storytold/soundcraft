@@ -232,15 +232,32 @@ fn plugin_search(ui: &mut Ui, search: &MenuSearch, instruments: bool) -> Option<
     if clap.is_none() || vst3.is_none() {
         ui.separator();
         ui.horizontal(|ui| {
-            if clap.is_none() && ui.small_button(crate::localization::text("Scan CLAP")).clicked() {
-                soundcraft_clap_host::scan();
+            if clap.is_none() {
+                search_scan_state(ui, crate::localization::text("Scan CLAP"), soundcraft_clap_host::scan_progress(), || {
+                    let _ = soundcraft_clap_host::scan_in_background();
+                });
             }
-            if vst3.is_none() && ui.small_button(crate::localization::text("Scan VST3")).clicked() {
-                soundcraft_vst3_host::scan();
+            if vst3.is_none() {
+                search_scan_state(ui, crate::localization::text("Scan VST3"), soundcraft_vst3_host::scan_progress(), || {
+                    let _ = soundcraft_vst3_host::scan_in_background();
+                });
             }
         });
     }
     picked.map(|i| built_in.get(i).map_or_else(|| hosted[i - built_in.len()].0.id.clone(), |p| p.id.to_string()))
+}
+
+/// One format's scan state under Search's results. A scan already running is progress, never a
+/// blocking scan call; a scan not started gets its own button, independent of the other format.
+fn search_scan_state(ui: &mut Ui, scan_label: &str, progress: Option<(usize, usize)>, start: impl FnOnce()) {
+    match progress {
+        Some((done, total)) => scanning_label(ui, done, total),
+        None if ui.small_button(scan_label).clicked() => {
+            start();
+            ui.ctx().request_repaint();
+        }
+        None => {}
+    }
 }
 
 /// A picker menu's search field. It has the keyboard as soon as the menu opens and starts empty
@@ -450,5 +467,37 @@ mod tests {
         let s = insert_summary(&r);
         assert!(s.contains("slot in use (1)") && s.contains("no inserts on this kind of track (1)"), "{s}");
         assert!(!insert_summary(&json!({"plugin": "no.such", "inserted": [{}], "skipped": []})).contains("skipped"));
+    }
+
+    /// Search keeps each format's scan state apart: CLAP can report progress while VST3 is still a
+    /// scan action, and starting VST3 changes only VST3's row.
+    #[test]
+    fn each_formats_search_scan_progresses_independently() {
+        use egui_kittest::{Harness, kittest::Queryable};
+        use std::sync::{Arc, Mutex};
+
+        let vst3_progress = Arc::new(Mutex::new(None::<(usize, usize)>));
+        let ui_progress = Arc::clone(&vst3_progress);
+        let mut h = Harness::builder().with_context_setup(|ctx| crate::fonts::install(ctx, true)).build_ui(move |ui| {
+            ui.horizontal(|ui| {
+                search_scan_state(ui, "Scan CLAP", Some((1, 4)), || {});
+                let progress = ui_progress.lock().map(|p| *p).unwrap_or(None);
+                let started = Arc::clone(&ui_progress);
+                search_scan_state(ui, "Scan VST3", progress, move || {
+                    if let Ok(mut p) = started.lock() {
+                        *p = Some((0, 2));
+                    }
+                });
+            });
+        });
+        h.run();
+        assert!(h.query_by_label("Scanning plugins… 1 / 4").is_some(), "CLAP reports its own progress");
+        assert!(h.query_by_label("Scan VST3").is_some(), "VST3 can still start independently");
+
+        h.get_by_label("Scan VST3").click();
+        h.run_steps(2);
+        assert!(h.query_by_label("Scanning plugins… 1 / 4").is_some(), "starting VST3 did not replace CLAP's progress");
+        assert!(h.query_by_label("Scanning plugins… 0 / 2").is_some(), "VST3 reports its own progress");
+        assert!(h.query_by_label("Scan VST3").is_none());
     }
 }

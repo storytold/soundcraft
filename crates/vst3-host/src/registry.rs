@@ -649,6 +649,12 @@ pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     lock().scanned.clone()
 }
 
+/// Progress of a scan already running, without starting one.
+pub fn scan_progress() -> Option<(usize, usize)> {
+    let r = lock();
+    (r.scanning || r.background).then(crate::isolated::progress)
+}
+
 pub fn rescan() -> Vec<Vst3Descriptor> {
     let mut r = wait_idle(lock());
     r.scanned = None;
@@ -890,6 +896,38 @@ mod tests {
             Walk::default()
         });
         assert!(!r.scanning, "and no longer scanning after it");
+    }
+
+    /// The interactive insert path asks `plugin_info` for a plugin already running (whose info is
+    /// cached). That question is answered while a scan owns the scanning state: only scanning a
+    /// plugin not yet known may wait for the scan.
+    #[test]
+    fn plugin_info_for_a_running_insert_answers_while_a_scan_is_busy() {
+        const ID: &str = "vst3:11111111111111111111111111111111";
+        let info: &'static PluginInfo = Box::leak(Box::new(PluginInfo {
+            id: ID,
+            name: "Scan During Insert",
+            short_name: "ScanIns",
+            category: soundcraft_dsp::Category::Other,
+            params: &[],
+            is_instrument: false,
+            audiosuite: false,
+        }));
+        lock().infos.insert(ID.into(), (desc(ID, Path::new("Scanning.vst3")), info));
+        let (r, answered) = unlocked(wait_idle(lock()), false, || {
+            let (tx, rx) = std::sync::mpsc::channel();
+            let probe = std::thread::spawn(move || {
+                let found = plugin_info(ID).is_some_and(|i| std::ptr::eq(i, info));
+                let _ = tx.send(found);
+            });
+            let answered = rx.recv_timeout(Duration::from_secs(5)).unwrap_or(false);
+            if answered {
+                let _ = probe.join();
+            }
+            answered
+        });
+        drop(r);
+        assert!(answered, "a running insert's cached plugin info does not wait for the scan");
     }
 
     #[test]
