@@ -352,11 +352,12 @@ fn load_open(
     aaf_frames: Option<u64>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
-    let file_identity = file.try_clone().ok().map(Arc::new);
+
     let (verified, digest) = verified::Verified::new(file).map_err(|e| fail(&e))?;
     if expected.is_some_and(|d| d != digest) {
         return Err(fail(&"its audio changed since the session was saved"));
     }
+    let file_identity = Some(verified.file.clone());
     let bytes = Arc::new(verified);
     let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
