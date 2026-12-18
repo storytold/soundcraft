@@ -38,6 +38,7 @@ pub(crate) struct Editor {
     tools: Tools,
     clip: ClipId,
     key: (SourceId, i64, i64),
+    displayed: std::sync::Weak<soundcraft_model::SourceAudio>,
     rhythm: rhythm::Rhythm,
     audio: Vec<Vec<f32>>,
     selection: Range<usize>,
@@ -62,8 +63,13 @@ fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
     (clip.stretch == 1.0).then_some((source, offset, clip.length))
 }
 
+impl Editor {
+    fn matches_audio(&self, app: &SoundApp) -> bool {
+        app.engine.session().pool.get(self.key.0).is_some_and(|a| std::ptr::eq(std::sync::Arc::as_ptr(a), self.displayed.as_ptr()))
+    }
+}
 pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
-    if p["value"] != false && soundcraft_engine::file_access::current().is_some() {
+    if soundcraft_engine::file_access::current().is_some() {
         return Err(text("Open the waveform editor locally").to_owned());
     }
     if app.wave_origin.is_some() {
@@ -130,7 +136,8 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         }
         return;
     };
-    if current != ed.key {
+    let replaced = current == ed.key && !ed.matches_audio(app);
+    if current != ed.key || replaced {
         match Editor::at_page(app, ed.clip, if current.2 == ed.key.2 { ed.page } else { 0 }) {
             Ok(mut fresh) => {
                 if current.2 == ed.key.2 {
@@ -145,6 +152,11 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
                 fresh.studio.scan = Value::Null;
                 fresh.db = ed.db;
                 ed = fresh;
+                if replaced {
+                    app.wave_editor = Some(ed);
+                    ctx.request_repaint();
+                    return;
+                }
             }
             Err(msg) => {
                 app.ui.status = msg;
@@ -201,6 +213,7 @@ impl Editor {
             page,
             path: String::new(),
             tools: Tools::default(),
+            displayed: std::sync::Arc::downgrade(app.engine.session().pool.get(key.0).ok_or_else(|| text("Missing audio").to_owned())?),
             key,
             rhythm: Default::default(),
             audio,
@@ -283,7 +296,7 @@ impl Editor {
                 self.set_view(0..n);
             }
         });
-        if key(app, self.clip) != Some(self.key) {
+        if key(app, self.clip) != Some(self.key) || !self.matches_audio(app) {
             ui.ctx().request_repaint();
             return;
         }
@@ -431,7 +444,7 @@ impl Editor {
                             if ui.button(text(label)).clicked(){
                                 let id=if action.contains('.') {action}else{"clip.waveform_edit"};
                                 let p=json!({"clip":self.clip.0,"start":self.selection.start,"page":self.page,"end":self.selection.end,"operation":action,"path":self.path});
-                                self.message=match app.run(id,p){Ok(v) if v["download_requested"]==true=>text("Download requested").to_owned(),Ok(_)=>text("Done").to_owned(),Err(e)=>e};
+                                self.message=match app.run(id,p){Ok(v) if v["download_requested"]==true=>text("Download requested").to_owned(),Ok(v)=>v["export_warning"].as_str().map_or_else(||text("Done").to_owned(),str::to_owned),Err(e)=>e};
                             }
                         }
                     });
