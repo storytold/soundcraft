@@ -47,7 +47,8 @@ fn load_engine(args: &EngineArgs, err: &mut dyn Write) -> Result<Engine, CliErro
 
 /// The per-user settings the engine keeps itself (plugin favorites and hidden plugins), in the
 /// app's settings folder, so `plugins.*` here change the same marks the open app shows. Nothing
-/// is read yet: each command reads them under the roots in force for it.
+/// is read yet but the folders the user added, which the plugin hosts search from the first scan on: each command
+/// reads the marks under the roots in force for it.
 pub(crate) fn with_user_settings(e: &mut Engine) {
     let exe = std::env::current_exe().ok();
     let name = exe.as_deref().and_then(std::path::Path::file_stem).map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();

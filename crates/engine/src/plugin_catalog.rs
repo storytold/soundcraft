@@ -414,6 +414,22 @@ impl PluginMarks {
         self.changes
     }
 
+    /// Gives the plugin hosts the folders saved in the settings file, so a scan in a new run searches them before any
+    /// `plugins.*` command has run. Only reads: a file that is missing, can't be read or isn't the marks' JSON gives
+    /// the hosts nothing, and nothing is moved aside or remembered (the commands do that, under their own roots).
+    pub fn sync_saved_folders(&self) {
+        let Some(dir) = &self.dir else { return };
+        let path = dir.join(PREFS_FILE);
+        if crate::file_access::check_read(&path).is_err() {
+            return;
+        }
+        let Ok(bytes) = read_capped(&path) else { return };
+        let Ok(saved) = serde_json::from_slice::<SavedMarks>(&bytes) else { return };
+        if !saved.folders(Format::Clap).is_empty() || !saved.folders(Format::Vst3).is_empty() {
+            sync_hosts(&saved);
+        }
+    }
+
     /// Counts a change made outside the marks (a scan).
     pub fn touch(&mut self) {
         self.changes += 1;

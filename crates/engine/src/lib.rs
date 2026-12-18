@@ -377,11 +377,13 @@ impl Engine {
     }
 
     /// Points the per-user settings the engine keeps itself (the plugin favorites and hidden
-    /// plugins of `plugins.*`) at `dir`, the app's settings folder. Nothing is read here: each
-    /// command reads them under the automation roots in force for it. Without a folder they last
-    /// for this run only.
+    /// plugins of `plugins.*`) at `dir`, the app's settings folder. The marks are read when a command needs
+    /// them, under the automation roots in force for it; here only the folders the user added are read (where the
+    /// roots in force allow, and without changing anything) and given to the plugin hosts, so the first scan of this
+    /// run searches them. Nothing is scanned or loaded. Without a folder the marks last for this run only.
     pub fn set_settings_dir(&mut self, dir: &std::path::Path) {
         self.plugin_marks = plugin_catalog::PluginMarks::new(dir);
+        self.plugin_marks.sync_saved_folders();
     }
 
     /// Changes `plugins.*` commands (and inserts, which note recent plugins) have made through this engine. A window
