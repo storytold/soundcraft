@@ -45,7 +45,7 @@ pub(crate) fn mcp(args: &McpArgs, err: &mut dyn Write) -> Result<(), CliError> {
     let stdout = std::io::stdout();
     let served = if let Some(target) = connect {
         outln!(err, "{CONNECT_DEPRECATED}");
-        let mut s = Server::new(Remote::new(&target));
+        let mut s = Server::new(Remote::control(&target, None));
         s.serve(stdin.lock(), stdout.lock())
     } else if let Some(config_dir) = live {
         // Every call looks for the open window first; a headless session on the way is confined
