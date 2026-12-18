@@ -669,9 +669,29 @@ impl Engine {
     }
 
     /// Whether command `id` must wait for the take being recorded: nothing may replace the
-    /// session or quit under it.
+    /// session or quit under it, and the Track menu's commands that add, duplicate, delete or split
+    /// tracks (New, Duplicate, Delete, Create Click Track, Split into Mono, Extract MIDI, Move to
+    /// New Folder) wait for Stop. An import onto new tracks still adds tracks; none is taken away.
+    /// An undo or redo that would take a track away waits for Stop too: it may be one being
+    /// recorded, or one whose take ended during the pass. Undoing an earlier step that leaves the
+    /// tracks, such as the previous take, goes on.
     pub fn blocked_while_recording(&self, id: &str) -> bool {
-        self.transport.recording && matches!(id, "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit")
+        if !self.transport.recording {
+            return false;
+        }
+        match id {
+            "session.new" | "session.open" | "session.close" | "session.revert" | "app.quit" => true,
+            "track.new" | "track.duplicate" | "track.delete" => true,
+            "track.create_click" | "track.split_into_mono" | "track.extract_midi" | "track.move_to_new_folder" => true,
+            "edit.undo" => self.undo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
+            "edit.redo" => self.redo.last().is_some_and(|h| self.removes_a_track(&h.doc)),
+            _ => false,
+        }
+    }
+
+    /// Whether going to the document `to` would take away a track.
+    fn removes_a_track(&self, to: &Session) -> bool {
+        self.doc.tracks.iter().any(|t| to.track(t.id).is_none())
     }
 
     /// Run a command by id. Never panics: escaped panics become `EngineError::Internal` and the
