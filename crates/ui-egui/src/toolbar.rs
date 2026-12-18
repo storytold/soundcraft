@@ -635,7 +635,7 @@ fn menu_modifier(ui: &mut Ui, app: &mut SoundApp, cmd: &str, selected: bool, lab
 }
 
 /// Whether a Record button is lit this frame: steadily while recording, and in Record Ready on
-/// and off twice a second, so an armed transport stands out from one that records.
+/// and off twice a second, so a flashing Record button shows the transport is armed but not rolling.
 pub(crate) fn record_lit(app: &SoundApp, ctx: &egui::Context) -> bool {
     if app.engine.transport.recording {
         return true;

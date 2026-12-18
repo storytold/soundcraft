@@ -139,7 +139,7 @@ impl SoundApp {
 
     /// Record Ready: the Record button was pressed with the transport stopped. The Record buttons
     /// flash and nothing moves; Play, Space or `transport.play` start the pass, Record again or
-    /// Stop leave it.
+    /// Stop leave it without recording.
     pub fn record_ready(&self) -> bool {
         self.engine.transport.record_ready
     }
