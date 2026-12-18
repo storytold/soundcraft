@@ -53,6 +53,48 @@ fn replacing_the_session_drops_the_midi_note_selection() {
 }
 
 #[test]
+fn embedded_mix_does_not_request_paste_twice() {
+    let ctx = egui::Context::default();
+    crate::framework::install_headless(&ctx);
+    ctx.set_embed_viewports(true);
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    app.run("window.mix_separate", json!({"value": true})).unwrap();
+    let mut text = String::new();
+    let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1400.0, 900.0));
+    let raw = || egui::RawInput { screen_rect: Some(screen_rect), ..Default::default() };
+
+    // Install fonts and establish ordinary text focus before the clipboard chord arrives.
+    for _ in 0..4 {
+        let mut warm = ctx.run_ui(raw(), |ui| {
+            app.logic(ui.ctx());
+            ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
+            app.ui(ui);
+        });
+        warm.textures_delta.clear();
+    }
+    assert!(ctx.egui_wants_keyboard_input(), "the ordinary text field owns keyboard focus");
+
+    let modifiers = egui::Modifiers { ctrl: true, command: true, ..egui::Modifiers::NONE };
+    let input = egui::RawInput {
+        screen_rect: Some(screen_rect),
+        events: vec![egui::Event::Key { key: egui::Key::V, physical_key: None, pressed: true, repeat: false, modifiers }],
+        ..Default::default()
+    };
+    let mut output = ctx.run_ui(input, |ui| {
+        app.logic(ui.ctx());
+        ui.add(egui::TextEdit::singleline(&mut text)).request_focus();
+        app.ui(ui);
+    });
+    let root = &output.viewport_output[&egui::ViewportId::ROOT];
+    assert_eq!(
+        root.commands.iter().filter(|command| **command == egui::ViewportCommand::RequestPaste).count(),
+        1,
+        "embedded Mix shares the root's single paste request",
+    );
+    output.textures_delta.clear();
+}
+
+#[test]
 fn new_session_cancels_play_queued_before_the_next_frame() {
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
     app.run("transport.play", json!({})).unwrap();
