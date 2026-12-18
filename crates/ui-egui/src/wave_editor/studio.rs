@@ -30,7 +30,15 @@ impl Studio {
 }
 impl Editor {
     pub(super) fn studio_window(&mut self, app: &mut SoundApp, ctx: &egui::Context) {
+        if self.studio.job.is_some() {
+            egui::Window::new(text("Separation progress")).collapsible(false).show(ctx, |ui| {
+                if ui.button(text("Cancel separation")).clicked() {
+                    self.studio.job = None;
+                }
+            });
+        }
         self.poll_stems(ctx, app);
+        self.poll_batch(app, ctx);
         let mut visible = self.studio.visible;
         if !visible {
             if self.studio.lab.running() || self.studio.manager_running() {

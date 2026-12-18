@@ -48,6 +48,8 @@ pub(crate) struct Editor {
     view: Range<usize>,
     band: Option<(f32, f32)>,
     db: f32,
+    attempts: u64,
+    anchor_sample: usize,
     anchor: Option<egui::Pos2>,
     spectrum: Option<egui::TextureHandle>,
     analysis: Analysis,
@@ -71,14 +73,31 @@ impl Editor {
         app.engine.session().pool.get(self.key.0).is_some_and(|a| std::ptr::eq(std::sync::Arc::as_ptr(a), self.displayed.as_ptr()))
     }
 }
+pub(crate) fn stop_batch(app: &mut SoundApp) {
+    if let Some(ed) = app.wave_editor.as_ref()
+        && let Some(msg) = ed.studio.batch.summary()
+    {
+        app.ui.status = msg.clone();
+        app.ui.announcement = msg;
+        app.ui.announcements += 1;
+    }
+}
+pub(crate) fn import_finished(app: &mut SoundApp) {
+    if let Some(ed) = app.wave_editor.as_mut()
+        && ed.message == text("Import queued")
+    {
+        ed.message.clone_from(&app.ui.status);
+    }
+}
 pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     if soundcraft_engine::file_access::current().is_some() {
         return Err(text("Open the waveform editor locally").to_owned());
     }
-    if app.wave_origin.is_some() {
-        app.stop_play();
-    }
     if p["value"] == false {
+        app.wave_generation = app.wave_generation.wrapping_add(1);
+        if app.wave_origin.is_some() {
+            app.stop_play();
+        }
         app.wave_editor = None;
         return Ok(json!({"value":false}));
     }
@@ -95,6 +114,9 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         only.id
     };
     let mut editor = Editor::new(app, id)?;
+    if app.wave_origin.is_some() {
+        app.stop_play();
+    }
     if let Some(old) = app.wave_editor.as_mut() {
         editor.studio.rack = std::mem::take(&mut old.studio.rack);
         editor.studio.voice = std::mem::take(&mut old.studio.voice);
@@ -127,6 +149,9 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(mut ed) = app.wave_editor.take() else { return };
     let Some(current) = key(app, ed.clip) else {
+        app.ui.status = text("Waveform clip is missing or stretched").to_owned();
+        app.ui.announcement.clone_from(&app.ui.status);
+        app.ui.announcements += 1;
         let old = std::mem::take(&mut ed.studio);
         ed.studio.rack = old.rack;
         ed.studio.voice = old.voice;
@@ -151,7 +176,7 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 fresh.path = ed.path;
                 fresh.studio = ed.studio;
-                fresh.studio.lab = Default::default();
+                fresh.studio.lab.reset_results();
                 fresh.studio.scan = Value::Null;
                 fresh.db = ed.db;
                 ed = fresh;
@@ -162,12 +187,15 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             }
             Err(msg) => {
+                app.ui.announcement = msg.clone();
+                app.ui.announcements += 1;
                 app.ui.status = msg;
                 return;
             }
         }
     }
-    let before = (ed.selection.clone(), ed.band, ed.message.clone(), ed.tools.more.len(), ed.tools.points.len());
+    let attempts = ed.attempts;
+    let before = (ed.selection.clone(), ed.band, ed.message.clone(), ed.tools.more.len(), ed.tools.points.clone());
     let mut visible = true;
     egui::Window::new(text("Waveform Editor"))
         .id(egui::Id::unique("waveform_editor"))
@@ -177,12 +205,15 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         .resizable(true)
         .show(ctx, |ui| ed.draw(ui, app));
     if visible {
+        if ed.selection != before.0 && ed.message == before.2 && ed.rhythm.bar_message.as_ref() == Some(&ed.message) {
+            ed.message.clear();
+        }
         ed.studio_window(app, ctx);
-        if before.2 != ed.message && !ed.message.is_empty() {
+        if (attempts != ed.attempts || before.2 != ed.message) && !ed.message.is_empty() {
             app.ui.status.clone_from(&ed.message);
             app.ui.announcement = ed.message.clone();
             app.ui.announcements += 1;
-        } else if before.0 != ed.selection || before.1 != ed.band || before.3 != ed.tools.more.len() || before.4 != ed.tools.points.len() {
+        } else if before.0 != ed.selection || before.1 != ed.band || before.3 != ed.tools.more.len() || before.4 != ed.tools.points {
             let mut msg = crate::localized_format!("Waveform and spectrogram, samples {} to {}", ed.selection.start, ed.selection.end);
             if let Some((lo, hi)) = ed.band {
                 msg.push_str(&format!(", {lo:.0} - {hi:.0} Hz"));
@@ -195,6 +226,8 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
             app.ui.announcements += 1;
         }
         app.wave_editor = Some(ed);
+    } else {
+        app.wave_generation = app.wave_generation.wrapping_add(1);
     }
 }
 
@@ -224,6 +257,8 @@ impl Editor {
             view: 0..n,
             band: None,
             db: -12.0,
+            attempts: 0,
+            anchor_sample: 0,
             anchor: None,
             spectrum: None,
             analysis: Analysis::default(),
@@ -395,6 +430,7 @@ impl Editor {
                 p["high_hz"] = json!(hi);
             }
             self.tools.params(&mut p);
+            self.attempts = self.attempts.wrapping_add(1);
             self.message = app.run("clip.waveform_edit", p).err().unwrap_or_default();
             ui.ctx().request_repaint();
         }
@@ -430,7 +466,7 @@ impl Editor {
             egui::ScrollArea::horizontal().id_salt("wave-tabs").show(ui,|ui|{
                 ui.horizontal(|ui|{
                     for c in s.tracks.iter().flat_map(|t|t.clips()).filter(|c|c.is_audio()){
-                        if ui.selectable_label(self.clip==c.id,format!("{} #{}",c.name,c.id.0)).clicked(){switch=Some((c.id,0));}
+                        if ui.selectable_label(self.clip==c.id,format!("{} #{}",c.name,c.id.0)).clicked() && c.id!=self.clip{switch=Some((c.id,0));}
                     }
                 });
             });
@@ -443,7 +479,7 @@ impl Editor {
                 }
                 ui.add_enabled_ui(self.band.is_none() && self.tools.mode==Mode::Rectangle && !app.engine.transport.recording,|ui|{
                     ui.horizontal_wrapped(|ui|{
-                        for (action,label) in [("file.wave_save","Save selection as WAV"),("clip.wave_copy","Copy samples"),("cut","Cut samples"),("delete","Delete samples"),("paste","Replace with paste")]{
+                        ui.label(text("Sample clipboard and splices use both channels"));for (action,label) in [("file.wave_save","Save selection as WAV"),("clip.wave_copy","Copy samples"),("cut","Cut samples"),("delete","Delete samples"),("paste","Replace with paste")]{
                             if ui.button(text(label)).clicked(){
                                 let id=if action.contains('.') {action}else{"clip.waveform_edit"};
                                 let p=json!({"clip":self.clip.0,"start":self.selection.start,"page":self.page,"end":self.selection.end,"operation":action,"path":self.path});
@@ -457,8 +493,9 @@ impl Editor {
         if let Some((id, page)) = switch {
             match Self::at_page(app, id, page) {
                 Ok(mut fresh) => {
+                    fresh.path.clone_from(&self.path);
                     fresh.studio = std::mem::take(&mut self.studio);
-                    fresh.studio.lab = Default::default();
+                    fresh.studio.lab.reset_results();
                     fresh.studio.scan = Value::Null;
                     app.wave_generation = app.wave_generation.wrapping_add(1);
                     if app.wave_origin.is_some() {
@@ -507,6 +544,7 @@ impl Editor {
     }
 
     fn listen(&mut self, app: &mut SoundApp, p: &Value, mode: &str) {
+        self.attempts = self.attempts.wrapping_add(1);
         self.message = soundcraft_engine::cmd::waveform::audition(&app.engine, p, mode)
             .map_err(|e| e.to_string())
             .and_then(|(session, r)| app.monitor_wave(session, r))
@@ -580,6 +618,9 @@ impl Editor {
         let down = down || scripted_drag;
         if pressed {
             self.anchor = point.filter(|p| res.contains_pointer() && res.rect.contains(*p));
+            if let Some(pt) = self.anchor {
+                self.anchor_sample = sample(pt.x);
+            }
         }
         if self.tools.mode != Mode::Rectangle {
             if pressed && self.anchor.is_some_and(|p| spec.contains(p)) {
@@ -602,7 +643,7 @@ impl Editor {
             && (down || released)
             && origin.distance(pt) > 2.0
         {
-            let (a, b) = (sample(origin.x), sample(pt.x));
+            let (a, b) = (self.anchor_sample, sample(pt.x));
             let start = a.min(b).min(end - 1);
             self.selection = start..a.max(b).max(start + 1).min(end);
             self.band = spec.contains(origin).then(|| {

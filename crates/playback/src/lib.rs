@@ -224,6 +224,8 @@ pub enum OutputTrouble {
 /// The transport and audio device.
 pub struct Player {
     shared: Arc<Shared>,
+    requested_position: AtomicI64,
+    cancelled: AtomicBool,
     project_start: AtomicBool,
     fault: Arc<Fault>,
     /// The block count last seen while playing, and since when.
@@ -270,7 +272,8 @@ impl Player {
     pub fn trouble(&self) -> Option<OutputTrouble> {
         #[cfg(not(target_arch = "wasm32"))]
         let stalled = {
-            let playing = (self.shared.playing.load(Ordering::Relaxed) || self.audition_pending()) && !self.silent;
+            let playing =
+                !self.cancelled.load(Ordering::Acquire) && (self.shared.playing.load(Ordering::Relaxed) || self.audition_pending()) && !self.silent;
             stalled(&mut self.watch.lock().unwrap_or_else(PoisonError::into_inner), self.fault.beats.load(Ordering::Relaxed), playing)
         };
         #[cfg(target_arch = "wasm32")]
@@ -357,6 +360,8 @@ impl Player {
                         );
                         Player {
                             shared,
+                            requested_position: Default::default(),
+                            cancelled: Default::default(),
                             project_start: Default::default(),
                             fault,
                             #[cfg(not(target_arch = "wasm32"))]
@@ -438,6 +443,8 @@ impl Player {
         }
         Player {
             shared,
+            requested_position: Default::default(),
+            cancelled: Default::default(),
             project_start: Default::default(),
             fault,
             watch: Mutex::new(None),
@@ -465,6 +472,8 @@ impl Player {
     ) -> Player {
         Player {
             shared,
+            requested_position: Default::default(),
+            cancelled: Default::default(),
             project_start: Default::default(),
             fault: Arc::default(),
             tx,
@@ -494,19 +503,26 @@ impl Player {
     }
 
     /// Send an isolated built-in-only mix without reconciling the project's hosted editors.
-    pub fn start_audition(&self, s: Arc<Session>, range: Range, looped: Option<Range>) {
+    pub fn start_audition(&self, s: Arc<Session>, range: Range, looped: Option<Range>) -> Result<(), String> {
+        self.requested_position.store(range.start, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Release);
         self.project_start.store(false, Ordering::Release);
         let id = self.shared.requested.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
         self.shared.position.store(range.start, Ordering::Relaxed);
         if self.tx.send(Cmd::StartAudition(s, range, looped, id, Vec::new())).is_err() {
             self.shared.acknowledged.store(id, Ordering::Release);
+            self.cancelled.store(true, Ordering::Release);
+            return Err("Audio callback disconnected".to_owned());
         }
+        Ok(())
     }
     pub fn audition_available(&self) -> bool {
-        !self.fault.failed.load(Ordering::Acquire) && !self.fault.gone.load(Ordering::Acquire) && !self.fault.reported.load(Ordering::Acquire)
+        !self.fault.failed.load(Ordering::Acquire) && !self.fault.gone.load(Ordering::Acquire) && !self.fault.inactive.load(Ordering::Acquire)
     }
     pub fn audition_pending(&self) -> bool {
-        self.audition_available() && self.shared.requested.load(Ordering::Relaxed) != self.shared.acknowledged.load(Ordering::Acquire)
+        !self.cancelled.load(Ordering::Acquire)
+            && self.audition_available()
+            && self.shared.requested.load(Ordering::Relaxed) != self.shared.acknowledged.load(Ordering::Acquire)
     }
     pub fn audition(&self, s: Arc<Session>) {
         let _ = self.tx.send(Cmd::Audition(s, Vec::new()));
@@ -596,6 +612,8 @@ impl Player {
 
     /// Start playback at `from`, stopping at `end`, or looping `looped`.
     pub fn play(&self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.requested_position.store(from, Ordering::Relaxed);
+        self.cancelled.store(false, Ordering::Release);
         self.shared.position.store(from, Ordering::Relaxed);
         self.shared.playing.store(true, Ordering::Relaxed);
         let id = self.shared.requested.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
@@ -629,12 +647,14 @@ impl Player {
 
     /// The range the recording under way punches into (after [`Player::set_recording`], which
     /// clears it, and before Play): record-armed tracks play their clips through the pre- and
-    /// post-roll and hear their input inside it. The whole pass is still captured.
+    /// post-roll and, inside it, hear their input with Options > Monitor Input on Record-Enabled
+    /// Tracks on, or nothing with it off. The whole pass is still captured.
     pub fn set_punch(&self, punch: Option<Range>) {
         let _ = self.tx.send(Cmd::Punch(punch));
     }
 
     pub fn stop(&self) {
+        self.cancelled.store(true, Ordering::Release);
         self.project_start.store(false, Ordering::Release);
         self.shared.playing.store(false, Ordering::Relaxed);
         let _ = self.tx.send(Cmd::Stop);
@@ -656,6 +676,9 @@ impl Player {
     }
 
     pub fn position(&self) -> Samples {
+        if self.audition_pending() {
+            return self.requested_position.load(Ordering::Relaxed);
+        }
         self.shared.position.load(Ordering::Relaxed)
     }
 

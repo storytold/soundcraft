@@ -146,7 +146,8 @@ fn serve(stream: TcpStream, tx: SyncSender<ControlRequest>, ctx: egui::Context) 
                             Ok(result) => result,
                             Err(_) if pending.is_some_and(|flag| !flag.swap(false, std::sync::atomic::Ordering::AcqRel)) => {
                                 // Already running: never report a timeout for a write that can still commit.
-                                rrx.recv().unwrap_or_else(|_| json!({"ok":false,"error":"control disconnected"}))
+                                rrx.recv_timeout(timeout)
+                                    .unwrap_or_else(|_| json!({"ok":false,"error":"Operation admitted but result unknown. Inspect before retrying."}))
                             }
                             Err(_) => json!({"ok":false,"error":"timeout"}),
                         };

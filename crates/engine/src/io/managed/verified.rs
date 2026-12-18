@@ -6,7 +6,7 @@ use std::{io, sync::Mutex};
 pub(super) const BLOCK: usize = 128 * 1024;
 
 pub(super) struct Verified<S> {
-    file: S,
+    pub(super) file: std::sync::Arc<S>,
     size: u64,
     hashes: Vec<blake3::Hash>,
     cached: Mutex<(Option<u64>, Vec<u8>)>,
@@ -24,7 +24,7 @@ impl<S: ByteSource> Verified<S> {
             hash.update(bytes);
             hashes.push(blake3::hash(bytes));
         }
-        Ok((Self { file, size, hashes, cached: Mutex::new((None, buf)) }, *hash.finalize().as_bytes()))
+        Ok((Self { file: std::sync::Arc::new(file), size, hashes, cached: Mutex::new((None, buf)) }, *hash.finalize().as_bytes()))
     }
 }
 

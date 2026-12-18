@@ -16,8 +16,14 @@ fn measure(audio: &[Vec<f32>], rate: u32) -> (f32, f32, Vec<f32>) {
     (loudness, m.true_peak_db(), history)
 }
 pub(super) fn level(audio: &mut [Vec<f32>], rate: u32, p: &Value, report: &mut Value) -> Result<()> {
-    let target = p["lufs"].as_f64().unwrap_or(-14.) as f32;
-    let peak = p["ceiling"].as_f64().unwrap_or(-1.) as f32;
+    let param = |k: &str, default: f64, min: f64, max: f64| -> Result<f32> {
+        match p.get(k) {
+            None => Ok(default as f32),
+            Some(v) => v.as_f64().filter(|v| (min..=max).contains(v)).map(|v| v as f32).ok_or_else(|| bad(EDIT, format!("Invalid {k}"))),
+        }
+    };
+    let target = param("lufs", -14., -40., -5.)?;
+    let peak = param("ceiling", -1., -12., -0.1)?;
     let (l, tp, _) = measure(audio, rate);
     if !(-40. ..=-5.).contains(&target) || !(-12. ..=-0.1).contains(&peak) || l < -70. {
         return Err(bad(EDIT, "Check target, ceiling and audible duration (400 ms minimum)"));
@@ -34,7 +40,11 @@ pub(super) fn level(audio: &mut [Vec<f32>], rate: u32, p: &Value, report: &mut V
     Ok(())
 }
 pub(super) fn reference(s: &Session, p: &Value) -> Result<Option<AudioBuffer>> {
-    let Some(id) = p["reference"].as_u64().filter(|v| *v != 0) else { return Ok(None) };
+    let Some(value) = p.get("reference") else { return Ok(None) };
+    let id = value.as_u64().ok_or_else(|| bad(EDIT, "Invalid reference clip ID"))?;
+    if id == 0 {
+        return Ok(None);
+    }
     files::interval(s, &json!({"clip":id})).map(Some)
 }
 impl super::suite::Render {
@@ -47,8 +57,8 @@ impl super::suite::Render {
             return Err(bad(EDIT, msg));
         }
         let verify = || -> Result<Value> {
-            let bytes = crate::io::read_file(path)?;
             let expected = craft_audio::encode(&rendered, &craft_audio::EncodeOptions::default()).map_err(|e| bad(EDIT, e.to_string()))?;
+            let bytes = crate::io::read_master(path, expected.len())?;
             if expected != bytes {
                 return Err(bad(EDIT, "WAV verification failed: export content changed"));
             }
@@ -83,5 +93,16 @@ mod tests {
         level(&mut x, 48000, &json!({"ceiling":-3.}), &mut report).unwrap();
         assert!(report["true_peak"].as_f64().unwrap() <= -3.);
         assert_eq!(report["target_met"], false);
+    }
+}
+
+#[test]
+fn waveform_master_reference_requires_an_integer_id() {
+    let s = Session::default();
+    for p in [json!({"reference":"13"}), json!({"reference":null}), json!({"reference":-1})] {
+        assert!(reference(&s, &p).is_err());
+    }
+    for p in [json!({}), json!({"reference":0})] {
+        assert!(reference(&s, &p).unwrap().is_none());
     }
 }
