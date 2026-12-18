@@ -33,6 +33,11 @@ impl SoundApp {
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 self.dialogs.session_changed(self.engine.session());
+                if id == "midi.note_add"
+                    && let (Some(clip), Some(index)) = (params["clip"].as_u64(), v["index"].as_u64())
+                {
+                    self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
+                }
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
                 }

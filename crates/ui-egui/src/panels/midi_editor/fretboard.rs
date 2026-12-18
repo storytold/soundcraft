@@ -113,11 +113,11 @@ struct Marks {
 
 fn marks(notes: &[Note], (at, bar): (i64, i64), clip: ClipId, fingering: &super::Fingerings) -> Marks {
     let mut m = Marks { frets: BTreeMap::new(), pitches: BTreeMap::new() };
-    for (i, n) in notes.iter().enumerate() {
+    for (n, key) in notes.iter().zip(super::Fingerings::keys(clip, notes)) {
         let w = if near(n, at, bar) { Written::Near } else { Written::Elsewhere };
         let e = m.pitches.entry(n.pitch).or_insert(w);
         *e = (*e).max(w);
-        if let Some(pos) = position_of(n.pitch, super::Fingerings::key(clip, notes, i).and_then(|k| fingering.get(&k))) {
+        if let Some(pos) = position_of(n.pitch, fingering.get(&key)) {
             let e = m.frets.entry(pos).or_insert(w);
             *e = (*e).max(w);
         }
@@ -308,13 +308,7 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
 fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) {
     let words = match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
         Ok(v) => {
-            // The reply's index is the first note equal to the new one; the new one is the last.
-            let notes = super::clip_notes(app.engine.session(), cid).unwrap_or_default();
-            let key = v["index"]
-                .as_u64()
-                .and_then(|i| notes.get(usize::try_from(i).ok()?))
-                .and_then(|n| notes.iter().rposition(|m| m == n))
-                .and_then(|i| super::Fingerings::key(cid, notes, i));
+            let key = v["index"].as_u64().and_then(|i| super::Fingerings::added_key(app.engine.session(), cid, i));
             if let Some(key) = key {
                 app.midi.fingering.remember(key, at.string);
             }

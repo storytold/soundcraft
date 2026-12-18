@@ -145,13 +145,13 @@ impl MidiEditorState {
     }
 }
 
-/// A note as the Fretboard view knows it: its clip, its whole value (start, length, pitch,
-/// velocities, channel) and how many notes equal to it come before it in the clip. A note that
-/// Undo takes back and Redo brings again has the same key; a different note, even of the same
-/// pitch at the same tick, has another.
-pub(crate) type FingerKey = (u64, [i64; 6], u32);
+/// A note as the Fretboard view knows it: its clip, start tick and pitch, and which of the notes
+/// with that start and pitch it is, in the clip's order. A note that Undo takes back and Redo
+/// brings again has the same key, and so has one whose velocity or length is edited; another
+/// note of the same pitch at the same tick has another.
+pub(crate) type FingerKey = (u64, i64, u8, u32);
 
-/// How many written notes keep their string; past that the oldest is forgotten.
+/// How many written notes keep their string; past that the one written longest ago is forgotten.
 const MAX_FINGERINGS: usize = 4096;
 
 /// The string each note written from the Fretboard view went on. Nothing is dropped when a note
@@ -159,30 +159,63 @@ const MAX_FINGERINGS: usize = 4096;
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Fingerings {
     strings: std::collections::HashMap<FingerKey, usize>,
+    /// Oldest first.
     order: std::collections::VecDeque<FingerKey>,
 }
 
 impl Fingerings {
-    /// The key of `notes[i]` in `clip`.
+    /// The keys of `notes` in `clip`, in order, in one pass.
+    pub(crate) fn keys(clip: ClipId, notes: &[Note]) -> impl Iterator<Item = FingerKey> + '_ {
+        let mut seen: std::collections::HashMap<(i64, u8), u32> = std::collections::HashMap::new();
+        notes.iter().map(move |n| {
+            let k = seen.entry((n.start, n.pitch)).or_insert(0);
+            let key = (clip.0, n.start, n.pitch, *k);
+            *k = k.saturating_add(1);
+            key
+        })
+    }
+
+    /// The key of `notes[i]` in `clip`, for one note.
     pub(crate) fn key(clip: ClipId, notes: &[Note], i: usize) -> Option<FingerKey> {
         let n = notes.get(i)?;
-        // Notes are sorted by start and pitch first, so equal ones sit together.
-        let before = notes[..i].iter().rev().take_while(|m| (m.start, m.pitch) == (n.start, n.pitch)).filter(|m| *m == n).count();
-        let value = [n.start, n.length, i64::from(n.pitch), i64::from(n.velocity), i64::from(n.release_velocity), i64::from(n.channel)];
-        Some((clip.0, value, u32::try_from(before).unwrap_or(u32::MAX)))
+        let before = notes[..i].iter().filter(|m| (m.start, m.pitch) == (n.start, n.pitch)).count();
+        Some((clip.0, n.start, n.pitch, u32::try_from(before).unwrap_or(u32::MAX)))
     }
 
     pub(crate) fn get(&self, key: &FingerKey) -> Option<usize> {
         self.strings.get(key).copied()
     }
 
+    /// The key of the note just added to `clip` whose reply named `index`: that is the first
+    /// note equal to it, and a new note goes after the notes equal to it.
+    pub(crate) fn added_key(s: &Session, clip: ClipId, index: u64) -> Option<FingerKey> {
+        let notes = clip_notes(s, clip)?;
+        let n = notes.get(usize::try_from(index).ok()?)?;
+        let at = notes.iter().rposition(|m| m == n)?;
+        Self::key(clip, notes, at)
+    }
+
+    /// A note was added outside the Fretboard view (the piano roll, a command): it does not take
+    /// the string of a note that was in its place before (taken back by Undo, deleted).
+    pub(crate) fn note_added(&mut self, s: &Session, clip: ClipId, index: u64) {
+        if let Some(key) = Self::added_key(s, clip, index)
+            && self.strings.remove(&key).is_some()
+        {
+            self.order.retain(|k| *k != key);
+        }
+    }
+
+    /// Remember `string` for `key`, as the newest entry.
     pub(crate) fn remember(&mut self, key: FingerKey, string: usize) {
-        if self.strings.insert(key, string).is_none() {
-            self.order.push_back(key);
-            while self.order.len() > MAX_FINGERINGS {
-                if let Some(old) = self.order.pop_front() {
-                    self.strings.remove(&old);
-                }
+        if self.strings.insert(key, string).is_some()
+            && let Some(at) = self.order.iter().position(|k| *k == key)
+        {
+            self.order.remove(at);
+        }
+        self.order.push_back(key);
+        while self.order.len() > MAX_FINGERINGS {
+            if let Some(old) = self.order.pop_front() {
+                self.strings.remove(&old);
             }
         }
     }
@@ -1203,6 +1236,31 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_at_one_tick_get_their_keys_in_one_pass() {
+        let n = |velocity| Note { pitch: 64, velocity, release_velocity: 64, channel: 0, start: 0, length: 240 };
+        let notes: Vec<Note> = (0..10_000).map(|i| n((i % 127 + 1) as u8)).collect();
+        let keys: Vec<FingerKey> = Fingerings::keys(ClipId(1), &notes).collect();
+        // One key per note, each the note's place among those at its tick: no note looks back.
+        assert!(keys.iter().enumerate().all(|(i, k)| k.3 as usize == i));
+        assert_eq!(Fingerings::key(ClipId(1), &notes, 4321), Some(keys[4321]), "the one-note key agrees");
+    }
+
+    #[test]
+    fn a_rewritten_fingering_is_the_newest_and_outlives_the_next_eviction() {
+        let mut f = Fingerings::default();
+        let key = |i: usize| (1, i as i64, 60, 0);
+        for i in 0..MAX_FINGERINGS {
+            f.remember(key(i), 1);
+        }
+        // The oldest is written again: it becomes the newest.
+        f.remember(key(0), 2);
+        f.remember(key(MAX_FINGERINGS), 3);
+        assert_eq!(f.get(&key(0)), Some(2), "the rewritten one is kept");
+        assert_eq!(f.get(&key(1)), None, "the oldest other one goes");
+        assert_eq!(f.order.len(), MAX_FINGERINGS);
+    }
 
     #[test]
     fn an_erase_path_that_clips_a_note_corner_crosses_it() {
