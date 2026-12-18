@@ -76,6 +76,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "All devices" => "Todos los dispositivos",
         "All Files" => "Todos los archivos",
         "All MIDI" => "Todo el MIDI",
+        "All groups suspended" => "Todos los grupos suspendidos",
         "All — Summed" => "Todos — sumados",
         "Allow External Track-Arm Commands in Local Mode" => "Permitir comandos externos de habilitar grabación en modo local",
         "Allow External Transport Commands in Local Mode" => "Permitir comandos externos de transporte en modo local",
@@ -1088,6 +1089,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Hardware..." => "Hardware...",
         "Harmonic" => "Armónicos",
         "Heal Separation" => "Reparar separación",
+        "Groups resumed" => "Grupos reanudados",
         "HEAT" => "HEAT",
         "HF Damping" => "Amortiguación HF",
         "HF Freq" => "Frec HF",
@@ -1835,6 +1837,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Surround pan: drag the puck · double-click: front centre · Alt-drag: divergence" => {
             "Pan surround: arrastra el disco · doble clic: centro frontal · Alt-arrastrar: divergencia"
         }
+        "Suspend All Groups" => "Suspender todos los grupos",
         "Sustain" => "Sustain",
         "Swing %" => "Swing %",
         "Sync Point" => "Punto de sincronización",

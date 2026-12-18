@@ -1467,3 +1467,6 @@ automation	trim	微调
 	The end is not a position.	终点不是有效位置。
 	The start is not a position.	起点不是有效位置。
 	Yellow	黄色
+	All groups suspended	已暂停所有编组
+	Groups resumed	已恢复编组
+	Suspend All Groups	暂停所有编组
