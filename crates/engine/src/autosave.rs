@@ -348,9 +348,11 @@ fn saved_name(file: &Path) -> Option<String> {
     serde_json::from_reader::<_, Named>(std::io::BufReader::new(read)).ok().map(|n| n.name)
 }
 
-/// Open `left` as an unsaved version of the session it came from, so Save writes it back there
-/// (unless that file may have been saved since the autosave: then Save asks where), with the takes of a recording that never finished placed as Stop would have. Returns the
-/// media that couldn't be loaded.
+/// Open `left` as an unsaved version of the session it came from, with the takes of a recording
+/// that never finished placed as Stop would have. Save writes it back to the session's file only
+/// when that file is strictly older than the autosave and still the length recorded with it; when
+/// it may have been saved since (or its length can't be told), the recovery has no file and Save
+/// asks where. Returns the media that couldn't be loaded.
 pub fn recover(e: &mut Engine, left: &Leftover) -> Result<Vec<String>> {
     recover_with_status(e, left).map(|(missing, _)| missing)
 }
@@ -436,7 +438,7 @@ fn unfinished_takes(
                     Ok(frames) if frames > 0 => takes.push((t.track, path.clone())),
                     Ok(_) => break,
                     Err(err) => {
-                        *keep_plan |= in_media;
+                        *keep_plan |= in_media && !deleted_from_connected_folder(&file, &err);
                         log::warn!("recovery skipped the take {}: {err}", path.display());
                         skipped.push(format!("{}: {err}", path.display()));
                         break;
@@ -458,6 +460,14 @@ fn unfinished_takes(
         }
     }
     Some((plan, takes))
+}
+
+/// `err`, from repairing the take file `file`, is that it isn't there while its folder is connected
+/// and holds other files: the file was deleted, and no later recovery will find it. An empty folder
+/// may be the mount point of a drive that is away, which a later recovery can still find it on.
+fn deleted_from_connected_folder(file: &Path, err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::NotFound
+        && file.parent().and_then(|d| std::fs::read_dir(d).ok()).is_some_and(|mut entries| entries.next().is_some())
 }
 
 /// How long a test's Media Folder is away while recovery looks for the next part of a take.
@@ -539,9 +549,10 @@ fn take_folders(left: &Leftover) -> Vec<PathBuf> {
 }
 
 /// Make the header of the take recorded at `path`, which is at `file` now, cover all the audio in
-/// it, cutting off the start of a frame it ends in; returns its frames. The recorder rewrites the
-/// header only every second, so a crash leaves up to a second uncovered. Only a regular file in one of `folders` that starts with the header
-/// the recorder writes is touched.
+/// it, and cut the file to whole frames, dropping a partial last frame; returns its frames. The
+/// recorder rewrites the header only every second, so a crash leaves up to a second uncovered.
+/// Only a regular file in one of `folders` that starts with the header the recorder writes is
+/// touched.
 fn repair_take(path: &Path, file: &Path, folders: &[PathBuf], channels: usize, rate: u32) -> std::io::Result<u64> {
     let refuse = |why: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, why.to_string());
     if !std::fs::symlink_metadata(file)?.file_type().is_file() {

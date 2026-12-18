@@ -146,10 +146,22 @@ impl SoundApp {
                     ),
                 };
                 if keep_plan {
-                    let kept = crate::localized_format!(
-                        "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
-                        name = left.name
-                    );
+                    // With the Media Catalog off no Media Folder counts as connected.
+                    #[cfg(any(unix, windows))]
+                    let catalog_off = !self.engine.media_catalog.enabled;
+                    #[cfg(not(any(unix, windows)))]
+                    let catalog_off = false;
+                    let kept = if catalog_off {
+                        crate::localized_format!(
+                            "A take recorded into a Media Folder stays on disk while the Media Catalog is off: save your work, turn the Media Catalog back on and restart SoundCraft, then recover “{name}” again to place it.",
+                            name = left.name
+                        )
+                    } else {
+                        crate::localized_format!(
+                            "A take recorded into a Media Folder that isn't connected stays on disk: save your work, reconnect that folder and restart SoundCraft, then recover “{name}” again to place it.",
+                            name = left.name
+                        )
+                    };
                     status = format!("{status} {kept}");
                 }
                 // The session file may have been saved since this autosave, so the recovery has no

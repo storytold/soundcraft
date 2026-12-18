@@ -505,6 +505,25 @@ fn recover_media_take(publish_first: bool) {
     }
 }
 
+/// A take file deleted from a connected Media Folder is reported, but nothing later finds it, so
+/// the plan isn't kept.
+#[test]
+fn a_take_deleted_from_a_connected_media_folder_does_not_keep_the_plan() {
+    let (_tmp, dir) = scratch();
+    let (media, root) = (folder(&dir, "Stage"), dir.join("Autosave"));
+    let (e, _) = recording_into(&dir, &media);
+    let (plan, files) = recorded(&e, &dir, 48_000, &[&ramp(0, 1000)]);
+    Autosaver::new(root.clone()).write(e.session_arc(), None, Some(plan));
+    let left = autosave::leftovers(&root).remove(0);
+    fs::remove_file(&files[0].1).unwrap();
+    fs::write(media.join("other.wav"), wave(Some([7; 16]), 0.25)).unwrap();
+
+    let mut e = engine(&dir, &[&media]);
+    let (missing, keep) = autosave::recover_with_status(&mut e, &left).unwrap();
+    assert_eq!(missing.len(), 1);
+    assert!(!keep, "{missing:?}");
+}
+
 #[test]
 fn a_search_that_ends_after_the_session_changed_touches_only_what_is_still_missing() {
     let (_tmp, dir) = scratch();
