@@ -1,4 +1,4 @@
-//! Step Sequencer: rows of pitches by 16 steps per page for the target MIDI clip. Every edit goes through
+//! Step Sequencer, a view of the MIDI Editor: rows of pitches by 16 steps per page for the target MIDI clip. Every edit goes through
 //! `midi.step_set`; the grid is read with `midi.step_grid` (again only when the document changes).
 //! Keyboard follows the WAI-ARIA grid pattern with one tab stop: arrows, Home/End and
 //! PageUp/PageDown move focus, Space or Enter toggles a step.
@@ -15,7 +15,8 @@ const GAP: f32 = 3.0;
 const BEAT_GAP: f32 = 7.0;
 const NAME_WIDTH: f32 = 190.0;
 const MARGIN: f32 = 4.0;
-const VISIBLE_ROWS: f32 = 9.0;
+/// The height kept for the help line under the rows.
+const HELP_H: f32 = 24.0;
 const VELOCITY_STEP: i64 = 10;
 /// Rows shown for an empty clip: a basic kit by General MIDI percussion key (bass drum, snare, clap,
 /// low floor tom, closed and open hi-hat, low tom, crash cymbal), so a new pattern is ready to click.
@@ -91,50 +92,22 @@ fn playing_step(app: &SoundApp, clip: soundcraft_model::ClipId, steps: i64) -> O
     (0..steps).contains(&step).then_some(step)
 }
 
-pub(super) fn step_grid(app: &mut SoundApp, ctx: &egui::Context) {
-    let mut open = app.ui.show_step_grid;
-    let return_id = Id::unique("step_grid_return_focus");
-    if !open {
-        ctx.data_mut(|d| d.remove::<Option<Id>>(return_id));
-        return;
-    }
-    // The first frame of an open window remembers where focus was, so closing can put it back.
-    let first = ctx.data(|d| d.get_temp::<Option<Id>>(return_id)).is_none();
-    if first {
-        let before = ctx.memory(|m| m.focused());
-        ctx.data_mut(|d| d.insert_temp(return_id, before));
-    }
-    let mut close = false;
-    egui::Window::new(crate::localization::text("Step Sequencer"))
-        .id(Id::unique("Step Sequencer"))
-        .open(&mut open)
-        .default_size(vec2(NAME_WIDTH + 16.0 * (CELL + GAP) + 3.0 * BEAT_GAP + 40.0, 380.0))
-        .show(ctx, |ui| close = body(app, ui, first));
-    if close {
-        open = false;
-    }
-    if !open {
-        // If that widget is gone (the window was opened from a menu), focus stays nowhere in particular.
-        if let Some(Some(id)) = ctx.data(|d| d.get_temp::<Option<Id>>(return_id)) {
-            ctx.memory_mut(|m| m.request_focus(id));
-        }
-        ctx.data_mut(|d| d.remove::<Option<Id>>(return_id));
-    }
-    app.ui.show_step_grid = open;
+/// The MIDI Editor's Step Sequencer view, in `ui`. When the Event menu asked for it
+/// (`window.step_grid`), the first frame puts the keyboard focus on the grid.
+pub(super) fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
+    let first = std::mem::take(&mut app.ui.focus_step_grid);
+    body(app, ui, first);
 }
 
-fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
+fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let t = Tokens::current();
-    let Some(clip) = crate::midi_editor::target_clip(app) else {
-        ui.label(crate::localization::text("Select a MIDI clip."));
-        return escape_with_nothing_to_focus(ui);
-    };
+    let Some(clip) = crate::midi_editor::target_clip(app) else { return };
     let ctx = ui.ctx().clone();
     let Grid { steps, on, .. } = match grid(app, &ctx, clip.0) {
         Ok(g) => g,
         Err(e) => {
             ui.label(crate::localization::error_text(&e));
-            return escape_with_nothing_to_focus(ui);
+            return;
         }
     };
     let (cursor_key, page_key, want_key) = (Id::unique("step_grid_cursor"), Id::unique("step_grid_page"), Id::unique("step_grid_want_focus"));
@@ -160,10 +133,8 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
         want = Some(cell_id(cursor.pitch, cursor.step));
         page = cursor.step / PAGE;
     }
-    let mut close = false;
     let mut toggle: Option<(Cursor, bool)> = None;
     let mut velocity_delta = 0;
-    let mut inside_focus = false;
 
     let before = page;
     ui.horizontal(|ui| {
@@ -178,7 +149,6 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
         if next.clicked() {
             page += 1;
         }
-        inside_focus |= previous.has_focus() || next.has_focus();
     });
     if page != before {
         // The cursor goes with the page, so the grid keeps a cell to Tab into.
@@ -215,7 +185,9 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
     }
 
     let mut ring: Option<Rect> = None;
-    egui::ScrollArea::vertical().max_height((CELL + GAP) * VISIBLE_ROWS + MARGIN * 2.0).auto_shrink([false, true]).show(ui, |ui| {
+    // The rows scroll in what the editor has left above the help line.
+    let room = (ui.available_height() - HELP_H).max(CELL + GAP + MARGIN * 2.0);
+    egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
         let (area, _) = ui.allocate_exact_size(vec2(width, (CELL + GAP) * rows.len() as f32 + MARGIN * 2.0), Sense::hover());
         for (r, &pitch) in rows.iter().enumerate() {
             let y = area.min.y + MARGIN + (CELL + GAP) * r as f32;
@@ -245,10 +217,9 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
                     want = None;
                 }
                 if resp.has_focus() {
-                    inside_focus = true;
                     ring = Some(rect);
                     ctx.memory_mut(|m| {
-                        m.set_focus_lock_filter(id, EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: true })
+                        m.set_focus_lock_filter(id, EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false })
                     });
                 }
                 if resp.clicked() {
@@ -267,20 +238,10 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
 
     ui.add_space(4.0);
     ui.label(
-        egui::RichText::new(crate::localization::text(
-            "Arrow keys move, Space or Enter turns a step on or off, plus and minus change its velocity, Esc closes.",
-        ))
-        .small(),
+        egui::RichText::new(crate::localization::text("Arrow keys move, Space or Enter turns a step on or off, plus and minus change its velocity."))
+            .small(),
     );
 
-    // egui lets go of a focused widget on Escape before this code runs, so a button looks unfocused on that frame:
-    // focus that was in the window last frame and is nowhere now counts too.
-    let had_key = Id::unique("step_grid_had_focus");
-    let had = ctx.data(|d| d.get_temp::<bool>(had_key)).unwrap_or(false);
-    if inside_focus || (had && ctx.memory(|m| m.focused()).is_none()) {
-        close = ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Escape));
-    }
-    ctx.data_mut(|d| d.insert_temp(had_key, inside_focus));
     let on_cell = ring.is_some();
     let mut mv = None;
     if on_cell {
@@ -341,13 +302,6 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) -> bool {
         d.insert_temp(page_key, page);
         d.insert_temp(want_key, want);
     });
-    close
-}
-
-/// With no grid there is nothing in the window to focus, so Escape closes it as it closes the Output window:
-/// with nothing focused the runtime delivers it as the window's cancel, not as a key.
-fn escape_with_nothing_to_focus(ui: &egui::Ui) -> bool {
-    !egui::Popup::is_any_open(ui.ctx()) && crate::framework::escape_pressed(ui.ctx())
 }
 
 fn set_step(app: &mut SoundApp, clip: u64, c: Cursor, on: bool, velocity: Option<i64>) {

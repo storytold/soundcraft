@@ -1,4 +1,4 @@
-//! The Step Sequencer window (#2394): it edits a MIDI clip only through `midi.step_set`, and works by keyboard.
+//! The Step Sequencer view of the MIDI Editor (#2394): it edits a MIDI clip only through `midi.step_set`, and works by keyboard.
 use egui::accesskit::{Role, Toggled};
 use egui::{Key, vec2};
 use egui_kittest::{
@@ -6,13 +6,14 @@ use egui_kittest::{
     kittest::{NodeT, Queryable},
 };
 use serde_json::json;
+use soundcraft_engine::cmd::MidiEditorView;
 use soundcraft_ui_egui::{Services, SoundApp, menus};
 
 const KICK: &str = "Bass Drum 1 (C1)";
 const SNARE: &str = "Acoustic Snare (D1)";
 const CLAP: &str = "Hand Clap (D#1)";
 
-/// A MIDI clip selected, the Step Sequencer open. At 120 bpm 96 000 samples are one bar (16 steps).
+/// A MIDI clip selected, the MIDI Editor open on the Step Sequencer. At 120 bpm 96 000 samples are one bar (16 steps).
 fn harness_with(length: i64, open: bool) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     let r = app.engine.execute("track.new", &json!({"kind": "instrument", "name": "Drums", "instrument": "drum_synth"})).unwrap();
@@ -56,13 +57,33 @@ fn press(h: &mut Harness<'_, SoundApp>, key: Key) {
     h.run_steps(3);
 }
 
+fn view(h: &Harness<'_, SoundApp>) -> MidiEditorView {
+    MidiEditorView::current(h.state().engine.session())
+}
+
 #[test]
-fn the_window_opens_from_the_event_menu_and_takes_focus_in_the_grid() {
+fn the_event_menu_opens_the_midi_editor_on_the_step_sequencer_with_focus_in_the_grid() {
     let extra = menus::ui_aliases();
     assert_eq!(menus::command_for_path("Event > Step Sequencer", &extra).as_deref(), Some("window.step_grid"));
     let h = harness();
-    assert!(h.state().ui.show_step_grid);
+    assert!(h.state().ui.show_midi_editor);
+    assert_eq!(view(&h), MidiEditorView::StepGrid);
     assert_eq!(focused_label(&h), Some(format!("{KICK}, step 1")), "focus starts on the first step of the first row");
+}
+
+#[test]
+fn the_view_switch_goes_to_the_piano_roll_and_back_to_the_grid() {
+    let mut h = harness();
+    h.get_by_role_and_label(Role::RadioButton, "Piano roll").click();
+    h.run_steps(3);
+    assert_eq!(view(&h), MidiEditorView::PianoRoll);
+    assert!(h.query_all_by_role(Role::Cell).next().is_none(), "the piano roll shows no step cells");
+    h.get_by_role_and_label(Role::RadioButton, "Step Sequencer").click();
+    h.run_steps(3);
+    assert_eq!(view(&h), MidiEditorView::StepGrid);
+    h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 3")).click();
+    h.run_steps(3);
+    assert_eq!(notes(&h), [(36, 480)], "a click in the grid sets the step");
 }
 
 #[test]
@@ -154,8 +175,19 @@ fn a_row_that_vanishes_on_another_page_leaves_a_cell_to_focus() {
     fn cell<'a>(h: &'a Harness<'_, SoundApp>) -> Option<egui_kittest::Node<'a>> {
         h.query_all_by_role(Role::Cell).find(|n| n.accesskit_node().label().is_some_and(|l| l.ends_with("(D2), step 20")))
     }
-    cell(&h).expect("the extra row is shown").click();
-    h.run_steps(4);
+    assert!(cell(&h).is_some(), "the extra row is shown");
+    // In the docked editor the ninth row may sit below the visible rows: reach it by keyboard, which scrolls it in.
+    h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 17")).focus();
+    h.run_steps(2);
+    for _ in 0..8 {
+        press(&mut h, Key::ArrowDown);
+    }
+    for _ in 0..3 {
+        press(&mut h, Key::ArrowRight);
+    }
+    assert!(focused_label(&h).is_some_and(|l| l.ends_with("(D2), step 20")), "the cursor is on the extra row");
+    press(&mut h, Key::Space);
+    h.run_steps(2);
     assert!(cell(&h).is_none(), "the row is gone with its last note");
     assert!(focused_label(&h).is_some(), "a cell keeps the keyboard focus");
     assert!(h.query_by_label("Steps 17–32 of 48").is_some(), "the page stays");
@@ -176,34 +208,26 @@ fn switching_to_a_shorter_clip_leaves_a_cell_to_focus() {
     assert_eq!(focused_label(&h), Some(format!("{KICK}, step 32")), "the cursor moves to the last step");
 }
 
+/// Switching the view by command leaves the keyboard focus where it was; only the Event menu moves it into the grid.
 #[test]
-fn escape_closes_from_a_button_and_gives_focus_back_to_where_it_was() {
+fn the_view_command_alone_does_not_take_the_focus() {
     let mut h = harness_with(192_000, false);
-    // Focus a control of the main window, then open the Step Sequencer.
-    let label = h.query_all_by_role(Role::Button).find_map(|n| n.accesskit_node().label()).expect("the main window has a button");
-    h.get_all_by_role_and_label(Role::Button, &label).next().unwrap().focus();
-    h.run_steps(2);
-    h.state_mut().run("window.step_grid", json!({"value": true})).unwrap();
+    h.state_mut().ui.show_midi_editor = true;
+    h.state_mut().run("midi.editor_view", json!({"view": "step_grid"})).unwrap();
     h.run_steps(4);
-    assert!(h.state().ui.show_step_grid);
-    h.get_by_role_and_label(Role::Button, "Next steps").focus();
-    h.run_steps(2);
-    assert!(h.get_by_role_and_label(Role::Button, "Next steps").is_focused(), "Escape starts from the button, not a cell");
-    press(&mut h, Key::Escape);
-    assert!(!h.state().ui.show_step_grid);
-    assert!(h.query_all_by_role(Role::Cell).next().is_none(), "no cells are left behind");
-    assert!(h.get_all_by_role_and_label(Role::Button, &label).any(|n| n.is_focused()), "focus is back on {label}");
+    assert!(h.query_all_by_role(Role::Cell).next().is_some(), "the grid is shown");
+    assert_eq!(focused_label(&h), None);
 }
 
-/// With no MIDI clip there is no grid to focus; Escape still closes the window, as the help text says.
+/// With no MIDI clip the step view shows the editor's own empty state, not an empty grid, and keeps its view.
 #[test]
-fn escape_closes_the_window_when_there_is_no_clip() {
+fn with_no_clip_the_step_view_shows_no_grid_and_keeps_the_view() {
     let mut h = harness();
     h.state_mut().run("edit.select", json!({"clips": [], "tracks": []})).unwrap();
     h.run_steps(3);
-    assert!(h.query_by_label("Select a MIDI clip.").is_some(), "the window shows its empty state");
-    press(&mut h, Key::Escape);
-    assert!(!h.state().ui.show_step_grid);
+    assert!(h.query_all_by_role(Role::Cell).next().is_none());
+    assert!(h.query_by_label("Next steps").is_none(), "no page buttons without a clip");
+    assert_eq!(view(&h), MidiEditorView::StepGrid);
 }
 
 /// A step edit that moves notes leaves the piano roll's selection on the same note, so a later Delete removes that one.

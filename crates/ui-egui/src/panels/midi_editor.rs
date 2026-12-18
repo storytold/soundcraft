@@ -338,6 +338,17 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
         t.header_text,
     );
     let palette_x = view_switch(app, ui, header, title.max.x + SWITCH_GAP);
+    if MidiEditorView::current(app.engine.session()) == MidiEditorView::StepGrid {
+        // The Step Sequencer edits steps, not notes: the note tools and toolbar don't apply to it.
+        live_region(app, ui, header);
+        if target_clip(app).is_none() {
+            empty_state(app, ui, full, header);
+            return;
+        }
+        let body = Rect::from_min_max(pos2(full.min.x + 6.0, header.max.y + 4.0), pos2(full.max.x - 4.0, full.max.y - 2.0));
+        super::step_grid::show(app, &mut ui.new_child(egui::UiBuilder::new().id_salt("step_grid_view").max_rect(body)));
+        return;
+    }
     let info_x = tool_palette(app, ui, header, palette_x);
     live_region(app, ui, header);
     let Some(cid) = target_clip(app) else {
@@ -446,7 +457,7 @@ const SWITCH_BUTTON: egui::Vec2 = vec2(22.0, 18.0);
 fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
     match view {
         MidiEditorView::PianoRoll => ("piano_keys", crate::localization::text("Piano roll")),
-        MidiEditorView::StepGrid => ("drum", crate::localization::text("Step Sequencer (not available yet)")),
+        MidiEditorView::StepGrid => ("drum", crate::localization::text("Step Sequencer")),
         MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard (not available yet)")),
     }
 }
