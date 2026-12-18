@@ -215,6 +215,45 @@ fn an_undone_fret_note_forgets_its_string() {
 }
 
 #[test]
+fn redo_brings_back_a_fret_note_on_its_string() {
+    let (mut h, _) = harness();
+    fret_button(&h, 2, 5).click();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5));
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(!written(&h, 2, 5) && !written(&h, 1, 0), "undone");
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5), "the note Redo brings back is on the string it was written on");
+    assert!(!written(&h, 1, 0), "not at the lowest fret that plays it");
+}
+
+#[test]
+fn two_equal_fret_notes_keep_their_own_strings_when_one_is_undone() {
+    let (mut h, _) = harness();
+    let at_start = |h: &mut Harness<'_, SoundApp>| {
+        h.state_mut().engine.session_mut().edit.selection = soundcraft_time::Range::point(0);
+        h.run_steps(2);
+    };
+    // The same E4 at the same tick, twice: on string 2 fret 5, then on the open high E.
+    at_start(&mut h);
+    fret_button(&h, 2, 5).click();
+    h.run_steps(3);
+    at_start(&mut h);
+    fret_button(&h, 1, 0).click();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5) && written(&h, 1, 0), "each shows on its own string");
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5), "the note that stays keeps its string");
+    assert!(!written(&h, 1, 0), "and does not take the undone one's");
+    h.state_mut().run("edit.redo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5) && written(&h, 1, 0), "Redo brings both back on their strings");
+}
+
+#[test]
 fn near_the_insertion_point_reaches_back_a_bar_of_the_meter() {
     let (mut h, clip) = harness();
     let pitch = fret_pitch(6, 3).unwrap();

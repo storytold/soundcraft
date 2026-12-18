@@ -28,9 +28,9 @@ pub struct MidiEditorState {
     pub announcement: Option<(u64, String)>,
     /// Where the Fretboard view's cursor is.
     pub(crate) fret: fretboard::FretCursor,
-    /// The string each note written from the Fretboard view went on, by clip, start tick and
-    /// pitch, so the neck marks it there rather than at the lowest fret that plays it.
-    pub(crate) fingering: std::collections::HashMap<(u64, i64, u8), usize>,
+    /// The string each note written from the Fretboard view went on, so the neck marks it there
+    /// rather than at the lowest fret that plays it.
+    pub(crate) fingering: Fingerings,
     /// An Erase drag in progress: the notes it has crossed, deleted together when it ends.
     pub erasing: Option<EraseDrag>,
     /// The header toolbar's width last frame, so it can be laid out left to right yet end at the
@@ -145,16 +145,46 @@ impl MidiEditorState {
     }
 }
 
-impl MidiEditorState {
-    /// Forget the strings remembered for Fretboard notes that are no longer in their clip (taken
-    /// back by Undo, deleted, moved), so a later note of the same pitch at the same tick shows at
-    /// the lowest fret that plays it rather than where the gone one was written.
-    pub(crate) fn forget_gone_fingerings(&mut self, s: &Session) {
-        if self.fingering.is_empty() {
-            return;
+/// A note as the Fretboard view knows it: its clip, its whole value (start, length, pitch,
+/// velocities, channel) and how many notes equal to it come before it in the clip. A note that
+/// Undo takes back and Redo brings again has the same key; a different note, even of the same
+/// pitch at the same tick, has another.
+pub(crate) type FingerKey = (u64, [i64; 6], u32);
+
+/// How many written notes keep their string; past that the oldest is forgotten.
+const MAX_FINGERINGS: usize = 4096;
+
+/// The string each note written from the Fretboard view went on. Nothing is dropped when a note
+/// goes (Undo, delete), so Redo finds it again; the store is bounded instead.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Fingerings {
+    strings: std::collections::HashMap<FingerKey, usize>,
+    order: std::collections::VecDeque<FingerKey>,
+}
+
+impl Fingerings {
+    /// The key of `notes[i]` in `clip`.
+    pub(crate) fn key(clip: ClipId, notes: &[Note], i: usize) -> Option<FingerKey> {
+        let n = notes.get(i)?;
+        // Notes are sorted by start and pitch first, so equal ones sit together.
+        let before = notes[..i].iter().rev().take_while(|m| (m.start, m.pitch) == (n.start, n.pitch)).filter(|m| *m == n).count();
+        let value = [n.start, n.length, i64::from(n.pitch), i64::from(n.velocity), i64::from(n.release_velocity), i64::from(n.channel)];
+        Some((clip.0, value, u32::try_from(before).unwrap_or(u32::MAX)))
+    }
+
+    pub(crate) fn get(&self, key: &FingerKey) -> Option<usize> {
+        self.strings.get(key).copied()
+    }
+
+    pub(crate) fn remember(&mut self, key: FingerKey, string: usize) {
+        if self.strings.insert(key, string).is_none() {
+            self.order.push_back(key);
+            while self.order.len() > MAX_FINGERINGS {
+                if let Some(old) = self.order.pop_front() {
+                    self.strings.remove(&old);
+                }
+            }
         }
-        self.fingering
-            .retain(|&(clip, start, pitch), _| clip_notes(s, ClipId(clip)).is_some_and(|ns| ns.iter().any(|n| n.start == start && n.pitch == pitch)));
     }
 }
 

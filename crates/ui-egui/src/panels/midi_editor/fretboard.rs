@@ -21,7 +21,7 @@ use serde_json::json;
 use soundcraft_engine::cmd::{MAX_FRET, MidiEditorTool, MidiEditorView, STANDARD_TUNING, fret_pitch, scientific_note_name};
 use soundcraft_midi::Note;
 use soundcraft_model::ClipId;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 
 /// The width of the column of open-string names left of the neck.
 const LABEL_W: f32 = 44.0;
@@ -111,13 +111,13 @@ struct Marks {
     pitches: BTreeMap<u8, Written>,
 }
 
-fn marks(notes: &[Note], (at, bar): (i64, i64), clip: ClipId, fingering: &HashMap<(u64, i64, u8), usize>) -> Marks {
+fn marks(notes: &[Note], (at, bar): (i64, i64), clip: ClipId, fingering: &super::Fingerings) -> Marks {
     let mut m = Marks { frets: BTreeMap::new(), pitches: BTreeMap::new() };
-    for n in notes {
+    for (i, n) in notes.iter().enumerate() {
         let w = if near(n, at, bar) { Written::Near } else { Written::Elsewhere };
         let e = m.pitches.entry(n.pitch).or_insert(w);
         *e = (*e).max(w);
-        if let Some(pos) = position_of(n.pitch, fingering.get(&(clip.0, n.start, n.pitch)).copied()) {
+        if let Some(pos) = position_of(n.pitch, super::Fingerings::key(clip, notes, i).and_then(|k| fingering.get(&k))) {
             let e = m.frets.entry(pos).or_insert(w);
             *e = (*e).max(w);
         }
@@ -308,8 +308,15 @@ fn keyboard(app: &mut SoundApp, ui: &mut Ui, base: Id) {
 fn write(app: &mut SoundApp, cid: ClipId, at: FretCursor) {
     let words = match app.run("midi.fret_write", json!({"clip": cid.0, "string": at.string_number(), "fret": at.fret})) {
         Ok(v) => {
-            if let Some(start) = v["start_ticks"].as_i64() {
-                app.midi.fingering.insert((cid.0, start, at.pitch()), at.string);
+            // The reply's index is the first note equal to the new one; the new one is the last.
+            let notes = super::clip_notes(app.engine.session(), cid).unwrap_or_default();
+            let key = v["index"]
+                .as_u64()
+                .and_then(|i| notes.get(usize::try_from(i).ok()?))
+                .and_then(|n| notes.iter().rposition(|m| m == n))
+                .and_then(|i| super::Fingerings::key(cid, notes, i));
+            if let Some(key) = key {
+                app.midi.fingering.remember(key, at.string);
             }
             crate::localized_format!("Wrote {fret}", fret = fret_name(at, None))
         }

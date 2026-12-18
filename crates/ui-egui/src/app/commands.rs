@@ -33,7 +33,6 @@ impl SoundApp {
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 self.dialogs.session_changed(self.engine.session());
-                self.midi.forget_gone_fingerings(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
                 }
