@@ -203,6 +203,66 @@ fn beat_analysis_uses_captured_edited_and_recaptured_bounds() {
 }
 
 #[test]
+fn beat_analysis_refreshes_and_applies_the_edited_preview() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let kick = app.engine.session().track_by_name("Kick").unwrap();
+    let track = kick.id;
+    let clip = kick.clips()[0].range();
+    let original_ranges: Vec<_> = kick.clips().iter().map(|c| c.range()).collect();
+    let bounds = (clip.start, clip.start + 8 * 48_000);
+    app.run("edit.select", json!({"tracks": [track.0], "start": bounds.0, "end": bounds.1, "exact": true})).unwrap();
+    let mut h = harness(app);
+    h.run_steps(2);
+    let original = clip_starts(&h, track);
+    click(&mut h, "Analyze");
+    let analysis: Value = serde_json::from_str(&h.state().ops.beat_result).unwrap();
+    let beat = analysis["beats"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .take(12)
+        .map(|beat| beat.as_i64().unwrap())
+        .find(|&at| original_ranges.iter().any(|r| r.start < at && at < r.end))
+        .expect("the first page contains a cut inside a clip");
+    let label = format!("Edit point at sample {beat}");
+    h.get_by_label(&label).click();
+    h.run_steps(2);
+    click(&mut h, "Remove edit point");
+    assert!(h.query_by_label(&label).is_none());
+    assert_eq!(clip_starts(&h, track), original, "analyzing and editing the preview do not cut audio");
+
+    let old = h.state().ops.beat_sensitivity;
+    h.get_by_role_and_label(Role::Slider, "Sensitivity").focus();
+    h.step();
+    h.key_press(Key::ArrowRight);
+    h.run_steps(2);
+    let sensitivity = h.state().ops.beat_sensitivity;
+    assert!(sensitivity > old);
+    let expected_detection = h
+        .state_mut()
+        .run("event.beat_detective", json!({"tracks": [track.0], "start": bounds.0, "end": bounds.1, "sensitivity": sensitivity}))
+        .unwrap();
+    assert_eq!(h.state().ops.beat_result, expected_detection.to_string());
+    assert!(h.query_by_label(&label).is_none(), "a removed point stays removed on refresh");
+
+    let mut expected = original.clone();
+    expected.extend(
+        expected_detection["beats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|beat| beat.as_i64().unwrap())
+            .filter(|&at| at != beat && original_ranges.iter().any(|r| r.start < at && at < r.end)),
+    );
+    expected.sort_unstable();
+    expected.dedup();
+    click(&mut h, "Apply");
+    assert_eq!(clip_starts(&h, track), expected);
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    assert_eq!(clip_starts(&h, track), original);
+}
+
+#[test]
 fn reopening_fills_the_range_when_the_first_open_had_no_valid_selection() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();

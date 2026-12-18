@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Beat Analysis",
             ["Event"],
             None,
-            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false}",
+            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample]} — supplied points replace detected cuts; tempo still comes from detection",
             has_range,
             beat_detective
         ),
@@ -668,7 +668,31 @@ fn extract_chords(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"chords": chords, "markers": marks.len()}))
 }
 
+fn beat_separation_points(id: &str, range: Range, separate: bool, points: Option<&Value>) -> Result<Option<Vec<Samples>>> {
+    let Some(points) = points else { return Ok(None) };
+    if !separate {
+        return Err(bad(id, "`separation_points` requires `separate: true`"));
+    }
+    let points = points.as_array().ok_or_else(|| bad(id, "`separation_points` must be an array of sample positions"))?;
+    if points.len() > BEAT_ANALYSIS_PREVIEW_LIMIT {
+        return Err(bad(id, "too many separation points"));
+    }
+    let mut cuts = points
+        .iter()
+        .map(|point| {
+            point
+                .as_i64()
+                .filter(|at| range.start <= *at && *at < range.end)
+                .ok_or_else(|| bad(id, "separation points must be whole sample positions inside the analysis range"))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    cuts.sort_unstable();
+    cuts.dedup();
+    Ok(Some(cuts))
+}
+
 pub const BEAT_ANALYSIS_MAX_MINUTES: u32 = 20;
+pub const BEAT_ANALYSIS_PREVIEW_LIMIT: usize = 2000;
 
 fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "event.beat_detective";
@@ -680,9 +704,12 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     if r.len() > e.session().sample_rate.samples(f64::from(BEAT_ANALYSIS_MAX_MINUTES) * 60.0) {
         return Err(bad(id, "analyse at most 20 minutes at a time"));
     }
-    let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
+    let separate = bool_or(p, "separate", false);
+    let set_tempo = bool_or(p, "set_tempo", false);
+    let edited = beat_separation_points(id, r, separate, p.get("separation_points"))?;
     let s = e.session();
     let sr = s.sample_rate;
+    let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
     let mut hits: Vec<Samples> = Vec::new();
     for t in &tracks {
         if s.track(*t).is_some_and(|x| x.kind.has_playlist() && !x.kind.is_midi()) {
@@ -712,22 +739,22 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         (b * 100.0).round() / 100.0
     });
-    let separate = bool_or(p, "separate", false);
-    let set_tempo = bool_or(p, "set_tempo", false);
-    let s = e.session_mut();
+    let split_points = edited.as_deref().unwrap_or(&beats);
     let mut separated = 0;
-    if separate {
+    if separate && !split_points.is_empty() {
+        let session = e.session_mut();
         for t in &tracks {
-            for b in &beats {
-                separated += crate::edit::separate_at(s, *t, *b);
+            for b in split_points {
+                separated += crate::edit::separate_at(session, *t, *b);
             }
         }
     }
     if set_tempo && let Some(b) = bpm {
-        let tick = s.tempo.samples_to_ticks(r.start, sr);
-        s.tempo.set_tempo(tick, b).map_err(|err| bad(id, err.to_string()))?;
+        let session = e.session_mut();
+        let tick = session.tempo.samples_to_ticks(r.start, sr);
+        session.tempo.set_tempo(tick, b).map_err(|err| bad(id, err.to_string()))?;
     }
-    let shown: Vec<Samples> = beats.iter().take(2000).copied().collect();
+    let shown = &beats[..beats.len().min(BEAT_ANALYSIS_PREVIEW_LIMIT)];
     Ok(json!({"beats": shown, "count": beats.len(), "bpm": bpm, "separated": separated}))
 }
 
@@ -1037,6 +1064,43 @@ mod tests {
         let r = e.execute("event.beat_detective", &json!({"tracks": [kick.id.0], "start": c.start, "end": c.start + 48_000 * 8})).unwrap();
         assert!(r["count"].as_u64().unwrap() > 4, "{r}");
         assert!(r["bpm"].as_f64().is_some());
+    }
+
+    #[test]
+    fn beat_analysis_applies_edited_cuts_without_changing_the_tempo_estimate() {
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let track = kick.id;
+        let clip = kick.clips()[0].range();
+        let cut = clip.start + 12_345;
+        assert!(cut < clip.end);
+        let bounds = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + 48_000 * 8});
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        let history = engine.undo_history();
+        let analysis = engine.execute("event.beat_detective", &bounds).unwrap();
+        assert!(analysis["bpm"].as_f64().is_some());
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        assert_eq!(engine.revision, revision);
+        assert_eq!(engine.undo_history(), history);
+
+        let mut params = bounds.clone();
+        params["separate"] = json!(true);
+        params["set_tempo"] = json!(true);
+        params["separation_points"] = json!([cut, bounds["end"]]);
+        assert!(engine.execute("event.beat_detective", &params).is_err());
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        assert_eq!(engine.undo_history(), history);
+
+        params["separation_points"] = json!([cut]);
+        let applied = engine.execute("event.beat_detective", &params).unwrap();
+        assert_eq!(applied["separated"], 1);
+        assert_eq!(applied["bpm"], analysis["bpm"]);
+        assert_eq!(applied["beats"], analysis["beats"]);
+        assert!(engine.session().track(track).unwrap().clips().iter().any(|c| c.start == cut));
+        assert_eq!(engine.undo_history().len(), history.len() + 1);
+        assert!(engine.undo());
+        assert!(!engine.session().track(track).unwrap().clips().iter().any(|c| c.start == cut));
     }
 
     #[test]

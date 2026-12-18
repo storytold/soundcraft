@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use soundcraft_engine::cmd::BEAT_ANALYSIS_MAX_MINUTES;
 use soundcraft_time::{MAX_POSITION, SampleRate, Samples};
 
+mod beat_preview;
+use beat_preview::BeatPreview;
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
 pub struct OpsState {
@@ -15,6 +18,8 @@ pub struct OpsState {
     pub beat_separate: bool,
     pub beat_set_tempo: bool,
     pub beat_result: String,
+    #[serde(skip)]
+    beat_preview: Option<BeatPreview>,
     #[serde(skip)]
     beat_start: String,
     #[serde(skip)]
@@ -62,6 +67,7 @@ impl Default for OpsState {
             beat_separate: true,
             beat_set_tempo: false,
             beat_result: String::new(),
+            beat_preview: None,
             beat_start: String::new(),
             beat_end: String::new(),
             beat_capture: None,
@@ -118,6 +124,7 @@ impl OpsState {
         self.beat_end.clear();
         self.beat_capture = None;
         self.beat_result.clear();
+        self.beat_preview = None;
         self.beat_range_initialized = false;
     }
 
@@ -258,24 +265,7 @@ fn beat_detective(app: &mut SoundApp, ctx: &egui::Context) {
         .show(ctx, |ui| {
             ui.label(crate::localization::text("Analyses the captured range on the selected tracks."));
             let range = beat_analysis_range(ui, app);
-            ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(crate::localization::text("Sensitivity")));
-            crate::widgets::checkbox(ui, &mut app.ops.beat_separate, crate::localization::text("Separate clips at detected beats"));
-            crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, crate::localization::text("Set the session tempo from the beats"));
-            ui.horizontal(|ui| {
-                let analyze = ui.add_enabled(range.is_some(), egui::Button::new(crate::localization::text("Analyze"))).clicked();
-                let apply =
-                    ui.add_enabled(range.is_some(), egui::Button::new(egui::RichText::new(crate::localization::text("Apply")).strong())).clicked();
-                if let Some((start, end)) = range.filter(|_| analyze || apply) {
-                    let r = app.run(
-                        "event.beat_detective",
-                        json!({
-                            "start": start, "end": end, "sensitivity": app.ops.beat_sensitivity,
-                            "separate": apply && app.ops.beat_separate, "set_tempo": apply && app.ops.beat_set_tempo,
-                        }),
-                    );
-                    app.ops.beat_result = r.map_or_else(|e| e, |v| v.to_string());
-                }
-            });
+            beat_preview::controls(ui, app, range);
             ui.separator();
             ui.horizontal(|ui| {
                 ui.label(crate::localization::text("Identify Beat: selection is"));

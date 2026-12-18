@@ -1,0 +1,230 @@
+//! The Beat Analysis form's transient edit-point preview.
+
+use crate::{SoundApp, localization::text};
+use serde_json::{Value, json};
+use soundcraft_engine::cmd::BEAT_ANALYSIS_PREVIEW_LIMIT;
+use soundcraft_model::TrackId;
+use soundcraft_time::Samples;
+use std::collections::BTreeSet;
+
+type Bounds = (Samples, Samples);
+const PAGE_LEN: usize = 12;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PreviewSource {
+    bounds: Bounds,
+    tracks: Vec<TrackId>,
+    revision: u64,
+    capture: u32,
+}
+
+impl PreviewSource {
+    fn current(app: &SoundApp, bounds: Bounds) -> Self {
+        Self { bounds, tracks: app.engine.target_tracks(), revision: app.engine.revision, capture: app.ops.beat_capture_count }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub(super) struct BeatPreview {
+    source: PreviewSource,
+    sensitivity: f32,
+    detected: BTreeSet<Samples>,
+    added: BTreeSet<Samples>,
+    removed: BTreeSet<Samples>,
+    points: Vec<Samples>,
+    detected_count: usize,
+    usable: bool,
+    page: usize,
+    selected: Option<Samples>,
+    draft: Samples,
+}
+
+impl BeatPreview {
+    fn new(source: PreviewSource, sensitivity: f32) -> Self {
+        let draft = source.bounds.0;
+        Self {
+            source,
+            sensitivity,
+            detected: BTreeSet::new(),
+            added: BTreeSet::new(),
+            removed: BTreeSet::new(),
+            points: Vec::new(),
+            detected_count: 0,
+            usable: false,
+            page: 0,
+            selected: None,
+            draft,
+        }
+    }
+
+    fn read(&mut self, sensitivity: f32, result: &Value) {
+        self.sensitivity = sensitivity;
+        self.usable = true;
+        self.detected = result["beats"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
+        self.detected_count = result["count"].as_u64().unwrap_or_default() as usize;
+        self.update_points();
+    }
+
+    fn complete(&self) -> bool {
+        self.all_detected_points_listed() && self.points.len() <= BEAT_ANALYSIS_PREVIEW_LIMIT
+    }
+
+    fn all_detected_points_listed(&self) -> bool {
+        self.detected_count == self.detected.len()
+    }
+
+    fn update_points(&mut self) {
+        self.points = self.detected.difference(&self.removed).copied().collect();
+        self.points.extend(self.added.difference(&self.detected).copied());
+        self.points.sort_unstable();
+        self.page = self.page.min(self.points.len().saturating_sub(1) / PAGE_LEN);
+        if self.selected.is_some_and(|at| self.points.binary_search(&at).is_err()) {
+            self.selected = None;
+        }
+    }
+
+    fn remove(&mut self, at: Samples) {
+        self.added.remove(&at);
+        if self.detected.contains(&at) {
+            self.removed.insert(at);
+        }
+    }
+
+    fn add(&mut self, at: Samples) {
+        self.removed.remove(&at);
+        if !self.detected.contains(&at) {
+            self.added.insert(at);
+        }
+        self.selected = Some(at);
+        self.update_points();
+        if let Ok(index) = self.points.binary_search(&at) {
+            self.page = index / PAGE_LEN;
+        }
+    }
+}
+
+pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Bounds>) {
+    let sensitivity = ui.add(egui::Slider::new(&mut app.ops.beat_sensitivity, 0.0..=1.0).text(text("Sensitivity")));
+    crate::widgets::checkbox(ui, &mut app.ops.beat_separate, text("Separate clips at detected beats"));
+    crate::widgets::checkbox(ui, &mut app.ops.beat_set_tempo, text("Set the session tempo from the beats"));
+
+    if let Some(bounds) = range {
+        let source = PreviewSource::current(app, bounds);
+        let value = app.ops.beat_sensitivity;
+        let refresh = (sensitivity.drag_stopped() || sensitivity.changed() && !sensitivity.dragged())
+            && app.ops.beat_preview.as_ref().is_some_and(|preview| preview.source == source && preview.sensitivity != value);
+        let current = |preview: &BeatPreview| preview.usable && preview.source == source && preview.sensitivity == value;
+        let mut analyze = false;
+        let mut apply = false;
+        ui.horizontal(|ui| {
+            analyze = ui.button(text("Analyze")).clicked();
+            let can_apply = app.ops.beat_preview.as_ref().is_none_or(|preview| current(preview) && (!app.ops.beat_separate || preview.complete()));
+            apply = ui.add_enabled(can_apply, egui::Button::new(egui::RichText::new(text("Apply")).strong())).clicked();
+        });
+        if analyze || refresh {
+            let previous = app.ops.beat_preview.take();
+            let result = app.run("event.beat_detective", params(&source, value));
+            match result {
+                Ok(result) => {
+                    let mut preview = previous.filter(|preview| preview.source == source).unwrap_or_else(|| BeatPreview::new(source.clone(), value));
+                    preview.read(value, &result);
+                    let count = preview.detected_count;
+                    app.ops.beat_preview = Some(preview);
+                    app.ops.beat_result = result.to_string();
+                    app.ui.status = crate::localized_format!("Detected edit points: {count}", count = count);
+                    app.ui.announce_status();
+                }
+                Err(error) => {
+                    let mut preview = previous.unwrap_or_else(|| BeatPreview::new(source.clone(), value));
+                    preview.usable = false;
+                    app.ops.beat_preview = Some(preview);
+                    app.ops.beat_result = error;
+                }
+            }
+        } else if apply {
+            let mut params = params(&source, value);
+            params["separate"] = json!(app.ops.beat_separate);
+            params["set_tempo"] = json!(app.ops.beat_set_tempo);
+            if app.ops.beat_separate
+                && let Some(preview) = &app.ops.beat_preview
+            {
+                params["separation_points"] = json!(preview.points);
+            }
+            app.ops.beat_result = app.run("event.beat_detective", params).map_or_else(|e| e, |v| v.to_string());
+        }
+        if let Some(preview) = &mut app.ops.beat_preview {
+            if current(preview) && !sensitivity.dragged() {
+                edit_points(ui, preview);
+            } else {
+                ui.label(text("Analyze again to edit or apply points for the current range and tracks."));
+            }
+        }
+    } else {
+        ui.horizontal(|ui| {
+            ui.add_enabled(false, egui::Button::new(text("Analyze")));
+            ui.add_enabled(false, egui::Button::new(egui::RichText::new(text("Apply")).strong()));
+        });
+    }
+}
+
+fn params(source: &PreviewSource, sensitivity: f32) -> Value {
+    json!({"start": source.bounds.0, "end": source.bounds.1, "tracks": source.tracks.iter().map(|track| track.0).collect::<Vec<_>>(), "sensitivity": sensitivity})
+}
+
+fn edit_points(ui: &mut egui::Ui, preview: &mut BeatPreview) {
+    let count = preview.points.len();
+    ui.label(crate::localized_format!("Edit points: {count}", count = count));
+    let complete_detection = preview.all_detected_points_listed();
+    if !complete_detection {
+        ui.label(text("The edit-point list is incomplete. Analyze a shorter range before editing or separating these points."));
+    } else if !preview.complete() {
+        ui.label(text("Remove edit points or analyze a shorter range before separating."));
+    }
+    let pages = count.div_ceil(PAGE_LEN).max(1);
+    if pages > 1 {
+        ui.horizontal(|ui| {
+            if ui.add_enabled(preview.page > 0, egui::Button::new(text("Previous edit-point page"))).clicked() {
+                preview.page -= 1;
+            }
+            let page = preview.page + 1;
+            ui.label(crate::localized_format!("Page {page} of {pages}", page = page, pages = pages));
+            if ui.add_enabled(page < pages, egui::Button::new(text("Next edit-point page"))).clicked() {
+                preview.page += 1;
+            }
+        });
+    }
+    for &at in preview.points.iter().skip(preview.page * PAGE_LEN).take(PAGE_LEN) {
+        let label = crate::localized_format!("Edit point at sample {at}", at = at);
+        if ui.selectable_label(preview.selected == Some(at), label).clicked() {
+            preview.selected = Some(at);
+            preview.draft = at;
+        }
+    }
+    if !complete_detection {
+        return;
+    }
+    let (start, end) = preview.source.bounds;
+    ui.horizontal(|ui| {
+        let label = ui.label(text("Edit point sample"));
+        ui.add(egui::DragValue::new(&mut preview.draft).range(start..=end - 1)).labelled_by(label.id);
+    });
+    ui.horizontal(|ui| {
+        let draft = preview.draft;
+        let new_point = preview.points.binary_search(&draft).is_err();
+        if ui.add_enabled(new_point && count < BEAT_ANALYSIS_PREVIEW_LIMIT, egui::Button::new(text("Add edit point"))).clicked() {
+            preview.add(draft);
+        }
+        if ui.add_enabled(new_point && preview.selected.is_some(), egui::Button::new(text("Move edit point"))).clicked()
+            && let Some(selected) = preview.selected
+        {
+            preview.remove(selected);
+            preview.add(draft);
+        }
+        if ui.add_enabled(preview.selected.is_some(), egui::Button::new(text("Remove edit point"))).clicked()
+            && let Some(selected) = preview.selected
+        {
+            preview.remove(selected);
+            preview.update_points();
+        }
+    });
+}
