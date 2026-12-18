@@ -82,7 +82,7 @@ mod exit_hook_tests;
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
-pub use state::{DragSource, MainWindow};
+pub use state::{DragSource, InsertDrag, MainWindow};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
@@ -437,6 +437,19 @@ pub enum Gesture {
     },
 }
 
+/// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
+/// instance a command just gave `key`. The request holds for that instance only: once the document
+/// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
+pub(crate) struct DeferredOpen {
+    pub(crate) key: (TrackId, usize),
+    /// Whether the SoundCraft window opens (a kept one when `kept`), or only the plugin's own
+    /// editor, which was open without a window.
+    pub(crate) window: bool,
+    pub(crate) kept: bool,
+    epoch: u64,
+    generation: u64,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
     /// The session path as of the last frame, and whether the recent list changed since the host
@@ -593,9 +606,16 @@ pub struct SoundApp {
     /// When the last settled UI pass (a rendered frame) ran. Frame statistics describe rendered
     /// frames, not layout passes or hidden logic ticks.
     last_rendered_tick: Option<web_time::Instant>,
-    /// An insert just picked from its menu, opened once the audio engine has its instance.
-    pub(crate) pending_open: Option<(TrackId, usize)>,
+    /// A plugin just picked or moved, opened once the audio engine has its instance (see
+    /// [`DeferredOpen`]).
+    pub(crate) pending_open: Option<DeferredOpen>,
+    /// The document epoch, and what the source held, when the current insert drag
+    /// started: a drop after either changed (another session opened, an Undo
+    /// mid-drag) moves nothing.
+    pub(crate) drag_origin: Option<(u64, String)>,
     last_rev: u64,
+    /// `Engine::state_generation_count` as of the last session handed to the player.
+    last_gen_count: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.

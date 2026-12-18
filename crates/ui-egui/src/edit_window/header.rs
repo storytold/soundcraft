@@ -1,12 +1,14 @@
 use super::layout::{HEADER_W, METER_W, meter_channels, meter_width};
-use super::tracks::{click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu};
+use super::tracks::{
+    FOLDER_TAB_LIGHTEN, click_track, folder_depth, height_targets, in_edit_window, strip_rect, track_context_menu, view_label, view_menu,
+};
 use super::{
     Align2, AutoParam, Color32, Gesture, Pos2, Rect, Sense, Shape, SoundApp, Stroke, StrokeKind, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui,
     bold, groove, json, level_pos, meter_pos, pos2, raised_key, regular, rgb, shade, vec2,
 };
 
-/// Draw one track header: resize edge, selection and context menu, folder/options control, automation-lane toggle,
-/// name and the remaining track controls.
+/// Draw one track header: resize edge, selection and context menu, options control, automation-lane toggle,
+/// a folder's open/close button, name and the remaining track controls.
 pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool, head_bg: Color32) {
     let id = track.id;
     // Click on header background selects the track.
@@ -20,7 +22,7 @@ pub(super) fn track_header(app: &mut SoundApp, ui: &mut Ui, track: &Track, head:
     color_strip(app, ui, id, strip);
     resize_edge(app, ui, track, head);
     strip_buttons(app, ui, track, strip);
-    name_plate(app, ui, track, head, selected);
+    name_plate(app, ui, track, head, selected, head_bg);
     // A folder holds no clips, so it has no playlists to pick; leaving the menu off also keeps the
     // cut corner right of its tab in view.
     if !track.is_folder() {
@@ -98,7 +100,7 @@ fn resize_edge(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect) {
     }
 }
 
-/// The strip's round options/folder button and the automation-lane toggle.
+/// The strip's round options button and the automation-lane toggle.
 fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) {
     let id = track.id;
     let h = strip_r.height();
@@ -108,14 +110,23 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
     let round = at(2.0, 2.0, 10.0, 10.0);
     let rresp = ui.interact(round, ui.scope_id().with(("options", id.0)), Sense::click());
     ui.painter().circle_filled(round.center(), 5.0, shade(strip, if rresp.hovered() { 0.6 } else { 0.45 }));
-    arrow(ui.painter(), round.center(), !track.is_folder() || track.folder_open, ink);
-    if track.is_folder() {
-        if rresp.on_hover_text(crate::localization::text(if track.folder_open { "Close folder" } else { "Open folder" })).clicked() {
-            let _ = app.run("track.folder_toggle", json!({"track": id.0}));
-        }
-    } else {
-        egui::Popup::menu(&rresp.on_hover_text(crate::localization::text("Track options"))).show(|ui| track_context_menu(app, ui, id));
+    // Every track's round button, a folder's too, opens the track options; a folder opens and
+    // closes with the folder button beside its name.
+    arrow(ui.painter(), round.center(), true, ink);
+    let options = crate::localization::text("Track options");
+    let name = crate::localized_format!("{} for {}", options, track.name);
+    rresp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), &name));
+    if rresp.has_focus() {
+        ui.painter().circle_stroke(round.center(), 6.0, Stroke::new(1.5, focus_ring_on(&[strip], &Tokens::current())));
     }
+    // It opens a menu, and reports whether the menu is open: the popup closes itself on Escape,
+    // an outside click or a choice, and the next frame reads it shut.
+    let rresp = rresp.on_hover_text(options);
+    let open = egui::Popup::menu(&rresp).show(|ui| track_context_menu(app, ui, id)).is_some();
+    rresp.ctx.accesskit_node_builder(rresp.id, |node| {
+        node.set_has_popup(egui::accesskit::HasPopup::Menu);
+        node.set_expanded(open);
+    });
     if h >= 40.0 && track.kind.has_playlist() {
         let ar = at(3.0, h - 12.0, 9.0, 9.0);
         let aresp = ui.interact(ar, ui.scope_id().with(("auto_lane", id.0)), Sense::click());
@@ -139,12 +150,17 @@ fn strip_buttons(app: &mut SoundApp, ui: &mut Ui, track: &Track, strip_r: Rect) 
 }
 
 /// The track name, highlighted when selected, with click, rename and drag-to-reorder.
-fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool) {
+fn name_plate(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, selected: bool, head_bg: Color32) {
     let t = Tokens::current();
     let id = track.id;
     let at = |x: f32, y: f32, w: f32, h: f32| Rect::from_min_size(pos2(head.min.x + x, head.min.y + y), vec2(w, h));
     let indent = folder_depth(app.engine.session(), track) as f32 * 10.0;
-    let name_r = at(16.0 + indent, 1.5, 97.0 - indent, 15.0);
+    // A folder's name starts after its folder button.
+    let button = if track.is_folder() { FOLDER_BUTTON_W } else { 0.0 };
+    if track.is_folder() {
+        folder_button(app, ui, track, at(16.0 + indent, 1.5, FOLDER_BUTTON_W - 1.0, 15.0), head_bg);
+    }
+    let name_r = at(16.0 + indent + button, 1.5, 97.0 - indent - button, 15.0);
     if selected {
         ui.painter().rect_filled(name_r, 2.0, t.name_field_sel);
     }
@@ -447,6 +463,93 @@ fn field_row(app: &mut SoundApp, ui: &mut Ui, track: &Track, head: Rect, head_bg
     }
 }
 
+/// How far a folder's name moves right for its open/close button: the button, one less wide, and a
+/// point of space after it.
+const FOLDER_BUTTON_W: f32 = 17.0;
+
+/// A folder's open/close button: a folder icon in the folder's colour, drawn open while the
+/// folder shows its members and shut while it hides them. Like the Tracks list's folder arrow it
+/// is named for what it does, with the folder's name as its description, and reports whether
+/// the folder is expanded.
+fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect, head_bg: Color32) {
+    let t = Tokens::current();
+    let open = track.folder_open;
+    let resp = ui.interact(r, ui.scope_id().with(("folder_button", track.id.0)), Sense::click());
+    let what = crate::localization::text(if open { "Close folder" } else { "Open folder" });
+    resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), what));
+    resp.ctx.accesskit_node_builder(resp.id, |node| {
+        node.set_description(track.name.clone());
+        node.set_expanded(open);
+    });
+    // The button sits on the folder's tab, a shade lighter than the header, and may reach the body,
+    // so the outline is whichever of the text and panel tokens stands out more on both, and the icon
+    // reads on any track colour and tint; hover and focus lift the fill.
+    let tab = shade(head_bg, FOLDER_TAB_LIGHTEN);
+    let fill = if resp.hovered() || resp.has_focus() { shade(rgb(track.color), 0.25) } else { rgb(track.color) };
+    // Edges inside an open folder sit between its own fills, so they take the ink that stands
+    // out on the folder colour rather than on the header.
+    folder_icon(ui.painter(), r.center(), open, fill, outline_on(&[head_bg, tab], &t), outline_on(&[fill], &t));
+    if resp.has_focus() {
+        ui.painter().rect_stroke(r, 2.0, Stroke::new(1.5, focus_ring_on(&[head_bg, tab], &t)), StrokeKind::Inside);
+    }
+    if resp.on_hover_text(what).clicked() {
+        let _ = app.run("track.folder_toggle", json!({"track": track.id.0, "open": !open}));
+    }
+}
+
+/// Of the text tokens and the light panel token, the one whose least contrast against `bgs` is the
+/// most. Each theme has a near-black and a near-white among them (the light theme's text tokens are
+/// both dark, its panels light), and one of those always reaches 3:1 on one opaque background, and
+/// on a header and the folder tab a shade lighter than it.
+pub(super) fn outline_on(bgs: &[Color32], t: &Tokens) -> Color32 {
+    let least = |c: Color32| bgs.iter().map(|bg| contrast(c, *bg)).fold(f64::INFINITY, f64::min);
+    [t.text, t.text_dark, t.panel_bg2].into_iter().max_by(|a, b| least(*a).total_cmp(&least(*b))).unwrap_or(t.text)
+}
+
+/// The focus ring's colour where it crosses each of `bgs`: the accent where it reaches 3:1 on all of
+/// them, otherwise the outline colour that stands out most on the least contrasting one, so a track
+/// coloured like the accent doesn't hide the ring.
+pub(super) fn focus_ring_on(bgs: &[Color32], t: &Tokens) -> Color32 {
+    if bgs.iter().all(|bg| contrast(t.accent, *bg) >= 3.0) {
+        return t.accent;
+    }
+    outline_on(bgs, t)
+}
+
+/// WCAG contrast ratio between two opaque colours (1 = identical, 21 = black on white), as craft-theme measures it.
+pub(super) fn contrast(a: Color32, b: Color32) -> f64 {
+    craft_theme::contrast_ratio(a.into(), b.into())
+}
+
+/// The back of an open folder: its colour shaded away from the `inner` ink, darker under a light
+/// ink and lighter under a dark one, so the ink stands out on the back as well as on the front.
+pub(super) fn open_folder_back(fill: Color32, inner: Color32) -> Color32 {
+    let luminance = |c: Color32| craft_theme::relative_luminance(c.into());
+    shade(fill, if luminance(inner) > luminance(fill) { -0.45 } else { 0.45 })
+}
+
+/// A folder icon centred on `c`, filled with `fill` and outlined with `ink`: a shut folder, or an
+/// open one with its front leaf dropped forward, the edges between its parts drawn with `inner`.
+fn folder_icon(p: &egui::Painter, c: Pos2, open: bool, fill: Color32, ink: Color32, inner: Color32) {
+    let edge = Stroke::new(1.0, ink);
+    let (x0, x1, y0, y1) = (c.x - 6.5, c.x + 6.5, c.y - 5.0, c.y + 5.0);
+    let tab = vec![pos2(x0, y0 + 2.0), pos2(x0 + 1.0, y0), pos2(x0 + 5.0, y0), pos2(x0 + 6.0, y0 + 2.0)];
+    p.add(Shape::convex_polygon(tab, fill, edge));
+    let back = Rect::from_min_max(pos2(x0, y0 + 2.0), pos2(x1, y1));
+    if open {
+        p.rect(back, 0.5, open_folder_back(fill, inner), edge, StrokeKind::Middle);
+        let leaf = vec![pos2(x0 + 2.5, y0 + 4.5), pos2(x1 + 1.5, y0 + 4.5), pos2(x1 - 1.0, y1), pos2(x0, y1)];
+        p.add(Shape::convex_polygon(leaf, fill, edge));
+        // Where the tab meets the back, and where the leaf lies over it.
+        let inside = Stroke::new(1.0, inner);
+        p.line_segment([pos2(x0 + 0.5, y0 + 2.0), pos2(x0 + 6.0, y0 + 2.0)], inside);
+        p.add(Shape::line(vec![pos2(x0, y1), pos2(x0 + 2.5, y0 + 4.5), pos2(x1, y0 + 4.5)], inside));
+        p.line_segment([pos2(x1, y0 + 7.8), pos2(x1 - 1.0, y1)], inside);
+    } else {
+        p.rect(back, 0.5, fill, edge, StrokeKind::Middle);
+    }
+}
+
 /// A small menu arrow, pointing down, or right for a closed folder.
 pub(crate) fn arrow(p: &egui::Painter, c: Pos2, down: bool, color: Color32) {
     let pts = if down {
@@ -637,6 +740,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
             header_selector(&ui, input, input_id, &input_name, t.text, true, &name).on_hover_text(crate::localization::text("Input"))
         };
         crate::mix_window::route_popup(app, &resp, id, true);
+        crate::mix_window::path_context_menu(app, &resp, id, true);
     }
     if let Some(out) = output {
         let (sel, fader) = (out.with_max_x(out.max.x - 11.0), out.with_min_x(out.max.x - 11.0));
@@ -667,6 +771,7 @@ fn io_column(app: &mut SoundApp, ui: &mut Ui, track: &Track, r: Rect) {
         }
         let resp = if split_routes { resp.on_hover_text(output_name) } else { resp.on_hover_text(crate::localization::text("Output")) };
         crate::mix_window::route_popup(app, &resp, id, false);
+        crate::mix_window::path_context_menu(app, &resp, id, false);
         // As in Pro Tools, the fader button opens the track's Output window, not the Mix window (#1392).
         if fresp.on_hover_text(crate::localization::text("Output window")).clicked() {
             crate::mix_window::toggle_output_window(app, id);

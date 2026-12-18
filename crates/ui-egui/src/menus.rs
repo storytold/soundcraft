@@ -28,6 +28,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.track_list", "Track List", "View > Other Displays > Track List", None),
     ("window.clip_list_view", "Clip List", "View > Other Displays > Clip List", None),
     ("window.narrow_mix", "Narrow Mix", "View > Narrow Mix", Some("Cmd+Alt+M")),
+    ("file.import_audio.cancel", "Cancel Import", "", None),
     ("window.session_info", "Session Info", "", None),
     ("window.audio_health", "Session Audio Health", "", None),
     ("window.about", "About SoundCraft", "", None),
@@ -440,11 +441,6 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
 /// still reach them and are told so in the result. Remove one when its feature lands.
 pub const NOT_IMPLEMENTED: &[(&str, &str)] = &[("track.object", "object routing isn't implemented")];
 
-/// Why the window doesn't run `id`, if its feature isn't implemented yet.
-pub fn not_implemented(id: &str) -> Option<String> {
-    NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(c, why)| format!("`{c}` isn't available yet: {why}"))
-}
-
 /// Menu leaves kept, disabled, for a feature that isn't implemented yet, with what is missing: they
 /// say so on hover, as the catalog's placeholders do, and `ui.menu.invoke` refuses them.
 const NOT_AVAILABLE_YET: &[(&str, &str)] = &[("View > Mix Window Views > Object", "object routing isn't implemented")];
@@ -457,7 +453,13 @@ fn says_not_available_yet(path: &str) -> bool {
 /// Why the window doesn't run command `id` reached through menu leaf `path`, if either belongs to a
 /// feature that isn't implemented yet.
 pub fn unavailable(id: &str, path: &str) -> Option<String> {
-    not_implemented(id).or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(p, why)| format!("`{p}` isn't available yet: {why}")))
+    unavailable_parts(id, path).map(|(item, why)| format!("`{item}` isn't available yet: {why}"))
+}
+
+/// The command or menu leaf [`unavailable`] refuses, and what is missing, in English.
+fn unavailable_parts<'a>(id: &'a str, path: &'a str) -> Option<(&'a str, &'static str)> {
+    let command = NOT_IMPLEMENTED.iter().find(|(c, _)| *c == id).map(|(_, why)| (id, *why));
+    command.or_else(|| NOT_AVAILABLE_YET.iter().find(|(p, _)| *p == path).map(|(_, why)| (path, *why)))
 }
 
 /// Resolve the command behind a menu leaf, including UI dialog overrides.
@@ -586,11 +588,11 @@ fn params_for(path: &str, id: &str) -> Value {
 fn agent_settings(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
     // Agent folders in force: an agent's request, or input it queued (clicks through Preferences).
     // The agent settings choose those folders, so only the person changes them.
-    if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some() {
+    if p.as_object().is_some_and(|p| !p.is_empty()) && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err("the agent settings choose the folders agents may use; only the person can change them, in Preferences › AI Agents".into());
     }
-    // Who lets agents in is the person's own choice: never a control request (`--control` has no
-    // token, so any local program could send it) nor the input one queued (a click on the page).
+    // Who lets agents in is the person's own choice: never a control request (any program that can
+    // read the `--control` token could send it) nor the input one queued (a click on the page).
     let consent = ["connectAgents", "allowAgentControl"].iter().any(|key| p.get(key).is_some());
     if consent && (app.remote_request || crate::control::gesture_pending(app)) {
         return Err(
@@ -659,8 +661,8 @@ pub fn live_label(app: &SoundApp, id: Option<&str>) -> Option<String> {
 
 /// Menu-style invocation: may open a dialog.
 pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
-    if let Some(why) = unavailable(id, path) {
-        app.ui.status = why;
+    if let Some((item, why)) = unavailable_parts(id, path) {
+        app.ui.status = crate::localized_format!("`{item}` isn't available yet: {why}", item = item, why = crate::localization::text(why));
         return;
     }
     if id == "file.import_aaf" || path == "File > Import > Session Data..." {
@@ -692,6 +694,11 @@ pub fn invoke_menu(app: &mut SoundApp, id: &str, path: &str) {
     }
     if id == "ui.bounce_dialog" {
         let _ = app.dialogs.open_for_command(&app.engine, "file.bounce_mix");
+        return;
+    }
+    if id == "view.zoom_toggle" {
+        // Sized to the track area on screen, as from the toolbar and shortcut; Alt doesn't make it a cancel here.
+        crate::edit_window::zoom_toggle_to_track_area(app);
         return;
     }
     let params = params_for(path, id);
@@ -798,6 +805,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.clip_list" | "window.clip_list_view" => toggle(&mut app.ui.show_clip_list),
         "window.track_list" => toggle(&mut app.ui.show_tracks_list),
         "window.narrow_mix" => toggle(&mut app.ui.narrow_mix),
+        "file.import_audio.cancel" => {
+            let busy = app.imports.busy();
+            crate::import::cancel_imports(app);
+            json!({"cancelled": busy})
+        }
         "window.session_info" => toggle(&mut app.ui.show_session_info),
         "window.audio_health" => {
             app.audio_health_report = None;
