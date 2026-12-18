@@ -1101,6 +1101,37 @@ mod record_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Without device timing (WASAPI reports no output latency) a take is still moved by the
+    /// main mix's delay compensation. Two 71-sample inserts on the playing track: with
+    /// compensation on the mix delays what is heard by 142 samples, the input hears the pulse
+    /// played at 5_000 at take sample 4_142, and the placement offset of 142 puts it back at
+    /// 5_000; with compensation off nothing is compensated (offset 0) and the uncompensated
+    /// inserts leave it 142 late. The take streams from its file either way.
+    #[test]
+    fn a_take_without_device_timing_is_moved_by_the_delay_compensation() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-take-untimed-pdc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("Audio Files/Vox_01.wav");
+        let (frames, heard_at) = (20_000usize, 4_142usize);
+        let mut bytes = craft_audio::wav_float_header(48_000, 1, frames as u64).unwrap();
+        bytes.extend((0..frames).flat_map(|i| if i == heard_at { 0.5f32 } else { 0.0 }.to_le_bytes()));
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, bytes).unwrap();
+        let _threshold = super::super::session::StreamThreshold::set(1 << 12);
+        let mut e = Engine::default();
+        let vox = armed(&mut e, "Vox", "mono", "In 1");
+        // (compensation on: the 142 samples the stamp included; off: none) -> where the pulse lands
+        for (offset, pulse) in [(142, 5_000), (0, 5_142)] {
+            let plan = Recording { start: 1_000, pass: None, punch: None, placement_offset: offset, rate: 48_000, takes: Vec::new() };
+            place_recording(&mut e, &plan, vec![(vox, path.clone())]);
+            assert!(last_take(&e).1, "offset {offset}: the take plays from its file");
+            let (_, start, _, source_offset) = passes(&e, vox)[0][0].clone();
+            assert_eq!(start + (heard_at as Samples - source_offset), pulse, "offset {offset}");
+            e.execute("edit.undo", &json!({})).unwrap();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// A take placed while the transport runs on (a punch-out) is decoded into memory, however
     /// long, so no stream is opened under the audio thread; the same take placed once stopped
     /// streams.

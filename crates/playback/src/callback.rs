@@ -841,7 +841,7 @@ impl AudioState {
         // The next output frame: `read` frames into the pending block, which ends at `pos`.
         let sample = self.pos as f64 - self.pending_len as f64 + self.read;
         let round = self.looped.map(|l| l.len() as f64);
-        Some(super::latency::Heard { sample, when, speed, output_latency, round })
+        Some(super::latency::Heard { sample, when, speed, output_latency, round, compensation: 0 })
     }
 
     /// `heard` moved later by the main mix's delay compensation ([`MixEngine::latency`], session
@@ -851,7 +851,7 @@ impl AudioState {
     /// speed the callback renders, session samples go by at the session rate times that speed.
     fn compensated(&self, heard: super::latency::Heard) -> Option<super::latency::Heard> {
         let seconds = self.mix.latency as f64 / (self.session.sample_rate.as_f64() * heard.speed).max(1.0);
-        Some(super::latency::Heard { when: heard.when.shifted(seconds)?, ..heard })
+        Some(super::latency::Heard { when: heard.when.shifted(seconds)?, compensation: self.mix.latency, ..heard })
     }
 
     /// A record pass punched in while the transport was rendering, read by this callback together

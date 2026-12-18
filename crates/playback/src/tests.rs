@@ -806,6 +806,35 @@ fn a_record_stamp_keeps_the_delay_compensation_it_was_taken_with() {
     assert_eq!(st.shared.heard.compensation(), 2 * MAXIMIZER);
 }
 
+/// With no output latency reported (WASAPI, whose report is not taken) the record stamp still
+/// carries the main mix's delay compensation, so a take placed without the device timing is
+/// moved by it: two Maximizers on the playing track give 142 samples with compensation on and
+/// none with it off (the inserts then delay what is heard without the mix knowing).
+#[test]
+fn a_record_stamp_without_an_output_latency_keeps_the_delay_compensation() {
+    use soundcraft_model::ChannelFormat;
+    use std::time::{Duration, Instant};
+    for (pdc, want) in [(true, 2 * MAXIMIZER), (false, 0)] {
+        let (mut st, tx) = audio_output_state_with(ChannelFormat::Stereo, vec![vec![0.0; 48_000]; 2], |s| {
+            s.edit.delay_compensation = pdc;
+            let t = s.tracks[0].id;
+            maximizers(s, t, 2);
+        });
+        st.shared.heard.begin_record();
+        tx.send(Cmd::Recording(true, 0)).unwrap();
+        tx.send(Cmd::Play { from: 0, end: None, looped: None }).unwrap();
+        let t0 = Instant::now();
+        for k in 0..4u64 {
+            st.callback_at = Some(t0 + Duration::from_micros(k * 16_000 / 3));
+            st.fill(&mut [0.0; 512], 2);
+        }
+        assert_eq!(st.shared.output_latency.get(), None, "no output latency reported");
+        let (_, latency) = st.shared.heard.take_start_heard(0.0, 48_000.0, None, None).unwrap();
+        assert_eq!(latency, None, "the stamp has no output latency: the take is placed without the device timing");
+        assert_eq!(st.shared.heard.take_start_compensation(0.0, 48_000.0), want, "pdc {pdc}");
+    }
+}
+
 #[test]
 fn mono_device_averages_stereo_before_clipping() {
     use soundcraft_model::ChannelFormat;

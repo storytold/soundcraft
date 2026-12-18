@@ -682,6 +682,13 @@ impl Player {
         self.shared.heard.take_start_heard(sample as f64, rate, looped.map(|l| l.len() as f64), captured)
     }
 
+    /// The main mix's delay compensation, in session samples, that the stamp of the record start
+    /// `sample` included (see [`latency::HeardStamps::take_start_compensation`]): what is heard
+    /// is that much later than rendered, whether or not the devices report their latency.
+    pub fn take_start_compensation(&self, sample: Samples, rate: f64) -> Samples {
+        Samples::try_from(self.shared.heard.take_start_compensation(sample as f64, rate)).unwrap_or(0)
+    }
+
     /// How far behind the audio engine's playhead the player hears, in session frames at
     /// `rate` Hz and the transport speed: the output latency the stream reports, 0 while none is
     /// reported. A record pass places MIDI by the heard playhead (see `AudioState::capture_midi`).

@@ -267,7 +267,10 @@ impl SoundApp {
     /// Session samples the take's first sample precedes `start` by: from when the input captured
     /// it to when the output played the sample at `start`, both as the devices report them, less
     /// `record_offset`. Without both moments (no device), without both reported latencies, or
-    /// with an implausible difference of a second or more, only `record_offset` applies. The
+    /// with an implausible difference of a second or more, only the main mix's delay
+    /// compensation and `record_offset` apply: the mix delays what is heard by the compensation
+    /// whatever the driver reports, so a take recorded with it on still lands where it was
+    /// played, as far as the record offset makes up the devices' share. The
     /// output's latency is the one the stamp of `start` included: one the stream reported only
     /// after it does not time it, and one lost since (the output went away during the take) does
     /// not stop it timing the take. When
@@ -285,15 +288,18 @@ impl SoundApp {
         let (heard, output) = player.and_then(|p| p.take_start_heard(start, rate, looped, captured)).unzip();
         let output = output.flatten();
         let round_trip = device_round_trip(output, self.recorder.as_ref().and_then(|r| r.input_latency()));
+        // The compensation the record start's stamp included; the timed offset has it already.
+        let compensation = player.map_or(0, |p| p.take_start_compensation(start, rate));
         // Without both latencies the capture moment lacks the input's share, and the punch-out
         // waits for no round trip (see `punch_tail`): the take is placed without the devices. So
-        // is it with a round trip of a second or more, which the punch-out does not wait for.
+        // is it with a round trip of a second or more, which the punch-out does not wait for. The
+        // delay compensation still moves it.
         let measured = match heard.zip(captured).filter(|_| round_trip.is_some()) {
             Some((heard, captured)) => {
                 let offset = soundcraft_playback::latency::placement_offset(heard, captured, rate, round_trip);
                 if offset.unsigned_abs() as f64 >= rate {
                     log::warn!("recording placed without the device timing: {offset} samples between capture and playback");
-                    0
+                    compensation
                 } else {
                     offset
                 }
@@ -305,7 +311,7 @@ impl SoundApp {
                     captured.is_some(),
                     round_trip.is_some()
                 );
-                0
+                compensation
             }
         };
         measured.saturating_sub(record_offset)
@@ -735,9 +741,10 @@ fn device_round_trip(output: Option<std::time::Duration>, input: Option<std::tim
 /// How long the input keeps recording after a punch-out: the devices' reported round trip plus
 /// the main mix's delay `compensation`, the time the last punched sample takes from the mix
 /// through the output back to the input, and a negative `record_offset` (session samples at
-/// `rate`), which places the take earlier by as much again. The round trip and the compensation
-/// count only with both latencies (the take is otherwise placed without them) and a round trip
-/// under a second, as placement takes it. `None` when there is nothing to wait for.
+/// `rate`), which places the take earlier by as much again. The round trip counts only with both
+/// latencies (the take is otherwise placed without it) and under a second, as placement takes
+/// it; the compensation always counts, as placement always moves the take by it. `None` when
+/// there is nothing to wait for.
 fn punch_tail(
     output: Option<std::time::Duration>,
     input: Option<std::time::Duration>,
@@ -745,7 +752,7 @@ fn punch_tail(
     record_offset: Samples,
     rate: f64,
 ) -> Option<std::time::Duration> {
-    let round_trip = device_round_trip(output, input).map(|rt| rt + compensation).unwrap_or_default();
+    let round_trip = device_round_trip(output, input).unwrap_or_default() + compensation;
     let earlier = std::time::Duration::try_from_secs_f64(record_offset.min(0).unsigned_abs() as f64 / rate.max(1.0)).unwrap_or_default();
     Some(round_trip + earlier).filter(|wait| !wait.is_zero())
 }
@@ -772,11 +779,12 @@ mod tests {
         assert_eq!(punch_tail(None, None, Duration::ZERO, 4_800, 48_000.0), None);
         // Delay compensation of 71 samples: the last punched sample leaves the mix that much
         // later, and the take is placed by it, so the input waits for it as well. Without the
-        // round trip the take is placed without either.
+        // round trip (WASAPI reports no output latency) the take is still moved by it.
         let comp = Duration::from_micros(1_479);
         assert_eq!(punch_tail(out, inp, comp, 0, 48_000.0), Some(ms(14) + Duration::from_micros(458)));
         assert_eq!(punch_tail(out, inp, comp, -4_800, 48_000.0), Some(ms(114) + Duration::from_micros(458)));
-        assert_eq!(punch_tail(None, Some(ms(6)), comp, 0, 48_000.0), None);
+        assert_eq!(punch_tail(None, Some(ms(6)), comp, 0, 48_000.0), Some(comp));
+        assert_eq!(punch_tail(None, None, 2 * comp, 0, 48_000.0), Some(2 * comp));
     }
 
     /// A punch recording with one take; nothing is open, so only the record offset times it.
