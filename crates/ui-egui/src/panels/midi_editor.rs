@@ -393,7 +393,7 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     draw_roll_background(&painter, &g);
     // Notes.
     let base = egui::Color32::from_rgb(track_color[0], track_color[1], track_color[2]);
-    draw_notes(app, &painter, &g, base);
+    draw_notes(app, &painter.with_clip_rect(roll), &g, base);
     let tool = MidiEditorTool::current(&s);
     note_pointer(app, ui, &g, cid, tool, s.edit.tool == Tool::Pencil);
     note_keys(app, ui, &g, cid);
@@ -772,6 +772,7 @@ fn draw_roll_background(painter: &egui::Painter, g: &Roll<'_>) {
         }
     }
     // Grid.
+    let painter = painter.with_clip_rect(roll);
     let step = grid_stride(grid_ticks, px_per_tick);
     let mut tick = ((g.start_tick as i64 / step.max(1)) * step.max(1)).max(0);
     while tick as f32 <= g.start_tick + roll.width() / px_per_tick {
@@ -876,7 +877,7 @@ fn note_pointer(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, tool
     // Rubber-band selection on empty space.
     if let (Some(a), Some(b)) = (app.midi.band, ui.ctx().pointer_latest_pos()) {
         let band = Rect::from_two_pos(a, b);
-        ui.painter().rect(
+        ui.painter().with_clip_rect(roll).rect(
             band,
             0.0,
             Color32::from_rgba_unmultiplied(120, 170, 255, 40),
@@ -1005,8 +1006,9 @@ fn erase_pointer(app: &mut SoundApp, ui: &Ui, g: &Roll<'_>, cid: ClipId, resp: &
         app.midi.erasing = None;
     }
     let t = Tokens::current();
+    let painter = ui.painter().with_clip_rect(g.roll);
     for (_, n) in app.midi.erasing.iter().flat_map(|d| &d.notes) {
-        ui.painter().rect_stroke(g.note_rect(n.start, n.length, i32::from(n.pitch)), 0.0, Stroke::new(2.0, t.rec), StrokeKind::Outside);
+        painter.rect_stroke(g.note_rect(n.start, n.length, i32::from(n.pitch)), 0.0, Stroke::new(2.0, t.rec), StrokeKind::Outside);
     }
     let gone: Vec<usize> = if resp.drag_stopped() {
         app.midi.erasing.take().map(|d| d.notes.into_iter().map(|(i, _)| i).collect()).unwrap_or_default()
@@ -1134,13 +1136,14 @@ fn velocity_lane(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, cid: ClipId, bas
     // Velocity lane.
     ui.painter().rect_filled(vel, 0.0, Color32::from_rgb(28, 28, 30));
     ui.painter().text(pos2(label_x, vel.center().y), Align2::LEFT_CENTER, crate::localization::text("Velocity"), regular(10.0), t.text_dim);
+    let bars = ui.painter().with_clip_rect(vel);
     let vresp = ui.interact(vel, ui.scope_id().with(("vel", cid.0)), Sense::click_and_drag());
     for (i, n) in sequence.notes.iter().enumerate() {
         let x = g.x_of(n.start);
         let h = (vel.height() - 4.0) * f32::from(n.velocity) / 127.0;
         let col = if app.midi.selected.contains(&i) { Color32::WHITE } else { base };
-        ui.painter().line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
-        ui.painter().circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
+        bars.line_segment([pos2(x + 1.0, vel.max.y - 2.0), pos2(x + 1.0, vel.max.y - 2.0 - h)], Stroke::new(3.0, col));
+        bars.circle_filled(pos2(x + 1.0, vel.max.y - 2.0 - h), 2.5, col);
     }
     if (vresp.clicked() || vresp.dragged())
         && let Some(p) = vresp.interact_pointer_pos()
