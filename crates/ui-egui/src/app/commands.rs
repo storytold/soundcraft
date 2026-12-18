@@ -40,7 +40,6 @@ impl SoundApp {
                     v["message"] = Value::from("too many notes were waiting to sound: this one was dropped, and every auditioned note released");
                 }
                 self.dialogs.session_changed(self.engine.session());
-                self.midi.forget_gone_fingerings(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
                 }
