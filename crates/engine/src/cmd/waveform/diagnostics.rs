@@ -8,7 +8,11 @@ fn click(x: &[f32], i: usize) -> bool {
     (x[i] - 0.5 * (a + b)).abs() > 0.12 + 3.0 * local
 }
 
+#[cfg(test)]
 pub(super) fn stats(x: &[f32], rate: u32) -> Value {
+    stats_at(x, rate, x, 0)
+}
+fn stats_at(x: &[f32], rate: u32, context: &[f32], base: usize) -> Value {
     let mut peaks = 0.0_f32;
     let mut power = 0.0_f64;
     let mut clipped = 0;
@@ -17,7 +21,7 @@ pub(super) fn stats(x: &[f32], rate: u32) -> Value {
     for (i, &v) in x.iter().enumerate() {
         power += f64::from(v).powi(2);
         peaks = peaks.max(v.abs());
-        let spike = i >= 2 && i + 2 < x.len() && click(x, i);
+        let spike = base + i >= 2 && base + i + 2 < context.len() && click(context, base + i);
         let full = v.abs() >= 0.999;
         clicks += usize::from(spike);
         clipped += usize::from(full);
@@ -41,8 +45,8 @@ pub(super) fn stats(x: &[f32], rate: u32) -> Value {
 }
 
 pub(super) fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
-    let data = files::interval(e.session(), p)?;
-    Ok(json!({"channels":data.channels.iter().map(|x|stats(x,data.sample_rate)).collect::<Vec<_>>()}))
+    let (data, base, len) = files::interval_context(e.session(), p, 2)?;
+    Ok(json!({"channels":data.channels.iter().map(|x|stats_at(&x[base..base+len],data.sample_rate,x,base)).collect::<Vec<_>>()}))
 }
 
 pub(super) fn declick(x: &mut [f32]) {
@@ -67,7 +71,11 @@ pub(super) fn declip(x: &mut [f32]) {
         while i < x.len() && x[i] * sign >= 0.999 {
             i += 1;
         }
-        if start < 2 || i + 1 >= x.len() || i - start > 128 {
+        if start < 2
+            || i + 1 >= x.len()
+            || i - start > 128
+            || [x[start - 2], x[start - 1], x[i], x[i + 1]].iter().any(|a| !a.is_finite() || a.abs() >= 0.999)
+        {
             continue;
         }
         let a = x[start - 1];

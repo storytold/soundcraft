@@ -96,6 +96,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         return;
     }
     let _ = app.run("transport.stop", json!({}));
+    let prior = app.ui.announcements;
     app.ui.status = match soundcraft_engine::io::open_session_bytes(&mut app.engine, &name, &bytes) {
         Ok(missing) => {
             // This path replaces the document without going through `SoundApp::run`.
@@ -108,6 +109,10 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
         }
         Err(e) => crate::localization::error_text(&e.to_string()),
     };
+    if prior != app.ui.announcements {
+        app.ui.status.push(' ');
+        app.ui.status.push_str(&app.ui.announcement);
+    }
 }
 
 /// A path prompt for any command whose parameters start with a required `path` or `dir` (plus

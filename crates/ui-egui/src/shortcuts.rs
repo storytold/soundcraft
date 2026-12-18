@@ -249,7 +249,8 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if shortcuts_held(app) {
             break;
         }
-        if transport_only && key != Key::Space {
+        let close_canvas = canvas && key == Key::W && !mods.shift && !mods.alt && if mac { mods.mac_cmd && !mods.ctrl } else { mods.ctrl };
+        if transport_only && key != Key::Space && !close_canvas {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
