@@ -4,7 +4,8 @@
 //!
 //! `--control <port>` (or `SOUNDCRAFT_CONTROL_PORT`) starts a localhost JSON-lines control server
 //! (`0` picks a free port and prints it): `{"id":1,"method":"ui.inspect","params":{}}` →
-//! `{"id":1,"ok":true,"result":…}`. See `soundcraft_ui_egui::control` for the methods.
+//! `{"id":1,"ok":true,"result":…}`, after signing in with the run's token (see [`control_server`]).
+//! See `soundcraft_ui_egui::control` for the methods.
 //!
 //! `log` records go to standard error and `<settings dir>/logs/soundcraft.log` (`RUST_LOG` sets the
 //! levels); see [`logging`].
@@ -449,7 +450,10 @@ fn main() -> eframe::Result {
     let finish_at_exit = {
         let shared = nightly_session.clone();
         let shown = unclean_notice_shown.clone();
-        move || nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed))
+        move || {
+            control_server::remove_token();
+            nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed));
+        }
     };
     let result = eframe::run_native(
         os_window::name_for(os_window::identity()),
@@ -492,7 +496,7 @@ fn main() -> eframe::Result {
             // The Nightly window has no control server: no inherited port, no stable token file.
             if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
                 soundcraft_ui_egui::control::publish_revision(&app, &cc.egui_ctx);
-                let rx = control_server::start(port, cc.egui_ctx.clone());
+                let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
                 app = app.with_control(rx);
             }
             // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
@@ -518,6 +522,7 @@ fn main() -> eframe::Result {
     );
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
+    control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
 }

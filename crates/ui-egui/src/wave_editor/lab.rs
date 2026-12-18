@@ -79,7 +79,7 @@ impl Editor {
         });
     }
     pub(super) fn launch(&mut self, ui: &mut Ui, app: &mut SoundApp, tool: &str, action: Action) {
-        if soundcraft_engine::file_access::current().is_some()
+        if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local())
             || (crate::control::gesture_pending(app) && std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1"))
         {
             self.message = text("Start offline processing locally").to_string();

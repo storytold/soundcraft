@@ -59,7 +59,7 @@ impl Render {
 }
 
 pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Render> {
-    if crate::file_access::current().is_some() {
+    if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(bad(EDIT, "Start the local processor outside automation"));
     }
     let input = files::interval(&source, &params)?;
