@@ -195,9 +195,6 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
             }
         }
         ClipContent::Midi { sequence } => {
-            let start = s.tempo.samples_to_ticks(c.start, s.sample_rate);
-            let end = s.tempo.samples_to_ticks(c.end(), s.sample_rate);
-            end.checked_sub(start).filter(|n| *n > 0).ok_or_else(|| unsupported("MIDI clip has no positive tick span"))?;
             check_sequence(sequence)?;
             if let Some(original) = s.midi_originals.get(&c.id.0) {
                 check_sequence(original)?;
@@ -479,7 +476,8 @@ fn lane_plan(lane: &AutomationLane, source: Range, destination: Range, count: us
     })
 }
 
-/// Parameter shape and position text, and the target count, checked before any clip is read.
+/// Parameter shape, position text and the target count (the selected tracks are the only part of
+/// the session read here), checked before any clip is read.
 fn check_params(s: &Session, p: &Value, kind: Kind) -> Result<()> {
     if !p.is_object() {
         return Err(cmd::bad(kind.id(), "parameters must be an object"));
@@ -591,12 +589,15 @@ fn cost_clip(s: &Session, c: &Clip, span: Span, limit: i64, budget: &mut Budget)
         .filter(|end| c.start >= 0 && c.length > 0 && *end <= cmd::MAX_POSITION)
         .ok_or_else(|| unsupported("invalid destination clip timing"))?;
     let (points, bytes, metadata) = clip_cost(s, c)?;
-    budget.charge(2, points.saturating_mul(2), bytes.saturating_mul(2), metadata.saturating_mul(2), 1)?;
+    let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
+    // The clip stays once; a touched one may be split into two pieces. Its metadata is already in
+    // the budget's starting count (a split piece carries none), so only the copies add metadata.
+    let pieces = if touched { 2 } else { 1 };
+    budget.charge(pieces, points.saturating_mul(pieces), bytes.saturating_mul(pieces), 0, 1)?;
     if let Some(piece) = c.range().intersect(&range) {
         check_fragment(s, c, piece)?;
         budget.charge(1, points, bytes, metadata, count)?;
     }
-    let touched = if shuffle { end > destination.start && c.start < limit } else { c.range().overlaps(&destination) };
     if !touched {
         return Ok(());
     }
@@ -628,7 +629,9 @@ fn cost_lane(lane: &AutomationLane, span: Span, limit: i64, budget: &mut Budget)
     {
         return Err(unsupported("automation parameter or interpolation exceeds the supported bounds"));
     }
-    if lane.points.iter().any(|p| p.at < 0 || p.at > cmd::MAX_POSITION || !p.value.is_finite())
+    // A point before zero can exist (a range write is clamped only to the timeline bound); the
+    // plan keeps every point before the destination as it is, so it is no reason to refuse.
+    if lane.points.iter().any(|p| p.at > cmd::MAX_POSITION || !p.value.is_finite())
         || lane.points.windows(2).any(|w| w.first().zip(w.get(1)).is_some_and(|(a, b)| a.at >= b.at))
     {
         return Err(unsupported("automation points must be finite and uniquely ordered"));

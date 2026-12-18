@@ -99,14 +99,15 @@ follows-edit settings, selection/history, whole MIDI performances, processing me
 inputs and musical boundaries. Audio oracles compare source samples and independent expected
 mixer output. Mixer control timing remains the existing engine policy.
 
-This contribution changes arrangement duplication only. It adds no mix/playback runtime,
-originals store, file-delivery path, repository-wide contributor rule or UI implementation.
+This contribution changes arrangement duplication and the Repeat dialog's count field, which takes
+whole counts from 1 through 999. It adds no mix/playback runtime, originals store, file-delivery
+path or repository-wide contributor rule.
 
 ## Revision history
 
 - 2026-12-17: Every clip view is a target (Clip Gain and Playlists were refused); a clip with gain-line points past its end, as Separate leaves them, copies again; a hidden MIDI event stays hidden in a whole copy whose start rounds to another tick.
 
-- 2026-12-11 (fifth round): Sample-based event ownership is described for the piece's end only; the start edge follows Copy's tick-rounded trim.
+- 2026-12-11 (fifth round): Sample-based event ownership is described for both edges of a piece: the start is included and the end excluded.
 - 2026-12-11 (fourth round): A piece picks MIDI events by the sample they play at in the source, and a piece that ends at the clip end leaves hidden events behind; skipped tracks are described by kind.
 - 2026-12-11 (third round): Hidden MIDI events no longer block a copy and pieces pick events at the source; folders in the selection are skipped; MIDI Regions view allowed; empty lanes cost no events; the Repeat dialog takes whole counts.
 - 2026-12-11 (second round): A MIDI piece drops events after its end; Shuffle keeps the automation moved material hears; SysEx counts toward the plan limits.
