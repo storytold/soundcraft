@@ -35,6 +35,12 @@ impl SoundApp {
         self.wait_for_note() && soundcraft_engine::io::records_midi(&self.engine)
     }
 
+    /// Whether an audio track is record-enabled: its input starts recording in the frame that
+    /// starts the pass.
+    fn pass_records_audio(&self) -> bool {
+        self.engine.session().tracks.iter().any(|t| t.mixer.record_arm && !t.inactive && matches!(t.kind, soundcraft_model::TrackKind::Audio))
+    }
+
     /// Record Ready, waiting for the MIDI event that starts the pass. Record, Play and Wait for
     /// Note flash.
     pub fn waiting_for_note(&self) -> bool {
@@ -104,8 +110,12 @@ impl SoundApp {
         }
         match feed.waited_event() {
             Some(at) => self.start_on_note(Arc::clone(feed), at),
-            // The event is noticed on the next frame: keep them coming while waiting.
-            None => ctx.request_repaint_after_secs(0.005),
+            // The event is noticed on the next frame: keep them coming while waiting. The MIDI
+            // take and the playhead go by the feed's stamps, not by this frame, so a normal
+            // frame interval does. An audio track recorded in the same pass is different: its
+            // input starts recording in the frame that sees the event, and what it hears in
+            // between is not in the take, so that frame comes sooner.
+            None => ctx.request_repaint_after_secs(if self.pass_records_audio() { 0.005 } else { 1.0 / 60.0 }),
         }
     }
 
