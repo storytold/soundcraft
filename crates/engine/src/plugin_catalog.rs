@@ -561,7 +561,6 @@ impl PluginMarks {
                     self.unsaved.push(PendingMark { mark, id: id.to_string(), value, retryable: true });
                 } else {
                     self.unsaved.extend(pending);
-                    self.run_only.extend(run_only);
                     self.run_only.push(PendingMark { mark, id: id.to_string(), value, retryable: false });
                 }
                 (value, Err(why))
@@ -575,7 +574,6 @@ impl PluginMarks {
                     return SetOutcome::Refused;
                 }
                 self.unsaved.extend(pending);
-                self.run_only.extend(run_only);
                 self.run_only.push(PendingMark { mark, id: id.to_string(), value, retryable: false });
                 (value, Err(why))
             }
@@ -620,7 +618,6 @@ impl PluginMarks {
         let retryable = temp.as_deref().is_some_and(|tmp| self.may_retry(tmp));
         let ids: std::collections::HashSet<&str> = changes.iter().map(|(id, _)| id.as_str()).collect();
         let previous: Vec<_> = self.unsaved.iter().filter(|p| p.mark == mark && ids.contains(p.id.as_str())).cloned().collect();
-        let previous_run_only: Vec<_> = self.run_only.iter().filter(|p| p.mark == mark && ids.contains(p.id.as_str())).cloned().collect();
         self.unsaved.retain(|p| !(p.mark == mark && ids.contains(p.id.as_str())));
         self.run_only.retain(|p| !(p.mark == mark && ids.contains(p.id.as_str())));
         let saved = (|| -> Result<(), Refusal> {
@@ -648,7 +645,6 @@ impl PluginMarks {
                     self.unsaved.push(PendingMark { mark, id: id.clone(), value: *value, retryable: true });
                 } else {
                     self.unsaved.extend(previous.iter().filter(|p| p.id == *id).cloned());
-                    self.run_only.extend(previous_run_only.iter().filter(|p| p.id == *id).cloned());
                     self.run_only.push(PendingMark { mark, id: id.clone(), value: *value, retryable: false });
                 }
             }
