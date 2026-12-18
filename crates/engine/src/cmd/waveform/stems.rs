@@ -70,7 +70,7 @@ impl Prepared {
 }
 
 pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
-    if crate::file_access::current().is_some() {
+    if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(bad(ID, "Start separation locally"));
     }
     if e.transport.recording {
