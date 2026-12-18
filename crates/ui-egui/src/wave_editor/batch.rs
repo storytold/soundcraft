@@ -34,7 +34,7 @@ impl Default for Batch {
 
 impl Editor {
     pub(super) fn batch_panel(&mut self, ui: &mut Ui, app: &mut SoundApp) {
-        if soundcraft_engine::file_access::current().is_some() {
+        if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
             return;
         }
         let batch = &mut self.studio.batch;
