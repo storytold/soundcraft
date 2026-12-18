@@ -2,10 +2,10 @@
 //! stream: how long after an output callback its first frame is heard, and how long before an
 //! input callback its first frame was captured. Both come from cpal's callback timestamps (ASIO:
 //! the driver's output and input latencies; Core Audio: the device position and stream latency;
-//! WASAPI: the same, for the input only, see [`report_of`]). Also the stamps of when session samples were heard ([`HeardStamps`]) and captured,
-//! told on the stream clock ([`clock_seconds`]; on Core Audio the host time moved by the device
-//! latency), and from them a take's [`placement_offset`], with [`nearest_round`] for loop
-//! recording.
+//! WASAPI: the same, for the input only, see [`report_of`]). Also the stamps of when session
+//! samples were heard ([`HeardStamps`]) and captured, told on the stream clock
+//! ([`clock_seconds`]; on Core Audio the host time moved by the device latency), and from them a
+//! take's [`placement_offset`], with [`nearest_round`] for loop recording.
 
 use std::sync::Mutex;
 use std::sync::atomic::{
@@ -490,8 +490,8 @@ pub(crate) fn output_report(info: &cpal::OutputCallbackInfo) -> Option<Duration>
 /// the stream latency. The device position is already the sample playing at the speakers
 /// (IAudioClock::GetPosition), so the stream latency is counted twice, and the sum was not the
 /// same from one launch to the next (#1893: 2250 to 2650 frames at 48 kHz on a TASCAM Model 12,
-/// whose shared-mode period is 480). Taking nothing leaves the recorded position where the engine
-/// rendered it, as before.
+/// whose shared-mode period is 480). Taking nothing leaves recorded MIDI where the engine rendered
+/// it, and an audio take placed by the record offset alone (a take needs both latencies).
 pub(crate) fn report_of(host: Option<&str>, report: Option<Duration>) -> Option<Duration> {
     host.filter(|h| *h != "WASAPI").and(report)
 }
