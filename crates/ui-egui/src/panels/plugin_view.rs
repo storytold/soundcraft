@@ -69,6 +69,17 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         .nodes(nodes)
         .show(ui);
     let wheeled = wheel_run(ui, (tid, slot), view, &shown.nodes);
+    // The response plot reports Escape as a cancellation on the node that owned the gesture.
+    // Match only that band's move key, so wheel, keyboard, ended, and other-insert steps stay intact.
+    let cancelled_move = view
+        .bands
+        .iter()
+        .zip(&shown.nodes)
+        .find_map(|(band, out)| out.edit.escaped.then(|| format!("eq_node:{}:{slot}:{}:move:0", tid.0, band.freq)));
+    if let Some(key) = cancelled_move {
+        app.engine.cancel_merge(&key);
+        return;
+    }
     let changes: Vec<(&EqBand, Change)> =
         view.bands.iter().zip(&shown.nodes).filter_map(|(band, out)| change(info, band, &params, out).map(|c| (band, c))).collect();
     for (band, change) in changes {
