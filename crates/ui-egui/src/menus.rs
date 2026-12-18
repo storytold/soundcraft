@@ -42,6 +42,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.video_universe", "Video Universe", "Window > Video Universe", None),
     ("window.automation", "Automation", "Window > Automation", Some("Cmd+4")),
     ("window.color_palette", "Color Palette", "Window > Color Palette", None),
+    ("window.color_palette_hold", "Hold Palette Color", "", None),
     ("window.disk_usage", "Disk Usage", "Window > Disk Usage", None),
     ("window.system_usage", "System Usage", "Window > System Usage", None),
     ("window.task_manager", "Task Manager", "Window > Task Manager", Some("Alt+'")),
@@ -279,6 +280,13 @@ pub fn tree() -> Vec<MenuNode> {
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         clip.children.rotate_right(1);
     }
+    // Not in the incumbent catalog: whether arming a track also monitors its input (#42), right
+    // under Low Latency Monitoring.
+    if let Some(options) = roots.iter_mut().find(|n| n.path == "Options") {
+        let label = "Monitor Input on Record-Enabled Tracks";
+        let at = options.children.iter().position(|n| n.path == "Options > Low Latency Monitoring").map_or(options.children.len(), |i| i + 1);
+        options.children.insert(at, MenuNode { label: label.into(), path: format!("Options > {label}"), children: Vec::new() });
+    }
     for (path, _) in MENU_WINDOWS {
         insert_path(&mut roots, path);
     }
@@ -471,6 +479,7 @@ fn checked_state(app: &SoundApp, path: &str, id: Option<&str>) -> bool {
         Some("options.click") => e.click,
         Some("options.delay_compensation") => e.delay_compensation,
         Some("options.pre_fader_metering") => e.pre_fader_metering,
+        Some("options.monitor_record_enabled_input") => soundcraft_mix::monitors_armed_input(app.engine.session()),
         Some("view.ruler") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.rulers.iter().any(|x| x == r)),
         Some("view.main_counter") => path.rsplit(" > ").next().map(ruler_id).is_some_and(|r| e.main_counter.id() == r),
         Some("window.mix") => app.ui.window == MainWindow::Mix,
@@ -794,6 +803,15 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.io_setup" => toggle(&mut app.ui.show_io_setup),
         "window.shortcuts" => toggle(&mut app.ui.show_shortcuts),
         "window.color_palette" => toggle(&mut app.ui.show_color_palette),
+        "window.color_palette_hold" => {
+            let was = app.ui.color_palette_hold;
+            let r = toggle(&mut app.ui.color_palette_hold);
+            // `value` sets rather than flips; setting the state it is already in keeps the held colour.
+            if app.ui.color_palette_hold != was {
+                app.ui.color_palette_held = if app.ui.color_palette_hold { crate::panels::palette_target_color(app) } else { None };
+            }
+            r
+        }
         "window.disk_usage" => toggle(&mut app.ui.show_disk_usage),
         "window.system_usage" => toggle(&mut app.ui.show_system_usage),
         "window.task_manager" => toggle(&mut app.ui.show_task_manager),
@@ -954,7 +972,11 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
                         }
                         let closed_preferences = app.ui.show_preferences && !ns.show_preferences;
                         crate::docking::cancel_replaced_state(app, &ns);
+                        // The palette's Hold and what it colours aren't saved with the settings, so the round trip
+                        // drops them; keep them across the patch.
+                        let palette = (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item);
                         app.ui = ns;
+                        (app.ui.color_palette_hold, app.ui.color_palette_held, app.ui.color_palette_target, app.ui.color_palette_item) = palette;
                         app.ui.undo_levels = app.ui.undo_levels.clamp(1, 64);
                         app.engine.set_history_limit(app.ui.undo_levels);
                         // The list is newest first, so this keeps the newest, as `recent::note` does.

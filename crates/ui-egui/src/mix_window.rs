@@ -62,6 +62,8 @@ pub fn show_separate(app: &mut SoundApp, ctx: &egui::Context) {
     let id = separate_viewport();
     ctx.show_viewport_immediate(id, builder, |ui, _class| {
         ui.set_style(ui.ctx().global_style());
+        // Control gestures go to the main window; a key the host injects here marks the pass itself.
+        crate::shortcuts::clipboard_keys(ui.ctx(), &[]);
         if std::mem::take(&mut app.focus_mix) {
             ui.ctx().send_viewport_cmd(egui::ViewportCommand::Focus);
         }
@@ -186,11 +188,19 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
         let h = if tall { body } else { ui.available_height().max(body) };
         let strips = ui.horizontal_top(|ui| {
             ui.spacing_mut().item_spacing.x = 1.0;
+            // Looked up once a redraw, not per strip: a session can have hundreds of tracks, and every strip is
+            // drawn, those scrolled out of view too.
+            let session = app.engine.session_arc();
+            let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
+            let color = app.ui.mix_views.iter().any(|v| v == "color");
             let drawn: Vec<StripLayout> = ids
                 .iter()
                 .zip(&chains)
                 .zip(&sides)
-                .map(|((id, chain), sides)| strip(app, ui, *id, (chain, *sides), scroll_to == Some(*id), deep_top, h))
+                .map(|((id, chain), frame_sides)| {
+                    let bands = color.then(|| tracks.get(id).map(|track| band_colours(&tracks, track, chain))).flatten();
+                    strip(app, ui, *id, StripPlace { chain, frame_sides: *frame_sides, bands }, scroll_to == Some(*id), deep_top, h)
+                })
                 .collect();
             let columns: Vec<Rect> = drawn.iter().map(|d| d.column).collect();
             let needed = drawn.iter().map(|d| d.needed).fold(0.0, f32::max);
@@ -199,9 +209,6 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 ui.ctx().request_repaint();
             }
             if levels > 0 {
-                // Looked up once a redraw, not per frame and member: a session can have hundreds of tracks.
-                let session = app.engine.session();
-                let tracks: std::collections::HashMap<TrackId, &Track> = session.tracks.iter().map(|t| (t.id, t)).collect();
                 for level in 0..levels {
                     for frame in folder_frames(&ids, &chains, &folders, &columns, level, color) {
                         folder_frame(ui, &tracks, &frame);
@@ -534,6 +541,15 @@ impl StripCtx<'_> {
     }
 }
 
+/// Where a strip's track sits: the folders round it, outermost first, how far in the frame lines run from its left and
+/// right edges, and, with Track Color shown, its colour bands' rows (see [`band_colours`]), worked out once a redraw
+/// for every strip.
+struct StripPlace<'a> {
+    chain: &'a [TrackId],
+    frame_sides: (f32, f32),
+    bands: Option<([Color32; BAND_ROWS], usize)>,
+}
+
 struct StripLayout {
     column: Rect,
     needed: f32,
@@ -545,15 +561,8 @@ struct StripLayout {
 /// left and right edges. Its controls keep `deep_top` clear above and below them for the lines of folders nested past
 /// the margin, and a strip nested past it is wider by its own. With Track Color shown, the colour bands at its top and
 /// foot take their height from the controls' area, so the fader gives it up.
-fn strip(
-    app: &mut SoundApp,
-    ui: &mut Ui,
-    id: TrackId,
-    (chain, frame_sides): (&[TrackId], (f32, f32)),
-    scroll_here: bool,
-    deep_top: f32,
-    h: f32,
-) -> StripLayout {
+fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
+    let StripPlace { chain, frame_sides, bands } = place;
     let t = Tokens::current();
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
@@ -582,10 +591,9 @@ fn strip(
     // With Track Color shown, every strip has a band of colour across its top and its foot, so a strip is found by
     // colour at a glance and the folders round it read across neighbouring strips. With it hidden, a folder's strip
     // keeps a thin bar: it carries its colour more strongly than its members', its comments and name filled with it too.
-    if color {
-        let colours = band_colours(app.engine.session(), track, chain);
-        color_band(ui, Rect::from_min_size(column.min, vec2(column.width(), COLOR_BAND_H)), &colours, true);
-        color_band(ui, Rect::from_min_max(pos2(column.min.x, column.max.y - COLOR_BAND_H), column.max), &colours, false);
+    if let (true, Some(colours)) = (color, &bands) {
+        color_band(ui, Rect::from_min_size(column.min, vec2(column.width(), COLOR_BAND_H)), colours, true);
+        color_band(ui, Rect::from_min_max(pos2(column.min.x, column.max.y - COLOR_BAND_H), column.max), colours, false);
     } else if track.is_folder() {
         ui.painter().rect_filled(Rect::from_min_size(column.min, vec2(column.width(), FOLDER_BAR_H)), 0.0, rgb(track.color));
     }
@@ -617,7 +625,7 @@ fn strip(
     y = instrument_section(app, ui, &cx, y);
     y = object_section(app, ui, &cx, y);
     y = slot_sections(app, ui, &cx, y);
-    y = eq_section(ui, &cx, y);
+    y = eq_section(ui, &cx, app.engine.session().sample_rate.hz() as f32, y);
     y = io_section(app, ui, &cx, y);
     y = group_selector(app, ui, &cx, y);
     y = pan_section(app, ui, &cx, y);
@@ -781,22 +789,18 @@ fn slot_sections(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32)
 }
 
 /// The EQ curve.
-fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
+fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, sample_rate: f32, mut y: f32) -> f32 {
     let StripCtx { track, x0, inner_w, .. } = *cx;
     let t = Tokens::current();
     if cx.shows("eq_curve") {
         let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 40.0));
-        ui.painter().rect_filled(sec, 2.0, Color32::from_rgb(14, 18, 22));
-        let eq = track.mixer.inserts.iter().flatten().find(|i| i.plugin == "eq_7band" || i.plugin == "eq_1band");
-        if let Some(ins) = eq {
-            let n = 40;
-            let freqs: Vec<f32> = (0..n).map(|i| 20.0 * 1000f32.powf(i as f32 / (n - 1) as f32)).collect();
-            let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
-            let resp = if ins.plugin == "eq_7band" {
-                soundcraft_dsp::eq7_response(&params, &freqs, 48_000.0)
-            } else {
-                soundcraft_dsp::eq1_response(&params, &freqs, 48_000.0)
-            };
+        ui.painter().rect_filled(sec, 2.0, t.counter_bg);
+        let n = 40;
+        // With no active EQ the box stays empty: a flat line would suggest an EQ that isn't there.
+        // Such a strip computes nothing.
+        if let Some(resp) =
+            track.mixer.inserts.iter().flatten().any(drawn_eq).then(|| eq_freqs(n, sample_rate)).and_then(|f| eq_curve(track, &f, sample_rate))
+        {
             let pts: Vec<egui::Pos2> = resp
                 .iter()
                 .enumerate()
@@ -805,15 +809,41 @@ fn eq_section(ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
                 })
                 .collect();
             ui.painter().add(egui::Shape::line(pts, Stroke::new(1.5, t.counter_text)));
-        } else {
-            ui.painter().line_segment(
-                [pos2(sec.min.x + 2.0, sec.center().y), pos2(sec.max.x - 2.0, sec.center().y)],
-                Stroke::new(1.0, Color32::from_rgb(60, 70, 80)),
-            );
         }
         y = sec.max.y + 4.0;
     }
     y
+}
+
+/// Whether the EQ curve draws this insert: an active, unbypassed 7-band or 1-band EQ.
+fn drawn_eq(i: &soundcraft_model::Insert) -> bool {
+    i.active && !i.bypass && matches!(i.plugin.as_str(), "eq_7band" | "eq_1band")
+}
+
+/// `n` frequencies, evenly spaced on a log scale from 20 Hz up to 20 kHz or, at a lower sample rate,
+/// to just under Nyquist (99% of it), where the response still means something.
+fn eq_freqs(n: usize, sample_rate: f32) -> Vec<f32> {
+    let top = (sample_rate * 0.5 * 0.99).min(20_000.0);
+    (0..n).map(|i| 20.0 * (top / 20.0).powf(i as f32 / (n.max(2) - 1) as f32)).collect()
+}
+
+/// The track's combined EQ response in dB at `freqs`: the responses of its active, unbypassed EQ
+/// inserts summed in insert order, as the signal passes through them. `None` without any.
+fn eq_curve(track: &Track, freqs: &[f32], sample_rate: f32) -> Option<Vec<f32>> {
+    let mut sum: Option<Vec<f32>> = None;
+    for ins in track.mixer.inserts.iter().flatten().filter(|i| drawn_eq(i)) {
+        let params: Vec<(&str, f32)> = ins.params.iter().map(|(k, v)| (k.as_str(), *v)).collect();
+        let resp = match ins.plugin.as_str() {
+            "eq_7band" => soundcraft_dsp::eq7_response(&params, freqs, sample_rate),
+            "eq_1band" => soundcraft_dsp::eq1_response(&params, freqs, sample_rate),
+            _ => continue,
+        };
+        match &mut sum {
+            Some(total) => total.iter_mut().zip(resp).for_each(|(a, b)| *a += b),
+            None => sum = Some(resp),
+        }
+    }
+    sum
 }
 
 /// Draw the comments field under the name plate and return its fixed box for focus reveal.
@@ -1308,9 +1338,9 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
 /// folder in the same row, the row its frame runs along, however deep the strip is nested. So a top-level folder's
 /// band is all its own colour, and a member's (a nested folder's too) starts with its folders' at its edge, the row
 /// its folder's frame runs along. Also how many of the rows are folders'.
-fn band_colours(s: &Session, track: &Track, chain: &[TrackId]) -> ([Color32; BAND_ROWS], usize) {
+fn band_colours(tracks: &std::collections::HashMap<TrackId, &Track>, track: &Track, chain: &[TrackId]) -> ([Color32; BAND_ROWS], usize) {
     let own = rgb(track.color);
-    let folders: Vec<Color32> = chain.iter().take(BAND_ROWS - 1).filter_map(|f| s.track(*f)).map(|f| rgb(f.color)).collect();
+    let folders: Vec<Color32> = chain.iter().take(BAND_ROWS - 1).filter_map(|f| tracks.get(f)).map(|f| rgb(f.color)).collect();
     (std::array::from_fn(|k| folders.get(k).copied().unwrap_or(own)), folders.len())
 }
 
@@ -1426,6 +1456,93 @@ mod tests {
     use super::{Readout, dragged_send_db, editable_readout, parse_db, parse_pan};
     use egui::{Event, Modifiers, PointerButton, Rect, pos2, vec2};
     use soundcraft_model::TrackKind;
+
+    fn eq(gain_db: f32, bypass: bool) -> soundcraft_model::Insert {
+        let mut i = soundcraft_model::Insert::new("eq_1band");
+        i.params.insert("freq".into(), 1000.0);
+        i.params.insert("gain".into(), gain_db);
+        i.bypass = bypass;
+        i
+    }
+
+    fn track_with(inserts: Vec<soundcraft_model::Insert>) -> soundcraft_model::Track {
+        let mut t =
+            soundcraft_model::Track::new(soundcraft_model::TrackId(1), "T", TrackKind::Audio, soundcraft_model::ChannelFormat::Mono, [0, 0, 0]);
+        for (k, i) in inserts.into_iter().enumerate() {
+            t.mixer.inserts[k] = Some(i);
+        }
+        t
+    }
+
+    fn peak(curve: &[f32]) -> f32 {
+        curve.iter().copied().fold(f32::MIN, f32::max)
+    }
+
+    /// The curve is every active EQ on the track, not the first one found.
+    #[test]
+    fn eq_curve_sums_every_active_eq_and_skips_bypassed_ones() {
+        let freqs = [100.0, 500.0, 1000.0, 2000.0, 10_000.0];
+        let one = super::eq_curve(&track_with(vec![eq(6.0, false)]), &freqs, 48_000.0).unwrap();
+        let two = super::eq_curve(&track_with(vec![eq(6.0, false), eq(6.0, false)]), &freqs, 48_000.0).unwrap();
+        assert!(peak(&two) > peak(&one) + 1.0, "two boosts draw higher than one: {one:?} vs {two:?}");
+        let with_bypassed = super::eq_curve(&track_with(vec![eq(6.0, false), eq(6.0, true)]), &freqs, 48_000.0).unwrap();
+        assert_eq!(with_bypassed, one, "a bypassed EQ changes nothing");
+        assert!(super::eq_curve(&track_with(vec![eq(6.0, true)]), &freqs, 48_000.0).is_none(), "no active EQ, no curve");
+        let mut inactive = eq(6.0, false);
+        inactive.active = false;
+        assert_eq!(
+            super::eq_curve(&track_with(vec![eq(6.0, false), inactive.clone()]), &freqs, 48_000.0).unwrap(),
+            one,
+            "an inactive EQ changes nothing"
+        );
+        assert!(super::eq_curve(&track_with(vec![inactive]), &freqs, 48_000.0).is_none(), "an inactive EQ alone draws no curve");
+        assert!(super::eq_curve(&track_with(vec![]), &freqs, 48_000.0).is_none());
+    }
+
+    /// The response is computed at the session's rate: near Nyquist a lower rate bends the curve. A peak gives its
+    /// set gain at its centre whatever the rate, so the curve is read beside it.
+    #[test]
+    fn eq_curve_follows_the_sample_rate() {
+        let mut hi = eq(6.0, false);
+        hi.params.insert("freq".into(), 15_000.0);
+        let t = track_with(vec![hi]);
+        let freqs = [14_000.0];
+        let at_44 = super::eq_curve(&t, &freqs, 44_100.0).unwrap()[0];
+        let at_96 = super::eq_curve(&t, &freqs, 96_000.0).unwrap()[0];
+        assert!((at_44 - at_96).abs() > 0.2, "beside a band near Nyquist the rate changes the curve: {at_44} dB at 44.1 kHz, {at_96} dB at 96 kHz");
+    }
+
+    /// A 7-band EQ adds its own response to the sum, after a 1-band EQ on the same track.
+    #[test]
+    fn eq_curve_adds_a_seven_band_eq_by_its_own_response() {
+        let freqs = [100.0, 1000.0, 4000.0, 10_000.0];
+        let mut seven = soundcraft_model::Insert::new("eq_7band");
+        seven.params.insert("high_mid_gain".into(), -9.0);
+        let t = track_with(vec![eq(6.0, false), seven]);
+        let curve = super::eq_curve(&t, &freqs, 48_000.0).unwrap();
+        let one = soundcraft_dsp::eq1_response(&[("freq", 1000.0), ("gain", 6.0)], &freqs, 48_000.0);
+        let cut = soundcraft_dsp::eq7_response(&[("high_mid_gain", -9.0)], &freqs, 48_000.0);
+        for (i, f) in freqs.iter().enumerate() {
+            assert!((curve[i] - (one[i] + cut[i])).abs() < 1e-3, "at {f} Hz the curve is {} dB, not {} + {} dB", curve[i], one[i], cut[i]);
+        }
+        assert!(curve[2] < one[2] - 3.0, "the 7-band cut pulls the curve down at 4 kHz: {curve:?} vs {one:?}");
+    }
+
+    /// The curve's span stays under Nyquist at a low rate and reaches no further at a high one.
+    #[test]
+    fn eq_curve_span_stays_below_nyquist() {
+        for rate in [22_050.0, 32_000.0, 48_000.0, 96_000.0] {
+            let f = super::eq_freqs(40, rate);
+            assert!(f.windows(2).all(|w| w[1] > w[0]), "rising at {rate}");
+            assert!(*f.last().unwrap() < rate / 2.0, "under Nyquist at {rate}");
+        }
+        assert!(super::eq_freqs(40, 32_000.0).last() < super::eq_freqs(40, 48_000.0).last(), "a low rate ends lower");
+        assert_eq!(super::eq_freqs(40, 48_000.0).last(), super::eq_freqs(40, 96_000.0).last(), "a high rate keeps the audible span");
+        // 20 kHz is under Nyquist at 44.1 kHz, so that rate keeps the whole span too.
+        assert_eq!(super::eq_freqs(40, 44_100.0).last(), super::eq_freqs(40, 48_000.0).last(), "44.1 kHz keeps the audible span");
+        // At a low rate the span ends just under Nyquist, past a band centred near the top.
+        assert!(*super::eq_freqs(40, 8_000.0).last().unwrap() > 3_800.0, "a low rate reaches close to Nyquist");
+    }
 
     /// A folder's comments and name sit on its colour: whatever the colour, the text reaches 4.5:1.
     #[test]

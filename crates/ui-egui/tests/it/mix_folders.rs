@@ -195,11 +195,13 @@ fn members_of_a_closed_folder_have_no_strip_even_through_a_nested_folder() {
     assert_eq!(strips(&h), ["Rhythm", "Keys"], "closing the outer folder takes the inner folder and its members too");
 }
 
-/// Moves `track` to just before `before` in the track order; membership is left as it is.
+/// Puts `track` just before `before` in the track order and leaves membership as it is: a folder
+/// split from its members, which `track.move` no longer makes but a document edited outside the
+/// engine can hold.
 fn move_before(h: &mut Harness<'_, SoundApp>, track: &str, before: &str) {
-    let index = |h: &Harness<'_, SoundApp>, name: &str| h.state().engine.session().tracks.iter().position(|t| t.name == name).unwrap();
-    let (from, to) = (index(h, track), index(h, before));
-    h.state_mut().run("track.move", json!({"track": track, "to": if from < to { to - 1 } else { to }})).unwrap();
+    let tracks = &mut h.state_mut().engine.session_mut().tracks;
+    let moved = tracks.remove(tracks.iter().position(|t| t.name == track).unwrap());
+    tracks.insert(tracks.iter().position(|t| t.name == before).unwrap(), moved);
     h.run_steps(3);
 }
 
