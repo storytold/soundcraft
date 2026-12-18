@@ -62,6 +62,7 @@ pub enum Dialog {
     // `id: None` creates (Track › Group…); `id: Some` modifies that group (Groups list › Modify Group…).
     Group { id: Option<GroupId>, name: String, edit: bool, mix: bool, members: Vec<(u64, String, bool)> },
     Session { frame_rate: String, bit_depth: String },
+    MidiInputFilter { mode: String, kinds: [bool; 8] },
     // Clip › Loop…: `length` is typed in `format`, measured from `start` (the first selected clip's).
     // `filled` is the text the field opened with and the exact length it stands for.
     Loop { by: LoopBy, count: u32, length: String, format: soundcraft_time::TimeFormat, start: Samples, filled: (String, Samples) },
@@ -118,6 +119,17 @@ pub enum LoopBy {
     /// Loop Until End of Session or Next Clip.
     Fill,
 }
+
+pub(crate) const MIDI_FILTER_CHOICES: [(&str, &str); 8] = [
+    ("notes", "Notes"),
+    ("pitch_bend", "Pitch Bend"),
+    ("mono_aftertouch", "Mono Aftertouch"),
+    ("poly_aftertouch", "Poly Aftertouch"),
+    ("program", "Program Change"),
+    ("cc", "Control Change"),
+    ("sysex", "System Exclusive"),
+    ("realtime", "System Realtime"),
+];
 
 #[derive(Default)]
 pub struct Dialogs {
@@ -189,6 +201,7 @@ impl Dialogs {
             Dialog::Group { id: None, .. } => "group",
             Dialog::Group { id: Some(_), .. } => "modify_group",
             Dialog::Session { .. } => "session",
+            Dialog::MidiInputFilter { .. } => "midi_input_filter",
             Dialog::Loop { .. } => "clip_looping",
             Dialog::ScoreSetup { .. } => "score_setup",
             Dialog::SaveChanges { .. } => "save_changes",
@@ -223,6 +236,7 @@ impl Dialogs {
                     | Dialog::AutoRename { .. }
                     | Dialog::Spot(_)
                     | Dialog::Group { .. }
+                    | Dialog::MidiInputFilter { .. }
             )
         ) {
             self.open = None;
@@ -384,6 +398,25 @@ impl Dialogs {
                 Dialog::Group { id: None, name: format!("Group {}", s.groups.len() + 1), edit: true, mix: true, members }
             }
             "setup.session" => Dialog::Session { frame_rate: e.session().frame_rate.label().into(), bit_depth: "24".into() },
+            "setup.midi_input_filter" => {
+                let any_filtered = MIDI_FILTER_CHOICES.iter().any(|(key, _)| e.session().edit.flag(&format!("midi.filter.{key}")));
+                let mode = if e.session().edit.flag("midi.filter.only") {
+                    "only"
+                } else if e.session().edit.flag("midi.filter.all") {
+                    "all"
+                } else if e.session().edit.flag("midi.filter.mode.all_except") || any_filtered {
+                    "all_except"
+                } else {
+                    "all"
+                };
+                Dialog::MidiInputFilter {
+                    mode: mode.into(),
+                    kinds: std::array::from_fn(|i| {
+                        let filtered = e.session().edit.flag(&format!("midi.filter.{}", MIDI_FILTER_CHOICES[i].0));
+                        if mode == "only" { !filtered } else { filtered }
+                    }),
+                }
+            }
             "file.score_setup" => {
                 let s = soundcraft_engine::score::ScoreSetup::from_session(e.session());
                 Dialog::ScoreSetup { title: s.title, composer: s.composer, bars_per_system: s.bars_per_system, show_track_names: s.show_track_names }
@@ -720,6 +753,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         Dialog::Group { id: None, .. } => "Create Group",
         Dialog::Group { id: Some(_), .. } => "Modify Group",
         Dialog::Session { .. } => "Session Setup",
+        Dialog::MidiInputFilter { .. } => "MIDI Input Filter",
         Dialog::Loop { .. } => "Clip Looping",
         Dialog::ScoreSetup { .. } => "Score Setup",
         Dialog::SaveChanges { then } if then.0 == "session.revert" => "Revert to Saved",
@@ -847,6 +881,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::TempoChange { .. }
                 | Dialog::Fades { .. }
                 | Dialog::Session { .. }
+                | Dialog::MidiInputFilter { .. }
                 | Dialog::ScoreSetup { .. }
                 | Dialog::NewSession { .. }
                 | Dialog::MemoryLocation(_)
@@ -1166,6 +1201,17 @@ fn loop_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, sta
 mod tests {
     use super::*;
     use crate::dialogs::new_tracks::set_new_track_kind;
+
+    #[test]
+    fn midi_filter_only_mode_reopens_the_selected_kinds() {
+        let mut engine = Engine::default();
+        engine.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": ["notes", "cc"]})).unwrap();
+        let mut dialogs = Dialogs::default();
+        assert!(dialogs.open_for_command(&engine, "setup.midi_input_filter"));
+        assert!(
+            matches!(&dialogs.open, Some(Dialog::MidiInputFilter { mode, kinds }) if mode == "only" && kinds[0] && kinds[5] && kinds.iter().enumerate().all(|(i, selected)| *selected == (i == 0 || i == 5)))
+        );
+    }
 
     #[test]
     fn the_repeat_dialog_sends_a_whole_count_in_range() {

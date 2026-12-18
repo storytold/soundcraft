@@ -47,14 +47,17 @@ fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
 
 /// Whether `d` is shown here rather than in `dialogs::show`'s own window.
 pub(super) fn handles(d: &Dialog) -> bool {
-    matches!(d, Dialog::Session { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_))
-        || rename_forms::handles(d)
+    matches!(
+        d,
+        Dialog::Session { .. } | Dialog::MidiInputFilter { .. } | Dialog::ScoreSetup { .. } | Dialog::NewSession { .. } | Dialog::MemoryLocation(_)
+    ) || rename_forms::handles(d)
 }
 
 /// The command a form answers for: the key of its shared dialog.
 fn command(d: &Dialog) -> &'static str {
     match d {
         Dialog::Session { .. } => "setup.session",
+        Dialog::MidiInputFilter { .. } => "setup.midi_input_filter",
         Dialog::ScoreSetup { .. } => "file.score_setup",
         Dialog::MemoryLocation(l) => l.key(),
         d if rename_forms::handles(d) => rename_forms::command(d),
@@ -79,6 +82,17 @@ fn params(d: &Dialog, can_pick: bool) -> Vec<Param> {
                 Param::new("frame_rate", text("Timecode Rate"), ParamKind::choice(rates, Some(frame_rate.clone()))),
                 Param::new("bit_depth", text("Bit Depth"), ParamKind::choice(depths, Some(bit_depth.clone()))),
             ]
+        }
+        Dialog::MidiInputFilter { mode, kinds } => {
+            let modes = [("all", "All"), ("only", "Only"), ("all_except", "All Except")]
+                .iter()
+                .map(|(id, label)| ((*id).to_owned(), text(label).into()))
+                .collect();
+            let mut rows = vec![Param::new("mode", text("Mode"), ParamKind::radio(modes, Some(mode.clone())))];
+            for (i, (key, label)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
+                rows.push(Param::new(*key, text(label), ParamKind::bool(kinds[i])));
+            }
+            rows
         }
         Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => vec![
             Param::new("title", text("Title"), ParamKind::text(title.clone())),
@@ -110,6 +124,13 @@ fn fields(d: &Dialog) -> DialogFields {
     match d {
         Dialog::Session { frame_rate, bit_depth } => {
             DialogFields::from_pairs([("frame_rate", FieldValue::Text(frame_rate.clone())), ("bit_depth", FieldValue::Text(bit_depth.clone()))])
+        }
+        Dialog::MidiInputFilter { mode, kinds } => {
+            let mut pairs = vec![("mode", FieldValue::Text(mode.clone()))];
+            for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
+                pairs.push((*key, FieldValue::Bool(kinds[i])));
+            }
+            DialogFields::from_pairs(pairs)
         }
         Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => DialogFields::from_pairs([
             ("title", FieldValue::Text(title.clone())),
@@ -145,6 +166,12 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
             store_text(frame_rate, fields, "frame_rate");
             store_text(bit_depth, fields, "bit_depth");
         }
+        Dialog::MidiInputFilter { mode, kinds } => {
+            store_text(mode, fields, "mode");
+            for (i, (key, _)) in super::MIDI_FILTER_CHOICES.iter().enumerate() {
+                kinds[i] = fields.bool(key).unwrap_or(kinds[i]);
+            }
+        }
         Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => {
             store_text(title, fields, "title");
             store_text(composer, fields, "composer");
@@ -171,6 +198,11 @@ fn store(d: &mut Dialog, fields: &DialogFields) {
 fn action(d: &Dialog) -> Option<(String, Value)> {
     match d {
         Dialog::Session { frame_rate, bit_depth } => Some(("setup.session".into(), json!({"frame_rate": frame_rate, "bit_depth": bit_depth}))),
+        Dialog::MidiInputFilter { mode, kinds } => Some(("setup.midi_input_filter".into(), {
+            let selected: Vec<&str> =
+                super::MIDI_FILTER_CHOICES.iter().zip(kinds).filter_map(|((name, _), enabled)| enabled.then_some(*name)).collect();
+            json!({"mode": mode, "kinds": selected})
+        })),
         Dialog::ScoreSetup { title, composer, bars_per_system, show_track_names } => Some((
             "file.score_setup".into(),
             json!({"title": title, "composer": composer, "bars_per_system": bars_per_system, "show_track_names": show_track_names}),

@@ -117,7 +117,7 @@ pub fn specs() -> Vec<CommandSpec> {
             }
             Ok(json!({"enabled": s.edit.flag("midi.beat_clock"), "offset": s.edit.value("midi.beat_clock.offset", 0.0), "destination": text(&s.edit, "midi.beat_clock.destination")}))
         }),
-        cmd!(noundo "setup.midi_input_filter", "MIDI Input Filter...", ["Setup", "MIDI"], None, "{filter?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], allow?: [...]} — filtered kinds are not recorded", always, midi_filter),
+        cmd!(noundo "setup.midi_input_filter", "MIDI Input Filter...", ["Setup", "MIDI"], None, "{mode?: all|only|all_except, kinds?: [notes|pitch_bend|mono_aftertouch|poly_aftertouch|program|cc|sysex|realtime], filter?: [...], allow?: [...]} — filtered kinds are not recorded", always, midi_filter),
         cmd!(noundo "setup.midi_input_devices", "MIDI Input Devices...", ["Setup", "MIDI"], None, "{enable?: [names], disable?: [names]}", always, midi_inputs),
         cmd!(noundo "setup.transcription_settings", "Transcription Settings...", ["Setup"], None, "{enabled?: bool, language?: 'en'}", always, |e, p| {
             let s = e.session_mut();
@@ -474,7 +474,33 @@ fn kinds(p: &Value, key: &str) -> Vec<&'static str> {
 }
 
 fn midi_filter(e: &mut Engine, p: &Value) -> Result<Value> {
+    let mode = p.get("mode").and_then(Value::as_str);
+    if p.get("mode").is_some() && !mode.is_some_and(|m| ["all", "only", "all_except"].contains(&m)) {
+        return Err(super::bad("setup.midi_input_filter", "mode must be all, only, or all_except"));
+    }
     let s = e.session_mut();
+    if let Some(mode) = mode {
+        let selected = kinds(p, "kinds");
+        s.edit.set_flag("midi.filter.only", mode == "only");
+        s.edit.set_flag("midi.filter.all", mode == "all");
+        s.edit.set_flag("midi.filter.mode.all_except", mode == "all_except");
+        for k in MIDI_FILTER_KINDS {
+            s.edit.set_flag(
+                &format!("midi.filter.{k}"),
+                match mode {
+                    "all" => false,
+                    "only" => !selected.contains(&k),
+                    _ => selected.contains(&k),
+                },
+            );
+        }
+    }
+    let legacy_update = p.get("filter").is_some() || p.get("allow").is_some();
+    if legacy_update {
+        s.edit.set_flag("midi.filter.only", false);
+        s.edit.set_flag("midi.filter.all", false);
+        s.edit.set_flag("midi.filter.mode.all_except", false);
+    }
     for k in kinds(p, "filter") {
         s.edit.set_flag(&format!("midi.filter.{k}"), true);
     }
@@ -752,6 +778,24 @@ mod tests {
         assert_eq!(r["device"], "Interface");
         let r = e.execute("setup.midi_input_filter", &json!({"filter": ["sysex", "bogus"]})).unwrap();
         assert_eq!(r["filtered"], json!(["sysex"]));
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "only", "kinds": ["notes", "cc"]})).unwrap();
+        assert_eq!(r["filtered"], json!(["pitch_bend", "mono_aftertouch", "poly_aftertouch", "program", "sysex", "realtime"]));
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "all", "kinds": ["notes"]})).unwrap();
+        assert_eq!(r["filtered"], json!([]));
+        assert!(e.session().edit.flag("midi.filter.all"));
+        assert!(!e.session().edit.flag("midi.filter.mode.all_except"));
+        let r = e.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": ["program"]})).unwrap();
+        assert_eq!(r["filtered"], json!(["program"]), "All Except retains the selected Program Change filter");
+        assert!(e.session().edit.flag("midi.filter.mode.all_except"), "All Except with a selection remains explicit");
+        e.execute("setup.midi_input_filter", &json!({"mode": "all"})).unwrap();
+        let before = e.session().edit.flags.clone();
+        assert!(e.execute("setup.midi_input_filter", &json!({"mode": "invalid"})).is_err());
+        assert_eq!(e.session().edit.flags, before, "invalid mode is rejected before mutation");
+        // Legacy scripts remain incremental and retain allow-over-filter precedence.
+        let r = e.execute("setup.midi_input_filter", &json!({"filter": ["sysex"], "allow": ["notes"]})).unwrap();
+        assert_eq!(r["filtered"], json!(["sysex"]));
+        assert!(!e.session().edit.flag("midi.filter.all"), "legacy edits replace saved All mode");
+        assert!(!e.session().edit.flag("midi.filter.mode.all_except"), "legacy edits use inferred mode");
         let r = e.execute("setup.midi_input_devices", &json!({"enable": ["Keys"]})).unwrap();
         assert_eq!(r["enabled"], json!(["Keys"]));
         assert_eq!(r["applied"], false, "headless switches no device");

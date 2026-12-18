@@ -106,6 +106,40 @@ fn session_setup_names_its_lists_and_applies_a_rate_picked_by_keyboard() {
 }
 
 #[test]
+fn midi_input_filter_menu_stages_edits_and_escape_discards_them() {
+    let mut h = harness(|app| {
+        app.engine.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": []})).unwrap();
+        menus::invoke_menu(app, "setup.midi_input_filter", "Setup > MIDI > MIDI Input Filter...");
+    });
+    assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
+    let names = names_under(&h, "MIDI Input Filter");
+    for label in ["All", "Only", "All Except"] {
+        assert!(names.iter().any(|(role, name)| *role == Role::RadioButton && name == label), "{label} mode is an accessible radio: {names:?}");
+    }
+    assert!(names.iter().any(|(role, name)| *role == Role::CheckBox && name.starts_with("Notes")), "message kind is accessible: {names:?}");
+    let before = h.state().engine.session().edit.flags.clone();
+    h.get_by_role_and_label(Role::CheckBox, "Notes").click();
+    assert_eq!(h.state().engine.session().edit.flags, before, "editing the staged form does not mutate the session");
+    press(&mut h, Key::Escape);
+    assert_eq!(h.state().dialogs.open_name(), None, "Escape closes the hosted form");
+    assert_eq!(h.state().engine.session().edit.flags, before, "Escape discards the draft");
+}
+
+#[test]
+fn midi_input_filter_ok_applies_the_selected_kind_once() {
+    let h = harness(|app| {
+        app.engine.execute("setup.midi_input_filter", &json!({"mode": "all_except", "kinds": []})).unwrap();
+        menus::invoke_menu(app, "setup.midi_input_filter", "Setup > MIDI > MIDI Input Filter...");
+    });
+    assert_eq!(h.state().dialogs.open_name(), Some("midi_input_filter"));
+    h.get_by_role_and_label(Role::CheckBox, "Notes").click();
+    h.get_by_role_and_label(Role::Button, "OK").click();
+    assert_eq!(h.state().dialogs.open_name(), None, "OK closes the hosted form");
+    assert!(h.state().engine.session().edit.flag("midi.filter.notes"), "OK applies the selected filter");
+    assert!(h.state().engine.session().edit.flag("midi.filter.mode.all_except"), "the selected mode remains explicit");
+}
+
+#[test]
 fn score_setup_opens_on_its_title_and_enter_applies_every_row() {
     let mut h = harness(|app| menus::invoke_menu(app, "file.score_setup", "File > Score Setup..."));
     let names = names_under(&h, "Score Setup");
