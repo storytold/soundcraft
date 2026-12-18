@@ -474,7 +474,6 @@ impl PluginMarks {
     /// this run, is saved with the next one, and the reason comes back.
     pub fn note_recent(&mut self, id: &str) -> Result<(), String> {
         self.changes += 1;
-        let temp = self.dir.as_ref().map(|dir| Self::temp_path(dir));
         // A call that may not write the file: its insert is never saved later on its behalf.
         let denied = self.dir.as_ref().is_some_and(|d| crate::file_access::check_write(d.join(PREFS_FILE)).is_err());
         // Taken out while this save runs, so the shared write below doesn't put them ahead of this insert.
@@ -484,6 +483,7 @@ impl PluginMarks {
         self.run_recent.truncate(2 * RECENT_CAP);
         let saved = (|| {
             let Some(dir) = self.dir.clone() else { return Err("no settings folder".to_string()) };
+            let temp = Self::temp_path(&dir);
             let _lock = SaveLock::try_take(&dir)?;
             if let Some(note) = self.read(true, true) {
                 return Err(note);
@@ -495,8 +495,9 @@ impl PluginMarks {
             // Inserts this run couldn't save come first, as they did when made, then the file's.
             merge_recent(&mut next.recent, &pending);
             next.note_recent(id);
-            self.write(&dir, temp.as_deref().expect("settings folder was checked"), next).map_err(|r| match r {
+            self.write(&dir, &temp, next).map_err(|r| match r {
                 Refusal::NotSaved(why) => why,
+                Refusal::TooLarge(why) => why,
                 Refusal::Refused => String::new(),
             })
         })();
@@ -539,8 +540,18 @@ impl PluginMarks {
                     return SetOutcome::Refused;
                 }
                 self.unsaved.retain(|p| !(p.mark == mark && p.id == id));
-                let retryable = retryable && !why.contains("larger than");
                 self.unsaved.push(PendingMark { mark, id: id.to_string(), value, retryable });
+                (value, Err(why))
+            }
+            Err(Refusal::TooLarge(why)) => {
+                let now = self.current().has(mark, id);
+                let value = value.unwrap_or(!now);
+                if value && !may_mark {
+                    self.unsaved.extend(pending);
+                    return SetOutcome::Refused;
+                }
+                self.unsaved.retain(|p| !(p.mark == mark && p.id == id));
+                self.unsaved.push(PendingMark { mark, id: id.to_string(), value, retryable: false });
                 (value, Err(why))
             }
         };
@@ -597,46 +608,54 @@ impl PluginMarks {
             for (id, value) in changes {
                 next.apply(&(mark, id.clone(), *value));
             }
-            self.write(&dir, temp.as_deref().expect("settings folder was checked"), next).map_err(|r| match r {
-                Refusal::NotSaved(why) => why,
-                Refusal::Refused => String::new(),
-            })
+            let Some(temp) = temp.as_deref() else { return Err(Refusal::NotSaved("no settings folder".into())) };
+            self.write(&dir, temp, next)
         })();
         if let Err(ref why) = saved {
-            let can_retry = retryable && !why.contains("larger than");
+            let can_retry = retryable && !matches!(why, Refusal::TooLarge(_));
             // Failed calls still affect this run. A current attempted value replaces an older
             // overlay unless the prior value was already authoritative and this call lacked access.
             for (id, value) in changes {
                 self.unsaved.push(PendingMark { mark, id: id.clone(), value: *value, retryable: can_retry });
             }
         }
-        saved
+        saved.map_err(|why| match why {
+            Refusal::NotSaved(why) | Refusal::TooLarge(why) => why,
+            Refusal::Refused => String::new(),
+        })
     }
 
     /// Writes `next` as the file, beside its final name and moved over it, with the inserts this run couldn't save
     /// yet (any save carries them, not only the next insert's). The caller holds the save lock.
     fn write(&mut self, dir: &Path, tmp: &Path, mut next: SavedMarks) -> Result<(), Refusal> {
-        // Older unsaved marks are applied before this save's already-applied mutation, so a
-        // current explicit value always wins while unrelated marks survive a later save.
-        for change in &self.unsaved {
-            if change.retryable {
-                next.apply(&(change.mark, change.id.clone(), change.value));
-            }
-        }
         merge_recent(&mut next.recent, &self.unsaved_recent);
         // Compact, and never larger than a reader accepts.
-        let text = serde_json::to_string(&next).map_err(|e| Refusal::NotSaved(e.to_string()))?;
-        if text.len() as u64 > MAX_PREFS_BYTES {
-            for pending in &mut self.unsaved {
-                pending.retryable = false;
+        let mut with_pending = next.clone();
+        for change in &self.unsaved {
+            if change.retryable {
+                with_pending.apply(&(change.mark, change.id.clone(), change.value));
             }
-            return Err(Refusal::NotSaved(format!("plugin favorites would be larger than {MAX_PREFS_BYTES} bytes")));
         }
+        let serialize = |candidate: &SavedMarks| -> Result<String, Refusal> {
+            let text = serde_json::to_string(candidate).map_err(|e| Refusal::NotSaved(e.to_string()))?;
+            if text.len() as u64 > MAX_PREFS_BYTES {
+                Err(Refusal::TooLarge(format!("plugin favorites would be larger than {MAX_PREFS_BYTES} bytes")))
+            } else {
+                Ok(text)
+            }
+        };
+        let (next, text, included_pending) = match serialize(&with_pending) {
+            Ok(text) => (with_pending, text, true),
+            Err(Refusal::TooLarge(_)) => (next.clone(), serialize(&next)?, false),
+            Err(other) => return Err(other),
+        };
         let path = dir.join(PREFS_FILE);
         crate::io::replace_file(tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
         self.disk = next;
         self.content = Some(hash(text.as_bytes()));
-        self.unsaved.retain(|pending| !pending.retryable);
+        if included_pending {
+            self.unsaved.retain(|pending| !pending.retryable);
+        }
         // A permitted insert now saved settles one of the same plugin that a call's roots kept out of the file.
         let written = std::mem::take(&mut self.unsaved_recent);
         self.denied_recent.retain(|r| !written.contains(r));
@@ -656,6 +675,7 @@ pub enum SetOutcome {
 enum Refusal {
     Refused,
     NotSaved(String),
+    TooLarge(String),
 }
 
 fn too_large() -> String {
