@@ -28,6 +28,12 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
         if let Some(key) = found
             && let (Some(old), Some(audio)) = (saved.pool.get(key), rebound.pool.get(key))
         {
+            if !Arc::ptr_eq(old, audio)
+                && (!crate::cmd::waveform::matching_audio(old, audio)
+                    || (!Arc::ptr_eq(old, &media.1) && !crate::cmd::waveform::matching_audio(old, &media.1)))
+            {
+                continue;
+            }
             media.remember(key, old);
             media.remember(key, audio);
             media.1 = Arc::clone(audio);
