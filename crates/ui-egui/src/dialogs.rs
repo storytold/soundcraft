@@ -684,7 +684,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
     if first_frame {
         ctx.memory_mut(|m| {
             m.stop_text_input();
-            m.data.remove::<bool>(name_field_focused_id());
         });
     }
     let mut keep = true;
@@ -1096,49 +1095,6 @@ fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: 
         }
     });
     pressed && !canceled
-}
-
-/// Whether a dialog's name field still takes the focus: absent as the dialog opens (a dialog's first frame clears it),
-/// `false` after an Enter in the field, `true` once it has nothing more to take.
-fn name_field_focused_id() -> egui::Id {
-    egui::Id::unique("dialog_name_field_focused")
-}
-
-/// A name field that takes the focus with its text selected when its dialog opens, so typing replaces the old name.
-/// It takes the focus only then, and after an Enter in it that leaves the dialog open: Tab can move it to Cancel or
-/// OK, and Enter presses the button it is on.
-fn name_field(ui: &mut egui::Ui, name: &mut String) {
-    let state = ui.ctx().data(|d| d.get_temp::<bool>(name_field_focused_id()));
-    let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
-    let mut out = egui::TextEdit::singleline(name).show(ui);
-    let _ = crate::widgets::named_text_field(out.response.response.clone(), crate::localization::text("Name"));
-    // Not in a pass with an Enter in its input: a single-line field gives the focus up on Enter, and the Enter that
-    // opened the dialog can still be in its first frame's input.
-    if state != Some(true) && !enter {
-        ui.ctx().data_mut(|d| d.insert_temp(name_field_focused_id(), true));
-        // After an Enter, only while no widget has the focus: a Tab or Shift+Tab in the Enter's frame moved it on.
-        if state.is_none() || ui.memory(|m| m.focused().is_none()) {
-            out.response.request_focus();
-            let all = egui::text::CCursorRange::two(egui::text::CCursor::new(0), egui::text::CCursor::new(name.chars().count()));
-            out.state.cursor.set_char_range(Some(all));
-            out.state.store(ui.ctx(), out.response.id);
-        }
-    }
-    // Enter in the field gives the focus up. When OK isn't ready the dialog stays open, so the field takes the focus
-    // back next frame and typing goes on in it; a dialog that closes isn't drawn again. A Tab or a click away is kept,
-    // also with an Enter in the same frame: only an Enter while the field had the focus as the frame began, in a frame
-    // without a click, counts. `lost_focus` also holds the frame after a click away, and a click on empty space leaves
-    // nothing focused, so without those checks the field would take the focus back.
-    // One exception: a Tab in the very next frame after the Enter, while nothing has the focus, goes to the first
-    // widget, which is this field, so that Tab doesn't move on. A Tab a frame later, or in the Enter's own frame, does.
-    let id = out.response.id;
-    if out.response.lost_focus()
-        && enter
-        && ui.memory(|m| m.had_focus_last_frame(id))
-        && !ui.input(|i| i.pointer.any_pressed() || i.pointer.any_click())
-    {
-        ui.ctx().data_mut(|d| d.insert_temp(name_field_focused_id(), false));
-    }
 }
 
 /// The command the Unloop dialog runs: Remove (`remove`) or Flatten.
@@ -1787,116 +1743,6 @@ mod tests {
         assert_eq!(send(LoopBy::Length, "soon"), None);
         assert_eq!(send(LoopBy::Fill, "soon"), Some(json!({"fill": true})));
         assert!(soundcraft_engine::command_specs().iter().any(|c| c.id == "clip.loop"));
-    }
-
-    /// A dialog body like Rename Bus: Name, a spare button to click, and an OK that waits for a new name.
-    struct NameDialog {
-        name: String,
-        submitted: Option<String>,
-    }
-
-    fn name_dialog() -> egui_kittest::Harness<'static, NameDialog> {
-        let mut h =
-            egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(600.0, 400.0)).build_ui_state(
-                |ui, d: &mut NameDialog| {
-                    name_field(ui, &mut d.name);
-                    let _ = ui.button("Elsewhere");
-                    // As `show` reads it, without its first-frame rule (the tests send no Enter in the first frames):
-                    // a fresh Enter, while no widget or a text field has the keyboard.
-                    let fresh = ui.input(|i| {
-                        i.events.iter().any(|e| matches!(e, egui::Event::Key { key: egui::Key::Enter, pressed: true, repeat: false, .. }))
-                    });
-                    let enter = fresh && (!crate::framework::widget_has_keyboard(ui.ctx()) || ui.ctx().text_edit_focused());
-                    let ready = !d.name.trim().is_empty() && d.name.trim() != "Bus 1";
-                    if buttons_enabled(ui, "OK", enter, ready) {
-                        d.submitted = Some(d.name.clone());
-                    }
-                },
-                NameDialog { name: "Bus 1".into(), submitted: None },
-            );
-        h.run_steps(3);
-        h
-    }
-
-    /// Enter in Name while OK is not ready leaves the dialog open, and Name keeps the keyboard, so typing
-    /// goes on replacing the name without a Tab or a click.
-    #[test]
-    fn enter_on_an_unchanged_name_keeps_typing_in_name() {
-        use egui_kittest::kittest::Queryable;
-        let mut h = name_dialog();
-        let name = || egui::accesskit::Role::TextInput;
-        assert!(h.get_by_role_and_label(name(), "Name").is_focused(), "the dialog opens in Name");
-        h.key_press(egui::Key::Enter);
-        h.run_steps(3);
-        assert_eq!(h.state().submitted, None, "OK is not ready on the unchanged name");
-        assert!(h.get_by_role_and_label(name(), "Name").is_focused(), "Name has the keyboard again after Enter");
-        h.event(egui::Event::Text("Drums".into()));
-        h.run_steps(2);
-        assert_eq!(h.state().name, "Drums", "the typed name replaced the old one");
-        h.key_press(egui::Key::Enter);
-        h.run_steps(2);
-        assert_eq!(h.state().submitted.as_deref(), Some("Drums"), "Enter on the new name presses OK");
-    }
-
-    /// Only Enter in Name brings the focus back to it: a click elsewhere or a Tab keeps the focus where it went.
-    #[test]
-    fn a_click_or_a_tab_away_from_name_is_not_undone() {
-        use egui_kittest::kittest::Queryable;
-        let mut h = name_dialog();
-        let (input, button) = (egui::accesskit::Role::TextInput, egui::accesskit::Role::Button);
-        h.get_by_role_and_label(button, "Elsewhere").click();
-        h.run_steps(3);
-        assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "a click away from Name keeps it away");
-
-        let mut h = name_dialog();
-        h.key_press(egui::Key::Enter);
-        h.run_steps(3);
-        assert!(h.get_by_role_and_label(input, "Name").is_focused());
-        h.key_press(egui::Key::Tab);
-        h.run_steps(3);
-        assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "Tab after the Enter moves on and stays moved");
-    }
-
-    /// A Tab or Shift+Tab in the same frame as an Enter in Name keeps its move: Name doesn't take the focus back.
-    #[test]
-    fn a_tab_with_an_enter_in_the_same_frame_keeps_its_move() {
-        use egui_kittest::kittest::Queryable;
-        let key = |key, modifiers| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers };
-        for modifiers in [egui::Modifiers::NONE, egui::Modifiers::SHIFT] {
-            let mut h = name_dialog();
-            let input = egui::accesskit::Role::TextInput;
-            assert!(h.get_by_role_and_label(input, "Name").is_focused(), "the dialog opens in Name");
-            // Both in one frame: the harness runs a frame per queued event, so they go straight into the next frame's input.
-            h.input_mut().events.extend([key(egui::Key::Tab, modifiers), key(egui::Key::Enter, egui::Modifiers::NONE)]);
-            h.run_steps(3);
-            assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "the Tab ({modifiers:?}) moved on and stayed moved");
-            assert_eq!(h.state().submitted, None, "OK is not ready on the unchanged name");
-        }
-    }
-
-    /// A click on empty space takes the focus out of Name, and an Enter in the click's frame or the next one doesn't
-    /// bring it back.
-    #[test]
-    fn a_click_on_empty_space_with_an_enter_keeps_name_unfocused() {
-        use egui_kittest::kittest::Queryable;
-        let enter = egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
-        let pos = egui::pos2(500.0, 350.0);
-        let button = |pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
-        for later in [0, 1] {
-            let mut h = name_dialog();
-            let input = egui::accesskit::Role::TextInput;
-            assert!(h.get_by_role_and_label(input, "Name").is_focused(), "the dialog opens in Name");
-            h.input_mut().events.extend([egui::Event::PointerMoved(pos), button(true), button(false)]);
-            if later == 0 {
-                h.input_mut().events.push(enter.clone());
-            }
-            h.run_steps(1);
-            if later == 1 {
-                h.input_mut().events.push(enter.clone());
-            }
-            h.run_steps(3);
-            assert!(!h.get_by_role_and_label(input, "Name").is_focused(), "the click away stays, Enter {later} frames after it");
-        }
     }
 
     /// A question whose OK takes the focus as it opens, as Delete Track's does, ignores a held Enter's repeats, but an
