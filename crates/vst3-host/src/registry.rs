@@ -178,7 +178,7 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
 /// given id wins.
 pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
     let mut out: Vec<Vst3Descriptor> = Vec::new();
-    for d in read_files_now(&paths::find_bundles(dirs), crate::isolated::CacheUse::None).into_iter().flatten().flatten() {
+    for d in read_files_now(&paths::find_bundles(dirs), crate::isolated::CacheUse::None).0.into_iter().flatten().flatten() {
         if !out.iter().any(|o| o.id == d.id) {
             out.push(d);
         }
@@ -188,12 +188,13 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
 }
 
 /// Reads `bundles`, in helper processes when the app enabled them ([`crate::isolated`]), else here: what each
-/// holds, or why it wasn't read.
-fn read_files_now(bundles: &[PathBuf], cache_use: crate::isolated::CacheUse) -> Vec<Result<Vec<Vst3Descriptor>, Vst3Error>> {
+/// holds, or why it wasn't read, and whether it was read now (`false`: the helpers' cache answered for it).
+fn read_files_now(bundles: &[PathBuf], cache_use: crate::isolated::CacheUse) -> (Vec<Result<Vec<Vst3Descriptor>, Vst3Error>>, Vec<bool>) {
     if !crate::isolated::enabled() {
-        return read_in_process(bundles);
+        return (read_in_process(bundles), vec![true; bundles.len()]);
     }
-    crate::isolated::scan_each(bundles, cache_use).into_iter().zip(bundles).map(|(r, path)| r.map_err(|why| helper_error(path, why))).collect()
+    let (results, read) = crate::isolated::scan_each(bundles, cache_use);
+    (results.into_iter().zip(bundles).map(|(r, path)| r.map_err(|why| helper_error(path, why))).collect(), read)
 }
 
 /// A helper's answer for `path` as a load error, without naming the file twice.
@@ -248,8 +249,9 @@ fn read_files(
     bundles: &[PathBuf],
     cache_use: crate::isolated::CacheUse,
     forced: bool,
-) -> (MutexGuard<'static, Registry>, Vec<Result<Vec<Vst3Descriptor>, Vst3Error>>) {
-    unlocked(r, forced, || read_files_now(bundles, cache_use))
+) -> (MutexGuard<'static, Registry>, Vec<Result<Vec<Vst3Descriptor>, Vst3Error>>, Vec<bool>) {
+    let (r, (results, read)) = unlocked(r, forced, || read_files_now(bundles, cache_use));
+    (r, results, read)
 }
 
 /// Runs `work` with the registry unlocked and marked as scanning, so every other scan, rescan or folder change waits
@@ -326,8 +328,12 @@ fn scan_into_with(
         (false, true) => crate::isolated::CacheUse::Refresh,
     };
     let todo: Vec<PathBuf> = plan.todo.iter().map(|(p, _)| p.clone()).collect();
-    let (mut r, results) = read_files(r, &todo, cache_use, force);
-    let read = crate::ScanRead { files: todo.len(), plugins: results.iter().flatten().map(Vec::len).sum() };
+    let (mut r, results, fresh) = read_files(r, &todo, cache_use, force);
+    // Only the files read now: one the helpers' cache answered for was not read.
+    let read = crate::ScanRead {
+        files: fresh.iter().filter(|f| **f).count(),
+        plugins: results.iter().zip(&fresh).filter(|(_, f)| **f).filter_map(|(r, _)| r.as_ref().ok()).map(Vec::len).sum(),
+    };
     apply_scan(&mut r, plan, results, !crate::isolated::enabled(), Bundle::is_loaded);
     (r, read)
 }
@@ -557,7 +563,7 @@ pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
         r.scanned = Some(merged(&r.files));
         return Err(e);
     }
-    let (mut r, results) = read_files(r, &[path.to_path_buf()], crate::isolated::CacheUse::Refresh, false);
+    let (mut r, results, _) = read_files(r, &[path.to_path_buf()], crate::isolated::CacheUse::Refresh, false);
     let result = results.into_iter().next().unwrap_or_else(|| Err(Vst3Error::Load(path.display().to_string(), "it was not read".into())));
     let in_process = !crate::isolated::enabled() || Bundle::is_loaded(path);
     record_rescan(&mut r, path, stamp, &result, in_process);
@@ -752,7 +758,7 @@ pub fn add_search_dir(dir: &Path) -> usize {
         }
     }
     let paths_to_read: Vec<PathBuf> = todo.iter().map(|(p, _)| p.clone()).collect();
-    let (mut r, results) = read_files(r, &paths_to_read, crate::isolated::CacheUse::None, false);
+    let (mut r, results, _) = read_files(r, &paths_to_read, crate::isolated::CacheUse::None, false);
     for ((path, stamp), result) in todo.into_iter().zip(results) {
         let in_process = !crate::isolated::enabled() || Bundle::is_loaded(&path);
         record_rescan(&mut r, &path, stamp, &result, in_process);
