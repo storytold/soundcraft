@@ -48,7 +48,7 @@ fn receive(input: &[Vec<f32>], mut source: impl Read) -> io::Result<Parts> {
 fn finish_worker(child: &mut std::process::Child, started: std::time::Instant, cancel: impl Fn() -> bool) -> Result<bool> {
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => return Ok(status.success()),
+            Ok(Some(status)) => return Ok(status.success() && !cancel() && started.elapsed() < Duration::from_secs(3600)),
             Ok(None) if !cancel() && started.elapsed() < Duration::from_secs(3600) => {
                 std::thread::sleep(Duration::from_millis(50));
             }

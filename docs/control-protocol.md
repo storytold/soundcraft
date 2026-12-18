@@ -220,8 +220,10 @@ This setting does not grant worker access to folder-confined agents.
 The built-in DSP stem separator runs without a worker.
 
 Queued waveform commands expire if the document revision changes. Once a waveform
-command starts, the server waits for its real outcome. If your client loses its
-connection, inspect the current project and any output before retrying.
+command starts, the server allows one more reply interval of up to 90 seconds.
+An unconfirmed result or a lost connection means the write may still finish.
+Inspect the project and any output before retrying. Personal and browser clients
+working from a previous inspection should also send its `waveform_revision`.
 
 ## Waveform commands through the open-window agent channel
 
@@ -235,3 +237,9 @@ existing destinations and checks file identity around publication. The
 portable publication step uses filenames and assumes that no other process
 can substitute entries in the directory. Inspect any unverified output
 before retrying. An uncertain destination is never deleted automatically.
+
+
+Open-window agents cannot open or close the waveform editor or start local audio processors.
+Personal clients should include the inspected revision for deferred edits and exports.
+After admission, the server can report an unknown outcome if the second reply interval expires.
+Check the session and destination before retrying.

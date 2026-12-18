@@ -16,7 +16,8 @@ impl Editor {
                 for b in &mut g.beats {
                     *b += self.selection.start;
                 }
-                self.message.clear();
+                self.attempts = self.attempts.wrapping_add(1);
+                self.message = crate::localized_format!("{} beats · {} BPM", g.beats.len(), g.bpm.round() as usize);
             } else {
                 self.message = text("No stable pulse. Select several bars.").to_string();
             }
@@ -45,6 +46,9 @@ impl Editor {
         }
         if ui.button(text("Clear beat grid")).clicked() {
             self.rhythm.grid = None;
+            if self.rhythm.bar_message.take().as_ref() == Some(&self.message) {
+                self.message.clear();
+            }
         }
     }
 }

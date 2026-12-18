@@ -43,8 +43,22 @@ impl Profile {
             .filter(|&i| audio.iter().any(|ch| ch[i..(i + HOP).min(n)].iter().any(|v| *v != 0.)))
             .map(|i| (i + HOP / 2).min(n))
             .collect();
+        if active.is_empty() {
+            return Err("The reference is silent");
+        }
         if active.len() > 128 {
-            active = (0..128).map(|i| active[i * (active.len() - 1) / 127]).collect();
+            // Keep the most energetic hop in each bucket, including short foreground events.
+            let energy = |at: usize| {
+                let a = at.saturating_sub(HOP / 2);
+                audio.iter().flat_map(|ch| &ch[a..(a + HOP).min(n)]).map(|v| v.abs()).fold(0.0_f32, f32::max)
+            };
+            active = (0..128)
+                .map(|i| {
+                    let a = i * active.len() / 128;
+                    let b = (i + 1) * active.len() / 128;
+                    active[a..b].iter().copied().map(|at| (at, energy(at))).max_by(|a, b| a.1.total_cmp(&b.1)).map_or(active[a], |p| p.0)
+                })
+                .collect();
         }
         for at in active.into_iter().chain([0, n - HOP, n]) {
             let mut v = a.magnitudes(audio, at).to_vec();

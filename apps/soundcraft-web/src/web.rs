@@ -52,7 +52,9 @@ pub fn start() {
                     soundcraft_ui_egui::framework::install_headless(&cc.egui_ctx);
                     let engine = if query().contains("empty") { Engine::default() } else { soundcraft_engine::demo::demo_engine() };
                     let player = soundcraft_playback::Player::new(Arc::new(engine.session().clone()));
-                    let app = SoundApp::new(engine, Some(player), Services::default()).with_control(crate::api::install(cc.egui_ctx.clone()));
+                    let app = SoundApp::new(engine, Some(player), Services::default());
+                    soundcraft_ui_egui::control::publish_revision(&app, &cc.egui_ctx);
+                    let app = app.with_control(crate::api::install(cc.egui_ctx.clone()));
                     Ok(Box::new(WebShell { app, inbox: Rc::default(), samples: Rc::default() }))
                 }),
             )
@@ -266,12 +268,17 @@ fn download(name: &str, bytes: &[u8]) -> Result<(), String> {
     a.set_download(name);
     a.style().set_property("display", "none").map_err(js)?;
     document.body().ok_or("no body")?.append_child(&a).map_err(js)?;
-    a.click();
-    a.remove();
-    // Revoke after the click was dispatched; the download keeps its own reference.
+    // Schedule cleanup before handing the download to the browser.
+    let cleanup = url.clone();
     let revoke = wasm_bindgen::closure::Closure::once_into_js(move || {
         let _ = web_sys::Url::revoke_object_url(&url);
     });
-    window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 10_000).map_err(js)?;
+    if let Err(error) = window.set_timeout_with_callback_and_timeout_and_arguments_0(revoke.unchecked_ref(), 10_000) {
+        a.remove();
+        let _ = web_sys::Url::revoke_object_url(&cleanup);
+        return Err(js(error));
+    }
+    a.click();
+    a.remove();
     Ok(())
 }
