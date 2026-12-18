@@ -6607,6 +6607,7 @@ dependencies = [
  "chrono",
  "clap",
  "craft-audio",
+ "craft-automation",
  "craft-control",
  "craft-nightly",
  "craft-update",

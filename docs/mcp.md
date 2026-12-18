@@ -98,7 +98,8 @@ soundcraft-cli mcp --demo             # headless, starting from the demo session
 ```
 
 `mcp --connect PORT` still works for one release and prints that it is deprecated: it talks to a
-`soundcraft --control` channel, which has no token and isn't confined. Use the open-window setup
+`soundcraft --control` channel, which signs in with that run's token but isn't confined: no agent folders, and no
+promise that files stay on this computer's disks ([the control protocol](control-protocol.md#what-the-token-does-and-what-it-doesnt)). Use the open-window setup
 above instead.
 
 ## Confining file access
@@ -140,7 +141,9 @@ works across the suite) keep the agent to the folders you give it:
   its nearest existing folder's links are followed and the rest must be plain names, so `..` below a
   folder that doesn't exist is refused, as is a link that leads nowhere (writing through it would
   create its target). The result is compared with the root by whole folder names: `/work2/x` is not
-  inside `/work`. On Windows case is ignored, and device names (`CON`, `NUL`, `COM1`...) are refused.
+  inside `/work`. Links are resolved first, so on Windows a differently cased spelling of a folder
+  that is the same folder lands inside its root, while on a case-sensitive directory two folders
+  that differ only in case stay apart. On Windows device names (`CON`, `NUL`, `COM1`...) are refused.
   A network path (`\\server\share\...`, `\\?\UNC\...`, WebDAV's `\\host@SSL\share\...`), a device path (`\\.\...`) or a
   verbatim path that isn't a disk (a volume by its `\\?\Volume{…}` name is local) is refused by its name before anything looks it up, since looking it up would
   contact that host, unless a root is on the same server and share (or the same verbatim prefix). A link whose
@@ -166,8 +169,16 @@ that file, but the headless server never does, and the movie's path is checked w
 and when a session naming it is opened.
 
 What the roots do not cover: commands that take no path still read and change the open session,
-and `inspect_session` returns it. Plug-in discovery scans the system's plug-in folders and loads
-plug-in binaries, which are fixed locations and native code, not agent paths. Recording is only
+and `inspect_session` returns it. Plug-in discovery scans the standard plug-in folders and loads
+plug-in binaries, which are fixed locations and native code, not agent paths. The standard folders
+include every folder listed in the `CLAP_PATH` and `VST3_PATH` environment variables of the process
+that runs the server: those are scanned, and their plug-ins loaded, wherever they are, roots or
+not, so check what the server's environment sets them to before handing it to an agent. Folders
+added with `plugins.add_folder` are agent paths: an agent may add only one inside its read roots
+(a standard folder can't be added, being searched already), and an agent's scan walks a saved
+folder, and loads each plug-in file in it, only where its read roots allow (links followed), so a
+link inside an allowed folder can't reach a binary outside them.
+Recording is only
 reachable in the desktop app. Anything that reads or writes a path goes through one place in the
 engine (`io::read_file`, `io::write_file` and the helpers beside them in `crates/engine/src/io.rs`);
 a test keeps the rest of the engine from touching the file system on its own.
