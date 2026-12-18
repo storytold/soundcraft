@@ -128,7 +128,8 @@ fn escape_after_an_intervening_insert_edit_restores_the_band_and_keeps_that_edit
 
     h.state_mut().engine.execute("mix.insert_param", &json!({"track": track.0, "slot": SLOT, "param": "high_mid_q", "value": 1.5})).unwrap();
     move_to(&mut h, from + vec2(60.0, -50.0));
-    assert_ne!(params(&h, track)["low_mid_freq"], before["low_mid_freq"]);
+    let resumed = params(&h, track);
+    assert_ne!(resumed["low_mid_freq"], intermediate["low_mid_freq"], "the drag must move after the intervening command");
     h.key_press(egui::Key::Escape);
     h.run_steps(1);
 

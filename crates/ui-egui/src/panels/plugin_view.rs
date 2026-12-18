@@ -79,6 +79,9 @@ pub(super) fn eq_view(app: &mut SoundApp, ui: &mut Ui, tid: TrackId, slot: usize
         let merge = format!("eq_node:{}:{slot}:{}:{}:{run}", tid.0, band.freq, change.what);
         let escaped = change.what == "move" && matches!(out.edit.events.ended(), Some(EditEvent::Cancel { reason: CancelReason::Escape, .. }));
         let move_id = egui::Id::unique(("eq_move_written", tid.0, slot, band.freq));
+        if out.edit.events.began() {
+            ui.data_mut(|d| d.remove::<(bool, bool)>(move_id));
+        }
         let (mut wrote_move, mut split_move) = ui.data(|d| d.get_temp::<(bool, bool)>(move_id)).unwrap_or_default();
         split_move |= change.what == "move" && wrote_move && app.engine.merge_key() != Some(merge.as_str());
         if escaped && !split_move {
