@@ -31,7 +31,14 @@ impl SoundApp {
         let before_history = (notes_move && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
-            Ok(v) => {
+            Ok(mut v) => {
+                // A note the engine sent to the host goes to the player now; if its queue was
+                // full the note was dropped, and the reply says so rather than `sent: true`.
+                if id == "midi.audition" && v["sent"] == true && !self.forward_auditions() {
+                    v["sent"] = Value::Bool(false);
+                    v["reason"] = Value::from("queue_full");
+                    v["message"] = Value::from("too many notes were waiting to sound: this one was dropped, and every auditioned note released");
+                }
                 self.dialogs.session_changed(self.engine.session());
                 self.midi.forget_gone_fingerings(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {

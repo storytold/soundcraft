@@ -2249,6 +2249,31 @@ fn an_audition_sounds_on_a_track_that_is_neither_armed_nor_monitored() {
 }
 
 #[test]
+fn a_long_release_rings_out_past_the_audition_tail_on_an_unarmed_track() {
+    let mut s = synth_session(-6.0);
+    let t = s.tracks[0].id;
+    // A ten-second release: still well heard when the three-second tail is over.
+    s.track_mut(t).unwrap().instrument.as_mut().unwrap().params.insert("amp_release".into(), 10_000.0);
+    assert!(!midi_thru(&s.tracks[0]));
+    let on = Audition { track: t, event: AuditionEvent::On { note: 60, velocity: 100 } };
+    let off = Audition { track: t, event: AuditionEvent::Off { note: 60 } };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    audition_peak(&mut eng, &s, &[on], 40);
+    let blocks = |secs: f64| (secs * 48_000.0 / 512.0) as usize;
+    let past_tail = audition_peak(&mut eng, &s, &[off], blocks(AUDITION_TAIL_SECS + 1.0));
+    assert!(past_tail > 1e-3, "the release is still rendered after the tail: {past_tail}");
+    assert!(eng.auditioning());
+    // It goes on until it is silent, then the stopped engine rests.
+    let (mut rendered, mut last) = (0, past_tail);
+    while eng.auditioning() {
+        last = audition_peak(&mut eng, &s, &[], 1);
+        rendered += 1;
+        assert!(rendered < blocks(AUDITION_RING_CAP_SECS + 1.0), "the release ends");
+    }
+    assert!(last <= AUDITION_SILENT, "the last block rendered was silent: it rang out rather than being cut ({last})");
+}
+
+#[test]
 fn an_auditioned_note_outlasts_a_device_release_and_ends_with_all_off_or_a_loss() {
     let mut s = synth_session(-6.0);
     let t = s.tracks[0].id;

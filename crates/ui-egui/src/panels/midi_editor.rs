@@ -1128,11 +1128,13 @@ fn piano_keys(app: &mut SoundApp, ui: &mut Ui, g: &Roll<'_>, track: TrackId) {
         // Up and Down choose a key here; they do not move egui's focus to another widget.
         let filter = egui::EventFilter { vertical_arrows: true, ..Default::default() };
         ui.memory_mut(|m| m.set_focus_lock_filter(id, filter));
+        // Shift first: a plain binding also takes the key with Shift held (egui matches Shift
+        // loosely), so Shift+Up would move a semitone.
         let moves = [
-            (Modifiers::NONE, Key::ArrowUp, 1),
-            (Modifiers::NONE, Key::ArrowDown, -1),
             (Modifiers::SHIFT, Key::ArrowUp, 12),
             (Modifiers::SHIFT, Key::ArrowDown, -12),
+            (Modifiers::NONE, Key::ArrowUp, 1),
+            (Modifiers::NONE, Key::ArrowDown, -1),
         ];
         if let Some(step) = moves.into_iter().find(|(m, k, _)| ui.input_mut(|i| i.consume_key(*m, *k))).map(|(.., step)| step) {
             let next = (i32::from(cursor) + step).clamp(0, 127);

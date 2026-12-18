@@ -442,14 +442,18 @@ impl SoundApp {
     /// has an older session than the engine (a command just added the track, say): the audition
     /// would reach the audio thread before the session that has its track, so it waits for the
     /// frame's session update ([`Self::logic`]) to go after it.
-    pub(crate) fn forward_auditions(&mut self) {
+    ///
+    /// False when one of them did not fit in the player's audition queue and was dropped (the
+    /// engine then releases every auditioned note); true when all went out, or they wait.
+    pub(crate) fn forward_auditions(&mut self) -> bool {
         if self.engine.revision != self.last_rev {
-            return;
+            return true;
         }
+        let mut all = true;
         let mut reqs = std::mem::take(&mut self.engine.transport_requests);
         reqs.retain(|r| match *r {
             TransportRequest::Audition { track, note, velocity } => {
-                self.send_audition(track, note, velocity);
+                all &= self.send_audition(track, note, velocity);
                 false
             }
             _ => true,
@@ -457,6 +461,7 @@ impl SoundApp {
         // Nothing else adds requests meanwhile; keep any that came before, in order.
         reqs.append(&mut self.engine.transport_requests);
         self.engine.transport_requests = reqs;
+        all
     }
 
     /// How many times the player has cancelled the auditions sent before a Stop or Locate.
@@ -473,16 +478,17 @@ impl SoundApp {
     }
 
     /// One audition to the player: `velocity` 0 releases `note`, no `note` releases them all.
-    fn send_audition(&self, track: soundcraft_model::TrackId, note: Option<u8>, velocity: u8) {
+    /// False when the player's queue was full and dropped it.
+    fn send_audition(&self, track: soundcraft_model::TrackId, note: Option<u8>, velocity: u8) -> bool {
         use soundcraft_mix::AuditionEvent;
-        let Some(p) = &self.player else { return };
+        let Some(p) = &self.player else { return true };
         let event = match note {
             Some(note) if velocity > 0 => AuditionEvent::On { note, velocity },
             Some(note) => AuditionEvent::Off { note },
             None => AuditionEvent::AllOff,
         };
         // A full queue makes the engine release every auditioned note: none is left sounding.
-        let _ = p.audition(track, event);
+        p.audition(track, event)
     }
 
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset

@@ -82,3 +82,35 @@ fn windows_legacy_clipboard_chords_do_what_ctrl_x_c_v_do_not_delete_notes() {
     assert!(legacy.0 == standard.0, "Ctrl+Insert, Shift+Delete and Shift+Insert edited the session differently");
     assert_eq!(legacy.1, standard.1, "the note selection");
 }
+
+#[test]
+fn shift_and_the_arrows_move_the_piano_keys_an_octave_and_the_plain_arrows_a_semitone() {
+    use egui_kittest::kittest::{NodeT, Queryable};
+    let mut h = harness(false);
+    let keys_label = |h: &Harness<'_, SoundApp>| {
+        h.query_all_by_role(egui::accesskit::Role::Button)
+            .filter_map(|n| n.accesskit_node().label())
+            .find(|l| l.starts_with("Piano keys"))
+            .expect("the piano keys")
+    };
+    let key = |h: &mut Harness<'_, SoundApp>, key: Key, modifiers: Modifiers| {
+        h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers });
+        h.run_steps(1);
+        h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers });
+        h.run_steps(2);
+    };
+    h.query_all_by_role(egui::accesskit::Role::Button)
+        .find(|n| n.accesskit_node().label().is_some_and(|l| l.starts_with("Piano keys")))
+        .unwrap()
+        .focus();
+    h.run_steps(2);
+    let name = |pitch| format!("Piano keys, {}:", soundcraft_midi::note_name(pitch));
+    assert!(keys_label(&h).starts_with(&name(60)), "the keys start on middle C: {}", keys_label(&h));
+    key(&mut h, Key::ArrowUp, Modifiers::SHIFT);
+    assert!(keys_label(&h).starts_with(&name(72)), "Shift+Up goes up an octave: {}", keys_label(&h));
+    key(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+    key(&mut h, Key::ArrowDown, Modifiers::SHIFT);
+    assert!(keys_label(&h).starts_with(&name(48)), "Shift+Down goes down an octave: {}", keys_label(&h));
+    key(&mut h, Key::ArrowUp, Modifiers::NONE);
+    assert!(keys_label(&h).starts_with(&name(49)), "Up goes up a semitone: {}", keys_label(&h));
+}

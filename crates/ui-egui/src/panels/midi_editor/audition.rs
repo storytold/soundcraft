@@ -82,6 +82,7 @@ fn sound(app: &mut SoundApp, track: TrackId, pitch: u8, velocity: u8, until: Opt
             let why = match v["reason"].as_str() {
                 Some("no_instrument") => crate::localization::text("The track has no instrument to play the note"),
                 Some("inactive") => crate::localization::text("The track is inactive, so the note is not heard"),
+                Some("queue_full") => crate::localization::text("Too many notes at once: the note is not heard"),
                 _ => crate::localization::text("No audio output: the note is not heard"),
             }
             .to_string();
@@ -249,5 +250,34 @@ mod tests {
         pass(&mut app, &ctx, true, |app| hold(app, a, 60));
         assert_eq!(app.midi.audition.sounding(a), None, "nothing is lit as playing");
         assert!(app.ui.status.contains("not heard"), "the status line says the note is not heard: {}", app.ui.status);
+    }
+
+    #[test]
+    fn a_note_the_full_queue_drops_is_reported_unsent_and_not_held() {
+        let (mut app, a, _) = app();
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.engine.live_audio = true;
+        app.last_rev = app.engine.revision;
+        let all_off = soundcraft_mix::AuditionEvent::AllOff;
+        // The audio thread empties the queue on its own schedule: fill it right before each try.
+        let fill = |app: &SoundApp| {
+            let p = app.player.as_ref().expect("a player");
+            while p.audition(a, all_off) {}
+        };
+        let reply = (0..5).find_map(|_| {
+            fill(&app);
+            let r = app.run("midi.audition", json!({"track": a.0, "note": 60, "on": true})).unwrap();
+            (r["sent"] == false).then_some(r)
+        });
+        let reply = reply.expect("a note that does not fit in the queue is reported unsent");
+        assert_eq!(reply["reason"], "queue_full", "{reply}");
+        let ctx = egui::Context::default();
+        let dropped = (62..67).any(|pitch| {
+            fill(&app);
+            pass(&mut app, &ctx, true, |app| hold(app, a, pitch));
+            app.midi.audition.sounding(a).is_none()
+        });
+        assert!(dropped, "a key whose note was dropped is not lit as playing");
+        assert!(app.ui.status.contains("not heard"), "and the status line says so: {}", app.ui.status);
     }
 }

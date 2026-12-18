@@ -63,7 +63,10 @@
 //! note-off, does not end an auditioned note, and the track no longer listening to live input does
 //! not either. Only the audition's own release does, or the instrument being silenced (a stop, a
 //! seek). While stopped, the instrument keeps rendering for [`AUDITION_TAIL_SECS`] after the last
-//! audition, so a released note rings out.
+//! audition, so a released note rings out, and after that for as long as it is still heard, so a
+//! long release is not cut off and left frozen in the instrument for the next audition to resume.
+//! A note still heard [`AUDITION_RING_CAP_SECS`] after that is faded out over one block and the
+//! instrument reset ([`LiveNotes::audition_rendered`]).
 
 use soundcraft_dsp::Plugin;
 use soundcraft_model::{MidiInput, Track, TrackId};
@@ -143,6 +146,13 @@ pub struct Audition {
 /// How long a stopped engine keeps rendering an instrument after its last audition, so the
 /// released note's tail is heard.
 pub const AUDITION_TAIL_SECS: f64 = 3.0;
+
+/// How long, after [`AUDITION_TAIL_SECS`], a stopped engine goes on rendering an auditioned
+/// instrument that is still heard before it fades it out and resets it.
+pub const AUDITION_RING_CAP_SECS: f64 = 30.0;
+
+/// The loudest sample of a block in which an instrument counts as no longer heard (-80 dBFS).
+pub const AUDITION_SILENT: f32 = 1e-4;
 
 /// Whether a track plays live MIDI input: record-enabled or input-monitored.
 pub fn midi_thru(t: &Track) -> bool {
@@ -338,6 +348,11 @@ pub(crate) struct LiveNotes {
     audition: NoteSet,
     /// Frames the instrument still renders while stopped after the last audition.
     audition_tail: usize,
+    /// The tail is over but the instrument was still heard in the last block it rendered: it
+    /// goes on rendering until it is silent ([`Self::audition_rendered`]).
+    audition_ringing: bool,
+    /// Frames rendered while ringing, against [`AUDITION_RING_CAP_SECS`].
+    audition_rung: usize,
 }
 
 impl Default for LiveNotes {
@@ -356,6 +371,8 @@ impl Default for LiveNotes {
             clip: NoteSet::default(),
             audition: NoteSet::default(),
             audition_tail: 0,
+            audition_ringing: false,
+            audition_rung: 0,
         }
     }
 }
@@ -547,7 +564,38 @@ impl LiveNotes {
             any = true;
         }
         self.settle_clip_offs(inst);
-        self.audition_tail = if any || !self.audition.is_empty() { tail } else { self.audition_tail.saturating_sub(frames) };
+        if any || !self.audition.is_empty() {
+            self.audition_tail = tail;
+            self.audition_ringing = false;
+            self.audition_rung = 0;
+        } else if self.audition_tail > 0 {
+            self.audition_tail = self.audition_tail.saturating_sub(frames);
+            // The tail ends in this block: whether it still rings is told once it is rendered.
+            self.audition_ringing = self.audition_tail == 0;
+        }
+    }
+
+    /// The instrument rendered a block after an audition's tail with `peak` its loudest sample;
+    /// `watched` is false when the track renders anyway (playing, or taking live input), which
+    /// ends the watch. Ringing on goes on while the block was heard, up to `cap` frames. True
+    /// when the cap is reached: the caller fades this block out and resets the instrument, so no
+    /// voice is left in it to sound again with the next audition.
+    pub(crate) fn audition_rendered(&mut self, watched: bool, peak: f32, frames: usize, cap: usize) -> bool {
+        if !self.audition_ringing {
+            return false;
+        }
+        if !watched || peak <= AUDITION_SILENT {
+            self.audition_ringing = false;
+            self.audition_rung = 0;
+            return false;
+        }
+        self.audition_rung = self.audition_rung.saturating_add(frames);
+        if self.audition_rung >= cap {
+            self.audition_ringing = false;
+            self.audition_rung = 0;
+            return true;
+        }
+        false
     }
 
     /// The track renders nothing (inactive, removed, or without a working instrument), so its
@@ -556,6 +604,8 @@ impl LiveNotes {
     pub(crate) fn drop_auditions(&mut self, inst: Option<&mut dyn Plugin>) {
         let freed = std::mem::take(&mut self.audition);
         self.audition_tail = 0;
+        self.audition_ringing = false;
+        self.audition_rung = 0;
         if let Some(inst) = inst {
             for note in freed.notes().filter(|n| !self.sounding(*n)) {
                 inst.note_off(0, note);
@@ -574,7 +624,7 @@ impl LiveNotes {
     /// Whether an auditioned note is held, or one was released so recently that its tail may
     /// still ring: a stopped engine keeps rendering the instrument meanwhile.
     pub(crate) fn auditioning(&self) -> bool {
-        !self.audition.is_empty() || self.audition_tail > 0
+        !self.audition.is_empty() || self.audition_tail > 0 || self.audition_ringing
     }
 
     /// The pitches the track's clips hold on the instrument, told before each block's live
@@ -871,6 +921,32 @@ mod tests {
     }
 
     #[test]
+    fn a_ringing_audition_renders_until_silent_and_is_reset_at_the_cap() {
+        let (mut live, mut log) = (LiveNotes::default(), Log::default());
+        live.audition(&mut log, [AuditionEvent::On { note: 60, velocity: 100 }, AuditionEvent::Off { note: 60 }].into_iter(), false, 512, 1000);
+        live.audition(&mut log, std::iter::empty(), false, 600, 1000);
+        live.audition(&mut log, std::iter::empty(), false, 600, 1000);
+        // The tail is over, but the instrument is still heard: it goes on rendering.
+        assert!(!live.audition_rendered(true, 0.5, 600, 3000));
+        assert!(live.auditioning(), "a release still heard is not cut off");
+        // Heard all the way to the cap: it is faded out and reset there, once.
+        let mut blocks = 1;
+        while !live.audition_rendered(true, 0.5, 600, 3000) {
+            assert!(live.auditioning());
+            blocks += 1;
+            assert!(blocks < 100, "the cap ends it");
+        }
+        assert!(!live.auditioning(), "nothing is left to render after the reset");
+        assert!(!live.audition_rendered(true, 0.5, 600, 3000), "and the reset is asked for once");
+        // A track that renders anyway (playing, live input) ends the watch with no reset.
+        live.audition(&mut log, [AuditionEvent::On { note: 62, velocity: 100 }, AuditionEvent::Off { note: 62 }].into_iter(), false, 512, 1000);
+        live.audition(&mut log, std::iter::empty(), false, 1200, 1000);
+        assert!(live.auditioning());
+        assert!(!live.audition_rendered(false, 0.5, 600, 3000));
+        assert!(!live.auditioning());
+    }
+
+    #[test]
     fn every_auditioned_note_on_gets_its_note_off_unless_something_else_holds_the_pitch() {
         let (mut live, mut log) = (LiveNotes::default(), Log::default());
         let on = |note| AuditionEvent::On { note, velocity: 100 };
@@ -886,6 +962,8 @@ mod tests {
         assert_eq!(log.0.len(), 3);
         live.audition(&mut log, std::iter::empty(), false, 600, 1000);
         live.audition(&mut log, std::iter::empty(), false, 600, 1000);
+        // The tail's last block is rendered silent: the instrument rang out.
+        assert!(!live.audition_rendered(true, 0.0, 600, 10_000));
         assert!(!live.auditioning(), "the tail is over");
     }
 
