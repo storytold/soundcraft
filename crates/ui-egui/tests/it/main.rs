@@ -56,6 +56,7 @@ mod new_tracks;
 mod open_on_insert;
 mod palette;
 mod plugin_default_reset;
+mod plugin_eq_view;
 mod plugin_fine_sliders;
 mod plugin_window;
 mod plugin_window_reuse;
