@@ -643,6 +643,33 @@ pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
     if delta == 0 && dest.iter().all(|(from, to)| from == to) {
         return 0;
     }
+    let moving = take_movable(s, &ids);
+    let n = moving.len();
+    let placed = moving.into_iter().map(|(tid, mut c)| {
+        c.start = c.start.saturating_add(delta);
+        (lands(dest, tid), c)
+    });
+    put_clips(s, placed.collect());
+    n
+}
+
+/// Move the clips `ids` by `delta` on their own tracks and place `pieces` (each at its final
+/// start) in the same pass, so a moved clip and a piece that overlap, like a crossfade, keep each
+/// other. `delta` is not limited here. Returns how many clips and pieces were placed.
+pub fn move_clips_with_pieces(s: &mut Session, ids: &[ClipId], delta: Samples, pieces: Vec<(TrackId, Clip)>) -> usize {
+    let ids: HashSet<ClipId> = ids.iter().copied().collect();
+    let mut placed = take_movable(s, &ids);
+    for (_, c) in &mut placed {
+        c.start = c.start.saturating_add(delta);
+    }
+    placed.extend(pieces);
+    let n = placed.len();
+    put_clips(s, placed);
+    n
+}
+
+/// Take the movable (unlocked) clips `ids` off their tracks.
+fn take_movable(s: &mut Session, ids: &HashSet<ClipId>) -> Vec<(TrackId, Clip)> {
     let mut moving: Vec<(TrackId, Clip)> = Vec::new();
     for t in &mut s.tracks {
         let tid = t.id;
@@ -657,13 +684,7 @@ pub fn move_clips(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Trac
             });
         }
     }
-    let n = moving.len();
-    let placed = moving.into_iter().map(|(tid, mut c)| {
-        c.start = c.start.saturating_add(delta);
-        (lands(dest, tid), c)
-    });
-    put_clips(s, placed.collect());
-    n
+    moving
 }
 
 /// Place moved clips, overwriting what they cover but not each other, so a crossfaded pair

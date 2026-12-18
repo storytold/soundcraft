@@ -1003,15 +1003,16 @@ fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> 
     let step = first.map_or(step, |at| step.max(at.saturating_neg()));
     let s = e.session_mut();
     let ids: Vec<ClipId> = whole.iter().map(|(id, _)| *id).collect();
-    let mut n = if ids.is_empty() || step == 0 { 0 } else { ops::move_clips(s, &ids, step, &[]) };
-    if step != 0 {
-        for (t, mut part) in parts {
+    let n = if step == 0 {
+        0
+    } else {
+        // The clips and pieces land in one pass, so overlapping ones (a crossfade) keep each other.
+        for (_, part) in &mut parts {
             part.id = s.new_clip_id();
             part.start = part.start.saturating_add(step);
-            ops::place_clip(s, t, part);
-            n += 1;
         }
-    }
+        ops::move_clips_with_pieces(s, &ids, step, parts)
+    };
     s.edit.selection = range.shifted(step);
     if s.edit.selection.start < 0 {
         s.edit.selection = s.edit.selection.shifted(-s.edit.selection.start);
@@ -1339,6 +1340,21 @@ mod tests {
         e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
         e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
         assert_eq!(bounds(&e, t), [(15_000, 35_000, 0)]);
+    }
+
+    /// The pieces and clips a range nudge moves land together, so a crossfade between two clips the
+    /// range covers part of moves with them instead of the second piece cutting off the first.
+    #[test]
+    fn nudging_a_range_keeps_a_crossfade_in_it() {
+        let (mut e, t, ids) = trim_session(&[(0, 20_500, 0), (19_500, 20_500, 19_500)]);
+        // Placing the second clip cut the first at 19,500; give it back its crossfade tail.
+        let pl = e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap();
+        pl.clips.iter_mut().find(|c| c.id == ids[0]).unwrap().trim_end_to(20_500);
+        assert_eq!(bounds(&e, t), [(0, 20_500, 0), (19_500, 40_000, 19_500)]);
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 10_000, "end": 30_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 15_000, 0), (15_000, 25_500, 10_000), (24_500, 35_000, 19_500), (35_000, 40_000, 35_000)]);
     }
 
     #[test]
