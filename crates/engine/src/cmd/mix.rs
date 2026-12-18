@@ -1019,7 +1019,9 @@ fn insert(e: &mut Engine, p: &Value) -> Result<Value> {
         InsertTargets::One(t) => {
             let slot = {
                 let tr = e.session().track(t).ok_or_else(|| bad("mix.insert", "no track"))?;
-                explicit.or_else(|| tr.mixer.inserts.iter().position(Option::is_none)).ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?
+                explicit
+                    .or_else(|| tr.mixer.inserts.iter().position(Option::is_none))
+                    .ok_or_else(|| bad("mix.insert", "all insert slots are in use"))?
             };
             let ins = new_insert(e, p, info, rate, Some((t, slot)))?;
             let tr = e.session_mut().track_mut(t).ok_or_else(|| bad("mix.insert", "no track"))?;
