@@ -31,7 +31,8 @@ const QUEUE: usize = 64;
 pub fn install(ctx: egui::Context) -> Receiver<ControlRequest> {
     let (queue, requests) = sync_channel::<ControlRequest>(QUEUE);
     let request: Request = Rc::new(move |method, params| {
-        let (control, reply) = ControlRequest::new(method, params);
+        let (mut control, reply) = ControlRequest::new(method, params);
+        let _ = control.bind_waveform(&ctx);
         if let Err(refused) = queue.try_send(control) {
             let error = match refused {
                 TrySendError::Full(_) => format!("soundcraft is busy: {QUEUE} requests are already waiting for the app"),

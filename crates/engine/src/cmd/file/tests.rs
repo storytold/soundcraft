@@ -520,3 +520,148 @@ fn new_sessions_show_clip_gain_info_and_opened_ones_keep_their_choice() {
     assert!(!info(&opened), "opening a session turned its Clip Gain Info back on");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A folder of its own under the temp directory, emptied first.
+fn template_dir(tag: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("sc-template-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[test]
+fn a_saved_template_opens_as_a_new_untitled_session_with_its_tracks_and_no_clips() {
+    let dir = template_dir("new");
+    let file = dir.join("Band.scraft");
+    let mut e = crate::demo::demo_engine();
+    let rate = e.session().sample_rate.hz();
+    e.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+    let names = |e: &Engine| e.session().tracks.iter().map(|t| t.name.clone()).collect::<Vec<_>>();
+    let tracks = names(&e);
+    assert!(!tracks.is_empty() && e.session().tracks.iter().any(|t| !t.clips().is_empty()), "the demo has tracks with clips");
+
+    // Open something else first, saved to a path, so the template visibly replaces it.
+    let other = dir.join("Other.scraft");
+    let mut opened = Engine::default();
+    opened.execute("track.new", &json!({"name": "Old"})).unwrap();
+    opened.execute("session.save_as", &json!({"path": other.to_string_lossy()})).unwrap();
+    let got = opened.execute("session.new", &json!({"name": "Song B", "template": file.to_string_lossy()})).unwrap();
+
+    let s = opened.session();
+    assert_eq!(names(&opened), tracks, "the template's tracks, in order");
+    assert!(s.tracks.iter().all(|t| t.playlists.iter().all(|p| p.clips.is_empty())), "no clips");
+    assert!(s.sources.is_empty() && s.videos.is_empty());
+    assert_eq!(s.name, "Song B", "the requested name, not the template's");
+    assert_eq!(s.sample_rate.hz(), rate, "the template's rate when none is asked for");
+    assert!(opened.path.is_none(), "the first Save asks where to save");
+    assert!(s.folder.is_none());
+    assert!(!opened.is_dirty() && !opened.can_undo());
+    assert_eq!(got["name"], "Song B");
+    // The template itself is untouched by saving the new session elsewhere.
+    let before = std::fs::read(&file).unwrap();
+    let song = dir.join("Song B.scraft");
+    opened.execute("session.save", &json!({"path": song.to_string_lossy()})).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), before);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_template_keeps_its_own_rate_and_refuses_a_different_one() {
+    let dir = template_dir("rate");
+    let file = dir.join("At44.scraft");
+    let mut e = Engine::default();
+    e.execute("session.new", &json!({"sample_rate": 44_100})).unwrap();
+    e.execute("track.new", &json!({"name": "Vox"})).unwrap();
+    e.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+
+    let mut opened = Engine::default();
+    opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 44_100, "bit_depth": 16})).unwrap();
+    assert_eq!(opened.session().sample_rate.hz(), 44_100);
+    assert_eq!(opened.session().bit_depth, soundcraft_model::BitDepthSetting::Int16, "an explicit bit depth still applies");
+    let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 48_000})).unwrap_err().to_string();
+    assert!(err.contains("44100") && err.contains("48000"), "the refusal names both rates: {err}");
+    // `null` names no rate; a string is not a rate, and is not taken for the default one.
+    opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": null})).unwrap();
+    assert_eq!(opened.session().sample_rate.hz(), 44_100);
+    let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": "44100"})).unwrap_err().to_string();
+    assert!(err.contains("must be a") && !err.contains("48000"), "{err}");
+    // A fraction is not taken for the whole rate it rounds to; the same rate written as a float is.
+    let err = opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 44_100.4})).unwrap_err().to_string();
+    assert!(err.contains("whole number"), "{err}");
+    opened.execute("session.new", &json!({"template": file.to_string_lossy(), "sample_rate": 44_100.0})).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_template_that_cannot_be_used_is_refused_and_the_open_session_stays() {
+    let dir = template_dir("refused");
+    let malformed = dir.join("Broken.scraft");
+    std::fs::write(&malformed, b"{ not a session").unwrap();
+    let large = dir.join("Large.scraft");
+    let mut e = crate::demo::demo_engine();
+    e.execute("session.save_template", &json!({"path": large.to_string_lossy()})).unwrap();
+    let open = dir.join("Open.scraft");
+    e.execute("session.save_as", &json!({"path": open.to_string_lossy()})).unwrap();
+    e.execute("mix.mute", &json!({"track": "Kick"})).unwrap();
+    let revision = e.revision;
+    let before = e.session().to_json().unwrap();
+
+    let missing = dir.join("Missing.scraft");
+    let cases = [
+        (missing.to_string_lossy().into_owned(), "Missing.scraft"),
+        (dir.to_string_lossy().into_owned(), "not a regular file"),
+        (malformed.to_string_lossy().into_owned(), "Broken.scraft"),
+    ];
+    for (path, needle) in cases {
+        let err = e.execute("session.new", &json!({"template": path})).unwrap_err().to_string();
+        assert!(err.contains("template") && err.contains(needle), "{path}: {err}");
+    }
+    {
+        let _limit = crate::io::SessionLimit::set(100);
+        let err = e.execute("session.new", &json!({"template": large.to_string_lossy()})).unwrap_err().to_string();
+        assert!(err.contains("too large to open"), "{err}");
+    }
+    assert_eq!(e.revision, revision, "the open session was not replaced");
+    assert_eq!(e.session().to_json().unwrap(), before);
+    assert_eq!(e.path.as_deref(), Some(open.to_string_lossy().as_ref()));
+    assert!(e.is_dirty(), "the unsaved change is still there");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_template_carries_no_midi_performances_or_selected_clips() {
+    let dir = template_dir("midi");
+    // A session holding what is kept for its clips and files: an original MIDI performance, a selection, and a
+    // Sampler playing one of its sources.
+    let mut e = crate::demo::demo_engine();
+    let clip = e.session().tracks.iter().flat_map(|t| t.clips()).next().unwrap().id;
+    let source = e.session().sources[0].id;
+    {
+        let s = e.session_mut();
+        s.midi_originals.insert(clip.0, soundcraft_midi::Sequence::default());
+        s.edit.selected_clips = vec![clip];
+        s.edit.selected_sources = vec![source];
+        let mut sampler = soundcraft_model::Insert::new("sampler");
+        sampler.sample = Some(source);
+        s.tracks[0].instrument = Some(sampler);
+    }
+    let empty = |s: &Session| {
+        s.midi_originals.is_empty()
+            && s.edit.selected_clips.is_empty()
+            && s.edit.selected_sources.is_empty()
+            && s.tracks.iter().all(|t| t.instrument.as_ref().is_none_or(|i| i.sample.is_none()))
+    };
+    // Save As Template leaves them out of the file.
+    let template = dir.join("T.scraft");
+    e.execute("session.save_template", &json!({"path": template.to_string_lossy()})).unwrap();
+    assert!(empty(&Session::from_json(&std::fs::read_to_string(&template).unwrap()).unwrap()), "Save As Template kept them");
+    // A full session used as a template doesn't bring them into the new session either.
+    let full = dir.join("Full.scraft");
+    e.execute("session.save_as", &json!({"path": full.to_string_lossy()})).unwrap();
+    assert!(!empty(&Session::from_json(&std::fs::read_to_string(&full).unwrap()).unwrap()), "the full session has them");
+    let mut opened = Engine::default();
+    opened.execute("session.new", &json!({"template": full.to_string_lossy()})).unwrap();
+    assert!(empty(opened.session()), "the new session kept them");
+    assert!(opened.session().tracks[0].instrument.is_some(), "the Sampler itself is part of the template");
+    let _ = std::fs::remove_dir_all(&dir);
+}

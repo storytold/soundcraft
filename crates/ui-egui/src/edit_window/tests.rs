@@ -282,12 +282,20 @@ fn harness(n: usize) -> Harness<'static, SoundApp> {
 }
 
 fn harness_with(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
+    harness_with_timing(engine, false)
+}
+
+fn harness_with_timing(engine: soundcraft_engine::Engine, fixed_step: bool) -> Harness<'static, SoundApp> {
     let app = SoundApp::new(engine, None, crate::Services::default());
     let builder = Harness::builder().with_size(vec2(1400.0, 900.0)).with_step_dt(1.0 / 60.0).with_context_setup(crate::framework::install_headless);
     let builder = if std::env::var_os("SOUNDCRAFT_FADE_SHOTS").is_some() { builder.wgpu() } else { builder };
     let mut h = builder.build_ui_state(
-        |ui, app: &mut SoundApp| {
+        move |ui, app: &mut SoundApp| {
             let ctx = ui.ctx().clone();
+            // The simulated transport reads the host clock, independently of egui input time.
+            if fixed_step && ctx.current_pass_index() == 0 {
+                app.advance_test_clock(std::time::Duration::from_secs_f64(1.0 / 60.0));
+            }
             app.logic(&ctx);
             app.ui(ui);
         },
@@ -1906,10 +1914,25 @@ fn dragging_a_name_plate_down_drops_it_where_released() {
     let mut h = harness(4);
     let order = |h: &Harness<SoundApp>| -> Vec<TrackId> { h.state().engine.session().tracks.iter().map(|t| t.id).collect() };
     let before = order(&h);
+    // `track.new` selects the tracks it makes, and a selected plate brings the whole selection.
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![before[0]];
     let grab = row(&h, 0).min + vec2(40.0, 12.0);
     let release = pos2(grab.x, row(&h, 2).min.y);
     drag(&mut h, grab, release);
     let want: Vec<TrackId> = [1, 0, 2, 3].iter().map(|&i| before[i]).collect();
+    assert_eq!(order(&h), want);
+}
+
+#[test]
+fn dragging_a_selected_name_plate_brings_the_selection_in_order() {
+    let mut h = harness(4);
+    let order = |h: &Harness<SoundApp>| -> Vec<TrackId> { h.state().engine.session().tracks.iter().map(|t| t.id).collect() };
+    let before = order(&h);
+    h.state_mut().engine.session_mut().edit.selected_tracks = vec![before[0], before[1]];
+    let grab = row(&h, 0).min + vec2(40.0, 12.0);
+    let release = pos2(grab.x, row(&h, 3).min.y);
+    drag(&mut h, grab, release);
+    let want: Vec<TrackId> = [2, 0, 1, 3].iter().map(|&i| before[i]).collect();
     assert_eq!(order(&h), want);
 }
 
@@ -2763,7 +2786,9 @@ fn step_to_insertion_on(h: &mut Harness<SoundApp>) {
 
 /// An insertion point on row 2, then playback from it with the view held still.
 fn playing_from_an_insertion_point() -> (Harness<'static, SoundApp>, Samples) {
-    let mut h = harness(4);
+    let mut engine = soundcraft_engine::Engine::default();
+    engine.execute("track.new", &json!({"count": 4})).unwrap();
+    let mut h = harness_with_timing(engine, true);
     h.state_mut().run("options.scrolling", json!({"mode": "none"})).unwrap();
     let a = lane_point(&h, 2);
     click(&mut h, a);
@@ -2811,7 +2836,7 @@ fn a_click_in_a_track_while_playing_moves_the_insertion_point_and_the_arrow_not_
     // so allow seven. The old bound, one second, let a seek up to 60 frames ahead pass.
     let pos = h.state().position();
     assert!(h.state().is_playing());
-    assert!(pos >= before && pos < before + 7 * 800 && pos < want, "playback went from {before} to {pos}, the click is at {want}");
+    assert!(pos > before && pos < before + 7 * 800 && pos < want, "playback went from {before} to {pos}, the click is at {want}");
     step_to_insertion_on(&mut h);
     assert!(matches!(insertion_xs(&h)[..], [i] if (i - x).abs() < 0.01), "{:?} is not on {x}", insertion_xs(&h));
     assert_eq!(insertion_rows(&h), [0]);

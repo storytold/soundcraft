@@ -120,7 +120,15 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
     let s = original;
     use soundcraft_model::{ChannelFormat, Clip, TrackKind};
     let id = clip_id(p, EDIT)?;
-    let view = files::page(s, id, files::page_number(p)?)?;
+    let mut plain;
+    let input = if dry_repair(p) {
+        plain = s.clone();
+        super::clip::clear_warp(&mut plain, id);
+        &plain
+    } else {
+        s
+    };
+    let view = files::page(input, id, files::page_number(p)?)?;
     let s = &view;
     let (_, clip) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
     let pos = |key: &str| p[key].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(EDIT, "Invalid preview range"));
@@ -134,16 +142,18 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
         "before" => {}
         "solo" => {
             let area = selection_shape(p, range.clone(), s.sample_rate.hz())?;
-            for ch in &mut data {
+            for (index, ch) in data.iter_mut().enumerate() {
                 let dry = ch[range.clone()].to_vec();
-                spectral_edit::process(ch, range.clone(), s.sample_rate.hz(), &area, Change::Gain(0.0)).map_err(|m| bad(EDIT, m))?;
+                process_area(original, (id, files::page_number(p)?, index), ch, range.clone(), &area, Change::Gain(0.))?;
                 for (x, y) in ch[range.clone()].iter_mut().zip(dry) {
                     *x = y - *x;
                 }
             }
         }
         "after" | "difference" => {
-            check_page_fades(original, id, files::page_number(p)?)?;
+            if !dry_repair(p) {
+                check_page_fades(original, id, files::page_number(p)?)?;
+            }
             let mut scratch = Engine::new(s.clone());
             if let Some(c) = scratch.session_mut().find_clip_mut(id) {
                 c.time_locked = false;
@@ -178,6 +188,9 @@ fn monitor_inner(original: &Session, p: &Value, mode: &str, copy: Option<std::sy
     Ok((out, soundcraft_time::Range::new(start, start.saturating_add(len))))
 }
 
+fn dry_repair(p: &Value) -> bool {
+    p["operation"] == "repair" && p["strength"].as_f64().is_some_and(|x| (0.0..=1.0).contains(&x) && x as f32 == 0.)
+}
 fn check_page_fades(session: &Session, id: ClipId, page: usize) -> Result<()> {
     if let Some((_, c)) = session.find_clip(id) {
         let start = page.saturating_mul(files::PAGE);
@@ -191,7 +204,7 @@ fn check_page_fades(session: &Session, id: ClipId, page: usize) -> Result<()> {
     }
     Ok(())
 }
-fn authorize_stream(stream: &soundcraft_mix::StreamedAudio) -> Result<()> {
+pub(super) fn authorize_stream(stream: &soundcraft_mix::StreamedAudio) -> Result<()> {
     if crate::file_access::current().is_some() {
         crate::file_access::check_read(stream.path()).map_err(crate::EngineError::Io)?;
         #[cfg(any(unix, windows))]
@@ -220,10 +233,19 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
         return apply(e, p, &e.session_arc(), 0);
     }
     let session = e.session();
-    let dry = p["operation"] == "repair" && p["strength"].as_f64().is_some_and(|x| (0.0..=1.0).contains(&x) && x as f32 == 0.);
-    if !dry {
-        check_page_fades(session, id, page)?;
+    if dry_repair(p) {
+        let (_, clip) = session.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
+        if crate::edit::locked(clip) {
+            return Err(bad(EDIT, "Locked clip"));
+        }
+        let audio = files::interval(session, p)?;
+        selected_channel(p, audio.channels.len())?;
+        let pos = |key: &str| p[key].as_u64().and_then(|v| usize::try_from(v).ok()).ok_or_else(|| bad(EDIT, "Invalid position"));
+        let range = pos("start")?..pos("end")?;
+        selection_shape(p, range.clone(), session.sample_rate.hz())?;
+        return Ok(json!({"clip":id.0,"frames":range.len(),"unchanged":true}));
     }
+    check_page_fades(session, id, page)?;
     let mut staged;
     let input = if p["operation"] == "trim" {
         staged = session.clone();
@@ -239,7 +261,10 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     temporary.wave_copy = e.wave_copy.clone();
     let mut local = p.clone();
     local["page"] = json!(0);
-    let result = apply(&mut temporary, &local, e.session(), page)?;
+    let mut result = apply(&mut temporary, &local, e.session(), page)?;
+    if p["operation"] == "trim" && result["unchanged"] == true {
+        result["unchanged"] = json!(false);
+    }
     if result["unchanged"] == true {
         return Ok(result);
     }
@@ -269,19 +294,38 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
         if a == 0 && b == clip.length {
             return Ok(json!({"clip":id.0,"frames":b-a,"unchanged":true}));
         }
+        super::clip::normalize_legacy(&mut staged, id, clip.length)?;
         let total = super::clip::source_frames(s, clip)?;
-        let right = if b == clip.length { total } else { soundcraft_time::to_samples(b as f64 / clip.stretch).min(total) };
-        let frames = right - soundcraft_time::to_samples(a as f64 / clip.stretch);
+        let ClipContent::Audio { source, offset } = clip.content else {
+            return Err(bad(EDIT, "Missing source"));
+        };
+        let (base, delta) = super::clip::trim_origin(s, clip).unwrap_or((offset, 0));
+        let at = |x: i64| base.saturating_add(soundcraft_time::to_samples(delta.saturating_add(x) as f64 / clip.stretch));
+        let left = at(a);
+        let end_source = offset.saturating_add(total);
+        let right = if b == clip.length { end_source } else { at(b).min(end_source) };
+        let frames = right.saturating_sub(left);
         if frames <= 0 {
             return Err(bad(EDIT, "Trim has no source samples"));
         }
         let c = staged.find_clip_mut(id).ok_or_else(|| bad(EDIT, "Clip unavailable"))?;
         c.trim_end_to(end);
         c.trim_start_to(start);
+        c.content = ClipContent::Audio { source, offset: left };
         let piece = c.clone();
         let key = format!("clip.len0.{}", id.0);
         if piece.stretch != 1. {
             staged.edit.values.insert(key, frames as f64);
+            for (k, x) in [
+                ("source", source.0 as f64),
+                ("offset", left as f64),
+                ("length", piece.length as f64),
+                ("rate", piece.stretch),
+                ("base", base as f64),
+                ("delta", delta.saturating_add(a) as f64),
+            ] {
+                staged.edit.values.insert(format!("wave_trim.{}.{k}", id.0), x);
+            }
         } else {
             staged.edit.values.remove(&key);
         }
@@ -293,9 +337,8 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
         return Ok(json!({"clip":id.0,"frames":b-a}));
     }
     let rate = s.sample_rate.hz();
-    let number = |key: &str| p[key].as_f64().map(|v| v as f32).filter(|v| v.is_finite()).ok_or_else(|| bad(EDIT, format!("Invalid {key}")));
     let gain = if matches!(op, "gain" | "band") {
-        let db = number("db")?;
+        let db = p["db"].as_f64().filter(|v| (-96.0..=24.0).contains(v)).ok_or_else(|| bad(EDIT, "Invalid gain"))? as f32;
         if !(-96.0..=24.0).contains(&db) {
             return Err(bad(EDIT, "Gain must be between -96 and +24 dB"));
         }
@@ -324,6 +367,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     if let Some((_, Change::Repair(0.))) = &spectral {
         return Ok(json!({"clip":id.0,"frames":b-a,"unchanged":true}));
     }
+    let compare = matches!(op, "declick" | "declip" | "rack").then(|| channels.iter().map(|c| c[range.clone()].to_vec()).collect::<Vec<_>>());
     let name = format!("{}-edit", clip.name);
     let previous = clip.length;
     let (track, _) = s.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
@@ -336,6 +380,9 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
         .min()
         .unwrap_or(i64::MAX);
     if matches!(op, "cut" | "delete" | "paste") {
+        if channel.is_some() && channels.len() > 1 {
+            return Err(bad(EDIT, "Splice requires both channels"));
+        }
         files::splice(e, p, op, &mut channels, range.clone())?;
     } else {
         for (index, ch) in channels.iter_mut().enumerate() {
@@ -376,6 +423,11 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
             }
         }
     }
+    if let Some(dry) = compare
+        && channels.iter().zip(dry).all(|(c, old)| c[a as usize..b as usize] == old)
+    {
+        return Ok(json!({"clip":id.0,"frames":b-a,"unchanged":true}));
+    }
     let len = channels[0].len() as i64;
     if len > previous && len > room {
         return Err(bad(EDIT, "Not enough space before the next clip"));
@@ -402,6 +454,7 @@ fn apply(e: &mut Engine, p: &Value, original: &Session, page: usize) -> Result<V
     s.edit.values.remove(&format!("clip.len0.{}", id.0));
     s.edit.values.insert(format!("wave_private.{}", source.0), 1.);
     retire_private(e, old);
+    collect_private(e);
     Ok(json!({"clip":id.0,"source":source.0,"frames":b-a}))
 }
 
@@ -454,7 +507,7 @@ fn process_area(
     let (_, full) = original.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
     let prefix = base.min(size);
     let suffix = (full.length as usize).saturating_sub(base + ch.len()).min(size);
-    if matches!(change, Change::Repair(_)) && (prefix > 0 || suffix > 0) {
+    if prefix > 0 || suffix > 0 {
         let ClipContent::Audio { source, offset } = full.content else {
             return Err(bad(EDIT, "Missing source"));
         };
@@ -487,15 +540,18 @@ fn process_area(
 // the source list, even when it came from an earlier waveform edit.
 pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session) {
     let s = e.session();
+    if !s.edit.values.keys().any(|k| k.starts_with("elastic.") && k.ends_with(".src")) {
+        return;
+    }
+    let index = |doc: &Session| doc.all_clips().filter_map(|c| Some((c.id, c.source()?))).collect::<std::collections::BTreeMap<_, _>>();
+    let old = index(before);
     let mut stale = Vec::new();
-    for (key, src) in &s.edit.values {
-        let Some(id) = key.strip_prefix("elastic.").and_then(|k| k.strip_suffix(".src")).and_then(|n| n.parse().ok()).map(ClipId) else { continue };
-        if before.edit.values.get(key) != Some(src) {
-            continue;
-        }
-        let source = |doc: &Session| doc.find_clip(id).and_then(|(_, c)| c.source());
-        if let (Some(a), Some(b)) = (source(before), source(s))
-            && a != b
+    for c in s.all_clips() {
+        let id = c.id;
+        let key = format!("elastic.{}.src", id.0);
+        if let (Some(a), Some(b), Some(src)) = (old.get(&id), c.source(), s.edit.values.get(&key))
+            && before.edit.values.get(&key) == Some(src)
+            && *a != b
             && s.edit.values.get(&format!("elastic.{}.render", id.0)) != Some(&(b.0 as f64))
         {
             stale.push((id, *src as u64));
@@ -525,14 +581,21 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
         .collect();
     for id in ids {
         if let (Some(src), Some(audio)) = (from.source(id), from.pool.get(id)) {
-            e.clipboard.retained_audio.entry(id).or_insert_with(|| crate::ClipboardAudio(src.name.clone(), std::sync::Arc::clone(audio), Vec::new()));
+            e.clipboard.retained_audio.entry(id).or_insert_with(|| {
+                crate::ClipboardAudio(
+                    src.name.clone(),
+                    std::sync::Arc::clone(audio),
+                    Vec::new(),
+                    crate::file_access::current().as_ref().map(std::sync::Arc::downgrade),
+                )
+            });
         }
     }
 }
 
 // Paths and source numbers may be reused. Compare the two already-open
 // recordings in bounded blocks, without trusting a newly opened pathname.
-fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_model::SourceAudio) -> bool {
+pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_model::SourceAudio) -> bool {
     if a.buffer.sample_rate != b.buffer.sample_rate {
         return false;
     }
@@ -554,16 +617,39 @@ fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_model::Sourc
 
 fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate::ClipboardAudio, detached: bool) -> Result<()> {
     let ids = || std::iter::once(id).chain(media.2.iter().rev().map(|(key, _)| *key));
-    if let Some(audio) = ids().filter_map(|key| s.pool.get(key)).find(|a| media.knows(a)) {
+    if !detached && s.pool.get(id).is_some_and(|a| std::sync::Arc::ptr_eq(a, &media.1)) {
+        return Ok(());
+    }
+    if let Some(roots) = crate::file_access::current()
+        && !ids().any(|key| s.pool.get(key).is_some_and(|a| media.knows(a)))
+        && !detached
+        && !media.3.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|owner| std::sync::Arc::ptr_eq(&owner, &roots))
+    {
+        return Err(bad("edit.paste", "Copy the recording again in this session"));
+    }
+    if let Some(audio) = ids().filter_map(|key| s.pool.get(key)).find(|a| {
+        std::sync::Arc::ptr_eq(a, &media.1)
+            || (media.knows(a) && soundcraft_mix::streamed(a).is_none() && soundcraft_mix::streamed(&media.1).is_none())
+    }) {
         media.1 = audio.clone();
-    } else if detached {
+    } else if detached || ids().filter_map(|key| s.pool.get(key)).any(|a| media.knows(a)) {
         let mismatch = || bad("edit.paste", "Audio belongs to a different session. Copy it again in this session.");
-        if crate::file_access::current().is_some() {
-            return Err(mismatch());
+        if let Some(st) = soundcraft_mix::streamed(&media.1) {
+            authorize_stream(&st)?;
         }
         let mut tried = std::collections::BTreeSet::new();
-        let audio =
-            ids().filter(|key| tried.insert(*key)).filter_map(|key| s.pool.get(key)).find(|a| matching_audio(&media.1, a)).ok_or_else(mismatch)?;
+        let audio = ids()
+            .filter(|key| tried.insert(*key))
+            .filter_map(|key| s.pool.get(key))
+            .find(|a| {
+                if let Some(st) = soundcraft_mix::streamed(a)
+                    && authorize_stream(&st).is_err()
+                {
+                    return false;
+                }
+                matching_audio(&media.1, a)
+            })
+            .ok_or_else(mismatch)?;
         media.1 = audio.clone();
     }
     if let Some(stream) = soundcraft_mix::streamed(&media.1) {
@@ -653,7 +739,7 @@ fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
             // different project must never keep unused private media alive.
             && !e.clipboard.retained_audio.iter().any(|(key,media)|{
               let used=*key==old || media.2.iter().any(|(n,_)|*n==old);
-              used && (e.clipboard.audio_detached || e.clipboard.cut_from.is_some()) && s.pool.get(old).is_some_and(|a|media.knows(a)|| (e.clipboard.audio_detached && crate::file_access::current().is_none() && matching_audio(&media.1,a)))
+              used && (e.clipboard.audio_detached || e.clipboard.cut_from.is_some()) && s.pool.get(old).is_some_and(|a|media.knows(a)||e.clipboard.audio_detached)
             })
             && (e.clipboard.audio_detached || e.clipboard.retained_audio.contains_key(&old)
                 || !e.clipboard.tracks.iter().flatten().any(|c|c.source()==Some(old)))
