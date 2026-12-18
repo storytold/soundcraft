@@ -59,6 +59,7 @@ impl SoundApp {
                     self.midi.erasing = None;
                     self.midi.drag = None;
                     self.midi.band = None;
+                    self.midi.pending_drag = None;
                 }
                 if let Some(before) = before_history
                     && (v["undone"] == true || v["redone"] == true)
