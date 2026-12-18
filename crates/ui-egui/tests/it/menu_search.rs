@@ -87,6 +87,9 @@ fn install_clap_fixture_now() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::copy(target.join("debug").join(lib), dir.join("Fixture.clap")).unwrap();
+    // The scan this runs publishes a new list; hold the binary-wide lock so it can't count as a change
+    // under a test that watches an idle window.
+    let _hosts = crate::hosts_scan_lock();
     assert_eq!(soundcraft_clap_host::add_search_dir(&dir), 7);
 }
 

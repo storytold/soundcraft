@@ -11,7 +11,12 @@ use soundcraft_ui_egui::{Services, SoundApp};
 
 #[test]
 fn track_preset_captures_live_plugin_state_before_serializing() {
-    common::fixture_dir();
+    {
+        // Installing the fixture publishes the scan list; under the binary-wide lock, so it can't
+        // count as a change under a test that watches an idle window.
+        let _hosts = crate::hosts_scan_lock();
+        common::fixture_dir();
+    }
     let mut engine = Engine::default();
     let track = engine.session_mut().add_track(TrackKind::Audio, ChannelFormat::Mono, Some("Vox"));
     engine.session_mut().track_mut(track).unwrap().mixer.inserts[0] = Some(Insert::new("clap:org.soundcraft.test.gain"));

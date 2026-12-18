@@ -3,6 +3,15 @@
 //! Tests that switch the process-wide Light/Dark palette, and `recovery.rs` (whose autosave locks
 //! leak into child processes other tests start), are separate binaries in `tests/`.
 
+/// The hosts' scan lists are shared by every test in this binary: a test that changes them (installing a fixture,
+/// scanning), or that counts on a window staying idle or keeping what it announced while it is drawn, holds this so
+/// another test's scan publishing meanwhile doesn't count as a change under it.
+pub(crate) static HOSTS_SCAN: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn hosts_scan_lock() -> std::sync::MutexGuard<'static, ()> {
+    HOSTS_SCAN.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 mod appearance;
 mod audio_device;
 mod auto_rename;
