@@ -10,15 +10,19 @@ use egui::{Align2, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, Ui, p
 use serde_json::json;
 use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackId, TrackKind};
 
+mod drop_notice;
+mod insert_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
+mod route_context;
 mod routing;
 mod sends;
 mod slots;
 
 pub(crate) use output::{output_window, toggle_output_window};
 pub use plugin_menu::{instrument_menu, plugin_info, plugin_menu};
+pub(crate) use route_context::path_context_menu;
 pub(crate) use routing::{input_name, route_name, route_popup};
 #[cfg(test)]
 use sends::dragged_send_db;
@@ -94,6 +98,20 @@ pub(crate) fn separate_viewport() -> egui::ViewportId {
 pub fn separate_closed(app: &mut SoundApp) {
     app.ui.mix_separate = false;
     app.ui.window = crate::MainWindow::Mix;
+}
+
+/// A `Move to` or `Copy to` list of destinations, scrolled when it is taller than the window
+/// (a menu doesn't scroll by itself, so the last ones would be out of reach).
+pub(super) fn scrolled_menu(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    let max_h = (ui.ctx().content_rect().height() - 80.0).max(160.0);
+    egui::ScrollArea::vertical().id_salt("destinations").max_height(max_h).show(ui, add);
+}
+
+/// Scrolls an entry of a [`scrolled_menu`] into view when the keyboard moves to it.
+pub(super) fn keep_in_view(entry: &egui::Response) {
+    if entry.gained_focus() {
+        entry.scroll_to_me(None);
+    }
 }
 
 /// Whether a track has a strip in the Mix window: the Edit window's rule (unhidden, every folder above it open),
@@ -464,7 +482,7 @@ fn section_label(ui: &Ui, r: Rect, text: &str, narrow: bool) {
     p.galley(Align2::CENTER_CENTER.anchor_size(pos2(r.center().x, r.min.y + 7.0), galley.size()).min, galley, color);
 }
 
-/// Draw one mixer channel strip: preamp, instrument, object, insert and send sections, EQ curve, routing, fader and
+/// Draw one mixer channel strip: preamp, instrument, insert and send sections, EQ curve, routing, fader and
 /// meters, with its interactions.
 /// The height of the strip's footer: volume readout and name plate.
 const STRIP_FOOT_H: f32 = 64.0;
@@ -620,11 +638,10 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
         deep_top,
         comments_box_h: comments_box_h(ui),
     };
-    // Preamp, instrument and object rows keep their height on every strip so sections line up;
+    // Preamp and instrument rows keep their height on every strip so sections line up;
     // their controls only appear on tracks with an input.
     y = preamp_section(app, ui, &cx, y);
     y = instrument_section(app, ui, &cx, y);
-    y = object_section(app, ui, &cx, y);
     y = slot_sections(app, ui, &cx, y);
     y = eq_section(ui, &cx, app.engine.session().sample_rate.hz() as f32, y);
     y = io_section(app, ui, &cx, y);
@@ -727,33 +744,17 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
         let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
         match slot {
             _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
-            Some(k) => insert_slot(app, ui, track, k, sr),
+            // The insert also shows in its Inserts row: this copy gets its own id scope so the two
+            // don't share egui's interaction and focus state.
+            Some(k) => {
+                // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(sr));
+                insert_slot(app, &mut child, track, k, sr);
+            }
             None if track.kind == TrackKind::Midi => {
                 ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
             }
             None => {}
-        }
-        y = sec.max.y + 4.0;
-    }
-    y
-}
-
-/// The object/bed switch.
-fn object_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) -> f32 {
-    let StripCtx { track, id, x0, inner_w, .. } = *cx;
-    let has_input = matches!(track.kind, TrackKind::Audio | TrackKind::Instrument | TrackKind::Midi);
-    if cx.shows("object") {
-        let sec = Rect::from_min_size(pos2(x0, y), vec2(inner_w, 20.0));
-        if has_input {
-            let on = app.engine.session().edit.flag(&format!("object.{}", id.0));
-            let mut c = ui.new_child(egui::UiBuilder::new().max_rect(sec));
-            let label = egui::RichText::new(crate::localization::text(if on { "OBJECT" } else { "BED" })).font(bold(9.0));
-            if c.add_sized(sec.size(), egui::Button::new(label).selected(on))
-                .on_hover_text(crate::localization::text("Route as an immersive object or to the bed"))
-                .clicked()
-            {
-                let _ = app.run("track.object", json!({"tracks": [id.0], "object": !on}));
-            }
         }
         y = sec.max.y + 4.0;
     }
@@ -998,6 +999,7 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
                 },
             );
             route_popup(app, &resp, id, true);
+            path_context_menu(app, &resp, id, true);
         }
         let mut c = ui.new_child(egui::UiBuilder::new().id_salt(("mix-output", id.0)).max_rect(out_r));
         let output = route_name(app, &track.mixer.output);
@@ -1014,6 +1016,7 @@ fn io_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y: f32) ->
             },
         );
         route_popup(app, &resp, id, false);
+        path_context_menu(app, &resp, id, false);
         // Automation mode.
         let am_r = Rect::from_min_size(pos2(x0 + 2.0, sec.min.y + 15.0 + 2.0 * 18.0), vec2(inner_w - 4.0, 16.0));
         ui.painter().text(pos2(am_r.center().x, am_r.min.y - 1.0), Align2::CENTER_BOTTOM, "", regular(9.0), t.text_dim);
@@ -1330,7 +1333,9 @@ fn name_and_readout(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>) {
     if nresp.double_clicked() {
         app.dialogs.open_rename_track(id, &track.name);
     }
-    nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id));
+    nresp.context_menu(|ui| crate::edit_window::track_context_menu(app, ui, id, nresp.id));
+    // A plugin dropped on the name goes to the track as a whole, as on an Edit window track header.
+    crate::plugin_browser::drop_target(app, ui, &nresp, crate::plugin_browser::DropTarget::Track(id));
     ui.painter().line_segment([pos2(column.max.x, column.min.y), column.max], Stroke::new(1.0, t.border));
 }
 
@@ -1428,7 +1433,7 @@ fn strip_description(s: &Session, track: &Track, chain: &[TrackId]) -> String {
 const FOLDER_BUTTON_W: f32 = 15.0;
 
 /// A folder strip's button: opens and closes the folder, so its members' strips show or hide, through the command
-/// the Edit window's folder arrow and the Tracks list run, so all three agree. Its name says the folder's state.
+/// the Edit window's folder button and the Tracks list run, so all three agree. Its name says the folder's state.
 /// Returns its focus ring, while it has focus, for the caller to paint once the readout beside it is down.
 fn folder_button(app: &mut SoundApp, ui: &mut Ui, track: &Track, br: Rect, strip_bg: Color32) -> Option<egui::Shape> {
     let t = Tokens::current();

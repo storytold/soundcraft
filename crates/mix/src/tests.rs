@@ -592,6 +592,35 @@ impl Plugin for Ears {
     }
 }
 
+/// An instrument replaced while a clip note sounds (moved or copied in, say) is struck with it.
+#[test]
+fn a_replaced_instrument_takes_up_the_notes_held() {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.keys"));
+    let mut seq = soundcraft_midi::Sequence::default();
+    seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 90, release_velocity: 64, channel: 0, start: 0, length: 1920 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 96_000, seq));
+    let keys = |heard: &Arc<std::sync::Mutex<Vec<(u8, u8)>>>| PreparedInstance {
+        track: t,
+        slot: INSTRUMENT_SLOT,
+        id: "clap:test.keys".into(),
+        ch: 2,
+        plugin: Box::new(Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(heard) }),
+    };
+    let (old, new) = (Arc::new(std::sync::Mutex::new(Vec::new())), Arc::new(std::sync::Mutex::new(Vec::new())));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![keys(&old)]);
+    render_block(&mut eng, &s, 0);
+    render_block(&mut eng, &s, 512);
+    assert_eq!(*old.lock().unwrap(), vec![(60, 90)]);
+    eng.adopt(vec![keys(&new)]);
+    render_block(&mut eng, &s, 1024);
+    assert_eq!(*new.lock().unwrap(), vec![(60, 90)], "the new instance plays the note still held");
+}
+
 #[test]
 fn notes_held_across_a_seek_are_struck_again() {
     let mut s = Session::default();
@@ -918,6 +947,58 @@ fn a_new_instance_replaces_a_matching_one_in_its_slot() {
     let mut retired = eng.take_retired();
     assert_eq!(retired.len(), 1, "the old instance is retired");
     assert_eq!(retired[0].save_state(), Some(b"old".to_vec()), "the new instance stays");
+}
+
+/// The host was to give a slot a new instance of the plugin it runs (a state given on purpose)
+/// and could not make one: the slot must not go on playing the old instance's settings.
+#[test]
+fn a_slot_whose_new_instance_could_not_be_made_stops_playing_the_old_one() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut gain = soundcraft_dsp::create("gain").unwrap();
+    gain.prepare(48_000.0, 512, 1);
+    let old = Box::new(Stateful { inner: gain, blob: b"old".to_vec(), sets });
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.fake".into(), ch: 1, plugin: old }]);
+    render_block(&mut eng, &s, 0);
+    assert!(eng.take_retired().is_empty());
+    eng.unload(vec![(t, 0)]);
+    render_block(&mut eng, &s, 512);
+    let retired = eng.take_retired();
+    assert_eq!(retired.len(), 1, "the old instance is taken out of service");
+    render_block(&mut eng, &s, 1024);
+    assert!(eng.take_retired().is_empty(), "and nothing else after it");
+}
+
+/// A replacement queued before a later one failed doesn't take the slot: the failure unloads it too.
+#[test]
+fn a_failed_replacement_also_drops_an_earlier_one_still_waiting() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.fake"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    let instance = |blob: &[u8]| {
+        let mut gain = soundcraft_dsp::create("gain").unwrap();
+        gain.prepare(48_000.0, 512, 1);
+        let sets = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        PreparedInstance {
+            track: t,
+            slot: 0,
+            id: "clap:test.fake".into(),
+            ch: 1,
+            plugin: Box::new(Stateful { inner: gain, blob: blob.to_vec(), sets }),
+        }
+    };
+    eng.adopt(vec![instance(b"live")]);
+    render_block(&mut eng, &s, 0);
+    eng.adopt(vec![instance(b"queued")]);
+    eng.unload(vec![(t, 0)]);
+    render_block(&mut eng, &s, 512);
+    assert_eq!(eng.take_retired().len(), 2, "neither the live instance nor the queued one plays on");
+    render_block(&mut eng, &s, 1024);
+    assert!(eng.take_retired().is_empty());
 }
 
 #[test]

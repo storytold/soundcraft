@@ -1815,6 +1815,55 @@ fn assert_history_unchanged(
     assert_eq!(&app.engine.journal, journal);
 }
 
+/// A setting changed in a plugin's own editor, not yet taken by the session's (throttled) poll,
+/// goes with the plugin when a command moves it, however the command came.
+#[test]
+fn a_moved_plugin_takes_the_edit_its_editor_had_not_yet_handed_over() {
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+    let mut e = soundcraft_engine::Engine::default();
+    for name in ["Vox", "Gtr"] {
+        e.execute("track.new", &json!({"count": 1, "name": name})).unwrap();
+    }
+    e.execute("mix.insert", &json!({"track": "Vox", "slot": "a", "plugin": "compressor", "params": {"threshold": -30.0}})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let reports = Rc::new(RefCell::new(vec![(vox, 0, "threshold".to_string(), -12.0)]));
+    let (latest, polls, captures) = (Rc::new(Cell::new(1u8)), Rc::new(Cell::new(0)), Rc::new(RefCell::new(Vec::new())));
+    app.editor_poll_fixture = Some(poll_fixture(&reports, &latest, &polls, &captures));
+    app.editor_poll_due = false;
+    app.run("mix.insert_transfer", json!({"track": "Vox", "slot": "a", "to_track": "Gtr", "to_slot": "b"})).unwrap();
+    let gtr = app.engine.session().track_by_name("Gtr").unwrap();
+    let threshold = gtr.mixer.inserts[1].as_ref().and_then(|i| i.params.get("threshold").copied());
+    assert_eq!(threshold, Some(-12.0));
+}
+
+/// A window queued to open on a slot once the player has its new plugin opens only for that
+/// plugin: an Undo, or another plugin given the slot, before it opens drops it.
+#[test]
+fn a_deferred_window_opens_only_for_the_plugin_it_was_queued_for() {
+    let mut e = soundcraft_engine::Engine::default();
+    e.execute("track.new", &json!({"count": 1, "name": "Vox"})).unwrap();
+    let mut app = SoundApp::new(e, None, Services::default());
+    let vox = app.engine.session().track_by_name("Vox").unwrap().id;
+    let pick = |app: &mut SoundApp, plugin: &str| {
+        app.run("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": plugin})).unwrap();
+        app.defer_open((vox, 0), true, false);
+    };
+    pick(&mut app, "compressor");
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_some(), "unchanged, it opens");
+    app.close_plugin_window((vox, 0));
+    pick(&mut app, "chorus");
+    app.run("edit.undo", json!({})).unwrap();
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_none(), "not after an Undo");
+    pick(&mut app, "chorus");
+    app.run("mix.insert", json!({"track": "Vox", "slot": "a", "plugin": "compressor"})).unwrap();
+    app.open_inserted();
+    assert!(app.plugin_window_role((vox, 0)).is_none(), "not for a plugin given the slot since");
+}
+
 #[test]
 fn an_idle_main_window_keeps_a_bypass_gesture_one_undo_step() {
     // A drag in the separate Mix window: the main window's pointer is up all along.

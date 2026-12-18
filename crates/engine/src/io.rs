@@ -26,8 +26,10 @@ use bundle::BundleLimits;
 pub use bundle::{BUNDLE_EXTENSION, open_session_bytes, session_bundle};
 #[cfg(any(unix, windows))]
 pub use import::decode_link;
-pub use import::{DecodedImport, add_source, decode_import, import_audio_bytes, load_sampler_bytes, relink_videos};
-pub(crate) use import::{MAX_IMPORT_SAMPLES, at_rate, place_decoded};
+pub use import::{DecodedImport, LargeImport, add_source, decode_import, decode_import_into, import_audio_bytes, load_sampler_bytes, relink_videos};
+#[cfg(test)]
+pub(crate) use import::{ImportLimit, WHOLE_READS};
+pub(crate) use import::{MAX_IMPORT_SAMPLES, Placed, at_rate, place_decoded};
 pub use midi::{export_midi, import_midi_bytes};
 pub use midi_take::{
     MAX_MIDI_TAKE_EVENTS, MidiPass, MidiTake, MidiTakeEvent, add_midi_recording, add_midi_recording_from, midi_record_inputs, records_midi,
@@ -35,6 +37,8 @@ pub use midi_take::{
 pub use record::{Recording, Take, add_recording, finish_recording, live_span, place_recording, take_file_samples, take_part};
 pub(crate) use render::render_track_checked;
 pub use render::{commit_track, consolidate, refuse_longer, render_clip_gain, render_limit, sanitize_name};
+#[cfg(test)]
+pub(crate) use session::StreamThreshold;
 pub(crate) use session::{SourceReader, linked, open_session_linked};
 pub use session::{open_session, save_copy, save_session, save_session_copy};
 pub use strip::{StripMode, StripNames, StripScan, bounded_to_track, name_stripped_clips, strip_silence, strip_silence_ranges, transients_in};
@@ -288,6 +292,59 @@ pub(crate) fn make_dir(dir: impl AsRef<Path>) -> Result<()> {
     std::fs::create_dir_all(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
 }
 
+#[cfg(not(target_arch = "wasm32"))]
+/// A file [`open_read`] or [`create_new_file`] opened.
+pub(crate) type OpenFile = std::fs::File;
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Opens the file at `path` for reading, once the read roots allow it: for reading it a block at a
+/// time. Only a regular file qualifies, as for [`read_file`]: the type is checked before the open
+/// and again on the opened handle, which never waits for a pipe's writer.
+pub(crate) fn open_read(path: &Path) -> Result<std::fs::File> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", path.display()));
+    let not_regular = || EngineError::Io(format!("{}: not a regular file", path.display()));
+    if !std::fs::metadata(path).map_err(err)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::custom_flags(&mut options, O_NONBLOCK);
+    let file = options.open(path).map_err(err)?;
+    if !file.metadata().map_err(err)?.is_file() {
+        return Err(not_regular());
+    }
+    Ok(file)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// [`make_dir`] for a folder of unsaved work: owner-only on Unix, as the autosaves are.
+pub(crate) fn make_private_dir(dir: &Path) -> Result<()> {
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    crate::autosave::create_folder(dir).map_err(|err| EngineError::Io(format!("{}: {err}", dir.display())))
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+/// Creates `path` as a new file to write, once the write roots allow it; `None` when something
+/// of that name exists already, which is never opened.
+pub(crate) fn create_new_file(path: &Path) -> Result<Option<std::fs::File>> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::OpenOptions::new().write(true).create_new(true).open(path) {
+        Ok(f) => Ok(Some(f)),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(None),
+        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
+/// Removes a file this engine wrote and no longer wants (a conversion that failed), if the write
+/// roots allow it.
+pub(crate) fn remove_written(path: &Path) {
+    if crate::file_access::check_write(path).is_ok() {
+        let _ = std::fs::remove_file(path);
+    }
+}
+
 /// `path` with its links followed, inside the automation read root when there is one. The root is
 /// checked on the path as named (links followed, a missing tail resolved by its nearest folder)
 /// before anything is resolved, so a name that leads out of the root is refused the same way
@@ -307,7 +364,8 @@ pub(crate) fn file_stamp(path: impl AsRef<Path>) -> Result<Option<(u64, std::tim
     match std::fs::metadata(path) {
         Ok(m) if m.is_file() => Ok(Some((m.len(), m.modified().unwrap_or(std::time::UNIX_EPOCH)))),
         Ok(_) => Err(EngineError::Io(format!("{}: not a file", path.display()))),
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        // A path that runs through a file names no file either (Windows says not found; Unix, not a directory).
+        Err(err) if matches!(err.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory) => Ok(None),
         Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
     }
 }
@@ -335,8 +393,9 @@ pub(crate) struct FileLock {
 
 /// Reads the file at `path`, inside the automation read root when there is one, but never more
 /// than `limit` + 1 bytes: a result longer than `limit` means the file is larger, however it grew.
-/// Only a regular file is read: the open doesn't wait for a FIFO's writer, and the type is checked
-/// on the opened handle, so nothing swapped in after a check by name can make the read hang.
+/// Only a regular file is read: the type is checked on the opened handle, so nothing swapped in after a check by name
+/// is read. On the unix targets whose `O_NONBLOCK` this file knows, the open doesn't wait for a FIFO's writer either;
+/// on other unix targets it can.
 pub(crate) fn read_file_capped(path: impl AsRef<Path>, limit: u64) -> Result<Vec<u8>> {
     use std::io::Read as _;
     let path = path.as_ref();
@@ -975,10 +1034,18 @@ fn write_session(session: &Session, path: &str, overwrite: bool) -> Result<(Sess
     let mut written = 0;
     for (stem, audio, sources) in &pending {
         make_dir(&audio_dir)?;
-        let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
-        let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
-        let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
-        let (name, new) = store_wav(&audio_dir, stem, &bytes)?;
+        let (name, new) = match soundcraft_mix::streamed(audio) {
+            // A take played from disk (a long import, a long recording) can be larger than memory:
+            // it is copied a block at a time instead of decoded whole.
+            #[cfg(not(target_arch = "wasm32"))]
+            Some(st) => store_streamed(&audio_dir, stem, &st, s.sample_rate.hz())?,
+            _ => {
+                let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32);
+                let audio = soundcraft_mix::whole(audio).map_err(EngineError::Io)?;
+                let bytes = craft_audio::encode(&audio.buffer, &opts).map_err(|err| EngineError::Io(err.to_string()))?;
+                store_wav(&audio_dir, stem, &bytes)?
+            }
+        };
         for &i in sources {
             if let Some(src) = s.sources.get_mut(i) {
                 src.path = format!("Audio Files/{name}");
@@ -1293,6 +1360,339 @@ fn store_wav(dir: &Path, stem: &str, bytes: &[u8]) -> Result<(String, bool)> {
     Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
 }
 
+/// Writes the audio of `st`, a take played from disk at `rate`, to a new 32-bit float WAV in
+/// `dir` named as [`store_wav`] names it, a block at a time: no more than a block is held, however
+/// long the take. As in [`store_wav`], a regular file of that name already there that may be read
+/// and holds exactly the bytes the take would be written as is used instead (a copy of the session
+/// saved again into the same folder), under any of the names the take may have and by the spelling
+/// it has on disk, which the name returned keeps. Every such file is
+/// checked before anything is written: the take is encoded again and compared with the file as it
+/// goes, so a match needs no room for another copy. Any other name in use, a link included, is
+/// passed over without being opened or asked about. Only then is the new file made, at the first
+/// free name, through the write roots' check and never over an existing one; a failure removes the
+/// part written. Returns the file's name and whether it is new.
+#[cfg(not(target_arch = "wasm32"))]
+fn store_streamed(dir: &Path, stem: &str, st: &soundcraft_mix::StreamedAudio, rate: u32) -> Result<(String, bool)> {
+    let name = |k: u32| if k == 0 { format!("{stem}.wav") } else { format!("{stem}_{k:02}.wav") };
+    // A copy already there is reused under the spelling it has on disk, which the session then
+    // records, so the folder still opens on a volume that tells names apart by case. The listing
+    // gives that spelling: every entry that is one of the take's names, its case ignored, is
+    // compared, in name order, and so is every other entry the system finds under one of those
+    // names (by file identity, not by spelling: a volume that ignores Unicode normalization finds
+    // a composed name under its decomposed spelling, which no string comparison here would see).
+    // On a volume that ignores case or normalization these are the very files that block the
+    // names below, so a file passed over for reuse never blocks its name unseen. Case is folded
+    // one character at a time, so a letter folds the same alone in the stem as inside the file
+    // name (a whole-string lowercase turns a capital sigma that ends the stem into a final sigma,
+    // but not one followed by ".wav").
+    let fold = |s: &str| s.chars().flat_map(char::to_lowercase).collect::<String>();
+    let lower = fold(stem);
+    match list_folder(dir) {
+        Some(entries) => {
+            let mut found: Vec<(u32, String)> = entries
+                .into_iter()
+                .filter_map(|file| {
+                    let k = take_number(&fold(&file), &lower).or_else(|| found_under(dir, &file, &fold, &name))?;
+                    Some((k, file))
+                })
+                .collect();
+            found.sort_unstable();
+            if let Some((_, file)) = found.into_iter().find(|(_, file)| holds_streamed(&dir.join(file), st, rate)) {
+                return Ok((file, false));
+            }
+        }
+        // A folder that may not be listed (a Unix folder its owner may enter but not read) has
+        // each name asked of the system, past any gap. A file found is reused only where the
+        // system confirms it is spelt exactly that way; one whose spelling cannot be confirmed is
+        // passed over and the take written again under a free name.
+        None => {
+            for k in 0..10_000u32 {
+                let path = dir.join(name(k));
+                // Only a regular file is looked at: a link is passed over, never followed.
+                if !std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_file()) {
+                    continue;
+                }
+                let spelt = std::fs::canonicalize(&path).is_ok_and(|c| c.file_name() == Some(std::ffi::OsStr::new(&name(k))));
+                if spelt && holds_streamed(&path, st, rate) {
+                    return Ok((name(k), false));
+                }
+            }
+        }
+    }
+    for k in 0..10_000u32 {
+        let path = dir.join(name(k));
+        if std::fs::symlink_metadata(&path).is_ok() {
+            continue;
+        }
+        let Some(f) = create_new_file(&path)? else { continue };
+        #[cfg(test)]
+        STREAMED_OUTPUTS.with(|n| n.set(n.get() + 1));
+        if let Err(err) = write_streamed(f, st, rate) {
+            remove_written(&path);
+            return Err(EngineError::Io(format!("{}: {err}", path.display())));
+        }
+        return Ok((name(k), true));
+    }
+    Err(EngineError::Io(format!("{}: no free file name for {stem}", dir.display())))
+}
+
+/// Which of the names [`store_streamed`] gives a take of `stem` `file` is: `k` for `{stem}.wav`
+/// (0) or `{stem}_{k:02}.wav`, below 10 000.
+#[cfg(not(target_arch = "wasm32"))]
+fn take_number(file: &str, stem: &str) -> Option<u32> {
+    let rest = file.strip_prefix(stem)?.strip_suffix(".wav")?;
+    if rest.is_empty() {
+        return Some(0);
+    }
+    let digits = rest.strip_prefix('_')?;
+    let k: u32 = digits.parse().ok()?;
+    (k > 0 && k < 10_000 && digits == format!("{k:02}")).then_some(k)
+}
+
+/// Which of a take's names `file`, a listed entry of `dir` whose spelling is none of them, is
+/// found under by the system: the number its ending gives, `k`, or 0, when `name(k)` is a regular
+/// file (not a link) and the very file `file` is. Only names that exist are opened, and a file
+/// only where it is as long as that name's.
+#[cfg(not(target_arch = "wasm32"))]
+fn found_under(dir: &Path, file: &str, fold: &dyn Fn(&str) -> String, name: &dyn Fn(u32) -> String) -> Option<u32> {
+    let lower = fold(file);
+    let base = lower.strip_suffix(".wav")?;
+    let numbered = base.rsplit_once('_').and_then(|(_, digits)| {
+        let k: u32 = digits.parse().ok()?;
+        (k > 0 && k < 10_000 && digits == format!("{k:02}")).then_some(k)
+    });
+    let path = dir.join(file);
+    let len = std::fs::symlink_metadata(&path).ok().filter(|m| m.file_type().is_file())?.len();
+    numbered.into_iter().chain([0]).find(|&k| {
+        let generated = dir.join(name(k));
+        std::fs::symlink_metadata(&generated).is_ok_and(|m| m.file_type().is_file() && m.len() == len) && one_file(&generated, &path)
+    })
+}
+
+/// Whether two paths that may be read open one file, as the system identifies it.
+#[cfg(any(unix, windows))]
+fn one_file(a: &Path, b: &Path) -> bool {
+    let handle = |p: &Path| open_read(p).ok().and_then(|f| same_file::Handle::from_file(f).ok());
+    matches!((handle(a), handle(b)), (Some(x), Some(y)) if x == y)
+}
+
+#[cfg(not(any(unix, windows, target_arch = "wasm32")))]
+fn one_file(_: &Path, _: &Path) -> bool {
+    false
+}
+
+#[cfg(test)]
+thread_local! {
+    /// New files [`store_streamed`] has made on this thread.
+    static STREAMED_OUTPUTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Whether [`store_streamed`] on this thread treats every folder as one it may not list.
+    static UNLISTED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Names [`store_streamed`] on this thread leaves out of a folder's listing.
+    static UNLISTED_NAMES: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// While held, saves on this thread list folders without `name`, as a volume that ignores Unicode
+/// normalization lists a file under its spelling on disk only, though another spelling finds it.
+#[cfg(test)]
+pub(crate) struct ListedWithout;
+
+#[cfg(test)]
+impl ListedWithout {
+    pub(crate) fn set(name: &str) -> ListedWithout {
+        UNLISTED_NAMES.with(|n| n.borrow_mut().push(name.to_string()));
+        ListedWithout
+    }
+}
+
+#[cfg(test)]
+impl Drop for ListedWithout {
+    fn drop(&mut self) {
+        UNLISTED_NAMES.with(|n| n.borrow_mut().clear());
+    }
+}
+
+/// While held, saves on this thread look for a take's files as in a folder that may not be listed,
+/// whatever the process may do.
+#[cfg(test)]
+pub(crate) struct Unlisted;
+
+#[cfg(test)]
+impl Unlisted {
+    pub(crate) fn set() -> Unlisted {
+        UNLISTED.with(|u| u.set(true));
+        Unlisted
+    }
+}
+
+#[cfg(test)]
+impl Drop for Unlisted {
+    fn drop(&mut self) {
+        UNLISTED.with(|u| u.set(false));
+    }
+}
+
+/// The names of the entries of `dir` (those spelt in Unicode), where the read roots and the system allow it to be listed.
+#[cfg(not(target_arch = "wasm32"))]
+fn list_folder(dir: &Path) -> Option<Vec<String>> {
+    #[cfg(test)]
+    if UNLISTED.with(std::cell::Cell::get) {
+        return None;
+    }
+    crate::file_access::check_read(dir).ok()?;
+    let names = std::fs::read_dir(dir).ok()?.filter_map(|entry| entry.ok()?.file_name().into_string().ok());
+    #[cfg(test)]
+    let names = names.filter(|n| !UNLISTED_NAMES.with(|u| u.borrow().contains(n)));
+    Some(names.collect())
+}
+
+/// New files the saves on this thread have made for takes played from disk.
+#[cfg(test)]
+pub(crate) fn streamed_outputs() -> usize {
+    STREAMED_OUTPUTS.with(std::cell::Cell::get)
+}
+
+/// Whether the file at `path` is a regular file (not a link) that may be read and holds exactly
+/// the bytes [`write_streamed`] would write for `st`. The comparison stops at the first difference.
+#[cfg(not(target_arch = "wasm32"))]
+fn holds_streamed(path: &Path, st: &soundcraft_mix::StreamedAudio, rate: u32) -> bool {
+    if !std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file()) {
+        return false;
+    }
+    let Ok(file) = open_read(path) else { return false };
+    let Ok(meta) = file.metadata() else { return false };
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    let mut same = SameBytes { file, len, modified, head: Vec::new(), pos: 0, end: 0, next: SAME_HEAD, chunk: Vec::new(), differs: false };
+    encode_streamed(&mut same, st, rate).is_ok() && same.matches()
+}
+
+/// How much of the start of a file [`SameBytes`] holds back: the encoder writes its header there
+/// first with a placeholder length and writes it again at the end.
+#[cfg(not(target_arch = "wasm32"))]
+const SAME_HEAD: u64 = 1 << 16;
+
+/// Where an encoder writes when its output is only compared with `file`, a block at a time.
+/// Bytes past [`SAME_HEAD`] must come in order and are compared as they come; the bytes before it
+/// are kept (at most [`SAME_HEAD`] of them) and compared at the end. A write that differs fails,
+/// which stops the encoder.
+#[cfg(not(target_arch = "wasm32"))]
+struct SameBytes {
+    file: OpenFile,
+    len: u64,
+    /// When the file was last changed, as it was opened.
+    modified: Option<std::time::SystemTime>,
+    head: Vec<u8>,
+    pos: u64,
+    end: u64,
+    /// The next byte past the head to be compared.
+    next: u64,
+    chunk: Vec<u8>,
+    differs: bool,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl SameBytes {
+    fn compare_tail(&mut self, bytes: &[u8]) -> bool {
+        use std::io::{Read, Seek};
+        let n = bytes.len() as u64;
+        if self.pos != self.next || self.pos.saturating_add(n) > self.len {
+            return false;
+        }
+        if self.next == SAME_HEAD && self.file.seek(std::io::SeekFrom::Start(SAME_HEAD)).is_err() {
+            return false;
+        }
+        self.chunk.resize(bytes.len(), 0);
+        if self.file.read_exact(&mut self.chunk).is_err() || self.chunk != bytes {
+            return false;
+        }
+        self.next += n;
+        true
+    }
+
+    /// Whether everything written matches the whole file.
+    fn matches(mut self) -> bool {
+        use std::io::{Read, Seek};
+        let head = self.end.min(SAME_HEAD) as usize;
+        if self.differs || self.end != self.len || self.head.len() != head || (self.end > SAME_HEAD && self.next != self.end) {
+            return false;
+        }
+        let mut start = vec![0u8; head];
+        self.file.seek(std::io::SeekFrom::Start(0)).is_ok()
+            && self.file.read_exact(&mut start).is_ok()
+            && start == self.head
+            // Still that long and unchanged now it has all been read: a file another program grew
+            // or wrote to meanwhile (as far as the system marks the change) is not it.
+            && self.file.metadata().is_ok_and(|m| m.len() == self.end && m.modified().ok() == self.modified)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Write for SameBytes {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.differs {
+            return Err(std::io::Error::other("differs"));
+        }
+        let split = usize::try_from(SAME_HEAD.saturating_sub(self.pos)).unwrap_or(usize::MAX).min(buf.len());
+        let (head, tail) = buf.split_at(split);
+        if !head.is_empty() {
+            let at = self.pos as usize;
+            if self.head.len() < at {
+                self.head.resize(at, 0);
+            }
+            let keep = (self.head.len() - at).min(head.len());
+            self.head[at..at + keep].copy_from_slice(&head[..keep]);
+            self.head.extend_from_slice(&head[keep..]);
+            self.pos += head.len() as u64;
+        }
+        if !tail.is_empty() {
+            if !self.compare_tail(tail) {
+                self.differs = true;
+                return Err(std::io::Error::other("differs"));
+            }
+            self.pos += tail.len() as u64;
+        }
+        self.end = self.end.max(self.pos);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl std::io::Seek for SameBytes {
+    fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+        let pos = match to {
+            std::io::SeekFrom::Start(p) => Some(p),
+            std::io::SeekFrom::End(d) => self.end.checked_add_signed(d),
+            std::io::SeekFrom::Current(d) => self.pos.checked_add_signed(d),
+        };
+        self.pos = pos.ok_or_else(|| std::io::Error::other("seek out of range"))?;
+        Ok(self.pos)
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn write_streamed(f: OpenFile, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<(), String> {
+    let w = encode_streamed(std::io::BufWriter::new(f), st, rate)?;
+    w.get_ref().sync_all().map_err(|e| e.to_string())
+}
+
+/// Encodes `st` at `rate` into `out` as a 32-bit float WAV, a block at a time.
+#[cfg(not(target_arch = "wasm32"))]
+fn encode_streamed<W: std::io::Write + std::io::Seek>(out: W, st: &soundcraft_mix::StreamedAudio, rate: u32) -> std::result::Result<W, String> {
+    let opts = EncodeOptions::new(craft_audio::EncodeFormat::Wav).with_bit_depth(craft_audio::BitDepth::Float32).with_dither(false);
+    let width = u16::try_from(st.channels()).map_err(|_| "too many channels".to_string())?;
+    let mut enc = craft_audio::FileEncoder::new(out, &opts, rate, width).map_err(|e| e.to_string())?;
+    st.for_each_block(&mut |block| match block.first().map_or(0, Vec::len) {
+        0 => Ok(()),
+        n => enc.write(block, n).map_err(|e| e.to_string()),
+    })?;
+    let mut w = enc.finish().map_err(|e| e.to_string())?;
+    w.flush().map_err(|e| e.to_string())?;
+    Ok(w)
+}
+
 /// Audio files decoded so far, by path: a session may name one file thousands of times.
 /// The one name of the file at `p` (links followed), so the same file named two ways is read once.
 pub(crate) fn file_key(p: &Path) -> PathBuf {
@@ -1315,6 +1715,17 @@ pub fn set_deliver(h: DeliverHook) {
 pub(crate) fn remove_file(path: &Path) -> Result<()> {
     crate::file_access::check_write(path).map_err(EngineError::Io)?;
     std::fs::remove_file(path).map_err(|err| EngineError::Io(format!("{}: {err}", path.display())))
+}
+
+/// Removes the regular files in `dir` (not below it) whose names `is_named` accepts, each as [`remove_file`] does (inside
+/// the automation write root when there is one). What can't be listed or removed is left where it is.
+pub(crate) fn remove_files_named(dir: &Path, is_named: impl Fn(&str) -> bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if entry.file_name().to_str().is_some_and(&is_named) && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = remove_file(&entry.path());
+        }
+    }
 }
 
 /// `path` resolved (`..`, links and, where the file system ignores case, its spelling on disk), or
