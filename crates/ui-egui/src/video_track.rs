@@ -460,8 +460,17 @@ impl VideoPool {
         self.frames_shown += 1;
 
         match &mut self.current {
-            Some(current) if current.movie == movie && std::ptr::eq(current.frame.as_ptr(), Arc::as_ptr(&frame)) => {
+            Some(current) if current.scope == *scope && current.movie == movie && std::ptr::eq(current.frame.as_ptr(), Arc::as_ptr(&frame)) => {
                 current.scope = scope.clone();
+            }
+            Some(current) if current.scope != *scope => {
+                // UI paint commands can already reference the old ID when a later poll
+                // completes under another authority. Keep the old pixels attached to
+                // that recorded ID and present the newly authorized frame under a new one.
+                current.texture = ctx.load_texture("video-frame", color_image(&frame), egui::TextureOptions::LINEAR);
+                current.movie = movie;
+                current.scope = scope.clone();
+                current.frame = Arc::downgrade(&frame);
             }
             Some(current) => {
                 current.texture.set(color_image(&frame), egui::TextureOptions::LINEAR);
@@ -1114,6 +1123,31 @@ mod tests {
             assert!(video.current_error(key).is_none());
         });
         soundcraft_engine::file_access::unconfined(|| assert!(video.current(key).is_none()));
+    }
+
+    #[test]
+    fn playhead_texture_id_changes_only_when_read_scope_changes() {
+        let key = MovieKey::new(SourceId(2), "synthetic-movie.mp4");
+        let person_scope = ReadScope(None);
+        let agent_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let frame = picture(0, Color32::WHITE);
+        let ctx = egui::Context::default();
+        let mut video = VideoPool::default();
+
+        video.complete_frame(&ctx, key, &person_scope, Ok(frame.clone()));
+        let person_texture = video.current.as_ref().map(|current| current.texture.id());
+        assert!(person_texture.is_some());
+
+        // Re-presenting the same frame in the same authority keeps its texture ID.
+        video.complete_frame(&ctx, key, &person_scope, Ok(frame.clone()));
+        assert_eq!(video.current.as_ref().map(|current| current.texture.id()), person_texture);
+
+        // Even an identical decoded frame must get a separate ID for another authority.
+        // Shapes already recorded with the previous ID therefore retain its pixels.
+        video.complete_frame(&ctx, key, &agent_scope, Ok(frame));
+        let agent_texture = video.current.as_ref().map(|current| current.texture.id());
+        assert!(agent_texture.is_some());
+        assert_ne!(agent_texture, person_texture);
     }
 
     #[test]
