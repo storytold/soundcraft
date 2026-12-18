@@ -132,8 +132,11 @@ pub(super) fn selection_markers(x0: f32, x1: f32, row: Rect, fill: Color32, outl
     }
 }
 
+/// The flag colour of a memory location without its own, as the palette reads it.
+pub(crate) const DEFAULT_MARKER_COLOR: [u8; 3] = [232, 200, 64];
+
 /// The colour a marker draws in when none was chosen for it.
-pub(super) const DEFAULT_MARKER_COLOUR: Color32 = Color32::from_rgb(232, 200, 64);
+pub(super) const DEFAULT_MARKER_COLOUR: Color32 = Color32::from_rgb(DEFAULT_MARKER_COLOR[0], DEFAULT_MARKER_COLOR[1], DEFAULT_MARKER_COLOR[2]);
 
 /// A marker's own colour, or the default.
 pub(super) fn marker_colour(m: &MemoryLocation) -> Color32 {
@@ -628,8 +631,13 @@ fn marker_ruler(app: &mut SoundApp, ui: &mut Ui, painter: &egui::Painter, s: &Se
         } else if resp.clicked()
             && let Some(m) = hit
         {
-            let command = if ui.input(|i| i.modifiers.alt) { "markers.delete" } else { "markers.recall" };
-            let _ = app.run(command, json!({"number": m.number}));
+            if ui.input(|i| i.modifiers.alt) {
+                let _ = app.run("markers.delete", json!({"number": m.number}));
+            } else {
+                // Only a recall picks the marker for the palette; a deleted one is nothing to colour.
+                let _ = app.run("markers.recall", json!({"number": m.number}));
+                crate::panels::palette_retarget(app, crate::panels::PaletteTarget::Markers, m.id.0);
+            }
         }
     }
 }

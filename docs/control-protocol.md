@@ -222,3 +222,11 @@ The built-in DSP stem separator runs without a worker.
 Queued waveform commands expire if the document revision changes. Once a waveform
 command starts, the server waits for its real outcome. If your client loses its
 connection, inspect the current project and any output before retrying.
+
+## Waveform commands in an agent session
+
+Read the numeric `waveform_revision` from `session.inspect` and include it in
+the command's inner `params` for `clip.wave*` and `file.wave*`. Inspect again
+after a change. Use the local editor for the sample clipboard and editor
+gestures. Personal control binds queued commands automatically. Scripted
+processor launches require the same opt-in as direct requests.
