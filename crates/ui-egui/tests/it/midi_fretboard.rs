@@ -230,6 +230,21 @@ fn redo_brings_back_a_fret_note_on_its_string() {
 }
 
 #[test]
+fn a_fret_note_keeps_its_string_when_its_velocity_or_length_is_edited() {
+    let (mut h, clip) = harness();
+    fret_button(&h, 2, 5).click();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5));
+    h.state_mut().run("midi.note_edit", json!({"clip": clip, "index": 0, "velocity": 40})).unwrap();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5), "a softer note is still on its string");
+    h.state_mut().run("midi.note_edit", json!({"clip": clip, "index": 0, "length_ticks": 1920})).unwrap();
+    h.run_steps(3);
+    assert!(written(&h, 2, 5), "and a longer one");
+    assert!(!written(&h, 1, 0));
+}
+
+#[test]
 fn two_equal_fret_notes_keep_their_own_strings_when_one_is_undone() {
     let (mut h, _) = harness();
     let at_start = |h: &mut Harness<'_, SoundApp>| {
