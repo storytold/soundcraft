@@ -348,7 +348,11 @@ fn scan_into_with(
     let todo: Vec<PathBuf> = plan.todo.iter().map(|(p, _)| p.clone()).collect();
     let (mut r, results, loaded) = read_files(r, &todo, cache_use, force);
     // The files the scan took in, read now or answered by the helpers' cache: not those kept as they were.
-    let read = crate::ScanRead { files: todo.len(), plugins: results.iter().filter_map(|r| r.as_ref().ok()).map(Vec::len).sum() };
+    let read = crate::ScanRead {
+        files: todo.len(),
+        plugins: results.iter().filter_map(|r| r.as_ref().ok()).map(Vec::len).sum(),
+        failures: results.iter().filter(|r| r.is_err()).count(),
+    };
     apply_scan(&mut r, plan, results, !crate::isolated::enabled(), |p| loaded.contains(p));
     (r, read)
 }
@@ -706,6 +710,11 @@ pub fn scan() -> Vec<Vst3Descriptor> {
 
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     lock().scanned.clone()
+}
+
+pub fn published_size() -> (Option<usize>, usize) {
+    let r = lock();
+    (r.scanned.as_ref().map(Vec::len), r.failures.len())
 }
 
 pub fn rescan() -> Vec<Vst3Descriptor> {
@@ -1146,6 +1155,7 @@ mod tests {
         drop(r);
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(read.files, 1, "a file not known before is taken in");
+        assert_eq!(read.failures, 1, "and counts as failed when it can't be loaded");
     }
 
     /// A folder no longer searched loses its plugins and failures with nothing read; the searched folders keep theirs.

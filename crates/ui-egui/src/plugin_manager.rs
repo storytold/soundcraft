@@ -156,6 +156,13 @@ struct FormatSettings {
     folders: Vec<String>,
 }
 
+/// How much each host's last scan holds: plugins (`None` before any scan) and files it couldn't load.
+type HostsPublished = ((Option<usize>, usize), (Option<usize>, usize));
+
+fn hosts_published() -> HostsPublished {
+    (soundcraft_clap_host::published_size(), soundcraft_vst3_host::published_size())
+}
+
 /// The window's state. Not saved.
 #[derive(Debug, Clone, Default)]
 pub struct PluginManager {
@@ -186,6 +193,10 @@ pub struct PluginManager {
     /// The engine's count of catalog changes when the list was last read: when it moves, a command from elsewhere
     /// (an agent, a script) changed something, and the list is read again.
     changes_read: u64,
+    /// What the CLAP and VST3 hosts had published ([`soundcraft_clap_host::published_size`]) when the list was last
+    /// read: when it moves, a scan run elsewhere (the insert menus' background scan) filled in a list, and the list is
+    /// read again, though no `plugins.*` command was involved.
+    hosts_read: HostsPublished,
     /// The last read was started by a change from elsewhere, or by this window's own action: the live region says how
     /// many rows match now.
     recount: bool,
@@ -333,7 +344,8 @@ pub(crate) fn match_count(n: usize) -> String {
 
 /// Read the list and the settings when something changed.
 fn refresh(app: &mut SoundApp) {
-    if app.engine.plugin_changes() != app.plugin_manager.changes_read {
+    let hosts = hosts_published();
+    if app.engine.plugin_changes() != app.plugin_manager.changes_read || (app.plugin_manager.reads > 0 && hosts != app.plugin_manager.hosts_read) {
         app.plugin_manager.recount |= !app.plugin_manager.stale;
         app.plugin_manager.stale = true;
     }
@@ -354,6 +366,8 @@ fn refresh(app: &mut SoundApp) {
         return;
     }
     app.plugin_manager.stale = false;
+    // Taken before the read, so a scan that publishes meanwhile is read again next frame.
+    app.plugin_manager.hosts_read = hosts;
     app.plugin_manager.read_roots = roots.map(|r| r.read_folders().map(std::path::Path::to_path_buf).collect());
     app.plugin_manager.reads += 1;
     let messages_before = app.engine.messages_total();

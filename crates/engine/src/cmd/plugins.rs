@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan Plugins",
             [],
             None,
-            "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: plugins in the files scanned, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: files the scans couldn't load, reason?: why the one file named couldn't be}",
+            "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: plugins in the files scanned, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
             always,
             |e, p| warned(e, p, scan)
         ),
@@ -365,17 +365,18 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     e.plugin_marks.touch();
     // What this scan took in, not the whole catalog: a scan for new plugins that finds nothing new takes in nothing.
-    let (mut files, mut scanned) = (0, 0);
+    let (mut files, mut scanned, mut failed) = (0, 0, 0);
     if clap_on {
         let read = soundcraft_clap_host::scan_reporting(all);
-        (files, scanned) = (files + read.files, scanned + read.plugins);
+        (files, scanned, failed) = (files + read.files, scanned + read.plugins, failed + read.failures);
     }
     if vst3_on {
         let read = soundcraft_vst3_host::scan_reporting(all);
-        (files, scanned) = (files + read.files, scanned + read.plugins);
+        (files, scanned, failed) = (files + read.files, scanned + read.plugins, failed + read.failures);
     }
-    let failures = failures(&marks).len();
-    Ok(json!({"scanned": scanned, "files": files, "failures": failures}))
+    // Of this scan's files, not every failure on record (plugins.list failures): the ones an earlier scan found and
+    // this one kept as they were weren't tried.
+    Ok(json!({"scanned": scanned, "files": files, "failures": failed}))
 }
 
 fn mark_seen(e: &mut Engine, p: &Value) -> Result<Value> {

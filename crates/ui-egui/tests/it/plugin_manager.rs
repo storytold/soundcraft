@@ -113,6 +113,24 @@ fn a_plugin_command_from_elsewhere_shows_without_reopening() {
 }
 
 #[test]
+fn a_scan_run_elsewhere_shows_in_the_open_window() {
+    let mut h = opened(soundcraft_engine::Engine::default());
+    h.run_steps(10);
+    let before = h.state().plugin_manager.lists_read();
+    // As the insert menu's background scan does: the host's list changes, and no `plugins.*` command runs.
+    let dir = std::env::temp_dir().join(format!("sc-manager-host-scan-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("Broken.clap"), b"not a plugin").unwrap();
+    soundcraft_clap_host::add_search_dir(&dir);
+    h.run_steps(3);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(h.state().plugin_manager.lists_read() > before, "the window read the list again");
+    let again = h.state().plugin_manager.lists_read();
+    h.run_steps(10);
+    assert_eq!(h.state().plugin_manager.lists_read(), again, "and then stays idle");
+}
+
+#[test]
 fn switching_the_filter_announces_the_new_count() {
     let mut h = opened(soundcraft_engine::Engine::default());
     let name = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().name;

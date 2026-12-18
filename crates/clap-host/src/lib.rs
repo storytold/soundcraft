@@ -97,6 +97,9 @@ mod api {
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         registry::cached()
     }
+    pub fn published_size() -> (Option<usize>, usize) {
+        registry::published_size()
+    }
     pub fn scan() -> Vec<ClapDescriptor> {
         registry::scan()
     }
@@ -153,6 +156,9 @@ mod api {
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
+    }
+    pub fn published_size() -> (Option<usize>, usize) {
+        (Some(0), 0)
     }
     pub fn scan() -> Vec<ClapDescriptor> {
         Vec::new()
@@ -222,12 +228,15 @@ pub fn scan_reporting(all: bool) -> ScanRead {
     api::scan_reporting(all)
 }
 
-/// What a scan took in: the plugin files it read or the helpers' cache answered for, and how many plugins they hold. A
-/// file kept from an earlier scan, unchanged, isn't counted.
+/// What a scan took in: the plugin files it read or the helpers' cache answered for, how many plugins they hold and
+/// how many of them couldn't be loaded. A file kept from an earlier scan, unchanged, isn't counted (nor is a failure
+/// kept with it).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanRead {
     pub files: usize,
     pub plugins: usize,
+    /// How many of those files couldn't be loaded.
+    pub failures: usize,
 }
 
 /// Reads one plugin file again, whatever its modified time, unless it changed while its code is loaded (then it isn't
@@ -296,6 +305,13 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<ClapDescriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<ClapDescriptor>> {
     api::cached()
+}
+
+/// How many plugins the last scan listed (`None` until something has scanned) and how many files it couldn't load,
+/// without copying the list: a window that shows the catalog compares two of these to see that a scan, run from
+/// anywhere (a menu's background scan, say), published something new.
+pub fn published_size() -> (Option<usize>, usize) {
+    api::published_size()
 }
 
 /// The plugins in one `.clap` file or bundle.
