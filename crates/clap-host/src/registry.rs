@@ -21,6 +21,8 @@ pub(crate) const SLOW_LOAD: Duration = Duration::from_secs(5);
 #[derive(Default)]
 struct Registry {
     scanned: Option<Vec<ClapDescriptor>>,
+    /// Counts the times the published list was replaced, so a window can tell a scan ran, whatever it found.
+    published: u64,
     /// Folders added with `add_search_dir`.
     extra_dirs: Vec<PathBuf>,
     /// The folders the user added (`set_search_dirs`), kept apart so setting them never drops the others.
@@ -45,6 +47,20 @@ struct Registry {
     background: bool,
     /// The next scan ignores the helper processes' cache (a rescan).
     force_next: bool,
+}
+
+impl Registry {
+    /// Replaces the published list (`None`: a scan that will publish a new one is about to read).
+    fn publish(&mut self, list: Option<Vec<ClapDescriptor>>) {
+        self.scanned = list;
+        self.published = self.published.wrapping_add(1);
+    }
+
+    /// Publishes the list the files' plugins make.
+    fn publish_merged(&mut self) {
+        let list = merged(&self.files);
+        self.publish(Some(list));
+    }
 }
 
 /// What tells a file changed: its own modified time and, for a bundle folder, the binary inside it and that binary's
@@ -526,7 +542,7 @@ fn adopt(
             r.failed.remove(&d.id);
         }
     }
-    r.scanned = Some(list);
+    r.publish(Some(list));
 }
 
 /// One list from the files' plugins: the first file (by path) with a given id wins, sorted by name.
@@ -555,7 +571,7 @@ pub fn scan_new() -> Vec<ClapDescriptor> {
 pub fn scan_reporting(all: bool) -> crate::ScanRead {
     let mut r = wait_idle(lock());
     if all {
-        r.scanned = None;
+        r.publish(None);
         r.failed.clear();
         r.force_next = true;
     }
@@ -576,14 +592,14 @@ pub fn rescan_file(path: &Path) -> Result<usize, ClapError> {
     // start-up code.
     let (mut r, (stamp, loaded)) = unlocked(r, false, || (stamp(path), Bundle::is_loaded(path)));
     if let Some(e) = held_for_restart(&mut r, path, &stamp, loaded) {
-        r.scanned = Some(merged(&r.files));
+        r.publish_merged();
         return Err(e);
     }
     let (mut r, results, loaded) = read_files(r, &[path.to_path_buf()], crate::isolated::CacheUse::Refresh, false);
     let result = results.into_iter().next().unwrap_or_else(|| Err(ClapError::Load(path.display().to_string(), "it was not read".into())));
     let in_process = !crate::isolated::enabled() || loaded.contains(path);
     record_rescan(&mut r, path, stamp, &result, in_process);
-    r.scanned = Some(merged(&r.files));
+    r.publish_merged();
     result.map(|ds| ds.len())
 }
 
@@ -624,7 +640,7 @@ fn read_one(
             result
         }
     };
-    r.scanned = Some(merged(&r.files));
+    r.publish_merged();
     result
 }
 
@@ -671,7 +687,7 @@ fn forget_outside(r: &mut Registry, searched: &[PathBuf]) {
     r.files.retain(|p, _| kept(p));
     r.failures.retain(|p, _| kept(p));
     if r.scanned.is_some() && (r.files.len(), r.failures.len()) != before {
-        r.scanned = Some(merged(&r.files));
+        r.publish_merged();
     }
 }
 
@@ -708,14 +724,13 @@ pub fn cached() -> Option<Vec<ClapDescriptor>> {
     lock().scanned.clone()
 }
 
-pub fn published_size() -> (Option<usize>, usize) {
-    let r = lock();
-    (r.scanned.as_ref().map(Vec::len), r.failures.len())
+pub fn published_version() -> u64 {
+    lock().published
 }
 
 pub fn rescan() -> Vec<ClapDescriptor> {
     let mut r = wait_idle(lock());
-    r.scanned = None;
+    r.publish(None);
     r.failed.clear();
     r.force_next = true;
     ensure_scanned(r).scanned.clone().unwrap_or_default()
@@ -798,7 +813,7 @@ pub fn add_search_dir(dir: &Path) -> usize {
         }
     }
     // One rebuild for the folder, not one per file.
-    r.scanned = Some(merged(&r.files));
+    r.publish_merged();
     ids.len()
 }
 

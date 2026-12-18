@@ -97,8 +97,8 @@ mod api {
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         registry::cached()
     }
-    pub fn published_size() -> (Option<usize>, usize) {
-        registry::published_size()
+    pub fn published_version() -> u64 {
+        registry::published_version()
     }
     pub fn scan() -> Vec<ClapDescriptor> {
         registry::scan()
@@ -157,8 +157,8 @@ mod api {
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
     }
-    pub fn published_size() -> (Option<usize>, usize) {
-        (Some(0), 0)
+    pub fn published_version() -> u64 {
+        0
     }
     pub fn scan() -> Vec<ClapDescriptor> {
         Vec::new()
@@ -307,11 +307,10 @@ pub fn cached() -> Option<Vec<ClapDescriptor>> {
     api::cached()
 }
 
-/// How many plugins the last scan listed (`None` until something has scanned) and how many files it couldn't load,
-/// without copying the list: a window that shows the catalog compares two of these to see that a scan, run from
-/// anywhere (a menu's background scan, say), published something new.
-pub fn published_size() -> (Option<usize>, usize) {
-    api::published_size()
+/// How many times the list of the last scan was replaced: a window that shows the catalog compares two of these to see
+/// that a scan, run from anywhere (a menu's background scan, a script's rescan), published again, whatever it found.
+pub fn published_version() -> u64 {
+    api::published_version()
 }
 
 /// The plugins in one `.clap` file or bundle.

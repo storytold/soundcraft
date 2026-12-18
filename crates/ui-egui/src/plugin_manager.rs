@@ -123,7 +123,7 @@ impl Column {
             Self::Maker => r.vendor.to_lowercase(),
             Self::Name => r.name.to_lowercase(),
             Self::Category => category_label(&r.category).to_string(),
-            Self::Version => r.version.clone(),
+            Self::Version => version_key(&r.version),
             // New first, then failed, scanned and switched off: as the status column shows them.
             Self::Status => match r.status.as_str() {
                 "failed" => "1",
@@ -134,6 +134,27 @@ impl Column {
             .to_string(),
         }
     }
+}
+
+/// A version as text that sorts in version order: each run of digits is padded to one width, so 9.1 comes before 10.2
+/// and 1.9 before 1.10.
+fn version_key(version: &str) -> String {
+    const WIDTH: usize = 20;
+    let mut key = String::with_capacity(version.len() + WIDTH);
+    let mut digits = String::new();
+    for c in version.trim().to_lowercase().chars().chain(std::iter::once(' ')) {
+        if c.is_ascii_digit() {
+            digits.push(c);
+            continue;
+        }
+        if !digits.is_empty() {
+            key.extend(std::iter::repeat_n('0', WIDTH.saturating_sub(digits.len())));
+            key.push_str(&std::mem::take(&mut digits));
+        }
+        key.push(c);
+    }
+    key.pop();
+    key
 }
 
 /// The filter chips over the table.
@@ -156,11 +177,11 @@ struct FormatSettings {
     folders: Vec<String>,
 }
 
-/// How much each host's last scan holds: plugins (`None` before any scan) and files it couldn't load.
-type HostsPublished = ((Option<usize>, usize), (Option<usize>, usize));
+/// How many times each host (CLAP, VST3) has replaced the list of its last scan.
+type HostsPublished = (u64, u64);
 
 fn hosts_published() -> HostsPublished {
-    (soundcraft_clap_host::published_size(), soundcraft_vst3_host::published_size())
+    (soundcraft_clap_host::published_version(), soundcraft_vst3_host::published_version())
 }
 
 /// The window's state. Not saved.
@@ -193,9 +214,9 @@ pub struct PluginManager {
     /// The engine's count of catalog changes when the list was last read: when it moves, a command from elsewhere
     /// (an agent, a script) changed something, and the list is read again.
     changes_read: u64,
-    /// What the CLAP and VST3 hosts had published ([`soundcraft_clap_host::published_size`]) when the list was last
-    /// read: when it moves, a scan run elsewhere (the insert menus' background scan) filled in a list, and the list is
-    /// read again, though no `plugins.*` command was involved.
+    /// What the CLAP and VST3 hosts had published ([`soundcraft_clap_host::published_version`]) when the list was last
+    /// read: when it moves, a scan run elsewhere (the insert menus' background scan, a script's rescan) published
+    /// again, and the list is read again, though no `plugins.*` command was involved.
     hosts_read: HostsPublished,
     /// The last read was started by a change from elsewhere, or by this window's own action: the live region says how
     /// many rows match now.
@@ -827,6 +848,14 @@ fn dirs_start(app: &SoundApp) -> std::path::PathBuf {
 mod tests {
     use super::{Column, Row};
     use serde_json::json;
+
+    /// Versions sort by their numbers, not letter by letter.
+    #[test]
+    fn versions_sort_in_version_order() {
+        let mut versions = ["10.2", "1.10", "9.1", "1.9", "1.9.1", "2"];
+        versions.sort_by_key(|v| super::version_key(v));
+        assert_eq!(versions, ["1.9", "1.9.1", "1.10", "2", "9.1", "10.2"]);
+    }
 
     /// What a read under an agent's roots got isn't kept: the first frame outside them reads again, then stays idle.
     #[test]
