@@ -372,7 +372,7 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
     // menu that opened this one (`ui.close` after `hosted_menus` returns). Vendor submenus
     // inherit the same close behavior.
     let stay = egui::menu::MenuConfig::new().close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
-    egui::menu::MenuButton::new(crate::localization::text("CLAP")).config(stay.clone()).ui(ui, |ui| {
+    egui::menu::SubMenuButton::new(crate::localization::text("CLAP")).config(stay.clone()).ui(ui, |ui| {
         let blocks = soundcraft_clap_host::scans_in_process() && !soundcraft_clap_host::is_scanned();
         if !scan_now(ui, blocks, "Scan CLAP") {
             return;
@@ -390,7 +390,7 @@ fn hosted_menus(ui: &mut Ui, instruments: bool) -> Option<String> {
             soundcraft_clap_host::ScanState::Scanning { done, total } => scanning_label(ui, done, total),
         }
     });
-    egui::menu::MenuButton::new(crate::localization::text("VST3")).config(stay).ui(ui, |ui| {
+    egui::menu::SubMenuButton::new(crate::localization::text("VST3")).config(stay).ui(ui, |ui| {
         let blocks = soundcraft_vst3_host::scans_in_process() && !soundcraft_vst3_host::is_scanned();
         if !scan_now(ui, blocks, "Scan VST3") {
             return;
