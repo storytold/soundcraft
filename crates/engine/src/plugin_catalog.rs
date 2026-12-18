@@ -933,7 +933,7 @@ mod retry_order_tests {
             })
             .collect();
         let temp = PluginMarks::temp_path(dir);
-        mark_store.write(dir, &temp, next, &changed).unwrap();
+        assert!(mark_store.write(dir, &temp, next, &changed).is_ok(), "fixture write should succeed");
     }
 
     fn defer_favorite(mark_store: &mut PluginMarks, dir: &Path) {
