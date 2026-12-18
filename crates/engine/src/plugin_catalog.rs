@@ -580,6 +580,7 @@ impl PluginMarks {
         let n = SAVES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let tmp = dir.join(format!("{PREFS_FILE}.{}.{n}.tmp", std::process::id()));
         crate::io::replace_file(&tmp, &path, text.as_bytes()).map_err(|e| Refusal::NotSaved(e.to_string()))?;
+        sweep_part_files(dir);
         (self.disk, self.moved_aside) = (next, false);
         self.content = Some(hash(text.as_bytes()));
         // A permitted insert now saved settles one of the same plugin that a call's roots kept out of the file.
@@ -611,6 +612,22 @@ fn too_large() -> String {
 fn read_capped(path: &Path) -> Result<Vec<u8>, String> {
     let bytes = crate::io::read_file_capped(path, MAX_PREFS_BYTES).map_err(|e| e.to_string())?;
     if bytes.len() as u64 > MAX_PREFS_BYTES { Err(too_large()) } else { Ok(bytes) }
+}
+
+/// Removes the part files (`plugins.json.<process>.<number>.tmp`) that saves left when their run stopped between writing
+/// one and moving it over the file. The caller holds the save lock and has just saved, so no save is writing one now;
+/// what can't be removed is left for the next save.
+fn sweep_part_files(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
+    let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let middle = name.to_str().and_then(|n| n.strip_prefix(PREFS_FILE)).and_then(|n| n.strip_prefix('.')).and_then(|n| n.strip_suffix(".tmp"));
+        let is_part = middle.and_then(|m| m.split_once('.')).is_some_and(|(process, number)| digits(process) && digits(number));
+        if is_part && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = crate::io::remove_file(&entry.path());
+        }
+    }
 }
 
 /// Tells one file's contents from another's within this run.

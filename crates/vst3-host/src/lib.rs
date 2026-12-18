@@ -246,13 +246,14 @@ pub fn scan_new() -> Vec<Vst3Descriptor> {
     api::scan_new()
 }
 
-/// [`scan_new`], or with `all` [`rescan`], saying what it read (how many files, and the plugins they hold) rather
+/// [`scan_new`], or with `all` [`rescan`], saying what it took in (how many files, and the plugins they hold) rather
 /// than listing the whole catalog.
 pub fn scan_reporting(all: bool) -> ScanRead {
     api::scan_reporting(all)
 }
 
-/// What a scan read: the plugin files, and how many plugins they hold. A file kept from an earlier scan isn't counted.
+/// What a scan took in: the plugin files it read or the helpers' cache answered for, and how many plugins they hold. A
+/// file kept from an earlier scan, unchanged, isn't counted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ScanRead {
     pub files: usize,

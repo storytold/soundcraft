@@ -1,6 +1,6 @@
 //! The plugin catalog (`plugins.list`), the user's marks on it (`plugins.set_favorite`, `plugins.set_hidden`,
 //! `plugins.mark_seen`), the settings that steer scans and lists (`plugins.settings`, `plugins.set_format`,
-//! `plugins.add_folder`, `plugins.remove_folder`, `plugins.set_view`) and scans (`plugins.scan`), so the Plugins window,
+//! `plugins.add_folder`, `plugins.remove_folder`, `plugins.set_view`) and scans (`plugins.scan`), so the Plugin Manager,
 //! the slot panel and an agent see and change the same list.
 //!
 //! The marks are user settings, not session edits: like `mix.insert_state`, the commands that set
@@ -91,7 +91,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Scan Plugins",
             [],
             None,
-            "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: plugins in the files read, files: files read (mode only), failures: files the scans couldn't load, reason?: why the one file named couldn't be}",
+            "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: plugins in the files scanned, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: files the scans couldn't load, reason?: why the one file named couldn't be}",
             always,
             |e, p| warned(e, p, scan)
         ),
@@ -324,11 +324,18 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
     let (clap_on, vst3_on) = (policy.format_on(Format::Clap), policy.format_on(Format::Vst3));
     if let Some(file) = file {
         // Only a file a scan already tried: the command loads what it reads, so it takes no other path.
-        let (format, path) = [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())]
-            .into_iter()
-            .filter(|(f, _)| policy.format_on(*f))
-            .find_map(|(f, list)| list.into_iter().find(|(path, _)| path.display().to_string() == file).map(|(path, _)| (f, path)))
-            .ok_or_else(|| bad(ID, format!("`{file}` isn't a file a scan couldn't load (plugins.list failures)")))?;
+        // Named as plugins.list shows it, which turns a name that isn't valid text into its lossy spelling: two files
+        // that share one spelling can't be told apart by it, so the call is refused rather than taking the first.
+        let mut named: Vec<(Format, std::path::PathBuf)> =
+            [(Format::Clap, soundcraft_clap_host::scan_failures()), (Format::Vst3, soundcraft_vst3_host::scan_failures())]
+                .into_iter()
+                .filter(|(f, _)| policy.format_on(*f))
+                .flat_map(|(f, list)| list.into_iter().filter(|(path, _)| path.display().to_string() == file).map(move |(path, _)| (f, path)))
+                .collect();
+        if named.len() > 1 {
+            return Err(bad(ID, format!("`{file}` names more than one file a scan couldn't load, as their names aren't valid text")));
+        }
+        let (format, path) = named.pop().ok_or_else(|| bad(ID, format!("`{file}` isn't a file a scan couldn't load (plugins.list failures)")))?;
         // Counted once the scan is going to run: a refused one changes nothing.
         e.plugin_marks.touch();
         return Ok(rescan_one(format, &path));
@@ -357,7 +364,7 @@ fn scan(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(rescan_one(entry.format, &path));
     }
     e.plugin_marks.touch();
-    // What this scan read, not the whole catalog: a scan for new plugins that finds nothing new reads nothing.
+    // What this scan took in, not the whole catalog: a scan for new plugins that finds nothing new takes in nothing.
     let (mut files, mut scanned) = (0, 0);
     if clap_on {
         let read = soundcraft_clap_host::scan_reporting(all);
@@ -949,6 +956,23 @@ mod tests {
         e.set_settings_dir(&dir);
         let r = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
         assert_eq!(r["saved"], true, "{r}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_save_removes_the_part_files_a_stopped_run_left() {
+        let dir = settings_dir("left-part");
+        // A run that stopped between writing a part file and moving it over the settings left it behind.
+        let part = dir.join(format!("{}.4242.7.tmp", crate::plugin_catalog::PREFS_FILE));
+        let other = dir.join(format!("{}.notes.tmp", crate::plugin_catalog::PREFS_FILE));
+        std::fs::write(&part, b"{").unwrap();
+        std::fs::write(&other, b"mine").unwrap();
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let r = e.execute("plugins.set_favorite", &json!({"plugin": "compressor", "value": true})).unwrap();
+        assert_eq!(r["saved"], true, "{r}");
+        assert!(!part.exists(), "the part file of a stopped save is removed");
+        assert!(other.exists(), "a file that is not a part file is left alone");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

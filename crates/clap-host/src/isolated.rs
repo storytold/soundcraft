@@ -578,15 +578,15 @@ pub(crate) enum CacheUse {
     Refresh,
 }
 
-/// Scans `bundles` in helpers (or from the cache): what each holds, or why it wasn't read, in file order, and whether
-/// it was read now (`false`: the cache answered, or nothing could read it). Needs [`enable`].
-pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> (Vec<Result<Vec<ClapDescriptor>, String>>, Vec<bool>) {
+/// Scans `bundles` in helpers (or from the cache): what each holds, or why it wasn't read, in file order. Needs
+/// [`enable`].
+pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<Vec<ClapDescriptor>, String>> {
     let Some(config) = CONFIG.get() else {
-        return (bundles.iter().map(|_| Err("the plugin scan helpers are off".into())).collect(), vec![false; bundles.len()]);
+        return bundles.iter().map(|_| Err("the plugin scan helpers are off".into())).collect();
     };
     // Nothing to read (a scan for new plugins that found none): no worker starts, and the cache on disk is left as it is.
     if bundles.is_empty() {
-        return (Vec::new(), Vec::new());
+        return Vec::new();
     }
     let started = Instant::now();
     start_progress(bundles.len());
@@ -600,13 +600,8 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> (Vec<Result
     for _ in 0..cached {
         step_progress();
     }
-    let mut read = vec![false; bundles.len()];
-    for &i in &todo {
-        if let Some(r) = read.get_mut(i) {
-            *r = true;
-        }
-    }
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, MAX_WORKERS).min(todo.len().max(1));
+    // No worker for a scan the cache answers whole.
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, MAX_WORKERS).min(todo.len());
     let next = AtomicUsize::new(0);
     let fresh: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -633,12 +628,6 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> (Vec<Result
     for (i, o) in fresh.into_inner().unwrap_or_else(PoisonError::into_inner) {
         if let Some(slot) = outcomes.get_mut(i) {
             *slot = Some(o);
-        }
-    }
-    // A file the scanner couldn't be started for was not read.
-    for (r, o) in read.iter_mut().zip(&outcomes) {
-        if matches!(o, Some(Outcome::NotStarted(_))) {
-            *r = false;
         }
     }
     let mut found = 0usize;
@@ -699,6 +688,8 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> (Vec<Result
         match cache_use {
             CacheUse::None => {}
             CacheUse::ReadWrite | CacheUse::WriteOnly => write_cache(p, entries),
+            // Some of the files, all answered by the cache: it is as it should be already.
+            CacheUse::Update if todo.is_empty() => {}
             // Some of the files: every other file's entry is kept as it is on disk now.
             CacheUse::Update | CacheUse::Refresh => {
                 let mut kept = read_cache(p);
@@ -715,7 +706,7 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> (Vec<Result
         cached,
         started.elapsed().as_secs_f64()
     );
-    (results, read)
+    results
 }
 
 /// The answers the cache holds for `bundles` (a file unchanged since: the same stamp), by position, and the positions
