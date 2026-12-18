@@ -131,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Beat Analysis",
             ["Event"],
             None,
-            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample]} — supplied points replace detected cuts; tempo still comes from detection",
+            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample], limit_separation_to_preview?: false} — supplied points replace detected cuts; tempo still comes from detection. The optional limit refuses more than 2000 cuts.",
             has_range,
             beat_detective
         ),
@@ -705,7 +705,6 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         return Err(bad(id, "analyse at most 20 minutes at a time"));
     }
     let separate = bool_or(p, "separate", false);
-    let set_tempo = bool_or(p, "set_tempo", false);
     let edited = beat_separation_points(id, r, separate, p.get("separation_points"))?;
     let s = e.session();
     let sr = s.sample_rate;
@@ -724,6 +723,18 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
             beats.push(h);
         }
     }
+    apply_beat_analysis(e, p, &tracks, r, &beats, edited.as_deref())
+}
+
+fn apply_beat_analysis(e: &mut Engine, p: &Value, tracks: &[TrackId], range: Range, beats: &[Samples], edited: Option<&[Samples]>) -> Result<Value> {
+    let id = "event.beat_detective";
+    let separate = bool_or(p, "separate", false);
+    let split_points = edited.unwrap_or(beats);
+    if separate && bool_or(p, "limit_separation_to_preview", false) && split_points.len() > BEAT_ANALYSIS_PREVIEW_LIMIT {
+        return Err(bad(id, "Too many edit points to separate. Analyze a shorter range."));
+    }
+    let set_tempo = bool_or(p, "set_tempo", false);
+    let sr = e.session().sample_rate;
     let mut iois: Vec<f64> = beats.windows(2).filter_map(|w| Some((w.get(1)? - w.first()?) as f64)).filter(|d| *d > 0.0).collect();
     iois.sort_by(f64::total_cmp);
     let bpm = iois.get(iois.len() / 2).map(|d| {
@@ -739,11 +750,10 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         (b * 100.0).round() / 100.0
     });
-    let split_points = edited.as_deref().unwrap_or(&beats);
     let mut separated = 0;
     if separate && !split_points.is_empty() {
         let session = e.session_mut();
-        for t in &tracks {
+        for t in tracks {
             for b in split_points {
                 separated += crate::edit::separate_at(session, *t, *b);
             }
@@ -751,7 +761,7 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     if set_tempo && let Some(b) = bpm {
         let session = e.session_mut();
-        let tick = session.tempo.samples_to_ticks(r.start, sr);
+        let tick = session.tempo.samples_to_ticks(range.start, sr);
         session.tempo.set_tempo(tick, b).map_err(|err| bad(id, err.to_string()))?;
     }
     let shown = &beats[..beats.len().min(BEAT_ANALYSIS_PREVIEW_LIMIT)];
@@ -1101,6 +1111,32 @@ mod tests {
         assert_eq!(engine.undo_history().len(), history.len() + 1);
         assert!(engine.undo());
         assert!(!engine.session().track(track).unwrap().clips().iter().any(|c| c.start == cut));
+    }
+
+    #[test]
+    fn beat_analysis_preview_limit_refuses_before_cutting_or_setting_tempo() {
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let track = kick.id;
+        let clip = kick.clips()[0].range();
+        let sr = engine.session().sample_rate;
+        let step = sr.samples(0.04);
+        assert!(clip.start + step < clip.end);
+        // Supply a deterministic detector result directly to the production apply path.
+        let beats: Vec<_> = (1..=BEAT_ANALYSIS_PREVIEW_LIMIT + 1).map(|i| clip.start + i as Samples * step).collect();
+        let range = Range::new(clip.start, beats[beats.len() - 1] + 1);
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        let switches = json!({"separate": true, "set_tempo": true, "limit_separation_to_preview": true});
+        let error = apply_beat_analysis(&mut engine, &switches, &[track], range, &beats, None).unwrap_err();
+        assert!(error.to_string().contains("Analyze a shorter range"));
+        assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+        assert_eq!(engine.revision, revision);
+
+        let small = json!({"tracks": [track.0], "start": clip.start, "end": clip.start + sr.samples(8.0),
+            "separate": true, "limit_separation_to_preview": true});
+        let result = engine.execute("event.beat_detective", &small).unwrap();
+        assert!(result["separated"].as_u64().unwrap() > 0, "a small direct Apply still separates its detections");
     }
 
     #[test]

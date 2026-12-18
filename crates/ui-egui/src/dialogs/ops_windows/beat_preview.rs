@@ -74,9 +74,7 @@ impl BeatPreview {
     }
 
     fn update_points(&mut self) {
-        self.points = self.detected.difference(&self.removed).copied().collect();
-        self.points.extend(self.added.difference(&self.detected).copied());
-        self.points.sort_unstable();
+        self.points = self.detected.union(&self.added).filter(|&at| !self.removed.contains(at)).copied().collect();
         self.page = self.page.min(self.points.len().saturating_sub(1) / PAGE_LEN);
         if self.selected.is_some_and(|at| self.points.binary_search(&at).is_err()) {
             self.selected = None;
@@ -85,16 +83,12 @@ impl BeatPreview {
 
     fn remove(&mut self, at: Samples) {
         self.added.remove(&at);
-        if self.detected.contains(&at) {
-            self.removed.insert(at);
-        }
+        self.removed.insert(at);
     }
 
     fn add(&mut self, at: Samples) {
         self.removed.remove(&at);
-        if !self.detected.contains(&at) {
-            self.added.insert(at);
-        }
+        self.added.insert(at);
         self.selected = Some(at);
         self.update_points();
         if let Ok(index) = self.points.binary_search(&at) {
@@ -145,6 +139,7 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
             let mut params = params(&source, value);
             params["separate"] = json!(app.ops.beat_separate);
             params["set_tempo"] = json!(app.ops.beat_set_tempo);
+            params["limit_separation_to_preview"] = json!(true);
             if app.ops.beat_separate
                 && let Some(preview) = &app.ops.beat_preview
             {
@@ -227,4 +222,33 @@ fn edit_points(ui: &mut egui::Ui, preview: &mut BeatPreview) {
             preview.update_points();
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sensitivity_refresh_preserves_a_point_moved_to_a_removed_detection() {
+        let source = PreviewSource { bounds: (0, 12_000), tracks: vec![TrackId(1)], revision: 0, capture: 0 };
+        let mut preview = BeatPreview::new(source, 0.7);
+        let (p, q, retained) = (2_000, 4_000, 6_000);
+        preview.read(0.7, &json!({"beats": [p, q, retained], "count": 3}));
+
+        preview.remove(p);
+        preview.update_points();
+        assert_eq!(preview.points, [q, retained]);
+        preview.remove(q);
+        preview.add(p);
+        assert_eq!(preview.points, [p, retained]);
+
+        preview.read(0.4, &json!({"beats": [q, retained], "count": 2}));
+        assert_eq!(preview.points, [p, retained], "both the explicit destination and the removed origin survive refresh");
+
+        preview.remove(p);
+        preview.update_points();
+        assert_eq!(preview.points, [retained]);
+        preview.read(0.7, &json!({"beats": [p, q, retained], "count": 3}));
+        assert_eq!(preview.points, [retained], "removal also survives a detection reappearing");
+    }
 }
