@@ -573,7 +573,9 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
             // The insert also shows in its Inserts row: this copy gets its own id scope so the two
             // don't share egui's interaction and focus state.
             Some(k) => {
-                ui.push_id("instrument-row", |ui| insert_slot(app, ui, track, k, sr));
+                // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(sr));
+                insert_slot(app, &mut child, track, k, sr);
             }
             None if track.kind == TrackKind::Midi => {
                 ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
