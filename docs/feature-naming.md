@@ -37,6 +37,8 @@ Four features we do not have keep their five catalog leaves: Tempo Sync (the inc
 
 Adding a placeholder means adding its catalog path to `PLACEHOLDERS` in `crates/engine/src/catalog.rs`; an engine test checks that each one is still a catalog entry with a descriptive label, and a UI test opens each one and checks that it is still in the menu and stays disabled. A placeholder becomes a feature by wiring a command and removing its path from that list.
 
+The window keeps a second, UI-only list for leaves whose command exists but whose feature does not yet: `NOT_AVAILABLE_YET` in `crates/ui-egui/src/menus.rs` (today View › Mix Window Views › Object, until object routing exists). Those leaves are disabled with the same "Not available yet." hover and `ui.menu.invoke` refuses them; the commands kept off the GUI for the same reason are in `NOT_IMPLEMENTED` beside it. Remove an entry when its feature lands.
+
 ## Offline processor names
 
 | Previous catalog item | Our processor name / id |
