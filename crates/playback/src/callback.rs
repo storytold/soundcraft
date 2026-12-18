@@ -1,7 +1,7 @@
 use super::{
     Arc, AtomicBool, AtomicU32, BLOCK, BTreeMap, Cmd, HashMap, HashSet, MAX_CHANNELS, MeterSnapshot, MixEngine, OLD_SESSIONS, Ordering,
     OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared,
-    SyncSender, TrackId, devices, itu_stereo_fold, main_channels, midi, record, sync_channel,
+    StateGenerations, SyncSender, TrackId, devices, itu_stereo_fold, main_channels, midi, record, sync_channel,
 };
 use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
@@ -166,7 +166,13 @@ pub(crate) struct AudioState {
     /// That record stamp, until the UI's lock lets it be published.
     pending_record: Option<(u64, super::latency::Heard)>,
     input: Option<Arc<record::InputRing>>,
+    /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
+    /// holds may be older than the device period, so the first callback that reads it again keeps
+    /// only the newest input ([`record::InputRing::keep_latest`]).
+    input_unread: bool,
     recording: bool,
+    /// The range the recording punches into ([`crate::Player::set_punch`]).
+    punch: Option<Range>,
     midi: Option<Arc<midi::MidiFeed>>,
     /// Live MIDI events of this callback not played yet: frames (session rate) until each is due.
     midi_pending: Vec<(i64, LiveMidi)>,
@@ -189,6 +195,11 @@ pub(crate) struct AudioState {
     /// Times loop recording went back to the start of the loop since the take was last written
     /// to. A short loop goes round several times in one callback.
     midi_wraps: u8,
+    /// The furthest position written to the take in the round of the pass it is writing
+    /// (`Samples::MIN`: none). Where the pass stops is not before it (`TakeWriter::heard`). A
+    /// callback that runs late reads events that are older than it thinks by its lateness: they
+    /// are not written before it either (`TakeWriter::at`).
+    midi_reach: Samples,
     /// The record pass a command of this callback ended, to be confirmed once the MIDI that
     /// arrived up to that command is written down.
     midi_ended: Option<u64>,
@@ -199,10 +210,18 @@ pub(crate) struct AudioState {
     /// the UI ends the pass only when it notices; for a Stop it gives the time itself, a little
     /// earlier). The ages of the pass's last events are counted up to then.
     midi_stopped: Option<i64>,
+    /// The loop a pass was recording when the transport stopped (`midi_stopped`): the transport
+    /// no longer plays it, but the pass goes on in it until the command that ends it, and is
+    /// confirmed in the round the player was hearing.
+    midi_stopped_loop: Option<Range>,
     /// A command of this callback started a pass that the UI had begun while the transport was
     /// running: should the pass also end in this callback, its last read of the queue still
     /// counts from when it began.
     midi_started: bool,
+    /// Where the transport last started (Play), was moved to (Locate) or went round the loop to:
+    /// the first position the player heard since. A recorded event heard before it (in the first
+    /// output latency) goes there.
+    heard_from: Samples,
     /// Called between taking the MIDI in and reading the commands, for tests of what arrives
     /// right there.
     #[cfg(test)]
@@ -267,7 +286,9 @@ impl AudioState {
             record_begun: None,
             pending_record: None,
             input: None,
+            input_unread: false,
             recording: false,
+            punch: None,
             midi: None,
             midi_pending: Vec::with_capacity(MIDI_EVENTS),
             midi_delay: 0,
@@ -276,9 +297,12 @@ impl AudioState {
             midi_flag_seen: [i64::MIN; 64],
             midi_speed: 1.0,
             midi_wraps: 0,
+            midi_reach: Samples::MIN,
             midi_ended: None,
             midi_stopped: None,
+            midi_stopped_loop: None,
             midi_started: false,
+            heard_from: 0,
             #[cfg(test)]
             before_commands: None,
             #[cfg(test)]
@@ -307,6 +331,7 @@ impl AudioState {
                     self.midi_loss_seen = [i64::MIN; 64];
                     self.midi_flag_seen = [i64::MIN; 64];
                 }
+                Cmd::Unload(slots) => self.mix.unload(slots),
                 Cmd::Forget(gone) => {
                     self.unsent.forget(&gone);
                     if self.forget_shared.is_empty() {
@@ -318,10 +343,20 @@ impl AudioState {
                 }
                 Cmd::Recording(r, pass) => {
                     self.recording = r;
+                    // A new pass, or none: the last pass's punch range no longer applies.
+                    self.punch = None;
                     // The heard moment of the record start is latched as the pass begins: once
                     // the loop has gone round, the record start is heard again in later rounds.
                     self.record_begun = r.then(|| self.shared.heard.latest_record());
-                    self.midi_wraps = 0;
+                    // Rounds a pass that ends here owes the take (rendered, not heard yet), and
+                    // how far its take reached, are still settled by the capture that ends it
+                    // (`fill` kept them). A pass begun while the transport runs may have written
+                    // to the take before this command was read: it keeps how far that reached.
+                    if r {
+                        self.midi_wraps = 0;
+                    } else {
+                        self.midi_reach = Samples::MIN;
+                    }
                     self.midi_stopped = None;
                     // The pass has begun here: its start is no longer waited for.
                     if r && let Some(feed) = &self.midi {
@@ -335,6 +370,7 @@ impl AudioState {
                         self.midi_ended = Some(self.midi_ended.map_or(pass, |p| p.max(pass)));
                     }
                 }
+                Cmd::Punch(p) => self.punch = p,
                 Cmd::Session(s, instances) => {
                     changed = true;
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
@@ -362,9 +398,11 @@ impl AudioState {
                         self.latch_record_before_jump(speed);
                     }
                     self.pos = from;
+                    self.heard_from = from;
                     self.end = end;
                     self.looped = looped.filter(|r| super::loops(*r));
                     self.midi_wraps = 0;
+                    self.midi_reach = Samples::MIN;
                     self.midi_stopped = None;
                     self.playing = true;
                     self.pending_len = 0;
@@ -375,6 +413,7 @@ impl AudioState {
                 Cmd::Stop => {
                     rolling = false;
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
+                    self.midi_stopped_loop = self.looped;
                     self.playing = false;
                     self.end = None;
                     self.looped = None;
@@ -385,7 +424,12 @@ impl AudioState {
                         self.latch_record_before_jump(speed);
                     }
                     self.midi_stopped = None;
+                    // Rounds the render went before the move are not the player's any more: what
+                    // is played next is heard from the new place (`heard_from`).
+                    self.midi_wraps = 0;
+                    self.midi_reach = Samples::MIN;
                     self.pos = at;
+                    self.heard_from = at;
                     self.pending_len = 0;
                     self.read = 0.0;
                     self.mix.reset();
@@ -426,6 +470,16 @@ impl AudioState {
         (f64::from(self.shared.speed.load(Ordering::Acquire)) / 1000.0).clamp(0.1, 4.0)
     }
 
+    /// How far behind `pos` the playhead the player hears is: the output latency the stream
+    /// reports (from a callback to when its first frame is heard), in session frames at the
+    /// transport speed `speed`. The device buffer is filled with whole blocks, so the next frame
+    /// out is the one at `pos` (to within a frame when the device rate differs). 0 when the
+    /// stream has not reported a latency (the silent clock, WASAPI, or before its first report).
+    /// `rate` is the session's sample rate the frames are counted at.
+    fn heard_lag(&self, rate: f64, speed: f64) -> i64 {
+        self.shared.output_latency.get().map_or(0, |l| (l.as_secs_f64() * rate * speed).round() as i64)
+    }
+
     /// Session frames to a device frame at the transport speed `speed`.
     fn step(&self, speed: f64) -> f64 {
         self.session.sample_rate.as_f64() / self.device_rate.max(1.0) * speed
@@ -444,10 +498,16 @@ impl AudioState {
     /// ([`midi::MidiFeed::record_from`]).
     ///
     /// Recording and playing are separate from here on. While a pass runs, each event is written
-    /// to the take now, at the position it arrived at (the position of this callback less the
-    /// event's age). To be heard, each is due `callback` session frames after it arrived, so that
-    /// events keep their spacing instead of bunching up at the start of a block; that countdown
-    /// is only for playing and never moves the recorded position.
+    /// to the take now, at the position the player was hearing when it arrived: the position of
+    /// this callback less the event's age and less the output latency ([`Self::heard_lag`]),
+    /// since what is rendered at `pos` is heard that much later (Pro Tools Reference Guide
+    /// p.1505: recorded MIDI lines up with what was heard). To be heard, each is due `callback`
+    /// session frames after it arrived, so that events keep their spacing instead of bunching up
+    /// at the start of a block; that countdown is only for playing (MIDI Thru) and never moves
+    /// the recorded position, nor does the latency move it.
+    ///
+    /// Returns where the heard playhead stands (see [`TakeWriter::heard`]): where a pass that is
+    /// ended now stops.
     ///
     /// An age is real time; the playhead covered it at the transport speed of the callback
     /// before this one (half speed: half as many session frames). That speed is kept from then:
@@ -473,8 +533,9 @@ impl AudioState {
     /// (`midi_flag_seen`). A mark is stamped with the time of its loss: when the port's last loss
     /// is later than that (the port overflowed, played on and was then closed), that later loss
     /// keeps its own mark.
-    fn capture_midi(&mut self, callback: i64, speed: f64, pass: Pass) {
-        let Some(feed) = &self.midi else { return };
+    fn capture_midi(&mut self, callback: i64, speed: f64, pass: Pass) -> Samples {
+        let lag = self.heard_lag(pass.rate, speed);
+        let Some(feed) = &self.midi else { return pass.pos };
         // The loss flags first, then the time they stand for: see `MidiFeed::take_lost`.
         let mut input_lost = feed.take_lost();
         let now = feed.clock();
@@ -507,13 +568,15 @@ impl AudioState {
                 *t = at;
             }
         }
-        let per_us = self.session.sample_rate.as_f64() / 1e6 * speed;
+        let per_us = pass.rate / 1e6 * speed;
         let frames = |since: i64| (now.saturating_sub(since).max(0) as f64 * per_us) as i64;
         // For the take, ages are counted up to when the transport stopped, if it has: the
         // playhead stands still since then, and the time gone by since is not part of an age.
         let take_now = now.min(pass.until);
         let take_frames = |since: i64| (take_now.saturating_sub(since).max(0) as f64 * per_us) as i64;
         self.midi_delay = callback;
+        // The rounds owed are the pass's (`Pass::wraps`): what is left owed is counted anew.
+        self.midi_wraps = 0;
         if input_lost != 0 {
             // What is already waiting from those ports came before the loss.
             self.midi_pending.retain(|(_, e)| input_lost & midi_port_bit(e.port) == 0);
@@ -521,9 +584,12 @@ impl AudioState {
         }
         let mut take = TakeWriter {
             feed,
+            reach: pass.reach,
             pos: pass.pos,
+            lag,
+            floor: pass.floor,
             looped: pass.looped,
-            wraps: std::mem::take(&mut self.midi_wraps),
+            wraps: pass.wraps,
             running: pass.running,
             playing: pass.playing,
             begun: pass.begun,
@@ -608,8 +674,12 @@ impl AudioState {
                 flag_seen(&mut self.midi_flag_seen, bit, at);
                 marks &= !bit;
             }
-            take.flush();
+            // Rounds rendered but not heard yet stay owed to the next callback.
+            let owed = take.flush();
+            self.midi_wraps = self.midi_wraps.saturating_add(owed);
         }
+        let heard = take.heard();
+        self.midi_reach = take.reach;
         // Every loss a flag told of was dealt with here, up to its time: the same loss told
         // again (by its mark in the queue, or by a flag raised while the queue was read) is
         // not news.
@@ -617,6 +687,7 @@ impl AudioState {
             flag_seen(&mut self.midi_flag_seen, 1u64 << bit, lost_time.get(usize::from(bit)).copied().unwrap_or(i64::MIN));
         }
         self.midi_lost(unplayed);
+        heard
     }
 
     /// Nothing plays live MIDI: let the queued events go, so that they do not sound late. Their
@@ -659,6 +730,8 @@ impl AudioState {
             && self.pos >= l.end
         {
             self.pos = l.start;
+            // From the next round on, the loop start is the first position heard.
+            self.heard_from = l.start;
             if self.playing && self.recording {
                 self.midi_wraps = self.midi_wraps.saturating_add(1);
             }
@@ -671,6 +744,7 @@ impl AudioState {
                 // still belongs to it.
                 if self.playing && self.recording {
                     self.midi_stopped = Some(self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
+                    self.midi_stopped_loop = None;
                 }
                 self.playing = false;
                 self.end = None;
@@ -692,11 +766,18 @@ impl AudioState {
             if self.mix.input.len() != ch {
                 self.mix.input = vec![vec![0.0; BLOCK]; ch];
             }
-            ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
+            if self.input_unread {
+                // Stale input could not be trimmed yet (the device held the lock): silence
+                // rather than old frames, until `keep_latest` succeeds.
+                self.mix.input.iter_mut().for_each(|c| c.iter_mut().take(n).for_each(|x| *x = 0.0));
+            } else {
+                ring.pop_into(&mut self.mix.input, n, self.session.sample_rate.hz());
+            }
         }
         self.due_midi(n);
         self.mix.monitor_only = !self.playing;
         self.mix.recording = self.recording;
+        self.mix.punch = self.punch;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
         self.send_garbage();
         self.pending_len = n;
@@ -810,13 +891,19 @@ impl AudioState {
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
             pos: self.pos,
-            looped: self.looped,
+            // A pass the transport stopped in goes on in the loop it was recording.
+            looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
+            floor: self.heard_from,
+            wraps: self.midi_wraps,
+            reach: self.midi_reach,
+            rate: self.session.sample_rate.as_f64(),
         };
         #[cfg(test)]
         if let Some(hook) = &mut self.before_capture {
             hook();
         }
-        self.capture_midi(callback, age_speed, pass);
+        let _ = self.capture_midi(callback, age_speed, pass);
+        let (owed, reach) = (self.midi_wraps, self.midi_reach);
         #[cfg(test)]
         if let Some(hook) = &mut self.before_commands {
             hook();
@@ -834,11 +921,17 @@ impl AudioState {
             let quiet = feed.as_ref().and_then(|f| f.hold_writers());
             // A pass that was started by a command of this same callback (while the transport
             // was running) is still that pass here, though it no longer waits to be started.
-            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), ..pass };
-            self.capture_midi(callback, age_speed, pass);
+            // The rounds it still owes are those the first read of the queue left owed: a Play
+            // or a new pass read with the end forgets them for what comes next, not for this, and
+            // so for how far the take reached.
+            let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
+            let heard = self.capture_midi(callback, age_speed, pass);
             if let Some(feed) = &feed {
-                feed.capture_done(ended, pass.pos);
+                feed.capture_done(ended, heard);
             }
+            // The pass is over: rounds it rendered but nobody heard are not in its take.
+            self.midi_wraps = 0;
+            self.midi_reach = Samples::MIN;
             drop(quiet);
         }
         self.midi_started = false;
@@ -849,9 +942,36 @@ impl AudioState {
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
             && self.session.tracks.iter().any(|t| matches!(t.kind, TrackKind::Instrument | TrackKind::Midi) && midi_thru(t));
-        let monitoring = midi_live || (self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || t.mixer.record_arm));
+        // Record-enable alone does not make the input heard (#42): only the input-monitor switch,
+        // or Options > Monitor Input on Record-Enabled Tracks.
+        let armed_heard = soundcraft_mix::monitors_armed_input(&self.session);
+        let audio_monitoring =
+            self.input.is_some() && self.session.tracks.iter().any(|t| t.mixer.input_monitor || (t.mixer.record_arm && armed_heard));
+        if !self.playing && !audio_monitoring {
+            // Nothing reads the monitor input now; keep it from piling up into latency.
+            if let Some(ring) = &self.input {
+                ring.clear();
+            }
+            self.input_unread = true;
+        } else if self.input_unread {
+            // Reading it again: the input device may have refilled it after the last clear, or
+            // that clear was skipped while the device held the lock. Keep only this callback's
+            // worth of the newest input (in session frames: the callback's device frames at this
+            // step), so monitoring starts fresh. If the device holds the lock now, the input reads
+            // as silence (`render_next`) and this is tried again next time.
+            let session_rate = self.session.sample_rate.hz();
+            let session_frames = (callback_frames as f64 * step).ceil() as usize;
+            self.input_unread = !self.input.as_ref().is_none_or(|ring| ring.keep_latest(session_frames, session_rate));
+        }
+        let monitoring = midi_live || audio_monitoring;
         if !self.playing && !monitoring {
             self.drop_midi();
+            // Tracks that were hearing their input drop what their delay compensation still
+            // holds of it, so monitoring that starts again does not replay it; others keep theirs.
+            self.mix.forget_live_input();
+            // Rendered frames not yet played are stale too: monitoring that starts again begins fresh.
+            self.pending_len = 0;
+            self.read = 0.0;
             out.iter_mut().for_each(|x| *x = 0.0);
             self.unsent.silence();
             self.forget_meters();
@@ -942,16 +1062,40 @@ struct Pass {
     /// The playhead at the start of the callback.
     pos: Samples,
     looped: Option<Range>,
+    /// The first position heard since the transport started or moved, at the start of the
+    /// callback (`AudioState::heard_from`): a Play or Locate read with the command that ends the
+    /// pass is where the next pass starts, not this one.
+    floor: Samples,
+    /// Times the loop went round that are not in the take yet (`AudioState::midi_wraps`): for
+    /// the capture that ends the pass, those the first read of the queue left owed. A Play or a
+    /// new pass read with the end starts the count anew for the next pass.
+    wraps: u8,
+    /// The furthest position written to the take in its round (`AudioState::midi_reach`): for
+    /// the capture that ends the pass, where the first read of the queue left it.
+    reach: Samples,
+    /// The session's sample rate the pass was rendered at, that ages and the output latency are
+    /// counted in: a session at another rate read with the end of the pass is the next one's.
+    rate: f64,
 }
 
 /// Writes one callback's MIDI into the take: gives each entry its timeline position and says
 /// where loop recording went round.
 struct TakeWriter<'a> {
     feed: &'a midi::MidiFeed,
+    /// The furthest position written in the round of the take being written (`Samples::MIN`:
+    /// none yet): an entry is never placed before it, so the take keeps the order things were
+    /// played in.
+    reach: Samples,
     /// The playhead at the start of this callback.
     pos: Samples,
+    /// How far behind `pos` the heard playhead is (see [`AudioState::heard_lag`]).
+    lag: i64,
+    /// The first position heard since the transport started or moved: nothing was heard before
+    /// it, so an entry is never placed before it.
+    floor: Samples,
     looped: Option<Range>,
-    /// Times the loop went round since the last callback, not yet written to the take.
+    /// Times the loop went round, as rendered, that are not written to the take yet: since the
+    /// last callback, and any the player has not heard yet.
     wraps: u8,
     /// A pass is running.
     running: bool,
@@ -993,39 +1137,88 @@ impl TakeWriter<'_> {
         }
     }
 
-    /// The timeline position of what happened `age` session frames ago. Ages only get smaller
-    /// from one call to the next.
+    /// The timeline position the player was hearing `age` session frames ago: the playhead less
+    /// the age and less the output latency (`lag`). Ages only get smaller from one call to the
+    /// next.
     ///
-    /// When the loop went round since the last callback (a short loop: perhaps several times),
-    /// the entry belongs to the round it arrived in: as many rounds back as its age reaches
-    /// behind the start of the loop. The rounds before that one are said to the take ahead of
-    /// the entry, the rest after it, so that two entries a round apart have one mark between
-    /// them however often the loop went round in this callback.
+    /// When the loop went round (a short loop: perhaps several times) and that is not in the
+    /// take yet, the entry belongs to the round it was heard in: as many rounds back as its
+    /// heard position reaches behind the start of the loop. A round the render has started but
+    /// the player has not heard yet is one of those. The rounds before that one are said to the
+    /// take ahead of the entry, the rest after it, so that two entries a round apart have one
+    /// mark between them however often the loop went round.
+    ///
+    /// Within the first output latency after Play or Locate nothing of the timeline was heard
+    /// yet: an entry from then goes to where the transport started (`floor`), so a key played
+    /// with the first beat of a pass from stop stays at its start. The take keeps only what is
+    /// inside its range: before a punch-in (in the pre-roll) is still outside.
+    ///
+    /// What the callback reads arrived before it read it, and the player had heard no further
+    /// than the frame before the playhead: an entry is never placed at the playhead itself, also
+    /// without an output latency and for an entry less than a frame old. So the capture that
+    /// ends a pass, which places its entries before the playhead, never puts one before an
+    /// entry an earlier read of the same callback wrote.
+    ///
+    /// An age is counted up to when the callback runs, and the playhead is where it was when it
+    /// should have run: a callback that runs late finds every event older by its lateness, and
+    /// would place them all that much early, before what the callback ahead of it placed last.
+    /// An entry is never placed before the one written ahead of it, in the same round of the
+    /// pass, so the take keeps the order things were played in.
     fn at(&mut self, age: i64) -> Samples {
-        let at = self.pos.saturating_sub(age.max(0));
+        let at = self.pos.saturating_sub(age.max(0)).saturating_sub(self.lag).min(self.pos.saturating_sub(1));
         let Some(l) = self.looped else {
+            let at = at.max(self.floor).max(self.reach);
             // A pass that is being ended stops at the playhead, and its range ends there: what
             // was played just before the Stop is the last thing inside it, not the first thing
             // outside.
             let ending = self.stopped || self.feed.record_until() != i64::MAX;
-            return if ending { at.min(self.pos.saturating_sub(1)) } else { at };
+            let at = if ending { at.min(self.pos.saturating_sub(1)) } else { at };
+            self.reach = self.reach.max(at);
+            return at;
         };
         let len = l.len().max(1);
-        let back = if self.wraps == 0 || at >= l.start {
-            0
-        } else {
-            // Rounds between this entry and now. One from before every round counted here
-            // stays at the start of the oldest of them.
-            let rounds = l.start.saturating_sub(at).saturating_add(len - 1) / len;
-            u8::try_from(rounds).unwrap_or(u8::MAX).min(self.wraps)
-        };
+        let back = self.rounds_back(at, l);
+        if self.wraps > back {
+            // A new round starts in the take: its positions start again from the loop start.
+            self.reach = Samples::MIN;
+        }
         self.wrapped(self.wraps - back);
         self.wraps = back;
-        let at = if back > 0 { at.saturating_add(i64::from(back).saturating_mul(len)).max(l.start) } else { at };
+        let at = if back > 0 { at.saturating_add(i64::from(back).saturating_mul(len)).max(l.start) } else { at.max(self.floor) };
         // The playhead stands at the end of the loop until the next block takes it round (and
         // stays there if the pass is stopped first): what is played now is the last thing of
         // this round, not the first of a round that may never start.
-        if at >= l.end { l.end.saturating_sub(1).max(l.start) } else { at }
+        let at = if at >= l.end { l.end.saturating_sub(1).max(l.start) } else { at };
+        let at = at.max(self.reach).min(l.end.saturating_sub(1).max(l.start));
+        self.reach = at;
+        at
+    }
+
+    /// Of the rounds not in the take yet, how many lie between the heard position `at` and now.
+    /// One from before every round counted here stays at the start of the oldest of them.
+    fn rounds_back(&self, at: Samples, l: Range) -> u8 {
+        if self.wraps == 0 || at >= l.start {
+            return 0;
+        }
+        let len = l.len().max(1);
+        let rounds = l.start.saturating_sub(at).saturating_add(len - 1) / len;
+        u8::try_from(rounds).unwrap_or(u8::MAX).min(self.wraps)
+    }
+
+    /// Where the heard playhead stands now: [`Self::at`] for an age of 0, without writing
+    /// anything. In a loop, in the round the player is hearing, which may be one the render
+    /// has already left.
+    ///
+    /// Not before anything written to the take in that round: an entry written by an earlier
+    /// read, when the output latency was shorter (it grows when the transport speed goes back
+    /// up from half speed), may be later than the heard playhead now.
+    fn heard(&self) -> Samples {
+        let at = self.pos.saturating_sub(self.lag);
+        let heard = match self.looped.map(|l| (l, self.rounds_back(at, l))) {
+            Some((l, back)) if back > 0 => at.saturating_add(i64::from(back).saturating_mul(l.len().max(1))).max(l.start),
+            _ => at.max(self.floor),
+        };
+        heard.max(self.reach)
     }
 
     /// Say that the loop went round `rounds` times. Two marks stand for any more: a note held
@@ -1036,10 +1229,17 @@ impl TakeWriter<'_> {
         }
     }
 
-    /// Say that the loop went round, for the rounds no entry was written in.
-    fn flush(&mut self) {
-        let rounds = std::mem::take(&mut self.wraps);
-        self.wrapped(rounds);
+    /// Say that the loop went round, for the rounds the player has heard that no entry was
+    /// written in. Returns the rounds still owed: the render went round, the player has not
+    /// heard it yet, and what arrives meanwhile still belongs to the round before.
+    fn flush(&mut self) -> u8 {
+        let owed = self.looped.map_or(0, |l| self.rounds_back(self.pos.saturating_sub(self.lag), l));
+        if self.wraps > owed {
+            self.reach = Samples::MIN;
+        }
+        self.wrapped(self.wraps - owed);
+        self.wraps = owed;
+        owed
     }
 }
 
@@ -1084,6 +1284,8 @@ fn out_sample(v: f32) -> f32 {
 pub(crate) struct Side {
     /// What was last created for each slot: (plugin id, channels, created ok).
     pub(crate) shadow: HashMap<(TrackId, usize), (String, usize, bool)>,
+    /// The state generation each slot's instance was made for (see [`StateGenerations`]).
+    made_for: HashMap<(TrackId, usize), u64>,
     /// Session sample rate the instances were prepared for.
     rate: f32,
     /// Editor handles of the live instances.
@@ -1097,12 +1299,16 @@ pub(crate) struct Side {
     old_sessions: Option<Receiver<Arc<Session>>>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
+    /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
+    /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
+    failed: Vec<(TrackId, usize)>,
 }
 
 impl Side {
     pub(crate) fn new(rate: f32, garbage: Receiver<Vec<Box<dyn Plugin>>>) -> Side {
         Side {
             shadow: HashMap::new(),
+            made_for: HashMap::new(),
             rate,
             editors: HashMap::new(),
             states: BTreeMap::new(),
@@ -1110,6 +1316,7 @@ impl Side {
             garbage,
             old_sessions: None,
             tracks: HashSet::new(),
+            failed: Vec::new(),
         }
     }
 
@@ -1143,6 +1350,7 @@ impl Side {
 
     pub(crate) fn forget(&mut self, key: (TrackId, usize)) {
         self.shadow.remove(&key);
+        self.made_for.remove(&key);
         self.states.remove(&key);
         self.refused.remove(&key);
         if let Some(mut e) = self.editors.remove(&key) {
@@ -1173,7 +1381,19 @@ pub(crate) fn copy_meter_snapshot(source: &MeterSnapshot, out: &mut MeterSnapsho
 
 impl Side {
     pub(crate) fn capture_states(&mut self) -> PluginStates {
-        self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)).filter_map(|(&(t, slot), r)| Some((t, slot, r.save_state()?))).collect()
+        self.capture_states_checked().0
+    }
+
+    /// Every live instance's state, and the slots whose instance failed to give one.
+    pub(crate) fn capture_states_checked(&mut self) -> (PluginStates, Vec<(TrackId, usize)>) {
+        let (mut read, mut failed) = (Vec::new(), Vec::new());
+        for (&(t, slot), r) in self.states.iter_mut().filter(|(k, _)| !self.refused.contains(*k)) {
+            match r.save_state() {
+                Some(data) => read.push((t, slot, data)),
+                None => failed.push((t, slot)),
+            }
+        }
+        (read, failed)
     }
 
     pub(crate) fn changed_states(&mut self) -> Vec<(TrackId, usize)> {
@@ -1201,8 +1421,21 @@ impl Side {
         Ok(())
     }
 
-    /// Creates the third-party instances `s` needs that the audio thread does not have yet.
-    pub(crate) fn prepare(&mut self, s: &Session) -> Vec<PreparedInstance> {
+    /// The slots the last `prepare` could not make a new instance of the plugin they run for.
+    pub(crate) fn take_failed(&mut self) -> Vec<(TrackId, usize)> {
+        std::mem::take(&mut self.failed)
+    }
+
+    /// The state generation the live instance of `key` was made for, if it has one.
+    pub(crate) fn generation(&self, key: (TrackId, usize)) -> Option<u64> {
+        self.shadow.get(&key).filter(|(_, _, made)| *made).map(|_| self.made_for.get(&key).copied().unwrap_or(0))
+    }
+
+    /// Creates the third-party instances `s` needs that the audio thread does not have yet: for a
+    /// slot whose plugin, channel count or state generation (`gens`) changed. A stored state
+    /// alone never replaces an instance (it may be the instance's own state read back), and a
+    /// new generation always does, whatever its bytes.
+    pub(crate) fn prepare(&mut self, s: &Session, gens: &StateGenerations) -> Vec<PreparedInstance> {
         self.collect_garbage();
         let sr = s.sample_rate.as_f64() as f32;
         if (sr - self.rate).abs() > 0.5 {
@@ -1221,11 +1454,20 @@ impl Side {
         let mut out = Vec::new();
         for spec in specs {
             let key = (spec.track, spec.slot);
-            if self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch) {
+            let generation = gens.get(&key).copied().unwrap_or(0);
+            if self.shadow.get(&key).is_some_and(|(id, ch, _)| *id == spec.id && *ch == spec.ch)
+                && self.made_for.get(&key).copied().unwrap_or(0) == generation
+            {
                 continue;
             }
+            // The audio thread keeps an instance of the same plugin unless it is told otherwise.
+            let was_live = self.shadow.get(&key).is_some_and(|(id, ch, made)| *made && *id == spec.id && *ch == spec.ch);
             self.forget(key);
+            self.made_for.insert(key, generation);
             let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
+            if made.is_none() && was_live {
+                self.failed.push(key);
+            }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));
             if let Some(soundcraft_mix::NewInstance { mut plugin, refused_state }) = made {

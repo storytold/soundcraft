@@ -52,9 +52,9 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
   current language. Example: `soundcraft-cli run --demo --cmd 'ui.language={"language":"zh-Hans"}'`.
 - The choice is a global preference saved with the UI state (like the theme); recalling a saved
   window configuration does not change it.
-- Strings missing from the catalog fall back to English, and the tests check placeholder parity,
-  duplicate keys and that every string passed to `text` / `localized_format!` has a pt-BR and a
-  zh-Hans entry.
+- Strings missing from the catalog fall back to English. The tests check placeholder parity and
+  duplicate keys, and list (without failing) the strings passed to `text` / `localized_format!`
+  and the menu labels that a catalog lacks.
 - How a catalog is edited depends on how it is kept. pt-BR, fr and es are hand-written: add a
   `"English text" => "translated text"` arm to `crates/ui-egui/locales/<tag>/mod.rs`. zh-Hans is
   generated: add the row to `crates/ui-egui/src/i18n/zh-hans.tsv` and run

@@ -63,6 +63,7 @@ where
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
     let (failed, guard, gone, lost) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault), Arc::clone(shared));
+    let host = device.id().ok().map(|id| id.host().name());
     let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
     let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
     // Set by the error callback when cpal moves the stream to another default device.
@@ -76,7 +77,7 @@ where
             mark_audio_thread();
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            guard.output_latency.observe(crate::latency::output_report(info));
+            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)));
             // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
             // callback is not timed, so no heard moment is stamped and takes are placed by the
             // record offset alone.

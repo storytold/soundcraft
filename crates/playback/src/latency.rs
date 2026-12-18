@@ -1,8 +1,8 @@
 //! Latency and timing for placing takes. The latency the audio backend reports for each open
 //! stream: how long after an output callback its first frame is heard, and how long before an
 //! input callback its first frame was captured. Both come from cpal's callback timestamps (ASIO:
-//! the driver's output and input latencies; WASAPI and Core Audio: the device position and stream
-//! latency). Also the stamps of when session samples were heard ([`HeardStamps`]) and captured,
+//! the driver's output and input latencies; Core Audio: the device position and stream latency;
+//! WASAPI: the same, for the input only, see [`report_of`]). Also the stamps of when session samples were heard ([`HeardStamps`]) and captured,
 //! told on the stream clock ([`clock_seconds`]; on Core Audio the host time moved by the device
 //! latency), and from them a take's [`placement_offset`], with [`nearest_round`] for loop
 //! recording.
@@ -415,7 +415,6 @@ pub(crate) fn device_shares_stream_clock(device: &cpal::Device) -> bool {
 ///
 /// With `device_latency` (Core Audio, see [`coreaudio_device_latency`]) the time is the callback's
 /// host time less that latency; otherwise it is cpal's capture time.
-#[cfg(not(target_os = "freebsd"))]
 pub(crate) fn capture_clock(info: &cpal::InputCallbackInfo, device_latency: Option<Duration>, shared: bool) -> Option<f64> {
     let t = info.timestamp();
     shared.then(|| device_latency.map_or_else(|| clock_seconds(t.capture), |l| from_host_time(clock_seconds(t.callback), l, true)))
@@ -484,8 +483,20 @@ pub(crate) fn output_report(info: &cpal::OutputCallbackInfo) -> Option<Duration>
     t.playback.checked_duration_since(t.callback)
 }
 
+/// The output report of one callback of a stream of the audio system `host` (cpal's host name), as
+/// it is taken: `None` (not reported) on WASAPI and where the system is not known.
+///
+/// cpal 0.18 gives WASAPI's playback instant as the frames written less the device position, plus
+/// the stream latency. The device position is already the sample playing at the speakers
+/// (IAudioClock::GetPosition), so the stream latency is counted twice, and the sum was not the
+/// same from one launch to the next (#1893: 2250 to 2650 frames at 48 kHz on a TASCAM Model 12,
+/// whose shared-mode period is 480). Taking nothing leaves the recorded position where the engine
+/// rendered it, as before.
+pub(crate) fn report_of(host: Option<&str>, report: Option<Duration>) -> Option<Duration> {
+    host.filter(|h| *h != "WASAPI").and(report)
+}
+
 /// Input latency of one callback: from when its first frame was captured to the callback.
-#[cfg(not(target_os = "freebsd"))]
 pub(crate) fn input_report(info: &cpal::InputCallbackInfo) -> Option<Duration> {
     let t = info.timestamp();
     t.callback.checked_duration_since(t.capture)
@@ -797,7 +808,6 @@ mod tests {
     /// the round trip of the callbacks, that clock would place the take 240 samples late; the
     /// callbacks place it there instead. Where one clock serves both streams it still decides.
     #[test]
-    #[cfg(not(target_os = "freebsd"))]
     fn streams_that_count_from_their_own_start_are_placed_by_the_callbacks() {
         let rate = 48_000.0;
         let t = Instant::now() + Duration::from_secs(1);
@@ -878,7 +888,6 @@ mod tests {
     }
 
     #[test]
-    #[cfg(not(target_os = "freebsd"))]
     fn input_latency_is_from_capture_to_the_callback() {
         // ASIO: capture = callback - the driver's input latency (283 frames at 48 kHz here).
         let info = InputCallbackInfo::new(InputStreamTimestamp { callback: at(2_000_000), capture: at(1_994_104) });
