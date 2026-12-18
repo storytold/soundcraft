@@ -8,16 +8,22 @@ use soundcraft_model::{ClipId, SourceId};
 
 mod about;
 mod clips;
+mod color_palette;
 mod history;
 mod memory;
+mod plugin_view;
 mod plugins;
+pub(crate) use plugins::{preset_dir, preset_file, preset_names, recallable, save_preset};
 mod tracks;
 mod transport;
 
 use about::{about, session_info};
 pub use clips::clip_list;
+pub use color_palette::PaletteTarget;
+pub(crate) use color_palette::{retarget as palette_retarget, target_color as palette_target_color};
 pub(crate) use history::undo_history;
 pub(crate) use memory::memory_locations;
+pub(crate) use plugins::plugin_window_has_keyboard;
 use plugins::plugin_windows;
 pub use tracks::tracks_and_groups;
 use transport::{big_counter, transport_window};

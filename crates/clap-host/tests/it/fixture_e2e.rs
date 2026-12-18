@@ -81,6 +81,27 @@ fn gain_processes_audio_and_follows_params() {
 }
 
 #[test]
+fn a_new_latency_counts_after_the_restart_the_plugin_asks_for() {
+    fixture_dir();
+    let mut p = soundcraft_clap_host::create(GAIN).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert_eq!(p.latency(), 3);
+    assert!(p.set_param("3", 2.0), "mode C takes 16 samples");
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert_eq!(p.latency(), 3, "so far the plugin only asked for on_main_thread");
+    // One idle runs both callbacks the plugin asks for (the second one asks for the restart).
+    p.idle();
+    assert_eq!(p.latency(), 16, "restarted with its new latency");
+    assert_eq!(p.param("3"), Some(2.0));
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0].iter().all(|&x| (x - 0.5).abs() < 1e-6), "still processing after the restart: {:?}", &io[0][..4]);
+    p.idle();
+    assert_eq!(p.latency(), 16);
+}
+
+#[test]
 fn synth_plays_notes_at_their_offsets() {
     fixture_dir();
     let info = soundcraft_clap_host::plugin_info(SYNTH).unwrap();
@@ -265,4 +286,52 @@ fn editors_refuse_to_open_off_the_main_thread() {
     assert!(!ed.is_open());
     ed.close();
     p.close_editor();
+}
+
+#[test]
+fn setting_the_user_folders_keeps_folders_added_otherwise() {
+    let dir = fixture_dir();
+    soundcraft_clap_host::scan();
+    let user = PrivateDir::new("sc-clap-user-dirs");
+    let user = user.0.clone();
+    // The user's folders change (the engine sets them on every read of its marks), with a scan already done.
+    soundcraft_clap_host::set_search_dirs(vec![user.clone()]);
+    soundcraft_clap_host::set_search_dirs(Vec::new());
+    assert!(soundcraft_clap_host::search_dirs().1.iter().any(|d| d == dir), "the added folder is still searched");
+    assert!(soundcraft_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "and its plugins still listed");
+}
+
+/// The plugins an added folder holds stay listed when another file is read again, even when that read fails.
+#[test]
+fn reading_another_file_again_keeps_the_added_folders_plugins() {
+    fixture_dir();
+    let junk = PrivateDir::new("sc-clap-junk");
+    let broken = junk.0.join("Broken.clap");
+    std::fs::write(&broken, b"not a plugin").unwrap();
+    assert!(soundcraft_clap_host::rescan_file(&broken).is_err());
+    assert!(soundcraft_clap_host::cached().unwrap_or_default().iter().any(|d| d.id == GAIN), "the fixture is still listed");
+}
+
+/// A folder only this test can write, made fresh (never one that was already there, which someone else could have
+/// filled with plugins) next to the test binary, and removed however the test ends.
+struct PrivateDir(std::path::PathBuf);
+
+impl PrivateDir {
+    fn new(prefix: &str) -> Self {
+        let exe = std::env::current_exe().expect("test binary path");
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |t| t.as_nanos());
+        let d = exe.parent().expect("test binary folder").join(format!("{prefix}-{}-{nanos}", std::process::id()));
+        #[cfg(unix)]
+        let made = std::os::unix::fs::DirBuilderExt::mode(&mut std::fs::DirBuilder::new(), 0o700).create(&d);
+        #[cfg(not(unix))]
+        let made = std::fs::DirBuilder::new().create(&d);
+        made.unwrap_or_else(|e| panic!("cannot make the fresh folder {}: {e}", d.display()));
+        PrivateDir(d)
+    }
+}
+
+impl Drop for PrivateDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }

@@ -14,19 +14,26 @@ use std::process::Command;
 fn harness(engine: soundcraft_engine::Engine) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(engine, None, Services::default());
     app.ui.window = MainWindow::Mix;
-    let mut h = Harness::builder().with_size(vec2(1400.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            app.logic(&ui.ctx().clone());
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1400.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(4);
     h
 }
 
 fn open(h: &mut Harness<SoundApp>, label: &str) {
     h.get_by_label(label).click();
+    h.run_steps(3);
+}
+
+/// An insert slot's quick menu: a right-click (a click on an empty slot opens the slot panel).
+fn open_quick(h: &mut Harness<SoundApp>, label: &str) {
+    h.get_by_label(label).click_secondary();
     h.run_steps(3);
 }
 
@@ -136,7 +143,7 @@ fn an_insert_menu_searches_as_soon_as_it_opens() {
     let reverbs = built_in(false, "reverb");
     assert!(reverbs.len() >= 2, "the test needs two built-in reverbs");
     let mut h = harness(vox());
-    open(&mut h, "Insert A for Vox");
+    open_quick(&mut h, "Insert A for Vox");
     type_text(&mut h, "reverb");
     assert!(h.query_by_label(reverbs[0].name).is_some(), "typing went to the search");
     assert!(h.query_by_label_contains("Dynamics").is_none(), "the matches replace the categories");
@@ -157,12 +164,12 @@ fn an_insert_menu_searches_as_soon_as_it_opens() {
 #[test]
 fn a_menu_opens_with_an_empty_search() {
     let mut h = harness(vox());
-    open(&mut h, "Insert B for Vox");
+    open_quick(&mut h, "Insert B for Vox");
     type_text(&mut h, "reverb");
     press(&mut h, Key::Escape);
     assert!(h.query_by_label(built_in(false, "reverb")[0].name).is_none(), "Escape closes the menu");
 
-    open(&mut h, "Insert B for Vox");
+    open_quick(&mut h, "Insert B for Vox");
     let category = format!("{:?}", soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap().category);
     assert!(h.query_by_label_contains(&category).is_some(), "the old search is gone, so the categories show");
     type_text(&mut h, "zzzz");
@@ -171,15 +178,15 @@ fn a_menu_opens_with_an_empty_search() {
     assert!(h.state().engine.session().tracks[0].mixer.inserts.iter().all(Option::is_none), "Enter without a match picks nothing");
 }
 
-/// Choosing a plugin from a category closes the menu, whether it was opened by a primary click on an empty slot or
-/// a secondary click on the now-filled slot.
+/// Choosing a plugin from a category closes the menu, whether it was opened on the empty slot or on the now-filled
+/// slot (a secondary click both times: a primary click on an empty slot opens the slot panel).
 #[test]
 fn picks_without_the_search_still_close_the_menu() {
     let first = soundcraft_dsp::plugins().iter().find(|p| !p.is_instrument).unwrap();
     let other = soundcraft_dsp::plugins().iter().find(|p| p.category == first.category && p.id != first.id).unwrap();
     let category = format!("{:?}", first.category);
     let mut h = harness(vox());
-    for (plugin, click) in [(first, egui::PointerButton::Primary), (other, egui::PointerButton::Secondary)] {
+    for (plugin, click) in [(first, egui::PointerButton::Secondary), (other, egui::PointerButton::Secondary)] {
         h.get_by_label("Insert C for Vox").click_button(click);
         h.run_steps(3);
         h.get_by_label(&category).hover();
@@ -213,7 +220,10 @@ fn an_instrument_menu_searches_as_soon_as_it_opens() {
     let mut h = harness(engine);
     h.state_mut().ui.mix_views.push("instruments".into());
     h.run_steps(2);
-    open(&mut h, "Instrument for Keys");
+    // A new instrument track has a built-in instrument: a click opens its window (#2242), and
+    // right-click opens the picker, as on a used insert.
+    h.get_by_label("Instrument for Keys").click_secondary();
+    h.run_steps(3);
     type_text(&mut h, "drum");
     press(&mut h, Key::Enter);
     let instrument = h.state().engine.session().tracks[0].instrument.clone().unwrap();
@@ -236,7 +246,7 @@ fn an_insert_search_on_an_instrument_track_picks_one_row() {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
     let mut h = harness(engine);
-    open(&mut h, "Insert A for Keys");
+    open_quick(&mut h, "Insert A for Keys");
     type_text(&mut h, query);
     assert!(h.query_by_label(&rows[hosted_instrument].label).is_some(), "the hosted instrument row is drawn");
     assert!(h.query_by_label(&rows[first_effect].label).is_some(), "the first effect row is drawn");
@@ -269,7 +279,7 @@ fn a_search_with_no_effect_matches_still_moves_the_highlight() {
     let mut engine = soundcraft_engine::Engine::default();
     engine.execute("track.new", &json!({"kind": "instrument", "name": "Keys"})).unwrap();
     let mut h = harness(engine);
-    open(&mut h, "Insert A for Keys");
+    open_quick(&mut h, "Insert A for Keys");
     type_text(&mut h, query);
     assert!(h.query_by_label(&rows[0].label).is_some(), "the first instrument row is drawn");
     assert!(h.query_by_label(&rows[1].label).is_some(), "the second instrument row is drawn");
@@ -292,7 +302,7 @@ fn send_and_output_menus_search_buses_as_soon_as_they_open() {
     let mut h = harness(engine);
     let bus = |h: &Harness<SoundApp>, name: &str| h.state().engine.session().busses.iter().find(|b| b.name == name).unwrap().id;
 
-    open(&mut h, "Send C for Vox");
+    open(&mut h, "c, Send C for Vox");
     type_text(&mut h, "del");
     assert!(h.query_by_label("Verb").is_none());
     press(&mut h, Key::Enter);
@@ -333,7 +343,7 @@ fn scripted_keys_reach_the_search_with_the_window_in_the_background() {
     let plates = built_in(false, "plate");
     let mut h = harness(vox());
     h.input_mut().focused = false;
-    open(&mut h, "Insert A for Vox");
+    open_quick(&mut h, "Insert A for Vox");
     type_text(&mut h, "plate");
     press(&mut h, Key::Enter);
     let insert = h.state().engine.session().tracks[0].mixer.inserts[0].clone().expect("Enter works without window focus, as typing does");
