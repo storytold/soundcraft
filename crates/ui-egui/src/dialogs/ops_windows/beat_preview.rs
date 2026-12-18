@@ -40,7 +40,7 @@ pub(super) struct BeatPreview {
     removed: BTreeSet<Samples>,
     points: Vec<Samples>,
     detected_count: usize,
-    usable: bool,
+    context: Option<Value>,
     page: usize,
     selected: Option<Samples>,
     draft: Samples,
@@ -57,7 +57,7 @@ impl BeatPreview {
             removed: BTreeSet::new(),
             points: Vec::new(),
             detected_count: 0,
-            usable: false,
+            context: None,
             page: 0,
             selected: None,
             draft,
@@ -66,7 +66,6 @@ impl BeatPreview {
 
     fn read(&mut self, sensitivity: f32, result: &Value) {
         self.sensitivity = sensitivity;
-        self.usable = true;
         self.detected = result["beats"].as_array().into_iter().flatten().filter_map(Value::as_i64).collect();
         self.detected_count = result["count"].as_u64().unwrap_or_default() as usize;
         self.update_points();
@@ -122,7 +121,7 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
         let committed = sensitivity.changed() || sensitivity.drag_stopped() || sensitivity.lost_focus() || focused && arrow_released;
         let refresh =
             !adjusting && committed && app.ops.beat_preview.as_ref().is_some_and(|preview| preview.source == source && preview.sensitivity != value);
-        let current = |preview: &BeatPreview| preview.usable && preview.source == source && preview.sensitivity == value;
+        let current = |preview: &BeatPreview| preview.context.is_some() && preview.source == source && preview.sensitivity == value;
         let mut analyze = false;
         let mut apply = false;
         ui.horizontal(|ui| {
@@ -133,10 +132,11 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
         });
         if analyze || refresh {
             let previous = app.ops.beat_preview.take();
-            let result = app.run("event.beat_detective", params(&source, value));
+            let result = app.run("event.beat_detective_apply", params(&source, value));
             match result {
-                Ok(result) => {
+                Ok(mut result) => {
                     let mut preview = previous.filter(|preview| preview.source == source).unwrap_or_else(|| BeatPreview::new(source.clone(), value));
+                    preview.context = result.as_object_mut().and_then(|result| result.remove("preview_context"));
                     preview.read(value, &result);
                     let count = preview.detected_count;
                     app.ops.beat_preview = Some(preview);
@@ -146,7 +146,7 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
                 }
                 Err(error) => {
                     let mut preview = previous.unwrap_or_else(|| BeatPreview::new(source.clone(), value));
-                    preview.usable = false;
+                    preview.context = None;
                     app.ops.beat_preview = Some(preview);
                     app.ops.beat_result = error;
                 }
@@ -159,7 +159,7 @@ pub(super) fn controls(ui: &mut egui::Ui, app: &mut SoundApp, range: Option<Boun
                 && let Some(preview) = &app.ops.beat_preview
             {
                 params["separation_points"] = json!(preview.points);
-                params["preview_context"] = json!({"session_serial": preview.source.session_serial, "revision": preview.source.revision});
+                params["preview_context"] = json!(preview.context);
             }
             app.ops.beat_result = app.run("event.beat_detective_apply", params).map_or_else(|e| e, |v| v.to_string());
         }

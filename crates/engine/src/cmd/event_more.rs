@@ -140,7 +140,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Apply Beat Analysis",
             [],
             None,
-            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample], preview_context?: {session_serial, revision}} — Analyze without either apply flag to get preview_context. Edited cuts require that context from the same live engine. Refuses more than 2000 cuts; tempo still comes from detection.",
+            "{tracks?, start?, end?, sensitivity?: 0.5, separate?: false, set_tempo?: false, separation_points?: [sample], preview_context?: object} — Analyze without either apply flag and echo the returned preview_context unchanged with edited cuts. It binds the running host, session revision, resolved tracks, sample range and sensitivity. Refuses more than 2000 cuts; tempo still comes from detection.",
             has_range,
             beat_detective_apply
         ),
@@ -726,18 +726,30 @@ fn beat_detective(e: &mut Engine, p: &Value) -> Result<Value> {
 }
 
 fn beat_detective_apply(e: &mut Engine, p: &Value) -> Result<Value> {
-    let command = BeatAnalysisCommand::PreviewApply;
-    if p.get("separation_points").is_some() {
-        let context = p.get("preview_context").ok_or_else(|| bad(command.id(), "edited cuts require `preview_context` from analysis"))?;
-        if context["session_serial"].as_u64() != Some(e.session_serial()) || context["revision"].as_u64() != Some(e.revision) {
-            return Err(bad(command.id(), "the Beat Analysis preview is stale; analyze the current session again"));
-        }
-    }
-    let mut result = run_beat_analysis(e, p, command)?;
-    if !bool_or(p, "separate", false) && !bool_or(p, "set_tempo", false) {
-        result["preview_context"] = json!({"session_serial": e.session_serial(), "revision": e.revision});
-    }
-    Ok(result)
+    run_beat_analysis(e, p, BeatAnalysisCommand::PreviewApply)
+}
+
+fn beat_preview_context(e: &Engine, id: &str, tracks: &[TrackId], range: Range, sensitivity: f32) -> Result<Value> {
+    // A fresh process can reuse the same session serial and revision.
+    static RUNTIME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    let runtime = if let Some(runtime) = RUNTIME.get() {
+        runtime
+    } else {
+        let mut bytes = [0; 16];
+        getrandom::fill(&mut bytes).map_err(|_| bad(id, "could not identify this running host for an editable Beat Analysis preview"))?;
+        RUNTIME.get_or_init(|| format!("{:032x}", u128::from_ne_bytes(bytes)))
+    };
+    let mut track_ids: Vec<_> = tracks.iter().map(|track| track.0).collect();
+    track_ids.sort_unstable();
+    Ok(json!({
+        "runtime": runtime,
+        "session_serial": e.session_serial(),
+        "revision": e.revision,
+        "tracks": track_ids,
+        "start": range.start,
+        "end": range.end,
+        "sensitivity": sensitivity.abs().to_bits(),
+    }))
 }
 
 fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) -> Result<Value> {
@@ -752,9 +764,21 @@ fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) ->
     }
     let separate = bool_or(p, "separate", false);
     let edited = beat_separation_points(id, r, separate, p.get("separation_points"))?;
+    let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
+    let previewing = command == BeatAnalysisCommand::PreviewApply && !separate && !bool_or(p, "set_tempo", false);
+    let context = if edited.is_some() {
+        let supplied = p.get("preview_context").ok_or_else(|| bad(id, "edited cuts require `preview_context` from analysis"))?;
+        if *supplied != beat_preview_context(e, id, &tracks, r, sens)? {
+            return Err(bad(id, "the Beat Analysis preview is stale; analyze again with the current session, range, tracks and sensitivity"));
+        }
+        None
+    } else if previewing {
+        Some(beat_preview_context(e, id, &tracks, r, sens)?)
+    } else {
+        None
+    };
     let s = e.session();
     let sr = s.sample_rate;
-    let sens = f32_or(p, "sensitivity", 0.5).clamp(0.0, 1.0);
     let audio_tracks = tracks.iter().filter_map(|id| s.track(*id)).filter(|t| t.kind.has_playlist() && !t.kind.is_midi());
     for track in audio_tracks.clone() {
         check_beat_analysis_render(s, id, track, r)?;
@@ -771,7 +795,11 @@ fn run_beat_analysis(e: &mut Engine, p: &Value, command: BeatAnalysisCommand) ->
             beats.push(h);
         }
     }
-    apply_beat_analysis(e, p, command, &tracks, r, &beats, edited.as_deref())
+    let mut result = apply_beat_analysis(e, p, command, &tracks, r, &beats, edited.as_deref())?;
+    if let Some(context) = context {
+        result["preview_context"] = context;
+    }
+    Ok(result)
 }
 
 fn check_beat_analysis_render(s: &Session, id: &str, track: &soundcraft_model::Track, range: Range) -> Result<()> {
@@ -1262,6 +1290,48 @@ mod tests {
         let preview = engine.execute(id, &bounds).unwrap();
         params["preview_context"] = preview["preview_context"].clone();
         assert_eq!(engine.execute(id, &params).unwrap()["separated"], 1);
+        assert!(engine.undo());
+    }
+
+    #[test]
+    fn edited_beat_cuts_require_the_preview_host_and_resolved_target() {
+        let id = "event.beat_detective_apply";
+        let mut engine = crate::demo::demo_engine();
+        let kick = engine.session().track_by_name("Kick").unwrap();
+        let kick_id = kick.id;
+        let snare_id = engine.session().track_by_name("Snare").unwrap().id;
+        let clip = kick.clips()[0].range();
+        let cut = clip.start + 12_345;
+        assert!(cut < clip.end);
+        let bounds = json!({"tracks": [kick_id.0, snare_id.0], "start": clip.start, "end": clip.end});
+        let preview = engine.execute(id, &bounds).unwrap();
+
+        let mut apply = bounds;
+        apply["separate"] = json!(true);
+        apply["separation_points"] = json!([cut]);
+        apply["preview_context"] = preview["preview_context"].clone();
+        let mut prior_host = apply.clone();
+        let runtime = preview["preview_context"]["runtime"].as_str().unwrap();
+        let other_prefix = if runtime.starts_with('0') { '1' } else { '0' };
+        prior_host["preview_context"]["runtime"] = json!(format!("{other_prefix}{}", &runtime[1..]));
+        let mut different_tracks = apply.clone();
+        different_tracks["tracks"] = json!([kick_id.0]);
+        let mut different_bounds = apply.clone();
+        different_bounds["start"] = json!(clip.start + 1);
+        let mut different_sensitivity = apply.clone();
+        different_sensitivity["sensitivity"] = json!(0.7);
+        let before = engine.session_arc();
+        let revision = engine.revision;
+        for changed in [prior_host, different_tracks, different_bounds, different_sensitivity] {
+            assert!(engine.execute(id, &changed).unwrap_err().to_string().contains("preview is stale"));
+            assert!(std::sync::Arc::ptr_eq(&engine.session_arc(), &before));
+            assert_eq!(engine.revision, revision);
+            assert!(!engine.can_undo());
+        }
+
+        apply["tracks"] = json!(["Snare", "Kick", "Snare"]);
+        assert!(engine.execute(id, &apply).unwrap()["separated"].as_u64().unwrap() > 0);
+        assert!(engine.session().track(kick_id).unwrap().clips().iter().any(|c| c.start == cut));
         assert!(engine.undo());
     }
 
