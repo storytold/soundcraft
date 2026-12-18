@@ -36,5 +36,83 @@ pub fn specs() -> Vec<CommandSpec> {
             let f = str_param(p, "format").and_then(soundcraft_time::TimeFormat::from_id).unwrap_or(s.edit.main_counter);
             Ok(json!({"text": s.format_position(at, f)}))
         }),
+        cmd!(query "session.templates", "List Session Templates", [], None, "{folder} → {templates: [{path, name, bpm, meter, sample_rate, tracks: [{name, kind, instrument?}], busses} | {path, name, error}]}", always, |_, p| {
+            let folder = str_param(p, "folder").filter(|f| !f.trim().is_empty()).ok_or_else(|| bad("session.templates", "`folder` required"))?;
+            Ok(json!({"templates": templates(std::path::Path::new(folder))}))
+        }),
     ]
+}
+
+/// The session templates in `folder` for File › New: its regular `.scraft` files with a Unicode name (`session.new`
+/// takes the path as text), by name, each with what it starts (tempo, meter, tracks, busses), or why it can't be read.
+/// None when the folder isn't there or the read root leaves it out.
+// shortcut: reads every template whole, fine for a folder of stripped templates; page it if folders grow large.
+fn templates(folder: &std::path::Path) -> Vec<Value> {
+    let mut files: Vec<(String, String)> = crate::io::folder_files(folder)
+        .into_iter()
+        .filter(|p| p.extension().is_some_and(|x| x == soundcraft_model::SESSION_EXTENSION))
+        .filter_map(|p| Some((p.file_stem()?.to_str()?.to_owned(), p.to_str()?.to_owned())))
+        .filter(|(name, _)| !name.starts_with('.'))
+        .collect();
+    files.sort_by_cached_key(|(name, _)| name.to_lowercase());
+    files.into_iter().map(|(name, path)| template_summary(name, path)).collect()
+}
+
+/// What the template at `path` starts, as [`templates`] lists it.
+fn template_summary(name: String, path: String) -> Value {
+    let read = crate::io::read_session_text(&path)
+        .and_then(|text| soundcraft_model::Session::from_json(&text).map_err(|err| crate::EngineError::Io(err.to_string())));
+    let s = match read {
+        Ok(s) => s,
+        Err(err) => return json!({"path": path, "name": name, "error": err.to_string()}),
+    };
+    let meter = s.tempo.meter_at_tick(0);
+    let tracks: Vec<Value> = s
+        .tracks
+        .iter()
+        .filter(|t| t.kind != soundcraft_model::TrackKind::Master)
+        .map(|t| json!({"name": t.name, "kind": t.kind, "instrument": t.instrument.as_ref().map(|i| &i.plugin)}))
+        .collect();
+    json!({
+        "path": path,
+        "name": name,
+        "bpm": s.tempo.tempo_at_tick(0),
+        "meter": format!("{}/{}", meter.numerator, meter.denominator),
+        "sample_rate": s.sample_rate.hz(),
+        "tracks": tracks,
+        "busses": s.busses.iter().map(|b| &b.name).collect::<Vec<_>>(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Engine;
+    use serde_json::json;
+
+    #[test]
+    fn templates_lists_the_folders_sessions_by_name_and_says_why_one_cannot_be_read() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-templates-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("folder.scraft")).unwrap();
+        let mut e = Engine::default();
+        e.execute("event.tempo", &json!({"bpm": 150.0, "at": 0})).unwrap();
+        e.execute("track.new", &json!({"name": "Kick", "kind": "instrument"})).unwrap();
+        e.execute("session.save_template", &json!({"path": dir.join("hard techno.scraft").to_string_lossy()})).unwrap();
+        e.execute("session.save_template", &json!({"path": dir.join("Ambient.scraft").to_string_lossy()})).unwrap();
+        std::fs::write(dir.join("Broken.scraft"), b"not a session").unwrap();
+        std::fs::write(dir.join("notes.txt"), b"not a template").unwrap();
+
+        let r = e.execute("session.templates", &json!({"folder": dir.to_string_lossy()})).unwrap();
+        let list = r["templates"].as_array().unwrap();
+        let names: Vec<&str> = list.iter().map(|t| t["name"].as_str().unwrap()).collect();
+        assert_eq!(names, ["Ambient", "Broken", "hard techno"], "sessions only, by name whatever the case; a folder is no template");
+        assert!(list[1]["error"].is_string(), "the unreadable one says why");
+        let hard = &list[2];
+        assert!((hard["bpm"].as_f64().unwrap() - 150.0).abs() < 1e-6);
+        assert!(hard["tracks"].as_array().unwrap().iter().any(|t| t["name"] == "Kick"));
+
+        let gone = e.execute("session.templates", &json!({"folder": dir.join("missing").to_string_lossy()})).unwrap();
+        assert!(gone["templates"].as_array().unwrap().is_empty(), "no folder, no templates");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

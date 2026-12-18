@@ -20,7 +20,7 @@ mod strip_silence;
 use audiosuite::SPEED_RAMP_CHOICES;
 use audiosuite::audiosuite_window;
 pub use files::{NotUnicode, ask_to_save, open_path, open_session_bytes, run_or_ask, takes_path, unicode};
-use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog};
+use files::{OPEN_PENDING, default_dir, open_pending_session, path_dialog, templates_folder};
 use strip_silence::{AUTO_NAME_LABELS, STRIP_NAME_LABELS, StripRectangles, StripValues, auto_rename_action, strip_name_fields, strip_silence_action};
 pub use strip_silence::{StripRects, strip_silence_rectangles};
 
@@ -169,6 +169,9 @@ pub struct Dialogs {
     /// clip's id to another one: a rename form is for its track or clips as they were, so the same ids afterwards open a
     /// form of their own rather than the old one with its draft, and an answer the old form had is not applied to them.
     ids_epoch: u64,
+    /// The user's session templates folder (native apps set it): New Session lists the templates in it, and Save As
+    /// Template starts there.
+    pub template_dir: Option<std::path::PathBuf>,
 }
 
 impl Dialogs {
@@ -383,7 +386,13 @@ impl Dialogs {
         }
         self.after_save = None;
         self.link_audio = false;
-        let home = default_dir();
+        let mut home = default_dir();
+        // Save As Template starts in the templates folder New Session lists, made the first time it is needed.
+        if id == "session.save_template"
+            && let Some(dir) = self.template_dir.as_deref().and_then(templates_folder)
+        {
+            home = dir;
+        }
         let name = e.session().name.clone();
         let d = match id {
             "clip.clear" => {

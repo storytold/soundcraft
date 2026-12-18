@@ -381,6 +381,41 @@ fn file_new_starts_from_a_template_picked_by_keyboard() {
 }
 
 #[test]
+fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_arrow_keys() {
+    let dir = std::env::temp_dir().join(format!("sc-ui-template-list-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("Hard Techno.scraft");
+    let mut maker = soundcraft_engine::Engine::default();
+    maker.execute("event.tempo", &json!({"bpm": 150.0, "at": 0})).unwrap();
+    maker.execute("track.new", &json!({"name": "HT Drums", "kind": "instrument"})).unwrap();
+    maker.execute("session.save_template", &json!({"path": file.to_string_lossy()})).unwrap();
+
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    app.dialogs.template_dir = Some(dir.clone());
+    menus::invoke_menu(&mut app, "session.new", "File > New...");
+    let mut h = harness(app);
+    // Blank, Demo, then the folder's template: the arrows move two down from Blank, Enter picks.
+    assert!(h.query_by_label_contains("150  Hard Techno").is_some(), "the template is listed, tempo first");
+    h.get_by_role_and_label(Role::RadioButton, "Blank session").focus();
+    h.run_steps(2);
+    for key in [Key::ArrowDown, Key::ArrowDown, Key::Enter] {
+        h.event(Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: Modifiers::NONE });
+        h.run_steps(1);
+        h.event(Event::Key { key, physical_key: None, pressed: false, repeat: false, modifiers: Modifiers::NONE });
+        h.run_steps(2);
+    }
+    assert!(matches!(&h.state().dialogs.open, Some(Dialog::NewSession { template, .. }) if *template == file.to_string_lossy()));
+    // What the template starts is said as the pick changes.
+    let said: Vec<String> = h.query_all_by_role(Role::Status).filter_map(|n| egui_kittest::kittest::NodeT::accesskit_node(&n).label()).collect();
+    assert!(said.iter().any(|l| l.starts_with("Hard Techno:") && l.contains("150 BPM")), "{said:?}");
+    enter_on(&mut h, "Create");
+    assert_eq!(h.state().dialogs.open_name(), None);
+    assert!(h.state().engine.session().track_by_name("HT Drums").is_some(), "the picked template's tracks");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn a_template_that_cannot_be_used_keeps_the_new_session_form_open() {
     let missing = std::env::temp_dir().join(format!("sc-ui-template-missing-{}", std::process::id())).join("Gone.scraft");
     let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
