@@ -487,6 +487,10 @@ pub fn bounce_path(path: &str, format: EncodeFormat) -> std::path::PathBuf {
     if named == Some(format) { p.to_path_buf() } else { p.with_extension(format.extension()) }
 }
 
+fn bounce_format_label(format: EncodeFormat) -> &'static str {
+    if format == EncodeFormat::Mp3 { "MP3" } else { format.container().name() }
+}
+
 /// The Bounce form's file row: a path field and a Browse button that also picks the format.
 fn bounce_file_row(app: &mut SoundApp, ui: &mut egui::Ui, path: &mut String, format: &mut EncodeFormat) {
     ui.horizontal(|ui| {
@@ -764,23 +768,27 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
                     bounce_file_row(app, ui, path, format);
                     ui.horizontal(|ui| {
-                        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(format.container().name()).show_ui(ui, |ui| {
-                            for &f in EncodeFormat::ALL {
-                                ui.selectable_value(format, f, f.container().name());
+                        egui::ComboBox::from_label(crate::localization::text("Format")).selected_text(bounce_format_label(*format)).show_ui(ui, |ui| {
+                            for &f in EncodeFormat::ALL.iter().filter(|f| f.is_built()) {
+                                ui.selectable_value(format, f, bounce_format_label(f));
                             }
                         });
-                        egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
-                            for b in ["16", "24", "32f"] {
-                                ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
-                            }
-                        });
+                        if !format.is_lossy() {
+                            egui::ComboBox::from_label(crate::localization::text("Bit Depth")).selected_text(format!("{bit_depth}-bit")).show_ui(ui, |ui| {
+                                for b in ["16", "24", "32f"] {
+                                    ui.selectable_value(bit_depth, b.to_string(), crate::localized_format!("{b}-bit", b = b));
+                                }
+                            });
+                        }
                     });
                     crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
                     // 32-bit float keeps every sample as it is: there is nothing to dither.
-                    ui.add_enabled_ui(bit_depth.as_str() != "32f", |ui| {
-                        crate::widgets::checkbox(ui, dither, crate::localization::text("Dither (TPDF)"))
-                            .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
-                    });
+                    if !format.is_lossy() {
+                        ui.add_enabled_ui(bit_depth.as_str() != "32f", |ui| {
+                            crate::widgets::checkbox(ui, dither, crate::localization::text("Dither (TPDF)"))
+                                .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
+                        });
+                    }
                     ui.label(
                         egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
                             .small()
@@ -1202,6 +1210,12 @@ fn loop_length(s: &Session, text: &str, format: soundcraft_time::TimeFormat, sta
 mod tests {
     use super::*;
     use crate::dialogs::new_tracks::set_new_track_kind;
+
+    #[test]
+    fn bounce_path_uses_the_selected_mp3_extension() {
+        let path = bounce_path("Mix.wav", EncodeFormat::Mp3);
+        assert_eq!(path.file_name().and_then(std::ffi::OsStr::to_str), Some("Mix.mp3"));
+    }
 
     /// Opens and settles the dialog for a chosen desktop operating system.
     fn tracks_dialog(os: egui::os::OperatingSystem) -> (egui::Context, SoundApp) {

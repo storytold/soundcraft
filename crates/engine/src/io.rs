@@ -375,7 +375,7 @@ pub struct Bounce {
     gain: f32,
     peak: f32,
     meter: soundcraft_dsp::meter::LoudnessMeter,
-    /// The file has an integer bit depth, so the encoder clips to full scale (a float file keeps its headroom).
+    /// Integer PCM and lossy outputs clip to full scale; float PCM keeps its headroom.
     integer: bool,
     enc: Option<craft_audio::FileEncoder<Out>>,
     reads: Vec<(soundcraft_model::SourceId, u64)>,
@@ -456,7 +456,7 @@ impl Bounce {
             peak: 0.0,
             meter,
             enc: Some(enc),
-            integer: opts.bit_depth != craft_audio::BitDepth::Float32,
+            integer: opts.format.is_lossy() || opts.bit_depth != craft_audio::BitDepth::Float32,
             reads,
             failed: None,
         })

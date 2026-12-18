@@ -140,17 +140,22 @@ fn bounce_stems_rejects_unsupported_formats_before_writing() {
     let dir = std::env::temp_dir().join(format!("sc-stems-unsupported-format-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir(&dir).unwrap();
-    let stems = dir.join("stems");
     let mut e = Engine::default();
     e.execute("track.new", &json!({"count": 1, "name": "Tone", "format": "mono"})).unwrap();
-    let result = e.execute("file.bounce_stems", &json!({"dir": stems, "format": "not-a-format", "start": 0, "end": 1}));
-    let created_output = stems.exists();
-    // Own this directory exclusively; remove any baseline output before the assertion can fail.
+    let unsupported = dir.join("unknown");
+    let unknown_result = e.execute("file.bounce_stems", &json!({"dir": unsupported, "format": "not-a-format", "start": 0, "end": 1}));
+    assert!(!dir.join("unknown").exists(), "an unsupported format must not create the output directory");
+    let mp3 = dir.join("mp3");
+    let mp3_result = e.execute("file.bounce_stems", &json!({"dir": mp3, "format": "mp3", "start": 0, "end": 1}));
+    let created_mp3 = dir.join("mp3").exists();
+    // Own this directory exclusively; remove any baseline output before the assertions can fail.
     std::fs::remove_dir_all(&dir).unwrap();
-    let err = result.map(|_| ()).unwrap_err();
-    assert!(err.to_string().contains("cannot write `not-a-format`"), "{err}");
-    assert!(err.to_string().contains("supported: wav"), "{err}");
-    assert!(!created_output, "an unsupported format must not create the output directory");
+    let unknown_err = unknown_result.map(|_| ()).unwrap_err();
+    assert!(unknown_err.to_string().contains("cannot write `not-a-format`"), "{unknown_err}");
+    assert!(unknown_err.to_string().contains("supported: wav, aiff, flac"), "{unknown_err}");
+    let mp3_err = mp3_result.map(|_| ()).unwrap_err();
+    assert!(mp3_err.to_string().contains("cannot write `mp3` files (supported: wav, aiff, flac)"), "{mp3_err}");
+    assert!(!created_mp3, "Bounce Stems must not gain MP3 as an output format");
 }
 
 #[test]
@@ -205,15 +210,33 @@ fn bounce_refuses_formats_it_cannot_write() {
     let mut e = Engine::default();
     let dir = std::env::temp_dir().join(format!("sc-bounce-ext-{}", std::process::id()));
     assert!(std::fs::create_dir_all(&dir).is_ok());
-    for name in ["mix.mp3", "mix.ogg", "mix.xyz"] {
+    for name in ["mix.ogg", "mix.xyz"] {
         let path = dir.join(name);
         let err = e.execute("file.bounce_mix", &json!({"path": path.to_string_lossy(), "start": 0, "end": 480})).map(|_| ()).unwrap_err();
-        assert!(err.to_string().contains("supported: wav"), "{name}: {err}");
+        assert!(err.to_string().contains("supported: "), "{name}: {err}");
+        assert!(err.to_string().contains("mp3"), "{name}: {err}");
         assert!(!path.exists(), "{name} must not be written");
     }
     let ok = dir.join("mix.flac");
     assert!(e.execute("file.bounce_mix", &json!({"path": ok.to_string_lossy(), "start": 0, "end": 480})).is_ok());
     assert!(std::fs::remove_dir_all(&dir).is_ok());
+}
+
+#[test]
+fn bounce_mix_writes_mp3_for_a_supported_output() {
+    let dir = std::env::temp_dir().join(format!("sc-bounce-mp3-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let wav = tone_wav(&dir, "tone.wav");
+    let mut e = Engine::default();
+    e.execute("file.import_audio", &json!({"path": wav})).unwrap();
+    let path = dir.join("mix.mp3");
+    e.execute("file.bounce_mix", &json!({"path": path.to_string_lossy(), "start": 0, "end": 4800, "fold_down": "stereo"})).unwrap();
+    let (info, audio) = craft_audio::decode(&std::fs::read(&path).unwrap(), None).unwrap();
+    assert_eq!(info.codec, craft_audio::CodecId::Mp3);
+    assert_eq!(audio.channels.len(), 2);
+    assert!(audio.channels.iter().flatten().any(|sample| sample.abs() > 0.01));
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 #[test]
