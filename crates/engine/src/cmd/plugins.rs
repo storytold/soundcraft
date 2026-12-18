@@ -122,11 +122,9 @@ fn warned(e: &mut Engine, p: &Value, f: impl FnOnce(&mut Engine, &Value) -> Resu
         }
         Err(err) => return Err(err),
     };
-    if !warnings.is_empty() {
-        v["warnings"] = json!(warnings);
-        if new > warnings.len() {
-            v["warnings_dropped"] = json!(new - warnings.len());
-        }
+    v["warnings"] = json!(warnings);
+    if new > warnings.len() {
+        v["warnings_dropped"] = json!(new - warnings.len());
     }
     Ok(v)
 }
@@ -493,7 +491,7 @@ fn set_mark(e: &mut Engine, p: &Value, mark: Mark) -> Result<Value> {
         SetOutcome::Done { value, saved: Err(why) } => {
             // Without a settings folder there is nothing to report: the result says it.
             if e.plugin_marks.has_dir() {
-                e.message(format!("plugin favorites not saved: {why}"));
+                e.message(format!("plugin {key} mark not saved: {why}"));
             }
             (value, false)
         }
@@ -1107,7 +1105,7 @@ mod tests {
         let warnings = v["warnings"].as_array().cloned().unwrap_or_default();
         assert!(warnings.iter().any(|w| w.as_str().is_some_and(|w| w.contains("plugin favorites"))), "{v}");
         let clean = e.execute("plugins.list", &json!({})).unwrap();
-        assert!(clean.get("warnings").is_none(), "no warning once the file was moved aside: {clean}");
+        assert_eq!(clean["warnings"], json!([]), "no warning once the file was moved aside: {clean}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1587,5 +1585,38 @@ mod tests {
         });
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&agent);
+    }
+
+    /// A mark the catalog refuses (a toggle on a plugin nothing lists) changes nothing, so it isn't counted.
+    #[test]
+    fn a_refused_mark_does_not_count_as_a_change() {
+        let dir = settings_dir("refused-count");
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        e.execute("plugins.list", &json!({})).unwrap();
+        let before = e.plugin_changes();
+        assert!(e.execute("plugins.set_favorite", &json!({"plugin": "no-such-plugin"})).is_err());
+        assert_eq!(e.plugin_changes(), before, "refused, nothing changed");
+        e.execute("plugins.set_favorite", &json!({"plugin": "compressor"})).unwrap();
+        assert!(e.plugin_changes() > before, "a mark that is set counts");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A broken settings file met while another save holds the lock is left where it is at once, not waited for.
+    #[test]
+    fn a_broken_file_is_not_waited_on_while_the_save_lock_is_held() {
+        let dir = settings_dir("broken-busy");
+        let file = dir.join(crate::plugin_catalog::PREFS_FILE);
+        std::fs::write(&file, "{broken").unwrap();
+        let held = crate::io::try_lock_file(dir.join(crate::plugin_catalog::LOCK_FILE)).unwrap();
+        assert!(held.is_some(), "the test takes the lock");
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let started = std::time::Instant::now();
+        e.execute("plugins.list", &json!({})).unwrap();
+        assert!(started.elapsed() < crate::plugin_catalog::LOCK_WAIT, "the list didn't wait out the lock");
+        assert!(file.exists(), "the file stays for a later read");
+        drop(held);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -99,8 +99,8 @@ pub struct PluginEntry {
 }
 
 /// Every plugin the engine knows about now: the built-in ones, then hosted ones. Hosted lists
-/// come from the hosts' last scan; with `scan` each host reads its folders as they are now for new and changed files
-/// (the first scan loads every plugin binary, so it can take a while).
+/// come from the hosts' last scan; with `scan` a host that hasn't scanned yet scans (the first scan loads every
+/// plugin binary, so it can take a while), and one that has keeps its list.
 pub fn entries(scan: bool) -> Vec<PluginEntry> {
     entries_with(scan, |_| true)
 }
@@ -127,7 +127,7 @@ pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry>
     if scan_clap || scan_vst3 {
         guard_hosts();
     }
-    let clap = if scan_clap { soundcraft_clap_host::scan_new() } else { soundcraft_clap_host::cached().unwrap_or_default() };
+    let clap = if scan_clap { soundcraft_clap_host::scan() } else { soundcraft_clap_host::cached().unwrap_or_default() };
     out.extend(clap.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
@@ -138,7 +138,7 @@ pub fn entries_with(scan: bool, on: impl Fn(Format) -> bool) -> Vec<PluginEntry>
         version: d.version,
         path: Some(d.path.display().to_string()),
     }));
-    let vst3 = if scan_vst3 { soundcraft_vst3_host::scan_new() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
+    let vst3 = if scan_vst3 { soundcraft_vst3_host::scan() } else { soundcraft_vst3_host::cached().unwrap_or_default() };
     out.extend(vst3.into_iter().map(|d| PluginEntry {
         id: d.id,
         name: d.name,
@@ -349,16 +349,30 @@ impl PluginMarks {
             self.readable = true;
             return None;
         }
-        match bytes.and_then(|b| serde_json::from_slice::<SavedMarks>(&b).map_err(|e| e.to_string())) {
+        // Whether the file itself is the problem (too large, not the marks' JSON), as against a read that failed now
+        // (a permission or sharing error): that one keeps the marks last read, as a file that can't be opened does.
+        let parsed = match bytes {
+            Ok(b) => serde_json::from_slice::<SavedMarks>(&b).map_err(|e| (e.to_string(), true)),
+            Err(e) => {
+                let broken = e == too_large();
+                Err((e, broken))
+            }
+        };
+        match parsed {
             Ok(marks) => {
                 (self.disk, self.content, self.readable) = (marks, content, true);
                 None
             }
-            Err(e) => {
+            Err((e, false)) => {
+                self.content = None;
+                Some(format!("plugin favorites not read: {}: {e}", path.display()))
+            }
+            Err((e, true)) => {
                 (self.disk, self.content) = (SavedMarks::default(), None);
                 // Moved aside under the save lock, and only if it is still unusable then: a save
                 // that replaced it meanwhile is never moved out of the way.
-                let lock = if held { None } else { SaveLock::take(&dir).ok() };
+                // Never waiting for it: while another save holds the lock the file is left, and read again next time.
+                let lock = if held { None } else { SaveLock::try_take(&dir).ok() };
                 let aside = if held || lock.is_some() { free_aside_name(&dir) } else { None };
                 let kept = match aside {
                     Some(aside) if unusable(&path) => match crate::io::rename_path(&path, &aside) {
@@ -464,7 +478,6 @@ impl PluginMarks {
     /// mark may only be cleared (a plugin the catalog doesn't know). When the file can't be
     /// written the change still holds for this run, and the reason comes back.
     pub fn set(&mut self, mark: Mark, id: &str, value: Option<bool>, may_mark: bool) -> SetOutcome {
-        self.changes += 1;
         let pending = self.unsaved.iter().position(|(m, i, _)| *m == mark && i == id).map(|at| self.unsaved.remove(at));
         // A toggle of a mark this run couldn't save flips that mark, not the file's.
         let value = value.or_else(|| pending.as_ref().map(|(_, _, v)| !*v));
@@ -487,6 +500,8 @@ impl PluginMarks {
                 (value, Err(why))
             }
         };
+        // Counted once the mark is set (or kept for the run): a refused one changes nothing.
+        self.changes += 1;
         SetOutcome::Done { value, saved }
     }
 

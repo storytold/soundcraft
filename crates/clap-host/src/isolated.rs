@@ -489,7 +489,7 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Outcome::NotStarted(format!("cannot start the plugin scanner: {e}")),
+        Err(e) => return Outcome::NotStarted(format!("{NOT_STARTED} {e}")),
     };
     // Read on another thread, so a large shell plugin's answer can't fill the pipe and block the
     // helper. Never joined: it ends at end of file, at the answer or at the output limit.
@@ -502,7 +502,7 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
         .map(|out| std::thread::Builder::new().name("plugin-scan-read".into()).spawn(move || read_result(out, &tx, &reader_cancel)));
     if !matches!(reader, Some(Ok(_))) {
         stop(&mut child);
-        return Outcome::NotStarted("cannot start the plugin scanner: no output reader".to_string());
+        return Outcome::NotStarted(format!("{NOT_STARTED} no output reader"));
     }
     // Whatever happens, the reader stops soon after this returns, even if a process the plugin
     // started keeps the pipe open.
@@ -576,6 +576,15 @@ pub(crate) enum CacheUse {
     /// Ignore what is cached for these files, and save their fresh results, keeping every other file's entry (one
     /// file read again).
     Refresh,
+}
+
+/// What a scan's message begins with when the scanner couldn't start a helper for a file.
+const NOT_STARTED: &str = "cannot start the plugin scanner:";
+
+/// Is `why`, a failure kept for a file, one of a helper that could not be started? That is not the plugin's doing,
+/// so a later scan reads the file again.
+pub(crate) fn failed_to_start(why: &str) -> bool {
+    why.contains(NOT_STARTED)
 }
 
 /// Scans `bundles` in helpers (or from the cache): what each holds, or why it wasn't read, in file order. Needs

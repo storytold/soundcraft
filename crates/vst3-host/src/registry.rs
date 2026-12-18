@@ -287,10 +287,12 @@ impl Drop for ScanOwner {
     }
 }
 
-/// The scanned list, scanning first if needed. A caller that finds a scan already running waits for it rather than
-/// starting a second one.
-fn ensure_scanned(r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Registry> {
-    let mut r = wait_idle(r);
+/// The scanned list, scanning first if needed. A caller that finds the first scan already running waits for it rather
+/// than starting a second one; once a list exists it is returned at once, whatever scan is reading meanwhile.
+fn ensure_scanned(mut r: MutexGuard<'static, Registry>) -> MutexGuard<'static, Registry> {
+    while r.scanned.is_none() && r.scanning {
+        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
+    }
     if r.scanned.is_some() {
         return r;
     }
@@ -314,8 +316,15 @@ fn scan_into(r: MutexGuard<'static, Registry>, keep_known: bool, force: bool) ->
         (false, true) => crate::isolated::CacheUse::Refresh,
     };
     let todo: Vec<PathBuf> = plan.todo.iter().map(|(p, _)| p.clone()).collect();
-    let (mut r, results) = read_files(r, &todo, cache_use, force);
-    apply_scan(&mut r, plan, results, !crate::isolated::enabled(), Bundle::is_loaded);
+    let in_process = !crate::isolated::enabled();
+    // Which files' code is loaded is asked right after the reads, with the registry still unlocked: a plugin's load
+    // holds that check's lock while its init runs, which must not hold up the registry's other callers.
+    let (mut r, (results, loaded)) = unlocked(r, force, || {
+        let results = read_files_now(&todo, cache_use);
+        let loaded: HashSet<PathBuf> = if in_process { HashSet::new() } else { todo.iter().filter(|p| Bundle::is_loaded(p)).cloned().collect() };
+        (results, loaded)
+    });
+    apply_scan(&mut r, plan, results, in_process, |p| loaded.contains(p));
     r
 }
 
@@ -414,7 +423,7 @@ fn plan_scan(r: &Registry, found: Vec<(PathBuf, Stamp)>, closed: &[PathBuf], kee
         }
         if keep_known
             && stamp.0.is_some()
-            && let Some(f) = r.failures.get(&path).filter(|(s, _)| *s == stamp)
+            && let Some(f) = r.failures.get(&path).filter(|(s, why)| *s == stamp && !crate::isolated::failed_to_start(why))
         {
             failures.insert(path, f.clone());
             continue;
@@ -519,7 +528,8 @@ pub fn scan_new() -> Vec<Vst3Descriptor> {
 
 /// Reads one file again, whatever its modified time. Returns how many plugins it holds, or why it failed.
 pub fn rescan_file(path: &Path) -> Result<usize, Vst3Error> {
-    let r = ensure_scanned(lock());
+    // Reading the file marks the registry as scanning, so it waits for any scan reading meanwhile.
+    let r = wait_idle(ensure_scanned(lock()));
     let fixed = in_fixed_folder(path, paths::default_search_paths().into_iter().chain(r.extra_dirs.iter().cloned()));
     if !fixed && !may_load(path) {
         return Err(Vst3Error::Load(path.display().to_string(), "it is outside the folders this caller may read".into()));
@@ -1121,5 +1131,20 @@ mod tests {
         assert!(r.failures.contains_key(&path), "the new failure is reported");
         assert!(!r.files.contains_key(&path), "failed now, the plugins kept from before go");
         assert!(!r.scanned.iter().flatten().any(|d| d.id == "vst3:p"));
+    }
+
+    /// A file whose helper could not be started is read again by a scan that keeps what is known; one that failed
+    /// on its own account stays failed until it changes.
+    #[test]
+    fn a_scan_for_new_retries_a_file_whose_helper_did_not_start() {
+        let path = PathBuf::from("P.vst3");
+        let mut r = Registry::default();
+        let failed = |why: &str| (at(1), format!("cannot load plugin P.vst3: {why}"));
+        r.failures.insert(path.clone(), failed("was not scanned: cannot start the plugin scanner: no memory"));
+        let plan = plan_scan(&r, vec![(path.clone(), at(1))], &[], true, |_| false);
+        assert_eq!(plan.todo.len(), 1, "read again, it was not the plugin's doing");
+        r.failures.insert(path.clone(), failed("it is not a plugin"));
+        let plan = plan_scan(&r, vec![(path.clone(), at(1))], &[], true, |_| false);
+        assert!(plan.todo.is_empty() && plan.failures.contains_key(&path), "a failure of its own stays until the file changes");
     }
 }
