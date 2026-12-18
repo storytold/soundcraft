@@ -129,7 +129,7 @@ When you close a gap, delete its entry (or shrink it) in the same PR, and bump t
   more than one edit or with gaps, and varying gain (bypassed; only static gain is kept); original
   transition curves, plugin and pan automation, mixed-rate AAF import, mixer settings and automation in AAF export; OMF import and export; opening or saving `.ptx`/`.ptf`; Media
   Composer–compatible sessions (#40). Our session format is `.scraft` JSON.
-- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Exporting a session back to editorial remains open.
+- **Impact:** a main-format requirement for beta. AAF support depends on media and edit types. Still open: OMF export, and checking AAF export in third-party DAWs.
 - **Estimate:** AAF/OMF import + export ≈ 50–90 h (FilmCraft already writes AAF/OMF; we can learn
   from it but not share code). `.ptx` is proprietary and undocumented: owner decision on whether
   black-box format study is in the clean-room rules; not included in the estimate.

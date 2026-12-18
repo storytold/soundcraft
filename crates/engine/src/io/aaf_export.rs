@@ -176,10 +176,12 @@ pub(crate) fn export_aaf(e: &Engine, path: &str, only: Option<&[TrackId]>, p: &V
             "too much audio to embed in one AAF: export with audio files instead"
         }));
     }
-    if export.media.iter().any(|media| frames(session, media) > MAX_CHANNEL_FRAMES) {
-        return Err(bad(
-            "an audio channel is too long to encode in memory. Both modes use the full recording, even for a short edit, so splitting a clip does not help. Consolidate the clip, or use a shorter recording",
-        ));
+    if let Some(media) = export.media.iter().find(|media| frames(session, media) > MAX_CHANNEL_FRAMES) {
+        return Err(bad(if matches!(media, Media::Stretched { .. }) {
+            "a time-stretched clip is too long to encode in memory. Split it into shorter clips"
+        } else {
+            "an audio channel is too long to encode in memory. Both modes use the full recording, even for a short edit, so splitting a clip does not help. Consolidate the clip, or use a shorter recording"
+        }));
     }
     let mut written = Written::default();
     let replace = p.get("replace").and_then(Value::as_bool).unwrap_or(false);

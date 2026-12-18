@@ -50,6 +50,8 @@ mod aaf_output {
             // Serialize cooperating exporters from version capture through publication.
             // A waiter must reopen the path after a rename, never reuse the old inode.
             file.try_lock().map_err(|e| bad(format!("{}: cannot lock AAF for replacement ({e})", path.display())))?;
+            // Refuse a target that cannot be replaced now, not after a long export has been written.
+            check_replaceable(&path, &file).map_err(|e| bad(format!("{}: {e}", path.display())))?;
             let stamp = super::AafStamp::new(&file)?;
             Some((same_file::Handle::from_file(file).map_err(|e| bad(e.to_string()))?, stamp))
         } else {
@@ -73,6 +75,39 @@ mod aaf_output {
         // Exclusive creation also protects a destination that appeared during encoding.
         let path = target.to_str().ok_or_else(|| bad("the AAF path is not valid Unicode"))?;
         write_new_file(path, bytes)
+    }
+
+    // The checks that do not depend on the new bytes, run before any audio is written: the same
+    // ones `stage_replacement` makes, with a probe file in the folder standing in for its stage.
+    #[cfg(unix)]
+    fn check_replaceable(target: &Path, original: &std::fs::File) -> std::io::Result<()> {
+        use std::io::{Error, ErrorKind};
+        use std::os::unix::fs::MetadataExt;
+        let meta = std::fs::symlink_metadata(target)?;
+        if !meta.is_file() {
+            return Err(Error::other("not a regular file"));
+        }
+        if meta.permissions().readonly() {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
+        if original.metadata()?.nlink() > 1 {
+            return Err(super::hard_link_export_error());
+        }
+        let dir = target.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        let probe = tempfile::NamedTempFile::new_in(dir)?;
+        #[cfg(all(unix, not(target_os = "freebsd")))]
+        check_acl(target, probe.path())?;
+        check_owner(&meta, probe.as_file())
+    }
+
+    #[cfg(unix)]
+    fn check_owner(original: &std::fs::Metadata, staged: &std::fs::File) -> std::io::Result<()> {
+        use std::os::unix::fs::MetadataExt;
+        let new = staged.metadata()?;
+        if (original.uid(), original.gid()) != (new.uid(), new.gid()) {
+            return Err(std::io::Error::other("cannot preserve AAF ownership; choose a new export path"));
+        }
+        Ok(())
     }
 
     #[cfg(unix)]
@@ -99,10 +134,7 @@ mod aaf_output {
         #[cfg(all(unix, not(target_os = "freebsd")))]
         check_acl(target, staged.path())?;
         write(staged.as_file_mut())?;
-        let new = staged.as_file().metadata()?;
-        if (meta.uid(), meta.gid()) != (new.uid(), new.gid()) {
-            return Err(Error::other("cannot preserve AAF ownership; choose a new export path"));
-        }
+        check_owner(&meta, staged.as_file())?;
         staged.as_file().set_permissions(std::fs::Permissions::from_mode(meta.mode() & 0o777))?;
         staged.as_file().sync_all()?;
         let current = std::fs::symlink_metadata(target)?;
@@ -245,8 +277,7 @@ mod aaf_output {
                 }
                 rustix::fs::setxattr(&file, "system.posix_acl_access", &acl, rustix::fs::XattrFlags::empty()).unwrap();
             }
-            let dest = destination(file.to_str().unwrap(), true).unwrap();
-            let err = publish(dest, b"replacement").unwrap_err();
+            let err = destination(file.to_str().unwrap(), true).err().unwrap();
             assert!(err.to_string().contains("access control list"), "{err}");
             assert_eq!(std::fs::read(&file).unwrap(), b"old");
             assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
