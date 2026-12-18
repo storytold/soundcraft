@@ -3692,3 +3692,172 @@ fn muting_a_delayed_hosted_instrument_lets_nothing_past_the_master_inserts() {
         assert!(loudest(&out) <= through_master * 1.01, "block {b}: delayed audio skipped the master inserts");
     }
 }
+
+/// An instrument that sounds only in the first block it processes.
+struct OneShot {
+    inner: Box<dyn Plugin>,
+    sounded: bool,
+}
+
+impl OneShot {
+    fn new() -> Self {
+        OneShot { inner: soundcraft_dsp::create("gain").unwrap(), sounded: false }
+    }
+}
+
+impl Plugin for OneShot {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.sounded = false;
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let level = if self.sounded { 0.0 } else { 0.01 };
+        for c in io.iter_mut() {
+            c.iter_mut().take(frames).for_each(|x| *x = level);
+        }
+        self.sounded |= frames > 0;
+    }
+}
+
+/// A stable one-pole echo for route-state tests: input stops, its output decays, and `reset`
+/// clears that history.
+struct Echo {
+    inner: Box<dyn Plugin>,
+    state: Vec<f32>,
+}
+
+impl Echo {
+    fn new() -> Self {
+        Echo { inner: soundcraft_dsp::create("gain").unwrap(), state: Vec::new() }
+    }
+}
+
+impl Plugin for Echo {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+        self.state.resize(ch.max(1), 0.0);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.state.fill(0.0);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        for (c, state) in io.iter_mut().zip(self.state.iter_mut()) {
+            for x in c.iter_mut().take(frames) {
+                *x += 0.99 * *state;
+                *state = *x;
+            }
+        }
+    }
+}
+
+fn echo(track: TrackId, ch: usize) -> PreparedInstance {
+    let mut plugin = Echo::new();
+    plugin.prepare(48_000.0, 512, ch);
+    PreparedInstance { track, slot: 0, id: "clap:test.echo".into(), ch, plugin: Box::new(plugin) }
+}
+
+fn one_shot(track: TrackId) -> PreparedInstance {
+    PreparedInstance { track, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin: Box::new(OneShot::new()) }
+}
+
+fn peak_out(out: &[Vec<f32>]) -> f32 {
+    out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()))
+}
+
+/// Adds an aux reading `bus`, with the echo test plug-in in its first insert.
+fn echo_aux(s: &mut Session, bus: BusId) -> TrackId {
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let tr = s.track_mut(aux).unwrap();
+    tr.mixer.input = Route::Bus(bus);
+    tr.mixer.inserts[0] = Some(Insert::new("clap:test.echo"));
+    aux
+}
+
+#[test]
+fn a_frozen_aux_insert_tail_does_not_return_when_its_stopped_route_reopens() {
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    eng.adopt(vec![one_shot(t)]);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.level_db = 0.0;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::None;
+    tr.mixer.sends[0] = Some(send);
+    let aux = echo_aux(&mut s, fx);
+    eng.adopt(vec![echo(aux, 2)]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the one-shot instrument did not reach the aux");
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the reachable aux insert's tail did not decay naturally");
+    // The send closes while the echo still holds a tail. While closed the aux is skipped.
+    s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    // Reopened, the echo's input is silent (the instrument sounded only once). Its frozen tail
+    // must not come back with it.
+    s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().mute = false;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "the frozen insert tail returned when the route reopened");
+}
+
+#[test]
+fn a_frozen_master_insert_tail_does_not_return_when_the_main_route_reopens() {
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    eng.adopt(vec![one_shot(t)]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.echo"));
+    eng.adopt(vec![echo(master, 2)]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the one-shot instrument did not reach the master insert");
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the reachable master insert's tail did not decay naturally");
+    // No instrument route reaches the main mix now, so the master insert is skipped.
+    s.track_mut(t).unwrap().mixer.output = Route::None;
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    // Reopened, the insert starts from the silent instrument-only input, not its frozen tail.
+    s.track_mut(t).unwrap().mixer.output = Route::Main;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "the frozen master insert tail returned when the route reopened");
+}
+
+#[test]
+fn an_instrument_failure_does_not_leave_its_inserts_to_emit_that_block() {
+    // The instrument fails with NaN. Even though a generator insert comes after it, that block
+    // stays silent instead of routing the generator for one failure block.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    let tr = s.track_mut(t).unwrap();
+    tr.instrument = Some(Insert::new("clap:test.nan"));
+    tr.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    eng.adopt(nan(t, INSTRUMENT_SLOT, 2));
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "an insert emitted on the block where the instrument failed");
+    // A successfully silent instrument is not a failure: inserts on its route still run.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "a successful silent instrument disabled its inserts");
+}

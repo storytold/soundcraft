@@ -104,7 +104,7 @@ pub use stream::{
 };
 use strip::{
     ArmedInput, Block, BusBuf, LiveInput, RouteMute, SlotCtx, Strip, apply_params, contain_failure, hosted_instrument_working, note_insert_latency,
-    process_strip, strip_channels, strip_format,
+    process_strip, reset_insert_history, strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -212,6 +212,9 @@ pub struct MixEngine {
     instrument_busses: Vec<BusId>,
     /// And whether they reach the main mix (the master faders' inserts run only then).
     instrument_main: bool,
+    /// Master inserts processed on the last block. In stopped instruments-only rendering, losing
+    /// the main route is the transition after which they would otherwise keep frozen history.
+    master_inserts_ran: bool,
 }
 
 impl MixEngine {
@@ -251,6 +254,7 @@ impl MixEngine {
             work: Vec::new(),
             instrument_busses: Vec::new(),
             instrument_main: false,
+            master_inserts_ran: false,
         }
     }
 
@@ -755,6 +759,16 @@ impl MixEngine {
         // Kept running only for hosted instruments that do not reach the main mix: it is silent,
         // and so are the master faders' inserts.
         let quiet = self.monitor_only && self.instruments_only && !self.instrument_main;
+        let inserts_ran = std::mem::replace(&mut self.master_inserts_ran, !quiet);
+        if quiet && inserts_ran {
+            // Master inserts are skipped from here on. Clear what they still hold once, or it
+            // comes back when an instrument reaches the main mix again.
+            for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
+                if let Some(strip) = self.strips.get_mut(&t.id) {
+                    reset_insert_history(strip);
+                }
+            }
+        }
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
             if let Some(strip) = self.strips.get_mut(&t.id) {
                 for (dst, src) in strip.buf.iter_mut().zip(self.main.iter()) {

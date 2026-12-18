@@ -299,6 +299,10 @@ impl Plugin for Vst3Plugin {
         self.requeue_all_values();
     }
 
+    fn ready(&self) -> bool {
+        self.max_block != 0 && self.inst.is_active()
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // `processMode`, set up by the next `prepare`.
         self.inst.set_offline(offline);

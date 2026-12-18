@@ -110,6 +110,10 @@ impl Plugin for AuPlugin {
         }
     }
 
+    fn ready(&self) -> bool {
+        self.inst.is_ready()
+    }
+
     fn reset(&mut self) {
         self.events.clear();
         self.held = [false; 128];

@@ -623,7 +623,35 @@ fn gate_mute_automation(t: &Track, strip: &mut Strip, blk: Block) {
 /// (a plugin that is not installed, or one that failed) has nothing to keep running.
 pub(crate) fn hosted_instrument_working(t: &Track, strip: &Strip) -> bool {
     instrument_live_while_stopped(t)
-        && strip.instrument.as_ref().is_some_and(|i| !i.failed && t.instrument.as_ref().is_some_and(|w| w.plugin == i.id))
+        && strip.instrument.as_ref().is_some_and(|i| !i.failed && i.plugin.ready() && t.instrument.as_ref().is_some_and(|w| w.plugin == i.id))
+}
+
+/// Clear the audio history of every insert instance on the strip. Used when a stopped
+/// instruments-only route closes: inserts are skipped while the route is closed, so without this
+/// their frozen tails would reappear when it opens again.
+pub(crate) fn reset_insert_history(strip: &mut Strip) {
+    for slot in strip.plugins.iter_mut().flatten() {
+        slot.plugin.reset();
+    }
+}
+
+/// Bookkeeping for a strip that does not feed the stopped instruments-only output this block.
+/// The first such block drops what its delay compensation still holds and the history inserts
+/// would otherwise keep frozen while they are skipped.
+fn close_instrument_route(strip: &mut Strip) {
+    // Nothing of this strip reaches a bus, so it takes no part in a bus's signal age, and
+    // its gain-reduction meter rests.
+    strip.gr = 0.0;
+    strip.send_pre_age = SignalAge::Empty;
+    strip.send_post_age = SignalAge::Empty;
+    // What its delay compensation still holds from before would play after the silence
+    // starts: let it go. Zeros go in from now on, so once is enough.
+    if !strip.silenced {
+        strip.align.clear();
+        strip.align_pre.clear();
+        strip.out_extra.clear();
+        reset_insert_history(strip);
+    }
 }
 
 /// Whether this block may feed `t` its live input: an audio track with its input-monitor switch
@@ -650,7 +678,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
     let transport = transport_at(s, pos, !live.monitor_only, live.recording);
     // Kept running only for hosted instruments: a strip off their route is silent, its inserts
     // too (a generator there must not start sounding because an instrument was loaded).
-    let silent = live.instruments_only && !strip.on_instrument_route;
+    let mut silent = live.instruments_only && !strip.on_instrument_route;
     if silent {
         // Live notes left from before (monitoring stopped, or the instrument went away) end
         // here: nothing else would release them, and they would keep the track sounding. Live
@@ -668,18 +696,7 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
                 None => strip.live.clear(),
             }
         }
-        // Nothing of this strip reaches a bus, so it takes no part in a bus's signal age, and
-        // its gain-reduction meter rests.
-        strip.gr = 0.0;
-        strip.send_pre_age = SignalAge::Empty;
-        strip.send_post_age = SignalAge::Empty;
-        // What its delay compensation still holds from before would play after the silence
-        // starts: let it go. Zeros go in from now on, so once is enough.
-        if !strip.silenced {
-            strip.align.clear();
-            strip.align_pre.clear();
-            strip.out_extra.clear();
-        }
+        close_instrument_route(strip);
     }
     strip.silenced = silent;
     match t.kind {
@@ -726,6 +743,21 @@ pub(crate) fn process_strip(s: &Session, t: &Track, strip: &mut Strip, busses: &
         }
         TrackKind::Instrument | TrackKind::Midi => render_instrument(s, t, strip, live, blk, &transport),
         _ => {}
+    }
+    // Route eligibility was computed before the instrument ran. If it failed in this block,
+    // close the route now too: an insert must not refill the cleared buffer or send it onward
+    // for one more block. A successfully silent instrument is not a failure and leaves the
+    // inserts and routing active.
+    if !silent
+        && live.instruments_only
+        && matches!(t.kind, TrackKind::Instrument | TrackKind::Midi)
+        && strip.instrument.as_ref().is_some_and(|i| i.failed)
+    {
+        zero_buf(&mut strip.buf, frames);
+        strip.on_instrument_route = false;
+        silent = true;
+        close_instrument_route(strip);
+        strip.silenced = true;
     }
     strip.listening = ends_on_input;
     let trim = db_to_gain(t.mixer.trim_db) * if t.mixer.phase_invert { -1.0 } else { 1.0 };

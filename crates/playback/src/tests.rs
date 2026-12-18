@@ -3188,3 +3188,85 @@ fn a_new_pass_from_an_earlier_place_is_not_held_behind_where_the_last_one_ended(
     let second = pass(&mut st, 0).unwrap();
     assert!(first >= 96_000 && second < 96_000, "the second pass is recorded where it was played: {first} then {second}");
 }
+
+/// A hosted-instrument stand-in whose processor never became active, though it is installed.
+struct Unready(Box<dyn Plugin>);
+
+impl Plugin for Unready {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.0.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.0.prepare(sr, mb, ch);
+    }
+    fn ready(&self) -> bool {
+        false
+    }
+    fn reset(&mut self) {
+        self.0.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.0.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.0.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.0.process(io, frames);
+    }
+}
+
+#[test]
+fn a_hosted_instrument_whose_processor_is_not_ready_does_not_keep_the_callback_live() {
+    let mut x = stopped_with_instrument("clap:test.live", true, None);
+    let plugin = Box::new(Unready(soundcraft_dsp::create("signal_generator").unwrap()));
+    x.tx.send(Cmd::Session(
+        Arc::new(x.s.clone()),
+        vec![PreparedInstance { track: x.t, slot: soundcraft_mix::INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }],
+    ))
+    .unwrap();
+    assert!(idle(&mut x.st, 4), "an unready hosted processor kept the stopped callback running");
+}
+
+#[test]
+fn a_pending_unload_is_applied_before_stopped_instrument_eligibility() {
+    // A same-id replacement failed: the session command and the unload reach separate callbacks.
+    // Unread audio from the old instance must not keep the output awake after the unload arrives.
+    let mut x = stopped_with_instrument("clap:test.live", false, Some("signal_generator"));
+    let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
+    x.st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| x.abs() > 1e-4), "the instrument is heard while installed");
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
+    let mut little = vec![0.0f32; 2 * 64];
+    x.st.fill(&mut little, 2);
+    assert!(x.st.pending_len > 0, "test setup left no unread frames");
+    x.tx.send(Cmd::Unload(vec![(x.t, soundcraft_mix::INSTRUMENT_SLOT)])).unwrap();
+    let mut after = vec![0.0f32; 2 * 256];
+    x.st.fill(&mut after, 2);
+    assert!(after.iter().all(|x| x.abs() <= 1e-6), "audio from the unloaded instance played after the unload");
+}
+
+#[test]
+fn entering_instruments_only_discards_unread_monitor_audio() {
+    // Monitoring is on while stopped, with more monitor audio rendered than the callback consumes.
+    // Turning it off enters instruments-only mode: that queued monitor audio is not part of it.
+    use soundcraft_model::{ChannelFormat, TrackKind};
+    let mut x = stopped_with_instrument("clap:test.live", false, Some("gain"));
+    let a = x.s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    let tr = x.s.track_mut(a).unwrap();
+    tr.mixer.input_monitor = true;
+    tr.mixer.input = soundcraft_model::Route::Hardware("In 1".into());
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
+    let ring = record::InputRing::new(1, 48_000);
+    x.tx.send(Cmd::Input(Arc::clone(&ring))).unwrap();
+    ring.push(&[0.5; 4096]);
+    let mut out = vec![0.0f32; 2 * (BLOCK + 1)];
+    x.st.fill(&mut out, 2);
+    assert!(out.iter().any(|x| x.abs() > 0.3), "the monitored input is heard");
+    assert!(x.st.pending_len > 0, "test setup left no unread monitor frames");
+    x.s.track_mut(a).unwrap().mixer.input_monitor = false;
+    x.tx.send(Cmd::Session(Arc::new(x.s.clone()), Vec::new())).unwrap();
+    let mut after = vec![0.0f32; 2 * 256];
+    x.st.fill(&mut after, 2);
+    assert!(after.iter().all(|x| x.abs() <= 1e-6), "monitor audio rendered before the mode change played in instruments-only mode");
+}

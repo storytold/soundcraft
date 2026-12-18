@@ -278,6 +278,10 @@ impl Plugin for ClapPlugin {
         }
     }
 
+    fn ready(&self) -> bool {
+        self.max_block != 0 && self.inst.is_active()
+    }
+
     fn set_offline(&mut self, offline: bool) {
         // `clap.render`: plugins without it render the same way either way.
         self.inst.set_render_mode(offline);

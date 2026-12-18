@@ -146,6 +146,9 @@ pub(crate) struct AudioState {
     fold: [(f32, f32); MAX_CHANNELS],
     pub(crate) pending_len: usize,
     read: f64,
+    /// The previous callback's output was the stopped instruments-only mode. Entering that mode
+    /// invalidates frames rendered under the previous monitoring decision.
+    instruments_only_output: bool,
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
@@ -259,6 +262,7 @@ impl AudioState {
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
             read: 0.0,
+            instruments_only_output: false,
             device_rate,
             input: None,
             input_unread: false,
@@ -302,7 +306,10 @@ impl AudioState {
                     self.midi_loss_seen = [i64::MIN; 64];
                     self.midi_flag_seen = [i64::MIN; 64];
                 }
-                Cmd::Unload(slots) => self.mix.unload(slots),
+                Cmd::Unload(slots) => {
+                    self.mix.unload(slots);
+                    changed = true;
+                }
                 Cmd::Forget(gone) => {
                     self.unsent.forget(&gone);
                     if self.forget_shared.is_empty() {
@@ -872,6 +879,14 @@ impl AudioState {
         // sound then, not the rest of the monitor mix.
         let instruments = !monitoring && self.mix.hosted_instrument_live(&self.session);
         self.mix.instruments_only = instruments;
+        let instruments_only_output = !self.playing && instruments;
+        if instruments_only_output && !self.instruments_only_output {
+            // Frames still queued from the monitor mix were rendered under the previous output
+            // mode. They are not part of the instruments-only output that starts here.
+            self.pending_len = 0;
+            self.read = 0.0;
+        }
+        self.instruments_only_output = instruments_only_output;
         let awake = monitoring || instruments;
         if !self.playing && !awake {
             self.drop_midi();
