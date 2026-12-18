@@ -58,6 +58,7 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
     assert_eq!(app.midi.horizontal_zoom, 1.0, "R returns to the whole-clip view");
     frame(&mut app, egui::RawInput { screen_rect: Some(rect), events: vec![key_event(egui::Key::R, false)], ..Default::default() });
 
+    assert!(app.midi.keyboard_focus, "the piano-roll click retains focus through R zoom");
     let toolbar = egui::pos2(body.min.x + 2.0, body.min.y + 2.0);
     frame(
         &mut app,
@@ -72,7 +73,7 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
         },
     );
     assert_eq!(app.midi.horizontal_zoom, 1.0, "toolbar presses do not take piano-roll shortcut focus");
-    assert!(app.engine.session().edit.zoom.samples_per_px < edit_zoom, "T remains the Edit timeline zoom outside the piano roll");
+    assert!(!app.midi.keyboard_focus, "the toolbar press clears the previously focused piano roll before T is delivered");
     frame(
         &mut app,
         egui::RawInput {
@@ -84,6 +85,50 @@ fn midi_editor_r_and_t_zoom_without_changing_edit_zoom_and_text_keeps_focus() {
             ..Default::default()
         },
     );
+    assert_eq!(app.midi.horizontal_zoom, 1.0, "the deferred toolbar key still does not zoom the piano roll");
+
+    let timeline = app.edit_layout.timeline;
+    let edit_surface = egui::pos2((timeline[0] + timeline[2]) / 2.0, (timeline[1] + timeline[3]) / 2.0);
+    assert!(!body.contains(edit_surface), "the Edit canvas control is outside the MIDI panel body");
+    let edit_zoom_before_outside_shortcut = app.engine.session().edit.zoom.samples_per_px;
+    frame(
+        &mut app,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerMoved(edit_surface),
+                egui::Event::PointerButton {
+                    pos: edit_surface,
+                    button: egui::PointerButton::Primary,
+                    pressed: true,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_event(egui::Key::T, true),
+            ],
+            ..Default::default()
+        },
+    );
+    frame(
+        &mut app,
+        egui::RawInput {
+            screen_rect: Some(rect),
+            events: vec![
+                egui::Event::PointerButton {
+                    pos: edit_surface,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::NONE,
+                },
+                key_event(egui::Key::T, false),
+            ],
+            ..Default::default()
+        },
+    );
+    assert!(
+        app.engine.session().edit.zoom.samples_per_px < edit_zoom_before_outside_shortcut,
+        "the Edit canvas keeps its own T zoom after the outside press is admitted"
+    );
+    assert_eq!(app.midi.horizontal_zoom, 1.0, "an Edit-canvas press does not keep MIDI shortcut focus");
 
     let before_text_key = app.midi.horizontal_zoom;
     let edit_zoom_before_text_key = app.engine.session().edit.zoom.samples_per_px;
