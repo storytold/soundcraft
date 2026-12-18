@@ -887,10 +887,9 @@ mod tests {
     }
 
     #[test]
-    fn denied_video_cache_entries_retry_when_read_scope_changes() {
+    fn video_denials_remain_per_movie_and_scope() {
         let key = MovieKey::new(SourceId(2), "movie-a.mp4");
         let other_key = MovieKey::new(SourceId(3), "movie-b.mp4");
-        let thumb = (key, 0, 128);
         let denied_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
         let allowed_scope = ReadScope(None);
         let mut video = VideoPool::default();
@@ -912,16 +911,26 @@ mod tests {
             assert_eq!(video.current_error(key), Some("read authority is absent"));
             assert_eq!(video.status_error(other_key), Some("other movie read authority is absent"));
         });
+
         video.current_err = Some((key, "ordinary frame decode failure".into()));
         assert!(video.status_error(key).is_none(), "playhead decode failures do not mark the timeline source offline");
         assert_eq!(video.current_error(key), Some("ordinary frame decode failure"));
         video.current_err = None;
-
         let ctx = egui::Context::default();
         video.complete_frame(&ctx, key, &allowed_scope, Ok(picture(0, Color32::WHITE)));
         assert!(video.access_denial_error_for(key, &denied_scope).is_some(), "an older completion from another scope must not clear the denial");
         video.complete_frame(&ctx, key, &denied_scope, Ok(picture(1, Color32::WHITE)));
         assert!(video.access_denial_error_for(key, &denied_scope).is_none(), "a successful completion clears its scoped denial");
+        assert_eq!(video.access_denial_error_for(other_key, &denied_scope), Some("other movie read authority is absent"));
+    }
+
+    #[test]
+    fn denied_thumbnail_requests_retry_when_read_scope_changes() {
+        let key = MovieKey::new(SourceId(2), "movie.mp4");
+        let thumb = (key, 0, 128);
+        let denied_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let allowed_scope = ReadScope(None);
+        let mut video = VideoPool::default();
 
         assert!(matches!(video.admit_thumb(thumb, &denied_scope, 0.0), ThumbAdmission::Submit));
         video.record_access_denial(AccessDenial::Thumb { key: thumb, scope: denied_scope.clone(), error: "read authority is absent".into() });
@@ -932,14 +941,28 @@ mod tests {
         soundcraft_engine::file_access::confine(denied_scope.0.as_ref(), || {
             assert_eq!(video.status_error(key), Some("read authority is absent"));
         });
+        assert!(!video.infos.contains_key(&key), "thumbnail access denial must not populate movie info");
+    }
 
-        let texture = ctx.load_texture("valid-thumb", egui::ColorImage::new([1, 1], vec![Color32::WHITE]), egui::TextureOptions::LINEAR);
+    #[test]
+    fn another_scope_denial_preserves_a_ready_thumbnail_without_exposing_it() {
+        let key = MovieKey::new(SourceId(2), "movie.mp4");
         let ready_thumb = (key, 1000, 128);
+        let denied_scope = ReadScope(Some(soundcraft_engine::file_access::AutomationRoots::none()));
+        let allowed_scope = ReadScope(None);
+        let mut video = VideoPool::default();
+        let ctx = egui::Context::default();
+        let texture = ctx.load_texture("valid-thumb", egui::ColorImage::new([1, 1], vec![Color32::WHITE]), egui::TextureOptions::LINEAR);
         video.thumbs.insert(ready_thumb, ThumbSlots { ready: Some((texture, allowed_scope.clone())), ..ThumbSlots::default() });
+
         assert!(matches!(video.admit_thumb(ready_thumb, &denied_scope, 2.0), ThumbAdmission::Submit));
         assert!(matches!(
             video.thumbs.get(&ready_thumb).and_then(|slots| slots.pending.as_ref()),
             Some((_, scope)) if *scope == denied_scope
+        ));
+        assert!(matches!(
+            video.thumbs.get(&ready_thumb).and_then(|slots| slots.ready.as_ref()),
+            Some((_, scope)) if *scope == allowed_scope
         ));
         video.record_access_denial(AccessDenial::Thumb { key: ready_thumb, scope: denied_scope.clone(), error: "read authority is absent".into() });
         assert!(
