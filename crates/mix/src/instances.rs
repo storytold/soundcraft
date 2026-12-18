@@ -1,6 +1,28 @@
 use super::strip::strip_channels;
 use super::{Plugin, Session, TrackId, main_channels};
 
+#[cfg(test)]
+thread_local! {
+    static TEST_PLUGIN_FACTORIES: std::cell::RefCell<std::collections::HashMap<String, Box<dyn Fn() -> Box<dyn Plugin>>>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
+}
+
+/// Installs a factory for one test plugin id on this thread (tests use it to observe plugins
+/// created inside `sync`, which they cannot adopt before the sync happens).
+#[cfg(test)]
+pub(crate) fn register_test_plugin(id: &str, factory: impl Fn() -> Box<dyn Plugin> + 'static) {
+    TEST_PLUGIN_FACTORIES.with(|factories| {
+        factories.borrow_mut().insert(id.to_string(), Box::new(factory));
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn unregister_test_plugin(id: &str) {
+    TEST_PLUGIN_FACTORIES.with(|factories| {
+        factories.borrow_mut().remove(id);
+    });
+}
+
 /// Slot index used for a track's instrument plugin in [`InstanceSpec`] and [`PreparedInstance`]
 /// (insert slots use their index).
 pub const INSTRUMENT_SLOT: usize = usize::MAX;
@@ -116,8 +138,13 @@ fn create_plugin(id: &str) -> Option<Box<dyn Plugin>> {
     // loads every installed plug-in in-process, and some never unload, so a test that reached the
     // real hosts would hang on a developer machine (CI has none installed).
     #[cfg(test)]
-    if is_third_party(id) {
-        return None;
+    {
+        if let Some(p) = TEST_PLUGIN_FACTORIES.with(|factories| factories.borrow().get(id).map(|factory| factory())) {
+            return Some(p);
+        }
+        if is_third_party(id) {
+            return None;
+        }
     }
     soundcraft_dsp::create(id)
         .or_else(|| soundcraft_clap_host::create(id))

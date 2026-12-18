@@ -10,6 +10,7 @@ mod common;
 use soundcraft_dsp::Plugin as _;
 
 fn main() {
+    soundcraft_vst3_host::register_ui_thread();
     // nextest lists custom-harness tests with `--list`; each binary here is one test.
     if std::env::args().any(|a| a == "--list") {
         println!("conn_offline_main_thread: test");
@@ -29,16 +30,20 @@ fn main() {
     p.process(&mut io, 256);
 
     // Driven on a worker thread, the render idle must not deliver there: the message waits for
-    // the main thread instead of running the controller's `notify` where the contract forbids.
+    // the registered UI thread instead of running the controller's `notify` where the contract
+    // forbids. Name the worker "main" too: a thread's name must not pass as its identity.
     // (The edit queue alone can't tell delivery apart here — reading it is itself a main-thread
     // idle — so the fixture's report carries the thread: 0.0 when the worker delivered, 1.0 on
     // the module's UI thread.)
-    let mut p = std::thread::spawn(move || {
-        soundcraft_dsp::Plugin::render_idle(&mut p);
-        p
-    })
-    .join()
-    .expect("the render worker panicked");
+    let mut p = std::thread::Builder::new()
+        .name("main".into())
+        .spawn(move || {
+            soundcraft_dsp::Plugin::render_idle(&mut p);
+            p
+        })
+        .expect("spawn the render worker")
+        .join()
+        .expect("the render worker panicked");
 
     // Driven on the main thread, as SoundCraft's bounce and CLI drivers run, the render idle
     // delivers — and the fixture reports that `notify` ran on the module's UI thread.

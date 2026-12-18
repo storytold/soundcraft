@@ -99,6 +99,20 @@ fn ok(r: sb::tresult) -> bool {
     r == sb::kResultOk
 }
 
+/// The host-declared UI thread. Windows and the other non-macOS platforms have no OS-level
+/// "main thread" predicate, so embedding applications register the thread that may run UI-thread
+/// plugin callbacks. The first registration is authoritative for the process.
+static UI_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+
+pub(crate) fn register_ui_thread() {
+    UI_THREAD.get_or_init(|| std::thread::current().id());
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn on_registered_ui_thread() -> bool {
+    UI_THREAD.get().is_some_and(|id| *id == std::thread::current().id())
+}
+
 /// VST3's numbers for the MIDI controllers that aren't CCs.
 pub(crate) const AFTERTOUCH: usize = sv::ControllerNumbers_::kAfterTouch as usize;
 pub(crate) const PITCH_BEND: usize = sv::ControllerNumbers_::kPitchBend as usize;

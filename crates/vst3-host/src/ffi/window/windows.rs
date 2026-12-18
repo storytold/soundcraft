@@ -11,9 +11,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeHWND);
 
-/// Rust names the process's first thread "main"; the app runs its UI (and message loop) there.
+/// The thread the host registered as its UI thread. A thread name is not identity: any worker
+/// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.
 pub fn on_main_thread() -> bool {
-    std::thread::current().name() == Some("main")
+    super::on_registered_ui_thread()
 }
 
 fn wide(s: &str) -> Vec<u16> {

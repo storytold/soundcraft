@@ -200,8 +200,9 @@ impl MixEngine {
     /// Gives every plugin the internal servicing a UI idle loop would have done: a VST3
     /// delivers queued component↔controller messages here. An offline render calls this
     /// per block — a queued-up plugin would otherwise render on stale state the whole
-    /// bounce (#1358). Main-thread time: drive the caller on the main thread, because a
-    /// plugin's UI-thread contract (VST3 `IConnectionPoint::notify`) reaches this hook.
+    /// bounce (#1358). UI-thread time: drive the caller on the thread the host registered
+    /// for those callbacks, because a plugin's UI-thread contract (VST3
+    /// `IConnectionPoint::notify`) reaches this hook.
     pub fn idle_plugins(&mut self) {
         for st in self.strips.values_mut() {
             if let Some(i) = &mut st.instrument {

@@ -82,10 +82,15 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
-        // No UI idle loop reaches a bounce: flush each plugin's main-thread work (queued
-        // VST3 connection messages, whose delivery is a UI-thread contract) before it renders,
-        // or it renders on stale state (#1358). Drive the render on the main thread, as the
-        // app's bounce slices and the CLI do: anywhere else the delivery stays queued.
+        // No UI idle loop reaches a bounce: flush each plugin's UI-thread work (queued VST3
+        // connection messages, whose delivery is a UI-thread contract) before it renders, or it
+        // renders on stale state (#1358). Sync the fresh engine first: its plugins only come
+        // into existence here, and their setup messages must be delivered before their first
+        // block too. Drive the render on the host's registered UI thread, as the app's bounce
+        // slices and the CLI do: anywhere else the delivery stays queued.
+        if self.done == 0 {
+            self.eng.ensure_synced(s);
+        }
         self.eng.idle_plugins();
         self.render(s, self.start + self.done as i64, n);
         if self.done == 0 {

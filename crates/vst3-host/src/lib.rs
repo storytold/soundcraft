@@ -29,8 +29,8 @@
 //! on Windows it is attached to a host `HWND` owned by the app's window (no taskbar button,
 //! closing it hides it until the link tears it down).
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
-//! main thread while the instance processes on the audio thread (VST3's own threading model:
-//! the controller and its views live on the UI thread). Parameter edits made in the editor
+//! registered UI thread while the instance processes on the audio thread (VST3's own threading
+//! model: the controller and its views live on the UI thread). Parameter edits made in the editor
 //! (`IComponentHandler::performEdit`) are reported by the handle's `idle` so the host can write
 //! them into the session. Linux (X11) editor windows are not hosted yet: opening reports
 //! "unsupported".
@@ -143,6 +143,9 @@ mod api {
     pub fn shutdown() {
         ffi::exit_modules();
     }
+    pub fn register_ui_thread() {
+        ffi::register_ui_thread();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -174,6 +177,7 @@ mod api {
         None
     }
     pub fn shutdown() {}
+    pub fn register_ui_thread() {}
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -202,6 +206,15 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     api::cached()
+}
+
+/// Registers the calling thread as the host's UI thread: the only thread that may run plugin
+/// callbacks with a UI-thread contract (editor calls and `IConnectionPoint::notify`). Call it
+/// once at start-up, before plugins are scanned or instantiated. The first registration is
+/// authoritative for the process; a thread's name is never treated as proof of identity. On
+/// macOS the platform's own main-thread check is authoritative instead.
+pub fn register_ui_thread() {
+    api::register_ui_thread()
 }
 
 /// Shuts plugin hosting down: runs the module exit of every loaded binary that has no live
