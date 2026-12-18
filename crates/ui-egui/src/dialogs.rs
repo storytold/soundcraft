@@ -758,7 +758,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     if first_frame {
                         strength.request_focus();
                     }
-                    if buttons(ui, "Apply", enter) {
+                    // Enter on this dialog's focused strength slider applies. The generic
+                    // default-button guard still protects combo boxes, radios and checkboxes.
+                    let enter_on_strength = !first_frame && ctx.input(fresh_enter) && strength.has_focus();
+                    if buttons(ui, "Apply", enter || enter_on_strength) {
                         action = Some(("event.quantize".into(), ops_windows::quantize_params(options)));
                     }
                 }
