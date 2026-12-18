@@ -134,7 +134,9 @@ true` when the note went to the audio engine. When nothing can play it, `sent` i
 `reason` says why (`no_audio_output`: no audio device, as in `soundcraft-cli run` and a headless
 MCP session; `no_instrument`: the track has none; `inactive`: the track is inactive;
 `queue_full`: too many notes were waiting to reach the audio engine, so this one was dropped and
-every auditioned note released), with a
+every auditioned note released; `pending`, with `pending: true`: a command asked for before it
+(a Stop, a session change) has to reach the audio engine first, so the note goes out after it,
+at the end of the frame), with a
 `message` to show. A release with `on: false` is still sent whenever there is an audio output, so
 a note is never left sounding. An audio track, an unknown track or a note out of range is refused
 with an error.
