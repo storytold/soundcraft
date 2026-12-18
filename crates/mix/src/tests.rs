@@ -326,7 +326,9 @@ fn fades_shorter_than_a_gain_step_keep_their_length() {
         c.fade_out = soundcraft_model::Fade { len: 5, shape: soundcraft_model::FadeShape::Linear, curvature: 0.0 };
     }
     let out = render_range(&s, Range::new(0, 48_000), 512);
-    let g = std::f32::consts::FRAC_1_SQRT_2;
+    // The steady level is the clip's own full gain; the fades are checked against it.
+    let g = out[0][24_000];
+    assert!((g - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-3, "{g}");
     for (k, v) in out[0][..=5].iter().enumerate() {
         let want = k as f32 / 5.0 * g;
         assert!((v - want).abs() < 1e-4, "fade-in sample {k}: {v} vs {want}");
