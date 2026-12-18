@@ -453,7 +453,7 @@ pub fn picture_at(s: &Session, at: Samples) -> Option<(MovieKey, Result<String, 
 /// after the clip blocks are painted).
 /// `clips`: the lane's clips in the order they are drawn, which during a trim drag holds the
 /// previewed clip.
-pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&Clip], tl: Rect, lane: Rect) {
+pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, track: &soundcraft_model::Track, clips: &[&Clip], tl: Rect, lane: Rect) {
     if !clips.iter().any(|c| c.is_video()) {
         return;
     }
@@ -542,7 +542,25 @@ pub fn draw_lane(app: &mut SoundApp, painter: &Painter, s: &Session, clips: &[&C
                 k += 1;
             }
         }
-        // The name pill goes over the thumbnails.
+        // Thumbnails cover the body, so show selection as a frame in the clip's
+        // own colour. A time selection frames only the portion inside the range.
+        let sel = s.edit.selection;
+        let whole = s.edit.selected_clips.contains(&clip.id);
+        if whole || (s.edit.selected_tracks.contains(&track.id) && !sel.is_empty()) {
+            let start = if whole { clip.start } else { clip.start.max(sel.start) };
+            let end = if whole { clip.end() } else { clip.end().min(sel.end) };
+            if end > start {
+                let frame = Rect::from_min_max(pos2(x_of(s, tl, start), lane.min.y + 1.0), pos2(x_of(s, tl, end), lane.max.y - 1.0));
+                let p = painter.with_clip_rect(painter.clip_rect().intersect(lane));
+                let mut color = crate::theme::clip_colors(clip.color.unwrap_or(track.color), true).0;
+                if clip.muted || soundcraft_model::AutoParam::parse(&track.view).is_some() {
+                    color = color.gamma_multiply(0.45);
+                }
+                p.rect_stroke(frame, 0.0, egui::Stroke::new(3.0, Color32::from_black_alpha(180)), egui::StrokeKind::Inside);
+                p.rect_stroke(frame, 0.0, egui::Stroke::new(1.5, color), egui::StrokeKind::Inside);
+            }
+        }
+        // The name pill goes over the thumbnails and selection frame.
         crate::edit_window::draw_clip_labels(painter, s, tl, lane, clip);
     }
 }
