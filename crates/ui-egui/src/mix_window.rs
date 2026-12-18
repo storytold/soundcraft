@@ -743,7 +743,13 @@ fn instrument_section(app: &mut SoundApp, ui: &mut Ui, cx: &StripCtx<'_>, mut y:
         let slot = track.mixer.inserts.iter().position(|i| i.as_ref().is_some_and(|i| plugin_info(&i.plugin).is_some_and(|p| p.is_instrument)));
         match slot {
             _ if track.kind == TrackKind::Instrument => instrument_slot(app, ui, track, sr),
-            Some(k) => insert_slot(app, ui, track, k, sr),
+            // The insert also shows in its Inserts row: this copy gets its own id scope so the two
+            // don't share egui's interaction and focus state.
+            Some(k) => {
+                // `new_child` doesn't advance the parent's cursor, unlike `push_id`.
+                let mut child = ui.new_child(egui::UiBuilder::new().id_salt("instrument-row").max_rect(sr));
+                insert_slot(app, &mut child, track, k, sr);
+            }
             None if track.kind == TrackKind::Midi => {
                 ui.painter().text(sr.center(), Align2::CENTER_CENTER, crate::localization::text("MIDI in: all"), regular(9.0), t.text_dim);
             }

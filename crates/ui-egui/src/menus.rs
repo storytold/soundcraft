@@ -104,31 +104,35 @@ pub fn ui_aliases() -> Vec<(&'static str, &'static str)> {
     v
 }
 
+/// The Mix Window Views leaves the Mix window implements. Object, Analog Saturation and Delay
+/// Compensation are left out: their menu items stay disabled until the behaviour exists.
+const MIX_VIEW_LABELS: &[&str] = &[
+    "Inserts A-E",
+    "Inserts F-J",
+    "Sends A-E",
+    "Sends F-J",
+    "I/O",
+    "Track Color",
+    "Comments",
+    "EQ Curve",
+    "Meters and Faders",
+    "All",
+    "Minimal",
+    "Mic Preamps",
+    "Instruments",
+];
+
 /// Mix-view menu paths, allocated once. Rebuilding them on every menu draw leaked a copy per frame.
 fn mix_view_aliases() -> &'static [(&'static str, &'static str)] {
     static ALIASES: std::sync::OnceLock<Vec<(&str, &str)>> = std::sync::OnceLock::new();
     ALIASES.get_or_init(|| {
-        [
-            "Inserts A-E",
-            "Inserts F-J",
-            "Sends A-E",
-            "Sends F-J",
-            "I/O",
-            "Track Color",
-            "Comments",
-            "EQ Curve",
-            "Meters and Faders",
-            "All",
-            "Minimal",
-            "Mic Preamps",
-            "Instruments",
-        ]
-        .into_iter()
-        .map(|sec| {
-            let path: &'static str = Box::leak(format!("View > Mix Window Views > {sec}").into_boxed_str());
-            (path, "view.mix_section")
-        })
-        .collect()
+        MIX_VIEW_LABELS
+            .iter()
+            .map(|sec| {
+                let path: &'static str = Box::leak(format!("View > Mix Window Views > {sec}").into_boxed_str());
+                (path, "view.mix_section")
+            })
+            .collect()
     })
 }
 
@@ -925,9 +929,14 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "view.mix_section" => {
             let sec = p.get("section").and_then(Value::as_str).unwrap_or("");
             match sec {
+                // Every view in the menu that is available; All and Minimal are actions, not views.
                 "all" => {
-                    app.ui.mix_views =
-                        ["inserts_ae", "inserts_fj", "sends_ae", "sends_fj", "io", "comments", "color"].iter().map(ToString::to_string).collect()
+                    app.ui.mix_views = MIX_VIEW_LABELS
+                        .iter()
+                        .map(|label| mix_section_id(label))
+                        .filter(|id| !matches!(*id, "all" | "minimal" | ""))
+                        .map(ToString::to_string)
+                        .collect()
                 }
                 "minimal" => app.ui.mix_views.clear(),
                 "" => return Some(Err("`section` required".into())),
@@ -1473,6 +1482,39 @@ mod tests {
         assert_eq!(app.ui.mix_views, before);
         assert!(says_not_available_yet(path), "the disabled Object item says why on hover");
         assert!(!says_not_available_yet(comments));
+    }
+
+    /// Views › All turns on every view the menu offers, leaves the unavailable ones off, and
+    /// reports what it turned on.
+    #[test]
+    fn all_mix_views_turns_on_every_available_view() {
+        fn children<'a>(nodes: &'a [MenuNode], path: &str) -> Option<&'a [MenuNode]> {
+            nodes.iter().find_map(|n| if n.path == path { Some(n.children.as_slice()) } else { children(&n.children, path) })
+        }
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        let tree = tree();
+        let views = children(&tree, "View > Mix Window Views").expect("the Mix Window Views menu");
+        let all = "View > Mix Window Views > All";
+        invoke_menu(&mut app, &command_for_path(all, &ui_aliases()).expect("All has a command"), all);
+        let shown = app.ui.mix_views.clone();
+        let (mut on, mut off) = (0, 0);
+        for leaf in views.iter().filter(|n| !n.path.ends_with("> All") && !n.path.ends_with("> Minimal")) {
+            let id = command_for_path(&leaf.path, &ui_aliases());
+            let (enabled, checked) = item_state(&app, &leaf.path, id.as_deref());
+            assert_eq!(checked, enabled, "{}: All should show exactly the available views", leaf.path);
+            if enabled {
+                on += 1;
+            } else {
+                off += 1;
+            }
+        }
+        assert!(on > 7, "more views than the old fixed list: {on}");
+        assert!(off > 0, "the unavailable views stay off");
+        // A script's All, from Minimal, turns on the same views and reports them.
+        app.ui.mix_views.clear();
+        let reported = run_ui_command(&mut app, "view.mix_section", &json!({"section": "all"})).expect("a UI command").expect("All runs");
+        assert_eq!(reported["mix_views"], json!(shown), "the result lists what the menu's All shows");
+        assert!(!shown.iter().any(|v| v == "object"), "All leaves the unavailable Object view off: {shown:?}");
     }
 
     #[test]

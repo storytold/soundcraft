@@ -20,7 +20,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     }
     let used = ins.is_some();
     if used {
-        crate::plugin_windows::slot_drawn(app, &resp);
+        crate::plugin_windows::slot_drawn(app, (id, slot), &resp);
     }
     if resp.clicked() && used {
         let keep = OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers));
@@ -153,7 +153,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     }
     let used = ins.is_some();
     if used {
-        crate::plugin_windows::slot_drawn(app, &resp);
+        crate::plugin_windows::slot_drawn(app, (id, slot), &resp);
     }
     note_slot(ui, id, slot, r, used);
     super::insert_drag::drag_and_drop(app, ui, &resp, r, crate::InsertDrag { track: id, slot }, used);
@@ -247,7 +247,7 @@ fn insert_dot(ui: &mut Ui, track: &Track, slot: usize, r: Rect) -> egui::Respons
 
 /// The dot's focus ring, its hover text and its plugin list, which `open` toggles.
 fn dot_list(app: &mut SoundApp, ui: &mut Ui, id: soundcraft_model::TrackId, slot: usize, dot: &egui::Response, open: bool) {
-    crate::plugin_windows::slot_drawn(app, dot);
+    crate::plugin_windows::slot_drawn(app, (id, slot), dot);
     if dot.has_focus() {
         ui.painter().rect_stroke(dot.rect.shrink(0.5), 1.0, Stroke::new(1.5, dot_focus_colour(&Tokens::current())), egui::StrokeKind::Inside);
     }
@@ -358,7 +358,9 @@ struct BypassGestureState {
     /// Slots already set or flipped (a bit per slot), so passing one again does nothing.
     done: u16,
     /// Where the track's slots were last seen, clipped to what is visible, and which hold a plugin.
-    rects: [Option<Rect>; INSERT_SLOTS],
+    /// A slot can show twice (an instrument insert also shows in the Instrument row): a drag
+    /// across either copy reaches it.
+    rects: [Vec<Rect>; INSERT_SLOTS],
     used: u16,
     /// The undo key every step of the gesture shares, so it is one undo step.
     key: String,
@@ -447,18 +449,24 @@ pub(crate) fn finish_bypass_gesture(app: &mut SoundApp, ctx: &egui::Context) {
     // Ids first: they read the context, which its data closures hold.
     let (active, seen_key, gesture) = (active_id(ctx), seen_id(ctx), gesture_id(ctx));
     let seen = ctx.data_mut(|d| d.remove_temp::<SlotsSeen>(seen_key)).filter(|s| s.pass == pass);
-    let mut state = ctx.data_mut(|d| {
-        let s = d.get_temp::<BypassGestureState>(gesture);
-        d.remove::<BypassGestureState>(gesture);
-        s
-    });
+    // Taken out and put back below, not cloned: the state carries the slots' places. Kept as an
+    // `Option`, which egui can take out of its storage without a copy.
+    let mut state = ctx.data_mut(|d| d.remove_temp::<Option<BypassGestureState>>(gesture)).flatten();
     if state.is_none() && seen.as_ref().is_none_or(|s| s.press.is_none()) {
         return;
     }
     let learn = |s: &mut BypassGestureState| {
+        // The slots seen this pass replace what was known of them: every copy drawn, in turn.
+        let mut fresh = 0u16;
         for &(track, slot, r, used) in seen.iter().flat_map(|seen| &seen.slots) {
             if track == s.track && slot < INSERT_SLOTS {
-                s.rects[slot] = r.is_positive().then_some(r);
+                if fresh & (1 << slot) == 0 {
+                    fresh |= 1 << slot;
+                    s.rects[slot].clear();
+                }
+                if r.is_positive() {
+                    s.rects[slot].push(r);
+                }
                 s.used = if used { s.used | 1 << slot } else { s.used & !(1 << slot) };
             }
         }
@@ -509,7 +517,7 @@ pub(crate) fn finish_bypass_gesture(app: &mut SoundApp, ctx: &egui::Context) {
             ctx.data_mut(|d| d.remove::<bool>(active));
         }
         Some(s) => ctx.data_mut(|d| {
-            d.insert_temp(gesture, s);
+            d.insert_temp(gesture, Some(s));
             d.insert_temp(active, true);
         }),
         None => ctx.data_mut(|d| d.remove::<bool>(active)),
@@ -544,7 +552,7 @@ fn start_gesture(app: &mut SoundApp, p: BypassPress, pass: u64) -> BypassGesture
         dragging: false,
         value: None,
         done: 1 << p.slot,
-        rects: [None; INSERT_SLOTS],
+        rects: Default::default(),
         used: 1 << p.slot,
         key: format!("{GESTURE_KEY}{pass}"),
         bypassed: 0,
@@ -584,7 +592,7 @@ fn announce(ctx: &egui::Context, text: &str) {
 fn walk(app: &mut SoundApp, s: &mut BypassGestureState, from: Pos2, to: Pos2) {
     let mut hits: Vec<(f32, usize)> = (0..INSERT_SLOTS)
         .filter(|&slot| s.used & (1 << slot) != 0 && s.done & (1 << slot) == 0)
-        .filter_map(|slot| s.rects[slot].and_then(|r| segment_entry(r, from, to)).map(|t| (t, slot)))
+        .filter_map(|slot| s.rects[slot].iter().filter_map(|&r| segment_entry(r, from, to)).min_by(f32::total_cmp).map(|t| (t, slot)))
         .collect();
     hits.sort_by(|a, b| a.0.total_cmp(&b.0));
     for (_, slot) in hits {
