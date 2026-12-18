@@ -156,8 +156,7 @@ impl Stage {
             return;
         }
         self.ticks += 1;
-        let (steps, slots) = (self.parts() + 1, self.size / BLOCK);
-        let target = (steps * self.ticks).div_ceil(slots.max(1)).min(steps);
+        let target = steps_by(self.parts(), self.size / BLOCK, self.ticks);
         while self.pending && self.done < target {
             self.step(t, ring, heard);
         }
@@ -192,6 +191,16 @@ impl Stage {
         }
         self.pending = false;
     }
+}
+
+/// How many steps of a stage's block (its `parts` partitions, then the inverse transform) are
+/// taken by the `tick`th short block since the stage took the block, counting the one that
+/// completed it; a block of the stage spans `slots` short blocks. The partitions are spread over
+/// all of them. The inverse is always in the last, however few partitions the response gives the
+/// stage: [`phase`] keeps the stages' long transforms apart by where they fall, so where they
+/// fall must not depend on the response.
+fn steps_by(parts: usize, slots: usize, tick: usize) -> usize {
+    if tick >= slots { parts + 1 } else { (parts * tick).div_ceil(slots.max(1)).min(parts) }
 }
 
 /// One channel's convolution with one channel of the response.
@@ -725,22 +734,48 @@ mod tests {
 
     /// On two channels no short block holds a long transform of two stages, or of one stage on
     /// both channels, through the whole period after which the stages' blocks line up again.
+    /// The stages are run as the plugin runs them and their transforms counted where they
+    /// happen, for responses that give the stages few partitions and many.
     #[test]
     fn no_two_long_transforms_fall_in_one_short_block_on_two_channels() {
         let period = STAGES[3].0 / BLOCK;
-        let mut busy = vec![0usize; period];
-        for (index, (size, ..)) in STAGES.iter().enumerate().skip(1) {
-            let slots = size / BLOCK;
-            for lane in 0..2 {
-                // The short block that completes a block of the stage (the forward transform),
-                // and the one before it (the inverse of the block before).
-                let completes = (slots - phase(index, lane) / BLOCK) % slots;
-                for tick in (0..period).filter(|tick| tick % slots == completes || (tick + 1) % slots == completes) {
-                    busy[tick] += 1;
+        for len in [9000, 12_288, 40_000, 49_152, 150_000, 400_000] {
+            let response = sparse(24, len, &[0, len - 1]);
+            let mut planner = FftPlanner::new();
+            let mut busy = vec![0usize; 3 * period];
+            let block = [0.0_f32; BLOCK];
+            let mut ring = vec![0.0_f32; RING];
+            for (index, (size, ..)) in STAGES.iter().enumerate().skip(1) {
+                let mut t = Transform::new(&mut planner, *size);
+                for lane in 0..2 {
+                    let Some(mut stage) = stage(&response, index, lane, &mut t) else { continue };
+                    stage.clear();
+                    for (tick, count) in busy.iter_mut().enumerate() {
+                        let forward = stage.fill + BLOCK >= stage.size;
+                        stage.take(&block, &mut t, &mut ring, usize::MAX, tick * BLOCK);
+                        let pending = stage.pending;
+                        stage.advance(&mut t, &mut ring, usize::MAX);
+                        *count += usize::from(forward) + usize::from(pending && !stage.pending);
+                    }
                 }
             }
+            assert_eq!(busy.iter().copied().max(), Some(1), "a response of {len} samples: {busy:?}");
         }
-        assert_eq!(busy.iter().copied().max(), Some(1), "{busy:?}");
+    }
+
+    /// The inverse transform of a stage's block is in the last short block of the next, whatever
+    /// the number of partitions, and the count of steps taken never goes back.
+    #[test]
+    fn the_inverse_transform_falls_in_the_same_short_block_for_any_response() {
+        for (size, ..) in STAGES.iter().skip(1) {
+            let slots = size / BLOCK;
+            for parts in 1..=200 {
+                let first_whole = (1..=slots).find(|tick| steps_by(parts, slots, *tick) == parts + 1);
+                assert_eq!(first_whole, Some(slots), "{parts} partitions of {size}");
+                assert!(steps_by(parts, slots, slots - 1) <= parts, "not before the last");
+                assert!((1..slots).all(|tick| steps_by(parts, slots, tick) >= steps_by(parts, slots, tick - 1)));
+            }
+        }
     }
 
     /// A response so quiet that the scale to bring it to unit energy is beyond single precision
