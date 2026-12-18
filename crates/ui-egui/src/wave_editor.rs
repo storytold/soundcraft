@@ -22,6 +22,7 @@ pub(crate) struct Editor {
     tools: Tools,
     clip: ClipId,
     key: (SourceId, i64, i64),
+    displayed: std::sync::Weak<soundcraft_model::SourceAudio>,
     audio: Vec<Vec<f32>>,
     selection: Range<usize>,
     view: Range<usize>,
@@ -45,8 +46,13 @@ fn key(app: &SoundApp, id: ClipId) -> Option<(SourceId, i64, i64)> {
     (clip.stretch == 1.0).then_some((source, offset, clip.length))
 }
 
+impl Editor {
+    fn matches_audio(&self, app: &SoundApp) -> bool {
+        app.engine.session().pool.get(self.key.0).is_some_and(|a| std::ptr::eq(std::sync::Arc::as_ptr(a), self.displayed.as_ptr()))
+    }
+}
 pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
-    if p["value"] != false && soundcraft_engine::file_access::current().is_some() {
+    if soundcraft_engine::file_access::current().is_some() {
         return Err(text("Open the waveform editor locally").to_owned());
     }
     if p["value"] == false {
@@ -79,7 +85,8 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let Some(mut ed) = app.wave_editor.take() else { return };
     let Some(current) = key(app, ed.clip) else { return };
-    if current != ed.key {
+    let replaced = current == ed.key && !ed.matches_audio(app);
+    if current != ed.key || replaced {
         match Editor::new(app, ed.clip) {
             Ok(mut fresh) => {
                 if current.2 == ed.key.2 {
@@ -90,6 +97,11 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
                 fresh.db = ed.db;
                 ed = fresh;
+                if replaced {
+                    app.wave_editor = Some(ed);
+                    ctx.request_repaint();
+                    return;
+                }
             }
             Err(msg) => {
                 app.ui.status = msg;
@@ -132,6 +144,7 @@ impl Editor {
         Ok(Self {
             clip,
             tools: Tools::default(),
+            displayed: std::sync::Arc::downgrade(app.engine.session().pool.get(key.0).ok_or_else(|| text("Missing audio").to_owned())?),
             key,
             audio,
             selection: 0..n,
@@ -208,7 +221,7 @@ impl Editor {
                 self.set_view(0..n);
             }
         });
-        if key(app, self.clip) != Some(self.key) {
+        if key(app, self.clip) != Some(self.key) || !self.matches_audio(app) {
             ui.ctx().request_repaint();
             return;
         }
