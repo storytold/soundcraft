@@ -10,6 +10,7 @@ use super::{
     AutoParam, BusId, ChannelFormat, MAX_CHANNELS, PanLaw, Plugin, Range, Route, Samples, Session, SourceAudio, Track, TrackId, TrackKind, Transport,
     db_to_gain,
 };
+use soundcraft_dsp::ParamAdmission;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -26,8 +27,8 @@ pub(crate) struct PluginSlot {
     /// Channel count the plugin was prepared for.
     pub(crate) ch: usize,
     pub(crate) plugin: Box<dyn Plugin>,
-    /// Last values pushed to the plugin, in the insert's parameter-map order.
-    applied: Vec<f32>,
+    /// Last accepted or rejected targets, in the insert's parameter-map order.
+    handled: Vec<f32>,
     /// Scratch for `apply_params`: indexes of the track's automation lanes for this slot, kept
     /// so the audio thread reuses its allocation.
     lanes: Vec<usize>,
@@ -41,7 +42,7 @@ pub(crate) struct PluginSlot {
 #[cfg(test)]
 impl PluginSlot {
     pub(crate) fn test_instance(id: String, ch: usize, plugin: Box<dyn Plugin>) -> Self {
-        Self { id, ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }
+        Self { id, ch, plugin, handled: Vec::new(), lanes: Vec::new(), failed: false, retried: false }
     }
 }
 
@@ -247,7 +248,7 @@ impl SlotCtx<'_> {
             let state = if third { ins.state_bytes() } else { None };
             create_instance_for(&ins.plugin, state.as_deref(), self.sr, self.mb, ch, self.offline).map(|n| n.plugin)
         }?;
-        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false })
+        Some(PluginSlot { id: ins.plugin.clone(), ch, plugin, handled: Vec::new(), lanes: Vec::new(), failed: false, retried: false })
     }
 }
 
@@ -749,13 +750,14 @@ pub(crate) fn apply_params(slot: &mut PluginSlot, ins: &soundcraft_model::Insert
 
 /// Sends each stored param (as mapped by `value`) to the plugin when it changed since last time.
 fn apply_values(slot: &mut PluginSlot, ins: &soundcraft_model::Insert, mut value: impl FnMut(&str, f32) -> f32) {
-    if slot.applied.len() != ins.params.len() {
-        slot.applied = vec![f32::NAN; ins.params.len()];
+    if slot.handled.len() != ins.params.len() {
+        slot.handled = vec![f32::NAN; ins.params.len()];
     }
-    for ((k, v), last) in ins.params.iter().zip(slot.applied.iter_mut()) {
+    for ((k, v), last) in ins.params.iter().zip(slot.handled.iter_mut()) {
         let val = value(k, *v);
-        if val.to_bits() != last.to_bits() {
-            slot.plugin.set_param(k, val);
+        // Only queue pressure keeps the target pending. A rejected ID or impossible mapping
+        // must not cost a host lookup on each unchanged audio block.
+        if val.to_bits() != last.to_bits() && slot.plugin.admit_param(k, val) != ParamAdmission::Retry {
             *last = val;
         }
     }
@@ -771,6 +773,7 @@ mod apply_params_tests {
     struct Recorder {
         inner: Box<dyn Plugin>,
         sets: Arc<Mutex<Vec<(String, f32)>>>,
+        first: Option<ParamAdmission>,
     }
 
     impl Plugin for Recorder {
@@ -784,8 +787,11 @@ mod apply_params_tests {
             self.inner.reset();
         }
         fn set_param(&mut self, id: &str, v: f32) -> bool {
+            self.admit_param(id, v) == ParamAdmission::Accepted
+        }
+        fn admit_param(&mut self, id: &str, v: f32) -> ParamAdmission {
             self.sets.lock().unwrap().push((id.to_string(), v));
-            true
+            self.first.take().unwrap_or(ParamAdmission::Accepted)
         }
         fn param(&self, id: &str) -> Option<f32> {
             self.inner.param(id)
@@ -796,9 +802,13 @@ mod apply_params_tests {
     }
 
     fn recorder() -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
+        recorder_with_admission(None)
+    }
+
+    fn recorder_with_admission(first: Option<ParamAdmission>) -> (PluginSlot, Arc<Mutex<Vec<(String, f32)>>>) {
         let sets = Arc::new(Mutex::new(Vec::new()));
-        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets) });
-        (PluginSlot { id: "gain".into(), ch: 2, plugin, applied: Vec::new(), lanes: Vec::new(), failed: false, retried: false }, sets)
+        let plugin = Box::new(Recorder { inner: soundcraft_dsp::create("gain").unwrap(), sets: Arc::clone(&sets), first });
+        (PluginSlot { id: "gain".into(), ch: 2, plugin, handled: Vec::new(), lanes: Vec::new(), failed: false, retried: false }, sets)
     }
 
     fn lane(slot: u8, param: &str, point: Option<f32>) -> AutomationLane {
@@ -834,6 +844,40 @@ mod apply_params_tests {
         // Unchanged values are not sent again.
         apply_params(&mut slot, &ins, tr, 0, 0);
         assert_eq!(sets.lock().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn retries_the_same_target_after_a_setter_refusal() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let tr = s.track(t).unwrap();
+        let mut ins = Insert::new("gain");
+        ins.params.insert("gain".into(), 0.5);
+        let (mut slot, attempts) = recorder_with_admission(Some(ParamAdmission::Retry));
+
+        for _ in 0..3 {
+            apply_params(&mut slot, &ins, tr, 0, 0);
+        }
+        let attempted = attempts.lock().unwrap();
+        assert_eq!(attempted.as_slice(), &[("gain".to_string(), 0.5), ("gain".to_string(), 0.5)]);
+    }
+
+    #[test]
+    fn a_rejected_target_is_not_retried_until_its_value_changes() {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+        let track = s.track(t).unwrap();
+        let mut insert = Insert::new("gain");
+        insert.params.insert("gain".into(), 0.5);
+        let (mut slot, attempts) = recorder_with_admission(Some(ParamAdmission::Rejected));
+        for _ in 0..8 {
+            apply_params(&mut slot, &insert, track, 0, 0);
+        }
+        insert.params.insert("gain".into(), 0.25);
+        for _ in 0..8 {
+            apply_params(&mut slot, &insert, track, 0, 0);
+        }
+        assert_eq!(attempts.lock().unwrap().as_slice(), &[("gain".into(), 0.5), ("gain".into(), 0.25)]);
     }
 
     #[test]
