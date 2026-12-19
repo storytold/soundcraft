@@ -447,33 +447,57 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(Some(denominator))
         }
     };
-    let s = e.session_mut();
-    store_value(&mut s.edit, p, "volume_db", "click.volume_db", -60.0, 12.0);
-    store_value(&mut s.edit, p, "accent_note", "click.accent_note", 0.0, 127.0);
-    store_value(&mut s.edit, p, "normal_note", "click.normal_note", 0.0, 127.0);
-    store_value(&mut s.edit, p, "accent_velocity", "click.accent_velocity", 1.0, 127.0);
-    store_value(&mut s.edit, p, "normal_velocity", "click.normal_velocity", 1.0, 127.0);
-    match note_value {
-        Some(Some(denominator)) => {
-            s.edit.values.insert("click.note_value".to_string(), denominator);
+    let edit = &e.session().edit;
+    let numeric_updates = [
+        ("volume_db", "click.volume_db", -60.0, 12.0),
+        ("accent_note", "click.accent_note", 0.0, 127.0),
+        ("normal_note", "click.normal_note", 0.0, 127.0),
+        ("accent_velocity", "click.accent_velocity", 1.0, 127.0),
+        ("normal_velocity", "click.normal_velocity", 1.0, 127.0),
+    ]
+    .map(|(key, setting, low, high)| {
+        let value = p.get(key)?.as_f64().filter(|v| v.is_finite())?.clamp(low, high);
+        (edit.values.get(setting) != Some(&value)).then_some((setting, value))
+    });
+    let note_value = note_value.filter(|value| edit.values.get("click.note_value").copied() != *value);
+    let dotted = p.get("dotted").and_then(Value::as_bool).filter(|&value| value != edit.flag("click.dotted"));
+    let countoff = p.get("countoff").and_then(Value::as_bool).filter(|&value| value != edit.countoff);
+    let bars = p.get("countoff_bars").and_then(Value::as_u64).map(|value| value.clamp(1, 16) as u32).filter(|&value| value != edit.countoff_bars);
+    let only_during_record = p.get("only_during_record").and_then(Value::as_bool).filter(|&value| value != edit.flag("click.only_during_record"));
+    if numeric_updates.iter().any(Option::is_some)
+        || note_value.is_some()
+        || dotted.is_some()
+        || countoff.is_some()
+        || bars.is_some()
+        || only_during_record.is_some()
+    {
+        let edit = &mut e.session_mut().edit;
+        for (setting, value) in numeric_updates.into_iter().flatten() {
+            edit.values.insert(setting.to_string(), value);
         }
-        Some(None) => {
-            s.edit.values.remove("click.note_value");
+        match note_value {
+            Some(Some(value)) => {
+                edit.values.insert("click.note_value".to_string(), value);
+            }
+            Some(None) => {
+                edit.values.remove("click.note_value");
+            }
+            None => {}
         }
-        None => {}
+        if let Some(value) = dotted {
+            edit.set_flag("click.dotted", value);
+        }
+        if let Some(value) = countoff {
+            edit.countoff = value;
+        }
+        if let Some(value) = bars {
+            edit.countoff_bars = value;
+        }
+        if let Some(value) = only_during_record {
+            edit.set_flag("click.only_during_record", value);
+        }
     }
-    if let Some(dotted) = p.get("dotted").and_then(Value::as_bool) {
-        s.edit.set_flag("click.dotted", dotted);
-    }
-    if let Some(v) = p.get("countoff").and_then(Value::as_bool) {
-        s.edit.countoff = v;
-    }
-    if let Some(b) = p.get("countoff_bars").and_then(Value::as_u64) {
-        s.edit.countoff_bars = b.clamp(1, 16) as u32;
-    }
-    if let Some(v) = p.get("only_during_record").and_then(Value::as_bool) {
-        s.edit.set_flag("click.only_during_record", v);
-    }
+    let s = e.session();
     Ok(json!({
         "volume_db": s.edit.value("click.volume_db", -6.0),
         "accent_note": s.edit.value("click.accent_note", 84.0),
@@ -756,6 +780,28 @@ mod tests {
         assert_eq!(r["volume_db"], -12.0);
         assert_eq!(e.session().edit.countoff_bars, 4);
         assert!(e.session().edit.countoff);
+    }
+
+    #[test]
+    fn reading_or_reapplying_click_settings_does_not_change_the_session() {
+        let mut e = Engine::default();
+        let initial_revision = e.revision;
+        assert_eq!(e.execute("setup.click_countoff", &json!({})).unwrap()["note_value"], Value::Null);
+        assert_eq!(e.revision, initial_revision);
+
+        let params = json!({"note_value": 4.0, "volume_db": -12.0, "dotted": true, "countoff_bars": 3});
+        let settings = e.execute("setup.click_countoff", &params).unwrap();
+        assert!(e.is_dirty());
+        e.mark_clean();
+        let revision = e.revision;
+        let session = e.session_arc();
+        for request in [json!({}), params, json!({"unrelated": true, "volume_db": "ignored"})] {
+            assert_eq!(e.execute("setup.click_countoff", &request).unwrap(), settings);
+            assert_eq!(e.revision, revision);
+            assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &session));
+            assert!(!e.is_dirty());
+            assert!(!e.can_undo());
+        }
     }
 
     #[test]
