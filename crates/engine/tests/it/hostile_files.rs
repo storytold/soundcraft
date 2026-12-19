@@ -1,0 +1,200 @@
+//! Damaged clip group files, track presets and recovery folders are read (or refused) cleanly:
+//! no panic, and what they bring in renders to finite samples.
+
+use proptest::prelude::*;
+use serde_json::{Value, json};
+use soundcraft_engine::{Engine, EngineError, autosave, demo::demo_engine, io};
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use tempfile::TempDir;
+
+/// Values a damaged file may hold where the writer put another: the ends of each number range,
+/// strings that name other places, and values of the wrong kind.
+const EDGES: &[&str] = &[
+    "0",
+    "-1",
+    "1",
+    "65536",
+    "4294967295",
+    "9223372036854775807",
+    "-9223372036854775808",
+    "18446744073709551615",
+    "1e300",
+    "-1e300",
+    "1e-300",
+    "0.5",
+    "null",
+    "true",
+    "\"\"",
+    "\"../../x.wav\"",
+    "\"/x.wav\"",
+    "[]",
+    "{}",
+];
+
+/// JSON pointers to every value in `v`.
+fn paths(v: &Value, path: String, out: &mut Vec<String>) {
+    out.push(path.clone());
+    match v {
+        Value::Array(a) => a.iter().enumerate().for_each(|(i, x)| paths(x, format!("{path}/{i}"), out)),
+        Value::Object(o) => o.iter().for_each(|(k, x)| paths(x, format!("{path}/{}", k.replace('~', "~0").replace('/', "~1")), out)),
+        _ => {}
+    }
+}
+
+fn kind(v: &Value) -> u8 {
+    match v {
+        Value::Number(_) => 0,
+        Value::String(_) => 1,
+        Value::Bool(_) => 2,
+        _ => 3,
+    }
+}
+
+/// `good` with the values `picks` points at replaced by edge values, written out and then cut to
+/// `keep` thousandths of its length (all of it from 1000 up).
+fn damaged(good: &Value, picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
+    let mut v = good.clone();
+    let mut all = Vec::new();
+    paths(&v, String::new(), &mut all);
+    for (at, edge) in picks {
+        let p = all[*at as usize % all.len()].clone();
+        if let Some(slot) = v.pointer_mut(&p) {
+            // Mostly a value of the same kind, so the file still parses and is read further.
+            let same: Vec<&str> = EDGES.iter().copied().filter(|e| kind(&serde_json::from_str(e).unwrap()) == kind(slot)).collect();
+            let from = if *edge < 192 && !same.is_empty() { same } else { EDGES.to_vec() };
+            *slot = serde_json::from_str(from[usize::from(*edge) % from.len()]).unwrap();
+        }
+    }
+    let mut bytes = v.to_string().into_bytes();
+    bytes.truncate(bytes.len() * usize::from(keep.min(1000)) / 1000);
+    bytes
+}
+
+/// A scratch folder, removed when the guard drops, also when a case fails.
+fn scratch(tag: &str) -> TempDir {
+    tempfile::Builder::new().prefix(&format!("soundcraft-hostile-{tag}-")).tempdir().unwrap()
+}
+
+fn clip_ids(e: &Engine) -> HashSet<u64> {
+    e.session().tracks.iter().flat_map(|t| t.clips()).map(|c| c.id.0).collect()
+}
+
+/// The first 4 s, and 4 s from the start of each clip not in `before`: a damaged start can place
+/// what was brought in far past the first window.
+fn renders_finite(e: &Engine, before: &HashSet<u64>) -> bool {
+    let mut from = vec![0];
+    from.extend(e.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| !before.contains(&c.id.0)).map(|c| c.start));
+    from.sort_unstable();
+    from.dedup();
+    from.into_iter().all(|at| {
+        let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(at, at.saturating_add(4 * 48_000)), 512);
+        out.iter().flatten().all(|x| x.is_finite())
+    })
+}
+
+/// A clip group file of a clip from each demo track, with its audio folder.
+fn clip_group(dir: &Path) -> (PathBuf, Value) {
+    let mut e = demo_engine();
+    let clips: Vec<u64> = e.session().tracks.iter().filter_map(|t| t.clips().first()).map(|c| c.id.0).collect();
+    let path = dir.join("group.scgrp");
+    e.execute("file.export_clip_groups", &json!({"path": path, "clips": clips})).unwrap();
+    let good = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    (path, good)
+}
+
+fn track_preset(dir: &Path) -> Value {
+    let mut e = demo_engine();
+    let track = e.session().tracks.iter().find(|t| t.instrument.is_some()).map(|t| t.id.0).unwrap();
+    let path = dir.join("track.json");
+    e.execute("track.save_preset", &json!({"path": path, "track": track})).unwrap();
+    serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap()
+}
+
+/// An autosave folder under `root` left by a crash during a recording, with its take file.
+fn crashed_recording(root: &Path) -> (PathBuf, Value, PathBuf, Vec<u8>) {
+    let mut e = Engine::default();
+    let track = e.execute("track.new", &json!({"name": "Vox", "format": "stereo"})).unwrap()["tracks"][0].as_u64().unwrap();
+    let take = root.join(io::sanitize_name(&e.session().name)).join("Audio Files/Vox_01.wav");
+    std::fs::create_dir_all(take.parent().unwrap()).unwrap();
+    let audio: Vec<u8> = (0..960).flat_map(|i| (i as f32 / 1000.0).to_le_bytes()).collect();
+    let take_bytes = [craft_audio::wav_float_header(48_000, 2, 100).unwrap(), audio].concat();
+    let plan = json!({"start": 48_000, "pass": 0, "punch": {"start": 0, "end": 96_000}, "rate": 48_000,
+        "takes": [{"track": track, "path": take, "channels": 2}]});
+    let plan: io::Recording = serde_json::from_value(plan).unwrap();
+    let w = autosave::Autosaver::new(root.to_path_buf());
+    w.write(e.session_arc(), None, Some(plan.clone()));
+    drop(w);
+    let dir = autosave::leftovers(root)[0].dir.clone();
+    (dir, serde_json::to_value(plan).unwrap(), take, take_bytes)
+}
+
+fn picks() -> impl Strategy<Value = Vec<(u32, u8)>> {
+    proptest::collection::vec((any::<u32>(), any::<u8>()), 0..5)
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 64, .. ProptestConfig::default() })]
+
+    #[test]
+    fn damaged_clip_group_files_import_or_fail_cleanly(picks in picks(), keep in 960u16..1400) {
+        let dir = scratch("scgrp");
+        let (path, good) = clip_group(dir.path());
+        std::fs::write(&path, damaged(&good, &picks, keep)).unwrap();
+        let mut e = demo_engine();
+        let before = clip_ids(&e);
+        let imported = e.execute("file.import_clip_groups", &json!({"path": path, "at": 96_000, "track": "Bass"}));
+        // `execute` turns a panic in the command into `Internal`: that is a crash, not a refusal.
+        prop_assert!(!matches!(imported, Err(EngineError::Internal(..))), "{imported:?}");
+        if imported.is_ok() {
+            prop_assert!(renders_finite(&e, &before));
+            e.undo();
+        }
+    }
+
+    #[test]
+    fn damaged_track_presets_load_or_fail_cleanly(picks in picks(), keep in 960u16..1400) {
+        let dir = scratch("preset");
+        let path = dir.path().join("damaged.json");
+        std::fs::write(&path, damaged(&track_preset(dir.path()), &picks, keep)).unwrap();
+        let mut e = demo_engine();
+        let before = clip_ids(&e);
+        let tracks: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
+        let loaded = e.execute("track.load_preset", &json!({"path": path, "tracks": tracks}));
+        prop_assert!(!matches!(loaded, Err(EngineError::Internal(..))), "{loaded:?}");
+        if loaded.is_ok() {
+            prop_assert!(renders_finite(&e, &before));
+        }
+    }
+
+    /// The recording plan and the take's header are both damaged; the take's path is left alone,
+    /// as recovery only ever writes to a take in a folder it records into.
+    #[test]
+    fn damaged_recovery_folders_recover_or_fail_cleanly(
+        picks in picks(),
+        keep in 960u16..1400,
+        header in proptest::collection::vec((0usize..80, any::<u8>()), 0..2),
+        take_keep in 0usize..12_000,
+    ) {
+        let base = scratch("recovery");
+        let root = base.path().join("Autosave");
+        let (dir, plan, take, mut take_bytes) = crashed_recording(&root);
+        let picks: Vec<_> = picks.into_iter().filter(|(at, _)| {
+            let mut all = Vec::new();
+            paths(&plan, String::new(), &mut all);
+            !all[*at as usize % all.len()].ends_with("/path")
+        }).collect();
+        std::fs::write(dir.join("recording.json"), damaged(&plan, &picks, keep)).unwrap();
+        for (at, b) in header {
+            take_bytes[at] = b;
+        }
+        take_bytes.truncate(take_keep);
+        std::fs::write(&take, &take_bytes).unwrap();
+        if let Some(left) = autosave::leftovers(&root).first() {
+            let mut e = Engine::default();
+            if autosave::recover(&mut e, left).is_ok() {
+                prop_assert!(renders_finite(&e, &HashSet::new()));
+            }
+        }
+    }
+}
