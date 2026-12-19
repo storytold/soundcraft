@@ -15,6 +15,10 @@ const CLAP: &str = "Hand Clap (D#1)";
 
 /// A MIDI clip selected, the MIDI Editor open on the Step Sequencer. At 120 bpm 96 000 samples are one bar (16 steps).
 fn harness_with(length: i64, open: bool) -> Harness<'static, SoundApp> {
+    harness_sized(length, open, 1600.0)
+}
+
+fn harness_sized(length: i64, open: bool, width: f32) -> Harness<'static, SoundApp> {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     let r = app.engine.execute("track.new", &json!({"kind": "instrument", "name": "Drums", "instrument": "drum_synth"})).unwrap();
     let track = r["tracks"][0].as_u64().unwrap();
@@ -23,15 +27,14 @@ fn harness_with(length: i64, open: bool) -> Harness<'static, SoundApp> {
     if open {
         app.run("window.step_grid", json!({"value": true})).unwrap();
     }
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                let ctx = ui.ctx().clone();
-                app.logic(&ctx);
-                app.ui(ui);
-            },
-            app,
-        );
+    let mut h = Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(width, 1000.0)).build_ui_state(
+        |ui, app: &mut SoundApp| {
+            let ctx = ui.ctx().clone();
+            app.logic(&ctx);
+            app.ui(ui);
+        },
+        app,
+    );
     h.run_steps(4);
     h
 }
@@ -261,6 +264,24 @@ fn many_rows_scroll_and_the_focused_row_stays_in_view() {
     }
     let focused = h.query_all_by_role(Role::Cell).find(|n| n.is_focused()).expect("a cell has focus").rect();
     assert!(focused.min.y < top + 10.0 * 29.0, "the grid scrolled the focused row up to {} (first row was at {top})", focused.min.y);
+}
+
+#[test]
+fn in_a_narrow_editor_end_and_home_scroll_the_focused_step_into_view() {
+    let width = 500.0;
+    let mut h = harness_sized(96_000, true, width);
+    let focused_x = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::Cell).find(|n| n.is_focused()).expect("a cell has focus").rect().x_range();
+    assert!(h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 16")).rect().max.x > width, "the grid is wider than the window");
+    press(&mut h, Key::End);
+    h.run(); // until the inner area's row scroll settles too
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 16")));
+    let x = focused_x(&h);
+    assert!(x.max <= width, "step 16 scrolled into view, its right edge is at {}", x.max);
+    press(&mut h, Key::Home);
+    h.run();
+    assert_eq!(focused_label(&h), Some(format!("{KICK}, step 1")));
+    let x = focused_x(&h);
+    assert!(x.min >= 0.0, "step 1 scrolled back into view, its left edge is at {}", x.min);
 }
 
 #[test]

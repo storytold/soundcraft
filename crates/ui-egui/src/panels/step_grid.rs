@@ -189,6 +189,7 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
 
         // The rows scroll in what the editor has left above the help line.
         let room = (ui.available_height() - HELP_H).max(CELL + GAP + MARGIN * 2.0);
+        let mut reveal = None;
         egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
             let (area, _) = ui.allocate_exact_size(vec2(width, (CELL + GAP) * rows.len() as f32 + MARGIN * 2.0), Sense::hover());
             for (r, &pitch) in rows.iter().enumerate() {
@@ -216,6 +217,7 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                     if want == Some(id) {
                         resp.request_focus();
                         resp.scroll_to_me(None);
+                        reveal = Some(rect);
                         want = None;
                     }
                     if resp.has_focus() {
@@ -237,6 +239,11 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                 ui.painter().rect_stroke(r.expand(2.0), 4.0, Stroke::new(2.0, t.accent), StrokeKind::Outside);
             }
         });
+        // egui's vertical area takes both scroll targets, so hand the cell to this horizontal one again (no animation:
+        // a keyboard move lands at once).
+        if let Some(r) = reveal {
+            ui.scroll_to_rect_animation(r, None, egui::style::ScrollAnimation::none());
+        }
     });
 
     ui.add_space(4.0);
