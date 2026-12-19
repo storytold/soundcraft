@@ -686,6 +686,9 @@ pub struct SoundApp {
     /// When Record last found nothing to record on, and why: the Record buttons show it for a moment.
     record_hint: Option<(f64, &'static str)>,
     pub quit_requested: bool,
+    /// A take was still recording, or in its punch tail, when Quit was asked for: it stays in the
+    /// autosave also when its tail ends, and the take is placed, before the window closes.
+    take_at_quit: bool,
     /// Reset floating-window positions next frame (Window › Arrange).
     pub arrange_request: bool,
     /// Tracks whose automation was touched during this pass (Touch/Latch writing).
