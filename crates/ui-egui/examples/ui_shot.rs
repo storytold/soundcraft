@@ -45,8 +45,13 @@ fn main() {
     let engine = if blank { soundcraft_engine::Engine::default() } else { soundcraft_engine::demo::demo_engine() };
     let (tx, rx) = mpsc::channel::<ControlRequest>();
     let app = SoundApp::new(engine, None, Services::default()).with_control(rx);
-    let mut harness =
-        egui_kittest::Harness::builder().with_size(egui::vec2(w, h)).with_pixels_per_point(2.0).with_max_steps(1_000_000).wgpu().build_ui_state(
+    let mut harness = egui_kittest::Harness::builder()
+        .with_context_setup(soundcraft_ui_egui::framework::install_headless)
+        .with_size(egui::vec2(w, h))
+        .with_pixels_per_point(2.0)
+        .with_max_steps(1_000_000)
+        .wgpu()
+        .build_ui_state(
             |ui, app: &mut SoundApp| {
                 if !READY.load(Ordering::Relaxed) {
                     return;
@@ -64,6 +69,7 @@ fn main() {
         let mut raw = std::mem::take(h.input_mut());
         let ctx = h.ctx.clone();
         h.state_mut().raw_input_hook(&ctx, &mut raw);
+        h.state_mut().before_input(&ctx);
         *h.input_mut() = raw;
         h.step();
     };
