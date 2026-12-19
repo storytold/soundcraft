@@ -12,7 +12,7 @@ fn masks(history: &[Vec<f32>], frame: usize, spectra: &[Vec<Complex32>], rate: u
     (0..=HOP)
         .map(|k| {
             let persistent = median(std::array::from_fn(|i| (frame + i).checked_sub(4).map_or(0., |idx| history[idx % 9][k])));
-            let broad = median(std::array::from_fn(|i| energy[(k + i).saturating_sub(4).min(HOP)]));
+            let broad = median(std::array::from_fn(|i| energy[k.saturating_sub(4).min(HOP - 8) + i]));
             let attack = broad.min(energy[k]);
             let drum = attack.powi(2) / (attack.powi(2) + persistent.powi(2) + 1e-16);
             let hz = k as f32 * rate as f32 / SIZE as f32;

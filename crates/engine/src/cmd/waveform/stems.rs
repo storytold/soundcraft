@@ -4,13 +4,14 @@ use std::sync::Arc;
 const ID: &str = "clip.wave_stems";
 
 pub struct Prepared {
+    serial: u64,
     source: Arc<Session>,
     params: Value,
     start: i64,
     parts: [Vec<Vec<f32>>; 4],
 }
 
-pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
+pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
     if cancel() {
         return Err(bad(ID, "Separation cancelled"));
     }
@@ -28,7 +29,7 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     if cancel() {
         return Err(bad(ID, "Separation cancelled"));
     }
-    Ok(Prepared { source, params, start, parts })
+    Ok(Prepared { serial, source, params, start, parts })
 }
 impl Prepared {
     pub fn install(self, e: &mut Engine) -> Result<Value> {
@@ -42,7 +43,7 @@ impl Prepared {
                 && other.find_clip(id).is_some_and(|(t, v)| track == t && c == v)
                 && self.source.pool.get(source).zip(other.pool.get(source)).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
         };
-        if (!Arc::ptr_eq(&self.source, &e.session_arc()) && !same(e.session())) || e.transport.recording {
+        if self.serial != e.session_serial() || (!Arc::ptr_eq(&self.source, &e.session_arc()) && !same(e.session())) || e.transport.recording {
             return Err(bad(ID, "Session changed during separation"));
         }
         e.prepared_stems = Some(self);
@@ -61,7 +62,7 @@ pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let prepared = match e.prepared_stems.take() {
         Some(job) => job,
-        None => prepare(e.session_arc(), p.clone(), synchronous_deadline())?,
+        None => prepare(e.session_serial(), e.session_arc(), p.clone(), synchronous_deadline())?,
     };
     let start = prepared.start;
     let s = e.session_mut();

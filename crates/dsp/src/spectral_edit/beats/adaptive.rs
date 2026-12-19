@@ -125,7 +125,9 @@ pub(super) fn tempi(beats: &[usize], rate: u32) -> Vec<f64> {
     let raw: Vec<_> = beats.windows(2).map(|p| 60. * rate as f64 / (p[1] - p[0]) as f64).collect();
     let mut smooth = raw.clone();
     for (i, v) in raw.windows(3).enumerate() {
-        smooth[i + 1] = v[1].clamp(v[0].min(v[2]), v[0].max(v[2]));
+        if (0.85..1.15).contains(&(v[1] / v[0])) && (0.85..1.15).contains(&(v[1] / v[2])) {
+            smooth[i + 1] = v[1].clamp(v[0].min(v[2]), v[0].max(v[2]));
+        }
     }
     smooth
 }

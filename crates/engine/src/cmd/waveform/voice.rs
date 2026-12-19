@@ -38,7 +38,7 @@ fn envelope(key: &[Vec<f32>], rate: u32, p: &Value, duck: bool) -> Result<Vec<f3
             (target - db).clamp(-18.0, 12.0)
         };
         let next = db_to_gain(desired);
-        let tau = if next < gain { 0.008 } else { release / 1000.0 };
+        let tau = if next < gain && (duck || next < 1.) { 0.008 } else { release / 1000.0 };
         let k = 1.0 - (-1.0 / (tau * rate as f32)).exp();
         for _ in start..end {
             gain += (next - gain) * k;
@@ -81,7 +81,8 @@ pub(super) fn process(
     } else {
         channels.iter().map(|ch| ch[range.clone()].to_vec()).collect()
     };
-    let mut gains = envelope(&key, s.sample_rate.hz(), p, duck)?;
+    let detector = if let Some(ch) = channel.filter(|_| !duck) { &key[ch..=ch] } else { &key[..] };
+    let mut gains = envelope(detector, s.sample_rate.hz(), p, duck)?;
     if !duck {
         for (j, g) in gains.iter_mut().enumerate() {
             let peak = key.iter().enumerate().filter(|(i, _)| channel.is_none_or(|c| c == *i)).map(|(_, ch)| ch[j].abs()).fold(0f32, f32::max);
