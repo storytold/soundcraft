@@ -166,6 +166,28 @@ pub(crate) fn send_window(app: &mut SoundApp, ctx: &egui::Context) {
 
 /// Draw the floating send window for the remembered track and slot, or close it when that send no longer exists.
 fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
+    // A draft belongs to the document and exact send target shown when it opened.
+    let popup_id = app.ui.send_window.and_then(|(track, slot)| {
+        let send = app.engine.session().track(track)?.mixer.sends.get(slot)?.as_ref()?;
+        let Route::Bus(bus) = send.target else { return None };
+        app.engine.session().bus(bus)?;
+        Some(egui::Id::unique(("rename-send-bus", ctx.viewport_id(), app.doc_epoch, track.0, slot, bus.0)))
+    });
+    let previous_key = egui::Id::unique(("rename-send-bus-previous", ctx.viewport_id()));
+    let previous: Option<egui::Id> = ctx.data(|d| d.get_temp(previous_key));
+    if let Some(old) = previous
+        && Some(old) != popup_id
+    {
+        egui::Popup::close_id(ctx, old);
+        ctx.data_mut(|d| d.remove::<String>(old.with("text")));
+    }
+    ctx.data_mut(|d| {
+        if let Some(id) = popup_id {
+            d.insert_temp(previous_key, id);
+        } else {
+            d.remove::<egui::Id>(previous_key);
+        }
+    });
     let Some((id, slot)) = app.ui.send_window else { return };
     let Some((name, send)) = app.engine.session().track(id).and_then(|t| Some((t.name.clone(), t.mixer.sends.get(slot).cloned().flatten()?))) else {
         app.ui.send_window = None;
@@ -183,6 +205,66 @@ fn send_window_contents(app: &mut SoundApp, ctx: &egui::Context) {
             ui.set_width(150.0);
             ui.vertical_centered(|ui| {
                 ui.label(egui::RichText::new(route_name(app, &send.target)).color(t.counter_text));
+                if let Route::Bus(bus) = send.target
+                    && let Some(name) = app.engine.session().bus(bus).map(|b| b.name.clone())
+                    && let Some(popup_id) = popup_id
+                {
+                    let button = ui.button(crate::localization::text("Rename bus..."));
+                    let edit_id = popup_id.with("text");
+                    let popup = egui::Popup::new(popup_id, ui.ctx().clone(), egui::PopupAnchor::Position(button.rect.left_bottom()), ui.layer_id())
+                        .kind(egui::PopupKind::Menu)
+                        .open_memory(button.clicked().then_some(egui::SetOpenCommand::Toggle))
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+                    let document = app.doc_epoch;
+                    let shown = popup.show(|ui| {
+                        let saved: Option<String> = ui.data(|d| d.get_temp(edit_id));
+                        let fresh = saved.is_none();
+                        let mut edit = saved.unwrap_or_else(|| name.clone());
+                        let field = crate::widgets::named_text_field(
+                            ui.add(egui::TextEdit::singleline(&mut edit).id(edit_id)),
+                            crate::localization::text("Bus name"),
+                        );
+                        if fresh {
+                            field.request_focus();
+                            let mut state = egui::TextEdit::load_state(ui.ctx(), edit_id).unwrap_or_default();
+                            state.cursor.set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::default(),
+                                egui::text::CCursor::new(edit.chars().count()),
+                            )));
+                            state.store(ui.ctx(), edit_id);
+                        }
+                        let enter = (field.has_focus() || field.lost_focus()) && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                        let cancel = ui.button(crate::localization::text("Cancel")).clicked();
+                        let commit = ui.button(crate::localization::text("Rename")).clicked() || enter;
+                        if cancel {
+                            ui.close();
+                        } else if commit {
+                            // The slot or bus may have changed while the editor was open.
+                            let session = app.engine.session();
+                            let still_targeted = app.doc_epoch == document
+                                && app.ui.send_window == Some((id, slot))
+                                && session
+                                    .track(id)
+                                    .and_then(|t| t.mixer.sends.get(slot))
+                                    .and_then(Option::as_ref)
+                                    .is_some_and(|s| s.target == Route::Bus(bus));
+                            if still_targeted
+                                && let Some(current) = session.bus(bus).map(|b| b.name.clone())
+                                && !edit.trim().is_empty()
+                                && edit.trim() != current
+                                && app.run("setup.io", json!({"action": "rename_bus", "name": current, "new_name": edit})).is_err()
+                            {
+                                ui.data_mut(|d| d.insert_temp(edit_id, edit));
+                                return;
+                            }
+                            ui.close();
+                        }
+                        ui.data_mut(|d| d.insert_temp(edit_id, edit));
+                    });
+                    if shown.is_none() {
+                        ui.data_mut(|d| d.remove::<String>(edit_id));
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 4.0;
                     ui.add_space(((ui.available_width() - 62.0) / 2.0).max(0.0));

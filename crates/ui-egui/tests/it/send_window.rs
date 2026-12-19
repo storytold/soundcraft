@@ -177,3 +177,76 @@ fn a_sends_name_opens_its_fader_and_its_letter_its_menu() {
     assert!(h.query_by_label("Remove send").is_some(), "the letter opens the change/remove menu");
     assert_eq!(h.state().ui.send_window, None, "and not the fader");
 }
+
+#[test]
+fn rename_bus_from_send_preserves_routes_and_undo() {
+    let (mut h, vox) = harness();
+    h.get_by_label("Verb, Send A level for Vox").click();
+    h.run_steps(3);
+    let before = serde_json::to_value(&h.state().engine.session().tracks[0].mixer.sends).unwrap();
+
+    h.get_by_label("Rename bus...").click();
+    h.run_steps(3);
+    assert!(h.query_by_label("Bus name").is_some());
+    h.event(Event::Text("Hall".into()));
+    h.step();
+    h.key_press(egui::Key::Enter);
+    h.run_steps(3);
+
+    let session = h.state().engine.session();
+    assert!(session.bus_by_name("Hall").is_some());
+    assert!(session.bus_by_name("Verb").is_none());
+    assert!(session.bus_by_name("Delay").is_some());
+    assert_eq!(serde_json::to_value(&session.tracks[0].mixer.sends).unwrap(), before);
+    assert_eq!(h.state().ui.send_window, Some((vox, 0)));
+    assert!(h.query_by_role_and_label(egui::accesskit::Role::Label, "Hall").is_some(), "the destination label shows the new name");
+    h.state_mut().engine.execute("edit.undo", &json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().engine.session().bus_by_name("Verb").is_some());
+    assert_eq!(serde_json::to_value(&h.state().engine.session().tracks[0].mixer.sends).unwrap(), before);
+}
+
+#[test]
+fn escape_cancels_bus_rename_before_closing_send_window() {
+    let (mut h, vox) = harness();
+    h.get_by_label("Verb, Send A level for Vox").click();
+    h.run_steps(3);
+    h.get_by_label("Rename bus...").click();
+    h.run_steps(3);
+    h.event(Event::Text("Discarded".into()));
+    h.step();
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert!(h.query_by_label("Bus name").is_none());
+    assert_eq!(h.state().ui.send_window, Some((vox, 0)));
+    assert!(h.state().engine.session().bus_by_name("Verb").is_some());
+    assert!(h.state().engine.session().bus_by_name("Discarded").is_none());
+    h.key_press(egui::Key::Escape);
+    h.run_steps(3);
+    assert_eq!(h.state().ui.send_window, None);
+}
+
+#[test]
+fn retargeting_a_send_discards_its_bus_rename_draft() {
+    let (mut h, vox) = harness();
+    h.get_by_label("Verb, Send A level for Vox").click();
+    h.run_steps(3);
+    h.get_by_label("Rename bus...").click();
+    h.run_steps(3);
+    h.event(Event::Text("Discarded".into()));
+    h.step();
+    assert_eq!(h.get_by_label("Bus name").value().as_deref(), Some("Discarded"));
+
+    h.state_mut().engine.execute("mix.send", &json!({"track": vox.0, "slot": 0, "bus": "Delay"})).unwrap();
+    h.run_steps(3);
+    assert!(h.query_by_label("Bus name").is_none());
+    assert!(h.state().engine.session().bus_by_name("Verb").is_some());
+    assert!(h.state().engine.session().bus_by_name("Delay").is_some());
+    assert!(h.state().engine.session().bus_by_name("Discarded").is_none());
+
+    h.state_mut().engine.execute("mix.send", &json!({"track": vox.0, "slot": 0, "bus": "Verb"})).unwrap();
+    h.run_steps(3);
+    h.get_by_label("Rename bus...").click();
+    h.run_steps(3);
+    assert_eq!(h.get_by_label("Bus name").value().as_deref(), Some("Verb"));
+}
