@@ -436,18 +436,36 @@ fn macos_ctrl_click_snaps_clip_start_and_ctrl_cmd_click_snaps_clip_end_to_insert
     step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     assert_eq!(app.engine.session().find_clip(ids[0]).unwrap().1.start, 5 * SEC, "Shuffle-mode snap should align clip start to insertion");
 
-    // With the Clip Gain view and line shown, Control + Command + click snaps clip end instead of adding a gain breakpoint.
+    // With the Clip Gain view and line shown, Control + Command + click snaps clip end instead of adding a gain breakpoint,
+    // even if Control is released before releasing the mouse button.
     app.engine.execute("edit.mode", &json!({"mode": "slip"})).unwrap();
     app.engine.session_mut().edit.flags.insert("view.clip.gain_line".into());
     app.engine.session_mut().track_mut(track_id).unwrap().view = "clip_gain".into();
     app.engine.execute("edit.select", &json!({"tracks": [track_id.0], "start": 3 * SEC, "end": 3 * SEC})).unwrap();
     step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     let pos_gain = pos2(edit_window::x_of(app.engine.session(), tl, 6 * SEC), bot_y);
+    let cmd_only = Modifiers { command: true, mac_cmd: true, ..Modifiers::NONE };
     step(&ctx, &mut app, vec![Event::PointerMoved(pos_gain)], ctrl_cmd);
     step(&ctx, &mut app, vec![Event::PointerButton { pos: pos_gain, button: PointerButton::Primary, pressed: true, modifiers: ctrl_cmd }], ctrl_cmd);
-    step(&ctx, &mut app, vec![Event::PointerButton { pos: pos_gain, button: PointerButton::Primary, pressed: false, modifiers: ctrl_cmd }], ctrl_cmd);
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: pos_gain, button: PointerButton::Primary, pressed: false, modifiers: cmd_only }], cmd_only);
     step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
     let c = app.engine.session().find_clip(ids[0]).unwrap().1;
-    assert_eq!(c.end(), 3 * SEC, "Ctrl+Cmd+click with Clip Gain line visible should snap clip end");
+    assert_eq!(c.end(), 3 * SEC, "Ctrl+Cmd+click with Clip Gain line visible should snap clip end even on early Ctrl release");
     assert!(c.gain_env.is_empty(), "Ctrl+Cmd+click must not insert a clip gain breakpoint");
+
+    // A genuine right-click pressed without Control still opens the context menu and does not snap even if Control is pressed before release.
+    app.engine.execute("edit.select", &json!({"tracks": [track_id.0], "start": 7 * SEC, "end": 7 * SEC})).unwrap();
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    let pos_right = pos2(edit_window::x_of(app.engine.session(), tl, 2 * SEC), bot_y);
+    step(&ctx, &mut app, vec![Event::PointerMoved(pos_right)], Modifiers::NONE);
+    step(
+        &ctx,
+        &mut app,
+        vec![Event::PointerButton { pos: pos_right, button: PointerButton::Secondary, pressed: true, modifiers: Modifiers::NONE }],
+        Modifiers::NONE,
+    );
+    step(&ctx, &mut app, vec![Event::PointerButton { pos: pos_right, button: PointerButton::Secondary, pressed: false, modifiers: ctrl }], ctrl);
+    step(&ctx, &mut app, Vec::new(), Modifiers::NONE);
+    assert_eq!(app.engine.session().find_clip(ids[0]).unwrap().1.start, SEC, "plain right-click must not snap clip");
+    assert!(egui::Popup::is_any_open(&ctx), "plain right-click must still open context menu");
 }

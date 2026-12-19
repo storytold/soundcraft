@@ -127,11 +127,25 @@ struct LaneCtx<'a> {
     /// True when this frame completed a macOS Control+click remapped to Secondary (even if Control
     /// was released before the mouse button).
     mac_ctrl_secondary_click: bool,
+    /// True when this frame completed a macOS Control+Primary click (even if Control was released
+    /// before the mouse button).
+    mac_ctrl_primary_click: bool,
 }
 
-/// The lane's response (plus whether a macOS Control+click completed as Secondary), with its clip
-/// context menu and the drops it accepts.
-fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) -> (egui::Response, bool) {
+/// Whether `button` was pressed in this frame with macOS Control held on the press event itself.
+fn press_ctrl(ui: &Ui, button: egui::PointerButton) -> Option<bool> {
+    let is_mac = ui.ctx().os().is_mac();
+    ui.input(|i| {
+        i.events.iter().rev().find_map(|e| match e {
+            egui::Event::PointerButton { button: b, pressed: true, modifiers, .. } if *b == button => Some(is_mac && modifiers.ctrl),
+            _ => None,
+        })
+    })
+}
+
+/// The lane's response (plus whether a macOS Control+click completed as Secondary or Primary),
+/// with its clip context menu and the drops it accepts.
+fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) -> (egui::Response, bool, bool) {
     let id = ui.scope_id().with(("lane", track.id.0));
     let resp = ui.interact(lane, id, Sense::click_and_drag());
     // The clip menu is attached before the early return below: once the menu is open the pointer
@@ -139,15 +153,20 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     // The clip is remembered at the right-click so the menu keeps its target while it is used.
     let menu_clip_id = id.with("menu_clip");
     let suppress_ctx_id = id.with("suppress_ctx");
+    let primary_ctrl_id = id.with("primary_ctrl");
     // On macOS, craft-ui normalizes Control + left-click to Secondary; keep that for timeline
     // Control-click actions (Scrub, Snap to Insertion) instead of opening the clip context menu,
-    // even if Control is released before the mouse button.
-    let mac_ctrl = ui.ctx().os().is_mac() && ui.input(|i| i.modifiers.ctrl);
-    if ui.input(|i| i.pointer.secondary_pressed()) {
-        ui.ctx().data_mut(|d| d.insert_temp(suppress_ctx_id, mac_ctrl));
+    // classifying from the press-time event modifiers so neither early release nor late press changes it.
+    if let Some(ctrl_at_press) = press_ctrl(ui, egui::PointerButton::Secondary) {
+        ui.ctx().data_mut(|d| d.insert_temp(suppress_ctx_id, ctrl_at_press));
+    }
+    if let Some(ctrl_at_press) = press_ctrl(ui, egui::PointerButton::Primary) {
+        ui.ctx().data_mut(|d| d.insert_temp(primary_ctrl_id, ctrl_at_press));
     }
     let suppressed = ui.ctx().data(|d| d.get_temp::<bool>(suppress_ctx_id).unwrap_or(false));
-    let mac_ctrl_secondary_click = resp.secondary_clicked() && (mac_ctrl || suppressed);
+    let primary_ctrl = ui.ctx().data(|d| d.get_temp::<bool>(primary_ctrl_id).unwrap_or(false));
+    let mac_ctrl_secondary_click = resp.secondary_clicked() && suppressed;
+    let mac_ctrl_primary_click = resp.clicked() && primary_ctrl;
     let menu_open = resp.secondary_clicked() && !mac_ctrl_secondary_click;
     if menu_open {
         let clip = resp.interact_pointer_pos().and_then(|p| {
@@ -184,7 +203,7 @@ fn lane_menu_and_drops(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rec
     if track.kind == soundcraft_model::TrackKind::Instrument {
         crate::sampler_window::drop_target(app, ui.ctx(), lane, track.id);
     }
-    (resp, mac_ctrl_secondary_click)
+    (resp, mac_ctrl_secondary_click, mac_ctrl_primary_click)
 }
 
 /// Hit-test the press point against breakpoints, fade handles and clip bodies.
@@ -397,7 +416,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
     let snap_eligible =
         !mods.alt && !mods.shift && c.inp.auto_view.is_none() && eff == Tool::Grabber && curve_handle.is_none() && point_hit.is_none();
     let secondary_snap = c.mac_ctrl_secondary_click && !mods.command;
-    let primary_snap = ui.ctx().os().is_mac() && mods.ctrl && resp.clicked();
+    let primary_snap = c.mac_ctrl_primary_click;
     if snap_eligible
         && (secondary_snap || primary_snap)
         && let Some(clip) = &hit
@@ -490,7 +509,7 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
 /// Handle one track lane: clip context menus, drag-and-drop sources, sampler drops, and the active tool's selection,
 /// trim, fade, automation and clip editing.
 pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, lane: Rect, tl: Rect) {
-    let (resp, mac_ctrl_secondary_click) = lane_menu_and_drops(app, ui, track, lane, tl);
+    let (resp, mac_ctrl_secondary_click, mac_ctrl_primary_click) = lane_menu_and_drops(app, ui, track, lane, tl);
     let s = app.engine.session_arc();
     let tool = s.edit.tool;
     let mods = ui.input(|i| i.modifiers);
@@ -509,10 +528,8 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         clip_gain_icon(&s, tl, lane, c).filter(|r| r.contains(q)).map(|_| c.clone())
     };
     // A Smart-tool trim edge keeps its press too, so neither a drag nor a Ctrl/Cmd-click there edits the gain line.
-    // On macOS, Control-modified clicks snap clips rather than editing the clip gain line.
     let trim_edge = inp.tool == Tool::Smart && hits.hit.as_ref().is_some_and(|c| near_edge(&inp, c).is_some());
-    let mac_ctrl = ui.ctx().os().is_mac() && mods.ctrl;
-    let gain_blocked = mac_ctrl || fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
+    let gain_blocked = fade_corner.is_some() || trim_edge || gain_icon_at(origin).is_some();
     let gain = gain_hit_at(&inp, &hits, gain_blocked, command_click);
     let eff = if gain.is_some() { Tool::Grabber } else { effective_tool(&inp, &hits) };
     if resp.hovered() {
@@ -557,14 +574,17 @@ pub(super) fn lane_interaction(app: &mut SoundApp, ui: &mut Ui, track: &Track, l
         place_insertion(app, ui, &s, track.id, at, mods.shift);
     }
     let gain_drag = if resp.drag_started() { gain_icon_at(origin) } else { None };
-    let cx = LaneCtx { inp, hits, mods, p, at, eff, fade_corner, selector_press, command_point, gain, mac_ctrl_secondary_click };
+    let cx =
+        LaneCtx { inp, hits, mods, p, at, eff, fade_corner, selector_press, command_point, gain, mac_ctrl_secondary_click, mac_ctrl_primary_click };
     match gain.filter(|_| resp.drag_started() && gain_drag.is_none()) {
         Some(h) => gain_line::start_drag(app, &gain_lane, h, origin),
         None => start_gesture(app, ui, &cx, &resp, gain_drag),
     }
     drag_clip_gain(app, ui, &cx, &resp);
     // A click the gain line uses (adding or deleting a breakpoint) does nothing else.
-    if !(resp.clicked() && !gain_blocked && curve_handle.is_none() && gain_line::click(app, &gain_lane, cx.gain, p, mods)) {
+    // On macOS, Control-modified clicks snap clips rather than editing the clip gain line.
+    if !(resp.clicked() && !mac_ctrl_primary_click && !gain_blocked && curve_handle.is_none() && gain_line::click(app, &gain_lane, cx.gain, p, mods))
+    {
         lane_click(app, ui, &cx, &resp);
     }
     let add_hint = if command_point { Some("Click to add an automation point") } else { gain_add.then_some("Click to add a clip gain breakpoint") };
