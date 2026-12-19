@@ -350,7 +350,10 @@ impl VideoPool {
     fn complete_requested_frame(&mut self, ctx: &egui::Context, movie: MovieKey, secs: f64, result: Result<PlayheadFrame, String>) {
         match result {
             Ok(PlayheadFrame::LeadingGap) => {
-                let Some(request) = self.last_req.as_mut().filter(|request| request.movie == movie && request.secs == secs) else {
+                // Blank completions are interchangeable within the same movie's leading gap.
+                let Some(request) =
+                    self.last_req.as_mut().filter(|request| request.movie == movie && (request.secs == secs || request.in_leading_gap))
+                else {
                     return;
                 };
                 // The first request can precede receipt of the movie metadata.
@@ -671,6 +674,7 @@ mod tests {
         let mut video = VideoPool { backend_failed: true, ..VideoPool::default() };
         let key = MovieKey::new(SourceId(1), "gap.mkv");
         let mut movie = soundcraft_video::Movie::open(soundcraft_video::synth::h264_mkv(25_000_000, None).unwrap()).unwrap();
+        let earlier_gap_time = 0.004;
         let before = 0.024;
         let after = 0.026;
         let fps = 25.0;
@@ -681,9 +685,16 @@ mod tests {
         video.infos.insert(key, Ok(movie.info().clone()));
         complete_in_ui_frame(&ctx, &mut video, key, Ok(frame.clone()))?;
 
+        assert!(movie.info().in_leading_gap(earlier_gap_time));
+        video.request_frame(&ctx, key, "gap.mkv", earlier_gap_time, fps);
+        let earlier_bucket = video.last_req.as_ref().unwrap().bucket;
         video.request_frame(&ctx, key, "gap.mkv", before, fps);
         let bucket = video.last_req.as_ref().unwrap().bucket;
-        video.complete_requested_frame(&ctx, key, before, Ok(PlayheadFrame::LeadingGap));
+        assert_ne!(earlier_bucket, bucket);
+        video.complete_requested_frame(&ctx, MovieKey::new(SourceId(2), "other.mkv"), earlier_gap_time, Ok(PlayheadFrame::LeadingGap));
+        assert!(video.current(key).is_some(), "another movie's blank must not clear the current picture");
+        video.complete_requested_frame(&ctx, key, earlier_gap_time, Ok(PlayheadFrame::LeadingGap));
+        assert!(video.current(key).is_none(), "an earlier blank covers the new time in the same leading gap");
         video.complete_requested_frame(&ctx, key, after, Ok(PlayheadFrame::Picture(frame.clone())));
         assert!(video.current(key).is_none(), "an earlier decode must not fill the gap");
         assert!(video.current_error(key).is_none());
