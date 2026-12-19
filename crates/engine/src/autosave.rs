@@ -799,7 +799,7 @@ mod tests {
             punch: None,
             placement_offset: 128,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, input_offset: 0 }],
         };
         let clips = |e: &Engine| e.session().track(track).unwrap().clips().iter().map(|c| (c.start, c.length, c.source_offset())).collect::<Vec<_>>();
         let w = Autosaver::new(root.clone());
@@ -842,7 +842,7 @@ mod tests {
             punch: None,
             placement_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take, channels: 1 }],
+            takes: vec![Take { track, path: take, channels: 1, input_offset: 0 }],
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));
@@ -877,7 +877,7 @@ mod tests {
             punch: Some(soundcraft_time::Range::new(48_400, 48_550)),
             placement_offset: 0,
             rate: 48_000,
-            takes: vec![Take { track, path: take.clone(), channels: 1 }],
+            takes: vec![Take { track, path: take.clone(), channels: 1, input_offset: 0 }],
         };
         // The autosave as the pass was under way, with its plan.
         let w = Autosaver::new(root.clone());
@@ -916,7 +916,7 @@ mod tests {
                 punch: None,
                 placement_offset: 0,
                 rate: 48_000,
-                takes: vec![Take { track, path: take, channels: 1 }],
+                takes: vec![Take { track, path: take, channels: 1, input_offset: 0 }],
             };
             let w = Autosaver::new(root.clone());
             w.write(e.session_arc(), None, Some(plan));
@@ -969,7 +969,7 @@ mod tests {
             punch: None,
             placement_offset: 0,
             rate: 48_000,
-            takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1 }).collect(),
+            takes: paths.iter().map(|p| Take { track, path: p.clone(), channels: 1, input_offset: 0 }).collect(),
         };
         let w = Autosaver::new(root.clone());
         w.write(e.session_arc(), None, Some(plan));

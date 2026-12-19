@@ -1581,6 +1581,33 @@ mod tests {
         assert_eq!(app.ui.record_offset, -crate::RECORD_OFFSET_LIMIT);
     }
 
+    /// The input offsets describe this machine's interface: they are saved with the
+    /// preferences, a recalled layout keeps the current ones, and `ui.set` refuses ranges that
+    /// overlap or go out of range.
+    #[test]
+    fn the_input_offsets_are_kept_per_machine() {
+        use crate::input_offsets::InputOffset;
+        let adat = vec![InputOffset { first: 15, last: 22, samples: 42 }];
+        let saved = serde_json::to_value(crate::UiState { input_offsets: adat.clone(), ..crate::UiState::default() }).unwrap();
+        assert_eq!(serde_json::from_value::<crate::UiState>(saved.clone()).unwrap().input_offsets, adat, "saved and read back");
+        let mut older = saved.clone();
+        older.as_object_mut().unwrap().remove("input_offsets");
+        assert!(serde_json::from_value::<crate::UiState>(older.clone()).unwrap().input_offsets.is_empty(), "older preferences have none");
+        let mine = vec![InputOffset { first: 1, last: 2, samples: -3 }];
+        for saved in [older, saved] {
+            let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+            app.ui.input_offsets = mine.clone();
+            crate::windows::recall_configuration(&mut app, &saved).unwrap();
+            assert_eq!(app.ui.input_offsets, mine);
+        }
+        let mut app = SoundApp::new(Engine::default(), None, crate::Services::default());
+        assert!(app.run("ui.set", json!({"input_offsets": [{"first": 1, "last": 8, "samples": 1}, {"first": 8, "last": 9, "samples": 1}]})).is_err());
+        assert!(app.run("ui.set", json!({"input_offsets": [{"first": 1, "last": 1, "samples": 96_001}]})).is_err());
+        assert!(app.ui.input_offsets.is_empty());
+        assert!(app.run("ui.set", json!({"input_offsets": [{"first": 15, "last": 22, "samples": 42}]})).is_ok());
+        assert_eq!(app.ui.input_offsets, adat);
+    }
+
     /// Enter belongs to the focused search field and must not apply its window.
     #[test]
     fn enter_in_search_does_not_apply_or_close_preferences() {

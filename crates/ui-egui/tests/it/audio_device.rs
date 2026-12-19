@@ -53,6 +53,29 @@ fn the_record_offset_is_set_by_command_within_its_range_without_reopening_the_de
     assert_eq!((r["record_offset"].as_i64(), app.ui.record_offset), (Some(128), 128));
 }
 
+#[test]
+fn the_input_offsets_are_set_by_command_and_replaced_whole() {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let before = app.ui.audio.clone();
+    let adat = json!([{"first": 15, "last": 22, "samples": 42}]);
+    let r = app.run("ui.audio_device", json!({"input_offsets": adat})).unwrap();
+    assert_eq!(r["input_offsets"], adat, "{r}");
+    assert_eq!(serde_json::to_value(&app.ui.input_offsets).unwrap(), adat);
+    assert_eq!(app.ui.audio, before, "the device choice is untouched");
+    for bad in [json!([{"first": 15, "last": 22, "samples": 96_001}]), json!([{"first": 1, "last": 8}, {"first": 8, "samples": 1}]), json!(42)] {
+        assert!(app.run("ui.audio_device", json!({"input_offsets": bad})).is_err(), "{bad}");
+    }
+    // A refused value changes nothing, not even the record offset sent with it.
+    assert!(app.run("ui.audio_device", json!({"record_offset": 5, "input_offsets": [{"first": 0, "samples": 1}]})).is_err());
+    assert_eq!((serde_json::to_value(&app.ui.input_offsets).unwrap(), app.ui.record_offset), (adat, 0));
+    // The Setup commands pass them on and report them; one range by `first` alone.
+    let r = app.run("setup.hardware", json!({"input_offsets": [{"first": 3, "samples": -7}]})).unwrap();
+    assert_eq!(r["input_offsets"], json!([{"first": 3, "last": 3, "samples": -7}]), "{r}");
+    let r = app.run("setup.playback_engine", json!({"input_offsets": []})).unwrap();
+    assert_eq!(r["input_offsets"], json!([]), "{r}");
+    assert!(app.ui.input_offsets.is_empty());
+}
+
 fn new_app() -> SoundApp {
     SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default())
 }
