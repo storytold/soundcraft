@@ -2,7 +2,7 @@
 
 use egui::{accesskit::Role, vec2};
 use egui_kittest::Harness;
-use egui_kittest::kittest::{NodeT, Queryable};
+use egui_kittest::kittest::Queryable;
 use soundcraft_ui_egui::{Services, SoundApp};
 
 #[test]
@@ -24,10 +24,7 @@ fn record_in_an_empty_session_shows_why_at_both_record_buttons() {
     assert!(!h.state().engine.transport.recording);
     let reason = h.state().ui.status.as_str();
     assert!(reason.starts_with("Nothing to record on"));
-    let tooltips = h
-        .query_all_by(|node| node.accesskit_node().role() == Role::Tooltip)
-        .filter(|tooltip| tooltip.query_all_by_label(reason).count() == 1)
-        .count();
+    let tooltips = h.query_all_by_role(Role::Tooltip).filter(|tooltip| tooltip.query_all_by_label(reason).count() == 1).count();
     assert_eq!(tooltips, 2, "the toolbar and the Transport window each have a tooltip");
     assert_eq!(h.query_all_by_label(reason).count(), 3, "the Edit status adds a separate readable copy");
 }
