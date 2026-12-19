@@ -1,7 +1,7 @@
 use super::module::tuid_bytes;
 use super::{
     AtomicBool, Class, ComPtr, ComRef, ComWrapper, EDIT_CAP, FUnknown, IComponentHandlerTrait, IConnectionPointTrait, IHostApplicationTrait,
-    Interface, Mutex, Ordering, PoisonError, c_void, sb, sv, write_c16,
+    Interface, Mutex, Ordering, PoisonError, TryLockError, c_void, sb, sv, write_c16,
 };
 use std::collections::VecDeque;
 
@@ -312,8 +312,14 @@ pub(crate) struct ConnProxy {
     target: Mutex<Option<ComPtr<sv::IConnectionPoint>>>,
     /// Undelivered messages, in order (preallocated: pushing never allocates).
     queue: Mutex<VecDeque<ComPtr<sv::IMessage>>>,
+    /// Set in `notify` when a full queue refuses a message; `deliver` logs it off the audio thread.
+    full_refused: AtomicBool,
+    /// Set in `notify` when the queue lock is busy; `deliver` logs it off the audio thread.
+    busy_refused: AtomicBool,
     /// Set once a full queue has been reported, so a chatty sender doesn't spam the log.
     warned_full: AtomicBool,
+    /// Set once a busy queue has been reported.
+    warned_busy: AtomicBool,
     /// Set once the peer's refusal of a delivered message has been reported.
     warned_rejected: AtomicBool,
 }
@@ -323,7 +329,10 @@ impl Default for ConnProxy {
         ConnProxy {
             target: Mutex::new(None),
             queue: Mutex::new(VecDeque::with_capacity(CONN_CAP)),
+            full_refused: AtomicBool::new(false),
+            busy_refused: AtomicBool::new(false),
             warned_full: AtomicBool::new(false),
+            warned_busy: AtomicBool::new(false),
             warned_rejected: AtomicBool::new(false),
         }
     }
@@ -337,11 +346,26 @@ impl ConnProxy {
     /// Delivers every queued message to the connected peer. Called on the main thread under
     /// the link lock that keeps the plugin's objects alive.
     pub(super) fn deliver(&self) {
+        // Refusals are raised in the sender's `notify` (often the audio thread) but logged here,
+        // on the delivery thread: logging itself may lock or allocate.
+        if self.full_refused.swap(false, Ordering::Relaxed) && !self.warned_full.swap(true, Ordering::Relaxed) {
+            log::warn!("vst3: a plugin's connection message queue is full ({CONN_CAP}); messages are being refused");
+        }
+        if self.busy_refused.swap(false, Ordering::Relaxed) && !self.warned_busy.swap(true, Ordering::Relaxed) {
+            log::warn!("vst3: a plugin's connection message queue was busy; messages are being refused");
+        }
         let target = self.target.lock().unwrap_or_else(PoisonError::into_inner).clone();
         let Some(t) = target else { return };
-        // Swap in a fresh queue with the same reserve so the sender's push never allocates.
-        let mut queue = VecDeque::with_capacity(CONN_CAP);
-        std::mem::swap(&mut queue, &mut *self.queue.lock().unwrap_or_else(PoisonError::into_inner));
+        let queue = {
+            let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+            if q.is_empty() {
+                return;
+            }
+            // Swap in a fresh queue with the same reserve so the sender's push never allocates.
+            let mut replacement = VecDeque::with_capacity(CONN_CAP);
+            std::mem::swap(&mut replacement, &mut *q);
+            replacement
+        };
         for m in queue {
             // SAFETY: the peer's connection point lives while the instance does; the caller
             // holds the link lock that guards that lifetime.
@@ -378,17 +402,60 @@ impl IConnectionPointTrait for ConnProxy {
         let Some(msg) = (unsafe { ComRef::from_raw(message) }).map(|m| m.to_com_ptr()) else {
             return sb::kInvalidArgument;
         };
-        let mut q = self.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // `notify` commonly runs on the audio thread. Never wait for the delivery thread there:
+        // a busy queue is a refusal the sender can see and handle, just like a full one.
+        let mut q = match self.queue.try_lock() {
+            Ok(q) => q,
+            Err(TryLockError::Poisoned(p)) => p.into_inner(),
+            Err(TryLockError::WouldBlock) => {
+                self.busy_refused.store(true, Ordering::Relaxed);
+                return sb::kResultFalse;
+            }
+        };
         if q.len() < CONN_CAP {
             q.push_back(msg);
             sb::kResultOk
         } else {
             // The bound protects the audio path; a dropped message the sender believes
-            // delivered is worse than a failure it can see and retry.
-            if !self.warned_full.swap(true, Ordering::Relaxed) {
-                log::warn!("vst3: a plugin's connection message queue is full ({CONN_CAP}); messages are being refused");
-            }
+            // delivered is worse than a failure it can see and retry. Logging is deferred
+            // to `deliver`: this callback must not take a second lock or allocate.
+            self.full_refused.store(true, Ordering::Relaxed);
             sb::kOutOfMemory
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use vst3::Steinberg::Vst::IConnectionPointTrait as _;
+
+    /// Asks the host for an `IMessage` the way a plugin does.
+    fn create_message(host: &ComWrapper<HostContext>) -> Option<ComPtr<sv::IMessage>> {
+        let app = host.to_com_ptr::<sv::IHostApplication>()?;
+        let mut cid = sv::IMessage::IID.map(|b| b as std::ffi::c_char);
+        let mut iid = sv::IMessage::IID.map(|b| b as std::ffi::c_char);
+        let mut obj: *mut c_void = std::ptr::null_mut();
+        // SAFETY: valid TUIDs and out-pointer, as a plugin passes them.
+        let r = unsafe { app.createInstance(&mut cid, &mut iid, &mut obj) };
+        // SAFETY: on success `obj` is an owned (add-ref'ed) `IMessage` pointer.
+        (r == sb::kResultOk).then(|| unsafe { ComPtr::from_raw(obj.cast::<sv::IMessage>()) }).flatten()
+    }
+
+    #[test]
+    fn a_busy_connection_queue_refuses_instead_of_waiting() {
+        // `notify` commonly runs on the audio thread: with delivery holding the queue it must
+        // report the refusal at once rather than park that thread behind the main thread.
+        let proxy = ComWrapper::new(ConnProxy::default());
+        let host = ComWrapper::new(HostContext::default());
+        let msg = create_message(&host).expect("IMessage");
+        let p = proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy cp");
+        let hold = proxy.queue.lock().unwrap_or_else(PoisonError::into_inner);
+        // SAFETY: valid message and connection point for the duration of the test.
+        assert_eq!(unsafe { p.notify(msg.as_ptr()) }, sb::kResultFalse);
+        assert!(proxy.busy_refused.load(Ordering::Relaxed), "the deferred log flag was not raised");
+        drop(hold);
+        proxy.deliver();
+        assert!(!proxy.busy_refused.load(Ordering::Relaxed), "delivery did not take the deferred report");
     }
 }

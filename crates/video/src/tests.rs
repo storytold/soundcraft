@@ -4,7 +4,7 @@
 //! real High-profile streams with B-frames are checked too (skipped otherwise).
 
 use crate::isobmff::{Brand, ByteSource, Mp4Writer, SampleEntry, TrackConfig, WriteSample, WriterOptions};
-use crate::synth::{frame_color, h264_mp4, mjpeg_mov, prores_mov};
+use crate::synth::{frame_color, h264_mp4, h264_mp4_with, mjpeg_mov, prores_mov};
 use crate::{Movie, VideoError};
 use std::io::Cursor;
 use std::sync::Arc;
@@ -73,6 +73,83 @@ fn h264_thumbnails_use_keyframes() {
     let all = m.thumbnails(6, 24);
     assert_eq!(all.len(), 6);
     assert!(all.iter().all(|(_, r)| r.as_ref().is_ok_and(|f| f.height == 24)));
+}
+
+#[test]
+fn cold_thumbnails_match_warm_frames_and_convert_only_sampled_pixels() {
+    use crate::convert::rgb_conversions;
+    use crate::prores::Profile;
+
+    let h264 = h264_mp4_with(3, 2, 7, 5, 24, &|i, x, y| {
+        [((i * 17 + x * 71 + y * 31) % 256) as u8, ((x * 113 + y * 97) % 256) as u8, ((x * 41 + y * 137) % 256) as u8]
+    })
+    .unwrap();
+    for (bytes, pixel_aspect, requests) in [
+        (h264, 1.0, &[(1, 0), (2, 2)][..]),
+        (patterned_anamorphic_prores(Profile::Hq), 0.5, &[(0, 0)]),
+        (patterned_anamorphic_prores(Profile::P4444), 0.5, &[(0, 0)]),
+    ] {
+        let bytes: Arc<[u8]> = bytes.into();
+        for &(request, key) in requests {
+            let mut cold = Movie::open(Arc::clone(&bytes)).unwrap();
+            let mut warm = Movie::open(Arc::clone(&bytes)).unwrap();
+            let codec = cold.info().codec.clone();
+            assert_eq!(cold.info().pixel_aspect, pixel_aspect);
+            let secs = cold.frame_time(request).unwrap();
+            let full = warm.frame(key).unwrap();
+            let full_pixels = full.rgba.len() / 4;
+            for requested_height in [0u32, 9, 1081] {
+                let max_h = requested_height.clamp(4, 1080);
+                let max_w = (f64::from(max_h) * cold.info().display_aspect()).round() as u32;
+                let expected = full.fit(max_w, max_h);
+
+                let before = rgb_conversions();
+                let decodes = cold.decoded;
+                let thumb = cold.thumbnail_at(secs, requested_height).unwrap();
+                let conversions = rgb_conversions() - before;
+                assert_eq!(*thumb, expected, "{codec}, frame {key}, height {requested_height}");
+                assert_eq!(cold.decoded, decodes + 1);
+                assert!(!cold.is_cached(key));
+                let thumb_pixels = thumb.rgba.len() / 4;
+                if thumb_pixels == full_pixels {
+                    assert_eq!(conversions, full_pixels);
+                } else {
+                    assert!(conversions > 0 && conversions <= thumb_pixels * 16);
+                    assert!(conversions < full_pixels, "{codec}: converted {conversions} of {full_pixels} pixels");
+                }
+
+                let before = rgb_conversions();
+                let warm_decodes = warm.decoded;
+                assert_eq!(*warm.thumbnail_at(secs, requested_height).unwrap(), expected);
+                assert_eq!(warm.decoded, warm_decodes);
+                assert!(Arc::ptr_eq(&cold.thumbnail_at(secs, requested_height).unwrap(), &thumb));
+                assert_eq!(cold.decoded, decodes + 1);
+                assert_eq!(rgb_conversions(), before);
+            }
+        }
+    }
+}
+
+/// Original in-process fixture with odd dimensions, distinct samples on every plane and non-square pixels.
+fn patterned_anamorphic_prores(profile: crate::prores::Profile) -> Vec<u8> {
+    use crate::isobmff::FourCc;
+    use crate::prores::{Encoder, Frame};
+
+    let (w, h) = (67, 49);
+    let mut frame = Frame::new(w, h, profile.chroma(), 10, false).unwrap();
+    let cw = frame.chroma_width() as usize;
+    for (plane, stride, sx, sy) in [(&mut frame.y, w as usize, 71, 29), (&mut frame.cb, cw, 113, 47), (&mut frame.cr, cw, 53, 137)] {
+        for (i, sample) in plane.iter_mut().enumerate() {
+            *sample = (64 + ((i % stride) * sx + (i / stride) * sy) % 896) as u16;
+        }
+    }
+    let data = Encoder::new(profile, w, h).encode(&frame).unwrap();
+    let mut entry = SampleEntry::prores(FourCc(profile.fourcc()), w as u16, h as u16);
+    entry.video.as_mut().unwrap().pixel_aspect = Some((1, 2));
+    let mut mux = Mp4Writer::new(Cursor::new(Vec::new()), WriterOptions::new(Brand::Mov)).unwrap();
+    let track = mux.add_track(TrackConfig::new(entry, 25)).unwrap();
+    mux.write_sample(track, WriteSample { data: &data, duration: 1, composition_offset: 0, is_sync: true }).unwrap();
+    mux.finish().unwrap().into_inner()
 }
 
 #[test]
@@ -367,4 +444,41 @@ fn grey_mjpeg_packets_decode_through_the_shared_decoder() {
     let rgba = crate::movie::mjpeg_rgba(&frame).unwrap();
     assert_eq!(rgba.len(), 16 * 8 * 4);
     assert!(rgba.as_chunks::<4>().0.iter().all(|p| p[0] == p[1] && p[1] == p[2] && p[0].abs_diff(90) <= 2 && p[3] == 255));
+}
+
+#[test]
+fn shared_codec_playback_and_seek_parity() {
+    for (label, bytes, expected_codec, seek_order) in [
+        ("h264", h264_mp4(24, 8).unwrap(), "h264", vec![23, 0, 15, 7, 8, 2, 19, 1]),
+        ("prores", prores_mov(8).unwrap(), "prores", vec![7, 0, 4, 2, 6, 1, 5, 3]),
+        ("mjpeg", mjpeg_mov(8).unwrap(), "mjpeg", vec![7, 0, 4, 2, 6, 1, 5, 3]),
+    ] {
+        let mut seq_movie = Movie::open(bytes.clone()).unwrap();
+        let info = seq_movie.info().clone();
+        assert_eq!(info.codec, expected_codec, "{label}: unexpected codec");
+        let count = info.frame_count;
+        let mut sequential = Vec::with_capacity(count);
+        for i in 0..count {
+            let t = seq_movie.frame_time(i).unwrap() + 0.001;
+            let frame = seq_movie.frame_at(t).unwrap();
+            assert_eq!(frame.index, i, "{label}: sequential index mismatch");
+            sequential.push(frame);
+        }
+
+        let mut seek_movie = Movie::open(bytes).unwrap();
+        seek_movie.set_cache_frames(1);
+        for i in seek_order {
+            let sought = seek_movie.frame(i).unwrap();
+            assert_eq!(sought.index, sequential[i].index, "{label}: seek index mismatch at {i}");
+            assert_eq!(sought.width, sequential[i].width, "{label}: seek width mismatch at {i}");
+            assert_eq!(sought.height, sequential[i].height, "{label}: seek height mismatch at {i}");
+            assert_eq!(sought.rgba, sequential[i].rgba, "{label}: seek RGBA differs from sequential at {i}");
+        }
+
+        let thumb = seek_movie.thumbnail_at(info.duration * 0.5, 16).unwrap();
+        assert_eq!(thumb.height, 16, "{label}: thumbnail height mismatch");
+        assert!(matches!(seek_movie.frame_at(info.duration), Err(VideoError::OutOfRange)));
+        assert!(matches!(seek_movie.frame_at(-0.1), Err(VideoError::OutOfRange)));
+        assert!(matches!(seek_movie.frame_at(f64::NAN), Err(VideoError::OutOfRange)));
+    }
 }

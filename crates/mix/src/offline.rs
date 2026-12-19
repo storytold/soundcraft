@@ -42,6 +42,9 @@ pub fn source_channels(s: &Session, bus: Option<BusId>) -> usize {
     }
 }
 
+/// How many times [`RangeRender`] renders its first block again while a plugin's latency changes.
+const FIRST_BLOCK_TRIES: usize = 4;
+
 /// [`render_range`] or [`render_bus`] of any length, a block at a time.
 pub struct RangeRender {
     eng: MixEngine,
@@ -54,6 +57,12 @@ pub struct RangeRender {
 }
 
 impl RangeRender {
+    /// The timeline span rendered so far, the latency flush past the range's end included: every
+    /// clip read so far overlaps it.
+    pub fn rendered(&self) -> Range {
+        Range::new(self.start, self.start.saturating_add(i64::try_from(self.done).unwrap_or(i64::MAX)))
+    }
+
     /// Renders the main mix over `range`, or `bus` when one is named.
     pub fn new(s: &Session, bus: Option<BusId>, range: Range, block: usize) -> Self {
         let nch = source_channels(s, bus);
@@ -62,6 +71,12 @@ impl RangeRender {
         let tmp = vec![vec![0.0f32; eng.max_block()]; nch];
         let len = if nch == 0 { 0 } else { usize::try_from(range.len().max(0)).unwrap_or(0) };
         RangeRender { eng, bus, tmp, start: range.start, done: 0, total: len, latency: 0 }
+    }
+
+    /// The engine, for tests that hand it fake hosted plugins.
+    #[cfg(test)]
+    pub(crate) fn engine(&mut self) -> &mut MixEngine {
+        &mut self.eng
     }
 
     fn render(&mut self, s: &Session, pos: Samples, n: usize) {
@@ -82,17 +97,38 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
-        // No UI idle loop reaches a bounce: flush each plugin's UI-thread work (queued VST3
-        // connection messages, whose delivery is a UI-thread contract) before it renders, or it
-        // renders on stale state (#1358). Sync the fresh engine first: its plugins only come
-        // into existence here, and their setup messages must be delivered before their first
-        // block too. Drive the render on the host's registered UI thread, as the app's bounce
-        // slices and the CLI do: anywhere else the delivery stays queued.
+        // No UI idle loop reaches a bounce: before the first block, sync the fresh engine (its
+        // plugins only come into existence here) and flush each plugin's UI-thread work, so a
+        // queued VST3 connection message is delivered before the plugin first renders (#1358).
+        // The post-block `idle_plugins` below then carries every later block, the last included.
+        // Drive the render on the host's registered UI thread, as the app's bounce slices and
+        // the CLI do: anywhere else the delivery stays queued.
         if self.done == 0 {
             self.eng.ensure_synced(s);
+            self.eng.idle_plugins();
         }
-        self.eng.idle_plugins();
         self.render(s, self.start + self.done as i64, n);
+        // Hosted plugins may only find their latency once they process, and apply it when they
+        // are restarted. If one did on the first block, start over from a clean state, so that
+        // block and the latency trimmed off it line up too. The head trim is the first block's:
+        // a later change (an automated lookahead) moves the alignment from that block on, as in
+        // playback, since the audio before it has already gone out.
+        if self.eng.idle_plugins() && self.done == 0 {
+            // A plugin may settle in more than one step: start over until none changes, a few
+            // times at most.
+            let mut settled = false;
+            for _ in 0..FIRST_BLOCK_TRIES {
+                self.eng.reset_and_reprepare();
+                self.render(s, self.start, n);
+                if !self.eng.idle_plugins() {
+                    settled = true;
+                    break;
+                }
+            }
+            if !settled {
+                log::warn!("a plugin's latency kept changing on the first block; the render may not line up with the timeline");
+            }
+        }
         if self.done == 0 {
             // The first block tells the mix's latency: render that much more and drop the head.
             self.latency = match self.bus {
@@ -103,12 +139,6 @@ impl RangeRender {
         }
         let skip = self.latency.saturating_sub(self.done).min(n);
         self.done += n;
-        // A plugin can post a connection message in its final process block too. Service once
-        // more before completion, while the instance is still live: after this the renderer is
-        // finalized or replaced, and teardown must not be where that message is first accounted for.
-        if self.done >= self.total {
-            self.eng.idle_plugins();
-        }
         if skip > 0 && skip < n {
             for c in &mut self.tmp {
                 c.copy_within(skip..n, 0);

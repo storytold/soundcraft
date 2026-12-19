@@ -4,7 +4,7 @@
 
 use soundcraft_dsp::{Category, Taper, Unit};
 
-use crate::common::fixture_dir;
+use crate::common::{fixture_dir, set_fixture_activation_mode, set_fixture_echo_memory, take_fixture_calls};
 
 fn id_of(name: &str) -> String {
     let found = soundcraft_vst3_host::scan_paths(&[fixture_dir().to_path_buf()]);
@@ -15,7 +15,7 @@ fn id_of(name: &str) -> String {
 fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     let dir = fixture_dir();
     let found = soundcraft_vst3_host::scan_paths(&[dir.to_path_buf()]);
-    assert_eq!(found.len(), 6, "{found:?}");
+    assert_eq!(found.len(), 7, "{found:?}");
     let g = found.iter().find(|d| d.name == "Fixture Gain").unwrap();
     // `uid()` lays out the first 8 bytes differently on Windows (COM GUID order).
     let want = if cfg!(windows) { "vst3:001D0A5C111122223333444455556666" } else { "vst3:5C0A1D00111122223333444455556666" };
@@ -68,6 +68,19 @@ fn identity_mapped_param_text_is_read_on_the_main_thread_only() {
     // process-wide, so this binary must not register one); the positive case runs on the real
     // main thread in `editor_main_thread`.
     assert_eq!(ed.value_text("13", 0.375), None, "test threads are not the registered UI thread");
+}
+
+#[test]
+fn idle_reads_a_latency_the_plugin_has_not_announced_yet() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Gain")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    assert_eq!(p.latency(), 3);
+    assert!(p.set_param("3", 2.0), "mode C takes 16 samples");
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert_eq!(p.latency(), 3, "no restartComponent came");
+    p.idle();
+    assert_eq!(p.latency(), 16);
 }
 
 #[test]
@@ -180,6 +193,29 @@ fn reset_after_all_notes_off_still_releases_held_voices() {
     p.reset();
     p.process(&mut io, 64);
     assert!(io[0].iter().all(|x| x.abs() < 1e-6), "voice still sounding after reset: {}", io[0][63]);
+}
+
+/// A reset (stop, locate, play) drops what an effect still holds from before it (#2011): the
+/// next block starts from silence, not from the old tail.
+#[test]
+fn reset_drops_what_an_effect_still_holds() {
+    let mut p = soundcraft_vst3_host::create(&id_of("Fixture Echo")).unwrap();
+    p.prepare(48_000.0, 64, 2);
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][0] > 0.1, "the fixture carries its input into the next block");
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    p.reset();
+    let mut io = vec![vec![0.0f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io.iter().flatten().all(|x| x.abs() < 1e-6), "the old tail after a reset: {}", io[0][0]);
+    // And it plays on as before once reset.
+    let mut io = vec![vec![0.5f32; 64]; 2];
+    p.process(&mut io, 64);
+    assert!(io[0][1] > 0.1);
 }
 
 #[test]
@@ -358,8 +394,8 @@ fn many_buses_like_multi_out_instruments_are_activated() {
 fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     let id = id_of("Fixture Gain");
     let mut p = soundcraft_vst3_host::instantiate_plugin(&id).unwrap();
-    // Editor windows are hosted on macOS and Windows; elsewhere the probe reports "unsupported".
-    if cfg!(any(target_os = "macos", windows)) {
+    // Editor windows are hosted on macOS, Windows and X11 (Linux, BSDs); elsewhere the probe reports "unsupported".
+    if cfg!(any(target_os = "macos", windows, unix)) {
         assert_eq!(p.editor_size(), Ok((320, 240)));
     } else {
         assert!(p.editor_size().is_err());
@@ -368,8 +404,9 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     // The fixture "edits" Gain to 0.9 (normalized) when it gets the component handler.
     assert_eq!(ed.idle(), vec![("7".to_string(), 1.8)]);
     assert!(ed.idle().is_empty());
-    if cfg!(any(target_os = "macos", windows)) {
+    if cfg!(any(target_os = "macos", windows, unix)) {
         assert!(ed.open().unwrap_err().contains("main thread"), "test threads are not the main thread");
+        assert!(p.editor_resize(640, 480).unwrap_err().contains("main thread"), "no view is created off the main thread");
     } else {
         assert!(ed.open().is_err(), "unsupported elsewhere");
     }
@@ -377,4 +414,89 @@ fn editor_view_is_probed_and_edits_come_back_as_plain_values() {
     // The synth's controller has no view.
     let synth = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Synth")).unwrap();
     assert!(synth.editor_size().is_err());
+    assert!(synth.editor_resize(640, 480).is_err());
+}
+
+fn block_of(p: &mut soundcraft_vst3_host::Vst3Plugin, sample: f32) -> f32 {
+    let mut io = vec![vec![sample; 64], vec![sample; 64]];
+    soundcraft_dsp::Plugin::process(p, &mut io, 64);
+    io[0][0]
+}
+
+fn block(p: &mut soundcraft_vst3_host::Vst3Plugin) -> f32 {
+    block_of(p, 1.0)
+}
+
+fn fixture_gain() -> soundcraft_vst3_host::Vst3Plugin {
+    let mut p = soundcraft_vst3_host::instantiate_plugin(&id_of("Fixture Gain")).unwrap();
+    soundcraft_dsp::Plugin::prepare(&mut p, 44_100.0, 256, 2);
+    p
+}
+
+#[test]
+fn reactivate_cycles_processing_and_activation_in_order_and_keeps_params() {
+    let mut p = fixture_gain();
+    soundcraft_dsp::Plugin::set_param(&mut p, "7", 1.5);
+    assert_eq!(block(&mut p), 1.5);
+    let before = take_fixture_calls();
+    assert!(before.contains(&"setProcessing(true)".to_string()), "the first block started processing: {before:?}");
+    p.reactivate().unwrap();
+    assert_eq!(
+        take_fixture_calls(),
+        ["setProcessing(false)", "setActive(false)", "setActive(true)", "setProcessing(true)"],
+        "processing was on, so the four calls, in this order and nothing else"
+    );
+    assert_eq!(soundcraft_dsp::Plugin::param(&p, "7"), Some(1.5), "parameters survive");
+    assert_eq!(block(&mut p), 1.5, "still processes afterwards");
+    p.reactivate().unwrap();
+}
+
+#[test]
+fn reactivate_right_after_prepare_never_stops_processing_that_never_started() {
+    let mut p = fixture_gain();
+    take_fixture_calls();
+    p.reactivate().unwrap();
+    assert_eq!(take_fixture_calls(), ["setActive(false)", "setActive(true)"], "no setProcessing before the first block");
+    block(&mut p);
+    assert_eq!(take_fixture_calls(), ["setProcessing(true)"], "the first block starts processing, as after prepare");
+}
+
+#[test]
+fn reactivate_sends_every_parameter_again_when_the_plugin_forgot_them() {
+    let mut p = fixture_gain();
+    soundcraft_dsp::Plugin::set_param(&mut p, "7", 1.5);
+    assert_eq!(block(&mut p), 1.5, "this block consumed the queued value");
+    set_fixture_activation_mode(false, true);
+    p.reactivate().unwrap();
+    assert_eq!(block(&mut p), 1.5, "the saved value was queued again after the plugin reset itself");
+    set_fixture_activation_mode(false, false);
+}
+
+#[test]
+fn reactivate_after_a_failed_activation_is_refused_without_calling_the_plugin() {
+    let mut p = fixture_gain();
+    block(&mut p);
+    take_fixture_calls();
+    set_fixture_activation_mode(true, false);
+    assert!(p.reactivate().is_err(), "the plugin refused setActive(true)");
+    assert_eq!(take_fixture_calls(), ["setProcessing(false)", "setActive(false)", "setActive(true)"]);
+    assert!(p.reactivate().is_err(), "an inactive plugin is not reactivated");
+    assert!(take_fixture_calls().is_empty(), "the retry did not send setProcessing(false) or anything else");
+    // Preparing again starts it afresh, and reactivation works again.
+    soundcraft_dsp::Plugin::prepare(&mut p, 44_100.0, 256, 2);
+    p.reactivate().unwrap();
+}
+
+#[test]
+fn reactivate_flushes_internal_state_while_state_survives_without_it() {
+    let mut p = fixture_gain();
+    set_fixture_echo_memory(true);
+    // Feed a 1.0 block so the fixture's internal memory holds 1.0.
+    block(&mut p);
+    assert_eq!(block_of(&mut p, 0.0), 1.0, "without reactivate, prior state leaks into silence");
+    // Prime the memory again, then reactivate and verify silence comes back clean.
+    block(&mut p);
+    p.reactivate().unwrap();
+    assert_eq!(block_of(&mut p, 0.0), 0.0, "reactivate clears the fixture's internal state");
+    set_fixture_echo_memory(false);
 }

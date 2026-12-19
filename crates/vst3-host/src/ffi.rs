@@ -36,6 +36,14 @@ mod host;
 mod instance;
 mod module;
 mod process;
+/// The `Linux::IRunLoop` a view gets through its frame. X11 plugin editors have no event loop of
+/// their own: they register their display connection's file descriptor and their repaint timers
+/// here, and the host calls them back on the main thread. SoundCraft drives this from the editor
+/// link's `idle`, once per UI frame (the UI repaints at least every 30 ms while an editor is open).
+#[cfg(all(unix, not(target_os = "macos")))]
+mod run_loop;
+/// Negotiates host-window resizes with the plugin view.
+mod sizer;
 
 pub(crate) use editor::EditorLink;
 pub(crate) use host::HostContext;
@@ -58,8 +66,10 @@ const MAX_BUSES: i32 = 64;
 const MAX_BUS_CHANNELS: u32 = 64;
 /// Capacity of the per-block event lists (preallocated: `process` never allocates).
 pub(crate) const EVENT_CAP: usize = 1024;
-/// Most parameter queues per block (preallocated).
-pub(crate) const PARAM_QUEUE_CAP: usize = 1024;
+/// Most parameter queues per block (preallocated). Matches [`MAX_PARAMS`] so `requeue_all_values`
+/// (used by `prepare` and `reactivate`) can never drop an exposed parameter.
+pub(crate) const PARAM_QUEUE_CAP: usize = MAX_PARAMS as usize;
+const _: () = assert!(PARAM_QUEUE_CAP >= MAX_PARAMS as usize);
 /// Largest plugin state we buffer (component or controller state).
 const MAX_STATE_BYTES: usize = 64 << 20;
 /// Most editor parameter edits buffered between two UI frames.
@@ -108,9 +118,46 @@ pub(crate) fn register_ui_thread() {
     UI_THREAD.get_or_init(|| std::thread::current().id());
 }
 
+/// Unit tests stand in for the registered UI thread. The guard serializes them: a process has
+/// only one UI thread, while libtest runs window tests beside one another.
+#[cfg(test)]
+pub(crate) struct TestUiThread {
+    _serial: std::sync::MutexGuard<'static, ()>,
+    previous: Option<std::thread::ThreadId>,
+}
+
+#[cfg(test)]
+static TEST_UI_THREAD: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static TEST_UI_THREAD_ID: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_ui_thread_id() -> std::sync::MutexGuard<'static, Option<std::thread::ThreadId>> {
+    TEST_UI_THREAD_ID.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub(crate) fn claim_test_ui_thread() -> TestUiThread {
+    let serial = TEST_UI_THREAD.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = test_ui_thread_id().replace(std::thread::current().id());
+    TestUiThread { _serial: serial, previous }
+}
+
+#[cfg(test)]
+impl Drop for TestUiThread {
+    fn drop(&mut self) {
+        *test_ui_thread_id() = self.previous;
+    }
+}
+
 #[cfg(not(target_os = "macos"))]
 pub(crate) fn on_registered_ui_thread() -> bool {
-    UI_THREAD.get().is_some_and(|id| *id == std::thread::current().id())
+    let current = std::thread::current().id();
+    #[cfg(test)]
+    if test_ui_thread_id().as_ref().is_some_and(|id| *id == current) {
+        return true;
+    }
+    UI_THREAD.get().is_some_and(|id| *id == current)
 }
 
 /// VST3's numbers for the MIDI controllers that aren't CCs.
@@ -130,8 +177,17 @@ mod window;
 #[path = "ffi/window/windows.rs"]
 mod window;
 
+/// The X11 host window (Linux and the BSDs): a top-level window on our own connection to the X
+/// server (XWayland on Wayland desktops) whose id the plugin view embeds its window into. The
+/// close button only hides it (`WM_DELETE_WINDOW`); the editor link notices in `idle`, detaches
+/// the view, then destroys the window. Our connection's events are read whenever a window's
+/// visibility is asked, which the UI does every frame while an editor is open.
+#[cfg(all(unix, not(target_os = "macos")))]
+#[path = "ffi/window/x11.rs"]
+mod window;
+
 /// Other platforms: no editor windows yet (opening reports "unsupported").
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", windows, unix)))]
 #[path = "ffi/window/other.rs"]
 mod window;
 
@@ -333,6 +389,41 @@ mod tests {
         }
     }
 
+    /// An `IConnectionPoint` that answers every message with a second one, as a component
+    /// replying to its controller does.
+    #[derive(Default)]
+    struct Replier {
+        got: Mutex<Vec<String>>,
+        reply_to: Mutex<Option<ComPtr<sv::IConnectionPoint>>>,
+        reply: Mutex<Option<ComPtr<sv::IMessage>>>,
+    }
+
+    impl Class for Replier {
+        type Interfaces = (sv::IConnectionPoint,);
+    }
+
+    impl IConnectionPointTrait for Replier {
+        unsafe fn connect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn disconnect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn notify(&self, message: *mut sv::IMessage) -> sb::tresult {
+            // SAFETY: `message` is a live IMessage for the call (test provides it).
+            let id = unsafe { ComRef::from_raw(message) }
+                .and_then(|m| unsafe { std::ffi::CStr::from_ptr(m.getMessageID()) }.to_str().ok().map(str::to_string));
+            self.got.lock().unwrap_or_else(PoisonError::into_inner).push(id.unwrap_or_default());
+            let to = self.reply_to.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let reply = self.reply.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let (Some(to), Some(reply)) = (to, reply) {
+                // SAFETY: both connection points and the message live for the rest of the test.
+                unsafe { to.notify(reply.as_ptr()) };
+            }
+            sb::kResultOk
+        }
+    }
+
     #[test]
     fn connection_proxies_deliver_on_the_main_thread() {
         use host::ConnProxy;
@@ -359,6 +450,44 @@ mod tests {
     }
 
     #[test]
+    fn a_component_reply_is_carried_back_in_the_same_delivery_round() {
+        use host::ConnProxy;
+        // `deliver_conn` drains controller-bound messages, then component-bound ones, then the
+        // controller-bound side once more: an answer posted while the component is delivered must
+        // not wait a frame (or disappear after an offline render's final block).
+        let (to_ctrl, to_comp) = (ComWrapper::new(ConnProxy::default()), ComWrapper::new(ConnProxy::default()));
+        let (ctrl, comp) = (ComWrapper::new(Recorder::default()), ComWrapper::new(Replier::default()));
+        let host = ComWrapper::new(HostContext::default());
+        let query = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("query");
+        let answer = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("answer");
+        // SAFETY: valid messages; the ids are static C strings.
+        unsafe {
+            query.setMessageID(c"Query".as_ptr());
+            answer.setMessageID(c"Answer".as_ptr());
+        }
+        let (ptc, ppc) =
+            (to_ctrl.as_com_ref::<sv::IConnectionPoint>().expect("to ctrl"), to_comp.as_com_ref::<sv::IConnectionPoint>().expect("to comp"));
+        let (rc, rp) = (ctrl.as_com_ref::<sv::IConnectionPoint>().expect("ctrl"), comp.as_com_ref::<sv::IConnectionPoint>().expect("comp"));
+        // SAFETY: every endpoint lives for the rest of the test.
+        unsafe {
+            assert_eq!(ptc.connect(rc.as_ptr()), sb::kResultOk);
+            assert_eq!(ppc.connect(rp.as_ptr()), sb::kResultOk);
+        }
+        *comp.reply_to.lock().unwrap_or_else(PoisonError::into_inner) = to_ctrl.to_com_ptr::<sv::IConnectionPoint>();
+        *comp.reply.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+        // SAFETY: `query` stays alive for the test; `notify` is the interface under test.
+        assert_eq!(unsafe { ppc.notify(query.as_ptr()) }, sb::kResultOk);
+        editor::EditorLink::deliver_conn_pair(&to_ctrl, &to_comp);
+        assert_eq!(comp.got.lock().unwrap_or_else(PoisonError::into_inner).as_slice(), ["Query"]);
+        assert_eq!(ctrl.got.lock().unwrap_or_else(PoisonError::into_inner).as_slice(), ["Answer"]);
+        // SAFETY: as above.
+        unsafe {
+            ptc.disconnect(rc.as_ptr());
+            ppc.disconnect(rp.as_ptr());
+        }
+    }
+
+    #[test]
     fn a_full_connection_queue_fails_instead_of_dropping() {
         use host::{CONN_CAP, ConnProxy};
         // The bound protects the audio path; a message the sender believes delivered is worse
@@ -366,6 +495,7 @@ mod tests {
         let proxy = ComWrapper::new(ConnProxy::default());
         let host = ComWrapper::new(HostContext::default());
         let msg = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("IMessage");
+        // SAFETY: valid message; the id is a static C string.
         unsafe { msg.setMessageID(c"x".as_ptr()) };
         let p = proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy cp");
         // SAFETY: `msg` stays alive for the test; `notify` is the interface under test.
@@ -374,6 +504,20 @@ mod tests {
                 assert_eq!(p.notify(msg.as_ptr()), sb::kResultOk);
             }
             assert_eq!(p.notify(msg.as_ptr()), sb::kOutOfMemory);
+        }
+    }
+
+    #[test]
+    fn param_queue_cap_holds_max_params() {
+        let pc = ParamChanges::new(PARAM_QUEUE_CAP);
+        for id in 0..MAX_PARAMS as u32 {
+            pc.set(id, 0, f64::from(id) / f64::from(MAX_PARAMS));
+        }
+        // SAFETY: test calls through our own implementation.
+        unsafe {
+            assert_eq!(pc.getParameterCount(), MAX_PARAMS);
+            let last = pc.queues[(MAX_PARAMS - 1) as usize].as_com_ref::<sv::IParamValueQueue>().unwrap();
+            assert_eq!(last.getParameterId(), (MAX_PARAMS - 1) as u32);
         }
     }
 }

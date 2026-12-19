@@ -10,8 +10,8 @@ use soundcraft_time::{Samples, TimeFormat, format_length};
 
 #[derive(Debug, Clone)]
 pub enum Target {
-    /// Clips moving together; the fields follow the earliest.
-    Clips { clips: Vec<ClipId>, track: Option<TrackId> },
+    /// Clips moving together, or copied with `copy`; the fields follow the earliest.
+    Clips { clips: Vec<ClipId>, track: Option<TrackId>, copy: bool },
     /// The edge of a clip the Trim tool took.
     Trim { clip: ClipId, start: bool },
     /// An audio file dropped from the Clip List.
@@ -41,7 +41,20 @@ impl Spot {
     pub fn clips(s: &Session, clips: Vec<ClipId>, track: Option<TrackId>, delta: Samples) -> Option<Spot> {
         let c = first_movable(s, &clips)?;
         let stamp = c.source().and_then(|id| s.source(id)).map(|src| recorded_at(s, src.time_reference).saturating_add(c.source_offset()));
-        Some(Spot::new(s, Target::Clips { clips, track }, c.start.saturating_add(delta), c.length, c.sync_point, stamp))
+        Some(Spot::new(s, Target::Clips { clips, track, copy: false }, c.start.saturating_add(delta), c.length, c.sync_point, stamp))
+    }
+
+    /// Whether OK copies the clips instead of moving them.
+    pub fn copies(&self) -> bool {
+        matches!(self.target, Target::Clips { copy: true, .. })
+    }
+
+    /// The same clips, copied instead of moved when `copy` (an Alt/Option drag).
+    pub fn copying(mut self, copy: bool) -> Spot {
+        if let Target::Clips { copy: c, .. } = &mut self.target {
+            *c = copy;
+        }
+        self
     }
 
     /// A clip's start or end edge, dragged to `to`.
@@ -89,7 +102,7 @@ impl Spot {
     /// The command OK runs; None when nothing would change.
     pub fn command(&self, s: &Session) -> Option<(String, Value)> {
         Some(match &self.target {
-            Target::Clips { clips, track } => {
+            Target::Clips { clips, track, copy } => {
                 let first = first_movable(s, clips)?.start;
                 let by = self.start.saturating_sub(first);
                 if by == 0 && track.is_none() {
@@ -98,6 +111,9 @@ impl Spot {
                 let mut p = json!({"clips": clips.iter().map(|c| c.0).collect::<Vec<_>>(), "by": by});
                 if let Some(t) = track {
                     p["track"] = json!(t.0);
+                }
+                if *copy {
+                    p["copy"] = json!(true);
                 }
                 ("edit.move_clips".into(), p)
             }
@@ -155,12 +171,11 @@ fn original_time_stamp_row(ui: &mut Ui, s: &Session, d: &mut Spot, at: Samples) 
 pub fn fields(ui: &mut Ui, s: &Session, d: &mut Spot) {
     egui::Grid::new("spot").num_columns(2).spacing(vec2(10.0, 6.0)).show(ui, |ui| {
         let scale = ui.label(crate::localization::text("Time Scale"));
-        let time_scale =
-            craft_ui::ComboBox::from_id_salt("spot_scale").selected_text(crate::localization::text(d.format.label())).show_ui(ui, |ui| {
-                for f in TimeFormat::ALL {
-                    ui.selectable_value(&mut d.format, f, crate::localization::text(f.label()));
-                }
-            });
+        let time_scale = egui::ComboBox::from_id_salt("spot_scale").selected_text(crate::localization::text(d.format.label())).show_ui(ui, |ui| {
+            for f in TimeFormat::ALL {
+                ui.selectable_value(&mut d.format, f, crate::localization::text(f.label()));
+            }
+        });
         time_scale.response.labelled_by(scale.id);
         ui.end_row();
         for (i, label) in FIELDS.into_iter().enumerate() {

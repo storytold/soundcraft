@@ -38,7 +38,7 @@ fn main() {
     let mut p = std::thread::Builder::new()
         .name("main".into())
         .spawn(move || {
-            soundcraft_dsp::Plugin::render_idle(&mut p);
+            soundcraft_dsp::Plugin::idle(&mut p);
             p
         })
         .expect("spawn the render worker")
@@ -47,7 +47,7 @@ fn main() {
 
     // Driven on the main thread, as SoundCraft's bounce and CLI drivers run, the render idle
     // delivers — and the fixture reports that `notify` ran on the module's UI thread.
-    soundcraft_dsp::Plugin::render_idle(&mut p);
+    soundcraft_dsp::Plugin::idle(&mut p);
     let report = ed.idle().into_iter().find(|(id, _)| id == "13").map(|(_, v)| v);
     let Some(v) = report else { panic!("the posted message was never delivered") };
     assert!(v > 0.5, "delivery ran off the UI thread (the fixture reported {v})");
