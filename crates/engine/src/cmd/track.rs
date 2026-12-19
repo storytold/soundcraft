@@ -354,6 +354,7 @@ fn new_track(e: &mut Engine, p: &Value) -> Result<Value> {
     } else {
         new_track_row(e, p, &mut inputs)?
     };
+    place_after_selection(e.session_mut(), &ids);
     e.session_mut().edit.selected_tracks = ids.clone();
     Ok(json!({"tracks": ids}))
 }
@@ -1139,6 +1140,38 @@ fn place_under(s: &mut Session, folder: TrackId, tracks: &[TrackId]) {
     }
     for (offset, track) in moved.into_iter().enumerate() {
         s.tracks.insert((insert_at + offset).min(s.tracks.len()), track);
+    }
+}
+
+/// New tracks go below the lowest selected track and its folder contents, like Pro Tools, and
+/// join that track's folder; with nothing selected they stay at the end. Masters stay last.
+fn place_after_selection(s: &mut Session, created: &[TrackId]) {
+    let Some(anchor) = s.tracks.iter().rev().find(|t| s.edit.selected_tracks.contains(&t.id) && !created.contains(&t.id)).map(|t| t.id) else {
+        return;
+    };
+    let parent = s.track(anchor).and_then(|t| t.folder);
+    let bus = parent.and_then(|folder| folder_bus(s, folder));
+    let moved: Vec<_> = s.tracks.iter().filter(|t| created.contains(&t.id) && t.kind != TrackKind::Master).cloned().collect();
+    s.tracks.retain(|t| !created.contains(&t.id) || t.kind == TrackKind::Master);
+    let anchor_at = s.track_index(anchor).unwrap_or(s.tracks.len());
+    // Below the anchor's last member, wherever its members sit: unrelated rows between them stay where they are.
+    let mut at = s.tracks.iter().rposition(|t| t.id == anchor || in_folder(s, t.id, anchor)).map_or(s.tracks.len(), |i| i + 1);
+    // Above the master faders when one is selected or they come after the anchor; a master moved above a
+    // selected track does not pull new tracks up.
+    let anchor_is_master = s.track(anchor).is_some_and(|t| t.kind == TrackKind::Master);
+    if let Some(master) = s.tracks.iter().position(|t| t.kind == TrackKind::Master)
+        && (anchor_is_master || master >= anchor_at)
+    {
+        at = at.min(master);
+    }
+    for (offset, mut track) in moved.into_iter().enumerate() {
+        track.folder = parent;
+        if let Some(bus) = &bus
+            && track.mixer.output == Route::Main
+        {
+            track.mixer.output = bus.clone();
+        }
+        s.tracks.insert(at + offset, track);
     }
 }
 
