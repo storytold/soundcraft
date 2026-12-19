@@ -62,7 +62,7 @@ pub fn page(s: &Session, id: ClipId, index: usize) -> Result<Session> {
     pieces.push(center);
     pieces.sort_by_key(|v| v.start);
     pl.clips.splice(index..=index, pieces);
-    pl.sort();
+
     Ok(out)
 }
 
@@ -156,7 +156,7 @@ pub(super) fn copy(e: &mut Engine, p: &Value) -> Result<Value> {
     let frames = data.channels[0].len();
     e.wave_copy = Some(std::sync::Arc::new(data));
     // Invalidate queued paste requests that observed the previous samples.
-    e.revision = e.revision.wrapping_add(1);
+    e.wave_copy_generation = e.wave_copy_generation.wrapping_add(1);
     Ok(json!({"frames":frames}))
 }
 

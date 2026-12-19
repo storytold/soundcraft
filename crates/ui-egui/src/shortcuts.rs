@@ -251,6 +251,9 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let close_canvas = canvas && key == Key::W && !mods.shift && !mods.alt && if mac { mods.mac_cmd && !mods.ctrl } else { mods.ctrl };
         if close_canvas {
+            if repeat {
+                continue;
+            }
             if !repeat && let Err(msg) = crate::wave_editor::open(app, &serde_json::json!({"value":false})) {
                 app.ui.status = msg;
             }
@@ -259,7 +262,10 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         if canvas && key == Key::Space && (mods.alt || (mods.command && mods.shift) || !space_runs_a_command(mods, mac)) {
             continue;
         }
-        if transport_only && key != Key::Space {
+        if canvas && mac && mods.ctrl && !mods.mac_cmd && key == Key::Space {
+            continue;
+        }
+        if transport_only && key != Key::Space && !(canvas && mac && key == Key::W && mods.mac_cmd && mods.ctrl) {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
