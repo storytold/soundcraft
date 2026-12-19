@@ -620,10 +620,21 @@ impl Instance {
         self.set_property(PROP_STREAM_FORMAT, scope, 0, &asbd)
     }
 
+    /// Drops every output pointer the last render left. The memory they name can be re-used or
+    /// freed by reconfiguration, and a failed render leaves no valid output.
+    fn clear_output(&mut self) {
+        self.abl.number_buffers = 0;
+        for b in &mut self.abl.buffers {
+            b.data_byte_size = 0;
+            b.data = ptr::null_mut();
+        }
+    }
+
     /// (Re)configures and initializes the unit for `sample_rate`, `max_frames`-frame slices and
     /// (preferably) `channels` channels on its main input and output buses. Returns the channel
     /// count it accepted. Not realtime-safe (allocates the buffers).
     pub fn configure(&mut self, sample_rate: f64, max_frames: usize, channels: usize) -> Result<usize, String> {
+        self.clear_output();
         if self.initialized {
             // SAFETY: the unit is live and initialized.
             unsafe { AudioUnitUninitialize(self.unit) };
@@ -697,6 +708,7 @@ impl Instance {
     /// Renders `frames` (≤ `max_frames`) into the output buffers. Never allocates.
     pub fn render(&mut self, frames: usize) -> Result<(), OSStatus> {
         if !self.is_ready() || frames == 0 || frames > self.max_frames {
+            self.clear_output();
             return Err(-50);
         }
         {
@@ -715,7 +727,12 @@ impl Instance {
         // each pointing at `frames` floats we own; the input callback's state is alive.
         let st = unsafe { AudioUnitRender(self.unit, &mut flags, &ts, 0, frames as u32, &mut self.abl) };
         self.sample_time += frames as f64;
-        if st == 0 { Ok(()) } else { Err(st) }
+        if st == 0 {
+            Ok(())
+        } else {
+            self.clear_output();
+            Err(st)
+        }
     }
 
     /// Output channel `ch` of the last render (`frames` long), wherever the unit left it.
@@ -961,6 +978,44 @@ impl Drop for Instance {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Apple's lowpass effect, configured for a small stereo render. `None` means the system
+    /// unit is unavailable and the test skips, like the integration tests against system units.
+    fn apple_lowpass() -> Option<Instance> {
+        let mut inst = match Instance::new(u32::from_be_bytes(*b"aufx"), u32::from_be_bytes(*b"lpas"), u32::from_be_bytes(*b"appl"), true) {
+            Ok(inst) => inst,
+            Err(e) => {
+                eprintln!("AULowpass unavailable: {e}");
+                return None;
+            }
+        };
+        match inst.configure(48_000.0, 128, 2) {
+            Ok(_) => Some(inst),
+            Err(e) => {
+                eprintln!("AULowpass did not configure: {e}");
+                None
+            }
+        }
+    }
+
+    #[test]
+    fn reconfigure_drops_output_pointers() {
+        let Some(mut inst) = apple_lowpass() else { return };
+        assert_eq!(inst.render(128), Ok(()));
+        assert!(inst.abl.number_buffers > 0);
+        assert!(inst.configure(48_000.0, 128, 2).is_ok());
+        assert_eq!(inst.abl.number_buffers, 0);
+        assert!(inst.abl.buffers.iter().all(|b| b.data.is_null() && b.data_byte_size == 0));
+    }
+
+    #[test]
+    fn failed_render_invalidates_the_output() {
+        let Some(mut inst) = apple_lowpass() else { return };
+        assert_eq!(inst.render(128), Ok(()));
+        assert!(inst.output(0, 128).is_some());
+        assert!(inst.render(0).is_err());
+        assert!(inst.output(0, 128).is_none());
+    }
 
     #[test]
     fn host_callbacks_report_the_transport() {
