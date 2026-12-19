@@ -8,6 +8,7 @@ rust-version.workspace = true
 repository.workspace = true
 
 [dependencies]
+tempfile = { version = "3", default-features = false }
 craft-aaf.workspace = true
 soundcraft-interchange.workspace = true
 craft-score.workspace = true
@@ -44,7 +45,6 @@ winsafe = { version = "0.0.29", features = ["kernel"] }
 rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
-tempfile = "3"
 cfb.workspace = true
 proptest.workspace = true
 zip.workspace = true

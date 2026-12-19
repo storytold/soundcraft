@@ -260,7 +260,8 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
     {
         return Err(bad(id, "source_bpm must be 5..1000"));
     }
-    let s = e.session_mut();
+    let mut staged = e.session().clone();
+    let s = &mut staged;
     let mut out = Vec::new();
     for cid in ids {
         let Some((_, c)) = s.find_clip(cid).map(|(t, c)| (t, c.clone())) else { continue };
@@ -269,14 +270,22 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         }
         let bpm_key = format!("clip.bpm.{}", cid.0);
         let len_key = format!("clip.len0.{}", cid.0);
-        let stretch = if c.stretch.is_finite() && c.stretch > 0.0 { c.stretch } else { 1.0 };
+
         let now = s.tempo.tempo_at_tick(s.tempo.samples_to_ticks(c.start, s.sample_rate));
         let src_bpm = given.unwrap_or_else(|| s.edit.value(&bpm_key, now));
-        let len0 = s.edit.value(&len_key, c.length as f64 / stretch).max(1.0);
+        let recovered = !s.edit.values.contains_key(&len_key) && s.edit.values.contains_key(&format!("elastic.{}.src", cid.0));
+        super::clip::normalize_legacy(s, cid, c.length)?;
+        let frames = super::clip::source_frames(s, &c)?;
+        let len0 = match s.edit.values.get(&len_key) {
+            Some(&n) if n.is_finite() && n >= 1. && (recovered || soundcraft_time::to_samples(n * c.stretch).max(1) == c.length) => n,
+            Some(_) => frames as f64,
+            None => (c.length as f64 / c.stretch).max(1.),
+        };
         s.edit.values.insert(bpm_key, src_bpm);
         s.edit.values.insert(len_key, len0);
         let ratio = (src_bpm / now).clamp(0.05, 20.0);
-        let new_len = ((len0 * ratio).round() as Samples).max(1);
+        let new_len =
+            if ratio == c.stretch && super::clip::trim_origin(s, &c).is_some() { c.length } else { ((len0 * ratio).round() as Samples).max(1) };
         if let Some(cl) = s.find_clip_mut(cid) {
             cl.stretch = ratio;
             cl.length = new_len;
@@ -284,6 +293,9 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
             cl.fade_out.len = cl.fade_out.len.min(new_len);
         }
         out.push(json!({"clip": cid, "source_bpm": src_bpm, "bpm": now, "stretch": ratio}));
+    }
+    if !out.is_empty() {
+        *e.session_mut() = staged;
     }
     Ok(json!({"clips": out}))
 }
