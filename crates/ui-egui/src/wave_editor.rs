@@ -34,6 +34,8 @@ const FLOOR: f32 = -96.0;
 pub(crate) struct Editor {
     studio: studio::Studio,
     page: usize,
+    timeline_start: i64,
+    import_pending: bool,
     path: String,
     tools: Tools,
     clip: ClipId,
@@ -84,8 +86,9 @@ pub(crate) fn import_finished(app: &mut SoundApp, owner: Option<u64>) {
         return;
     }
     if let Some(ed) = app.wave_editor.as_mut()
-        && ed.message == text("Import queued")
+        && ed.import_pending
     {
+        ed.import_pending = false;
         ed.message.clone_from(&app.ui.status);
     }
 }
@@ -150,6 +153,10 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(mut ed) = app.wave_editor.take() else { return };
     let Some(current) = key(app, ed.clip) else {
+        if ed.import_pending {
+            app.wave_generation = app.wave_generation.wrapping_add(1);
+            ed.import_pending = false;
+        }
         if !ed.studio.batch.invalidation_sent {
             ed.studio.batch.invalidation_sent = true;
             app.ui.status = text("Waveform clip is missing or stretched").to_owned();
@@ -171,17 +178,23 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
     ed.studio.batch.invalidation_sent = false;
     let replaced = current == ed.key && !ed.matches_audio(app);
     if current != ed.key || replaced {
-        match Editor::at_page(app, ed.clip, if current.2 == ed.key.2 { ed.page } else { 0 }) {
+        let start = app.engine.session().find_clip(ed.clip).map_or(0, |(_, c)| c.start);
+        let anchor = ed.timeline_start.saturating_sub(start);
+        let page = if (0..current.2).contains(&anchor) { anchor as usize / PAGE } else { 0 };
+        match Editor::at_page(app, ed.clip, page) {
             Ok(mut fresh) => {
-                if current.2 == ed.key.2 || fresh.audio[0].len() == ed.audio[0].len() {
+                if fresh.timeline_start == ed.timeline_start && fresh.audio[0].len() == ed.audio[0].len() && !replaced {
                     fresh.selection = ed.selection;
                     fresh.view = ed.view;
                     fresh.band = ed.band;
                     fresh.tools = ed.tools;
                 }
                 fresh.path = ed.path;
+                fresh.import_pending = ed.import_pending;
                 fresh.studio = ed.studio;
-                fresh.studio.unmix = Default::default();
+                if fresh.studio.unmix.reference["clip"] == fresh.clip.0 {
+                    fresh.studio.unmix = Default::default();
+                }
                 fresh.studio.lab.reset_results();
                 fresh.studio.scan = Value::Null;
                 fresh.db = ed.db;
@@ -196,10 +209,18 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
                 app.ui.announcement = msg.clone();
                 app.ui.announcements += 1;
                 app.ui.status = msg;
+                if ed.import_pending {
+                    app.wave_generation = app.wave_generation.wrapping_add(1);
+                    ed.import_pending = false;
+                }
+                if ed.studio.batch.invalidated(ctx, app) {
+                    app.wave_editor = Some(ed);
+                }
                 return;
             }
         }
     }
+    let prior_page = ed.page;
     let attempts = ed.attempts;
     let before = (ed.selection.clone(), ed.band, ed.message.clone(), ed.tools.more.len(), ed.tools.points.clone());
     let mut visible = true;
@@ -214,13 +235,21 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         if ed.selection != before.0 && ed.message == before.2 && ed.rhythm.bar_message.as_ref() == Some(&ed.message) {
             ed.message.clear();
         }
+        let prior_status = app.ui.announcements;
         ed.studio_window(app, ctx);
         if (attempts != ed.attempts || before.2 != ed.message) && !ed.message.is_empty() {
             app.ui.status.clone_from(&ed.message);
             app.ui.announcement = ed.message.clone();
             app.ui.announcements += 1;
-        } else if before.0 != ed.selection || before.1 != ed.band || before.3 != ed.tools.more.len() || before.4 != ed.tools.points {
-            let mut msg = crate::localized_format!("Waveform and spectrogram, samples {} to {}", ed.selection.start, ed.selection.end);
+        } else if app.ui.announcements != prior_status { /* Preserve batch completion. */
+        } else if prior_page != ed.page
+            || before.0 != ed.selection
+            || before.1 != ed.band
+            || before.3 != ed.tools.more.len()
+            || before.4 != ed.tools.points
+        {
+            let mut msg =
+                crate::localized_format!("Waveform and spectrogram, page {}, samples {} to {}", ed.page + 1, ed.selection.start, ed.selection.end);
             if let Some((lo, hi)) = ed.band {
                 msg.push_str(&format!(", {lo:.0} - {hi:.0} Hz"));
             }
@@ -264,6 +293,8 @@ impl Editor {
             clip,
             studio: studio::Studio::default(),
             page,
+            timeline_start: app.engine.session().find_clip(clip).map_or(0, |(_, c)| c.start).saturating_add((page * PAGE) as i64),
+            import_pending: false,
             path: String::new(),
             tools: Tools::default(),
             displayed: std::sync::Arc::downgrade(app.engine.session().pool.get(key.0).ok_or_else(|| text("Missing audio").to_owned())?),
@@ -452,7 +483,9 @@ impl Editor {
             }
             self.tools.params(&mut p);
             self.attempts = self.attempts.wrapping_add(1);
-            self.message = app.run("clip.waveform_edit", p).err().unwrap_or_default();
+            self.message = app
+                .run("clip.waveform_edit", p)
+                .map_or_else(|e| e, |v| if v["unchanged"] == true { text("No change").to_string() } else { text("Applied").to_string() });
             ui.ctx().request_repaint();
         }
         let note = if busy || soundcraft_engine::edit::locked(c) {
@@ -500,7 +533,7 @@ impl Editor {
                 if ui.button(text("Import file")).clicked(){
                     app.wave_generation=app.wave_generation.wrapping_add(1);
                     crate::import::queue_wave(app,json!({"path":self.path,"wave_editor_epoch":app.doc_epoch,"wave_generation":app.wave_generation}));
-                    self.message=text("Import queued").to_string();
+                    self.import_pending=true;self.message=text("Import queued").to_string();
                 }
                 ui.add_enabled_ui(self.band.is_none() && self.tools.mode==Mode::Rectangle && !app.engine.transport.recording,|ui|{
                     ui.horizontal_wrapped(|ui|{
@@ -526,6 +559,8 @@ impl Editor {
                     if app.wave_origin.is_some() {
                         app.stop_play();
                     }
+                    fresh.message = crate::localized_format!("Page {}", page + 1);
+                    fresh.attempts = self.attempts.wrapping_add(1);
                     *self = fresh;
                 }
                 Err(msg) => self.message = msg,
@@ -573,8 +608,7 @@ impl Editor {
         self.message = soundcraft_engine::cmd::waveform::audition(&app.engine, p, mode)
             .map_err(|e| e.to_string())
             .and_then(|(session, r)| app.monitor_wave(session, r))
-            .err()
-            .unwrap_or_default();
+            .map_or_else(|e| e, |_| text("Audition started").to_owned());
     }
 
     // Build the texture in strips, keeping work per frame independent of the clip duration.

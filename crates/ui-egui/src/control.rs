@@ -552,8 +552,8 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
     if let Some((revision, pending, queued)) = &req.wave_request
         && ((cfg!(target_arch = "wasm32") && queued.elapsed().as_secs() >= 29)
-            || !pending.swap(false, std::sync::atomic::Ordering::AcqRel)
-            || *revision != Some(app.engine.revision))
+            || *revision != Some(app.engine.revision)
+            || !pending.swap(false, std::sync::atomic::Ordering::AcqRel))
     {
         let _ = req.reply.send(err("Waveform request expired or the document changed. Inspect it again."));
         return;
@@ -566,8 +566,8 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
     app.remote_request = false;
     publish_revision(app, ctx);
-    if agent_roots.is_some() && gesture_pending(app) {
-        app.agent_input_roots = agent_roots;
+    if gesture_pending(app) {
+        app.agent_input_roots = roots;
     }
     match outcome {
         Ok(Some(v)) => {
@@ -678,6 +678,9 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                         && ids
                             .iter()
                             .filter_map(|v| app.engine.session().find_clip(soundcraft_model::ClipId(v.as_u64()?)))
+                            .filter(|(_, c)| {
+                                c.is_audio() && c.stretch == 1. && c.source().is_some_and(|id| app.engine.session().pool.get(id).is_some())
+                            })
                             .map(|(_, c)| c.length)
                             .filter(|n| (1..=1 << 23).contains(n))
                             .sum::<i64>()
@@ -696,6 +699,15 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 || (id == "clip.wave_stems" && matches!(params["backend"].as_str(), Some("demucs" | "extended")));
             if uses_worker && (req.agent.is_some() || std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1")) {
                 return Some(err("Start audio processors in the local editor or explicitly enable personal control workers"));
+            }
+            if id == "clip.wave_stems"
+                && (params["whole"] == true
+                    || params["end"].as_u64().unwrap_or(u64::MAX).saturating_sub(params["start"].as_u64().unwrap_or(0))
+                        > u64::from(app.engine.session().sample_rate.hz()) * 30)
+            {
+                return Some(err(
+                    "For long selections use the cancellable editor separation queue. Select up to 30 seconds with explicit bounds here.",
+                ));
             }
             match app.run(id, params) {
                 Ok(v) => ok(v),
@@ -743,6 +755,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
+                Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) => {
                     if id == "window.waveform_editor" {
                         if let Err(msg) = app.run(&id, json!({})) {

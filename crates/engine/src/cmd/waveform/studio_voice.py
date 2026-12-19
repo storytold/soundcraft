@@ -5,13 +5,13 @@ def foreground(x, rate):
     import torch
     from torchaudio.models import hdemucs_high
     torch.set_num_threads(min(4, os.cpu_count() or 1))
-    path = checked("hdemucs.pt", "a004b2790d73ffeaa535db458a1a79b539dfdbafbccc31f275d07e632ebd7816")
+    path = ROOT / "hdemucs.pt"
     model = hdemucs_high(sources=["drums", "bass", "other", "vocals"])
     import io
     import hashlib as digest
     with path.open("rb") as source:
         weights = source.read(334697255 + 1)
-    if digest.sha256(weights).hexdigest() != "a004b2790d73ffeaa535db458a1a79b539dfdbafbccc31f275d07e632ebd7816":
+    if len(weights) > 334697255 or digest.sha256(weights).hexdigest() != "a004b2790d73ffeaa535db458a1a79b539dfdbafbccc31f275d07e632ebd7816":
         raise ValueError("Check model checksum")
     model.load_state_dict(torch.load(io.BytesIO(weights), map_location="cpu", weights_only=True))
     del weights
@@ -44,6 +44,10 @@ def foreground(x, rate):
 def process(x, rate, p):
     from scipy.ndimage import maximum_filter1d, uniform_filter1d
     amount = number(p, "amount", .8)
+    if not isinstance(p.get("ai",True),bool):
+        raise ValueError("Expected boolean ai")
+    if amount == 0:
+        return x, {"ai":False,"highpass":0}
     clean = foreground(x, rate) if p.get("ai", True) else x
     cutoff = 60 + number(p, "wind", .5)*100
     y = signal.sosfilt(signal.butter(2, cutoff, "highpass", fs=rate, output="sos"), clean)

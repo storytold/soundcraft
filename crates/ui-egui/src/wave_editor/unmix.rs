@@ -1,13 +1,15 @@
 use super::{Editor, SoundApp, Ui, Value, json, text};
 pub(super) struct Unmix {
-    reference: Value,
+    pub(super) reference: Value,
+    source: std::sync::Weak<soundcraft_model::SourceAudio>,
+    span: Option<(soundcraft_model::SourceId, i64, i64)>,
     extract: bool,
     amount: f32,
     seconds: f64,
 }
 impl Default for Unmix {
     fn default() -> Self {
-        Self { reference: Value::Null, extract: false, amount: 100.0, seconds: 1.0 }
+        Self { source: std::sync::Weak::new(), span: None, reference: Value::Null, extract: false, amount: 100.0, seconds: 1.0 }
     }
 }
 
@@ -16,8 +18,18 @@ impl Editor {
         ui.label(text("Select an isolated voice or noise example, then select the mixture."));
         if ui.button(text("Use selection as reference")).clicked() {
             self.studio.unmix.reference = self.params("reference");
+            self.studio.unmix.span = Some(self.key);
+            self.studio.unmix.source = self.displayed.clone();
         }
         let state = &mut self.studio.unmix;
+        if let Some(id) = state.reference["clip"].as_u64()
+            && (!state
+                .span
+                .is_some_and(|(src, _, _)| app.engine.session().pool.get(src).is_some_and(|a| std::sync::Arc::as_ptr(a) == state.source.as_ptr()))
+                || super::key(app, soundcraft_model::ClipId(id)) != state.span)
+        {
+            *state = Unmix::default();
+        }
         if !state.reference.is_null() {
             let r = &state.reference;
             ui.label(crate::localized_format!("Reference clip {} / page {} / {} to {}", r["clip"], r["page"], r["start"], r["end"]));

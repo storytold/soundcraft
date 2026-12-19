@@ -81,10 +81,10 @@ impl Editor {
                 original["channel"] = json!("both");
                 self.listen(app, &original, "before");
             }
-            if ui.button(text("Preview")).clicked() {
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Preview"))).clicked() {
                 self.launch(ui, app, tool, Action::Preview);
             }
-            if ui.button(text("Apply")).clicked() {
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Apply"))).clicked() {
                 self.launch(ui, app, tool, Action::Apply);
             }
         });
@@ -109,7 +109,13 @@ impl Editor {
         let source = app.engine.session_arc();
         let flag = Arc::new(AtomicBool::new(false));
         let cancel = flag.clone();
-        let p = params.clone();
+        let mut p = params.clone();
+        if tool == "arrange" && matches!(&action, Action::Analyze) {
+            p["plan_only"] = json!(true);
+        }
+        if tool == "essential" && matches!(&action, Action::Analyze) {
+            p["role"] = json!("Auto");
+        }
         let (tx, result) = mpsc::channel();
         match std::thread::Builder::new().spawn(move || {
             let _ = tx.send(prepare(source, p, || cancel.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
@@ -161,9 +167,14 @@ impl Editor {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
             return;
         }
-        if self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| k != "inspect" && p.get(k) != Some(v))) {
+        if !(tool == "tune" && matches!(&job.action, Action::Analyze))
+            && self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| k != "inspect" && p.get(k) != Some(v)))
+        {
             self.message = text("Processor settings changed").to_owned();
             return;
+        }
+        if tool == "essential" && matches!(&job.action, Action::Analyze) && render.report["role"].is_string() {
+            self.studio.lab.config[tool]["role"] = render.report["role"].clone();
         }
         self.studio.lab.reports[tool] = render.report.clone();
         self.message = match job.action {

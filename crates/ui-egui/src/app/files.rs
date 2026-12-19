@@ -17,7 +17,12 @@ impl SoundApp {
         // The Output window shows a track of the old session: a track of the new one can have
         // the same id.
         self.ui.output_window = None;
+        // Both plugin pickers may be aimed at a slot of the old session: the new one can reuse its track ids.
+        self.plugin_browser.forget_targets();
+        self.plugin_slot.forget_target();
+        self.pending_open = None;
         self.dialogs.session_replaced();
+        self.ops.clear_beat_analysis_range();
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();
@@ -153,6 +158,7 @@ impl SoundApp {
                 if prior != self.ui.announcements {
                     self.ui.status.push(' ');
                     self.ui.status.push_str(&self.ui.announcement);
+                    self.ui.announcement.clone_from(&self.ui.status);
                 }
             }
             Err(e) => self.ui.status = crate::localized_format!("Couldn't recover “{name}”: {e}", name = left.name, e = e),

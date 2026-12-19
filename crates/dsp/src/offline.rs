@@ -348,6 +348,159 @@ pub fn resample(ch: &[Vec<f32>], from: u32, to: u32) -> Vec<Vec<f32>> {
         .collect()
 }
 
+/// The kernel a [`StreamResampler`] applies.
+enum StreamKernel {
+    /// The rates are equal (or one is 0, as [`resample`] treats it): samples pass through.
+    Same,
+    Bank(Polyphase),
+    Table {
+        table: SincTable,
+        ratio: f64,
+    },
+}
+
+/// [`resample`] for audio that arrives in blocks, such as a long file decoded a block at a time:
+/// it keeps only the input the kernel still needs, so converting any length takes a few thousand
+/// samples of memory. Fed the same audio, it gives the same samples as [`resample`] does for the
+/// whole buffer, except that the output is not capped at [`MAX_OFFLINE_SAMPLES`].
+pub struct StreamResampler {
+    from: u32,
+    to: u32,
+    kernel: StreamKernel,
+    /// Per channel, the input from absolute sample `base` on.
+    buf: Vec<Vec<f32>>,
+    base: u64,
+    received: u64,
+    next_out: u64,
+}
+
+impl StreamResampler {
+    /// Converts `channels` channels from `from` Hz to `to` Hz.
+    pub fn new(channels: usize, from: u32, to: u32) -> StreamResampler {
+        let kernel = if from == 0 || to == 0 || from == to {
+            StreamKernel::Same
+        } else {
+            let ratio = f64::from(to) / f64::from(from);
+            let cutoff = if ratio < 1.0 { ratio * 0.94 } else { 0.97 };
+            let table = SincTable::new(cutoff);
+            match Polyphase::new(from, to, &table) {
+                Some(bank) => StreamKernel::Bank(bank),
+                None => StreamKernel::Table { table, ratio },
+            }
+        };
+        StreamResampler { from, to, kernel, buf: vec![Vec::new(); channels], base: 0, received: 0, next_out: 0 }
+    }
+
+    /// Adds the next block of input (one slice per channel; a missing channel reads as silence,
+    /// extra ones are ignored) and returns the output it completes.
+    pub fn push(&mut self, block: &[Vec<f32>]) -> Vec<Vec<f32>> {
+        let frames = block.iter().take(self.buf.len()).map(Vec::len).max().unwrap_or(0);
+        if let StreamKernel::Same = self.kernel {
+            self.received = self.received.saturating_add(frames as u64);
+            return (0..self.buf.len()).map(|c| fit(block.get(c).map_or(&[][..], Vec::as_slice), frames)).collect();
+        }
+        for (c, b) in self.buf.iter_mut().enumerate() {
+            b.extend_from_slice(&fit(block.get(c).map_or(&[][..], Vec::as_slice), frames));
+        }
+        self.received = self.received.saturating_add(frames as u64);
+        self.produce(false)
+    }
+
+    /// Ends the input and returns the rest of the output, so the whole holds as many samples as
+    /// [`resampled_len`] gives for the input, without its cap.
+    pub fn finish(&mut self) -> Vec<Vec<f32>> {
+        if let StreamKernel::Same = self.kernel {
+            return vec![Vec::new(); self.buf.len()];
+        }
+        self.produce(true)
+    }
+
+    /// Output samples in all for the input so far.
+    fn total_out(&self) -> u64 {
+        (self.received as f64 * (f64::from(self.to) / f64::from(self.from.max(1)))).round() as u64
+    }
+
+    /// The input sample at absolute index `j`; silence outside what arrived.
+    fn at(&self, c: usize, j: i64) -> f32 {
+        let Ok(j) = u64::try_from(j) else { return 0.0 };
+        if j < self.base || j >= self.received {
+            return 0.0;
+        }
+        usize::try_from(j - self.base).ok().and_then(|i| self.buf.get(c)?.get(i)).copied().unwrap_or(0.0)
+    }
+
+    /// The span of input output `n` reads: (first, last) absolute indices.
+    fn span(&self, n: u64) -> Option<(i64, i64)> {
+        match &self.kernel {
+            StreamKernel::Same => None,
+            StreamKernel::Bank(b) => {
+                let pos = n.checked_mul(b.step)?;
+                let i = i64::try_from(pos / b.phases).ok()?;
+                Some((i + b.first, i + b.first + b.taps as i64 - 1))
+            }
+            StreamKernel::Table { table, ratio } => {
+                let t = n as f64 / ratio;
+                Some(((t - table.half_width).ceil().max(0.0) as i64, (t + table.half_width).floor() as i64))
+            }
+        }
+    }
+
+    fn produce(&mut self, last: bool) -> Vec<Vec<f32>> {
+        let channels = self.buf.len();
+        let mut out: Vec<Vec<f32>> = vec![Vec::new(); channels];
+        // Never past the length a whole-buffer conversion of the input so far gives: that only
+        // grows as input arrives, so output held back here comes with later input or at the end.
+        let end = self.total_out();
+        while self.next_out < end {
+            let n = self.next_out;
+            let Some((lo, hi)) = self.span(n) else { break };
+            if !last && hi >= i64::try_from(self.received).unwrap_or(i64::MAX) {
+                break;
+            }
+            for (c, o) in out.iter_mut().enumerate() {
+                o.push(self.output(c, n, lo, hi));
+            }
+            self.next_out += 1;
+        }
+        // Drop the input no later output reads.
+        if let Some((lo, _)) = self.span(self.next_out) {
+            let keep_from = u64::try_from(lo.max(0)).unwrap_or(0).min(self.received);
+            if keep_from > self.base {
+                let drop = usize::try_from(keep_from - self.base).unwrap_or(usize::MAX);
+                for b in &mut self.buf {
+                    b.drain(..drop.min(b.len()));
+                }
+                self.base = keep_from;
+            }
+        }
+        out
+    }
+
+    /// Output sample `n` of channel `c`, summing its taps in the order [`resample`] does.
+    fn output(&self, c: usize, n: u64, lo: i64, hi: i64) -> f32 {
+        match &self.kernel {
+            StreamKernel::Same => 0.0,
+            StreamKernel::Bank(b) => {
+                let p = usize::try_from(n.saturating_mul(b.step) % b.phases).unwrap_or(0);
+                let w = b.weights.get(p * b.taps..(p + 1) * b.taps).unwrap_or_default();
+                w.iter().enumerate().fold(0.0f32, |a, (k, wk)| a + self.at(c, lo + k as i64) * wk)
+            }
+            StreamKernel::Table { table, ratio } => {
+                let t = n as f64 / ratio;
+                let hi = hi.min(i64::try_from(self.received).unwrap_or(i64::MAX) - 1);
+                (lo..=hi).fold(0.0f32, |a, j| a + self.at(c, j) * table.at(t - j as f64))
+            }
+        }
+    }
+}
+
+/// `x` cut or padded with silence to `frames` samples.
+fn fit(x: &[f32], frames: usize) -> Vec<f32> {
+    let mut v = x.get(..frames).unwrap_or(x).to_vec();
+    v.resize(frames, 0.0);
+    v
+}
+
 // ---------------------------------------------------------------------------------------------
 // Time stretch (WSOLA) and pitch shift
 
@@ -439,7 +592,8 @@ pub fn stretch_cancellable(ch: &[Vec<f32>], ratio: f64, sample_rate: f32, cancel
         return Some(ch.iter().map(|_| vec![0.0; out_len]).collect());
     }
     if (ratio - 1.0).abs() < 1e-9 {
-        return Some(ch.iter().map(|c| c.iter().copied().chain(std::iter::repeat(0.0)).take(out_len).collect()).collect());
+        let copied = ch.iter().map(|c| c.iter().copied().chain(std::iter::repeat(0.0)).take(out_len).collect()).collect();
+        return (!cancel()).then_some(copied);
     }
     let sr = f64::from(sane_sr(sample_rate));
     let frame = (((sr * 0.04) as usize) & !1).clamp(64, 8192);
@@ -849,6 +1003,10 @@ fn render_inner(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_
         }
         plugin.process(&mut scratch, n);
         plugin.idle();
+        // A restart invalidates alignment for blocks already produced.
+        if plugin.latency().min(MAX_OFFLINE_SAMPLES) != lat {
+            return Vec::new();
+        }
         for (s, o) in scratch.iter().zip(out.iter_mut()) {
             for (i, v) in s.iter().take(n).enumerate() {
                 let idx = done + i;
@@ -872,6 +1030,63 @@ pub fn peak_db(ch: &[Vec<f32>]) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn streamed_resampling_gives_the_samples_of_a_whole_buffer_conversion() {
+        let x: Vec<f32> = (0..9_001).map(|i| ((i as f32 * 0.013).sin() + (i as f32 * 0.31).cos()) * 0.4).collect();
+        let ch = vec![x.clone(), x.iter().map(|v| -v * 0.5).collect()];
+        // 44.1 → 48 kHz and 48 → 44.1 kHz take the polyphase bank; 44 101 → 96 000 Hz is too many
+        // phases for one and takes the table.
+        for (from, to) in [(44_100, 48_000), (48_000, 44_100), (44_101, 96_000), (48_000, 48_000)] {
+            let whole = resample(&ch, from, to);
+            for chunk in [1, 37, 4_096, 20_000] {
+                let mut r = StreamResampler::new(2, from, to);
+                let mut got = vec![Vec::new(); 2];
+                for part in (0..x.len()).step_by(chunk) {
+                    let block: Vec<Vec<f32>> = ch.iter().map(|c| c[part..(part + chunk).min(c.len())].to_vec()).collect();
+                    for (g, o) in got.iter_mut().zip(r.push(&block)) {
+                        g.extend(o);
+                    }
+                }
+                for (g, o) in got.iter_mut().zip(r.finish()) {
+                    g.extend(o);
+                }
+                assert_eq!(got.len(), whole.len());
+                for (g, w) in got.iter().zip(&whole) {
+                    assert_eq!(g.len(), w.len(), "{from}->{to} in blocks of {chunk}");
+                    assert!(g.iter().zip(w).all(|(a, b)| (a - b).abs() <= 1e-6), "{from}->{to} in blocks of {chunk}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn streamed_resampling_ignores_channels_past_its_own() {
+        for (from, to) in [(48_000, 48_000), (44_100, 48_000)] {
+            let mut r = StreamResampler::new(1, from, to);
+            let mut got = r.push(&[vec![0.5; 2], vec![0.0; 100]]).remove(0);
+            got.extend(r.finish().remove(0));
+            assert_eq!(got.len(), resampled_len(2, from, to), "{from}->{to}");
+        }
+    }
+
+    #[test]
+    fn streamed_resampling_never_gives_more_than_a_whole_buffer_conversion() {
+        let x = vec![0.25f32; 3_203];
+        let mut r = StreamResampler::new(1, 1_000_000, 1);
+        let mut got = r.push(std::slice::from_ref(&x)).remove(0);
+        got.extend(r.finish().remove(0));
+        assert_eq!(got.len(), resample(&[x], 1_000_000, 1)[0].len());
+    }
+
+    #[test]
+    fn streamed_resampling_keeps_only_what_the_kernel_reads() {
+        let mut r = StreamResampler::new(1, 44_100, 48_000);
+        for _ in 0..200 {
+            r.push(&[vec![0.25; 4_096]]);
+        }
+        assert!(r.buf[0].len() < 2 * 4_096, "held {} samples", r.buf[0].len());
+    }
 
     /// The polyphase bank gives what the per-tap kernel gives (it only moves where the weights
     /// are computed), at common rate pairs, both directions, and at the signal's edges.

@@ -76,7 +76,8 @@ fn trace(x: &[f32], fps: f64, peak: &[usize]) -> Vec<usize> {
     if let [a, b, ..] = hits.as_slice() {
         let mut at = *a;
         let mut step = b - a;
-        while let Some(predicted) = at.checked_sub(step) {
+        while at > 0 && step.saturating_sub(at) <= step / 16 {
+            let predicted = at.saturating_sub(step);
             let candidates = &peak[..peak.partition_point(|p| *p < at)];
             let Some(&next) = candidates
                 .iter()
@@ -87,7 +88,7 @@ fn trace(x: &[f32], fps: f64, peak: &[usize]) -> Vec<usize> {
             else {
                 break;
             };
-            if next.abs_diff(predicted) > step / 16 {
+            if (at - next).abs_diff(step) > step / 16 {
                 break;
             }
             intro.push(next);

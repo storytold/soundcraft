@@ -12,7 +12,7 @@
 
 use crate::ClapDescriptor;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -590,7 +590,13 @@ pub(crate) fn failed_to_start(why: &str) -> bool {
 /// Scans `bundles` in helpers (or from the cache): what each holds, or why it wasn't read, in file order. Needs
 /// [`enable`].
 pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<Vec<ClapDescriptor>, String>> {
-    let Some(config) = CONFIG.get() else { return bundles.iter().map(|_| Err("the plugin scan helpers are off".into())).collect() };
+    let Some(config) = CONFIG.get() else {
+        return bundles.iter().map(|_| Err("the plugin scan helpers are off".into())).collect();
+    };
+    // Nothing to read (a scan for new plugins that found none): no worker starts, and the cache on disk is left as it is.
+    if bundles.is_empty() {
+        return Vec::new();
+    }
     let started = Instant::now();
     start_progress(bundles.len());
     let cache = match (&config.cache, cache_use) {
@@ -598,21 +604,13 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
         _ => HashMap::new(),
     };
     let stamps: Vec<Option<Stamp>> = bundles.iter().map(|b| stamp(b)).collect();
-    let mut outcomes: Vec<Option<Outcome>> = vec![None; bundles.len()];
-    let mut todo = Vec::new();
-    for (i, b) in bundles.iter().enumerate() {
-        match (cache.get(b), stamps.get(i).copied().flatten()) {
-            (Some(e), Some(s)) if e.stamp == s => {
-                if let Some(slot) = outcomes.get_mut(i) {
-                    *slot = Some(e.outcome.clone());
-                }
-                step_progress();
-            }
-            _ => todo.push(i),
-        }
-    }
+    let (mut outcomes, todo) = from_cache(bundles, &cache, &stamps);
     let cached = bundles.len().saturating_sub(todo.len());
-    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, MAX_WORKERS).min(todo.len().max(1));
+    for _ in 0..cached {
+        step_progress();
+    }
+    // No worker for a scan the cache answers whole.
+    let workers = std::thread::available_parallelism().map_or(4, |n| n.get()).clamp(1, MAX_WORKERS).min(todo.len());
     let next = AtomicUsize::new(0);
     let fresh: Mutex<Vec<(usize, Outcome)>> = Mutex::new(Vec::new());
     std::thread::scope(|s| {
@@ -699,10 +697,13 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
         match cache_use {
             CacheUse::None => {}
             CacheUse::ReadWrite | CacheUse::WriteOnly => write_cache(p, entries),
+            // Some of the files, all answered by the cache: it is as it should be already.
+            CacheUse::Update if todo.is_empty() => {}
             // Some of the files: every other file's entry is kept as it is on disk now.
             CacheUse::Update | CacheUse::Refresh => {
                 let mut kept = read_cache(p);
-                kept.retain(|path, _| !bundles.contains(path));
+                let read: HashSet<&PathBuf> = bundles.iter().collect();
+                kept.retain(|path, _| !read.contains(path));
                 write_cache(p, kept.into_values().chain(entries).collect());
             }
         }
@@ -717,9 +718,47 @@ pub(crate) fn scan_each(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Result<
     results
 }
 
+/// The answers the cache holds for `bundles` (a file unchanged since: the same stamp), by position, and the positions
+/// of the files it doesn't answer, which must be read.
+fn from_cache(bundles: &[PathBuf], cache: &HashMap<PathBuf, CacheEntry>, stamps: &[Option<Stamp>]) -> (Vec<Option<Outcome>>, Vec<usize>) {
+    let mut outcomes: Vec<Option<Outcome>> = vec![None; bundles.len()];
+    let mut todo = Vec::new();
+    for (i, b) in bundles.iter().enumerate() {
+        match (cache.get(b), stamps.get(i).copied().flatten()) {
+            (Some(e), Some(s)) if e.stamp == s => {
+                if let Some(slot) = outcomes.get_mut(i) {
+                    *slot = Some(e.outcome.clone());
+                }
+            }
+            _ => todo.push(i),
+        }
+    }
+    (outcomes, todo)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A file the cache answers (unchanged since) is not read again; one it doesn't is.
+    #[test]
+    fn a_file_the_cache_answers_is_not_read() {
+        let dir = std::env::temp_dir().join(format!("sc-cache-split-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (known, new) = (dir.join("known.bin"), dir.join("new.bin"));
+        std::fs::write(&known, b"x").unwrap();
+        std::fs::write(&new, b"y").unwrap();
+        let bundles = vec![known.clone(), new];
+        let stamps: Vec<Option<Stamp>> = bundles.iter().map(|b| stamp(b)).collect();
+        let entry = CacheEntry { path: NativePath(known.clone()), stamp: stamps[0].unwrap(), outcome: Outcome::Found(Vec::new()) };
+        let cache: HashMap<PathBuf, CacheEntry> = [(known, entry)].into_iter().collect();
+        let (outcomes, todo) = from_cache(&bundles, &cache, &stamps);
+        assert_eq!(todo, vec![1], "only the file the cache doesn't answer is read");
+        assert!(outcomes[0].is_some() && outcomes[1].is_none());
+        let (_, todo) = from_cache(&bundles[..1], &cache, &stamps[..1]);
+        assert!(todo.is_empty(), "a scan the cache answers reads nothing");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn worker_main_ignores_other_arguments() {
