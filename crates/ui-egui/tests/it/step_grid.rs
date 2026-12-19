@@ -287,6 +287,27 @@ fn in_a_narrow_editor_end_and_home_scroll_the_focused_step_into_view() {
 }
 
 #[test]
+fn in_a_narrow_editor_a_click_on_a_visible_first_step_does_not_scroll() {
+    let mut h = harness_sized(96_000, true, 500.0);
+    let step_1 = format!("{KICK}, step 1");
+    h.hover_at(h.get_by_role_and_label(Role::Cell, &step_1).rect().center());
+    h.run_steps(2);
+    h.event(egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: vec2(-100.0, 0.0),
+        modifiers: egui::Modifiers::NONE,
+        phase: egui::TouchPhase::Move,
+        source: egui::MouseWheelSource::Wheel,
+    });
+    h.run();
+    let scrolled = h.get_by_role_and_label(Role::Cell, &step_1).rect().min.x;
+    h.get_by_role_and_label(Role::Cell, &step_1).click();
+    h.run();
+    let after = h.get_by_role_and_label(Role::Cell, &step_1).rect().min.x;
+    assert!((after - scrolled).abs() < 1.0, "the clicked cell stays under the pointer: at {after}, was {scrolled}");
+}
+
+#[test]
 fn the_playing_step_is_exposed_to_screen_readers() {
     let mut h = harness();
     let at = {
