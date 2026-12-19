@@ -15,3 +15,10 @@ pub struct InsertDrag {
     pub track: soundcraft_model::TrackId,
     pub slot: usize,
 }
+
+/// Drag-and-drop payload: a send dragged from its slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendDrag {
+    pub track: soundcraft_model::TrackId,
+    pub slot: usize,
+}
