@@ -1,9 +1,10 @@
 use super::automation::draw_automation;
-use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
+use super::clips::{ClipCut, ClipLane, GridLines, clip_cuts, clip_rect, draw_clip, draw_live_take, draw_strip_silence, trim_lane_preview};
 use super::drag::move_lane_preview;
 use super::header::{header_column, track_header};
 use super::input::lane_interaction;
 use super::layout::{Column, LANE_H, STRIP_W, lane_rect, sample_at, x_of};
+use super::track_markers::{marker_lane, marker_lane_height};
 use super::{
     Align2, AutoParam, Clip, Pos2, Range, Rect, Sense, Session, SoundApp, Stroke, Tokens, Track, TrackHeight, TrackId, TrackKind, Ui, json, ops,
     pos2, regular, rgb, vec2,
@@ -81,6 +82,8 @@ fn paint_strip(ui: &Ui, s: &Session, track: &Track, head: Rect) {
 /// How far a folder header's body sits below its tab: the height of the name row, so the tab holds
 /// the name. A short header keeps the same proportion.
 const FOLDER_TAB_H: f32 = 16.0;
+/// How much lighter a folder's tab is than its header.
+pub(super) const FOLDER_TAB_LIGHTEN: f32 = 0.12;
 
 /// How wide the slanted end of a folder header's tab is.
 const FOLDER_TAB_SLANT: f32 = 5.0;
@@ -106,7 +109,7 @@ fn paint_folder_shape(ui: &Ui, head: Rect, strip_right: f32, head_bg: egui::Colo
     let outline = folder_outline(head);
     let (tab_end, body) = (outline[2].x, outline[4].y);
     let tab = vec![pos2(strip_right, head.min.y), pos2(tab_end, head.min.y), outline[3], pos2(strip_right, body)];
-    ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, 0.12), Stroke::NONE));
+    ui.painter().add(egui::Shape::convex_polygon(tab, crate::widgets::shade(head_bg, FOLDER_TAB_LIGHTEN), Stroke::NONE));
     let corner = vec![pos2(tab_end, head.min.y), pos2(head.max.x, head.min.y), pos2(head.max.x, body), outline[3]];
     ui.painter().add(egui::Shape::convex_polygon(corner, t.border, Stroke::NONE));
     let ink = t.text.lerp_to_gamma(t.text_dim, 0.4);
@@ -267,7 +270,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         x += w;
     }
     let main_h = app.engine.shown_height(track).points();
-    let lane = lane_rect(track, row, tl);
+    let lane = lane_rect(&s, track, row, tl);
     ui.painter().rect_filled(head, 0.0, head_bg);
     paint_strip(ui, &s, track, head);
     ui.painter().line_segment([pos2(head.min.x, row.max.y + 0.5), pos2(tl.max.x, row.max.y + 0.5)], Stroke::new(1.0, t.border));
@@ -292,6 +295,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         draw_folder_preview(&painter, &s, visible_folder_spans(ranges, view), tl, lane);
         describe_folder_preview(ui, &s, track, ranges, tl, painter.clip_rect());
     }
+    // Marker lines go over the lane, a folder's preview included, and under the clips.
+    app.edit_layout.marker_lines.draw(&painter, lane);
     let auto_view = AutoParam::parse(&track.view);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
@@ -308,6 +313,20 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     let sorted = clips.is_sorted_by_key(|c| c.start);
     let cut_of = clip_cuts(&clips);
+    // Empty lane inside the time selection gets a neutral veil; clips draw over it in their own
+    // selected colours.
+    if let Some(span) = selection_span(&s, track, tl, lane) {
+        draw_selection_veil(
+            &painter,
+            &t,
+            lane,
+            span,
+            clips.iter().map(|c| {
+                let r = clip_rect(&s, tl, lane, c);
+                (r.min.x, r.max.x)
+            }),
+        );
+    }
     // Stacking order: the lane's order, with a promoted clip moved to the end.
     let mut drawn: Vec<&Clip> = clips.iter().copied().filter(|c| c.range().overlaps(&view)).collect();
     if let Some(top) = on_top
@@ -316,7 +335,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let c = drawn.remove(i);
         drawn.push(c);
     }
-    let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane };
+    let lane_clips = ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top, sorted, tl, lane, backdrop: lane_bg };
     for clip in &drawn {
         draw_clip(&lane_clips, clip, cut_of(clip), auto_view.is_some());
     }
@@ -330,7 +349,8 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let mut ghost = painter.clone();
         ghost.multiply_opacity(MOVE_PREVIEW_OPACITY);
         let moving_refs: Vec<&Clip> = moving.iter().collect();
-        let ghost_lane = ClipLane { app, painter: &ghost, s: &s, track, clips: &moving_refs, on_top: None, sorted: true, tl, lane };
+        let ghost_lane =
+            ClipLane { app, painter: &ghost, s: &s, track, clips: &moving_refs, on_top: None, sorted: true, tl, lane, backdrop: lane_bg };
         for clip in &moving {
             draw_clip(&ghost_lane, clip, ClipCut::default(), auto_view.is_some());
         }
@@ -345,22 +365,97 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
         let p = auto_view.clone().unwrap_or(AutoParam::Volume);
         draw_automation(&painter, &s, track, &p, tl, lane);
     }
-    // Selection highlight on this track.
-    let sel = s.edit.selection;
-    if selected && !sel.is_empty() {
-        let x0 = x_of(&s, tl, sel.start).max(lane.min.x);
-        let x1 = x_of(&s, tl, sel.end).min(lane.max.x);
-        if x1 > x0 {
-            painter.rect_filled(Rect::from_min_max(pos2(x0, lane.min.y), pos2(x1, lane.max.y)), 0.0, t.selection);
-        }
+    // The time selection's edge on this track, over the clips (see `draw_clip` for their colours).
+    if let Some(span) = selection_span(&s, track, tl, lane) {
+        draw_selection_edge(&painter, &t, lane, span);
     }
     let strip = crate::dialogs::strip_silence_rectangles(app, ui.ctx());
     if let Some((_, ranges)) = strip.iter().find(|(t, _)| *t == id) {
         draw_strip_silence(&painter, &s, tl, lane, ranges);
     }
     lane_interaction(app, ui, track, lane, tl);
+    let marker_h = marker_lane_height(&s, track);
+    if marker_h > 0.0 {
+        let y = row.min.y + main_h;
+        marker_lane(app, ui, track, Rect::from_min_max(pos2(tl.min.x, y), pos2(tl.max.x, y + marker_h)), tl);
+    }
     if track.view == "playlists" {
-        playlist_lanes(app, ui, track, row, main_h, tl);
+        playlist_lanes(app, ui, track, row, main_h + marker_h, tl);
+    }
+}
+
+/// Where the time selection lies on `track`'s lane, as unclipped x positions: `None` unless the
+/// track is selected and the selection is not empty and shows on the lane.
+pub(super) fn selection_span(s: &Session, track: &Track, tl: Rect, lane: Rect) -> Option<(f32, f32)> {
+    let sel = s.edit.selection;
+    if sel.is_empty() || !s.edit.selected_tracks.contains(&track.id) {
+        return None;
+    }
+    let (x0, x1) = (x_of(s, tl, sel.start), x_of(s, tl, sel.end));
+    (x1.min(lane.max.x) > x0.max(lane.min.x)).then_some((x0, x1))
+}
+
+/// A 1 px edge around the selection on one lane, and a 1 px line of the opposite tone just inside
+/// it, so it reads against the lane and against the brightest clip body alike. A selection too
+/// narrow for both lines on each side gets one line in each tone instead; a side scrolled out of
+/// view is left open.
+fn draw_selection_edge(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32)) {
+    let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
+    let (open_left, open_right) = (x0 < lane.min.x, x1 > lane.max.x);
+    if b - a <= 3.0 {
+        // Too narrow on screen for an outer and an inner line on each side: a line in each tone
+        // side by side, so one of them reads on any clip colour, kept inside the lane at its edges.
+        // With one side scrolled out of view, the pair stands where the wider edge's lines do on
+        // the side that shows, so it doesn't move as the selection scrolls out; otherwise it is
+        // centred, the outer tone on the left.
+        let (x, edge_left) = match (open_left, open_right) {
+            (true, false) => (x1 - 1.5, false),
+            (false, true) => (x0 + 0.5, true),
+            _ => ((a + b) / 2.0, true),
+        };
+        let x = x.clamp(lane.min.x + 0.5, lane.max.x - 1.5);
+        let ys = lane.min.y + 0.5..=lane.max.y - 0.5;
+        let (left, right) = if edge_left { (t.selection_edge, t.selection_edge_inner) } else { (t.selection_edge_inner, t.selection_edge) };
+        painter.vline(x, ys.clone(), Stroke::new(1.0, left));
+        painter.vline(x + 1.0, ys, Stroke::new(1.0, right));
+        return;
+    }
+    for (inset, color) in [(0.5, t.selection_edge), (1.5, t.selection_edge_inner)] {
+        let (left, right) = (x0 + inset, x1 - inset);
+        // The inner line only fits inside a selection wider than both of them.
+        if inset > 1.0 && right <= left {
+            continue;
+        }
+        let right = right.max(left);
+        let stroke = Stroke::new(1.0, color);
+        let (top, bottom) = (lane.min.y + inset, lane.max.y - inset);
+        let (ha, hb) = (if open_left { a } else { left }, if open_right { b } else { right });
+        if hb > ha {
+            painter.hline(ha..=hb, top, stroke);
+            painter.hline(ha..=hb, bottom, stroke);
+        }
+        if !open_left {
+            painter.vline(left, top..=bottom, stroke);
+        }
+        if !open_right && right > left {
+            painter.vline(right, top..=bottom, stroke);
+        }
+    }
+}
+
+/// The neutral veil over the empty lane inside the selection. It leaves out the clips' spans
+/// (`clips`, as x ranges), so it never tints a clip drawn with transparency.
+fn draw_selection_veil(painter: &egui::Painter, t: &Tokens, lane: Rect, (x0, x1): (f32, f32), clips: impl Iterator<Item = (f32, f32)>) {
+    let (a, b) = (x0.max(lane.min.x), x1.min(lane.max.x));
+    let mut spans: Vec<(f32, f32)> = clips.filter(|&(c0, c1)| c1 > a && c0 < b).collect();
+    spans.sort_by(|p, q| p.0.total_cmp(&q.0));
+    let mut x = a;
+    for (c0, c1) in spans.into_iter().chain(std::iter::once((b, b))) {
+        let end = c0.min(b);
+        if end > x {
+            painter.rect_filled(Rect::from_x_y_ranges(x..=end, lane.y_range()), 0.0, t.selection_veil);
+        }
+        x = x.max(c1);
     }
 }
 
@@ -378,12 +473,36 @@ fn playlist_lanes(app: &mut SoundApp, ui: &mut Ui, track: &Track, row: Rect, mai
         ui.painter().rect_filled(lane, 0.0, t.playlist_lane);
         ui.painter().text(pos2(head.min.x + 4.0, head.center().y), Align2::LEFT_CENTER, &pl.name, regular(10.5), t.text_dim);
         let painter = ui.painter().with_clip_rect(lane.intersect(ui.clip_rect()));
+        app.edit_layout.marker_lines.draw(&painter, lane);
         let sorted = pl.clips.is_sorted_by_key(|c| c.start);
         let view = Range::new(sample_at(&s, tl, tl.min.x), sample_at(&s, tl, tl.max.x));
         let cut_of = clip_cuts(&pl.clips);
+        // The selection shows on every lane of a selected track: clicking inside it here promotes
+        // that range of this take.
+        let span = selection_span(&s, track, tl, lane);
+        if let Some(span) = span {
+            draw_selection_veil(
+                &painter,
+                &t,
+                lane,
+                span,
+                pl.clips.iter().map(|c| {
+                    let r = clip_rect(&s, tl, lane, c);
+                    (r.min.x, r.max.x)
+                }),
+            );
+        }
         let clips: Vec<&Clip> = pl.clips.iter().collect();
         for c in pl.clips.iter().filter(|c| c.range().overlaps(&view)) {
-            draw_clip(&ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane }, c, cut_of(c), false);
+            draw_clip(
+                &ClipLane { app, painter: &painter, s: &s, track, clips: &clips, on_top: None, sorted, tl, lane, backdrop: t.playlist_lane },
+                c,
+                cut_of(c),
+                false,
+            );
+        }
+        if let Some(span) = span {
+            draw_selection_edge(&painter, &t, lane, span);
         }
         let resp = ui.interact(lane, ui.scope_id().with(("pl_lane", track.id.0, i)), Sense::click());
         if resp.clicked()
@@ -440,7 +559,9 @@ pub(super) fn view_menu(app: &mut SoundApp, ui: &mut Ui, track: &Track) {
     }
 }
 
-pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
+/// A track's right-click menu. `opener` is the control it was opened from, which takes the keyboard focus back when
+/// a dialog this menu opens closes.
+pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, opener: egui::Id) {
     let tid = id.0;
     let items: [(&str, &str); 10] = [
         ("Rename...", "ui.rename_track"),
@@ -468,8 +589,16 @@ pub(crate) fn track_context_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
             if cmd == "ui.rename_track" {
                 let name = app.engine.session().track(id).map(|t| t.name.clone()).unwrap_or_default();
                 app.dialogs.open_rename_track(id, &name);
+                app.dialogs.return_focus_to(opener);
+            } else if cmd == "track.group" {
+                // The "…" promises a dialog, as Cmd+G opens: the group is made only on its OK.
+                let tracks: Vec<TrackId> = selection.iter().copied().map(TrackId).collect();
+                app.dialogs.open_group(&app.engine, &tracks);
+                app.dialogs.return_focus_to(opener);
             } else if cmd == "track.delete" {
-                app.dialogs.open_delete_tracks(&app.engine, selection.iter().map(|&t| TrackId(t)).collect());
+                if app.dialogs.open_delete_tracks(&app.engine, selection.iter().map(|&t| TrackId(t)).collect()) {
+                    app.dialogs.return_focus_to(opener);
+                }
             } else {
                 let _ = app.run(cmd, json!({"tracks": selection}));
             }

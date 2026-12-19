@@ -119,12 +119,13 @@ mod tests {
         let undo_steps = e.undo_history().len();
         e.execute("view.zoom_toggle", &json!({"width_px": 1000.0, "height_px": 500.0})).unwrap();
         assert!(!e.is_dirty(), "starting Zoom Toggle changes only the view");
+        let [first_fitted, last_fitted] = [0, 2].map(|index| e.zoom_fit.shown[&e.session().tracks[index].id]);
         let zoomed = view(&e);
         assert_eq!(e.execute("view.zoom_toggle_cancel", &json!({})).unwrap(), json!({"on": false, "canceled": true}));
         assert_eq!(e.session().edit.zoom_toggle, None);
         assert_eq!(view(&e), zoomed, "cancel keeps the view Zoom Toggle zoomed in to");
-        assert_eq!(e.session().tracks[0].height, Fit(249));
-        assert_eq!(e.session().tracks[2].height, Fit(249));
+        assert_eq!(e.session().tracks[0].height, first_fitted);
+        assert_eq!(e.session().tracks[2].height, last_fitted);
         assert!(e.is_dirty(), "keeping fitted heights changes the saved document");
         assert_eq!(e.undo_history().len(), undo_steps, "Cancel remains a non-undoable view command");
 
@@ -133,8 +134,8 @@ mod tests {
         crate::io::save_session(&mut e, path.to_str().unwrap()).unwrap();
         let mut reopened = Engine::default();
         crate::io::open_session(&mut reopened, &path).unwrap();
-        assert_eq!(reopened.session().tracks[0].height, Fit(249));
-        assert_eq!(reopened.session().tracks[2].height, Fit(249));
+        assert_eq!(reopened.session().tracks[0].height, first_fitted);
+        assert_eq!(reopened.session().tracks[2].height, last_fitted);
         assert!(!reopened.is_dirty());
 
         let inactive_revision = e.revision;
@@ -144,7 +145,7 @@ mod tests {
         e.execute("view.zoom_set", &json!({"samples_per_px": 200.0})).unwrap();
         assert_eq!(e.execute("view.zoom_toggle", &json!({"width_px": 1000.0, "height_px": 500.0})).unwrap(), json!({"on": true}));
         e.execute("view.zoom_toggle", &json!({})).unwrap();
-        assert_eq!(view(&e), (200.0, 48_000, vec![Fit(249), Medium, Fit(249)]), "the toggle goes back to the view it saw after the cancel");
+        assert_eq!(view(&e), (200.0, 48_000, zoomed.2), "the toggle goes back to the view it saw after the cancel");
         let spec = crate::cmd::command_specs().iter().find(|c| c.id == "view.zoom_toggle_cancel").unwrap();
         assert_eq!(spec.shortcut, Some("Alt+Shift+E"));
     }
