@@ -26,6 +26,7 @@ pub use strip_silence::{StripRects, strip_silence_rectangles};
 
 pub mod new_tracks;
 pub mod ops_windows;
+pub(crate) mod questions;
 pub(super) mod recent;
 pub mod recovery;
 mod rename_forms;
@@ -256,6 +257,12 @@ pub struct Dialogs {
     /// clip's id to another one: a rename form is for its track or clips as they were, so the same ids afterwards open a
     /// form of their own rather than the old one with its draft, and an answer the old form had is not applied to them.
     ids_epoch: u64,
+    /// The question (Clear, Delete Track, Unloop) asked on the app's dialog host, while `open` is one.
+    asked: Option<questions::Asked>,
+    /// Counts the questions asked on the host, each its own instance there.
+    asked_serial: u64,
+    /// The questions closed on the dialog host whose answers are still to be taken.
+    asked_closing: Vec<craft_ui::dialog::DialogId>,
 }
 
 impl Dialogs {
@@ -411,15 +418,17 @@ impl Dialogs {
     }
 
     /// Undo or Redo ran. They roll the session's id counter back, so a track, clip or group made afterwards can take the
-    /// id of one an open Delete Track question, rename form or group dialog (Create, Modify or Duplicate) names: close it
-    /// rather than let it delete, rename or change the wrong one, and drop an OK a host client gave the rename form
-    /// before this pass, which would otherwise still be applied.
+    /// id of one an open Delete Track, Clear or Unloop question, rename form or group dialog (Create, Modify or
+    /// Duplicate) names: close it rather than let it delete, unloop, rename or change the wrong one, and drop an OK a
+    /// host client gave the rename form before this pass, which would otherwise still be applied.
     pub(crate) fn history_moved(&mut self) {
         self.ids_epoch = self.ids_epoch.wrapping_add(1);
         if matches!(
             self.open,
             Some(
                 Dialog::DeleteTracks { .. }
+                    | Dialog::ClearClips { .. }
+                    | Dialog::Unloop { .. }
                     | Dialog::Group { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
@@ -900,7 +909,9 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         app.dialogs.strip_rectangles = StripRectangles::default();
     }
     setup_forms::finish(app);
+    questions::finish(app);
     setup_forms::close_stale(app);
+    questions::close_stale(app);
     let Some(mut d) = app.dialogs.open.take() else {
         no_dialog_open(app, ctx);
         return;
@@ -936,11 +947,18 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         && (!crate::framework::widget_has_keyboard(ctx) || ctx.text_edit_focused())
         && (!d.floats() || floating_window_owns_enter(app, ctx));
     let esc = crate::framework::escape_pressed(ctx);
-    // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, which
-    // takes its own Enter and Escape; all but the one-value forms run on the app's dialog host.
-    let shared = value_forms::handles(&d) || setup_forms::handles(&d);
+    // The one-value, setup and rename forms and the memory-location dialog are craft-ui's shared parameter dialog, and
+    // the questions its standard prompt, which take their own Enter and Escape; all but the one-value forms run on the
+    // app's dialog host.
+    let shared = value_forms::handles(&d) || setup_forms::handles(&d) || questions::handles(&d);
     if shared {
-        let outcome = if setup_forms::handles(&d) { setup_forms::show(app, ctx, &mut d, &title) } else { value_forms::show(ui, &mut d, &title) };
+        let outcome = if setup_forms::handles(&d) {
+            setup_forms::show(app, ctx, &mut d, &title)
+        } else if questions::handles(&d) {
+            questions::show(app, &d, &title)
+        } else {
+            value_forms::show(ui, &mut d, &title)
+        };
         match outcome {
             value_forms::Outcome::Open => {}
             value_forms::Outcome::Cancelled => keep = false,
@@ -1003,43 +1021,6 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                     }
                 }
                 Dialog::RenamePath { bus, old, name, .. } => action = rename_path_action(ui, *bus, old, name, enter),
-                Dialog::ClearClips { clips, sources, message } => {
-                    ui.set_max_width(340.0);
-                    ui.label(message.as_str());
-                    if buttons(ui, "Remove", enter) {
-                        action = Some(("clip.clear".into(), json!({"clips": clips, "sources": sources, "with_clips": true})));
-                    }
-                }
-                Dialog::DeleteTracks { tracks, names, message } => {
-                    ui.set_max_width(340.0);
-                    ui.label(message.as_str());
-                    // The keyboard focus starts on Delete, so Enter deletes, Tab reaches Cancel and Escape cancels.
-                    if buttons_focused(ui, "Delete", enter, first_frame) {
-                        if delete_tracks_unchanged(app.engine.session(), tracks, names) {
-                            action = Some(("track.delete".into(), json!({"tracks": tracks.iter().map(|t| t.0).collect::<Vec<_>>()})));
-                        } else {
-                            // Something replaced the named tracks while the question was open: delete nothing.
-                            keep = false;
-                            app.ui.status = crate::localization::text("The tracks changed since Delete was chosen; nothing was deleted.").to_owned();
-                        }
-                    }
-                }
-                Dialog::Unloop { clips } => {
-                    ui.set_max_width(340.0);
-                    ui.label(crate::localization::text(
-                        "Remove deletes the loop iterations and keeps the source clip. Flatten keeps each loop iteration as its own clip.",
-                    ));
-                    ui.separator();
-                    ui.horizontal(|ui| {
-                        if ui.button(crate::localization::text("Flatten")).clicked() {
-                            action = Some(unloop_action(clips, false));
-                        }
-                        // A Flatten click in the same frame as Enter wins.
-                        if buttons(ui, "Remove", enter && action.is_none()) {
-                            action = Some(unloop_action(clips, true));
-                        }
-                    });
-                }
                 Dialog::PathPrompt { cmd, path, key, .. } => {
                     if let Some(c) = path_prompt_form(app, ui, cmd, path, key, enter) {
                         action = Some(c);
@@ -1054,7 +1035,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 | Dialog::MemoryLocation(_)
                 | Dialog::RenameTrack { .. }
                 | Dialog::RenameClip { .. }
-                | Dialog::AutoRename { .. } => {}
+                | Dialog::AutoRename { .. }
+                | Dialog::ClearClips { .. }
+                | Dialog::DeleteTracks { .. }
+                | Dialog::Unloop { .. } => {}
                 Dialog::Spot(d) => {
                     crate::spot::fields(ui, app.engine.session(), d);
                     if buttons(ui, "OK", enter) {
@@ -1237,6 +1221,7 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
         ctx.memory_mut(|m| m.data.remove::<String>(attribute_preset_outcome_key()));
     }
     setup_forms::close_stale(app);
+    questions::close_stale(app);
 }
 
 /// Runs the command dialog `d`'s OK chose, and returns whether `d` stays open.
@@ -1564,13 +1549,6 @@ pub(crate) fn buttons_enabled(ui: &mut egui::Ui, ok: &str, enter: bool, ready: b
     dialog_buttons(ui, ok, enter, ready, false, false)
 }
 
-/// `buttons` for a question that puts the keyboard focus on OK as it opens (`focus`, its first frame): OK takes
-/// only a fresh Enter or Space, the pointer, or an assistive-technology click. egui presses a focused button on a repeated key too, so an Enter
-/// still held from the action that opened the question would otherwise answer it.
-fn buttons_focused(ui: &mut egui::Ui, ok: &str, enter: bool, focus: bool) -> bool {
-    dialog_buttons(ui, ok, enter, true, focus, true)
-}
-
 fn dialog_buttons(ui: &mut egui::Ui, ok: &str, enter: bool, ready: bool, focus: bool, fresh_keys_only: bool) -> bool {
     let mut pressed = enter && ready;
     let mut canceled = false;
@@ -1729,6 +1707,7 @@ mod tests {
         let mut output = ctx.run_ui(raw, |ui| {
             crate::shortcuts::handle(app, ui.ctx());
             show(app, ui);
+            app.run_framework_dialogs(ui);
         });
         output.textures_delta.clear();
     }
@@ -2351,7 +2330,7 @@ mod tests {
         let mut h =
             egui_kittest::Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(600.0, 400.0)).build_ui_state(
                 |ui, (pressed, focus): &mut (bool, bool)| {
-                    if buttons_focused(ui, "OK", false, std::mem::take(focus)) {
+                    if dialog_buttons(ui, "OK", false, true, std::mem::take(focus), true) {
                         *pressed = true;
                     }
                 },
@@ -2453,7 +2432,7 @@ mod tests {
     #[test]
     fn track_delete_from_the_menu_asks_first_and_escape_keeps_the_track() {
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx, true);
+        crate::framework::install_headless(&ctx);
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
         let kick = app.engine.session().track_by_name("Kick").unwrap().id;
         let tracks = app.engine.session().tracks.len();
@@ -2528,7 +2507,7 @@ mod tests {
     #[test]
     fn a_delete_question_never_deletes_a_track_it_did_not_name() {
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx, true);
+        crate::framework::install_headless(&ctx);
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
         let before: Vec<TrackId> = app.engine.session().tracks.iter().map(|t| t.id).collect();
         app.run("track.new", json!({"kind": "audio"})).unwrap();
@@ -2551,11 +2530,42 @@ mod tests {
         assert!(!app.ui.status.is_empty(), "the refusal is reported");
     }
 
+    /// Undo and Redo roll the id counter back, so a clip made afterwards can take the id an open Clear or Unloop question
+    /// names. The question closes when they run, so its answer never reaches the new clip.
+    #[test]
+    fn undo_closes_a_clear_or_unloop_question_whose_clips_a_new_clip_can_take() {
+        let ctx = egui::Context::default();
+        crate::framework::install_headless(&ctx);
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        let snare = app.engine.session().track_by_name("Snare").unwrap().id;
+        let clip = app.engine.session().track(snare).unwrap().clips()[0].id;
+        app.run("clip.loop", json!({"clip": clip.0, "count": 3})).unwrap();
+        app.run("edit.select", json!({"clips": [clip.0]})).unwrap();
+        let clips = |app: &SoundApp| app.engine.session().track(snare).map_or(0, |t| t.clips().len());
+        for (name, open) in [("clear_clips", "clip.clear"), ("unloop", "clip.unloop")] {
+            let looped = app.engine.session().track(snare).unwrap().clips().iter().map(|c| c.id).collect::<Vec<_>>();
+            let newest = *looped.iter().max_by_key(|c| c.0).unwrap();
+            if open == "clip.clear" {
+                assert!(app.dialogs.open_clear(&app.engine, vec![newest], vec![]));
+            } else {
+                assert!(app.dialogs.open_for_command(&app.engine, open));
+            }
+            dialog_frame(&ctx, &mut app, vec![]);
+            assert_eq!(app.dialogs.open_name(), Some(name));
+            let before = clips(&app);
+            app.run("edit.undo", json!({})).unwrap();
+            assert!(app.dialogs.open.is_none(), "{name}: Undo must close a question about clips it may have taken away");
+            app.run("edit.redo", json!({})).unwrap();
+            dialog_frame(&ctx, &mut app, vec![key(egui::Key::Enter, egui::Modifiers::NONE)]);
+            assert_eq!(clips(&app), before, "{name}: no answer reaches the clips after Undo");
+        }
+    }
+
     /// An Enter still held from the action that opened Delete Track repeats into the dialog; only a fresh press deletes.
     #[test]
     fn a_held_enter_does_not_press_delete() {
         let ctx = egui::Context::default();
-        crate::fonts::install(&ctx, true);
+        crate::framework::install_headless(&ctx);
         let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
         let kick = app.engine.session().track_by_name("Kick").unwrap().id;
         assert!(app.dialogs.open_delete_tracks(&app.engine, vec![kick]));

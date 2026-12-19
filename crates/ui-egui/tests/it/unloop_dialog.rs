@@ -181,7 +181,7 @@ fn unloop_dialog_is_shown_in_brazilian_portuguese() {
             app,
         );
     h.run_steps(3);
-    h.get_by_label("Desativar loop");
+    h.get_by_role_and_label(Role::Dialog, "Desativar loop");
     h.get_by_label("Remover exclui as iterações do loop e mantém o clipe de origem. Consolidar mantém cada iteração do loop como um clipe próprio.");
     h.get_by_role_and_label(Role::Button, "Remover");
     h.get_by_role_and_label(Role::Button, "Consolidar").click();
