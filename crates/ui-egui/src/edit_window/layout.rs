@@ -1,4 +1,4 @@
-use super::{Rect, Samples, Session, Track, pos2};
+use super::{Rect, Samples, Session, Track, TrackId, pos2};
 use soundcraft_engine::Engine;
 
 pub const HEADER_W: f32 = 136.0;
@@ -67,6 +67,9 @@ pub const RULER_H: f32 = 17.0;
 /// Geometry of the last frame, for hit testing and agents (`ui.inspect`).
 #[derive(Debug, Clone, Default, serde::Serialize)]
 pub struct EditLayout {
+    /// The Edit window's body the last frame laid out, from which [`super::track_area`] places the track area.
+    #[serde(skip)]
+    pub body: [f32; 4],
     pub timeline: [f32; 4],
     pub rows: Vec<(u64, [f32; 4])>,
     pub scroll_y: f32,
@@ -90,11 +93,18 @@ pub struct EditLayout {
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
+    /// This frame's marker lines, worked out once for the window and every lane.
+    #[serde(skip)]
+    pub(super) marker_lines: super::overlay::MarkerLines,
 }
 
 impl EditLayout {
+    pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {
+        (self.content_h - view_h + 40.0).max(0.0)
+    }
+
     pub fn scroll_by(&mut self, dy: f32, view_h: f32) {
-        self.scroll_y = (self.scroll_y + dy).clamp(0.0, (self.content_h - view_h + 40.0).max(0.0));
+        self.scroll_y = (self.scroll_y + dy).clamp(0.0, self.max_scroll_y(view_h));
     }
 
     /// Clears the vertical scroll position Zoom Toggle would restore, so Cancel Zoom Toggle keeps the current scroll.
@@ -122,6 +132,57 @@ pub fn sample_at(s: &Session, tl: Rect, x: f32) -> Samples {
 }
 
 pub const LANE_H: f32 = 46.0;
+
+/// The gutter between two tracks.
+pub(super) const GUTTER: f32 = 1.0;
+
+/// The gutter above a folder and below its last shown member, so each folder reads as a block.
+pub(super) const FOLDER_GUTTER: f32 = 7.0;
+
+/// The gutters of `rows` (the tracks the Edit window shows, top to bottom): the one above the
+/// first row, then the one below each row. A gutter is [`FOLDER_GUTTER`] where the next row is a
+/// folder, sits in a folder the row is not in (a folder whose own row is hidden), or lies outside
+/// a folder the row is in (the row itself, when it is a folder), above a first row that is or sits
+/// in a folder, and below a last row that does; [`GUTTER`] between
+/// other rows, below a last row outside folders, and nothing above a first row outside folders.
+/// Each boundary gets one gutter, so a folder ending right where another starts doesn't double
+/// the gap.
+pub(super) fn gutters(s: &Session, rows: &[&Track]) -> (f32, Vec<f32>) {
+    let parents: std::collections::HashMap<_, _> = s.tracks.iter().map(|t| (t.id, t.folder)).collect();
+    // A track's folders, innermost first, itself included when it is one, into `chain`. Bounded
+    // by the track count, so a folder chain that loops can't hang the frame.
+    let folders = |t: &Track, chain: &mut Vec<TrackId>| {
+        chain.clear();
+        chain.extend(t.is_folder().then_some(t.id));
+        let mut current = t.folder;
+        while let Some(f) = current.filter(|f| chain.len() <= s.tracks.len() && parents.contains_key(f)) {
+            chain.push(f);
+            current = parents.get(&f).copied().flatten();
+        }
+    };
+    // Each row's chain is worked out once: the row's and the next row's, swapped as we go.
+    let (mut this, mut next) = (Vec::new(), Vec::new());
+    let Some(first) = rows.first() else { return (0.0, Vec::new()) };
+    folders(first, &mut this);
+    let above = if this.is_empty() { 0.0 } else { FOLDER_GUTTER };
+    let mut below = Vec::with_capacity(rows.len());
+    for after in rows.iter().skip(1).map(Some).chain([None]) {
+        let gutter = match after {
+            Some(after) => {
+                folders(after, &mut next);
+                // Above a folder the gutter is wide whatever the row leaves, and so is one where the rows enter or
+                // leave a folder, so a folder whose own row is hidden still gets a wide gutter on both sides.
+                let wide = after.is_folder() || this.iter().any(|f| !next.contains(f)) || next.iter().any(|f| !this.contains(f));
+                std::mem::swap(&mut this, &mut next);
+                if wide { FOLDER_GUTTER } else { GUTTER }
+            }
+            None if this.is_empty() => GUTTER,
+            None => FOLDER_GUTTER,
+        };
+        below.push(gutter);
+    }
+    (above, below)
+}
 
 fn playlist_lanes_h(t: &Track) -> f32 {
     if t.view == "playlists" { t.playlists.len().saturating_sub(1) as f32 * LANE_H } else { 0.0 }
