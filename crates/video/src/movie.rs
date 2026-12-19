@@ -12,6 +12,7 @@ pub type SharedSource = Arc<dyn ByteSource + Send + Sync>;
 
 /// Largest picture we decode (bounds every allocation derived from the file).
 pub(crate) const MAX_PIXELS: u64 = 8192 * 8192;
+const SEEK_EPSILON: f64 = 1e-7;
 
 /// A decoded picture, packed RGBA (8 bits per channel, `width * height * 4` bytes).
 #[derive(Debug, Clone, PartialEq)]
@@ -74,9 +75,17 @@ pub struct MovieInfo {
     pub has_audio: bool,
     /// QuickTime (`.mov`) rather than ISO MP4 brand.
     pub quicktime: bool,
+    /// First picture time when a Matroska track begins after time zero.
+    #[serde(skip)]
+    first_picture: Option<f64>,
 }
 
 impl MovieInfo {
+    /// Whether this in-track time precedes the first Matroska picture.
+    pub fn in_leading_gap(&self, secs: f64) -> bool {
+        secs >= 0.0 && secs < self.duration && self.first_picture.is_some_and(|first| secs + SEEK_EPSILON < first)
+    }
+
     /// Display aspect ratio (width / height, including pixel aspect).
     pub fn display_aspect(&self) -> f64 {
         if self.height == 0 { 16.0 / 9.0 } else { f64::from(self.width) * self.pixel_aspect / f64::from(self.height) }
@@ -327,6 +336,7 @@ impl Movie {
             decodable: !matches!(codec, Codec::Unsupported(_)),
             has_audio,
             quicktime: mp4.is_quicktime,
+            first_picture: None,
         };
         Ok(Self::indexed(src, MovieIndex::Mp4(Box::new(mp4)), track, info, codec, order, times))
     }
@@ -416,6 +426,7 @@ impl Movie {
             decodable: true,
             has_audio,
             quicktime: false,
+            first_picture: times.first().copied().filter(|&first| first > 0.0),
         };
         Ok(Self::indexed(src, MovieIndex::Matroska(Box::new(file)), track, info, codec, order, times))
     }
@@ -444,7 +455,7 @@ impl Movie {
             return None;
         }
         // Allow for rounding of `secs` computed from sample positions.
-        let k = self.times.partition_point(|&t| t <= secs + 1e-7);
+        let k = self.times.partition_point(|&t| t <= secs + SEEK_EPSILON);
         // A video-only Matroska stream can start after time zero without leading pictures.
         if matches!(self.index, MovieIndex::Matroska(_)) { k.checked_sub(1) } else { Some(k.saturating_sub(1)) }
     }
