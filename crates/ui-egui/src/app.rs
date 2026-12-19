@@ -18,6 +18,7 @@ mod plugins;
 
 #[cfg(test)]
 pub(crate) use playback::automation_step_due;
+pub(crate) use plugins::LinkEchoes;
 #[cfg(test)]
 pub(crate) use plugins::{editor_changes, editor_states_due, failed_plugin_status};
 
@@ -69,6 +70,9 @@ impl SoundApp {
             preset_dir: None,
             last_autosave: None,
             dialogs: dialogs::Dialogs::default(),
+            plugin_manager: crate::plugin_manager::PluginManager::default(),
+            plugin_browser: crate::plugin_browser::PluginBrowser::default(),
+            plugin_slot: crate::plugin_slot::SlotPanel::default(),
             aaf_import: aaf_import::ImportState::default(),
             updates_rt: updates_ui::Runtime::default(),
             meters: HashMap::new(),
@@ -121,7 +125,9 @@ impl SoundApp {
             uptime: 0.0,
             last_rendered_tick: None,
             pending_open: None,
+            drag_origin: None,
             last_rev: 0,
+            last_gen_count: 0,
             fonts_ready: false,
             fonts_installed: false,
             system_fonts: true,
@@ -139,9 +145,12 @@ impl SoundApp {
             touched_sends: std::collections::HashSet::new(),
             last_write_at: i64::MIN,
             editor_states: Vec::new(),
+            linked_echoes: LinkEchoes::default(),
             editor_poll_due: true,
             #[cfg(test)]
             editor_poll_fixture: None,
+            #[cfg(test)]
+            editor_corrections: None,
             frame_ms: 0.0,
             last_frame: None,
             last_meter_poll: f64::NEG_INFINITY,
@@ -277,13 +286,15 @@ impl SoundApp {
         self.watch_input();
         // Stop the old playback before sending a replacement session to the audio thread.
         self.handle_transport(dt);
-        if self.engine.revision != self.last_rev {
+        // A state given again unchanged moves only the generations, which the player must have too.
+        if self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count {
             if self.wave_origin.is_some() {
                 self.stop_play();
             }
             self.last_rev = self.engine.revision;
+            self.last_gen_count = self.engine.state_generation_count();
             if let Some(p) = &self.player {
-                p.update_session(self.engine.session_arc());
+                p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
         if self.wave_origin.is_none() {
@@ -420,7 +431,15 @@ impl SoundApp {
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
+        // The click has already displaced Clear. Do not send Enter to a
+        // global shortcut while Spot is waiting for the double-click window.
+        if self.dialogs.open.is_none() && ctx.data(|d| d.get_temp::<(f64, u64, u64)>(egui::Id::unique("audio_spot"))).is_some() {
+            ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. })));
+        }
         shortcuts::handle(self, &ctx);
+        settle_audio_spot(self, &ctx);
+        let spot_key = egui::Id::unique("audio_spot");
+        let ack_key = egui::Id::unique("audio_spot_delivery");
         self.sample_drop_targets.clear();
         if !self.native_menu_bar {
             menus::menu_bar(self, ui);
@@ -428,14 +447,7 @@ impl SoundApp {
         // With the Mix window in its own native window, the main window keeps Edit.
         match if self.ui.mix_separate { MainWindow::Edit } else { self.ui.window } {
             MainWindow::Edit => edit_window::show(self, ui),
-            MainWindow::Mix => {
-                ui.ctx().data_mut(|d| {
-                    let id = egui::Id::unique("spot_epoch");
-                    let n = d.get_temp::<u64>(id).unwrap_or_default();
-                    d.insert_temp(id, n.wrapping_add(1));
-                });
-                mix_window::show(self, ui)
-            }
+            MainWindow::Mix => mix_window::show(self, ui),
         }
         status_live_region(ui, &self.ui, false);
         if self.ui.mix_separate {
@@ -502,7 +514,11 @@ impl SoundApp {
                     !matches!(c, egui::OutputCommand::CopyText(_) | egui::OutputCommand::CopyImage(_) | egui::OutputCommand::TextSelectionSettled(_))
                 });
             });
-            crate::control::synthetic_delivered(self, delivered);
+            if ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)).is_some() {
+                ctx.data_mut(|d| d.insert_temp(ack_key, delivered));
+            } else {
+                crate::control::synthetic_delivered(self, delivered);
+            }
             // The next control request queued behind this gesture (inspect, engine command or
             // screenshot) needs a logic tick to be drained now that the barrier is gone.
             ctx.request_repaint();
@@ -556,4 +572,33 @@ pub(crate) fn status_live_region(ui: &egui::Ui, state: &crate::UiState, in_separ
         node.set_live(egui::accesskit::Live::Polite);
         node.set_label(announcement.to_string());
     });
+}
+
+fn settle_audio_spot(app: &mut SoundApp, ctx: &egui::Context) {
+    let spot_key = egui::Id::unique("audio_spot");
+    let ack_key = egui::Id::unique("audio_spot_delivery");
+    if let Some((deadline, id, epoch)) = ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)) {
+        let session = app.engine.session();
+        let cancel = epoch != app.doc_epoch
+            || app.dialogs.open.is_some()
+            || (!app.ui.mix_separate && !matches!(app.ui.window, MainWindow::Edit))
+            || !matches!(session.edit.tool, soundcraft_model::Tool::Smart | soundcraft_model::Tool::Grabber)
+            || session.edit.edit_mode != soundcraft_model::EditMode::Spot
+            || session.edit.selected_clips.as_slice() != [soundcraft_model::ClipId(id)]
+            || ctx.input(|s| s.pointer.any_pressed() || s.key_pressed(egui::Key::Escape));
+        if cancel || ctx.input(|s| s.time) >= deadline {
+            ctx.data_mut(|d| d.remove::<(f64, u64, u64)>(spot_key));
+            if !cancel && let Some(spot) = crate::spot::Spot::clips(session, vec![soundcraft_model::ClipId(id)], None, 0) {
+                app.dialogs.set(crate::dialogs::Dialog::Spot(spot));
+            }
+        } else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(40));
+        }
+    }
+    if ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)).is_none()
+        && let Some(n) = ctx.data_mut(|d| d.remove_temp::<usize>(ack_key))
+    {
+        crate::control::synthetic_delivered(app, n);
+        ctx.request_repaint();
+    }
 }

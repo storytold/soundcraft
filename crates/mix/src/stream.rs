@@ -112,6 +112,7 @@ pub struct StreamedAudio {
     gate: Mutex<()>,
     misses: AtomicU64,
     failed: AtomicU64,
+    whole_reads: AtomicU64,
     playback_error: AtomicBool,
     overview: Vec<Vec<(f32, f32)>>,
     power: Vec<Vec<f32>>,
@@ -198,6 +199,11 @@ impl StreamedAudio {
 
     pub fn read_failures(&self) -> u64 {
         self.failed.load(Ordering::Relaxed)
+    }
+
+    /// Times the whole file was decoded into memory ([`decode_whole`](Self::decode_whole)).
+    pub fn whole_reads(&self) -> u64 {
+        self.whole_reads.load(Ordering::Relaxed)
     }
 
     fn open_decoder(&self) -> Result<Decoder<'static>, String> {
@@ -409,8 +415,47 @@ impl StreamedAudio {
 
     /// The whole file decoded into memory.
     pub fn decode_whole(&self) -> Result<AudioBuffer, String> {
+        self.whole_reads.fetch_add(1, Ordering::Relaxed);
         let len = usize::try_from(self.frames).map_err(|e| e.to_string())?;
         Ok(AudioBuffer { sample_rate: self.rate, channels: self.decode_span(0, len)? })
+    }
+
+    /// The whole file from the start, a block at a time: `f` gets each block (every channel) in
+    /// turn, so no more than a block is held at once. Stops at the first error `f` gives.
+    pub fn for_each_block(&self, f: &mut dyn FnMut(&[Vec<f32>]) -> Result<(), String>) -> Result<(), String> {
+        if let Backing::Mono(read) = &self.backing {
+            let mut at = 0u64;
+            while at < self.frames {
+                let n = (self.frames - at).min(STREAM_BLOCK as u64) as usize;
+                let samples = read(at, n)?;
+                if samples.len() != n {
+                    return Err("incomplete mono recording".into());
+                }
+                f(&[samples])?;
+                at += n as u64;
+            }
+            return Ok(());
+        }
+        let mut dec = self.open_decoder()?;
+        let mut left = self.frames;
+        while left > 0 {
+            let Some(b) = dec.next_block().map_err(|e| e.to_string())? else { break };
+            if b.channels.len() != self.channels {
+                return Err(format!("{}: could not be read", self.path.display()));
+            }
+            let take = usize::try_from(left).unwrap_or(usize::MAX).min(b.frames());
+            if take == b.frames() {
+                f(&b.channels)?;
+            } else {
+                let part: Vec<Vec<f32>> = b.channels.iter().map(|c| c[..take.min(c.len())].to_vec()).collect();
+                f(&part)?;
+            }
+            left -= take as u64;
+        }
+        if left > 0 {
+            return Err(format!("{}: could not be read", self.path.display()));
+        }
+        Ok(())
     }
 
     /// `len` frames from `start`, read from the file.
@@ -738,13 +783,19 @@ fn worker() {
 /// it whole instead. The returned audio holds no samples; its waveform overview is built here,
 /// in one pass over the file.
 pub fn open_streamed(path: &Path, rate: u32, min_samples: u64) -> Result<Option<Arc<SourceAudio>>, String> {
+    open_streamed_until(path, rate, min_samples, &|| false)
+}
+
+/// [`open_streamed`], giving up (with an error) as soon as `stop` says to, between blocks of the
+/// pass that builds the overview: a long file takes a while to scan.
+pub fn open_streamed_until(path: &Path, rate: u32, min_samples: u64, stop: &dyn Fn() -> bool) -> Result<Option<Arc<SourceAudio>>, String> {
     let ext = path.extension().and_then(OsStr::to_str).map(str::to_ascii_lowercase);
     if !std::fs::metadata(path).map_err(|e| e.to_string())?.is_file() {
         return Ok(None);
     }
     let file = Arc::new(std::fs::File::open(path).map_err(|e| e.to_string())?);
     let dec = Decoder::open(Arc::clone(&file), ext.as_deref(), &DecodeOptions::default()).map_err(|e| e.to_string())?;
-    let audio = open_streamed_audio(path, rate, min_samples, file.clone(), ext, dec)?;
+    let audio = open_streamed_audio_until(path, rate, min_samples, file.clone(), ext, dec, stop)?;
     if let Some(st) = audio.as_deref().and_then(streamed) {
         st.bind_file(file);
     }
@@ -760,13 +811,26 @@ pub fn open_streamed_audio(
     ext: Option<String>,
     dec: Decoder<'static>,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
+    open_streamed_audio_until(path, rate, min_samples, file, ext, dec, &|| false)
+}
+
+/// [`open_streamed_audio`], giving up as [`open_streamed_until`] does.
+fn open_streamed_audio_until(
+    path: &Path,
+    rate: u32,
+    min_samples: u64,
+    file: Arc<dyn craft_audio::ByteSource + Send + Sync>,
+    ext: Option<String>,
+    dec: Decoder<'static>,
+    stop: &dyn Fn() -> bool,
+) -> Result<Option<Arc<SourceAudio>>, String> {
     let info = dec.info().clone();
     let pcm = matches!(info.container, Container::Wav | Container::Aiff) && info.codec == CodecId::Pcm;
     let big = info.frames.saturating_mul(u64::from(info.channels)) >= min_samples;
     if !pcm || !big || !dec.length_known() || info.sample_rate != rate || info.channels == 0 || info.channels > MAX_STREAM_CHANNELS {
         return Ok(None);
     }
-    register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames)
+    register(path, rate, usize::from(info.channels), Backing::Audio { file, ext }, Some(dec), info.frames, stop)
 }
 
 /// Play a mono PCM recording through the same waveform, cue and cache paths as WAV and AIFF.
@@ -776,7 +840,7 @@ pub fn open_streamed_mono(
     frames: u64,
     read: impl Fn(u64, usize) -> Result<Vec<f32>, String> + Send + Sync + 'static,
 ) -> Result<Arc<SourceAudio>, String> {
-    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames)?.ok_or_else(|| "could not start playback from disk".to_string())
+    register(path, rate, 1, Backing::Mono(Box::new(read)), None, frames, &|| false)?.ok_or_else(|| "could not start playback from disk".to_string())
 }
 
 fn register(
@@ -786,6 +850,7 @@ fn register(
     backing: Backing,
     mut decoder: Option<Decoder<'static>>,
     length: u64,
+    stop: &dyn Fn() -> bool,
 ) -> Result<Option<Arc<SourceAudio>>, String> {
     if length == 0 {
         return Ok(None);
@@ -796,6 +861,9 @@ fn register(
     let mut squares = vec![0f64; channels];
     let (mut frames, mut filled) = (0u64, 0usize);
     loop {
+        if stop() {
+            return Err("stopped".into());
+        }
         let b = match &backing {
             Backing::Mono(read) => {
                 if frames >= length {
@@ -866,6 +934,7 @@ fn register(
         gate: Mutex::new(()),
         misses: AtomicU64::new(0),
         failed: AtomicU64::new(0),
+        whole_reads: AtomicU64::new(0),
         playback_error: AtomicBool::new(false),
         overview,
         power,
@@ -1234,6 +1303,20 @@ mod tests {
         drop(stub);
         worker_step();
         assert!(!held(ptr), "released with no further open");
+    }
+
+    #[test]
+    fn a_stopped_open_gives_up_part_way_through_the_scan() {
+        let dir = Scratch::new("stopped-open");
+        let path = write_long(&dir.0, 4);
+        let blocks = std::cell::Cell::new(0);
+        let stop = || {
+            blocks.set(blocks.get() + 1);
+            blocks.get() > 1
+        };
+        assert!(open_streamed_until(&path, 48_000, 0, &stop).is_err());
+        assert_eq!(blocks.get(), 2, "stopped at the first block after it was asked to");
+        assert!(open_streamed_until(&path, 48_000, 0, &|| false).unwrap().is_some());
     }
 
     #[test]
