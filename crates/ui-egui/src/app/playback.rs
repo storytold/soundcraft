@@ -430,7 +430,7 @@ impl SoundApp {
         // pass start, which is stamped exactly.
         let looped = if plan.pass.is_none() { play_loop } else { None };
         plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
-        let ids = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
+        let soundcraft_engine::io::Finished { clips: ids, before_start } = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -452,6 +452,8 @@ impl SoundApp {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
         } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
+        } else if ids.is_empty() && midi_clips == 0 && before_start {
+            crate::localization::text("No clip was placed: after the offset, the take fell before the record start").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
         } else {
@@ -1195,5 +1197,41 @@ mod tests {
         assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
         assert!(!exists, "the unused take file is removed");
         assert!(app.ui.status.contains("punch-in"), "the status names the punch-in: {}", app.ui.status);
+    }
+
+    /// A take the record offset moves wholly before the record start places nothing, and the
+    /// status says why rather than blaming the input.
+    #[test]
+    fn a_take_the_offset_moves_before_the_record_start_is_reported() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = std::env::temp_dir().join(format!("soundcraft-before-start-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        std::fs::write(
+            &take,
+            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 48_000]] }, &opts).unwrap(),
+        )
+        .unwrap();
+        // One second of take, placed two seconds earlier.
+        app.ui.record_offset = -96_000;
+        app.record_start = 0;
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            placement_offset: 0,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 48_000;
+        app.stop_play();
+        let exists = take.exists();
+        let _ = std::fs::remove_file(&take);
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
+        assert!(!exists, "the take file goes, as the record-start crop leaves nothing of it");
+        assert!(app.ui.status.contains("before the record start"), "the status names the record start: {}", app.ui.status);
     }
 }
