@@ -19,12 +19,15 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     let offset = files::page_number(&params)? * files::PAGE + params["start"].as_u64().unwrap_or_default() as usize;
     let start = clip.start.checked_add(offset as i64).ok_or_else(|| bad(ID, "Invalid position"))?;
     let parts = match params.get("backend").map(Value::as_str) {
-        None | Some(Some("dsp")) => soundcraft_dsp::spectral_edit::stems::separate(&data.channels, data.sample_rate, cancel)
+        None | Some(Some("dsp")) => soundcraft_dsp::spectral_edit::stems::separate(&data.channels, data.sample_rate, &cancel)
             .ok_or_else(|| bad(ID, "Separation cancelled or invalid mono/stereo audio"))?,
         #[cfg(any(windows, unix))]
-        Some(Some("demucs")) => crate::io::neural::separate(&data, cancel)?,
+        Some(Some("demucs")) => crate::io::neural::separate(&data, &cancel)?,
         _ => return Err(bad(ID, "Unavailable separation backend")),
     };
+    if cancel() {
+        return Err(bad(ID, "Separation cancelled"));
+    }
     Ok(Prepared { source, params, start, parts })
 }
 impl Prepared {

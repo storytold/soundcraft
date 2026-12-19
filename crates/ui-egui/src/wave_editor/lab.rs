@@ -70,10 +70,10 @@ impl Editor {
                 original["channel"] = json!("both");
                 self.listen(app, &original, "before");
             }
-            if ui.button(text("Preview")).clicked() {
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Preview"))).clicked() {
                 self.launch(ui, app, tool, Action::Preview);
             }
-            if ui.button(text("Apply")).clicked() {
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Apply"))).clicked() {
                 self.launch(ui, app, tool, Action::Apply);
             }
         });

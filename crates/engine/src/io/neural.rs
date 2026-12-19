@@ -131,15 +131,21 @@ fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
 pub(crate) fn separate(data: &AudioBuffer, cancel: impl Fn() -> bool) -> Result<Parts> {
     use soundcraft_dsp::offline::resample;
     let frames = data.channels[0].len();
-    if data.sample_rate < 8000 || frames as u64 * RATE as u64 > (1u64 << 23) * data.sample_rate as u64 || frames < 2 {
+    if data.sample_rate < 8000
+        || (frames as u128 * RATE as u128 + data.sample_rate as u128 / 2) / data.sample_rate as u128 > (1u128 << 23)
+        || frames < 2
+    {
         return Err(fail("Select a shorter interval (at most 190 seconds) with at least two samples at 8 kHz or higher"));
     }
     let input = resample(&data.channels, data.sample_rate, RATE);
     if input[0].is_empty() || cancel() {
         return Err(fail("Empty or cancelled selection"));
     }
-    let mut parts = infer(&input, cancel)?;
+    let mut parts = infer(&input, &cancel)?;
     for part in &mut parts {
+        if cancel() {
+            return Err(fail("Separation cancelled"));
+        }
         *part = resample(part, RATE, data.sample_rate);
         for ch in part {
             ch.resize(frames, 0.);
@@ -149,12 +155,18 @@ pub(crate) fn separate(data: &AudioBuffer, cancel: impl Fn() -> bool) -> Result<
     // residual to accompaniment, keeping the three isolated estimates intact.
     for (c, ch) in data.channels.iter().enumerate() {
         for (i, &sample) in ch.iter().enumerate() {
+            if i % 16384 == 0 && cancel() {
+                return Err(fail("Separation cancelled"));
+            }
             let residual = sample - parts.iter().map(|p| p[c][i]).sum::<f32>();
             parts[3][c][i] += residual;
         }
     }
     if !parts.iter().flatten().flatten().all(|v| v.is_finite()) {
         return Err(fail("Invalid separated signal"));
+    }
+    if cancel() {
+        return Err(fail("Separation cancelled"));
     }
     Ok(parts)
 }
@@ -227,6 +239,11 @@ pub(crate) fn render(
                 }
                 let mut out = vec![vec![0f32; frames]; input.len()];
                 read_samples(&mut source, &mut out).map_err(|_| broken())?;
+                // The protocol is one response per child. Keep the EOF check inside
+                // the supervised task so cancellation and the deadline still apply.
+                if source.read(&mut [0u8; 1]).map_err(|_| broken())? != 0 {
+                    return Err(fail("Unexpected trailing processor data"));
+                }
                 Ok((report, out))
             })
             .map_err(|_| {
