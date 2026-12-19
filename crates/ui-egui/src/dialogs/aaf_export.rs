@@ -106,8 +106,9 @@ impl AafExport {
             let _ = resp.ctx.accesskit_node_builder(resp.id, |node| node.set_live(egui::accesskit::Live::Assertive));
         }
         let ready = !self.path.trim().is_empty() && !nothing_selected && !refused;
-        // Enter exports to a new file only; replacing takes a click on Replace.
-        super::buttons_enabled(ui, if exists { "Replace" } else { "Export" }, enter && !exists, ready)
+        // Enter exports to a new file only. Replacing takes a click, an assistive-technology click or a fresh Enter or
+        // Space on a focused Replace: a held Enter's repeats, such as one carried over from the field, do not press it.
+        super::dialog_buttons(ui, if exists { "Replace" } else { "Export" }, enter && !exists, ready, false, exists)
             .then(|| ("file.export_aaf".to_string(), self.params(&selected, exists)))
     }
 }

@@ -1,5 +1,6 @@
-//! File › Export › Selected Tracks as New AAF/OMF: Enter never replaces a file, Export waits for a
-//! track when only selected ones are wanted, and a failed export keeps the form open with why.
+//! File › Export › Selected Tracks as New AAF/OMF: Enter replaces a file only from a focused Replace,
+//! never on a held key; Export waits for a track when only selected ones are wanted; and a failed
+//! export keeps the form open with why.
 use egui::accesskit::Role;
 use egui::vec2;
 use egui_kittest::Harness;
@@ -72,6 +73,41 @@ fn enter_never_replaces_an_existing_file_and_replace_does() {
     h.get_by_role_and_label(Role::Button, "Replace").click();
     h.run_steps(3);
     assert_ne!(std::fs::read(&path).unwrap(), b"older file");
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExported(_))));
+}
+
+/// An Enter held down from the File field, still repeating once Replace has the focus, replaces nothing; a fresh
+/// Enter on the focused Replace does, so Replace stays reachable by keyboard.
+#[test]
+fn a_held_enter_carried_onto_a_focused_replace_keeps_the_file_and_a_fresh_one_replaces_it() {
+    if cfg!(windows) {
+        // Windows replaces no AAF yet, so Replace is off there (see the test above).
+        return;
+    }
+    let dir = scratch("held");
+    let path = dir.join("Song.aaf");
+    std::fs::write(&path, b"older file").unwrap();
+    let mut h = harness(&path, false);
+    let enter = |pressed, repeat| egui::Event::Key { key: egui::Key::Enter, physical_key: None, pressed, repeat, modifiers: egui::Modifiers::NONE };
+    // Enter goes down in the File field, which replaces nothing, and stays held while the focus moves to Replace.
+    h.get_by_role_and_label(Role::TextInput, "File").focus();
+    h.run_steps(2);
+    h.event(enter(true, false));
+    h.run_steps(1);
+    h.get_by_role_and_label(Role::Button, "Replace").focus();
+    h.run_steps(2);
+    for _ in 0..3 {
+        h.event(enter(true, true));
+        h.run_steps(1);
+    }
+    h.run_steps(2);
+    assert_eq!(std::fs::read(&path).unwrap(), b"older file", "the held Enter replaced the file");
+    assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExport(_))));
+    h.event(enter(false, false));
+    h.run_steps(1);
+    h.event(enter(true, false));
+    h.run_steps(3);
+    assert_ne!(std::fs::read(&path).unwrap(), b"older file", "a fresh Enter on the focused Replace replaces the file");
     assert!(matches!(h.state().dialogs.open, Some(Dialog::AafExported(_))));
 }
 
