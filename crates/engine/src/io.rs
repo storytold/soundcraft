@@ -13,6 +13,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 mod bundle;
 mod import;
+pub(crate) fn adopt_wave_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>) -> SourceId {
+    import::add_source_audio(s, name, audio, None, FileFormat::Wav)
+}
 #[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;
@@ -3535,5 +3538,34 @@ mod clip_tests {
         }
         assert_eq!(looked.get() - before, 1_000);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+#[cfg(any(unix, windows))]
+pub(crate) fn checked_stream_path(path: &Path) -> Result<PathBuf> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let resolved = std::fs::canonicalize(path).map_err(|err| EngineError::Io(err.to_string()))?;
+    crate::file_access::check_read(&resolved).map_err(EngineError::Io)?;
+    Ok(resolved)
+}
+pub(crate) fn verify_export(file: &std::fs::File, candidate: &Path) -> Result<bool> {
+    let err = |e: std::io::Error| EngineError::Io(e.to_string());
+    let entry = std::fs::symlink_metadata(candidate).map_err(err)?;
+    if !entry.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let open = file.metadata().map_err(err)?;
+        Ok(entry.dev() == open.dev() && entry.ino() == open.ino())
+    }
+    #[cfg(windows)]
+    {
+        Ok(same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)? == same_file::Handle::from_path(candidate).map_err(err)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(true)
     }
 }
