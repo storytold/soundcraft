@@ -985,10 +985,10 @@ fn insert_params(e: &mut Engine, p: &Value) -> Result<Value> {
     Ok(json!({"set": set.len(), "linked": linked, "skipped": skipped}))
 }
 
-/// The used insert slots `mix.insert_transfer` or `mix.insert_move` would take plugins from or
-/// replace (both slots of either; see [`Engine::plugin_slots_moved`]). A replaced plugin's live
-/// state is what Undo brings back, so it must be stored first too. A move the command would refuse
-/// for its destination (a bad slot, the slot it is already in) names none.
+/// The used plugin slots `mix.insert_transfer` or `mix.insert_move` (both insert slots of either)
+/// or `mix.instrument_transfer` (both tracks' instrument slots) would take plugins from or replace
+/// (see [`Engine::plugin_slots_moved`]). A replaced plugin's live state is what Undo brings back,
+/// so it must be stored first too. A move the command would refuse names none.
 pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackId, usize)> {
     let slots = match id {
         "mix.insert_transfer" => insert_transfer_checked(e, p).map(|(src, dst, _)| vec![src, dst]).unwrap_or_default(),
@@ -999,9 +999,33 @@ pub(super) fn plugin_slots_moved(e: &Engine, id: &str, p: &Value) -> Vec<(TrackI
                 _ => Vec::new(),
             }
         }
+        "mix.instrument_transfer" => {
+            let from = tracks_required(e, id, p).ok().and_then(|t| t.first().copied());
+            let to = track_param(e, id, p, "to_track").ok().flatten();
+            let instrument_track = |t| e.session().track(t).is_some_and(|tr| tr.kind == TrackKind::Instrument);
+            let has_instrument = |t| e.session().track(t).is_some_and(|tr| tr.instrument.is_some());
+            match (from, to) {
+                // The instrument it replaces is named too: Undo brings that one back with the state
+                // it last stored, so a host must store its live state first or refuse.
+                (Some(from), Some(to))
+                    if from != to
+                        && instrument_track(from)
+                        && instrument_track(to)
+                        && has_instrument(from)
+                        && super::flag_param(p, id, "copy").is_ok() =>
+                {
+                    vec![(from, soundcraft_mix::INSTRUMENT_SLOT), (to, soundcraft_mix::INSTRUMENT_SLOT)]
+                }
+                _ => Vec::new(),
+            }
+        }
         _ => Vec::new(),
     };
-    let used = |&(t, k): &(TrackId, usize)| e.session().track(t).is_some_and(|tr| tr.mixer.inserts.get(k).is_some_and(Option::is_some));
+    let used = |&(t, k): &(TrackId, usize)| {
+        e.session().track(t).is_some_and(|tr| {
+            if k == soundcraft_mix::INSTRUMENT_SLOT { tr.instrument.is_some() } else { tr.mixer.inserts.get(k).is_some_and(Option::is_some) }
+        })
+    };
     slots.into_iter().filter(used).collect()
 }
 
