@@ -968,12 +968,57 @@ fn nudge(e: &mut Engine, p: &Value) -> Result<Value> {
     let s = e.session();
     let value = if bool_or(p, "next", false) { s.edit.nudge.stepped(true) } else { s.edit.nudge };
     let step = value.step_samples(s.edit.selection.start, s.sample_rate, &s.tempo, s.frame_rate) * count * if dir == 0 { 1 } else { dir };
+    let range = e.session().edit.selection;
+    if p.get("clips").is_none() && p.get("clip").is_none() && e.session().edit.selected_clips.is_empty() && !range.is_empty() {
+        return nudge_range(e, range, step);
+    }
     let ids = clip_ids_param(e, p);
     let s = e.session_mut();
     let n = if ids.is_empty() { 0 } else { ops::move_clips(s, &ids, step, &[]) };
     s.edit.selection = s.edit.selection.shifted(step);
     if s.edit.selection.start < 0 {
         s.edit.selection = s.edit.selection.shifted(-s.edit.selection.start);
+    }
+    Ok(json!({"moved": n, "by": step}))
+}
+
+/// Nudge the material in `range` on the selected tracks by `step`: clips wholly inside it move,
+/// and the part of a clip it only partly covers becomes a new clip that moves, over whatever it
+/// lands on; the clip it came from stays. Locked clips stay put. The material stops at 0.
+fn nudge_range(e: &mut Engine, range: soundcraft_time::Range, step: Samples) -> Result<Value> {
+    let s = e.session();
+    let tracks: Vec<TrackId> = s.edit.selected_tracks.clone();
+    let mut whole = Vec::new();
+    let mut parts = Vec::new();
+    for &t in &tracks {
+        let Some(tr) = s.track(t) else { continue };
+        let inside = |c: &soundcraft_model::Clip| c.start >= range.start && c.end() <= range.end;
+        whole.extend(tr.clips().iter().filter(|c| inside(c) && !ops::locked(c)).map(|c| (c.id, c.start)));
+        let partial: Vec<ClipId> = tr.clips().iter().filter(|c| !inside(c) && !ops::locked(c)).map(|c| c.id).collect();
+        for mut part in ops::copy_range(s, t, range).into_iter().filter(|c| partial.contains(&c.id)) {
+            part.start = part.start.saturating_add(range.start);
+            parts.push((t, part));
+        }
+    }
+    let first = whole.iter().map(|(_, at)| *at).chain(parts.iter().map(|(_, c)| c.start)).min();
+    let step = first.map_or(step, |at| step.max(at.saturating_neg()));
+    let s = e.session_mut();
+    let ids: Vec<ClipId> = whole.iter().map(|(id, _)| *id).collect();
+    let n = if step == 0 {
+        0
+    } else {
+        // The clips and pieces land in one pass, so overlapping ones (a crossfade) keep each other.
+        for (_, part) in &mut parts {
+            part.id = s.new_clip_id();
+        }
+        ops::move_clips_with_pieces(s, &ids, step, &[], parts)
+    };
+    s.edit.selection = range.shifted(step);
+    if s.edit.selection.start < 0 {
+        s.edit.selection = s.edit.selection.shifted(-s.edit.selection.start);
+    }
+    if s.edit.link_timeline_edit {
+        s.edit.timeline_selection = s.edit.selection;
     }
     Ok(json!({"moved": n, "by": step}))
 }
@@ -1301,6 +1346,58 @@ mod tests {
 
     fn bounds(e: &Engine, t: TrackId) -> Vec<(Samples, Samples, Samples)> {
         e.session().track(t).unwrap().clips().iter().map(|c| (c.start, c.end(), c.source_offset())).collect()
+    }
+
+    /// Nudging a range with no clip selected moves the material in the range: clips wholly inside
+    /// it move, and the selected part of a clip it only partly covers becomes a new clip that moves,
+    /// over whatever it lands on, while the clip it came from stays where it was.
+    #[test]
+    fn nudging_a_range_moves_the_selected_material_not_whole_touched_clips() {
+        let (mut e, t, _) = trim_session(&[(0, 60_000, 0)]);
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 20_000, "end": 30_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 25_000, 0), (25_000, 35_000, 20_000), (35_000, 60_000, 35_000)]);
+        assert_eq!(e.session().edit.selection, soundcraft_time::Range::new(25_000, 35_000));
+        assert!(e.undo());
+        assert_eq!(bounds(&e, t), [(0, 60_000, 0)]);
+
+        // Three clips; the range covers the middle one and parts of the others.
+        let (mut e, t, _) = trim_session(&[(0, 20_000, 0), (20_000, 20_000, 20_000), (40_000, 20_000, 40_000)]);
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 15_000, "end": 45_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(
+            bounds(&e, t),
+            [(0, 20_000, 0), (20_000, 25_000, 15_000), (25_000, 45_000, 20_000), (45_000, 50_000, 40_000), (50_000, 60_000, 50_000)]
+        );
+        // Backwards past the start: the material stops at 0.
+        let (mut e, t, _) = trim_session(&[(0, 60_000, 0)]);
+        e.execute("view.nudge", &json!({"value": {"samples": 30_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 20_000, "end": 30_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": -1})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 10_000, 20_000), (10_000, 60_000, 10_000)]);
+        // A selected clip still moves whole, as before.
+        let (mut e, t, ids) = trim_session(&[(10_000, 20_000, 0)]);
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"clips": [ids[0].0]})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(bounds(&e, t), [(15_000, 35_000, 0)]);
+    }
+
+    /// The pieces and clips a range nudge moves land together, so a crossfade between two clips the
+    /// range covers part of moves with them instead of the second piece cutting off the first.
+    #[test]
+    fn nudging_a_range_keeps_a_crossfade_in_it() {
+        let (mut e, t, ids) = trim_session(&[(0, 20_500, 0), (19_500, 20_500, 19_500)]);
+        // Placing the second clip cut the first at 19,500; give it back its crossfade tail.
+        let pl = e.session_mut().track_mut(t).unwrap().playlist_mut().unwrap();
+        pl.clips.iter_mut().find(|c| c.id == ids[0]).unwrap().trim_end_to(20_500);
+        assert_eq!(bounds(&e, t), [(0, 20_500, 0), (19_500, 40_000, 19_500)]);
+        e.execute("view.nudge", &json!({"value": {"samples": 5_000}})).unwrap();
+        e.execute("edit.select", &json!({"tracks": [t.0], "start": 10_000, "end": 30_000})).unwrap();
+        e.execute("edit.nudge", &json!({"direction": 1})).unwrap();
+        assert_eq!(bounds(&e, t), [(0, 15_000, 0), (15_000, 25_500, 10_000), (24_500, 35_000, 19_500), (35_000, 40_000, 35_000)]);
     }
 
     #[test]
