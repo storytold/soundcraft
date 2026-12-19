@@ -158,9 +158,12 @@ fn params(d: &Dialog, can_pick: bool, templates: &Templates) -> Vec<Param> {
             let mut rows = vec![Param::new("name", text("Name"), ParamKind::text(name.clone()))];
             // The user's templates folder: its templates as starting points beside Blank and Demo, and what the chosen one
             // starts. The Template row below stays for any other file.
-            if let Some(listed) = templates {
+            if let Some((listed, failed)) = templates {
                 rows.push(start_row(listed, &start_of(template, *demo)));
-                if listed.is_empty() {
+                // A folder that could not be read says why, not that it is empty.
+                if let Some(why) = failed {
+                    rows.push(Param::read_only_text("templates_hint", "", crate::localization::error_text(why)).full_width());
+                } else if listed.is_empty() {
                     rows.push(
                         Param::read_only_text("templates_hint", "", text("Templates you save with File › Save As Template are listed here."))
                             .full_width(),
@@ -360,14 +363,16 @@ fn new_session_status(error: Option<&str>, from_template: bool, demo: bool) -> S
 }
 
 /// New Session's templates, as `session.templates` lists the user's templates folder, read once as the form opens;
-/// `None` without a folder (the web build).
-type Templates = Option<std::sync::Arc<Vec<Value>>>;
+/// `None` without a folder (the web build); else the templates and, when the folder could not be read, why.
+type Templates = Option<(std::sync::Arc<Vec<Value>>, Option<String>)>;
 
 /// The templates in [`Dialogs::template_dir`](super::Dialogs::template_dir), for New Session's list.
 fn template_list(app: &mut SoundApp) -> Templates {
     let folder = app.dialogs.template_dir.as_deref()?.to_str()?.to_owned();
-    let listed = app.engine.execute("session.templates", &json!({"folder": folder})).ok();
-    Some(std::sync::Arc::new(listed.and_then(|r| r["templates"].as_array().cloned()).unwrap_or_default()))
+    Some(match app.engine.execute("session.templates", &json!({"folder": folder})) {
+        Ok(r) => (std::sync::Arc::new(r["templates"].as_array().cloned().unwrap_or_default()), None),
+        Err(err) => (std::sync::Arc::default(), Some(err.to_string())),
+    })
 }
 
 /// What the template New Session has chosen starts: its tempo and rate, tracks and busses. Nothing for Blank, Demo or a

@@ -415,6 +415,27 @@ fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_a
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(unix)]
+#[test]
+fn file_new_says_why_the_templates_folder_cannot_be_read_instead_of_calling_it_empty() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("sc-ui-template-denied-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+    // The owner of a folder, root above all, may still read it: nothing to show then.
+    if std::fs::read_dir(&dir).is_err() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+        app.dialogs.template_dir = Some(dir.clone());
+        menus::invoke_menu(&mut app, "session.new", "File > New...");
+        let h = harness(app);
+        assert!(h.query_by_label_contains("are listed here").is_none(), "not the empty-library hint");
+        assert!(h.query_by_label_contains(&dir.to_string_lossy()).is_some(), "the failure is shown");
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn a_template_that_cannot_be_used_keeps_the_new_session_form_open() {
     let missing = std::env::temp_dir().join(format!("sc-ui-template-missing-{}", std::process::id())).join("Gone.scraft");

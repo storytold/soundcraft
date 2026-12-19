@@ -256,13 +256,26 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_dir()
 }
 
-/// The regular files directly in `folder`, unsorted; none when [`folder_found`] doesn't see the folder.
-pub(crate) fn folder_files(folder: &Path) -> Vec<PathBuf> {
+/// The regular files directly in `folder`, unsorted; none when [`folder_found`] doesn't see the folder or it is gone.
+/// Any other failure to list it, or to read one of its entries, is an error rather than a shorter list.
+pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
     if !folder_found(folder) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
-    let Ok(entries) = std::fs::read_dir(folder) else { return Vec::new() };
-    entries.flatten().filter(|f| f.file_type().is_ok_and(|t| t.is_file())).map(|f| f.path()).collect()
+    let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
+    let entries = match std::fs::read_dir(folder) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(err(e)),
+    };
+    let mut files = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(err)?;
+        if entry.file_type().map_err(err)?.is_file() {
+            files.push(entry.path());
+        }
+    }
+    Ok(files)
 }
 
 /// A Media Folder may be on a disconnected drive. Reject a known non-directory,

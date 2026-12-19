@@ -38,24 +38,24 @@ pub fn specs() -> Vec<CommandSpec> {
         }),
         cmd!(query "session.templates", "List Session Templates", [], None, "{folder} → {templates: [{path, name, bpm, meter, sample_rate, tracks: [{name, kind, instrument?}], busses} | {path, name, error}]}", always, |_, p| {
             let folder = str_param(p, "folder").filter(|f| !f.trim().is_empty()).ok_or_else(|| bad("session.templates", "`folder` required"))?;
-            Ok(json!({"templates": templates(std::path::Path::new(folder))}))
+            Ok(json!({"templates": templates(std::path::Path::new(folder))?}))
         }),
     ]
 }
 
 /// The session templates in `folder` for File › New: its regular `.scraft` files with a Unicode name (`session.new`
 /// takes the path as text), by name, each with what it starts (tempo, meter, tracks, busses), or why it can't be read.
-/// None when the folder isn't there or the read root leaves it out.
+/// None when the folder isn't there or the read root leaves it out; an error when it is there but can't be listed.
 // shortcut: reads every template whole, fine for a folder of stripped templates; page it if folders grow large.
-fn templates(folder: &std::path::Path) -> Vec<Value> {
-    let mut files: Vec<(String, String)> = crate::io::folder_files(folder)
+fn templates(folder: &std::path::Path) -> crate::Result<Vec<Value>> {
+    let mut files: Vec<(String, String)> = crate::io::folder_files(folder)?
         .into_iter()
         .filter(|p| p.extension().is_some_and(|x| x == soundcraft_model::SESSION_EXTENSION))
         .filter_map(|p| Some((p.file_stem()?.to_str()?.to_owned(), p.to_str()?.to_owned())))
         .filter(|(name, _)| !name.starts_with('.'))
         .collect();
     files.sort_by_cached_key(|(name, _)| name.to_lowercase());
-    files.into_iter().map(|(name, path)| template_summary(name, path)).collect()
+    Ok(files.into_iter().map(|(name, path)| template_summary(name, path)).collect())
 }
 
 /// What the template at `path` starts, as [`templates`] lists it.
@@ -113,6 +113,24 @@ mod tests {
 
         let gone = e.execute("session.templates", &json!({"folder": dir.join("missing").to_string_lossy()})).unwrap();
         assert!(gone["templates"].as_array().unwrap().is_empty(), "no folder, no templates");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn templates_say_why_a_folder_that_cannot_be_listed_is_not_listed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("soundcraft-templates-denied-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // The owner of a folder, root above all, may still read it: nothing to show then.
+        if std::fs::read_dir(&dir).is_err() {
+            let mut e = Engine::default();
+            let r = e.execute("session.templates", &json!({"folder": dir.to_string_lossy()}));
+            assert!(r.is_err(), "an unreadable folder is an error, not an empty list: {r:?}");
+        }
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
