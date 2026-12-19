@@ -4,12 +4,12 @@
 use super::{Analysis, Complex32, FftPlanner, HOP, SIZE};
 
 fn normalize(v: &mut [f32]) -> bool {
-    let norm = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+    let norm = v.iter().map(|x| f64::from(*x).powi(2)).sum::<f64>().sqrt();
     if !norm.is_finite() || norm < 1e-6 {
         return false;
     }
     for x in v {
-        *x /= norm;
+        *x = (f64::from(*x) / norm) as f32;
     }
     true
 }
@@ -46,6 +46,7 @@ impl Profile {
         if active.is_empty() {
             return Err("The reference is silent");
         }
+        let representative: Vec<_> = active.chunks(active.len().div_ceil(128).max(1)).map(|bucket| bucket[bucket.len() / 2]).collect();
         if active.len() > 128 {
             // Keep the most energetic hop in each bucket, including short foreground events.
             let energy = |at: usize| {
@@ -60,6 +61,9 @@ impl Profile {
                 })
                 .collect();
         }
+        active.extend(representative);
+        active.sort_unstable();
+        active.dedup();
         for at in active.into_iter().chain([0, n - HOP, n]) {
             let mut v = a.magnitudes(audio, at).to_vec();
             if normalize(&mut v) {

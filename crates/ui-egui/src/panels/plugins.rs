@@ -496,7 +496,20 @@ fn refused(ui: &Ui, name: &str) -> Entry {
 }
 
 /// Folder for a plugin's user presets.
-fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
+/// The settings of a built-in plugin's preset that recall applies: the ones the plugin still has, with a number for a
+/// value. Old presets can carry others; the rest still apply without them.
+pub(crate) fn recallable(
+    info: &soundcraft_dsp::PluginInfo,
+    params: &serde_json::Map<String, serde_json::Value>,
+) -> serde_json::Map<String, serde_json::Value> {
+    params
+        .iter()
+        .filter(|(k, val)| info.params.iter().any(|pi| pi.id == k.as_str()) && val.as_f64().is_some_and(f64::is_finite))
+        .map(|(k, val)| (k.clone(), val.clone()))
+        .collect()
+}
+
+pub(crate) fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
     app.preset_dir.as_ref().map(|d| d.join(crate::preset_folder_name(plugin)))
 }
 
@@ -504,13 +517,53 @@ fn preset_dir(app: &SoundApp, plugin: &str) -> Option<std::path::PathBuf> {
 /// plugin's folder must be a real directory and the preset file a real file (or absent). The body is
 /// staged in the same folder and renamed over the name, which replaces a link there instead of
 /// writing through it.
-fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> std::io::Result<()> {
+/// Checks a preset folder before presets in it are listed, read, written, renamed or deleted: a real folder (not a
+/// link to somewhere else) that the automation roots in force let this caller read, or with `write` change.
+pub(crate) fn preset_folder_ok(dir: &std::path::Path, write: bool) -> std::io::Result<()> {
+    let meta = std::fs::symlink_metadata(dir)?;
+    if !meta.file_type().is_dir() {
+        return Err(std::io::Error::other("the preset folder is not a directory"));
+    }
+    let allowed = if write { soundcraft_engine::file_access::check_write(dir) } else { soundcraft_engine::file_access::check_read(dir) };
+    allowed.map_err(std::io::Error::other)
+}
+
+/// An existing preset's file, checked as [`preset_folder_ok`] does and to be a regular file, not a link.
+/// The presets in a plugin's folder: its regular `.json` files (not a folder or link of that name, which no pick
+/// could load), by name, unsorted. None from a folder [`preset_folder_ok`] refuses.
+pub(crate) fn preset_names(dir: &std::path::Path) -> Vec<String> {
+    if preset_folder_ok(dir, false).is_err() {
+        return Vec::new();
+    }
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    rd.flatten()
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .map(|e| e.path())
+        .filter(|p| p.extension().is_some_and(|x| x == "json"))
+        .filter_map(|p| p.file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string))
+        .filter(|n| !n.starts_with('.'))
+        .collect()
+}
+
+pub(crate) fn preset_file(dir: &std::path::Path, name: &str, write: bool) -> std::io::Result<std::path::PathBuf> {
+    preset_folder_ok(dir, write)?;
+    let file = dir.join(format!("{name}.json"));
+    if !std::fs::symlink_metadata(&file)?.file_type().is_file() {
+        return Err(std::io::Error::other("the preset is not a regular file"));
+    }
+    Ok(file)
+}
+
+pub(crate) fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> std::io::Result<()> {
     match std::fs::symlink_metadata(dir) {
-        Ok(meta) if meta.file_type().is_dir() => {}
-        Ok(_) => return Err(std::io::Error::other("the preset folder is not a directory")),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => std::fs::create_dir_all(dir)?,
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            soundcraft_engine::file_access::check_write(dir).map_err(std::io::Error::other)?;
+            std::fs::create_dir_all(dir)?;
+        }
         Err(error) => return Err(error),
     }
+    preset_folder_ok(dir, true)?;
     let target = dir.join(format!("{name}.json"));
     if std::fs::symlink_metadata(&target).is_ok_and(|meta| !meta.file_type().is_file()) {
         return Err(std::io::Error::other("the preset is not a regular file"));
@@ -523,7 +576,46 @@ fn save_preset(dir: &std::path::Path, name: &str, body: &serde_json::Value) -> s
         return Err(error);
     }
     drop(file);
-    std::fs::rename(&staged, &target)
+    // A failed move leaves no staged copy behind, so the next save can stage again.
+    std::fs::rename(&staged, &target).inspect_err(|_| {
+        let _ = std::fs::remove_file(&staged);
+    })
+}
+
+/// Renames a preset file without ever replacing one at `to`, even one that appears meanwhile: linked under the new
+/// name (which fails when it exists), then unlinked from the old. Where the file system has no links, it is copied
+/// to a file made new under that name (which fails the same way), then the old one is removed.
+pub(crate) fn rename_preset(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+    match std::fs::hard_link(from, to) {
+        Ok(()) => std::fs::remove_file(from).inspect_err(|_| {
+            let _ = std::fs::remove_file(to);
+        }),
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(error),
+        Err(_) => copy_to_new(from, to, || {}),
+    }
+}
+
+/// Moves a file's bytes to `to`, which is made new (refused if anything is there, however it got there), then
+/// removes `from`. A failure on the way leaves `from` as it was and no half-written `to`. When `from` changed after
+/// the copy (another window saved it), it isn't removed: both files are kept and the error says so.
+/// `before_remove` runs between the copy and the check (a test changes `from` there).
+fn copy_to_new(from: &std::path::Path, to: &std::path::Path, before_remove: impl FnOnce()) -> std::io::Result<()> {
+    use std::io::Write;
+    let bytes = std::fs::read(from)?;
+    let mut out = std::fs::File::create_new(to)?;
+    if let Err(error) = out.write_all(&bytes).and_then(|()| out.sync_all()) {
+        drop(out);
+        let _ = std::fs::remove_file(to);
+        return Err(error);
+    }
+    drop(out);
+    before_remove();
+    if std::fs::read(from)? != bytes {
+        return Err(std::io::Error::other("the preset was saved again while it was being renamed; both copies are kept"));
+    }
+    std::fs::remove_file(from).inspect_err(|_| {
+        let _ = std::fs::remove_file(to);
+    })
 }
 
 /// Factory default plus user presets for a plugin insert; user presets need a desktop preset directory.
@@ -544,24 +636,17 @@ fn preset_menu(
         ui.label(crate::localization::text("User presets need the desktop app."));
         return;
     };
-    let mut names: Vec<String> = std::fs::read_dir(&dir)
-        .map(|rd| rd.flatten().filter_map(|e| e.path().file_stem().and_then(std::ffi::OsStr::to_str).map(str::to_string)).collect())
-        .unwrap_or_default();
+    // Listed only from a real folder the automation roots in force allow.
+    let mut names = preset_names(&dir);
     names.sort();
     for n in &names {
         if ui.button(n).clicked() {
-            if let Ok(text) = std::fs::read_to_string(dir.join(format!("{n}.json")))
+            if let Ok(file) = preset_file(&dir, n, false)
+                && let Ok(text) = std::fs::read_to_string(file)
                 && let Ok(v) = serde_json::from_str::<serde_json::Value>(&text)
             {
                 // Old presets may carry parameters the plugin no longer exposes; drop them so recall succeeds.
-                let params: serde_json::Map<String, serde_json::Value> = v
-                    .get("params")
-                    .and_then(serde_json::Value::as_object)
-                    .into_iter()
-                    .flatten()
-                    .filter(|(k, val)| info.params.iter().any(|pi| pi.id == k.as_str()) && val.as_f64().is_some_and(f64::is_finite))
-                    .map(|(k, val)| (k.clone(), val.clone()))
-                    .collect();
+                let params = v.get("params").and_then(serde_json::Value::as_object).map(|p| recallable(info, p)).unwrap_or_default();
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": params, "preset": n}));
             }
             ui.close();
@@ -586,8 +671,45 @@ fn preset_menu(
             };
             if ok {
                 let _ = app.run("mix.insert_params", json!({"track": tid.0, "slot": slot, "params": {}, "preset": clean}));
+                // The open pickers (Browser, Slot panel) list the new preset too.
+                app.plugin_browser.stale = true;
             }
         }
     });
     ui.ctx().memory_mut(|m| m.data.insert_temp(key, name));
+}
+
+#[cfg(test)]
+mod tests {
+    /// The no-links way of renaming a preset moves it, and never writes over a file already at the new name.
+    #[test]
+    fn a_preset_copied_to_its_new_name_never_replaces_one_there() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-copy-new-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b, c) = (dir.join("A.json"), dir.join("B.json"), dir.join("C.json"));
+        std::fs::write(&a, b"a").unwrap();
+        std::fs::write(&b, b"b").unwrap();
+        assert!(super::copy_to_new(&a, &b, || {}).is_err(), "B is there");
+        assert_eq!((std::fs::read(&a).unwrap(), std::fs::read(&b).unwrap()), (b"a".to_vec(), b"b".to_vec()), "both as they were");
+        super::copy_to_new(&a, &c, || {}).unwrap();
+        assert!(!a.exists(), "moved away");
+        assert_eq!(std::fs::read(&c).unwrap(), b"a".to_vec(), "with its bytes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A preset saved again between the copy and the removal isn't removed: the newer save and the copy both stay.
+    #[test]
+    fn a_preset_saved_during_the_copy_is_kept() {
+        let dir = std::env::temp_dir().join(format!("sc-preset-copy-saved-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("A.json"), dir.join("B.json"));
+        std::fs::write(&a, b"old").unwrap();
+        let err = super::copy_to_new(&a, &b, || std::fs::write(&a, b"newer save").unwrap()).unwrap_err();
+        assert!(err.to_string().contains("both copies are kept"), "{err}");
+        assert_eq!(std::fs::read(&a).unwrap(), b"newer save".to_vec(), "the newer save stays");
+        assert_eq!(std::fs::read(&b).unwrap(), b"old".to_vec(), "beside the copy");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

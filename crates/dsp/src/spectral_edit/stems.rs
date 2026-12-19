@@ -46,7 +46,10 @@ pub fn separate(input: &[Vec<f32>], rate: u32, cancel: impl Fn() -> bool) -> Opt
         let row = &mut history[t % 9];
         row.fill(0.);
         for ch in input {
-            fft.frame(ch, t.min(frames - 1) * HOP);
+            if t >= frames {
+                break;
+            }
+            fft.frame(ch, t * HOP);
             for (v, b) in row.iter_mut().zip(&fft.bins) {
                 *v += b.norm();
             }
@@ -80,7 +83,12 @@ pub fn separate(input: &[Vec<f32>], rate: u32, cancel: impl Fn() -> bool) -> Opt
             output[3][c][i] = x - output[0][c][i] - output[1][c][i] - output[2][c][i];
         }
     }
-    output.iter().flatten().flatten().all(|v| v.is_finite()).then_some(output)
+    for chunk in output.iter().flatten().flat_map(|ch| ch.chunks(4096)) {
+        if cancel() || !chunk.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+    }
+    (!cancel()).then_some(output)
 }
 
 #[cfg(test)]

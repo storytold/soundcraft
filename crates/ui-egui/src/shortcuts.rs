@@ -237,7 +237,7 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
         // button doesn't also take it as a press. Any other Space chord, such as Alt+Space, stays the control's.
         ctx.input_mut(|i| {
             i.events
-                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if space_runs_a_command(*modifiers, mac)))
+                .retain(|e| !matches!(e, egui::Event::Key { key: Key::Space, pressed: true, modifiers, .. } if (!canvas || !(modifiers.alt || (modifiers.command && modifiers.shift))) && space_runs_a_command(*modifiers, mac)))
         });
     }
     let focused = floating && crate::framework::widget_has_keyboard(ctx);
@@ -250,7 +250,16 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             break;
         }
         let close_canvas = canvas && key == Key::W && !mods.shift && !mods.alt && if mac { mods.mac_cmd && !mods.ctrl } else { mods.ctrl };
-        if transport_only && key != Key::Space && !close_canvas {
+        if close_canvas {
+            if !repeat && let Err(msg) = crate::wave_editor::open(app, &serde_json::json!({"value":false})) {
+                app.ui.status = msg;
+            }
+            break;
+        }
+        if canvas && key == Key::Space && (mods.alt || (mods.command && mods.shift) || !space_runs_a_command(mods, mac)) {
+            continue;
+        }
+        if transport_only && key != Key::Space {
             continue;
         }
         // Enter, Escape, Tab and Shift+Tab belong to a floating window's own controls, and so do
