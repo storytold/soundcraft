@@ -66,6 +66,9 @@ impl Shape {
             }
             Self::Band(..) => out.push((self, 0, usize::MAX)),
             Self::Lasso(points) => {
+                if points.first().is_none_or(|first| points.iter().all(|pt| pt.1 == first.1)) {
+                    return;
+                }
                 // Split the write envelope at empty lobes once per selection.
                 let mut cuts: Vec<_> = points.iter().map(|p| p.0).collect();
                 cuts.sort_unstable();
@@ -138,29 +141,22 @@ impl Shape {
             center_sample.clamp(first, stop)
         };
         let mut bands = if matches!(self, Shape::Lasso(_)) { self.spans(at) } else { self.window_spans(at) };
-        // A pointed tip can have zero width at the clamped endpoint.
-        if bands.is_empty() && matches!(self, Shape::Lasso(_)) {
-            let mid = first + (stop - first) / 2;
-            bands = self.spans(mid);
-            if bands.is_empty()
-                && let Shape::Lasso(points) = self
-            {
-                // Between vertex events a simple polygon has linear boundaries.
-                // Probe interiors rather than stepping through audio samples.
-                let mut cuts: Vec<_> = points.iter().map(|p| p.0).filter(|x| *x > first && *x <= stop).collect();
-                cuts.extend([first, stop.saturating_add(1)]);
-                cuts.sort_unstable();
-                cuts.dedup();
-                for pair in cuts.windows(2) {
-                    let x = pair[0] + (pair[1] - pair[0]) / 2;
-                    bands = self.spans(x);
-                    for probe in [pair[0], pair[1] - 1, x.saturating_sub(1), pair[0] + (x - pair[0]) / 2] {
-                        if bands.is_empty() && probe >= pair[0] {
-                            bands = self.spans(probe);
+        if let Shape::Lasso(points) = self {
+            // A second lobe can begin and end between adjacent FFT centers.
+            let mut cuts: Vec<_> = points.iter().map(|p| p.0).filter(|x| *x > first && *x <= stop).collect();
+            cuts.extend([first, stop.saturating_add(1)]);
+            cuts.sort_unstable();
+            cuts.dedup();
+            for pair in cuts.windows(2) {
+                let x = pair[0] + (pair[1] - pair[0]) / 2;
+                if x != at {
+                    bands.extend(self.spans(x));
+                }
+                if bands.is_empty() || pair[1] - pair[0] <= 2 {
+                    for p in [pair[0], pair[1] - 1] {
+                        if p != at && p != x {
+                            bands.extend(self.spans(p));
                         }
-                    }
-                    if !bands.is_empty() {
-                        break;
                     }
                 }
             }
@@ -390,7 +386,7 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
                     let f = k as f32 * bin;
                     let weight = 1.0 - (lo - f).max(f - hi).max(0.0) / bin;
                     if weight > 0. {
-                        if let Some((_, bits)) = owners_at_bin.iter_mut().find(|(owner, _)| *owner == index) {
+                        if let Some((_, bits)) = owners_at_bin.last_mut().filter(|(owner, _)| *owner == index) {
                             *bits = f32::from_bits(*bits).max(weight).to_bits();
                         } else {
                             owners_at_bin.push((index, weight.to_bits()));
@@ -403,6 +399,15 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
         // bins contribute to their common envelope, including in overlaps.
         let mut groups = std::collections::BTreeMap::<Vec<(usize, u32)>, Vec<(usize, f32)>>::new();
         for (k, mut ids) in owners.into_iter().enumerate() {
+            ids.sort_unstable();
+            ids.dedup_by(|a, b| {
+                if a.0 == b.0 {
+                    b.1 = b.1.max(a.1);
+                    true
+                } else {
+                    false
+                }
+            });
             if !ids.is_empty() {
                 // Factor scalar weights into the spectrum. A comb-shaped lasso
                 // has one envelope even if every edge has a different weight.
@@ -441,9 +446,9 @@ pub fn process(input: &mut [f32], range: std::ops::Range<usize>, rate: u32, shap
                 if let Some(last) = joined.last_mut()
                     && last.2 == b
                     && last.3 == half_open
-                    && l == last.1
+                    && (l < last.1 || (!half_open && l == last.1))
                 {
-                    last.1 = h;
+                    last.1 = last.1.max(h);
                 } else {
                     joined.push((l, h, b, half_open));
                 }

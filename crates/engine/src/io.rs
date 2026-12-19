@@ -3544,7 +3544,7 @@ mod clip_tests {
 pub(crate) fn checked_stream_path(path: &Path) -> Result<PathBuf> {
     crate::file_access::check_read(path).map_err(EngineError::Io)?;
     let resolved = std::fs::canonicalize(path).map_err(|err| EngineError::Io(err.to_string()))?;
-    crate::file_access::check_read(&resolved).map_err(EngineError::Io)?;
+    crate::file_access::check_read_canonical(&resolved).map_err(EngineError::Io)?;
     Ok(resolved)
 }
 pub(crate) fn verify_export(file: &std::fs::File, candidate: &Path) -> Result<bool> {

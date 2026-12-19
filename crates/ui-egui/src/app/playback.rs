@@ -68,13 +68,14 @@ impl SoundApp {
         if self.wave_origin.is_none() {
             self.engine.transport.playing = false;
             self.write_automation();
-            if self.engine.revision != self.last_rev
+            if (self.engine.revision != self.last_rev || self.last_gen_count != self.engine.state_generation_count())
                 && let Some(player) = &self.player
             {
                 player.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
         // This preview already reflects edits made before its admission.
+        self.last_gen_count = self.engine.state_generation_count();
         self.last_rev = self.engine.revision;
         self.wave_origin.get_or_insert(self.engine.transport.position);
         let looped = Some(range).filter(|r| soundcraft_playback::loops(*r));

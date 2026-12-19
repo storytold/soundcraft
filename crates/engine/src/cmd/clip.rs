@@ -222,6 +222,13 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
     for id in &ids {
         let Some((t, c)) = s.find_clip(*id).map(|(t, c)| (t, c.clone())) else { continue };
         let elastic = s.track(t).and_then(|x| x.elastic.clone()).filter(|a| a != "varispeed");
+        if s.edit
+            .values
+            .get(&format!("elastic.{}.src", id.0))
+            .is_some_and(|v| !v.is_finite() || *v < 0. || v.fract() != 0. || *v > (1u64 << 53) as f64)
+        {
+            return Err(bad("clip.remove_warp", "Invalid warp source"));
+        }
         detach_baked_warp(s, *id);
         // Start from the unwarped original if this clip was warped before.
         let key = |k: &str| format!("elastic.{}.{k}", id.0);
@@ -232,7 +239,7 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         if playback_only && c.stretch == ratio {
             continue;
         }
-        let orig = if playback_only { None } else { warp_original(s, *id)? };
+        let orig = if playback_only { None } else { warp_original(s, *id, Some(ratio))? };
         let mut base = c.clone();
         if let Some((src, off, len)) = orig {
             base.content = soundcraft_model::ClipContent::Audio { source: src, offset: off };
@@ -298,7 +305,15 @@ fn elastic(e: &mut Engine, p: &Value) -> Result<Value> {
         super::more_util::replace_clip(s, t, *id, nc);
         rendered += 1;
     }
-    *e.session_mut() = staged;
+    if s.edit.values != e.session().edit.values
+        || ids.iter().any(|id| {
+            s.find_clip(*id).zip(e.session().find_clip(*id)).is_some_and(|((_, a), (_, b))| {
+                a.stretch != b.stretch || a.length != b.length || a.source() != b.source() || a.source_offset() != b.source_offset()
+            })
+        })
+    {
+        *e.session_mut() = staged;
+    }
     Ok(json!({"ratio": ratio, "rendered": rendered}))
 }
 
@@ -311,10 +326,17 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         if s.find_clip(*id).is_none() {
             continue;
         }
+        if s.edit
+            .values
+            .get(&format!("elastic.{}.src", id.0))
+            .is_some_and(|v| !v.is_finite() || *v < 0. || v.fract() != 0. || *v > (1u64 << 53) as f64)
+        {
+            return Err(bad("clip.remove_warp", "Invalid warp source"));
+        }
         detach_baked_warp(s, *id);
         let missing =
             s.edit.values.get(&format!("elastic.{}.src", id.0)).is_some_and(|id| s.source(soundcraft_model::SourceId(*id as u64)).is_none());
-        let orig = if missing { None } else { warp_original(s, *id)? };
+        let orig = if missing { None } else { warp_original(s, *id, None)? };
         let frames = match s.find_clip(*id) {
             Some((_, c)) if c.is_audio() && orig.is_none() && (missing || s.edit.values.contains_key(&format!("clip.len0.{}", id.0))) => {
                 Some(source_frames(s, c)?)
@@ -337,7 +359,15 @@ fn remove_warp(e: &mut Engine, p: &Value) -> Result<Value> {
         s.edit.values.remove(&format!("clip.len0.{}", id.0));
         clear_warp(s, *id);
     }
-    *e.session_mut() = staged;
+    if s.edit.values != e.session().edit.values
+        || ids.iter().any(|id| {
+            s.find_clip(*id).zip(e.session().find_clip(*id)).is_some_and(|((_, a), (_, b))| {
+                a.stretch != b.stretch || a.length != b.length || a.source() != b.source() || a.source_offset() != b.source_offset()
+            })
+        })
+    {
+        *e.session_mut() = staged;
+    }
     Ok(json!({"restored": n}))
 }
 
@@ -384,6 +414,7 @@ pub(super) fn source_frames(s: &soundcraft_model::Session, c: &soundcraft_model:
     if let soundcraft_model::ClipContent::Audio { source, offset } = c.content
         && let Some(n) = s.source(source).and_then(|a| i64::try_from(a.frames).ok()).and_then(|n| n.checked_sub(offset))
         && n > 0
+        && (soundcraft_time::to_samples(c.length as f64 / c.stretch) >= n || s.edit.values.contains_key(&format!("clip.bpm.{}", c.id.0)))
         && soundcraft_time::to_samples(n as f64 * c.stretch).max(1) == c.length
     {
         return Ok(n);
@@ -449,16 +480,19 @@ impl WarpMap {
         // Legacy lengths can represent different units. Only source bounds identify them.
         if get("render").is_none()
             && get("base_len").is_none()
-            && let Some((_, clip)) = s.find_clip(id)
             && let (Some(&input), Some(&bpm)) = (s.edit.values.get(&format!("clip.len0.{}", id.0)), s.edit.values.get(&format!("clip.bpm.{}", id.0)))
             && input >= 1.
             && input.fract() == 0.
             && input != length as f64
-            && clip.stretch == 1.
             && bpm.is_finite()
             && bpm > 0.
         {
-            let available = s.pool.get(source).map(|a| soundcraft_mix::source_frames(a) as u64).ok_or_else(invalid)?;
+            let available = s
+                .pool
+                .get(source)
+                .map(|a| soundcraft_mix::source_frames(a) as u64)
+                .or_else(|| s.source(source).map(|a| a.frames))
+                .ok_or_else(invalid)?;
             let fits = |frames: i64| offset.checked_add(frames).is_some_and(|end| end >= 0 && end as u64 <= available);
             let input_frames = number(Some(input))?;
             match (fits(length), fits(input_frames)) {
@@ -479,8 +513,7 @@ impl WarpMap {
             return Err(invalid());
         }
         let exact = s.find_clip(id).and_then(|(_, c)| {
-            let legacy = c.stretch == 1.
-                && get("render").is_none()
+            let legacy = get("render").is_none()
                 && get("base_len").is_none()
                 && c.length == soundcraft_time::to_samples(length as f64 * ratio)
                 && !s.edit.values.contains_key(&format!("clip.len0.{}", id.0));
@@ -512,7 +545,11 @@ impl WarpMap {
     }
 }
 
-fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Result<Option<(soundcraft_model::SourceId, Samples, Samples)>> {
+fn warp_original(
+    s: &soundcraft_model::Session,
+    id: ClipId,
+    render_ratio: Option<f64>,
+) -> Result<Option<(soundcraft_model::SourceId, Samples, Samples)>> {
     let Some((_, c)) = s.find_clip(id) else { return Ok(None) };
     let Some(map) = WarpMap::read(s, id, c.length)? else { return Ok(None) };
     let (off, len) = map.span(c)?;
@@ -526,6 +563,13 @@ fn warp_original(s: &soundcraft_model::Session, id: ClipId) -> Result<Option<(so
     if let Some(audio) = s.pool.get(map.source)
         && let Some(stream) = soundcraft_mix::streamed(audio)
     {
+        if let Some(ratio) = render_ratio {
+            let out = soundcraft_time::to_samples(len as f64 * ratio).max(1);
+            let limit = crate::io::render_limit(audio.buffer.channels.len().max(1)) as i64;
+            if !(0.1..=10.).contains(&(out as f64 / len as f64)) || len > limit || out > limit {
+                return Err(bad("clip.elastic_properties", "Unsupported render duration or stretch ratio"));
+            }
+        }
         super::waveform::authorize_stream(&stream)?;
         for start in (0..len as usize).step_by(65536) {
             let count = (len as usize - start).min(65536);
@@ -870,6 +914,17 @@ mod tests {
             assert_eq!(c.length, 12000);
             assert_eq!(c.source() == rendered, !recover);
         }
+    }
+    #[test]
+    fn waveform_conform_recovers_an_exact_file_boundary_after_paste() {
+        let (mut e, _, id) = elastic_clip(12001, 500, 12001);
+        let params = json!({"clips":[id.0],"source_bpm":60});
+        e.execute("clip.conform_to_tempo", &params).unwrap();
+        // A whole pasted clip has no baseline on its new id.
+        e.session_mut().edit.values.remove(&format!("clip.len0.{}", id.0));
+        e.execute("clip.conform_to_tempo", &params).unwrap();
+        e.execute("clip.remove_warp", &params).unwrap();
+        assert_eq!(e.session().find_clip(id).unwrap().1.length, 12001);
     }
     #[test]
     fn waveform_repeated_fractional_conform_is_stable() {

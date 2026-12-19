@@ -173,6 +173,19 @@ fn waveform_project_start_waits_for_its_own_callback() {
     assert!(shared.playing.load(Ordering::Relaxed));
 }
 #[test]
+fn waveform_one_shot_restores_project_cursor() {
+    let (shared, mut state, tx, _) = spike_session(0);
+    let mut out = vec![0.; 256];
+    tx.send(Cmd::Stop).unwrap();
+    tx.send(Cmd::Locate(73)).unwrap();
+    tx.send(Cmd::StartAudition(Arc::new(soundcraft_model::Session::default()), Range::new(900, 910), None, 1, vec![])).unwrap();
+    for _ in 0..6 {
+        state.fill(&mut out, 2);
+    }
+    assert!(!shared.playing.load(Ordering::Relaxed));
+    assert_eq!(shared.position.load(Ordering::Relaxed), 73);
+}
+#[test]
 fn waveform_audition_acknowledges_only_after_installing_the_new_pass() {
     let (shared, mut state, tx, _) = spike_session(0);
     tx.send(Cmd::Stop).unwrap();
