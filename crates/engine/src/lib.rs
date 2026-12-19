@@ -113,6 +113,14 @@ pub enum TransportRequest {
     HalfSpeed,
     Scrub(Samples),
     AllNotesOff,
+    /// Sound (`velocity` 1..=127) or release (`velocity` 0) `note` on `track`'s instrument, whether
+    /// or not the track is armed or monitored; `note: None` releases every auditioned note on the
+    /// track. See `midi.audition`.
+    Audition {
+        track: TrackId,
+        note: Option<u8>,
+        velocity: u8,
+    },
 }
 
 /// Snapshot of the transport reported back by the host (playback position etc.).
@@ -257,6 +265,10 @@ pub struct Engine {
     pub clipboard: Clipboard,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
+    /// The host plays live notes on an audio output: a window with an open device, not the silent
+    /// clock. The window sets it; the CLI, headless MCP and tests leave it false, and
+    /// `midi.audition` then says that nothing was sent.
+    pub live_audio: bool,
     /// Document revision at the last stopped bar step that kept its Edit range.
     stopped_bar_step_revision: Option<u64>,
     /// Command journal (id, params) for macro recording / agents. Ring buffer: capped at
@@ -420,6 +432,7 @@ impl Engine {
             clipboard: Clipboard::default(),
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
+            live_audio: false,
             stopped_bar_step_revision: None,
             journal: std::collections::VecDeque::new(),
             path: None,
@@ -889,7 +902,8 @@ impl Engine {
                 // A new transport request or an explicit range selection starts navigation again,
                 // even when the document and its selection did not change.
                 if (id == "edit.select" && (params.get("start").is_some() || params.get("clips").is_some()))
-                    || (self.transport_requests.len() != side_effects.2.len() && !matches!(id, "transport.rewind" | "transport.fast_forward"))
+                    || (self.transport_requests.len() != side_effects.2.len()
+                        && !matches!(id, "transport.rewind" | "transport.fast_forward" | "midi.audition"))
                 {
                     self.stopped_bar_step_revision = None;
                 }

@@ -20,6 +20,44 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// Keeps the Fretboard's fingerings in step with a note command that succeeded: an added note
+    /// shifts the stored fingerings after it, and a fret write remembers its string for every
+    /// caller, panel or automation alike (the parameter counts strings from 1, high E; the store
+    /// from 0).
+    fn note_fingering(&mut self, id: &str, params: &Value, v: &Value) {
+        if id == "midi.note_add"
+            && let (Some(clip), Some(index)) = (params["clip"].as_u64(), v["index"].as_u64())
+        {
+            self.midi.fingering.note_added(self.engine.session(), soundcraft_model::ClipId(clip), index);
+        }
+        if id == "midi.fret_write"
+            && let (Some(clip), Some(string), Some(index)) = (params["clip"].as_u64(), params["string"].as_u64(), v["index"].as_u64())
+            && let Some(key) = crate::panels::midi_editor::Fingerings::added_key(self.engine.session(), soundcraft_model::ClipId(clip), index)
+            && let Some(string) = usize::try_from(string).ok().and_then(|s| s.checked_sub(1))
+        {
+            self.midi.fingering.remember(key, string);
+        }
+    }
+
+    /// Hands a note `midi.audition` sent to the host to the player now, if nothing has to go before
+    /// it; `sent` stays true only when it is in the player's queue.
+    fn hand_off_audition(&mut self, id: &str, v: &mut Value) {
+        if id == "midi.audition" && v["sent"] == true {
+            if !self.auditions_can_go_now() {
+                // A transport command or a session update is ahead of it: it goes after
+                // them, at the end of this frame ([`Self::logic`]).
+                v["sent"] = Value::Bool(false);
+                v["pending"] = Value::Bool(true);
+                v["reason"] = Value::from("pending");
+                v["message"] = Value::from("the note goes to the audio engine at the end of this frame, after the commands before it");
+            } else if !self.forward_auditions() {
+                v["sent"] = Value::Bool(false);
+                v["reason"] = Value::from("queue_full");
+                v["message"] = Value::from("too many notes were waiting to sound: this one was dropped, and every auditioned note released");
+            }
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -69,14 +107,19 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
+        // Undo, redo and a fret write (from the panel or the control channel) can move the edited
+        // clip's notes under the piano roll's selection.
+        let notes_move = matches!(id, "edit.undo" | "edit.redo" | "midi.fret_write");
         // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
         // Undo and Redo of the same move do.
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
-        let before_history = (matches!(id, "edit.undo" | "edit.redo") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
+        let before_history = (notes_move && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
-            Ok(v) => {
+            Ok(mut v) => {
+                self.hand_off_audition(id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
+                self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
                 }
@@ -111,7 +154,7 @@ impl SoundApp {
                     self.midi.band = None;
                 }
                 if let Some(before) = before_history
-                    && (v["undone"] == true || v["redone"] == true)
+                    && (v["undone"] == true || v["redone"] == true || id == "midi.fret_write")
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }

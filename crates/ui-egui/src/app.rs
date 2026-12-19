@@ -251,7 +251,11 @@ impl SoundApp {
         // Frame pacing and the transport simulation use a monotonic host clock instead.
         let dt = self.tick_dt();
         self.last_frame = Some(self.uptime);
+        // No UI pass comes while the window is hidden: a note the MIDI Editor sounds ends here then.
+        crate::midi_editor::tick_audition(self, hidden);
         crate::control::expire_gestures(self, ctx);
+        // A control request may audition a note before `handle_transport` runs.
+        self.sync_live_audio();
         crate::control::drain(self, ctx);
         self.note_recent_session();
         self.apply_editor_edits();
@@ -291,6 +295,8 @@ impl SoundApp {
                 p.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
+        // Auditions go after the session that has their track.
+        self.forward_auditions_in_frame();
         self.open_inserted();
         self.autosave_changes();
         self.write_automation();
@@ -457,6 +463,8 @@ impl SoundApp {
         mix_window::announce_send_pre_fader_changes(self, &ctx);
         // The sampler's drop rects are current now, so route any captured drop in this pass.
         self.route_dropped_files();
+        // Every panel is drawn: a note the MIDI Editor sounds and nothing holds any more ends.
+        crate::midi_editor::settle_audition(self, &ctx);
         // Scripted keys never become clipboard events (`shortcuts::clipboard_keys`), but a key the window host
         // injects (`ui.key`) can still change a field's selection, which egui reports for the system PRIMARY
         // selection. What automation selects or copies stays in the app.

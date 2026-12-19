@@ -36,6 +36,7 @@ impl SoundApp {
         self.attach_midi(&player);
         player.locate(at);
         self.player = Some(player);
+        self.sync_live_audio();
         Ok(())
     }
 
@@ -137,6 +138,7 @@ impl SoundApp {
         });
         self.attach_midi(&player);
         self.player = Some(player);
+        self.sync_live_audio();
     }
 }
 
