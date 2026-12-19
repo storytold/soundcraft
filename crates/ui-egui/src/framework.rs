@@ -106,10 +106,11 @@ impl SoundApp {
         // reads the OS theme from this frame's input, which `logic` sees once egui begins the pass; the context still
         // holds the last frame's.
         // Read once for the whole frame: the desktop's setting (when the input reports no theme) may change between two
-        // reads, and the root and `logic` must not decide on different values.
-        let os = crate::theme::os_theme(ctx, raw.system_theme);
-        self.frame_os_theme = Some((ctx.cumulative_frame_nr(), os));
-        let light = crate::theme::wants_light(self.ui.theme, os);
+        // reads, and the root and `logic` must not decide on different values. Only Follow System asks the desktop (on
+        // Linux that starts a watcher); Dark and Light leave nothing for `logic` to reuse.
+        let os = (self.ui.theme == crate::theme::ThemeMode::System).then(|| crate::theme::os_theme(ctx, raw.system_theme));
+        self.frame_os_theme = os.map(|os| (ctx.cumulative_frame_nr(), os));
+        let light = crate::theme::wants_light(self.ui.theme, os.flatten());
         // The same goes for the custom look: put it in force before the root takes the theme.
         self.sync_look();
         embed::before_input(ctx, |output| self.frame_input(output, mac, light));
@@ -150,6 +151,7 @@ impl SoundApp {
     /// The framework dialogs open on [`SoundApp::framework_dialogs`], once per pass after SoundCraft's own UI.
     pub(crate) fn run_framework_dialogs(&mut self, ui: &mut egui::Ui) {
         self.framework_dialogs.run(ui);
+        crate::dialogs::setup_forms::release_turned_down(self, ui.ctx());
         // A setup form's OK runs its command in the pass that pressed it.
         crate::dialogs::setup_forms::finish(self);
     }

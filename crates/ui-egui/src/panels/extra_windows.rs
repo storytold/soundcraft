@@ -148,11 +148,7 @@ fn renderer(app: &mut SoundApp, ctx: &egui::Context) {
             ui.add_space(4.0);
             if objects.is_empty() {
                 ui.label(
-                    egui::RichText::new(crate::localization::text(
-                        "No object tracks. Use the Object view in the Mix window to route tracks as objects.",
-                    ))
-                    .small()
-                    .color(t.text_dim),
+                    egui::RichText::new(crate::localization::text("No object tracks. Object routing isn't available yet.")).small().color(t.text_dim),
                 );
             } else {
                 ui.label(egui::RichText::new(crate::localized_format!("{} object track(s)", objects.len())).small().color(t.text_dim));
