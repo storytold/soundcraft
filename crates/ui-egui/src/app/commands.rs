@@ -76,7 +76,7 @@ impl SoundApp {
         // A moved or copied plugin's new instance is made from its stored state. (Matched by the
         // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
         // code, doesn't take this list for a way to run them.)
-        let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move"));
+        let moves_plugins = id.strip_prefix("mix.").is_some_and(|c| matches!(c, "insert_transfer" | "insert_move" | "instrument_transfer"));
         if moves_plugins {
             // A moved plugin takes its stored parameters and state with it: store the edits made in
             // its editor that the next poll would have stored, then its state. A plugin whose
