@@ -7,6 +7,11 @@ license.workspace = true
 rust-version = "1.95"
 repository.workspace = true
 
+[features]
+# Embeds the Noto Sans SC subset (SIL OFL, assets/fonts/OFL.txt) as the last Han fallback when the system's fonts are not used. Off by
+# default: a native build then stays as small as before. The web build always has it.
+bundled-han = []
+
 [dependencies]
 craft-mime.workspace = true
 craft-ui.workspace = true
