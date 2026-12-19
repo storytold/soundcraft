@@ -229,9 +229,9 @@ pub struct Remote {
     last_reply: Option<std::time::Instant>,
 }
 
-/// The app answers within 90 s (it replies `timeout` itself after that), so a longer silence
+/// Admitted waveform writes may take two 90-second reply intervals. A longer silence
 /// means the reply is lost or late.
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
+const READ_TIMEOUT: Duration = Duration::from_secs(210);
 
 impl Remote {
     /// A client for the app at `target`; it connects on the first request.
