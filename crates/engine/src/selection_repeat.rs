@@ -72,7 +72,7 @@ impl Budget {
 }
 
 fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
-    for family in ["clip_fx", "elastic"] {
+    for family in ["clip_fx", "elastic", "wave_trim"] {
         let prefix = format!("{family}.{}.", id.0);
         if let Some(suffix) = key.strip_prefix(&prefix) {
             return Some(format!("{family}.{{id}}.{suffix}"));
@@ -92,7 +92,7 @@ fn metadata_owner(key: &str) -> Option<u64> {
             return rest.parse().ok();
         }
     }
-    for prefix in ["clip_fx.", "elastic."] {
+    for prefix in ["clip_fx.", "elastic.", "wave_trim."] {
         if let Some(rest) = key.strip_prefix(prefix) {
             return rest.split_once('.').and_then(|(id, _)| id.parse().ok());
         }

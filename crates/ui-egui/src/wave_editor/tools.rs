@@ -67,7 +67,17 @@ impl Tools {
         let color = Color32::from_rgb(255, 230, 149);
         for col in 0..spec.width().ceil() as usize {
             let x = spec.left() + col as f32;
-            for (lo, hi) in shape.spans(sample(x)) {
+            let left = sample(x);
+            let right = sample(x + 1.);
+            let mut bands = shape.spans(left);
+            if self.mode == Mode::Brush && right.saturating_sub(left) > 1 {
+                for &(at, _) in &self.points {
+                    if at > left && at < right {
+                        bands.extend(shape.spans(at));
+                    }
+                }
+            }
+            for (lo, hi) in bands {
                 let (top, bottom) = (y(hi), y(lo));
                 paint.vline(x, top..=bottom, Stroke::new(1.0, color.linear_multiply(0.26)));
                 if self.mode == Mode::Brush {
