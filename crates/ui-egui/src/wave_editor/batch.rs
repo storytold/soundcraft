@@ -12,7 +12,8 @@ pub(super) struct Batch {
     active: u64,
     stopping: bool,
     rows: Vec<String>,
-    revision: u64,
+    failures: usize,
+    source: std::sync::Weak<soundcraft_model::Session>,
 }
 impl Default for Batch {
     fn default() -> Self {
@@ -27,7 +28,8 @@ impl Default for Batch {
             active: 0,
             stopping: false,
             rows: Vec::new(),
-            revision: 0,
+            failures: 0,
+            source: std::sync::Weak::new(),
         }
     }
 }
@@ -64,14 +66,17 @@ impl Editor {
             for (write, label) in [(false, "Check quality"), (true, "Export WAV batch")] {
                 if ui
                     .add_enabled(
-                        !batch.ids.is_empty() && (!write || cfg!(target_arch = "wasm32") || !batch.dir.trim().is_empty()),
+                        !app.engine.transport.recording
+                            && !batch.ids.is_empty()
+                            && (!write || cfg!(target_arch = "wasm32") || !batch.dir.trim().is_empty()),
                         egui::Button::new(text(label)),
                     )
                     .clicked()
                 {
                     batch.stopping = false;
                     batch.rows.clear();
-                    batch.revision = app.engine.revision;
+                    batch.failures = 0;
+                    batch.source = std::sync::Arc::downgrade(&app.engine.session_arc());
                     for &id in &batch.ids {
                         let mut p = json!({"clips":[id],"target_lufs":batch.target});
                         if write {
@@ -95,7 +100,7 @@ impl Editor {
         if batch.pending.is_empty() && batch.job.is_none() {
             return;
         }
-        let mut cancel = app.engine.revision != batch.revision || app.engine.transport.recording;
+        let mut cancel = !batch.source.ptr_eq(&std::sync::Arc::downgrade(&app.engine.session_arc())) || app.engine.transport.recording;
         egui::Window::new(text("Batch progress")).collapsible(false).resizable(false).show(ctx, |ui| {
             ui.label(crate::localized_format!("Remaining: {}", batch.pending.len() + usize::from(batch.job.is_some())));
             cancel |= ui.button(text("Cancel batch")).clicked();
@@ -125,6 +130,7 @@ impl Editor {
             };
             #[cfg(not(target_arch = "wasm32"))]
             if let Err(e) = std::thread::Builder::new().spawn(work) {
+                batch.failures += 1;
                 batch.finish(app, format!("#{}  {e}", batch.active));
                 ctx.request_repaint();
                 return;
@@ -143,6 +149,9 @@ impl Editor {
                 }
                 Err(_) => Err(text("Batch stopped").to_owned()),
             };
+            if !result.as_ref().is_ok_and(|v| !v["items"][0]["error"].is_string()) {
+                batch.failures += 1;
+            }
             let row = match result {
                 Ok(result) => {
                     let r = &result["items"][0];
@@ -163,7 +172,7 @@ impl Editor {
                             r["true_peak_db"].as_f64().unwrap_or_default(),
                             crate::localized_format!("Clipped samples: {}", r["input_clipped"]),
                             if let Some(msg) = r["export_warning"].as_str() {
-                                format!("  |  {msg}")
+                                format!("  |  {}  |  {msg}", r["path"].as_str().unwrap_or_default())
                             } else if r["download_requested"] == true {
                                 format!("  |  {}", text("Download requested"))
                             } else {
@@ -182,7 +191,11 @@ impl Editor {
 
 impl Batch {
     fn finish(&mut self, app: &mut SoundApp, row: String) {
-        let msg = if self.pending.is_empty() { format!("{} · {row}", text("Batch complete")) } else { row.clone() };
+        let msg = if self.pending.is_empty() {
+            format!("{} · {} {} · {row}", text("Batch complete"), self.failures, text("failed"))
+        } else {
+            row.clone()
+        };
         app.ui.status.clone_from(&msg);
         app.ui.announcement = msg;
         app.ui.announcements += 1;
@@ -190,11 +203,26 @@ impl Batch {
     }
     pub(super) fn summary(&self) -> Option<String> {
         let remaining = self.pending.len() + usize::from(self.job.is_some());
-        (remaining > 0)
-            .then(|| format!("{} · {} {} · {} {}", text("Batch stopped"), self.rows.len(), text("completed"), remaining, text("remaining")))
+        (remaining > 0).then(|| {
+            format!(
+                "{} · {} {} · {} {} · {}",
+                text("Batch stopped"),
+                self.rows.len().saturating_sub(usize::from(self.stopping)),
+                text("completed"),
+                remaining,
+                text("remaining"),
+                self.rows.join(" | ")
+            )
+        })
     }
     pub(super) fn invalidated(&mut self, ctx: &egui::Context, app: &mut SoundApp) -> bool {
-        if self.job.take().is_some() || !self.pending.is_empty() {
+        if let Some(rx) = self.job.take()
+            && matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
+        {
+            self.job = Some(rx);
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+        if !self.stopping && (self.job.is_some() || !self.pending.is_empty()) {
             self.pending.clear();
             self.stopping = true;
             self.rows.push(announce_stop(app));
@@ -210,7 +238,7 @@ impl Batch {
                 }
             });
         });
-        open
+        open || self.job.is_some()
     }
 }
 
