@@ -1,0 +1,102 @@
+"""Run with the optional audio-tools environment, from the repository root."""
+import threading
+import json
+from pathlib import Path
+import struct
+import subprocess
+import sys
+import unittest
+
+import numpy as np
+
+ROOT = Path("crates/engine/src")
+SR = 48000
+
+
+def render(tool, x, **settings):
+    code = (ROOT / "io/processor.py").read_text() + "\n" + (ROOT / f"cmd/waveform/{tool}.py").read_text()
+    p = subprocess.Popen([sys.executable, "-I", "-B", "-c", code + "\nrun()", *map(str, x.shape), str(SR)],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    # The worker treats EOF on stdin as cancellation, so keep the pipe open through reply.
+    deadline = threading.Timer(45, p.kill)
+    deadline.start()
+    try:
+        config = json.dumps(settings).encode()
+        p.stdin.write(struct.pack("<I", len(config)) + config + x.astype("<f4").tobytes())
+        p.stdin.flush()
+        length, frames = struct.unpack("<II", p.stdout.read(8))
+        meta = json.loads(p.stdout.read(length))
+        if "error" in meta:
+            raise ValueError(meta["error"])
+        y = np.frombuffer(p.stdout.read(), "<f4").reshape(len(x), frames)
+        assert np.isfinite(y).all() and p.wait(timeout=45) == 0
+        return y, meta
+    finally:
+        deadline.cancel()
+        deadline.join()
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+        p.stdin.close()
+        p.stdout.close()
+
+
+class AudioTests(unittest.TestCase):
+    def test_voice(self):
+        t = np.arange(SR)/SR
+        x = np.array([.3*np.sin(2*np.pi*32*t) + .1*np.sin(2*np.pi*320*t)])
+        y, _ = render("studio_voice", x, ai=False, amount=1)
+        assert y.shape == x.shape
+        spec = abs(np.fft.rfft(y[0]))
+        assert spec[32] < spec[320]
+        y, m = render("studio_voice", x, ai=True)
+        assert y.shape == x.shape and m["ai"] and not np.allclose(x, y)
+
+
+    def test_words(self):
+        x = np.ones((2, SR*2))
+        words = [dict(text=t, start=a, end=b) for t,a,b in
+                 [("Hi",0,.3),("um",.3,.5),("hi",1.5,1.8)]]
+        y, m = render("word_cuts", x, words=words, fillers=True, pauses=True, pause=.2)
+        assert y.shape == (2, SR) and len(m["words"]) == 2
+        assert abs(m["words"][1]["start"]-.5)<1e-6
+
+
+    def test_arrange(self):
+        x = np.sin(np.arange(SR*8)*440*2*np.pi/SR)[None]
+        for target in [4,12]:
+            y, m = render("arrange", x, bars=list(range(0,SR*8+1,SR*2)), seconds=target)
+            assert y.shape[1]==SR*target
+            assert m["order"].startswith("1 ") and m["order"].endswith(" 4")
+
+
+    def test_pitch(self):
+        x = np.sin(np.arange(SR)*2*np.pi*220/SR)[None]*.3
+        y,m = render("tune", x, offsets={"0": 12}, correction=0)
+        assert len(m["notes"]) and x.shape == y.shape
+        assert abs(np.argmax(abs(np.fft.rfft(y[0])))-440)<4
+
+
+    def test_roles(self):
+        x = np.random.default_rng(7).normal(size=(2,SR))*.15
+        a, _ = render("essential", x, role="Ambience", amount=1.)
+        b, _ = render("essential", x, role="Dialogue", amount=1.)
+        assert np.std(a)<np.std(b) and a.shape==x.shape
+
+
+    def test_master(self):
+        x = np.random.default_rng(42).normal(size=(2,SR))*.15
+        y,m = render("master", x, width=0, profile=[-3,-8,-14])
+        assert np.allclose(y[0],y[1]) and len(m["profile"])==3
+
+
+    def test_six(self):
+        x = np.sin(np.arange(SR)*2*np.pi*90/SR)[None]*.2
+        y,m = render("stems_plus", x, six=True)
+        parts = y.reshape(6,1,SR)
+        assert np.allclose(parts.sum(axis=0),x,atol=1e-6)
+        assert np.std(parts[2]) > np.std(parts[0])
+
+
+if __name__ == "__main__":
+    unittest.main()

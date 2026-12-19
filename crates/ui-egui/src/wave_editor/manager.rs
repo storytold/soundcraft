@@ -1,0 +1,239 @@
+use super::{Editor, SoundApp, Ui, Value, json, text};
+use soundcraft_engine::cmd::waveform::stems;
+use std::sync::{
+    Arc,
+    atomic::{AtomicBool, AtomicUsize, Ordering},
+    mpsc,
+};
+
+struct Active {
+    output: Option<std::path::PathBuf>,
+    flag: Arc<AtomicBool>,
+    percent: Arc<AtomicUsize>,
+    started: std::time::Instant,
+    result: mpsc::Receiver<Result<stems::Prepared, String>>,
+}
+impl Drop for Active {
+    fn drop(&mut self) {
+        self.flag.store(true, Ordering::Relaxed);
+    }
+}
+#[derive(Default)]
+pub(super) struct Manager {
+    queue: std::collections::VecDeque<(Value, Arc<soundcraft_model::Session>)>,
+    active: Option<Active>,
+    selected: Vec<u64>,
+    six: bool,
+    gpu: bool,
+    whole: bool,
+    folder: String,
+    warning: String,
+    setup: Option<mpsc::Receiver<Result<(), String>>>,
+    installed: Option<[bool; 3]>,
+}
+impl Manager {
+    pub(super) fn running(&self) -> bool {
+        self.active.is_some() || self.setup.is_some() || !self.queue.is_empty()
+    }
+    fn setup_ui(&mut self, ui: &mut Ui, msg: &mut String) {
+        let installed = *self.installed.get_or_insert_with(stems::models);
+        ui.label(text("Local models. Setup downloads packages and weights. Allow several GB. See docs/audio-tools.md."));
+        for (i, (pack, label)) in
+            [("base", "HDemucs and processors"), ("six", "Guitar and piano"), ("speech", "Whisper tiny")].into_iter().enumerate()
+        {
+            ui.horizontal(|ui| {
+                ui.label(text(label));
+                if installed[i] {
+                    ui.label(text("Model present"));
+                }
+                #[cfg(windows)]
+                if ui
+                    .add_enabled(
+                        self.setup.is_none() && (i == 0 || installed[0]),
+                        egui::Button::new(text(if installed[i] { "Check setup" } else { "Install" })),
+                    )
+                    .clicked()
+                {
+                    let (tx, rx) = mpsc::channel();
+                    match std::thread::Builder::new().spawn(move || {
+                        let _ = tx.send(stems::install_pack(pack).map_err(|e| e.to_string()));
+                    }) {
+                        Ok(_) => {
+                            self.setup = Some(rx);
+                            ui.ctx().request_repaint();
+                        }
+                        Err(e) => *msg = e.to_string(),
+                    }
+                }
+                #[cfg(not(windows))]
+                let _ = (pack, &msg);
+            });
+        }
+    }
+}
+impl Editor {
+    pub(super) fn manager(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local())
+            || (crate::control::gesture_pending(app) && std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1"))
+        {
+            ui.label(text("Start model setup or separation locally"));
+            return;
+        }
+        let base = self.params("stems");
+        let m = &mut self.studio.manager;
+        if !m.warning.is_empty() {
+            ui.label(&m.warning);
+        }
+        ui.collapsing(text("Local model setup"), |ui| m.setup_ui(ui, &mut self.message));
+        if m.active.is_some() || m.setup.is_some() {
+            return;
+        }
+        ui.checkbox(&mut m.six, text("Six stems including guitar and piano"));
+        ui.checkbox(&mut m.gpu, text("Prefer CUDA when available"));
+        ui.checkbox(&mut m.whole, text("Whole song across pages"));
+        let label = ui.label(text("Optional existing karaoke WAV folder"));
+        ui.text_edit_singleline(&mut m.folder).labelled_by(label.id);
+        m.selected.retain(|id| app.engine.session().find_clip(soundcraft_model::ClipId(*id)).is_some_and(|(_, c)| c.is_audio()));
+        let mut ids = Vec::new();
+        if ui.button(text("Separate current clip")).clicked() {
+            ids.push(self.clip.0);
+        }
+        ui.collapsing(text("Queue complete clips"), |ui| {
+            for c in app.engine.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.is_audio()) {
+                let mut selected = m.selected.contains(&c.id.0);
+                if ui.checkbox(&mut selected, format!("{} #{}", c.name, c.id.0)).changed() {
+                    m.selected.retain(|v| *v != c.id.0);
+                    if selected {
+                        m.selected.push(c.id.0);
+                    }
+                }
+            }
+            if ui.add_enabled(!m.selected.is_empty(), egui::Button::new(text("Start batch"))).clicked() {
+                ids = m.selected.clone();
+                m.whole = true;
+            }
+        });
+        for id in ids {
+            let mut params = base.clone();
+            params["backend"] = json!("extended");
+            params["clip"] = json!(id);
+            params["six"] = json!(m.six);
+            params["gpu"] = json!(m.gpu);
+            m.warning.clear();
+            params["output_folder"] = json!(m.folder);
+            params["whole"] = json!(m.whole);
+            m.queue.push_back((params, app.engine.session_arc()));
+            ui.ctx().request_repaint();
+        }
+    }
+    pub(super) fn poll_manager(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        let m = &mut self.studio.manager;
+        if let Some(rx) = &m.setup {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    ui.spinner();
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
+                    return;
+                }
+                Ok(Ok(())) => self.message = text("Setup complete").to_string(),
+                Ok(Err(e)) => self.message = e,
+                Err(_) => self.message = text("Setup interrupted").to_string(),
+            }
+            m.setup = None;
+            m.installed = None;
+        }
+        if let Some(active) = m.active.take() {
+            let percent = active.percent.load(Ordering::Relaxed);
+            let elapsed = active.started.elapsed().as_secs();
+            if percent > 0 {
+                ui.label(crate::localized_format!(
+                    "{}% complete, about {} s left in clip",
+                    percent,
+                    elapsed * (100 - percent as u64) / percent as u64
+                ));
+            } else {
+                ui.label(crate::localized_format!("First segment, {} s elapsed", elapsed));
+            }
+            ui.label(crate::localized_format!("Clips waiting {}", m.queue.len()));
+            if ui.button(text("Cancel queue")).clicked() {
+                m.queue.clear();
+                return;
+            }
+            let result = match active.result.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {
+                    m.active = Some(active);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(150));
+                    return;
+                }
+                Err(_) => Err(text("Processor interrupted").to_string()),
+                Ok(result) => result.and_then(|data| data.install_with_export(&mut app.engine, active.output.as_deref()).map_err(|e| e.to_string())),
+            };
+            match result {
+                Err(e) => {
+                    m.queue.clear();
+                    self.message = e;
+                }
+                Ok(v) => {
+                    m.warning.clear();
+                    if let Some(warning) = v["export_warning"].as_str() {
+                        m.warning = warning.to_string();
+                    }
+                    self.message = crate::localized_format!(
+                        "{} muted tracks on {}",
+                        v["stems"].as_array().map_or(0, Vec::len),
+                        v["device"].as_str().unwrap_or_default()
+                    );
+                    if !m.warning.is_empty() {
+                        self.message.push_str(" — ");
+                        self.message.push_str(&m.warning);
+                    }
+                }
+            }
+        }
+        if app.engine.transport.recording && !m.queue.is_empty() {
+            m.queue.clear();
+            self.message = text("Stop recording first").to_string();
+            return;
+        }
+        if let Some((p, queued)) = m.queue.pop_front() {
+            let source = app.engine.session_arc();
+            let id = soundcraft_model::ClipId(p["clip"].as_u64().unwrap_or_default());
+            let same = queued.find_clip(id).zip(source.find_clip(id)).is_some_and(|((t, a), (u, b))| {
+                t == u
+                    && a == b
+                    && a.source().is_some_and(|src| queued.pool.get(src).zip(source.pool.get(src)).is_some_and(|(x, y)| Arc::ptr_eq(x, y)))
+            });
+            if !same || source.sample_rate != queued.sample_rate {
+                m.queue.clear();
+                self.message = text("Queued recording changed. Select the clips again.").to_owned();
+                return;
+            }
+            let flag = Arc::new(AtomicBool::new(false));
+            let cancel = flag.clone();
+            let percent = Arc::new(AtomicUsize::new(0));
+            let progress = percent.clone();
+            let folder = p["output_folder"].as_str().unwrap_or_default().to_string();
+            let (tx, result) = mpsc::channel();
+            let id = p["clip"].as_u64().unwrap_or_default();
+            let output = (!folder.trim().is_empty()).then(|| std::path::Path::new(&folder).join(format!("karaoke-{id}.wav")));
+            let destination = output.clone();
+            match std::thread::Builder::new().spawn(move || {
+                let res = stems::extended(source, p, || cancel.load(Ordering::Relaxed), |v| progress.store(v, Ordering::Relaxed));
+                let res = res.and_then(|data| match destination {
+                    Some(path) if !cancel.load(Ordering::Relaxed) => data.stage_karaoke(&path),
+                    _ => Ok(data),
+                });
+                let _ = tx.send(res.map_err(|e| e.to_string()));
+            }) {
+                Ok(_) => {
+                    m.active = Some(Active { output, flag, percent, started: std::time::Instant::now(), result });
+                    ui.ctx().request_repaint();
+                }
+                Err(e) => {
+                    self.message = e.to_string();
+                    m.queue.clear();
+                }
+            }
+        }
+    }
+}

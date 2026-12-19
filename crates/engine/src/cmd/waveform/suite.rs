@@ -1,0 +1,202 @@
+//! Offline renders. UI jobs use immutable snapshots and install a single undoable edit.
+use super::{AudioBuffer, EDIT, Engine, FileFormat, Result, Session, Value, bad, files, json};
+use std::sync::Arc;
+pub struct Render {
+    source: Arc<Session>,
+    params: Value,
+    pub report: Value,
+    pub(super) audio: Vec<Vec<f32>>,
+}
+impl Render {
+    pub(super) fn sample_rate(&self) -> u32 {
+        self.source.sample_rate.hz()
+    }
+    pub fn current(&self, e: &Engine) -> bool {
+        if e.transport.recording {
+            return false;
+        }
+        if Arc::ptr_eq(&self.source, &e.session_arc()) {
+            return true;
+        }
+        let current = e.session();
+        let same = |id: u64| {
+            let id = soundcraft_model::ClipId(id);
+            let Some((track, c)) = self.source.find_clip(id) else { return false };
+            let Some((now, clip)) = current.find_clip(id) else { return false };
+            track == now
+                && c == clip
+                && c.source().is_some_and(|src| self.source.pool.get(src).zip(current.pool.get(src)).is_some_and(|(a, b)| Arc::ptr_eq(a, b)))
+        };
+        self.source.sample_rate == current.sample_rate
+            && self.params["clip"].as_u64().is_some_and(same)
+            && self.params["reference"].as_u64().is_none_or(|id| id == 0 || same(id))
+    }
+    pub fn install(self, e: &mut Engine) -> Result<Value> {
+        if !self.current(e) {
+            return Err(bad(EDIT, "Audio changed during processing"));
+        }
+        let p = self.params.clone();
+        e.wave_render = Some(self);
+        let r = e.execute("clip.wave_process", &p);
+        e.wave_render = None;
+        r
+    }
+    pub fn preview(self) -> Result<(Session, soundcraft_time::Range)> {
+        use soundcraft_model::{ChannelFormat, Clip, TrackKind};
+        let mut s = Session { sample_rate: self.source.sample_rate, ..Session::default() };
+        let id = super::clip_id(&self.params, EDIT)?;
+        let (_, original) = self.source.find_clip(id).ok_or_else(|| bad(EDIT, "Missing clip"))?;
+        let at = original
+            .start
+            .saturating_add((files::page_number(&self.params)? * files::PAGE) as i64)
+            .saturating_add(self.params["start"].as_i64().unwrap_or_default());
+        let len = self.audio[0].len() as i64;
+        let format = if self.audio.len() == 1 { ChannelFormat::Mono } else { ChannelFormat::Stereo };
+        let rate = s.sample_rate.hz();
+        let src = crate::io::add_source(&mut s, "Preview", AudioBuffer { sample_rate: rate, channels: self.audio }, None, FileFormat::Wav);
+        let tid = s.add_track(TrackKind::Audio, format, None);
+        let id = s.new_clip_id();
+        crate::edit::place_clip(&mut s, tid, Clip::audio(id, "Preview", src, 0, at, len));
+        Ok((s, soundcraft_time::Range::new(at, at.saturating_add(len))))
+    }
+}
+
+pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Render> {
+    if crate::file_access::current().is_some_and(|r| !r.is_local()) {
+        return Err(bad(EDIT, "Start the local processor outside automation"));
+    }
+    if params.get("channel").is_some_and(|v| v != "both") {
+        return Err(bad(EDIT, "Studio processes all channels"));
+    }
+    let input = files::interval(&source, &params)?;
+    if input.sample_rate < 8000 || input.sample_rate > 192000 || input.channels[0].len() < 128 {
+        return Err(bad(EDIT, "Select at least 128 samples at 8 to 192 kHz"));
+    }
+    let mut config = params.clone();
+    if params["tool"] == "master"
+        && let Some(data) = super::master::reference(&source, &params)?
+    {
+        config["profile"] = process(&data, &json!({"tool":"master"}), &cancel)?.0["profile"].clone();
+    }
+    let (mut report, mut audio) = process(&input, &config, &cancel)?;
+    if params["tool"] == "master" {
+        super::master::level(&mut audio, input.sample_rate, &params, &mut report)?;
+    }
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
+    }
+    Ok(Render { source, params, report, audio })
+}
+
+#[cfg(not(any(windows, unix)))]
+fn process(_: &AudioBuffer, _: &Value, _: impl Fn() -> bool) -> Result<(Value, Vec<Vec<f32>>)> {
+    Err(bad(EDIT, "Requires desktop processing"))
+}
+#[cfg(any(windows, unix))]
+fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<(Value, Vec<Vec<f32>>)> {
+    let script = match p["tool"].as_str() {
+        Some("studio_voice") => include_str!("studio_voice.py"),
+        Some("word_cuts") => include_str!("word_cuts.py"),
+        Some("arrange") => concat!(include_str!("studio_voice.py"), "\n", include_str!("arrange.py")),
+        Some("tune") => include_str!("tune.py"),
+        Some("essential") => concat!(include_str!("studio_voice.py"), "\n", include_str!("essential.py")),
+        Some("master") => include_str!("master.py"),
+        _ => return Err(bad(EDIT, "Unknown audio tool")),
+    };
+    if p["tool"] == "arrange" {
+        let refs: Vec<_> = input.channels.iter().map(Vec::as_slice).collect();
+        let grid = soundcraft_dsp::spectral_edit::beats::detect(&refs, input.sample_rate)
+            .ok_or_else(|| bad(EDIT, "Select several bars with a clear pulse"))?;
+        let (first, m) = grid.meter.unwrap_or((0, 4));
+        let mut bars: Vec<_> = grid.beats.iter().skip(first).step_by(m).copied().collect();
+        let end = input.channels[0].len();
+        if let Some(&last) = bars.last() {
+            let step = grid.beats.windows(2).last().map_or(0, |p| p[1] - p[0]);
+            if (end - last).abs_diff(m * step) < step / 4 {
+                bars.push(end);
+            }
+        }
+        let mut config = p.clone();
+        config["bars"] = json!(bars);
+        let (report, audio) = crate::io::neural::render(input, &config, script, &cancel)?;
+        let n = report["target"]
+            .as_u64()
+            .filter(|v| *v > 0 && *v <= super::MAX_SAMPLES as u64 / input.channels.len() as u64)
+            .ok_or_else(|| bad(EDIT, "Invalid arrangement length"))?;
+        let ratio = n as f64 / audio[0].len() as f64;
+        if !(0.1..=10.).contains(&ratio) {
+            return Err(bad(EDIT, "Arrangement outside stretch range"));
+        }
+        if p["plan_only"] == true {
+            return Ok((report, audio));
+        }
+        let audio =
+            soundcraft_dsp::offline::stretch_cancellable(&audio, ratio, input.sample_rate as f32, cancel).ok_or_else(|| bad(EDIT, "Cancelled"))?;
+        return Ok((report, audio));
+    }
+    crate::io::neural::render(input, p, script, cancel)
+}
+
+pub(super) fn analyze(e: &mut Engine, p: &Value) -> Result<Value> {
+    let mut request = p.clone();
+    request["plan_only"] = json!(true);
+    Ok(prepare(e.session_arc(), request, synchronous_deadline())?.report)
+}
+pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
+    if e.transport.recording {
+        return Err(bad(EDIT, "Stop recording first"));
+    }
+    if !matches!((p["start"].as_i64(),p["end"].as_i64()),(Some(a),Some(b)) if a>=0 && b>a) {
+        return Err(bad(EDIT, "Select a nonempty interval"));
+    }
+    let id = super::clip_id(p, EDIT)?;
+    if e.session().find_clip(id).is_some_and(|(_, clip)| crate::edit::locked(clip)) {
+        return Err(bad(EDIT, "Locked clip"));
+    }
+    if p["plan_only"] == true {
+        return Err(bad(EDIT, "Cannot install a plan"));
+    }
+    let job = match e.wave_render.take() {
+        Some(job) => job,
+        None => prepare(e.session_arc(), p.clone(), synchronous_deadline())?,
+    };
+    let report = job.report.clone();
+    let frames = job.audio[0].len();
+    let mut local = p.clone();
+    local["operation"] = json!("prepared");
+    e.wave_render = Some(job);
+    let result = super::edit(e, &local);
+    e.wave_render = None;
+    let mut v = result?;
+    v["report"] = report;
+    v["frames"] = json!(frames);
+    Ok(v)
+}
+pub(super) fn replace(e: &mut Engine, channels: &mut [Vec<f32>], range: std::ops::Range<usize>) -> Result<()> {
+    let job = e.wave_render.take().ok_or_else(|| bad(EDIT, "Render missing"))?;
+    let frames = job.audio[0].len();
+    if job.audio.len() != channels.len() || channels[0].len() - range.len() + frames > super::MAX_SAMPLES / channels.len() {
+        return Err(bad(EDIT, "Output exceeds waveform capacity"));
+    }
+    for (ch, out) in channels.iter_mut().zip(job.audio) {
+        ch.splice(range.clone(), out);
+    }
+    Ok(())
+}
+
+// Synchronous automation shares the dispatch loop. Leave headroom for the reply.
+// Background jobs use their own cancellation token instead.
+fn synchronous_deadline() -> impl Fn() -> bool {
+    #[cfg(not(target_arch = "wasm32"))]
+    let start = std::time::Instant::now();
+    move || {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            start.elapsed() >= std::time::Duration::from_secs(80)
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            false
+        }
+    }
+}

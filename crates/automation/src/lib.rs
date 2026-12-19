@@ -229,9 +229,9 @@ pub struct Remote {
     last_reply: Option<std::time::Instant>,
 }
 
-/// The app answers within 90 s (it replies `timeout` itself after that), so a longer silence
+/// Admitted waveform writes may take two 90-second reply intervals. A longer silence
 /// means the reply is lost or late.
-const READ_TIMEOUT: Duration = Duration::from_secs(120);
+const READ_TIMEOUT: Duration = Duration::from_secs(210);
 
 impl Remote {
     /// A client for the app at `target`; it connects on the first request.
@@ -328,7 +328,15 @@ impl Remote {
         if let Some(max) = self.max_request.filter(|max| line.len() > *max) {
             return Err((RemoteError::TooLarge { max }, false));
         }
+        let timeout = if method == "engine.execute"
+            && matches!(params.get("command").and_then(Value::as_str), Some("clip.wave_stems" | "clip.wave_process" | "clip.wave_analyze"))
+        {
+            Duration::from_secs(3610)
+        } else {
+            self.read_timeout
+        };
         let (w, r) = self.connection().map_err(|e| (e, false))?;
+        r.get_ref().set_read_timeout(Some(timeout)).map_err(|e| (e.into(), false))?;
         writeln!(w, "{line}").map_err(|e| (e.into(), false))?;
         let mut buf = String::new();
         r.read_line(&mut buf).map_err(|e| (e.into(), true))?;
