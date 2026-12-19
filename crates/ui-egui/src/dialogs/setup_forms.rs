@@ -31,10 +31,11 @@ pub(super) fn stays_open(hosted: Option<Hosted>, closed: &Closed, d: &Dialog, id
 
 /// Which of its command's dialogs `d` is: each memory-location dialog is its own (a new location, or an edit of one), a
 /// rename form is the one for its track or clips as they were when it opened (`ids_epoch`, which counts the session's
-/// replacements and Undo/Redo steps: either can reuse the ids), and a setup form is the one of its command.
+/// replacements and Undo/Redo steps: either can reuse the ids). The MIDI filter also belongs to the session it edits.
 fn instance(d: &Dialog, ids_epoch: u64) -> u64 {
     match d {
         Dialog::MemoryLocation(l) => l.serial(),
+        Dialog::MidiInputFilter { .. } => ids_epoch,
         d if rename_forms::handles(d) => {
             use std::hash::{Hash, Hasher};
             let mut h = std::hash::DefaultHasher::new();
