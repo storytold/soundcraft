@@ -230,6 +230,15 @@ pub fn install(ctx: &egui::Context, system_fonts: bool) {
     craft_ui::fonts::load(ctx, fonts);
 }
 
+/// Adds real Han glyphs to an initialized headless fixture without depending on system fonts.
+#[cfg(test)]
+pub(crate) fn add_bundled_han_for_test(ctx: &egui::Context) {
+    let families = ctx.fonts(|fonts| {
+        fonts.definitions().families.keys().cloned().map(|family| egui::InsertFontFamily { family, priority: egui::FontPriority::Lowest }).collect()
+    });
+    ctx.add_font(egui::FontInsert::new("test-bundled-han", FontData::from_static(BUNDLED_HAN), families));
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
