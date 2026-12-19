@@ -39,6 +39,25 @@ impl SoundApp {
         }
     }
 
+    /// Hands a note `midi.audition` sent to the host to the player now, if nothing has to go before
+    /// it; `sent` stays true only when it is in the player's queue.
+    fn hand_off_audition(&mut self, id: &str, v: &mut Value) {
+        if id == "midi.audition" && v["sent"] == true {
+            if !self.auditions_can_go_now() {
+                // A transport command or a session update is ahead of it: it goes after
+                // them, at the end of this frame ([`Self::logic`]).
+                v["sent"] = Value::Bool(false);
+                v["pending"] = Value::Bool(true);
+                v["reason"] = Value::from("pending");
+                v["message"] = Value::from("the note goes to the audio engine at the end of this frame, after the commands before it");
+            } else if !self.forward_auditions() {
+                v["sent"] = Value::Bool(false);
+                v["reason"] = Value::from("queue_full");
+                v["message"] = Value::from("too many notes were waiting to sound: this one was dropped, and every auditioned note released");
+            }
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -98,22 +117,7 @@ impl SoundApp {
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
             Ok(mut v) => {
-                // A note the engine sent to the host goes to the player now, if nothing has to go
-                // before it; `sent` is true only when it is in the player's queue.
-                if id == "midi.audition" && v["sent"] == true {
-                    if !self.auditions_can_go_now() {
-                        // A transport command or a session update is ahead of it: it goes after
-                        // them, at the end of this frame ([`Self::logic`]).
-                        v["sent"] = Value::Bool(false);
-                        v["pending"] = Value::Bool(true);
-                        v["reason"] = Value::from("pending");
-                        v["message"] = Value::from("the note goes to the audio engine at the end of this frame, after the commands before it");
-                    } else if !self.forward_auditions() {
-                        v["sent"] = Value::Bool(false);
-                        v["reason"] = Value::from("queue_full");
-                        v["message"] = Value::from("too many notes were waiting to sound: this one was dropped, and every auditioned note released");
-                    }
-                }
+                self.hand_off_audition(id, &mut v);
                 self.dialogs.session_changed(self.engine.session());
                 self.note_fingering(id, &params, &v);
                 if let Some((target, before)) = pre_fader_before {
