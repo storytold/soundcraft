@@ -334,8 +334,7 @@ impl SoundApp {
         });
         // A loop take stopped before the middle of its first pass is discarded.
         let loop_audio = plan.pass.is_some() && !takes.is_empty();
-        let placed = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
-        let ids = &placed.clips;
+        let mut placed = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -355,7 +354,11 @@ impl SoundApp {
         let midi_start = self.record_start.saturating_sub(std::mem::take(&mut self.record_heard_lag)).max(0);
         let (midi_range, midi_kind) =
             super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
-        let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
+        let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !placed.clips.is_empty(), midi_confirmed, midi_kind);
+        // The MIDI of the pass has joined the "Record" step; the new playlists of a loop
+        // recording follow as a step of their own, which the first Undo takes back.
+        soundcraft_engine::io::add_loop_playlists(&mut self.engine, &mut placed);
+        let ids = &placed.clips;
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
             if ids.is_empty() && loop_audio { loop_take_not_placed(&placed.load_errors) } else { loop_takes_placed(&placed) }
         } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
@@ -700,9 +703,10 @@ mod tests {
     }
 
     /// Loop Record goes by Create New Playlists when Loop Recording as it is when recording
-    /// starts: off, the takes stay off the playlists but the last one, on the track's playlist;
-    /// on, each take is also copied to a new playlist. The playlist that was active stays active
-    /// either way, and the status counts the takes.
+    /// starts: off, the takes stay off the playlists but the last one, on the track's playlist,
+    /// and one Undo takes the recording back; on, each take but the last is also copied to a new
+    /// playlist, as a second step that the first Undo takes back alone. The playlist that was
+    /// active stays active either way, and the status counts the takes.
     #[test]
     fn loop_record_follows_the_new_playlists_preference() {
         for new_playlists in [false, true] {
@@ -722,12 +726,22 @@ mod tests {
             // A change while recording is for the next recording.
             app.ui.loop_record_new_playlists = !new_playlists;
             app.engine.transport.recording = true;
+            let steps = app.engine.undo_history().len();
             app.finish_recording();
             let t = app.engine.session().track(track).unwrap();
             assert_eq!(t.active_playlist, 0, "the main playlist stays active");
-            assert_eq!(t.playlists.len(), if new_playlists { 4 } else { 1 });
+            assert_eq!(t.playlists.len(), if new_playlists { 3 } else { 1 }, "the main playlist and one per earlier take");
             assert_eq!(t.clips().len(), 1, "the last take, on the main playlist");
             assert!(app.ui.status.contains('3'), "three takes: {}", app.ui.status);
+            let added: Vec<_> = app.engine.undo_history()[steps..].to_vec();
+            assert_eq!(added, if new_playlists { vec!["Record", "New Playlists"] } else { vec!["Record"] });
+            if new_playlists {
+                app.run("edit.undo", json!({})).unwrap();
+                let t = app.engine.session().track(track).unwrap();
+                assert_eq!((t.playlists.len(), t.clips().len()), (1, 1), "the first undo removes just the new playlists");
+            }
+            app.run("edit.undo", json!({})).unwrap();
+            assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "then the recording is undone");
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
