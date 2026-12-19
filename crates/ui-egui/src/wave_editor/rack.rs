@@ -27,7 +27,10 @@ impl Editor {
                     }
                 }
             }
-        } else if ui.add_enabled(!self.studio.rack.slots.is_empty(), egui::Button::new(text("Live preview"))).clicked() {
+        } else if ui
+            .add_enabled((1..=soundcraft_model::INSERT_SLOTS).contains(&self.studio.rack.slots.len()), egui::Button::new(text("Live preview")))
+            .clicked()
+        {
             self.studio.rack.follow = false;
             self.studio.rack.dirty = false;
             self.message = self.start_live(app, p).err().unwrap_or_default();

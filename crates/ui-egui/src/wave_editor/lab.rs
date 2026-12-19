@@ -7,6 +7,8 @@ use std::sync::{
 };
 
 struct Job {
+    channel: String,
+    transport: u64,
     flag: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<Render, String>>,
     action: Action,
@@ -105,21 +107,33 @@ impl Editor {
         {
             map.extend(extra.clone());
         }
+        params["channel"] = json!("both");
         params["tool"] = json!(tool);
+        let serial = app.engine.session_serial();
         let source = app.engine.session_arc();
         let flag = Arc::new(AtomicBool::new(false));
         let cancel = flag.clone();
         let mut p = params.clone();
+        if tool == "word_cuts" && matches!(action, Action::Analyze) {
+            p["words"] = Value::Null;
+            for key in ["fillers", "repeats", "pauses"] {
+                p[key] = json!(false);
+            }
+        }
         if tool == "arrange" && matches!(&action, Action::Analyze) {
             p["plan_only"] = json!(true);
         }
         let (tx, result) = mpsc::channel();
+        let scope = soundcraft_engine::file_access::current();
         match std::thread::Builder::new().spawn(move || {
-            let _ = tx.send(prepare(source, p, || cancel.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
+            soundcraft_engine::file_access::confine(scope.as_ref(), || {
+                let _ = tx.send(prepare(serial, source, p, || cancel.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
+            })
         }) {
             Ok(_) => {
                 self.message.clear();
-                self.studio.lab.job = Some(Job { flag, result, action, params });
+                self.studio.lab.job =
+                    Some(Job { channel: self.tools.channel.to_string(), transport: app.wave_transport, flag, result, action, params });
                 ui.ctx().request_repaint();
             }
             Err(e) => self.message = e.to_string(),
@@ -150,6 +164,8 @@ impl Editor {
         let p = &job.params;
         if self.band.is_some()
             || self.tools.mode != super::Mode::Rectangle
+            || job.channel != self.tools.channel
+            || (matches!(job.action, Action::Preview) && job.transport != app.wave_transport)
             || !render.current(&app.engine)
             || p["page"] != self.page
             || p["start"] != self.selection.start
@@ -169,6 +185,13 @@ impl Editor {
         {
             self.message = text("Processor settings changed").to_owned();
             return;
+        }
+        if tool == "word_cuts" && matches!(job.action, Action::Analyze) {
+            let cfg = &mut self.studio.lab.config[tool];
+            cfg["words"] = render.report["source_words"].clone();
+            for key in ["fillers", "repeats", "pauses"] {
+                cfg[key] = json!(false);
+            }
         }
         self.studio.lab.reports[tool] = render.report.clone();
         self.message = match job.action {

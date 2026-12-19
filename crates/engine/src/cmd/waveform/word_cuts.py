@@ -4,7 +4,10 @@ def transcribe(x, rate, p):
     import whisper
     torch.set_num_threads(min(4, os.cpu_count() or 1))
     model = whisper.load_model(str(checked("tiny.pt", "65147644a518d12f04e32d6f3b26facc3f8dd46e5390956a9424a650c0ce22b9")), device="cpu")
-    mono = convert(x.mean(axis=0), rate, 16000)
+    mix = x.mean(axis=0)
+    if np.mean(mix**2) < .05 * np.max(np.mean(x**2,axis=1)):
+        mix = x[np.argmax(np.mean(x**2,axis=1))]
+    mono = convert(mix, rate, 16000)
     result = model.transcribe(mono, fp16=False, word_timestamps=True, temperature=0,
                               condition_on_previous_text=False, language=p.get("language") or None, verbose=None)
     words = []
@@ -68,15 +71,29 @@ def process(x, rate, p):
         keep[a:b] = False
     for a,b in protected:
         keep[a:b] = True
-    if not keep.any():
+    if not any(b > a for a,b in protected):
         raise ValueError("Keep at least one word")
     y = x[:,keep].copy()
     cuts = np.flatnonzero(np.diff(np.flatnonzero(keep))>1)+1
-    for at in cuts:
-        n = min(rate//250, at, y.shape[1]-at)
-        fade = np.linspace(0,1,n)
-        y[:, at-n:at] *= 1-fade
-        y[:, at:at+n] *= fade
+    # Limit each side to unprotected samples in its own retained run.
+    mask = np.zeros(len(keep),dtype=bool)
+    for a,b in protected:
+        mask[a:b] = True
+    mask = mask[keep]
+    for i,at in enumerate(cuts):
+        left = (cuts[i-1]+at+1)//2 if i else 0
+        right = (cuts[i+1]+at)//2 if i+1<len(cuts) else len(mask)
+        lo,hi = max(left,at-rate//250),min(right,at+rate//250)
+        before = np.flatnonzero(mask[lo:at])
+        after = np.flatnonzero(mask[at:hi])
+        if len(before):
+            lo += before[-1]+1
+        if len(after):
+            hi = at+after[0]
+        if at-lo>=2:
+            y[:,lo:at] *= np.linspace(1,0,at-lo)
+        if hi-at>=2:
+            y[:,at:hi] *= np.linspace(0,1,hi-at)
     clock = np.concatenate(([0], np.cumsum(keep)))
     edited = []
     for w in words:

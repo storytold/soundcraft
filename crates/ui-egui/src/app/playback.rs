@@ -33,6 +33,7 @@ impl SoundApp {
         if self.wave_origin.is_some() {
             self.stop_play();
         }
+        self.wave_transport = self.wave_transport.wrapping_add(1);
         self.live_rack = None;
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc(), self.engine.state_generations());
@@ -62,6 +63,7 @@ impl SoundApp {
         if self.engine.transport.recording {
             return Err(crate::localization::text("Stop recording first").to_owned());
         }
+        self.wave_transport = self.wave_transport.wrapping_add(1);
         self.live_rack = None;
         if self.player.as_ref().is_some_and(|p| !p.audition_available()) {
             return Err(crate::localization::text("Reconnect audio output before starting a preview").to_owned());
@@ -70,13 +72,14 @@ impl SoundApp {
         if self.wave_origin.is_none() {
             self.engine.transport.playing = false;
             self.write_automation();
-            if self.engine.revision != self.last_rev
+            if (self.engine.revision != self.last_rev || self.last_gen_count != self.engine.state_generation_count())
                 && let Some(player) = &self.player
             {
                 player.update_session(self.engine.session_arc(), self.engine.state_generations());
             }
         }
         // This preview already reflects edits made before its admission.
+        self.last_gen_count = self.engine.state_generation_count();
         self.last_rev = self.engine.revision;
         self.wave_origin.get_or_insert(self.engine.transport.position);
         let looped = Some(range).filter(|r| soundcraft_playback::loops(*r));
@@ -96,6 +99,7 @@ impl SoundApp {
     }
 
     pub(crate) fn stop_play(&mut self) {
+        self.wave_transport = self.wave_transport.wrapping_add(1);
         self.live_rack = None;
         if let Some(p) = &self.player {
             // Half-speed is a separate command. Stop must not leave that rate for the next Play.
@@ -531,6 +535,7 @@ impl SoundApp {
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
+            self.wave_transport = self.wave_transport.wrapping_add(1);
             if self.wave_origin.is_some() && !matches!(r, TransportRequest::ResetSession | TransportRequest::AllNotesOff) {
                 self.stop_play();
                 if matches!(r, TransportRequest::Stop | TransportRequest::Pause | TransportRequest::TogglePlay) {
@@ -540,6 +545,7 @@ impl SoundApp {
             match r {
                 TransportRequest::ResetSession => {
                     self.wave_origin = None;
+                    self.wave_transport = self.wave_transport.wrapping_add(1);
                     self.live_rack = None;
                     if let Some(p) = &self.player {
                         p.stop();

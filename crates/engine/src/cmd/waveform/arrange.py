@@ -39,7 +39,7 @@ def process(x, rate, p):
     inside = target*rate - (x.shape[1]-b[-1]+b[0])
     count = round(inside/np.mean(np.diff(b)))
     count=max(2,min(count,512))
-    if inside<=0 or target*rate*x.shape[0]>16777216:
+    if target*rate*x.shape[0]>16777216:
         raise ValueError("Choose a target within the page with room for two bars and the tail")
     bars = [x[:,a:z] for a,z in zip(b,b[1:])]
     features = np.stack([profile(v,rate) for v in bars])
