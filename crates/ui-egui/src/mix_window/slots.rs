@@ -12,7 +12,7 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
     let (id, slot) = (track.id, soundcraft_mix::INSTRUMENT_SLOT);
     let ins = track.instrument.as_ref();
     let info = ins.and_then(|i| plugin_info(&i.plugin));
-    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), Sense::click());
+    let resp = ui.interact(r, ui.scope_id().with(("instrument", id.0)), super::insert_drag::sense(ins.is_some()));
     // A filled slot's name starts with the plugin name it shows.
     let whose = crate::localized_format!("Instrument for {}", track.name);
     let name = info.map_or_else(|| whose.clone(), |info| format!("{}, {whose}", info.short_name));
@@ -29,8 +29,16 @@ pub(crate) fn instrument_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, r:
         let keep = OPEN_EXTRA_WINDOW.held(ui.input(|i| i.modifiers));
         crate::plugin_windows::slot_click(app, (id, slot), keep, resp.id);
     }
-    let menu_resp =
-        if used { resp.clone().on_hover_text(crate::localization::text("Click: open instrument · right-click: change")) } else { resp.clone() };
+    super::instrument_drag::drag_and_drop(app, ui, &resp, r, crate::InstrumentDrag { track: id }, used);
+    let menu_resp = if used {
+        let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
+        resp.clone().on_hover_text(crate::localized_format!(
+            "Click: open instrument · right-click: change · drag to another instrument track to move it · {alt}drag to copy it",
+            alt = alt
+        ))
+    } else {
+        resp.clone()
+    };
     // A used slot's click opens its instrument's window, so its menu is a right-click away; from the keyboard,
     // Shift+F10 or the Menu key opens that menu under the slot instead of at the pointer.
     let by_key_id = resp.id.with("menu-by-key");
@@ -196,6 +204,7 @@ pub(crate) fn insert_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: 
     }
     note_slot(ui, id, slot, r, used);
     super::insert_drag::drag_and_drop(app, ui, &resp, r, crate::InsertDrag { track: id, slot }, used);
+    super::instrument_drag::refuse_on_insert_slot(app, ui, &resp, r, id, slot);
     let command = ui.input(|i| i.modifiers.command);
     // Only a plain click is the dot's own: with Cmd/Ctrl, or a right-click, it acts as the rest of the slot.
     let dot_clicked = dot.as_ref().is_some_and(egui::Response::clicked);

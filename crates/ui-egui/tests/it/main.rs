@@ -33,6 +33,7 @@ mod insert_bypass_gestures;
 mod insert_drag;
 mod insert_instruments;
 mod insert_on_many_tracks;
+mod instrument_drag;
 mod key_families;
 mod long_menu_scroll;
 mod marker_dialog;

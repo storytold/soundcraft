@@ -339,6 +339,11 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
         }
         ui.separator();
     }
+    // A set instrument can move even when its plugin's details aren't known on this system.
+    if current.is_some() {
+        super::instrument_drag::move_or_copy_menus(app, ui, id);
+        ui.separator();
+    }
     let favorite = favorites(ui, &marks, true);
     if let Some(plugin) = instrument_list(ui, &marks).or(favorite) {
         run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
