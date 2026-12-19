@@ -290,7 +290,7 @@ impl Vst3Plugin {
 
     fn normalized_from_plain(&self, i: usize, v: f32) -> Option<f64> {
         let pi = self.info.params.get(i)?;
-        let span = f64::from(pi.max - pi.min);
+        let span = f64::from(pi.max) - f64::from(pi.min);
         let linear = if span > 0.0 { (f64::from(v) - f64::from(pi.min)) / span } else { 0.0 };
         let n = match self.maps.get(i)? {
             Mapping::Stepped(steps) if *steps > 0.0 => f64::from(v) / steps,
@@ -670,7 +670,7 @@ impl Vst3Editor {
     fn normalized(&self, i: usize, v: f32) -> Option<f64> {
         let pi = self.info.params.get(i)?;
         let id = *self.ids.get(i)?;
-        let span = f64::from(pi.max - pi.min);
+        let span = f64::from(pi.max) - f64::from(pi.min);
         let linear = if span > 0.0 { (f64::from(v) - f64::from(pi.min)) / span } else { 0.0 };
         let n = match self.maps.get(i)? {
             Mapping::Stepped(steps) if *steps > 0.0 => f64::from(v) / steps,
