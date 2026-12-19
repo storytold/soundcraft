@@ -1474,3 +1474,9 @@ automation	trim	微调
 	The end is not a position.	终点不是有效位置。
 	The start is not a position.	起点不是有效位置。
 	Yellow	黄色
+	This session is empty	此会话为空
+	Add a track, bring in audio or record to begin.	添加轨道、导入音频或录音即可开始。
+	New Track…	新建轨道…
+	Import Audio…	导入音频…
+	Record on a New Track	在新轨道上录音
+	Open {name}	打开 {name}

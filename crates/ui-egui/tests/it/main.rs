@@ -22,6 +22,7 @@ mod docking_workflows;
 mod edit_menu;
 mod edit_modes;
 mod edit_window_headers;
+mod empty_session_hint;
 mod focused_dialog_buttons;
 mod group_dialog;
 mod groups_list_actions;
