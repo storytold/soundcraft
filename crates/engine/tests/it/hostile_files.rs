@@ -4,7 +4,9 @@
 use proptest::prelude::*;
 use serde_json::{Value, json};
 use soundcraft_engine::{Engine, EngineError, autosave, demo::demo_engine, io};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use tempfile::TempDir;
 
 /// Values a damaged file may hold where the writer put another: the ends of each number range,
 /// strings that name other places, and values of the wrong kind.
@@ -69,16 +71,26 @@ fn damaged(good: &Value, picks: &[(u32, u8)], keep: u16) -> Vec<u8> {
     bytes
 }
 
-fn scratch(tag: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("soundcraft-hostile-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
-    dir
+/// A scratch folder, removed when the guard drops, also when a case fails.
+fn scratch(tag: &str) -> TempDir {
+    tempfile::Builder::new().prefix(&format!("soundcraft-hostile-{tag}-")).tempdir().unwrap()
 }
 
-fn renders_finite(e: &Engine) -> bool {
-    let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(0, 4 * 48_000), 512);
-    out.iter().flatten().all(|x| x.is_finite())
+fn clip_ids(e: &Engine) -> HashSet<u64> {
+    e.session().tracks.iter().flat_map(|t| t.clips()).map(|c| c.id.0).collect()
+}
+
+/// The first 4 s, and 4 s from the start of each clip not in `before`: a damaged start can place
+/// what was brought in far past the first window.
+fn renders_finite(e: &Engine, before: &HashSet<u64>) -> bool {
+    let mut from = vec![0];
+    from.extend(e.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| !before.contains(&c.id.0)).map(|c| c.start));
+    from.sort_unstable();
+    from.dedup();
+    from.into_iter().all(|at| {
+        let out = soundcraft_mix::render_range(e.session(), soundcraft_time::Range::new(at, at.saturating_add(4 * 48_000)), 512);
+        out.iter().flatten().all(|x| x.is_finite())
+    })
 }
 
 /// A clip group file of a clip from each demo track, with its audio folder.
@@ -127,32 +139,32 @@ proptest! {
     #[test]
     fn damaged_clip_group_files_import_or_fail_cleanly(picks in picks(), keep in 960u16..1400) {
         let dir = scratch("scgrp");
-        let (path, good) = clip_group(&dir);
+        let (path, good) = clip_group(dir.path());
         std::fs::write(&path, damaged(&good, &picks, keep)).unwrap();
         let mut e = demo_engine();
+        let before = clip_ids(&e);
         let imported = e.execute("file.import_clip_groups", &json!({"path": path, "at": 96_000, "track": "Bass"}));
         // `execute` turns a panic in the command into `Internal`: that is a crash, not a refusal.
         prop_assert!(!matches!(imported, Err(EngineError::Internal(..))), "{imported:?}");
         if imported.is_ok() {
-            prop_assert!(renders_finite(&e));
+            prop_assert!(renders_finite(&e, &before));
             e.undo();
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn damaged_track_presets_load_or_fail_cleanly(picks in picks(), keep in 960u16..1400) {
         let dir = scratch("preset");
-        let path = dir.join("damaged.json");
-        std::fs::write(&path, damaged(&track_preset(&dir), &picks, keep)).unwrap();
+        let path = dir.path().join("damaged.json");
+        std::fs::write(&path, damaged(&track_preset(dir.path()), &picks, keep)).unwrap();
         let mut e = demo_engine();
+        let before = clip_ids(&e);
         let tracks: Vec<u64> = e.session().tracks.iter().map(|t| t.id.0).collect();
         let loaded = e.execute("track.load_preset", &json!({"path": path, "tracks": tracks}));
         prop_assert!(!matches!(loaded, Err(EngineError::Internal(..))), "{loaded:?}");
         if loaded.is_ok() {
-            prop_assert!(renders_finite(&e));
+            prop_assert!(renders_finite(&e, &before));
         }
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// The recording plan and the take's header are both damaged; the take's path is left alone,
@@ -165,7 +177,7 @@ proptest! {
         take_keep in 0usize..12_000,
     ) {
         let base = scratch("recovery");
-        let root = base.join("Autosave");
+        let root = base.path().join("Autosave");
         let (dir, plan, take, mut take_bytes) = crashed_recording(&root);
         let picks: Vec<_> = picks.into_iter().filter(|(at, _)| {
             let mut all = Vec::new();
@@ -181,9 +193,8 @@ proptest! {
         if let Some(left) = autosave::leftovers(&root).first() {
             let mut e = Engine::default();
             if autosave::recover(&mut e, left).is_ok() {
-                prop_assert!(renders_finite(&e));
+                prop_assert!(renders_finite(&e, &HashSet::new()));
             }
         }
-        let _ = std::fs::remove_dir_all(&base);
     }
 }
