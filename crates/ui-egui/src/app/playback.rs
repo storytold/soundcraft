@@ -52,6 +52,11 @@ impl SoundApp {
         self.countoff_lost = None;
         if let Some(p) = &self.player {
             p.update_session(self.engine.session_arc());
+            // One round for both places: a second call would replace the first one's cues.
+            match looped {
+                Some(l) => soundcraft_mix::cue_streams(self.engine.session(), &[from, l.start]),
+                None => soundcraft_mix::cue_streams(self.engine.session(), &[from]),
+            }
             p.play_counted(from, end, looped, countoff);
         } else {
             self.sim = Some((from, end, looped));
@@ -85,17 +90,19 @@ impl SoundApp {
             p.set_speed(1.0);
             p.stop();
         }
+        // Stopped before the takes are placed: a long take then plays from its file, which the
+        // engine opens only once the transport no longer runs.
+        self.engine.transport.playing = false;
         if self.engine.transport.recording {
             // Nothing was played inside a pass stopped during its count-off: what the input and
-            // the keys took in meanwhile goes (Pro Tools Reference Guide p. 788 step 9: recording
-            // begins once the count-off is over, and here it never was).
+            // the keys took in meanwhile goes. Recording only begins once the count-off is over,
+            // and here it never was.
             self.finish_pass(counted_pass.then(|| crate::localization::text("Stopped during the count-off: nothing was recorded.")));
         }
         self.end_countoff();
         self.sim = None;
         self.sim_countoff = 0;
         self.play_loop = None;
-        self.engine.transport.playing = false;
         self.engine.transport.recording = false;
         if armed {
             // Nothing played: the selection and the view are not a playback stop's to move.
@@ -132,7 +139,7 @@ impl SoundApp {
 
     /// Record Ready: the Record button was pressed with the transport stopped. The Record buttons
     /// flash and nothing moves; Play, Space or `transport.play` start the pass, Record again or
-    /// Stop leave it (Pro Tools Reference Guide p. 788 steps 7 and 9).
+    /// Stop leave it without recording.
     pub fn record_ready(&self) -> bool {
         self.engine.transport.record_ready
     }
@@ -253,16 +260,30 @@ impl SoundApp {
             p.set_recording(true);
         }
         self.engine.transport.recording = true;
+        self.record_heard_lag = 0;
         let Some(start) = start else {
             // Punch in on the fly at the current playhead (during a count-off: where the
-            // transport is going to start).
+            // transport is going to start). The player hears it one output latency later: MIDI
+            // played from the press on is heard from that much before it. Not during a
+            // count-off: the take starts where the transport does, and what is played before
+            // that stays out of it.
             self.record_start = self.position();
+            if wait == 0 {
+                let rate = self.engine.session().sample_rate.hz();
+                self.record_heard_lag = self.player.as_ref().map_or(0, |p| p.heard_lag(rate));
+            }
             self.punch = None;
             self.plan_recording(takes, None);
             return;
         };
         self.record_start = start.from;
         self.punch = start.punch;
+        // Armed tracks play their clips through the pre- and post-roll.
+        if let Some(p) = &self.player
+            && start.punch.is_some()
+        {
+            p.set_punch(self.punch);
+        }
         // Count-off first, then the pre-roll, then recording from the start point: the count-off
         // leads into the transport start, wherever that is.
         self.start_play_counted(start.from, start.end, start.looped, countoff);
@@ -295,10 +316,10 @@ impl SoundApp {
         }
     }
 
-    /// The count-off before the transport starts from stop at `at`, if Options › Count Off is on
-    /// (Pro Tools Reference Guide p. 271, p. 767): the bars Setup › Click/Countoff sets
-    /// (`countoff_bars`), in the meter and at the tempo in force at `at`. A play pass counts off
-    /// too, unless Click/Countoff keeps the count-off for recording (p. 768 step 5).
+    /// The count-off before the transport starts from stop at `at`, if Options › Count Off is on:
+    /// the bars Setup › Click/Countoff sets (`countoff_bars`), in the meter and at the tempo in
+    /// force at `at`. A play pass counts off too, unless Click/Countoff keeps the count-off for
+    /// recording.
     fn countoff_for(&self, at: Samples, record: bool) -> Option<CountOff> {
         let s = self.engine.session();
         let e = &s.edit;
@@ -379,17 +400,9 @@ impl SoundApp {
     /// now (a count-off); a session never saved records into its autosave folder. Returns the
     /// takes it records.
     fn arm_recorder(&mut self, wait: Samples) -> Result<Vec<soundcraft_engine::io::Take>, String> {
-        let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
-        // Without a settings folder the takes go under the temporary folder, in a folder of this
-        // run's own that nobody else could have made first.
-        let unsaved_dir = match &self.autosave_dir {
-            Some(d) => d.join(name),
-            // A saved session records beside its file: `plan_takes` never uses this folder.
-            None if self.engine.path.is_some() => std::path::PathBuf::new(),
-            None => self.fallback_take_dir()?,
-        };
+        let unsaved_dir = self.unsaved_media_dir()?;
         let Some(r) = &mut self.recorder else { return Err(crate::localization::text("no audio input device").into()) };
-        let plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels);
+        let plan = soundcraft_engine::io::plan_takes(&self.engine, &unsaved_dir, r.channels).map_err(|e| e.to_string())?;
         if plan.is_empty() {
             return Err(crate::localization::text("no audio track is record-enabled").into());
         }
@@ -415,6 +428,19 @@ impl SoundApp {
         let skip = (wait.max(0) as f64 * f64::from(r.sample_rate) / session_rate).round() as usize;
         r.arm_after(plan, files, skip)?;
         Ok(takes)
+    }
+
+    /// The folder a session never saved keeps its media in (its takes, and imports converted to
+    /// files): its folder in the autosave folder. Without a settings folder that goes under the
+    /// temporary folder, in a folder of this run's own that nobody else could have made first. A
+    /// saved session keeps its media beside its file and never uses this folder.
+    pub(crate) fn unsaved_media_dir(&mut self) -> Result<std::path::PathBuf, String> {
+        let name = soundcraft_engine::io::sanitize_name(&self.engine.session().name);
+        match &self.autosave_dir {
+            Some(d) => Ok(d.join(name)),
+            None if self.engine.path.is_some() => Ok(std::path::PathBuf::new()),
+            None => self.fallback_take_dir(),
+        }
     }
 
     /// The folder for the takes of a session never saved when there is no autosave folder, made on
@@ -490,7 +516,7 @@ impl SoundApp {
             rate: 0,
             takes: Vec::new(),
         });
-        let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
+        let ids = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -504,8 +530,9 @@ impl SoundApp {
         // confirmation, in step with the rounds it wrote into the take. Its position now may be
         // a round further on; without the confirmation there is no position to trust, and the
         // keys still down are held to the end of the loop (the take is reported as incomplete).
+        let midi_start = self.record_start.saturating_sub(std::mem::take(&mut self.record_heard_lag)).max(0);
         let (midi_range, midi_kind) =
-            super::midi::midi_take_span(midi_loop, plan.punch, self.record_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
+            super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         if !keep {
             self.discard_midi_take();
             if let Some(p) = problem {
@@ -517,6 +544,8 @@ impl SoundApp {
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
             crate::localized_format!("Loop-recorded {} take(s)", ids.len() / tracks)
+        } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
+            crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
             crate::localization::text("Nothing was recorded: the record-enabled tracks received no input").to_string()
         } else {
@@ -634,8 +663,8 @@ impl SoundApp {
             // Punching out ends the take; while playing, the transport keeps running, like
             // QuickPunch. `finish_recording` places the take without touching playback. Punching
             // out during the count-off ends a pass that never rolled: like Stop then, nothing of
-            // it is placed, but the count-off and playback go on (Pro Tools Reference Guide
-            // p. 823 step 7, p. 838 step 7: Record again punches out and playback continues).
+            // it is placed, but the count-off and playback go on: Record again punches out and
+            // the transport keeps running.
             if self.is_playing() && self.countoff_left() > 0 {
                 self.finish_pass(Some(crate::localization::text("Punched out during the count-off: nothing was recorded.")));
             } else if self.is_playing() {
@@ -677,6 +706,32 @@ impl SoundApp {
 
     /// Apply engine transport requests to the player and recorder, read back the position and refresh meters. A reset
     /// request also clears per-document capture, edit-gesture and meter state.
+    /// `transport.play {from}`: record from there in Record Ready, play on from there while
+    /// playing, otherwise start there (after the count-off, if one is on).
+    fn play_from(&mut self, at: Samples) {
+        if self.record_ready() {
+            self.start_recording(Some(at));
+        } else if self.is_playing() {
+            // Playing on from `at` drops the end and loop of the earlier selection.
+            if let Some(p) = &self.player {
+                soundcraft_mix::cue_streams(self.engine.session(), &[at]);
+                p.play(at, None, None);
+            }
+            if let Some(sim) = &mut self.sim {
+                *sim = (at, None, None);
+            }
+            // Playing on from elsewhere starts the transport there at once.
+            self.sim_countoff = 0;
+            self.end_countoff();
+            self.play_loop = None;
+            self.last_write_at = i64::MIN;
+            self.engine.transport.position = at;
+        } else {
+            let countoff = self.countoff_for(at, false);
+            self.start_play_counted(at, None, None, countoff);
+        }
+    }
+
     pub(crate) fn handle_transport(&mut self, dt: f32) {
         let reqs: Vec<TransportRequest> = std::mem::take(&mut self.engine.transport_requests);
         for r in reqs {
@@ -710,28 +765,7 @@ impl SoundApp {
                         self.play_from_selection();
                     }
                 }
-                TransportRequest::PlayFrom(at) => {
-                    if self.record_ready() {
-                        self.start_recording(Some(at));
-                    } else if self.is_playing() {
-                        // Playing on from `at` drops the end and loop of the earlier selection.
-                        if let Some(p) = &self.player {
-                            p.play(at, None, None);
-                        }
-                        if let Some(sim) = &mut self.sim {
-                            *sim = (at, None, None);
-                        }
-                        // Playing on from elsewhere starts the transport there at once.
-                        self.sim_countoff = 0;
-                        self.end_countoff();
-                        self.play_loop = None;
-                        self.last_write_at = i64::MIN;
-                        self.engine.transport.position = at;
-                    } else {
-                        let countoff = self.countoff_for(at, false);
-                        self.start_play_counted(at, None, None, countoff);
-                    }
-                }
+                TransportRequest::PlayFrom(at) => self.play_from(at),
                 TransportRequest::Stop | TransportRequest::Pause => self.stop_play(),
                 TransportRequest::TogglePlay => {
                     if self.is_playing() {
@@ -747,6 +781,11 @@ impl SoundApp {
                 TransportRequest::Locate(at) => {
                     if self.is_playing() {
                         if let Some(p) = &self.player {
+                            // One round for both places, so the loop start keeps the destination's cue.
+                            match self.play_loop.filter(|looped| looped.start != at) {
+                                Some(looped) => soundcraft_mix::cue_streams(self.engine.session(), &[at, looped.start]),
+                                None => soundcraft_mix::cue_streams(self.engine.session(), &[at]),
+                            }
                             p.locate(at);
                         }
                         if let Some(sim) = &mut self.sim {
@@ -757,8 +796,11 @@ impl SoundApp {
                     self.engine.transport.position = at;
                 }
                 TransportRequest::PlaySelection => {
+                    // A range plays once and stops at its end; an insertion point plays on from
+                    // there, as Play does.
                     let sel = self.engine.session().edit.selection;
-                    self.start_play(sel.start, Some(sel.end.max(sel.start + 1)), None);
+                    let end = (!sel.is_empty()).then_some(sel.end);
+                    self.start_play(sel.start, end, None);
                 }
                 TransportRequest::HalfSpeed => {
                     if let Some(p) = &self.player {
@@ -791,7 +833,7 @@ impl SoundApp {
             let snap = &self.meter_snapshot;
             for (id, m) in &snap.tracks {
                 let d = self.meters.entry(*id).or_default();
-                feed_meter(d, m.peak, m.gain_reduction_db, dt);
+                feed_meter(d, m.peak, &m.peaks, m.gain_reduction_db, dt);
                 if m.plugin_failures.count != d.plugin_failures {
                     d.plugin_failures = m.plugin_failures.count;
                     if let Some(msg) = failed_plugin_status(self.engine.session(), *id, m.plugin_failures.last) {
@@ -799,8 +841,7 @@ impl SoundApp {
                     }
                 }
             }
-            let main = snap.main.peak;
-            feed_meter(&mut self.main_meter, main, 0.0, dt);
+            feed_meter(&mut self.main_meter, snap.main.peak, &snap.main.peaks, 0.0, dt);
             if ended {
                 self.stop_play();
             }
@@ -826,9 +867,9 @@ impl SoundApp {
         self.follow_countoff();
         if !self.meters_live() {
             for d in self.meters.values_mut() {
-                feed_meter(d, [0.0, 0.0], 0.0, dt);
+                feed_meter(d, [0.0, 0.0], &[], 0.0, dt);
             }
-            feed_meter(&mut self.main_meter, [0.0, 0.0], 0.0, dt);
+            feed_meter(&mut self.main_meter, [0.0, 0.0], &[], 0.0, dt);
         }
     }
 }
@@ -900,6 +941,40 @@ mod tests {
         assert_eq!(clips.len(), 1, "the take is placed");
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
+        let _ = std::fs::remove_file(&take);
+    }
+
+    /// A take as long as the engine plays from disk (2^23 samples) does so once Stop places it,
+    /// and is read into memory when a punch-out places it while the transport runs on.
+    #[test]
+    fn a_long_take_streams_after_stop_but_not_after_a_punch_out() {
+        let take = std::env::temp_dir().join(format!("soundcraft-long-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let long = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.25; 1 << 23]] };
+        std::fs::write(&take, craft_audio::encode(&long, &opts).unwrap()).unwrap();
+        drop(long);
+        for punch_out in [false, true] {
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+            let track = app.engine.session().tracks[0].id;
+            app.record_start = 0;
+            app.take_plan = Some(soundcraft_engine::io::Recording {
+                start: 0,
+                pass: None,
+                punch: None,
+                rate: 48_000,
+                takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+            });
+            app.start_play(0, None, None);
+            app.engine.transport.recording = true;
+            app.engine.transport_requests.push(if punch_out { TransportRequest::Record } else { TransportRequest::Stop });
+            app.handle_transport(1.0 / 60.0);
+            assert_eq!(app.is_playing(), punch_out);
+            let s = app.engine.session();
+            let src = s.sources.last().expect("the take is placed");
+            let streamed = soundcraft_mix::streamed(s.pool.get(src.id).unwrap()).is_some();
+            assert_eq!(streamed, !punch_out, "punch-out: {punch_out}");
+        }
         let _ = std::fs::remove_file(&take);
     }
 
@@ -1160,8 +1235,7 @@ mod tests {
 
     /// Record pressed again during the count-off of an audio pass punches out of a pass that
     /// never rolled: like Stop, its take makes no clip and no undo step and its file goes, but
-    /// the transport plays on and is out of record (Pro Tools Reference Guide p. 823 step 7,
-    /// p. 837, p. 838 step 7).
+    /// the transport plays on and is out of record.
     #[test]
     fn record_again_during_an_audio_count_off_records_nothing_and_plays_on() {
         let mut app = armed("audio");
@@ -1311,5 +1385,40 @@ mod tests {
             assert!(!app.record_ready());
             assert!(app.ui.status.starts_with("Record Ready off: ") && app.ui.status.contains(says), "{cmd}: {:?}", app.ui.status);
         }
+    }
+
+    /// A Stop in the pre-roll, before the punch range, keeps nothing: no clip, no take file left
+    /// on disk, and the status says it stopped before the punch-in rather than blaming the input.
+    #[test]
+    fn a_stop_in_the_pre_roll_leaves_no_take_file() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        // What the recorder wrote from the start of the pre-roll up to the Stop.
+        let take = std::env::temp_dir().join(format!("soundcraft-pre-roll-stop-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        std::fs::write(
+            &take,
+            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.1; 48_000]] }, &opts).unwrap(),
+        )
+        .unwrap();
+        app.record_start = 0;
+        app.punch = Some(Range { start: 96_000, end: 144_000 });
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: app.punch,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }],
+        });
+        app.start_play(0, None, None);
+        app.engine.transport.recording = true;
+        app.engine.transport.position = 48_000;
+        app.stop_play();
+        let exists = take.exists();
+        let _ = std::fs::remove_file(&take);
+        assert!(app.engine.session().track(track).unwrap().clips().is_empty(), "nothing is placed");
+        assert!(!exists, "the unused take file is removed");
+        assert!(app.ui.status.contains("punch-in"), "the status names the punch-in: {}", app.ui.status);
     }
 }

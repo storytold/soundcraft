@@ -5,7 +5,7 @@ use craft_audio::AudioBuffer;
 use soundcraft_dsp::Plugin;
 
 use super::send_automation::SignalAge;
-use super::strip::{Block, BusBuf, LiveInput, MAX_LATENCY, PluginSlot, Strip, process_strip};
+use super::strip::{ArmedInput, Block, BusBuf, LiveInput, MAX_LATENCY, PluginSlot, Strip, process_strip};
 use super::*;
 
 #[test]
@@ -99,6 +99,7 @@ fn processed_insert_age_is_uncapped_while_pdc_stays_capped_and_overflow_falls_ba
         recording: false,
         click: crate::click::Click::Off,
         click_delay: 0,
+        armed_input: ArmedInput::Clips,
     };
     let blk = Block { pos: 0, frames: 16, any_solo: false };
     process_strip(&source, source.track(audio).unwrap(), &mut strip, &busses, &live, blk);

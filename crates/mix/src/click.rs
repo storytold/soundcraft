@@ -91,7 +91,7 @@ pub fn render(s: &Session, pos: Samples, frames: usize, main: &mut [Vec<f32>]) {
     }
 }
 
-/// A count-off (Options › Count Off, Pro Tools Reference Guide p. 767): `bars` bars of click
+/// A count-off (Options › Count Off): `bars` bars of click
 /// before the transport starts, in the meter and at the tempo in force where it starts. The
 /// transport stands still meanwhile, so the beats are counted from the start of the count-off,
 /// not read from the timeline (which may start at 0).

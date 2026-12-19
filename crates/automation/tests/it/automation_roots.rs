@@ -63,9 +63,13 @@ fn server(read: Option<&Path>, write: Option<&Path>) -> Server<Headless> {
 
 /// One `execute` call: whether it failed and the text of the result.
 fn run(s: &mut Server<Headless>, command: &str, params: Value) -> (bool, String) {
+    call_tool(s, "execute", json!({"command": command, "params": params}))
+}
+
+fn call_tool(s: &mut Server<Headless>, tool: &str, arguments: Value) -> (bool, String) {
     let r = s
         .handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-            "params": {"name": "execute", "arguments": {"command": command, "params": params}}}))
+            "params": {"name": tool, "arguments": arguments}}))
         .unwrap();
     let res = &r["result"];
     (res["isError"].as_bool().unwrap(), res["content"][0]["text"].as_str().unwrap().to_string())
@@ -111,6 +115,7 @@ fn reads(dir: &Path, name: &dyn Fn(&str) -> String) -> Vec<(&'static str, Value)
     let p = |f: &str| s(dir.join(name(f)));
     vec![
         ("session.open", json!({"path": p("song.scraft")})),
+        ("session.new", json!({"template": p("song.scraft")})),
         ("file.import_audio", json!({"path": p("tone.wav")})),
         ("file.import_audio", json!({"paths": [p("tone.wav")]})),
         ("file.import_midi", json!({"path": p("keys.mid")})),
@@ -147,6 +152,7 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
     // A missing movie inside the root is an ordinary error, not a refusal.
     let (failed, text) = run(&mut srv, "file.import_video", json!({"path": s(f.read.join("movie.mp4"))}));
     assert!(failed && !text.contains("read root"), "{text}");
+    ok(&mut srv, "session.new", json!({"template": s(f.read.join("song.scraft"))}));
     ok(&mut srv, "session.open", json!({"path": s(f.read.join("song.scraft"))}));
     // The typed tools take the same path through the same checks.
     let r = srv
@@ -155,6 +161,91 @@ fn reads_outside_the_read_root_are_refused_and_nothing_reaches_the_result() {
         .unwrap();
     assert_eq!(r["result"]["isError"], true);
     assert!(r["result"]["content"][0]["text"].as_str().unwrap().contains("outside the read root"));
+}
+
+#[test]
+fn named_import_audio_uses_existing_destinations_and_checks_read_roots() {
+    let f = fixture("named-import");
+    let first = f.read.join("tone.wav");
+    let second = f.read.join("second.wav");
+    std::fs::copy(&first, &second).unwrap();
+    let paths = json!([s(&first), s(&second)]);
+    let mut srv = server(Some(&f.read), Some(&f.write));
+
+    let creation = |srv: &mut Server<Headless>, name| -> Value {
+        let result = ok(srv, "track.new", json!({"name": name}));
+        serde_json::from_str::<Value>(&result).unwrap()["tracks"][0].clone()
+    };
+    let explicit = creation(&mut srv, "Explicit");
+    let selected = creation(&mut srv, "Selected");
+    let import = |srv: &mut Server<Headless>, args| -> Vec<Value> {
+        let (failed, result) = call_tool(srv, "import_audio", args);
+        assert!(!failed, "{result}");
+        serde_json::from_str::<Value>(&result).unwrap()["imported"].as_array().unwrap().iter().map(|entry| entry["track"].clone()).collect()
+    };
+
+    let auto = import(&mut srv, json!({"paths": paths, "at": 480}));
+    assert_eq!(auto.len(), 2);
+    let session = inspect(&mut srv);
+    assert_eq!(session["tracks"].as_array().unwrap().len(), 4);
+    assert_eq!(auto, [session["tracks"][2]["id"].clone(), session["tracks"][3]["id"].clone()]);
+
+    let on_explicit = import(&mut srv, json!({"path": s(&first), "at": 960, "track": explicit, "new_tracks": true}));
+    assert_eq!(on_explicit.as_slice(), std::slice::from_ref(&explicit));
+    ok(&mut srv, "edit.select", json!({"tracks": ["Selected"]}));
+    let on_selected = import(&mut srv, json!({"paths": [s(&second)], "at": 1440, "new_tracks": false}));
+    assert_eq!(on_selected, [selected]);
+
+    let before = inspect(&mut srv);
+    let tracks = before["tracks"].as_array().unwrap();
+    assert_eq!(tracks.len(), 4);
+    for (track, start) in tracks.iter().zip([960, 1440, 480, 480]) {
+        let clips = track["clips"].as_array().unwrap();
+        assert_eq!(clips.len(), 1);
+        assert_eq!(clips[0]["start"], start);
+    }
+
+    let files_before = listing(&f.base);
+    let single_target = "import one file at a time onto an existing track";
+    for (args, expected) in [
+        (json!({"paths": paths, "new_tracks": false}), single_target),
+        (json!({"paths": paths, "track": explicit, "new_tracks": true}), single_target),
+        (json!({"paths": [s(&first), 7, s(&second)]}), "entry 2 in `paths` must be a string"),
+        (json!({"paths": s(&first)}), "import_audio: argument `paths` must be of type \"array\""),
+        (json!({"path": 7}), "import_audio: argument `path` must be of type \"string\""),
+        (json!({"path": s(&first), "paths": [s(&second)]}), "supply either `path` or `paths`, not both"),
+    ] {
+        let (failed, text) = call_tool(&mut srv, "import_audio", args);
+        assert!(failed && text.contains(expected), "{text}");
+        assert_eq!(inspect(&mut srv), before);
+    }
+    refused(&mut srv, "file.import_audio", json!({"paths": paths, "track": explicit}), single_target);
+    assert_eq!(inspect(&mut srv), before);
+    // A null `track` is not an existing track: the engine's own message is given, not the one-file limit.
+    let (failed, text) = call_tool(&mut srv, "import_audio", json!({"paths": paths, "track": null}));
+    assert!(failed && text.contains("`track` must be a track id or name") && !text.contains(single_target), "{text}");
+    assert_eq!(inspect(&mut srv), before);
+    // Null and empty optional arguments are omitted ones.
+    let nulls = import(&mut srv, json!({"paths": paths, "new_tracks": null, "at": 1920}));
+    assert_eq!(nulls.len(), 2);
+    let after_nulls = inspect(&mut srv);
+    assert_eq!(after_nulls["tracks"].as_array().unwrap().len(), 6);
+    for args in [
+        json!({"path": s(&first), "paths": null, "at": 2400}),
+        json!({"path": s(&first), "paths": [], "at": 2400}),
+        json!({"path": null, "paths": [s(&first)], "at": 2400}),
+    ] {
+        assert_eq!(import(&mut srv, args).len(), 1);
+    }
+    assert_eq!(inspect(&mut srv)["tracks"].as_array().unwrap().len(), 9);
+    let (failed, text) = call_tool(&mut srv, "import_audio", json!({"path": null, "paths": []}));
+    assert!(failed && text.contains("`path` or `paths` required"), "{text}");
+    let before = inspect(&mut srv);
+
+    let (failed, denied) = call_tool(&mut srv, "import_audio", json!({"paths": [s(f.outside.join("secret.wav"))]}));
+    assert!(failed && denied.contains("outside the read root") && !denied.contains(SECRET), "{denied}");
+    assert_eq!(inspect(&mut srv), before);
+    assert_eq!(listing(&f.base), files_before);
 }
 
 /// A clip of the demo session.
@@ -182,6 +273,7 @@ fn writes(dir: &Path) -> Vec<(&'static str, Value)> {
         ("file.print_score", json!({"path": p("k.svg")})),
         ("file.export_clip_groups", json!({"path": p("l.scgrp"), "clips": [clip]})),
         ("track.save_preset", json!({"path": p("m.json"), "tracks": ["Kick"]})),
+        ("setup.disk_allocation", json!({"path": p("recordings")})),
     ]
 }
 
@@ -244,6 +336,67 @@ fn the_typed_bounce_and_save_tools_are_confined() {
     assert_eq!(r["result"]["isError"], false);
 }
 
+fn named_bounce(srv: &mut Server<Headless>, path: &Path, mut args: Value) -> Value {
+    args["path"] = json!(s(path));
+    let r = srv.handle(&json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "bounce_mix", "arguments": args}})).unwrap();
+    r["result"].clone()
+}
+
+#[test]
+fn named_bounce_mix_renders_a_bus_or_stereo_fold_with_optional_dither() {
+    let f = fixture("named-bounce");
+    let wave = craft_audio::AudioBuffer { sample_rate: 48_000, channels: (1..=6).map(|ch| vec![ch as f32 * 0.05; 480]).collect() };
+    let input = f.read.join("bed.wav");
+    std::fs::write(&input, craft_audio::encode(&wave, &craft_audio::EncodeOptions::default()).unwrap()).unwrap();
+    let mut srv = server(Some(&f.read), Some(&f.write));
+    let imported = ok(&mut srv, "file.import_audio", json!({"path": s(input)}));
+    let track = serde_json::from_str::<Value>(&imported).unwrap()["imported"][0]["track"].as_u64().unwrap();
+    ok(&mut srv, "mix.new_bus", json!({"name": "Print", "format": "5.1"}));
+    ok(&mut srv, "edit.select", json!({"tracks": [track]}));
+    ok(&mut srv, "track.output", json!({"tracks": [track], "output": "Print"}));
+    ok(&mut srv, "mix.new_bus", json!({"name": "Silent", "format": "stereo"}));
+
+    let mut bounce = |name: &str, args| {
+        let path = f.write.join(name);
+        let result = named_bounce(&mut srv, &path, args);
+        assert_eq!(result["isError"], false, "{result}");
+        craft_audio::decode(&std::fs::read(path).unwrap(), Some("wav")).unwrap().1
+    };
+    let bus = bounce("bus.wav", json!({"source": "Print", "start": 0, "end": 480, "bit_depth": "16", "dither": false}));
+    let stereo = bounce("fold.wav", json!({"source": "Print", "start": 0, "end": 480, "bit_depth": "16", "dither": false, "fold_down": "stereo"}));
+    assert_eq!((bus.channels.len(), stereo.channels.len()), (6, 2));
+    for output in [&bus, &stereo] {
+        assert_eq!(output.frames(), 480);
+        assert!(output.channels.iter().flatten().any(|sample| sample.abs() > 0.01));
+    }
+
+    let silent = bounce("silent.wav", json!({"source": "Silent", "start": 0, "end": 480, "bit_depth": "16", "dither": false}));
+    let dithered = bounce("default.wav", json!({"source": "Silent", "start": 0, "end": 480, "bit_depth": "16"}));
+    assert!(silent.channels.iter().flatten().all(|sample| *sample == 0.0));
+    assert!(dithered.channels.iter().flatten().any(|sample| *sample != 0.0));
+}
+
+#[test]
+fn named_bounce_mix_checks_options_and_write_root_before_creating_output() {
+    let f = fixture("named-bounce-refused");
+    let mut srv = demo_server(Some(&f.read), Some(&f.write));
+    let before = listing(&f.base);
+    for (dest, args, needle) in [
+        (f.write.join("bad-bus.wav"), json!({"source": "NoSuchBus", "start": 0, "end": 480}), "unknown bus"),
+        (f.write.join("bad-fold.wav"), json!({"fold_down": "quad", "start": 0, "end": 480}), "unknown fold_down"),
+        (
+            f.outside.join("denied.wav"),
+            json!({"source": "main", "fold_down": "stereo", "dither": false, "start": 0, "end": 480}),
+            "outside the write root",
+        ),
+    ] {
+        let result = named_bounce(&mut srv, &dest, args);
+        assert_eq!(result["isError"], true, "{result}");
+        assert!(result["content"][0]["text"].as_str().unwrap().contains(needle), "{result}");
+        assert_eq!(listing(&f.base), before);
+    }
+}
+
 #[test]
 fn one_root_grants_only_its_own_access() {
     let f = fixture("one-root");
@@ -301,6 +454,7 @@ fn links_out_of_the_roots_are_refused() {
     refused(&mut srv, "file.bounce_mix", json!({"path": s(f.write.join("away/x.wav"))}), "outside the write root");
     refused(&mut srv, "file.bounce_stems", json!({"dir": s(f.write.join("away/stems"))}), "outside the write root");
     refused(&mut srv, "session.save_as", json!({"path": s(f.write.join("away/x.scraft"))}), "outside the write root");
+    refused(&mut srv, "setup.disk_allocation", json!({"path": s(f.write.join("away/rec"))}), "outside the write root");
     refused(&mut srv, "file.bounce_mix", json!({"path": s(f.write.join("dangling.wav"))}), "a link that leads nowhere");
     assert_eq!(listing(&f.outside), before, "nothing was written through a link");
     assert!(!f.outside.join("not-yet.wav").exists());
@@ -369,6 +523,56 @@ fn media_a_session_names_outside_the_read_root_is_not_loaded() {
     let mut free = server(None, None);
     ok(&mut free, "session.open", json!({"path": s(&session)}));
     assert!(inspect(&mut free)["sources"].as_array().unwrap().iter().all(|x| x["loaded"] == true));
+}
+
+/// `setup.disk_allocation` stores its path trimmed and cut to 200 characters, so that string is
+/// what gets checked. With the working folder as the write root, `" /abs/outside"` read as given
+/// would be `<cwd>/ /abs/outside` and pass, yet `/abs/outside` would be kept. The outside folder
+/// is the working directory's parent, so this does not depend on `TMPDIR`. A space at character
+/// 200 would be checked and then trimmed off again: `<pad>/link ` can sit inside the root while
+/// `<pad>/link` is a symlink out of it. An empty path still clears the setting.
+#[test]
+fn the_record_folder_is_checked_as_it_is_stored() {
+    let cwd = std::env::current_dir().unwrap();
+    let outside = cwd.parent().expect("the working directory has a parent");
+    let mut srv = demo_server(None, Some(&cwd));
+    let spaced = format!(" {}", s(outside.join("rec")));
+    refused(&mut srv, "setup.disk_allocation", json!({"path": spaced}), "outside the write root");
+    refused(&mut srv, "setup.disk_allocation", json!({"track": "Kick", "path": spaced}), "outside the write root");
+    ok(&mut srv, "setup.disk_allocation", json!({"path": "  rec  "}));
+    ok(&mut srv, "setup.disk_allocation", json!({"path": ""}));
+    ok(&mut srv, "setup.disk_allocation", json!({"path": "   "}));
+
+    // Character 200 is a space, and more follows so the first trim leaves it. The cut used to
+    // keep that space for the check and drop it when the same string was stored.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        // A folder of our own in the working folder: `create_dir` fails rather than reuse one that
+        // is already there, so only what this run made is removed, and parallel runs don't meet.
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let own = format!("sc-record-{}-{nanos}", std::process::id());
+        std::fs::create_dir(cwd.join(&own)).unwrap();
+        struct RemoveDir(PathBuf);
+        impl Drop for RemoveDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RemoveDir(cwd.join(&own));
+        let tail = "/link";
+        let pad = "d".repeat(199 - own.len() - 1 - tail.len());
+        let rel = format!("{own}/{pad}{tail}");
+        assert_eq!(rel.chars().count(), 199, "the stored path is 199 characters");
+        let dir = cwd.join(&own).join(&pad);
+        std::fs::create_dir(&dir).unwrap();
+        symlink(outside, dir.join("link")).unwrap();
+        let input = format!("{rel} x");
+        assert_eq!(input.chars().nth(199), Some(' '), "character 200 is a space");
+        refused(&mut srv, "setup.disk_allocation", json!({"path": input}), "outside the write root");
+        let reported = ok(&mut srv, "setup.disk_allocation", json!({}));
+        assert!(!reported.contains(&pad), "a refused record folder was stored: {reported}");
+    }
 }
 
 #[test]
