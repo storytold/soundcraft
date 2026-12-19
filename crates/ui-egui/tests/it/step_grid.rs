@@ -271,17 +271,19 @@ fn in_a_narrow_editor_end_and_home_scroll_the_focused_step_into_view() {
     let width = 500.0;
     let mut h = harness_sized(96_000, true, width);
     let focused_x = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::Cell).find(|n| n.is_focused()).expect("a cell has focus").rect().x_range();
-    assert!(h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 16")).rect().max.x > width, "the grid is wider than the window");
+    let body = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).expect("the MIDI Editor is drawn");
+    let start = focused_x(&h);
+    assert!(h.get_by_role_and_label(Role::Cell, &format!("{KICK}, step 16")).rect().max.x > body.max.x, "the grid is wider than the editor");
     press(&mut h, Key::End);
     h.run(); // until the inner area's row scroll settles too
     assert_eq!(focused_label(&h), Some(format!("{KICK}, step 16")));
     let x = focused_x(&h);
-    assert!(x.max <= width, "step 16 scrolled into view, its right edge is at {}", x.max);
+    assert!(x.max <= body.max.x, "step 16 scrolled into the editor (right edge {}), its right edge is at {}", body.max.x, x.max);
     press(&mut h, Key::Home);
     h.run();
     assert_eq!(focused_label(&h), Some(format!("{KICK}, step 1")));
     let x = focused_x(&h);
-    assert!(x.min >= 0.0, "step 1 scrolled back into view, its left edge is at {}", x.min);
+    assert!((x.min - start.min).abs() < 1.0, "step 1 and the row names scrolled all the way back: at {}, was {}", x.min, start.min);
 }
 
 #[test]

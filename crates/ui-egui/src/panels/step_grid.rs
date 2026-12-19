@@ -217,7 +217,8 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
                     if want == Some(id) {
                         resp.request_focus();
                         resp.scroll_to_me(None);
-                        reveal = Some(rect);
+                        // The first step brings the row names back into view with it.
+                        reveal = Some(if i == 0 { rect.with_min_x(area.min.x) } else { rect });
                         want = None;
                     }
                     if resp.has_focus() {
