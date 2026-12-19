@@ -35,8 +35,16 @@ soundcraft-cli describe file.bounce_mix
 
 ## Render a MIDI file to WAV
 
+Next to `song.mid`, save this line in a UTF-8 file named `render-midi.txt`.
+
+```text
+file.import_midi {"path":"song.mid"}
+```
+
+Run this command from that folder.
+
 ```sh
-soundcraft-cli run --cmd 'file.import_midi={"path":"song.mid"}' --bounce song.wav
+soundcraft-cli script render-midi.txt --bounce song.wav
 ```
 
 This imports the MIDI file into a new session and uses its tempo map when present. SoundCraft

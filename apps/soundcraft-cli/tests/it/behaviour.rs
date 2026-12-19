@@ -257,8 +257,9 @@ fn run_imports_a_midi_file_and_bounces_audible_wav() {
     let midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0";
     std::fs::write(dir.join("song.mid"), midi).unwrap();
 
-    let import = r#"file.import_midi={"path":"song.mid"}"#;
-    let got = invoke(&dir, &["run", "--cmd", import, "--bounce", "song.wav"]);
+    // Run the command-file recipe from docs/cli.md without shell-specific JSON quoting.
+    std::fs::write(dir.join("render-midi.txt"), r#"file.import_midi {"path":"song.mid"}"#).unwrap();
+    let got = invoke(&dir, &["script", "render-midi.txt", "--bounce", "song.wav"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
     let wav = std::fs::read(dir.join("song.wav")).unwrap();
     assert!(wav.starts_with(b"RIFF") && wav.get(8..12) == Some(&b"WAVE"[..]));
@@ -270,6 +271,7 @@ fn run_imports_a_midi_file_and_bounces_audible_wav() {
     let audible = |sample: &f32| sample.is_finite() && sample.abs() > 0.001;
     assert!(audio.channels.iter().flatten().any(audible), "the imported note rendered silence");
 
+    let import = r#"file.import_midi={"path":"song.mid"}"#;
     let got = invoke(&dir, &["run", "--cmd", import, "--bounce", "with-tail.wav", "--start", "0", "--end", "1"]);
     assert_eq!(got.code, 0, "{}", got.stderr);
     let wav = std::fs::read(dir.join("with-tail.wav")).unwrap();
