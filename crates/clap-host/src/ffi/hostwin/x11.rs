@@ -156,6 +156,11 @@ impl HostWindow {
         self.shown.load(Ordering::Relaxed) && !x.closed().contains(&self.id)
     }
 
+    /// The main thread can't be reached from another thread here.
+    pub fn poster(&self) -> Option<Poster> {
+        None
+    }
+
     pub fn close(self) {
         let Some(x) = x().filter(|_| on_main_thread()) else { return };
         x.closed().remove(&self.id);
@@ -175,4 +180,21 @@ pub fn resize(window: *mut c_void, w: f64, h: f64) {
     x.size_hints(id, width.into(), height.into());
     let _ = x.conn.configure_window(id, &ConfigureWindowAux::new().width(u32::from(width)).height(u32::from(height)));
     let _ = x.conn.flush();
+}
+
+/// Work for the main thread (never posted here).
+pub type MainJob = Box<dyn FnOnce() + Send>;
+
+/// Never made here: see [`HostWindow::poster`].
+pub enum Poster {}
+
+impl Poster {
+    pub fn post(self, _job: MainJob) -> Result<(), MainJob> {
+        match self {}
+    }
+}
+
+/// Reaches the main thread with no host window to go through (never here).
+pub fn main_poster() -> Option<Poster> {
+    None
 }

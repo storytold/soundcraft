@@ -11,9 +11,9 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     AdjustWindowRectEx, CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GWL_EXSTYLE,
     GWL_STYLE, GWLP_USERDATA, GetClientRect, GetWindowLongPtrW, GetWindowRect, IDC_ARROW, IsWindow, IsWindowVisible, LoadCursorW, MSG, PM_REMOVE,
-    PeekMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE, WM_SIZING, WM_TIMER,
-    WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassExW, SIZE_MINIMIZED, SW_HIDE, SW_SHOW, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_NOZORDER, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, WM_APP, WM_CLOSE, WM_NCDESTROY, WM_QUIT, WM_SIZE,
+    WM_SIZING, WM_TIMER, WNDCLASSEXW, WS_CAPTION, WS_CLIPCHILDREN, WS_OVERLAPPED, WS_SYSMENU, WS_THICKFRAME,
 };
 
 pub const SUPPORTED: bool = true;
@@ -70,6 +70,12 @@ fn outer_for(hwnd: HWND, w: f64, h: f64) -> (i32, i32) {
     }
 }
 
+/// Work for the main thread, from [`Poster::post`].
+pub type MainJob = Box<dyn FnOnce() + Send>;
+
+/// Posted by [`Poster::post`]: `lparam` is a leaked `Box<MainJob>` for the window's thread to run.
+const WM_RUN_LATER: u32 = WM_APP + 1;
+
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CLOSE => {
@@ -81,6 +87,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             // SAFETY: `hwnd` is the window this procedure was called for.
             unsafe { ShowWindow(hwnd, SW_HIDE) };
+            return 0;
+        }
+        WM_RUN_LATER => {
+            // SAFETY: `lparam` is the box `Poster::post` leaked for exactly this message.
+            let job = unsafe { Box::from_raw(lparam as *mut MainJob) };
+            // It may destroy this very window: nothing of it is used after.
+            job();
             return 0;
         }
         // Live user resizes: keep the dragged edges at a size the plugin accepts.
@@ -288,6 +301,30 @@ impl HostWindow {
             unsafe { DestroyWindow(h) };
         }
     }
+
+    /// Reaches the window's own (main) thread from any thread.
+    pub fn poster(&self) -> Option<Poster> {
+        Some(Poster(self.hwnd as usize))
+    }
+}
+
+/// Runs work on a host window's (main) thread, from any thread: for an instance dropped
+/// elsewhere with its editor open.
+pub struct Poster(usize);
+
+impl Poster {
+    /// Queues `job` for the window's thread, which runs it when it next reads its messages; `Err`
+    /// gives it back when it can't be posted (the window is gone). A job posted to a window that
+    /// is destroyed before it runs is never run (leaked).
+    pub fn post(self, job: MainJob) -> Result<(), MainJob> {
+        let raw = Box::into_raw(Box::new(job));
+        // SAFETY: posting accepts any handle; on success the window procedure takes the box back.
+        if unsafe { PostMessageW(self.0 as HWND, WM_RUN_LATER, 0, raw as LPARAM) } != 0 {
+            return Ok(());
+        }
+        // SAFETY: not posted, so the box is still ours.
+        Err(*unsafe { Box::from_raw(raw) })
+    }
 }
 
 /// Resizes a host window's client area (`window` from [`HostWindow::raw`]); main thread only.
@@ -323,12 +360,58 @@ fn pump_timers() {
     }
 }
 
+/// Reaches the main thread with no host window to go through (Windows posts through a host window).
+pub fn main_poster() -> Option<Poster> {
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::Graphics::Gdi::{GetUpdateRect, InvalidateRect};
     use windows_sys::Win32::UI::WindowsAndMessaging::{KillTimer, SendMessageW, SetTimer};
+
+    /// Work posted from another thread runs on the window's own thread once that reads its
+    /// messages, not before; it may destroy the window it came through.
+    #[test]
+    fn work_posted_from_another_thread_runs_on_the_windows_thread() {
+        let t = std::thread::Builder::new().name("main".into()).spawn(|| {
+            let mut w = HostWindow::new("Editor", 200.0, 100.0).expect("window");
+            let sizer = Arc::new(GuiSizer::new(200, 100));
+            w.set_sizer(&sizer);
+            let h = w.raw();
+            let ran = Arc::new(std::sync::Mutex::new(None::<String>));
+            let (p, r) = (w.poster().expect("poster"), ran.clone());
+            // The job takes the window with it (as an instance's teardown does) and closes it.
+            let window = std::sync::Mutex::new(Some(SendWindow(w)));
+            let job: MainJob = Box::new(move || {
+                *r.lock().expect("lock") = std::thread::current().name().map(str::to_string);
+                if let Some(SendWindow(w)) = window.lock().expect("lock").take() {
+                    w.close();
+                }
+            });
+            std::thread::spawn(move || assert!(p.post(job).is_ok(), "posted")).join().expect("other thread");
+            assert!(ran.lock().expect("lock").is_none(), "ran before the window's thread read its messages");
+            // SAFETY: a zeroed `MSG` is a valid out-parameter.
+            let mut msg: MSG = unsafe { std::mem::zeroed() };
+            // SAFETY: reads and dispatches this thread's queued messages into a local.
+            while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+                // SAFETY: a message just read for this thread.
+                unsafe { DispatchMessageW(&msg) };
+            }
+            assert_eq!(ran.lock().expect("lock").as_deref(), Some("main"), "not run on the window's thread");
+            // SAFETY: `IsWindow` accepts any value.
+            assert_eq!(unsafe { IsWindow(h) }, 0, "never destroyed");
+            assert_eq!(Arc::strong_count(&sizer), 1, "the window kept its sizer");
+        });
+        assert!(t.expect("spawn").join().is_ok());
+    }
+
+    /// Moves a host window into a job for its own thread (only that thread touches it).
+    struct SendWindow(HostWindow);
+    // SAFETY: the window is only used by the job, which runs on the window's own thread.
+    unsafe impl Send for SendWindow {}
 
     static FIRED: AtomicUsize = AtomicUsize::new(0);
 
