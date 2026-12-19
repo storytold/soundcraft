@@ -150,6 +150,11 @@ fn loop_chain(s: &Session, t: TrackId, id: ClipId) -> Vec<ClipId> {
     chain
 }
 
+/// Whether a clip belongs to a loop that `clip.unloop` changes: two or more back-to-back copies.
+pub fn is_looped(s: &Session, id: ClipId) -> bool {
+    s.find_clip(id).is_some_and(|(t, _)| loop_chain(s, t, id).len() >= 2)
+}
+
 fn unloop(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "clip.unloop";
     let remove = match str_param(p, "mode") {
@@ -467,6 +472,13 @@ mod tests {
         assert_eq!(spans(&e, t), vec![(0, 100), (100_150, 100)]);
         // 1000 loops still fit.
         assert_eq!(e.execute("clip.loop", &json!({"clip": ids[0].0, "length": 100_100})).unwrap()["loops"], 1000);
+    }
+
+    #[test]
+    fn loop_count_accepts_up_to_the_documented_thousand() {
+        let (mut e, t, ids) = engine_with(&[(0, 100, 0)]);
+        assert_eq!(e.execute("clip.loop", &json!({"clip": ids[0].0, "count": 600})).unwrap()["loops"], 599);
+        assert_eq!(e.session().track(t).unwrap().clips().len(), 600);
     }
 
     #[test]

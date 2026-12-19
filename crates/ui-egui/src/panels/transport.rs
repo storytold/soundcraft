@@ -6,86 +6,109 @@ pub(super) fn transport_window(app: &mut SoundApp, ctx: &egui::Context) {
         return;
     }
     let t = Tokens::current();
-    egui::Window::new("Transport").open(&mut open).resizable(false).default_pos(pos2(400.0, 500.0)).show(ctx, |ui| {
-        let flags = app.engine.session().edit.flags.clone();
-        let expanded = flags.contains("view.transport.expanded");
-        ui.horizontal(|ui| {
-            for (icon, cmd) in [
-                ("rtz", "transport.rtz"),
-                ("rewind", "transport.rewind"),
-                ("stop", "transport.stop"),
-                ("play", "transport.play"),
-                ("ffwd", "transport.fast_forward"),
-                ("end", "transport.go_to_end"),
-                ("record", "transport.record"),
-            ] {
-                let resp = crate::widgets::icon_button(
-                    ui,
-                    vec2(34.0, 26.0),
-                    icon,
-                    (cmd == "transport.play" && app.is_playing()) || (cmd == "transport.record" && app.engine.transport.recording),
-                    cmd,
-                );
-                if cmd == "transport.record"
-                    && let Some(why) = app.record_hint()
-                {
-                    egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
-                }
-                if resp.clicked() {
-                    let _ = app.run(cmd, json!({}));
-                }
-            }
-            if flags.contains("view.transport.output_meters") {
-                let (r, _) = ui.allocate_exact_size(vec2(22.0, 26.0), Sense::hover());
-                let m = app.main_meter;
-                crate::widgets::meter(ui, Rect::from_min_size(r.min, vec2(10.0, 26.0)), m.level[0], m.hold[0], m.clip);
-                crate::widgets::meter(ui, Rect::from_min_size(pos2(r.min.x + 12.0, r.min.y), vec2(10.0, 26.0)), m.level[1], m.hold[1], m.clip);
-            }
-        });
-        let s = app.engine.session();
-        let fmt = |x: i64| s.format_position(x, s.edit.main_counter);
-        if flags.contains("view.transport.counters") || expanded || flags.is_empty() {
-            ui.label(egui::RichText::new(fmt(app.position())).font(mono(20.0)).color(t.counter_text));
-        }
-        if expanded {
-            let e = s.edit.clone();
-            egui::Grid::new("tx_exp").num_columns(4).show(ui, |ui| {
-                ui.label("Start");
-                ui.label(egui::RichText::new(fmt(e.selection.start)).font(mono(11.0)));
-                ui.label("Pre-roll");
-                ui.label(egui::RichText::new(format!("{:.2} s", s.sample_rate.seconds(e.pre_roll))).font(mono(11.0)));
-                ui.end_row();
-                ui.label("End");
-                ui.label(egui::RichText::new(fmt(e.selection.end)).font(mono(11.0)));
-                ui.label("Post-roll");
-                ui.label(egui::RichText::new(format!("{:.2} s", s.sample_rate.seconds(e.post_roll))).font(mono(11.0)));
-                ui.end_row();
-            });
-        }
-        if flags.contains("view.transport.midi_controls") || expanded {
-            let (click, countoff, merge, loop_rec, prepost) = {
-                let e = &app.engine.session().edit;
-                (e.click, e.countoff, e.midi_merge, e.loop_record, e.pre_post_roll)
-            };
+    egui::Window::new(crate::localization::text("Transport"))
+        .id(egui::Id::unique("Transport"))
+        .open(&mut open)
+        .resizable(false)
+        .default_pos(pos2(400.0, 500.0))
+        .show(ctx, |ui| {
+            let flags = app.engine.session().edit.flags.clone();
+            let expanded = flags.contains("view.transport.expanded");
             ui.horizontal(|ui| {
-                for (label, on, cmd) in [
-                    ("Click", click, "options.click"),
-                    ("Count Off", countoff, "options.countoff"),
-                    ("MIDI Merge", merge, "options.midi_merge"),
-                    ("Loop Rec", loop_rec, "options.loop_record"),
-                    ("Pre/Post", prepost, "options.pre_post_roll"),
+                for (icon, cmd) in [
+                    ("rtz", "transport.rtz"),
+                    ("rewind", "transport.rewind"),
+                    ("stop", "transport.stop"),
+                    ("play", "transport.play"),
+                    ("ffwd", "transport.fast_forward"),
+                    ("end", "transport.go_to_end"),
+                    ("record", "transport.record"),
                 ] {
-                    if ui.selectable_label(on, label).clicked() {
+                    let resp = crate::widgets::icon_button(
+                        ui,
+                        vec2(34.0, 26.0),
+                        icon,
+                        (cmd == "transport.play" && app.is_playing()) || (cmd == "transport.record" && app.engine.transport.recording),
+                        cmd,
+                    );
+                    if cmd == "transport.record"
+                        && let Some(why) = app.record_hint()
+                    {
+                        egui::Tooltip::for_widget(&resp).show(|ui| ui.label(why));
+                    }
+                    if resp.clicked() {
                         let _ = app.run(cmd, json!({}));
                     }
                 }
+                if flags.contains("view.transport.output_meters") {
+                    let (r, _) = ui.allocate_exact_size(vec2(22.0, 26.0), Sense::hover());
+                    let m = app.main_meter;
+                    crate::widgets::meter(ui, Rect::from_min_size(r.min, vec2(10.0, 26.0)), m.level[0], m.hold[0], m.clip);
+                    crate::widgets::meter(ui, Rect::from_min_size(pos2(r.min.x + 12.0, r.min.y), vec2(10.0, 26.0)), m.level[1], m.hold[1], m.clip);
+                    let name = crate::localization::text("Main output");
+                    if crate::widgets::clip_light(ui, r, ui.scope_id().with("transport_clip_light"), m.clip, name) {
+                        let _ = app.run("track.clear_clip_indicators", json!({}));
+                    }
+                }
             });
-            let tick = app.engine.session().tempo.samples_to_ticks(app.position(), app.engine.session().sample_rate);
-            let bpm = app.engine.session().tempo.tempo_at_tick(tick);
-            let m = app.engine.session().tempo.meter_at_tick(tick);
-            ui.label(egui::RichText::new(format!("♩ = {bpm:.2}   {}/{}", m.numerator, m.denominator)).font(mono(12.0)).color(t.counter_text));
-        }
-    });
+            let s = app.engine.session();
+            let fmt = |x: i64| s.format_position(x, s.edit.main_counter);
+            if flags.contains("view.transport.counters") || expanded || flags.is_empty() {
+                ui.label(egui::RichText::new(fmt(app.position())).font(mono(20.0)).color(t.counter_text));
+            }
+            if expanded {
+                let e = s.edit.clone();
+                egui::Grid::new("tx_exp").num_columns(4).show(ui, |ui| {
+                    ui.label(crate::localization::text("Start"));
+                    ui.label(egui::RichText::new(fmt(e.selection.start)).font(mono(11.0)));
+                    ui.label(crate::localization::text("Pre-roll"));
+                    ui.label(
+                        egui::RichText::new(crate::localized_format!("{seconds:.2} s", seconds = s.sample_rate.seconds(e.pre_roll))).font(mono(11.0)),
+                    );
+                    ui.end_row();
+                    ui.label(crate::localization::text("End"));
+                    ui.label(egui::RichText::new(fmt(e.selection.end)).font(mono(11.0)));
+                    ui.label(crate::localization::text("Post-roll"));
+                    ui.label(
+                        egui::RichText::new(crate::localized_format!("{seconds:.2} s", seconds = s.sample_rate.seconds(e.post_roll)))
+                            .font(mono(11.0)),
+                    );
+                    ui.end_row();
+                    ui.label(crate::localization::text("Length"));
+                    let length =
+                        soundcraft_time::format_length(e.selection.start, e.selection.len(), e.main_counter, s.sample_rate, &s.tempo, s.frame_rate);
+                    ui.label(egui::RichText::new(length).font(mono(11.0)));
+                    ui.end_row();
+                });
+            }
+            if flags.contains("view.transport.midi_controls") || expanded {
+                let (click, countoff, merge, loop_rec, prepost) = {
+                    let e = &app.engine.session().edit;
+                    (e.click, e.countoff, e.midi_merge, e.loop_record, e.pre_post_roll)
+                };
+                ui.horizontal(|ui| {
+                    for (label, on, cmd) in [
+                        ("Click", click, "options.click"),
+                        ("Count Off", countoff, "options.countoff"),
+                        ("MIDI Merge", merge, "options.midi_merge"),
+                        ("Loop Rec", loop_rec, "options.loop_record"),
+                        ("Pre/Post", prepost, "options.pre_post_roll"),
+                    ] {
+                        if ui.selectable_label(on, crate::localization::text(label)).clicked() {
+                            let _ = app.run(cmd, json!({}));
+                        }
+                    }
+                });
+                let tick = app.engine.session().tempo.samples_to_ticks(app.position(), app.engine.session().sample_rate);
+                let bpm = app.engine.session().tempo.tempo_at_tick(tick);
+                let m = app.engine.session().tempo.meter_at_tick(tick);
+                ui.label(
+                    egui::RichText::new(crate::localized_format!("♩ = {bpm:.2}   {n}/{d}", bpm = bpm, n = m.numerator, d = m.denominator))
+                        .font(mono(12.0))
+                        .color(t.counter_text),
+                );
+            }
+        });
     app.ui.show_transport = open;
 }
 
@@ -94,13 +117,90 @@ pub(super) fn big_counter(app: &mut SoundApp, ctx: &egui::Context) {
     if !open {
         return;
     }
-    egui::Window::new("Big Counter").open(&mut open).default_size(vec2(520.0, 110.0)).show(ctx, |ui| {
-        let s = app.engine.session();
-        let txt = s.format_position(app.position(), s.edit.main_counter);
-        let r = ui.available_rect_before_wrap();
-        let t = Tokens::current();
-        ui.painter().rect_filled(r, 4.0, t.big_counter_bg);
-        ui.painter().text(r.center(), Align2::CENTER_CENTER, txt, mono((r.height() * 0.6).clamp(20.0, 120.0)), t.counter_text);
-    });
+    egui::Window::new(crate::localization::text("Big Counter"))
+        .id(egui::Id::unique("Big Counter"))
+        .open(&mut open)
+        .default_size(vec2(520.0, 110.0))
+        .show(ctx, |ui| {
+            let s = app.engine.session();
+            let txt = s.format_position(app.position(), s.edit.main_counter);
+            let r = ui.available_rect_before_wrap();
+            let t = Tokens::current();
+            ui.painter().rect_filled(r, 4.0, t.big_counter_bg);
+            ui.painter().text(r.center(), Align2::CENTER_CENTER, txt, mono((r.height() * 0.6).clamp(20.0, 120.0)), t.counter_text);
+        });
     app.ui.show_big_counter = open;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::Services;
+    use egui_kittest::{Harness, kittest::Queryable};
+    use soundcraft_model::Session;
+    use soundcraft_time::{Range, SampleRate, TICKS_PER_QUARTER, TimeFormat};
+
+    fn assert_readout(h: &Harness<'_, SoundApp>, name: &str, value: &str) {
+        let label = h.get_by_label(name).rect();
+        assert!(
+            h.query_all_by_label(value).any(|node| {
+                let value = node.rect();
+                value.min.x >= label.max.x && (value.center().y - label.center().y).abs() < 4.0
+            }),
+            "{name} should be followed by {value}"
+        );
+    }
+
+    #[test]
+    fn expanded_transport_shows_edit_length_and_preserves_rolls() {
+        let mut session = Session::new("Transport readouts", SampleRate::HZ_48000);
+        session.tempo.set_tempo(0, 120.0).unwrap();
+        session.tempo.set_tempo(4 * TICKS_PER_QUARTER, 60.0).unwrap();
+        let selection = Range::new(72_000, 192_000); // One beat at 120 BPM, then two at 60 BPM.
+        session.edit.selection = selection;
+        session.edit.timeline_selection = Range::new(24_000, 48_000);
+        session.edit.link_timeline_edit = false;
+        session.edit.main_counter = TimeFormat::Samples;
+        session.edit.pre_roll = 24_000;
+        session.edit.post_roll = 72_000;
+        session.edit.pre_post_roll = false;
+        session.edit.flags.insert("view.transport.expanded".into());
+
+        let mut app = SoundApp::new(soundcraft_engine::Engine::new(session), None, Services::default());
+        app.ui.show_transport = true;
+        let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).with_size(vec2(1200.0, 850.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(ui.ctx());
+                app.ui(ui);
+            },
+            app,
+        );
+        h.run_steps(4);
+
+        assert_readout(&h, "Start", "72000");
+        assert_readout(&h, "End", "192000");
+        assert_readout(&h, "Length", "120000");
+        assert_readout(&h, "Pre-roll", "0.50 s");
+        assert_readout(&h, "Post-roll", "1.50 s");
+        h.get_by_label("Pre/Post").click();
+        h.run_steps(3);
+        assert!(h.state().engine.session().edit.pre_post_roll);
+
+        h.state_mut().engine.session_mut().edit.selection = Range::point(selection.start);
+        h.run_steps(3);
+        assert_readout(&h, "Length", "0");
+
+        let edit = &mut h.state_mut().engine.session_mut().edit;
+        edit.selection = selection;
+        edit.main_counter = TimeFormat::BarsBeats;
+        h.run_steps(3);
+        assert_readout(&h, "Length", "0| 3| 000");
+        assert_readout(&h, "Pre-roll", "0.50 s");
+        assert_readout(&h, "Post-roll", "1.50 s");
+
+        h.state_mut().run("view.transport_expanded", json!({})).unwrap();
+        h.run_steps(3);
+        assert!(h.query_by_label("Length").is_none());
+        assert!(h.query_by_label("0| 3| 000").is_none());
+    }
 }

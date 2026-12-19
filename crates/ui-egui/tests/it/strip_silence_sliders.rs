@@ -14,14 +14,15 @@ fn strip_silence_dialog() -> Harness<'static, SoundApp> {
     let end = app.engine.session().content_end();
     app.run("edit.select", json!({"tracks": [track.0], "start": 0, "end": end})).unwrap();
     menus::invoke_menu(&mut app, "edit.strip_silence", "Edit > Strip Silence");
-    let mut h = Harness::builder().with_size(vec2(1600.0, 1000.0)).build_ui_state(
-        |ui, app: &mut SoundApp| {
-            let ctx = ui.ctx().clone();
-            app.logic(&ctx);
-            app.ui(ui);
-        },
-        app,
-    );
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                let ctx = ui.ctx().clone();
+                app.logic(&ctx);
+                app.ui(ui);
+            },
+            app,
+        );
     h.run_steps(3);
     h
 }
@@ -97,8 +98,8 @@ fn ctrl_dragging_the_value_box_moves_a_tenth_as_far_too() {
 
 #[test]
 fn ctrl_without_command_moves_a_tenth_as_far() {
-    let mut h = strip_silence_dialog();
     for (role, dx, within) in [(Role::Slider, 30.0, 0.08..=0.12), (Role::SpinButton, 20.0, 0.07..=0.13)] {
+        let mut h = strip_silence_dialog();
         let label = "Threshold dB";
         let plain = drag_on(&mut h, role, label, dx, Modifiers::NONE);
         let fine = drag_on(&mut h, role, label, dx, Modifiers::CTRL);
