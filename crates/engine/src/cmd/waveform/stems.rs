@@ -26,12 +26,15 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     let offset = files::page_number(&params)? * files::PAGE + params["start"].as_u64().unwrap_or_default() as usize;
     let start = clip.start.checked_add(offset as i64).ok_or_else(|| bad(ID, "Invalid position"))?;
     let parts = match params.get("backend").map(Value::as_str) {
-        None | Some(Some("dsp")) => soundcraft_dsp::spectral_edit::stems::separate(&data.channels, data.sample_rate, cancel)
+        None | Some(Some("dsp")) => soundcraft_dsp::spectral_edit::stems::separate(&data.channels, data.sample_rate, &cancel)
             .ok_or_else(|| bad(ID, "Separation cancelled or invalid mono/stereo audio"))?,
         #[cfg(any(windows, unix))]
-        Some(Some("demucs")) => crate::io::neural::separate(&data, cancel)?,
+        Some(Some("demucs")) => crate::io::neural::separate(&data, &cancel)?,
         _ => return Err(bad(ID, "Unavailable separation backend")),
     };
+    if cancel() {
+        return Err(bad(ID, "Separation cancelled"));
+    }
     Ok(Prepared { staged: None, source, params, start, parts: Vec::from(parts), device: "cpu".into() })
 }
 impl Prepared {
@@ -51,6 +54,9 @@ impl Prepared {
         };
         if (!Arc::ptr_eq(&self.source, &e.session_arc()) && !same(e.session())) || e.transport.recording {
             return Err(bad(ID, "Session changed during separation"));
+        }
+        if crate::file_access::current().is_some_and(|r| !r.is_local()) {
+            return Err(bad(ID, "Start separation locally"));
         }
         let mut warning = None;
         if let Some(path) = output {
@@ -144,6 +150,12 @@ pub fn extended(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool, 
     let media = source.pool.get(src).ok_or_else(|| bad(ID, "Offline media"))?;
     let rate = source.sample_rate.hz();
     let channels = soundcraft_mix::streamed(media).map_or_else(|| media.buffer.channels.len(), |st| st.channels());
+    if ["six", "whole", "gpu"].iter().any(|key| params.get(*key).is_some_and(|v| !v.is_boolean())) {
+        return Err(bad(ID, "Expected boolean stem options"));
+    }
+    if let Some(stream) = soundcraft_mix::streamed(media) {
+        super::authorize_stream(&stream)?;
+    }
     let whole = params["whole"] == true;
     let page = files::page_number(&params)?.checked_mul(files::PAGE).ok_or_else(|| bad(ID, "Page overflow"))?;
     let length = usize::try_from(clip.length).unwrap_or_default();
@@ -191,7 +203,7 @@ pub fn extended(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool, 
         let input = AudioBuffer { sample_rate: rate, channels: audio };
         let (info, output) = crate::io::neural::render(&input, &params, include_str!("stems_plus.py"), &cancel)?;
         device = info["device"].as_str().unwrap_or_default().into();
-        if output.iter().any(|c| c.len() != n * frames) {
+        if output.len() != channels || output.iter().any(|c| c.len() != n * frames) {
             return Err(bad(ID, "Invalid stem length"));
         }
         for (i, dest) in parts.iter_mut().enumerate() {
@@ -207,6 +219,9 @@ pub fn extended(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool, 
         }
         pos = end;
         progress(100 * pos / (b - a));
+    }
+    if cancel() {
+        return Err(bad(ID, "Separation cancelled"));
     }
     Ok(Prepared { staged: None, source, params, start, parts, device })
 }

@@ -93,6 +93,7 @@ impl Editor {
         ui.checkbox(&mut m.whole, text("Whole song across pages"));
         let label = ui.label(text("Optional existing karaoke WAV folder"));
         ui.text_edit_singleline(&mut m.folder).labelled_by(label.id);
+        m.selected.retain(|id| app.engine.session().find_clip(soundcraft_model::ClipId(*id)).is_some_and(|(_, c)| c.is_audio()));
         let mut ids = Vec::new();
         if ui.button(text("Separate current clip")).clicked() {
             ids.push(self.clip.0);
@@ -173,6 +174,7 @@ impl Editor {
                     self.message = e;
                 }
                 Ok(v) => {
+                    m.warning.clear();
                     if let Some(warning) = v["export_warning"].as_str() {
                         m.warning = warning.to_string();
                     }
@@ -187,6 +189,11 @@ impl Editor {
                     }
                 }
             }
+        }
+        if app.engine.transport.recording && !m.queue.is_empty() {
+            m.queue.clear();
+            self.message = text("Stop recording first").to_string();
+            return;
         }
         if let Some((p, queued)) = m.queue.pop_front() {
             let source = app.engine.session_arc();

@@ -8,14 +8,14 @@ impl Editor {
         let key = self.params("essential");
         let lab = &mut self.studio.lab;
         if lab.config["essential"]["key"] != key {
-            lab.config["essential"] = json!({"key":key,"role":"Auto"});
+            lab.config["essential"] = json!({"key":key,"role":"Auto","amount":0.8});
             lab.reports["essential"] = serde_json::Value::Null;
         }
         let busy = lab.running() || soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local());
         let p = &mut lab.config["essential"];
         if !busy && ui.button(text("Suggest role with AI")).clicked() {
             lab.reports["essential"] = serde_json::Value::Null;
-            p["role"] = json!("Auto");
+
             self.launch(ui, app, "essential", Action::Analyze);
             return;
         }

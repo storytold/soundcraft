@@ -20,7 +20,10 @@ def process(x, rate, p):
     hist = np.bincount(quant[quant>=0].astype(int)%12,minlength=12)
     root, mode = max(((i,m) for i in range(12) for m in range(2)),
                      key=lambda z: sum(hist[(z[0]+k)%12] for k in scales[z[1]])+.15*hist[z[0]])
-    key = int(number(p,"key",root,-1,11))
+    key = number(p,"key",root,-1,11)
+    if int(key) != key:
+        raise ValueError("Expected integer pitch class")
+    key = int(key)
     if key<0:
         key=root
     scale = p.get("scale","auto")
@@ -34,7 +37,7 @@ def process(x, rate, p):
         delta = wet*(nearest-base)+number(p.get("offsets") or {},str(i),0.,-12,12)
         value = base+delta+(midi[a:b]-base)*number(p,"vibrato",1.,0.,2.)
         target[a:b] = np.where(f0[a:b]>0, 440*2**((value-69)/12),0)
-        report.append([float(t[a]),float(b*.005),base,float(wet*(nearest-base))])
+        report.append([float(t[a]),min(float(b*.005),x.shape[1]/rate),base,float(wet*(nearest-base))])
     meta = dict(notes=report,key=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"][root]+[" major"," minor"][mode])
     if p.get("inspect"):
         return x,meta
