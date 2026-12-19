@@ -42,9 +42,17 @@ impl Editor {
             let r = ui.label(text("Beat number"));
             ui.add(egui::DragValue::new(&mut self.rhythm.beat).range(1..=count)).labelled_by(r.id);
             let i = self.rhythm.beat.clamp(1, count) - 1;
-            ui.label(crate::localized_format!("{} BPM at sample {}", format!("{:.1}", g.tempo.get(i).copied().unwrap_or(g.bpm)), g.beats[i]));
+            ui.label(crate::localized_format!(
+                "{} BPM at sample {}",
+                format!("{:.1}", 60. * rate as f64 / (g.beats[i + 1] - g.beats[i]).max(1) as f64),
+                g.beats[i]
+            ));
             if ui.button(text("Select beat")).clicked() {
                 self.selection = g.beats[i]..g.beats[i + 1];
+                self.tools.points.clear();
+                self.tools.more.clear();
+                self.tools.mode = super::Mode::Rectangle;
+                self.band = None;
                 self.message.clear();
                 self.view = 0..self.audio[0].len();
                 self.column = 0;
@@ -61,6 +69,10 @@ impl Editor {
                 if ui.button(text("Select bar")).clicked() {
                     let i = first + (self.rhythm.bar.clamp(1, count) - 1) * m;
                     self.selection = g.beats[i]..g.beats[i + m];
+                    self.tools.points.clear();
+                    self.tools.more.clear();
+                    self.tools.mode = super::Mode::Rectangle;
+                    self.band = None;
                     self.message = crate::localized_format!("Bar {}, samples {} to {}", self.rhythm.bar, self.selection.start, self.selection.end);
                     self.rhythm.bar_message = Some(self.message.clone());
                     self.view = 0..self.audio[0].len();

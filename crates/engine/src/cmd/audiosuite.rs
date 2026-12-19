@@ -230,7 +230,7 @@ fn apply(id: &str, params: &[(String, f32)], audio: &mut [Vec<f32>], srf: f32) -
     for (k, v) in params {
         pl.set_param(k, *v);
     }
-    soundcraft_dsp::offline::apply_plugin(audio, pl.as_mut(), srf);
+    soundcraft_dsp::offline::apply_plugin(audio, pl.as_mut(), srf).map_err(|why| bad("audiosuite.process", why))?;
     Ok(())
 }
 

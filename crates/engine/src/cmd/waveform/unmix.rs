@@ -2,7 +2,10 @@ use super::{EDIT, Result, Session, Value, bad, files};
 use soundcraft_dsp::spectral_edit::profile::Profile;
 
 pub(super) fn separate(s: &Session, p: &Value, channels: &mut [Vec<f32>], range: std::ops::Range<usize>, channel: Option<usize>) -> Result<()> {
-    let source = files::interval(s, &p["reference"])?;
+    let mut source = files::interval(s, &p["reference"])?;
+    if let Some(ch) = super::selected_channel(&p["reference"], source.channels.len())? {
+        source.channels = vec![source.channels.swap_remove(ch)];
+    }
     let strength = p["amount"].as_f64().filter(|v| (0.0..=1.0).contains(v)).ok_or_else(|| bad(EDIT, "Set amount between 0 and 1"))?;
     let stereo = channels.len() == 2 && source.channels.len() == 2;
     for (i, ch) in channels.iter_mut().enumerate() {
