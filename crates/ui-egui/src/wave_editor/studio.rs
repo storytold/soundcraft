@@ -79,7 +79,8 @@ impl Editor {
             ui.weak(text("Last scan. Choose a sample to inspect it."));
             for (i, c) in channels.iter().enumerate() {
                 ui.label(crate::localized_format!("Channel {}: {} clicks, {} clipped samples", i + 1, c["clicks"], c["clipped"]));
-                ui.label(format!("50 Hz {:.4}    60 Hz {:.4}", c["hz50"].as_f64().unwrap_or_default(), c["hz60"].as_f64().unwrap_or_default()));
+                let level = |k: &str| c[k].as_f64().map_or_else(|| "—".to_string(), |x| format!("{x:.4}"));
+                ui.label(format!("50 Hz {}    60 Hz {}", level("hz50"), level("hz60")));
                 ui.label(crate::localized_format!(
                     "Peak {:.3}   RMS {:.3}",
                     c["peak"].as_f64().unwrap_or_default(),

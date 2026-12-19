@@ -61,7 +61,7 @@ fn revision_key() -> egui::Id {
     egui::Id::unique("soundcraft.control.document_revision")
 }
 pub fn publish_revision(app: &SoundApp, ctx: &egui::Context) {
-    ctx.data_mut(|d| d.insert_temp(revision_key(), app.engine.revision));
+    ctx.data_mut(|d| d.insert_temp(revision_key(), app.engine.waveform_revision()));
 }
 
 impl ControlRequest {
@@ -450,6 +450,11 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     if !app.gesture_acks.iter().any(|ack| now >= ack.deadline) {
         return;
     }
+    ctx.data_mut(|d| {
+        if d.remove_temp::<usize>(egui::Id::unique("audio_spot_delivery")).is_some() {
+            d.remove::<(f64, u64, u64)>(egui::Id::unique("audio_spot"));
+        }
+    });
     // A batch that the hook already appended to a pass may still be sitting in that pass's
     // `InputState`. Mark it so `ui` drops it before shortcuts or widgets dispatch it.
     if !app.injected_events.is_empty() {
@@ -552,7 +557,7 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
     if let Some((revision, pending, queued)) = &req.wave_request
         && ((cfg!(target_arch = "wasm32") && queued.elapsed().as_secs() >= 29)
-            || *revision != Some(app.engine.revision)
+            || *revision != Some(app.engine.waveform_revision())
             || !pending.swap(false, std::sync::atomic::Ordering::AcqRel))
     {
         let _ = req.reply.send(err("Waveform request expired or the document changed. Inspect it again."));
@@ -688,7 +693,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
             }
             if (req.agent.is_some() || params.get("waveform_revision").is_some())
                 && (id.starts_with("clip.wave") || id.starts_with("file.wave") || id == "window.waveform_editor")
-                && params["waveform_revision"].as_u64() != Some(app.engine.revision)
+                && params["waveform_revision"].as_u64() != Some(app.engine.waveform_revision())
             {
                 return Some(err("Inspect the session again and include waveform_revision in command params"));
             }
@@ -701,7 +706,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
         "engine.parity" => ok(crate::menus::parity()),
         "session.inspect" | "document.inspect" => {
             let mut state = soundcraft_engine::inspect::session(&app.engine, p.get("detail").and_then(Value::as_str) == Some("full"));
-            state["waveform_revision"] = json!(app.engine.revision);
+            state["waveform_revision"] = json!(app.engine.waveform_revision());
             ok(state)
         }
         "audio.health" => match &app.player {
