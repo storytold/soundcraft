@@ -37,6 +37,14 @@ use value_forms::HiddenWhen as _;
 #[derive(Debug, Clone)]
 pub enum Dialog {
     NewTracks(new_tracks::NewTracks),
+    DuplicateTracks {
+        tracks: Vec<TrackId>,
+        playlists: bool,
+        automation: bool,
+        inserts: bool,
+        sends: bool,
+        groups: bool,
+    },
     // `template`: the path of a saved template to start from; empty for a blank (or demo) session.
     NewSession {
         name: String,
@@ -263,6 +271,7 @@ impl Dialogs {
     pub fn open_name(&self) -> Option<&'static str> {
         self.open.as_ref().map(|d| match d {
             Dialog::NewTracks(_) => "new_tracks",
+            Dialog::DuplicateTracks { .. } => "duplicate_tracks",
             Dialog::NewSession { .. } => "new_session",
             Dialog::Bounce { .. } => "bounce",
             Dialog::RenameTrack { .. } => "rename_track",
@@ -310,6 +319,7 @@ impl Dialogs {
             self.open,
             Some(
                 Dialog::RenameTrack { .. }
+                    | Dialog::DuplicateTracks { .. }
                     | Dialog::RenameClip { .. }
                     | Dialog::MemoryLocation(_)
                     | Dialog::RenamePath { .. }
@@ -327,6 +337,15 @@ impl Dialogs {
 
     pub fn open_rename_track(&mut self, id: TrackId, name: &str) {
         self.set(Dialog::RenameTrack { id, name: name.to_string() });
+    }
+
+    /// Snapshot the targets so a selection change while the dialog is open cannot redirect it.
+    pub(crate) fn open_duplicate_tracks(&mut self, e: &Engine, tracks: Vec<TrackId>) -> bool {
+        if tracks.is_empty() || tracks.iter().any(|id| e.session().track(*id).is_none()) {
+            return false;
+        }
+        self.set(Dialog::DuplicateTracks { tracks, playlists: true, automation: true, inserts: true, sends: true, groups: false });
+        true
     }
 
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
@@ -420,6 +439,7 @@ impl Dialogs {
             self.open,
             Some(
                 Dialog::DeleteTracks { .. }
+                    | Dialog::DuplicateTracks { .. }
                     | Dialog::Group { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
@@ -482,6 +502,9 @@ impl Dialogs {
 
     /// Open the dialog for a command; false when the command has no dialog.
     pub fn open_for_command(&mut self, e: &Engine, id: &str) -> bool {
+        if id == "track.duplicate" {
+            return self.open_duplicate_tracks(e, e.target_tracks());
+        }
         // Unloop with no looped clip opens nothing, so it leaves a pending Save-then-continue action in place.
         let unloop_clips = if id == "clip.unloop" { soundcraft_engine::cmd::clip_ids_param(e, &json!({})) } else { Vec::new() };
         if id == "clip.unloop" && !unloop_clips.iter().any(|&c| soundcraft_engine::cmd::is_looped(e.session(), c)) {
@@ -860,6 +883,7 @@ fn filter_floating_dialog_keys(app: &SoundApp, ctx: &egui::Context, floating: bo
 fn dialog_title(d: &Dialog) -> &str {
     match d {
         Dialog::NewTracks(_) => "New Tracks",
+        Dialog::DuplicateTracks { .. } => "Duplicate Tracks",
         Dialog::NewSession { .. } => "New Session",
         Dialog::Bounce { .. } => "Bounce Mix",
         Dialog::RenameTrack { .. } => "Rename Track",
@@ -968,6 +992,23 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                 Dialog::NewTracks(tracks) => {
                     if let Some(params) = tracks.show(ui, enter) {
                         action = Some(("track.new".into(), params));
+                    }
+                }
+                Dialog::DuplicateTracks { tracks, playlists, automation, inserts, sends, groups } => {
+                    for (value, label) in [
+                        (&mut *playlists, crate::localization::text("Playlists")),
+                        (&mut *automation, crate::localization::text("Automation")),
+                        (&mut *inserts, crate::localization::text("Inserts")),
+                        (&mut *sends, crate::localization::text("Sends")),
+                        (&mut *groups, crate::localization::text("Group Membership")),
+                    ] {
+                        crate::widgets::checkbox(ui, value, label);
+                    }
+                    if buttons(ui, "Duplicate", enter) {
+                        action = Some((
+                            "track.duplicate".into(),
+                            json!({"tracks": tracks, "playlists": playlists, "automation": automation, "inserts": inserts, "sends": sends, "groups": groups}),
+                        ));
                     }
                 }
                 Dialog::Bounce { path, format, bit_depth, normalize, dither } => {
