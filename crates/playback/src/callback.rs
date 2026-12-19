@@ -142,6 +142,9 @@ pub(crate) struct AudioState {
     other_rate: f32,
     other_mix: Box<MixEngine>,
     project: Option<Arc<Session>>,
+    project_pos: Samples,
+    restore_after_end: bool,
+    retired_projects: Vec<Arc<Session>>,
     audition: bool,
     audition_channel: Option<usize>,
     pos: Samples,
@@ -265,6 +268,9 @@ impl AudioState {
             mix_rate: sr,
             other_rate: sr,
             project: None,
+            project_pos: 0,
+            restore_after_end: false,
+            retired_projects: Vec::with_capacity(OLD_SESSIONS),
             audition: false,
             audition_channel: None,
             session,
@@ -319,10 +325,21 @@ impl AudioState {
         self.read = 0.0;
         self.mix.reset();
     }
+    fn return_session(&mut self, old: Arc<Session>) {
+        if let Some(tx) = &self.old_sessions
+            && let Err(std::sync::mpsc::TrySendError::Full(doc)) = tx.try_send(old)
+        {
+            self.retired_projects.push(doc);
+        }
+    }
     fn drain(&mut self) {
         let mut changed = false;
         let mut accepted = None;
-        while let Ok(c) = self.rx.try_recv() {
+        if let Some(tx) = &self.old_sessions {
+            self.retired_projects.retain(|doc| tx.try_send(doc.clone()).is_err());
+        }
+        let mut automatic = std::mem::take(&mut self.restore_after_end).then_some(Cmd::Stop);
+        while let Some(c) = automatic.take().or_else(|| self.rx.try_recv().ok()) {
             let restore = match &c {
                 Cmd::ProjectPlay(from, end, looped, id) if self.audition => Some((*from, *end, *looped, *id)),
                 _ => None,
@@ -366,7 +383,7 @@ impl AudioState {
                     self.forget_meters();
                 }
                 Cmd::Recording(r, pass) => {
-                    if !r && self.deferred_take && !self.audition && self.recording {
+                    if !r && pass != 0 && self.deferred_take && !self.audition && self.recording {
                         self.deferred_end = Some(Pass {
                             record: true,
                             running: true,
@@ -416,16 +433,18 @@ impl AudioState {
                         if preview {
                             self.pending_len = 0;
                             self.read = 0.;
+                            self.project_pos = self.pos;
                             self.project = Some(self.session.clone());
                         } else {
+                            self.pos = self.project_pos;
+                            self.heard_from = self.pos;
+                            self.shared.position.store(self.pos, Ordering::Relaxed);
                             self.playing = false;
                             self.end = None;
                             self.looped = None;
                             self.pending_len = 0;
-                            if let Some(old) = self.project.take()
-                                && let Some(tx) = &self.old_sessions
-                            {
-                                let _ = tx.try_send(old);
+                            if let Some(old) = self.project.take() {
+                                self.return_session(old);
                             }
                             self.mix.reset();
                             self.pending_len = 0;
@@ -462,9 +481,7 @@ impl AudioState {
                         accepted = Some(id);
                     }
                     let old = std::mem::replace(&mut self.session, s);
-                    if let Some(tx) = &self.old_sessions {
-                        let _ = tx.try_send(old);
-                    }
+                    self.return_session(old);
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
                 Cmd::ProjectPlay(from, end, looped, id) => {
@@ -813,6 +830,7 @@ impl AudioState {
                 self.playing = false;
                 self.end = None;
                 self.shared.playing.store(false, Ordering::Relaxed);
+                self.restore_after_end = self.audition;
                 n = 0;
             } else {
                 n = n.min(usize::try_from(e - self.pos).unwrap_or(BLOCK));
@@ -929,6 +947,11 @@ impl AudioState {
         }
         // Never pop notes against preview timing once a project pass may
         // own them. Serialize the empty-pass check with MIDI producers.
+        // A pending take may already own the first note even before the
+        // queued preview and project start have reached this callback.
+        if begun && !running && (!self.playing || self.shared.requested.load(Ordering::Acquire) != self.shared.acknowledged.load(Ordering::Acquire)) {
+            self.deferred_take = true;
+        }
         if self.audition {
             self.deferred_take = true;
             let feed = self.midi.clone();

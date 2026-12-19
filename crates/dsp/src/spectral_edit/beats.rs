@@ -27,9 +27,18 @@ fn attacks(audio: &[&[f32]], hop: usize) -> Vec<f32> {
             }
         }
     }
-    let peak = flux.iter().copied().fold(0., f32::max);
+    // Do not let one edit transient set the threshold for the entire song.
+    let mut peaks = [0.0f32; 5];
+    for &v in &flux {
+        if v > peaks[0] {
+            peaks[0] = v;
+            peaks.sort_unstable_by(f32::total_cmp);
+        }
+    }
+    let peak = if peaks[0] > 0. { peaks[0] * 2. } else { peaks[4] };
     for x in &mut flux {
-        if *x < peak * 0.07 {
+        *x = x.min(peak);
+        if *x < peak * 0.035 {
             *x = 0.;
         }
     }
@@ -101,6 +110,18 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     // at sample zero when the period is a fractional number of hops.
     let mut pos = if lag - start <= lag / 8 && x.iter().take(lag / 8 + 1).any(|v| *v > 0.) { 0 } else { start };
     let first = x.iter().position(|v| *v > 0.)?;
+    // Use the opening attacks to seed a long grid when hop rounding
+    // puts the global phase outside the tracking radius.
+    if (0..5)
+        .filter(|n| {
+            let at = first + n * lag;
+            x.get(at.saturating_sub(lag / 8)..(at + lag / 8 + 1).min(x.len())).is_some_and(|v| v.iter().any(|a| *a > 0.))
+        })
+        .count()
+        >= 4
+    {
+        pos = first;
+    }
     while pos + lag / 8 < first {
         pos += lag;
     }
@@ -135,11 +156,8 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     }
     let nearest = ((n as f64 / hop as f64 - offset) / step).round();
     let boundary = ((offset + nearest * step) * hop as f64).round() as usize;
-    if nearest <= supported as f64 && boundary.abs_diff(n) <= hop {
-        if beats.last().is_some_and(|b| b.abs_diff(n) <= hop) {
-            beats.pop();
-        }
-        beats.push(n);
+    if nearest == supported as f64 && boundary.abs_diff(n) <= hop && beats.len() == supported {
+        beats.push(boundary.min(n));
     }
     Some(Grid { bpm: 60. * fps / step, confidence, beats, meter: accent(&strength) })
 }

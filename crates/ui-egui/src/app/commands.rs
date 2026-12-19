@@ -3,6 +3,11 @@ use soundcraft_engine::cmd::{send_level_target, send_slot_target};
 use soundcraft_model::Session;
 
 impl SoundApp {
+    fn restore_for_navigation(&mut self, id: &str) {
+        if self.wave_origin.is_some() && matches!(id, "transport.rewind" | "transport.fast_forward") {
+            self.stop_play();
+        }
+    }
     /// Say on the status line, and through its live region, how many clips a move or copy
     /// placed, so a drop away from focus is heard.
     fn announce_clip_move(&mut self, v: &Value) {
@@ -74,6 +79,7 @@ impl SoundApp {
         let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
         let before_history = (matches!(id, "edit.undo" | "edit.redo") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
+        self.restore_for_navigation(id);
         match self.engine.execute(id, &params) {
             Ok(v) => {
                 self.dialogs.session_changed(self.engine.session());
