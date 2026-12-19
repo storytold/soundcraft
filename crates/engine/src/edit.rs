@@ -442,7 +442,7 @@ fn ripple(s: &mut Session, track: TrackId, from: Samples, by: Samples) -> (Sampl
 /// Automation Follows Edit for a Shuffle ripple (`moved` from [`ripple`]): the points from `from`
 /// up to the lock move with the clips, and when material closes up the points in the span that
 /// goes away go too.
-fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock): (Samples, Samples)) {
+pub fn follow_automation(s: &mut Session, track: TrackId, from: Samples, (by, lock): (Samples, Samples)) {
     if !s.edit.automation_follows_edit || by == 0 {
         return;
     }
