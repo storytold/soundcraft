@@ -22,6 +22,23 @@ fn loop_take_not_placed(load_errors: &[String]) -> String {
     }
 }
 
+/// The status of a loop recording that placed its takes: how many (one per pass), and what went
+/// wrong on the way, with the first error of each kind: a take file that could not be read (a
+/// track's take is missing, or ends early), and a take that could not be written to a file of
+/// its own (it is kept in memory until the session is saved).
+fn loop_takes_placed(placed: &soundcraft_engine::io::PlacedRecording) -> String {
+    let mut status = crate::localized_format!("Loop-recorded {} take(s)", placed.loop_takes);
+    if let Some(err) = placed.load_errors.first() {
+        let what = crate::localization::text("a recorded file could not be read, so a take is missing or ends early");
+        status = format!("{status}; {what} ({err})");
+    }
+    if let Some(err) = placed.write_errors.first() {
+        let what = crate::localization::text("a take could not be written to disk and is kept in memory until the session is saved");
+        status = format!("{status}; {what} ({err})");
+    }
+    status
+}
+
 impl SoundApp {
     pub fn is_playing(&self) -> bool {
         self.engine.transport.playing
@@ -307,7 +324,6 @@ impl SoundApp {
         // Where the pass ended: the audio engine's own position is the freshest.
         let engine_at = self.player.as_ref().map(|p| p.position());
         let stopped_at = super::midi::pass_stop(engine_at, self.engine.transport.position);
-        let tracks = takes.iter().map(|(track, _)| track.0).collect::<std::collections::BTreeSet<_>>().len().max(1);
         let plan = plan.unwrap_or_else(|| soundcraft_engine::io::Recording {
             start: self.record_start,
             pass: None,
@@ -318,11 +334,8 @@ impl SoundApp {
         });
         // A loop take stopped before the middle of its first pass is discarded.
         let loop_audio = plan.pass.is_some() && !takes.is_empty();
-        // Each loop take is a Clip List entry of its own (the playlists hold only some of them).
-        let sources_before = self.engine.session().sources.len();
         let placed = soundcraft_engine::io::finish_recording(&mut self.engine, &plan, takes);
-        let ids = placed.clips;
-        let loop_takes = self.engine.session().sources.len().saturating_sub(sources_before);
+        let ids = &placed.clips;
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
         let midi_confirmed = midi_confirmed || self.midi_pass_stopped_at(midi_pass).is_some();
@@ -344,11 +357,7 @@ impl SoundApp {
             super::midi::midi_take_span(midi_loop, plan.punch, midi_start, stopped_at, self.midi_pass_stopped_at(midi_pass));
         let (midi_clips, midi_problem) = self.finish_midi_take(midi_range, !ids.is_empty(), midi_confirmed, midi_kind);
         self.ui.status = if plan.pass.is_some() && midi_clips == 0 {
-            if ids.is_empty() && loop_audio {
-                loop_take_not_placed(&placed.load_errors)
-            } else {
-                crate::localized_format!("Loop-recorded {} take(s)", loop_takes / tracks)
-            }
+            if ids.is_empty() && loop_audio { loop_take_not_placed(&placed.load_errors) } else { loop_takes_placed(&placed) }
         } else if ids.is_empty() && midi_clips == 0 && plan.punch.is_some_and(|p| stopped_at < p.start) {
             crate::localization::text("Stopped before the punch-in point: nothing was recorded").to_string()
         } else if ids.is_empty() && midi_clips == 0 {
@@ -768,6 +777,62 @@ mod tests {
         player.stop();
         let _ = std::fs::remove_file(&clip);
         assert!(heard > 0.000_1, "the armed track's clip is heard in the pre-roll (peak {heard})");
+    }
+
+    /// A loop recording that placed its takes still says what went wrong on the way: a track whose
+    /// take file could not be read, and a take that could not be written to disk (kept in memory
+    /// until the session is saved). The count is one per pass, not per track or file.
+    #[test]
+    fn a_loop_recording_reports_a_failed_track_and_an_unwritten_take() {
+        let dir = std::env::temp_dir().join(format!("soundcraft-loop-partial-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let audio_files = dir.join("Audio Files");
+        std::fs::create_dir_all(&audio_files).unwrap();
+        // Three passes on the first track; the second track's file is missing. `lock` runs while
+        // the takes are placed.
+        let finish = |name: &str, lock: &dyn Fn(bool)| {
+            let take = audio_files.join(name);
+            let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+            let three_passes = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 3 * 4_800]] };
+            std::fs::write(&take, craft_audio::encode(&three_passes, &opts).unwrap()).unwrap();
+            let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+            app.run("track.new", json!({"count": 2, "format": "mono"})).unwrap();
+            let tracks: Vec<_> = app.engine.session().tracks.iter().map(|t| t.id).collect();
+            app.record_start = 48_000;
+            app.punch = Some(Range { start: 48_000, end: 52_800 });
+            let takes = vec![
+                soundcraft_engine::io::Take { track: tracks[0], path: take, channels: 1 },
+                soundcraft_engine::io::Take { track: tracks[1], path: audio_files.join("Gtr_01.wav"), channels: 1 },
+            ];
+            app.plan_recording(takes, Some(4_800));
+            app.engine.transport.recording = true;
+            lock(true);
+            app.finish_recording();
+            lock(false);
+            assert_eq!(app.engine.session().track(tracks[0]).unwrap().clips().len(), 1, "the first track's last take is placed");
+            app.ui.status.clone()
+        };
+        let status = finish("Vox_01.wav", &|_| {});
+        assert!(status.starts_with("Loop-recorded 3 take(s)"), "three passes, counted once: {status}");
+        assert!(status.contains("could not be read") && status.contains("Gtr_01.wav"), "the failed track's file is named: {status}");
+        assert!(!status.contains("kept in memory"), "{status}");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let lock = |on: bool| {
+                std::fs::set_permissions(&audio_files, std::fs::Permissions::from_mode(if on { 0o555 } else { 0o755 })).unwrap();
+            };
+            lock(true);
+            // (a user who writes anywhere, such as root, can't be kept from writing the takes)
+            let writes_anyway = std::fs::write(audio_files.join("probe"), b"").is_ok();
+            lock(false);
+            if !writes_anyway {
+                let status = finish("Vox_02.wav", &lock);
+                assert!(status.starts_with("Loop-recorded 3 take(s)"), "{status}");
+                assert!(status.contains("kept in memory until the session is saved"), "the unwritten takes are reported: {status}");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A loop recording that placed no clip says why: a take file that could not be read is
