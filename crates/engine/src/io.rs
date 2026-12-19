@@ -261,9 +261,6 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
 /// entries, is an error rather than a shorter list.
 pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
     crate::file_access::check_read(folder).map_err(EngineError::Io)?;
-    if !folder.is_dir() {
-        return Ok(Vec::new());
-    }
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
     let entries = match std::fs::read_dir(folder) {
         Ok(entries) => entries,
