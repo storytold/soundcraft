@@ -319,6 +319,97 @@ struct AudioUnitParameterInfo {
     flags: u32,
 }
 
+// These values follow the LP64 declarations in CoreAudioTypes.h, AudioComponent.h,
+// and AudioUnitProperties.h. The macOS targets supported by this host (x86_64 and
+// arm64) share these layouts. Keep this compile-time check beside the FFI types
+// so a Rust layout that differs from this recorded ABI fails every macOS build,
+// not only its tests.
+macro_rules! assert_ffi_layout {
+    ($ty:ty, size = $size:expr, align = $align:expr, { $($field:ident = $offset:expr),+ $(,)? }) => {
+        const _: () = {
+            assert!(std::mem::size_of::<$ty>() == $size);
+            assert!(std::mem::align_of::<$ty>() == $align);
+            $(assert!(std::mem::offset_of!($ty, $field) == $offset);)+
+        };
+    };
+}
+
+assert_ffi_layout!(AudioComponentDescription, size = 20, align = 4, {
+    component_type = 0,
+    component_sub_type = 4,
+    component_manufacturer = 8,
+    component_flags = 12,
+    component_flags_mask = 16,
+});
+assert_ffi_layout!(AudioStreamBasicDescription, size = 40, align = 8, {
+    sample_rate = 0,
+    format_id = 8,
+    format_flags = 12,
+    bytes_per_packet = 16,
+    frames_per_packet = 20,
+    bytes_per_frame = 24,
+    channels_per_frame = 28,
+    bits_per_channel = 32,
+    reserved = 36,
+});
+assert_ffi_layout!(SmpteTime, size = 24, align = 4, {
+    subframes = 0,
+    subframe_divisor = 2,
+    counter = 4,
+    smpte_type = 8,
+    flags = 12,
+    hours = 16,
+    minutes = 18,
+    seconds = 20,
+    frames = 22,
+});
+assert_ffi_layout!(AudioTimeStamp, size = 64, align = 8, {
+    sample_time = 0,
+    host_time = 8,
+    rate_scalar = 16,
+    word_clock_time = 24,
+    smpte_time = 32,
+    flags = 56,
+    reserved = 60,
+});
+assert_ffi_layout!(AudioBuffer, size = 16, align = 8, {
+    number_channels = 0,
+    data_byte_size = 4,
+    data = 8,
+});
+// The owned list is a fixed-capacity backing store (header plus eight buffers).
+// The Audio Unit's variable-length list prefix is asserted separately below.
+assert_ffi_layout!(AudioBufferList, size = 136, align = 8, {
+    number_buffers = 0,
+    buffers = 8,
+});
+assert_ffi_layout!(AudioBufferListHeader, size = 24, align = 8, {
+    number_buffers = 0,
+    first = 8,
+});
+assert_ffi_layout!(HostCallbackInfo, size = 40, align = 8, {
+    host_user_data = 0,
+    beat_and_tempo = 8,
+    musical_time_location = 16,
+    transport_state = 24,
+    transport_state2 = 32,
+});
+assert_ffi_layout!(AuRenderCallbackStruct, size = 16, align = 8, {
+    input_proc = 0,
+    input_proc_ref_con = 8,
+});
+assert_ffi_layout!(AudioUnitParameterInfo, size = 104, align = 8, {
+    name = 0,
+    unit_name = 56,
+    clump_id = 64,
+    cf_name_string = 72,
+    unit = 80,
+    min_value = 84,
+    max_value = 88,
+    default_value = 92,
+    flags = 96,
+});
+
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
     fn AudioComponentFindNext(component: AudioComponent, desc: *const AudioComponentDescription) -> AudioComponent;
