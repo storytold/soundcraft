@@ -56,7 +56,9 @@ pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect)
         }
     };
     app.edit_layout.alt_zoom = alt_zoom;
-    if !alt_zoom && wheel_has_shift && delta.x == 0.0 && delta.y != 0.0 {
+    let shift_pan = if wheel_start_alt.is_some() || alt_zoom || !scrolling { wheel_has_shift } else { app.edit_layout.shift_pan || wheel_has_shift };
+    app.edit_layout.shift_pan = shift_pan;
+    if !alt_zoom && shift_pan && delta.x == 0.0 && delta.y != 0.0 {
         delta = egui::vec2(delta.y, 0.0);
     }
     let mut swipe = if scrolling && !alt_zoom { app.edit_layout.swipe } else { egui::Vec2::ZERO };

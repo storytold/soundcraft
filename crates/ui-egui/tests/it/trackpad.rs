@@ -163,14 +163,23 @@ fn alt_scroll_zooms_around_the_centred_playhead_without_scrolling_tracks() {
     let scroll_before = r.view().1;
     let scroll_y_before = r.app.edit_layout.scroll_y;
     r.frame(vec![Event::ModifiersChanged(Modifiers::SHIFT), wheel(egui::TouchPhase::Move, -80.0, Modifiers::SHIFT)]);
-    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    let scroll_after_shift = r.view().1;
     assert!(
-        r.view().1 > scroll_before,
+        scroll_after_shift > scroll_before,
         "Shift mid-gesture should pan horizontally: scroll {} -> {}, scroll_y {} -> {}",
         scroll_before,
-        r.view().1,
+        scroll_after_shift,
         scroll_y_before,
         r.app.edit_layout.scroll_y
+    );
+    // Releasing Shift before lifting fingers keeps horizontal panning instead of stalling.
+    r.frame(vec![Event::ModifiersChanged(Modifiers::NONE), wheel(egui::TouchPhase::Move, -40.0, Modifiers::NONE)]);
+    r.frame(vec![wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    assert!(
+        r.view().1 > scroll_after_shift,
+        "releasing Shift mid-gesture should keep panning horizontally: {} -> {}",
+        scroll_after_shift,
+        r.view().1
     );
 
     r.frame(vec![Event::ModifiersChanged(Modifiers::ALT), wheel(egui::TouchPhase::Start, 0.0, Modifiers::ALT)]);
