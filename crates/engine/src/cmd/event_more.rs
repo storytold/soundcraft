@@ -736,7 +736,7 @@ fn identify_span(e: &Engine, p: &Value, id: &str) -> Result<(Range, i64)> {
     }
     let s = e.session();
     let at = s.tempo.samples_to_ticks(cursor.start, s.sample_rate);
-    let t0 = s.tempo.tempos().iter().map(|x| x.tick).filter(|&t| t < at).max().unwrap_or(0);
+    let t0 = s.tempo.tempos().iter().filter(|x| s.tempo.tick_to_samples(x.tick, s.sample_rate) <= cursor.start).map(|x| x.tick).max().unwrap_or(0);
     let r = Range::new(s.tempo.tick_to_samples(t0, s.sample_rate), cursor.start);
     if t0 >= at || r.is_empty() {
         return Err(bad(id, "select a range, or put the cursor after the session start or the last tempo change"));
@@ -982,6 +982,21 @@ mod tests {
         let t = &e.session().tempo;
         assert!((t.tempo_at_tick(bar2) - 60.0).abs() < 1e-9, "{}", t.tempo_at_tick(bar2));
         assert!((t.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+    }
+
+    /// A cursor rounding back onto a tempo change must not rewrite the tempo before that change.
+    #[test]
+    fn identify_beat_cursor_one_sample_after_a_tempo_change_is_rejected() {
+        let mut e = Engine::default();
+        let bar2 = 4 * TICKS_PER_QUARTER;
+        let s = e.session_mut();
+        s.tempo.set_tempo(0, 120.0).unwrap();
+        s.tempo.set_tempo(bar2, 90.0).unwrap();
+        let from = s.tempo.tick_to_samples(bar2, s.sample_rate);
+        assert!(e.execute("event.identify_beat", &json!({"start": from + 1, "bars": 1})).is_err());
+        let t = &e.session().tempo;
+        assert!((t.tempo_at_tick(0) - 120.0).abs() < 1e-9);
+        assert!((t.tempo_at_tick(bar2) - 90.0).abs() < 1e-9);
     }
 
     #[test]
