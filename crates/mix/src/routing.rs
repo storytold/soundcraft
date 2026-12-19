@@ -3,6 +3,12 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Hash of everything `sync`/`processing_order` depend on (tracks, kinds, routing, plugins, sends).
+/// Whether a track takes a bus as its input: only aux and folder tracks read one in the mix (see
+/// `strip::process_strip`), whatever input another kind is given.
+pub fn reads_bus(t: &Track) -> bool {
+    matches!(t.kind, TrackKind::Aux | TrackKind::Folder)
+}
+
 pub(crate) fn structure_fingerprint(s: &Session) -> usize {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();

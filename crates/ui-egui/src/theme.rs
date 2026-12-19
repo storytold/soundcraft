@@ -127,6 +127,8 @@ pub struct Tokens {
     pub counter_label: Color32,
     pub accent: Color32,
     pub accent_dark: Color32,
+    /// Text and marks on a selected item filled with `accent`: a picked row, chip, tile or list line.
+    pub on_selection: Color32,
     pub mode_on: Color32,
     pub mode_on_text: Color32,
     pub mode_off_text: Color32,
@@ -146,7 +148,14 @@ pub struct Tokens {
     pub playlist_alt: Color32,
     pub grid_line: Color32,
     pub bar_line: Color32,
-    pub selection: Color32,
+    /// The neutral veil over empty lane inside a time selection on a selected track.
+    pub selection_veil: Color32,
+    /// The 1 px edge around a time selection on a selected track; it contrasts with the lane.
+    pub selection_edge: Color32,
+    /// The 1 px line just inside `selection_edge`, in the opposite tone, so one of the two reads on
+    /// any clip body: on the dark theme the inner line is the dark one, on the light theme the
+    /// edge is.
+    pub selection_edge_inner: Color32,
     pub playhead: Color32,
     pub insertion: Color32,
     /// The playback line while the transport runs without recording: a mid grey, set well apart
@@ -231,6 +240,18 @@ pub struct Tokens {
 }
 
 impl Tokens {
+    /// Text drawn on a coloured fill (the accent, a category colour): of the theme's text colours, the one that
+    /// reads best on it.
+    pub fn text_on(&self, fill: Color32) -> Color32 {
+        let mut best = self.text;
+        for c in [self.text_dark, self.mode_on_text] {
+            if contrast_ratio(c, fill) > contrast_ratio(best, fill) {
+                best = c;
+            }
+        }
+        best
+    }
+
     pub const DARK: Tokens = Tokens {
         window_bg: Color32::from_rgb(30, 30, 30),
         panel_bg: Color32::from_rgb(37, 37, 38),
@@ -249,6 +270,7 @@ impl Tokens {
         counter_label: Color32::from_rgb(200, 200, 200),
         accent: Color32::from_rgb(64, 132, 196),
         accent_dark: Color32::from_rgb(40, 92, 146),
+        on_selection: Color32::from_rgb(16, 16, 16),
         mode_on: Color32::from_rgb(92, 196, 108),
         mode_on_text: Color32::from_rgb(10, 30, 12),
         mode_off_text: Color32::from_rgb(98, 196, 112),
@@ -268,7 +290,9 @@ impl Tokens {
         playlist_alt: Color32::from_rgb(40, 40, 41),
         grid_line: Color32::from_rgb(52, 52, 54),
         bar_line: Color32::from_rgb(66, 66, 70),
-        selection: Color32::from_rgba_premultiplied(40, 70, 110, 110),
+        selection_veil: Color32::from_rgba_premultiplied(20, 20, 20, 20),
+        selection_edge: Color32::from_rgb(236, 236, 238),
+        selection_edge_inner: Color32::from_rgb(16, 16, 18),
         playhead: Color32::from_rgb(232, 60, 50),
         insertion: Color32::from_rgb(230, 230, 230),
         playback: Color32::from_rgb(140, 140, 142),
@@ -341,6 +365,7 @@ impl Tokens {
         counter_label: Color32::from_rgb(54, 57, 63),
         accent: Color32::from_rgb(62, 116, 180),
         accent_dark: Color32::from_rgb(43, 88, 145),
+        on_selection: Color32::from_rgb(255, 255, 255),
         mode_on: Color32::from_rgb(75, 158, 88),
         mode_on_text: Color32::from_rgb(255, 255, 255),
         mode_off_text: Color32::from_rgb(38, 106, 52),
@@ -360,7 +385,9 @@ impl Tokens {
         playlist_alt: Color32::from_rgb(202, 204, 208),
         grid_line: Color32::from_rgb(188, 191, 196),
         bar_line: Color32::from_rgb(162, 166, 172),
-        selection: Color32::from_rgba_premultiplied(100, 145, 205, 90),
+        selection_veil: Color32::from_rgba_premultiplied(110, 110, 110, 110),
+        selection_edge: Color32::from_rgb(28, 29, 33),
+        selection_edge_inner: Color32::from_rgb(250, 250, 252),
         playhead: Color32::from_rgb(210, 48, 42),
         insertion: Color32::from_rgb(35, 36, 40),
         playback: Color32::from_rgb(110, 113, 119),
@@ -567,7 +594,10 @@ pub fn track_backgrounds(color: [u8; 3], selected: bool, tint: f32) -> (Color32,
     (header, lane)
 }
 
-/// Track colours tinted for clip bodies.
+/// Track colours tinted for clip bodies: (body, bar, waveform).
+///
+/// Unselected clips are muted; selected ones show the clip's own colour at full strength with a
+/// dark waveform, in both themes. A colour too dark for that waveform to read on is lifted first.
 pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) {
     let [r, g, b] = rgb;
     let shade = |k: f32| Color32::from_rgb((f32::from(r) * k) as u8, (f32::from(g) * k) as u8, (f32::from(b) * k) as u8);
@@ -576,12 +606,71 @@ pub fn clip_colors(rgb: [u8; 3], selected: bool) -> (Color32, Color32, Color32) 
         Color32::from_rgb(t(r), t(g), t(b))
     };
     let bar = shade(0.9);
+    if selected {
+        return (lift_to_luminance(rgb, SELECTED_BODY_LUMINANCE, |c| c), bar, SELECTED_WAVE);
+    }
     if is_light() {
         // A paler body and a waveform in a deep shade of the clip's own colour.
-        return if selected { (tint(0.2), bar, shade(0.22)) } else { (tint(0.45), bar, shade(0.32)) };
+        return (tint(0.45), bar, shade(0.32));
     }
-    // A dark body and a light waveform in the clip's own colour; selection inverts them.
-    if selected { (shade(0.7), bar, Color32::from_rgb(16, 16, 18)) } else { (shade(0.34), bar, tint(0.35)) }
+    // A dark body and a light waveform in the clip's own colour.
+    (shade(0.34), bar, tint(0.35))
+}
+
+/// The waveform of the clip a crossfade overlaps, drawn over this clip's body: fainter than the
+/// clip's own so it reads as the neighbour's. Over a selected body it stays dark enough to keep
+/// 3:1 on the darkest one `clip_colors` gives.
+pub fn crossfade_tail(rgb: [u8; 3], selected: bool) -> Color32 {
+    if selected { SELECTED_WAVE.gamma_multiply(0.75) } else { clip_colors(rgb, false).2.gamma_multiply(0.6) }
+}
+
+/// The waveform of a selected clip: near black, on the clip's full colour.
+const SELECTED_WAVE: Color32 = Color32::from_rgb(16, 16, 18);
+
+/// The least relative luminance a selected clip body has, so `SELECTED_WAVE` keeps 4.5:1 on it.
+const SELECTED_BODY_LUMINANCE: f32 = 0.2;
+
+/// WCAG relative luminance of an sRGB colour (0 black, 1 white).
+fn relative_luminance(c: Color32) -> f32 {
+    let lin = |v: u8| {
+        let v = f32::from(v) / 255.0;
+        if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+}
+
+/// `rgb`, mixed toward white just enough that `shown` of it reaches `floor` relative luminance;
+/// colours already bright enough are kept. `shown` is how the body looks once painted.
+fn lift_to_luminance(rgb: [u8; 3], floor: f32, shown: impl Fn(Color32) -> Color32) -> Color32 {
+    let mix = |k: f32| {
+        let t = |c: u8| (f32::from(c) + (255.0 - f32::from(c)) * k).round() as u8;
+        Color32::from_rgb(t(rgb[0]), t(rgb[1]), t(rgb[2]))
+    };
+    if relative_luminance(shown(mix(0.0))) >= floor {
+        return mix(0.0);
+    }
+    // Luminance rises with the mix: halve toward the least mix that reaches the floor.
+    let (mut lo, mut hi) = (0.0_f32, 1.0_f32);
+    for _ in 0..12 {
+        let mid = (lo + hi) / 2.0;
+        if relative_luminance(shown(mix(mid))) >= floor { hi = mid } else { lo = mid }
+    }
+    mix(hi)
+}
+
+/// The body of a selected clip drawn see-through at `alpha` over `backdrop`, ready to paint
+/// (premultiplied): lifted so that what shows, the body over the backdrop, keeps
+/// `SELECTED_WAVE` at 4.5:1.
+pub fn selected_body_over(rgb: [u8; 3], backdrop: Color32, alpha: f32) -> Color32 {
+    let over = |c: Color32| composite(c.gamma_multiply(alpha), backdrop);
+    lift_to_luminance(rgb, SELECTED_BODY_LUMINANCE, over).gamma_multiply(alpha)
+}
+
+/// `top` (premultiplied) painted over the opaque `under`, blended as the painter blends.
+pub fn composite(top: Color32, under: Color32) -> Color32 {
+    let k = 1.0 - f32::from(top.a()) / 255.0;
+    let ch = |t: u8, u: u8| (f32::from(t) + f32::from(u) * k).round().min(255.0) as u8;
+    Color32::from_rgb(ch(top.r(), under.r()), ch(top.g(), under.g()), ch(top.b(), under.b()))
 }
 
 pub fn rgb(c: [u8; 3]) -> Color32 {
@@ -628,6 +717,19 @@ pub fn apply(ctx: &egui::Context, light: bool) {
         s.spacing.button_padding = egui::vec2(6.0, 2.0);
         s.interaction.tooltip_delay = 0.4;
     });
+}
+
+/// The WCAG contrast ratio of two colours.
+pub fn contrast_ratio(a: Color32, b: Color32) -> f32 {
+    let l = |c: Color32| {
+        let lin = |v: u8| {
+            let v = f32::from(v) / 255.0;
+            if v <= 0.040_45 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    };
+    let (x, y) = (l(a), l(b));
+    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 #[cfg(test)]
@@ -1068,5 +1170,16 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A selected item's text reads on the accent fill in both themes, and in Light it is the light text, not the dark.
+    #[test]
+    fn selected_item_text_reads_on_the_accent() {
+        for t in [Tokens::DARK, Tokens::LIGHT] {
+            let ratio = contrast_ratio(t.on_selection, t.accent);
+            assert!(ratio >= 4.5, "selected text on the accent: {ratio:.2}");
+        }
+        let light = |c: Color32| u32::from(c.r()) + u32::from(c.g()) + u32::from(c.b());
+        assert!(light(Tokens::LIGHT.on_selection) > light(Tokens::LIGHT.accent), "Light puts light text on the accent, not dark");
     }
 }
