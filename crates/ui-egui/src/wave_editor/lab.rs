@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 struct Job {
+    roots: Option<Arc<soundcraft_engine::file_access::AutomationRoots>>,
     flag: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<Render, String>>,
     action: Action,
@@ -29,7 +30,7 @@ pub(super) struct Lab {
     job: Option<Job>,
     pub live_note: Option<(usize, f32)>,
     pub master_path: String,
-    export: Option<mpsc::Receiver<Result<Value, String>>>,
+    pub(super) export: Option<()>,
     pub order: String,
     pub subtitle_path: String,
     pub config: Value,
@@ -86,10 +87,10 @@ impl Editor {
                 original["channel"] = json!("both");
                 self.listen(app, &original, "before");
             }
-            if ui.button(text("Preview")).clicked() {
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Preview"))).clicked() {
                 self.launch(ui, app, tool, Action::Preview);
             }
-            if ui.button(text("Apply")).clicked() {
+            if ui.add_enabled(!self.studio.lab.running(), egui::Button::new(text("Apply"))).clicked() {
                 self.launch(ui, app, tool, Action::Apply);
             }
         });
@@ -101,7 +102,7 @@ impl Editor {
             self.message = text("Start offline processing locally").to_string();
             return;
         }
-        if self.studio.lab.running() {
+        if self.studio.lab.running() || app.master_delivery.is_some() {
             return;
         }
         let mut params = self.params(tool);
@@ -115,37 +116,26 @@ impl Editor {
         let source = app.engine.session_arc();
         let flag = Arc::new(AtomicBool::new(false));
         let cancel = flag.clone();
-        let p = params.clone();
+        let mut p = params.clone();
+        if tool == "arrange" && matches!(&action, Action::Analyze) {
+            p["plan_only"] = json!(true);
+        }
+        if tool == "essential" && matches!(&action, Action::Analyze) {
+            p["role"] = json!("Auto");
+        }
         let (tx, result) = mpsc::channel();
         match std::thread::Builder::new().spawn(move || {
             let _ = tx.send(prepare(source, p, || cancel.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
         }) {
             Ok(_) => {
                 self.message.clear();
-                self.studio.lab.job = Some(Job { flag, result, action, params });
+                self.studio.lab.job = Some(Job { roots: soundcraft_engine::file_access::current(), flag, result, action, params });
                 ui.ctx().request_repaint();
             }
             Err(e) => self.message = e.to_string(),
         }
     }
     pub(super) fn poll_lab(&mut self, ui: &mut Ui, app: &mut SoundApp) {
-        if let Some(rx) = self.studio.lab.export.take() {
-            self.message = match rx.try_recv() {
-                Ok(Ok(r)) => crate::localized_format!(
-                    "Verified WAV, {} LUFS and {} dBTP",
-                    format!("{:.2}", r["lufs"].as_f64().unwrap_or_default()),
-                    format!("{:.2}", r["true_peak"].as_f64().unwrap_or_default())
-                ),
-                Ok(Err(msg)) => msg,
-                Err(mpsc::TryRecvError::Disconnected) => text("Check the output before retrying").to_owned(),
-                Err(mpsc::TryRecvError::Empty) => {
-                    self.studio.lab.export = Some(rx);
-                    ui.spinner();
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
-                    return;
-                }
-            };
-        }
         let Some(job) = self.studio.lab.job.take() else { return };
         if ui.button(text("Cancel processing")).clicked() {
             return;
@@ -184,24 +174,31 @@ impl Editor {
             self.message = text("Pitch settings changed. Detect notes again.").to_string();
             return;
         }
-        if self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| k != "inspect" && p.get(k) != Some(v))) {
+        if !(tool == "tune" && matches!(&job.action, Action::Analyze))
+            && self.studio.lab.config[tool].as_object().is_some_and(|cfg| cfg.iter().any(|(k, v)| k != "inspect" && p.get(k) != Some(v)))
+        {
             self.message = text("Processor settings changed").to_owned();
             return;
+        }
+        if tool == "essential" && matches!(&job.action, Action::Analyze) && render.report["role"].is_string() {
+            self.studio.lab.config[tool]["role"] = render.report["role"].clone();
         }
         self.studio.lab.reports[tool] = render.report.clone();
         self.message = match job.action {
             Action::Analyze => String::new(),
             Action::Export => {
                 let path = std::path::PathBuf::from(p["export_path"].as_str().unwrap_or_default());
+                let roots = job.roots.clone();
                 let (tx, rx) = mpsc::channel();
                 match std::thread::Builder::new().spawn(move || {
-                    let result = render.export_master(&path).map_err(|e| e.to_string());
+                    let result = soundcraft_engine::file_access::confine(roots.as_ref(), || render.export_master(&path)).map_err(|e| e.to_string());
                     if let Err(lost) = tx.send(result) {
                         eprintln!("Master export to {} completed after editor closed: {:?}", path.display(), lost.0);
                     }
                 }) {
                     Ok(_) => {
-                        self.studio.lab.export = Some(rx);
+                        app.master_delivery = Some((app.wave_generation, rx));
+                        self.studio.lab.export = Some(());
                         ui.ctx().request_repaint();
                         text("Exporting WAV").to_owned()
                     }

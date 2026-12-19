@@ -18,15 +18,18 @@ impl Editor {
     pub(super) fn studio_window(&mut self, app: &mut SoundApp, ctx: &egui::Context) {
         if self.studio.job.is_some() {
             egui::Window::new(text("Separation progress")).collapsible(false).show(ctx, |ui| {
-                if ui.button(text("Cancel separation")).clicked() {
-                    self.studio.job = None;
+                if ui.button(text("Cancel separation")).clicked()
+                    && let Some(job) = &self.studio.job
+                {
+                    job.stop();
                 }
             });
         }
-        self.poll_stems(ctx, app);
+
         self.poll_batch(app, ctx);
         let mut visible = self.studio.visible;
         if !visible {
+            self.poll_stems(ctx, app);
             if self.studio.lab.running() {
                 egui::Window::new(text("Audio processing")).collapsible(false).resizable(false).show(ctx, |ui| {
                     self.poll_lab(ui, app);
@@ -67,10 +70,12 @@ impl Editor {
                     ui.collapsing(text("Mastering assistant"), |ui| self.master(ui, app));
                     ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
                 });
+                self.poll_lab(ui, app);
                 if !self.message.is_empty() {
                     ui.label(&self.message);
                 }
             });
+        self.poll_stems(ctx, app);
         self.studio.visible = visible;
     }
 
@@ -98,11 +103,12 @@ impl Editor {
 
     fn diagnostics(&mut self, ui: &mut Ui, app: &mut SoundApp) {
         if ui.button(text("Scan selection")).clicked() {
+            self.attempts = self.attempts.wrapping_add(1);
             match app.run("clip.wave_scan", self.params("scan")) {
                 Ok(v) => {
                     self.studio.scan = v;
                     self.studio.scan["origin"] = json!(self.selection.start);
-                    self.message.clear();
+                    self.message = text("Scan complete").to_string();
                 }
                 Err(e) => self.message = e,
             }
@@ -123,7 +129,7 @@ impl Editor {
                     ui.horizontal_wrapped(|ui| {
                         for offset in hits.iter().filter_map(Value::as_u64) {
                             let at = start + offset;
-                            if ui.small_button(format!("#{at}")).clicked() {
+                            if ui.small_button(crate::localized_format!("Channel {} #{}", i + 1, at)).clicked() {
                                 focus = Some((at as usize, i));
                             }
                         }

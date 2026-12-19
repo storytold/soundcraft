@@ -30,6 +30,9 @@ impl Editor {
             }
         });
         let r = &lab.reports["master"];
+        if !r.is_null() {
+            ui.label(text("Last render"));
+        }
         if let Some(h) = r["history"].as_array() {
             ui.label(crate::localized_format!(
                 "{} LUFS, {} dBTP, crest {} dB",
@@ -53,6 +56,12 @@ impl Editor {
         let enabled = !lab.running();
         ui.add_enabled(enabled, egui::TextEdit::singleline(&mut lab.master_path)).labelled_by(r.id);
         if ui.button(text("Export and verify WAV")).clicked() {
+            if !std::path::Path::new(&lab.master_path).extension().is_some_and(|e| e.eq_ignore_ascii_case("wav"))
+                || lab.master_path.ends_with(['/', '\\'])
+            {
+                self.message = text("Choose a WAV file").to_string();
+                return;
+            }
             self.launch(ui, app, "master", Action::Export);
         }
         self.process_buttons(ui, app, "master");

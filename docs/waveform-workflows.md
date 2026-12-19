@@ -5,7 +5,7 @@ Use Keep area between freehand strokes to combine up to nine polygons. A plays t
 
 ### Edit long clips in sections, switch clips and save waveform selections
 
-Files and clipboard lists session audio clips as tabs. Import a path, copy, cut, delete or replace a time selection, or save it to a new WAV without overwriting existing files. clip.wave_copy and file.wave_save take clip, start, end and optional zero-based page (8,388,608 frames). For large clips, browsing is read-only. Editing separates the current page on the timeline in the same undo step. Time values are page-relative. Structural edits affect both channels and leave later clips in place. This is a session workflow, not an external file overwrite editor.
+Files and clipboard lists session audio clips as tabs. Import a path, copy, cut, delete or replace a time selection, or save it to a new WAV without overwriting existing files on desktop. In the browser, Import uses the file picker and Save requests a download. The browser controls naming and replacement. Soundcraft cannot verify a download completed. clip.wave_copy and file.wave_save (also requires path) take clip, start, end and optional zero-based page (8,388,608 frames). For large clips, browsing is read-only. Editing separates the current page on the timeline in the same undo step. Time values are page-relative. Structural edits affect both channels and leave later clips in place. This is a session workflow, not an external file overwrite editor.
 
 ### Find and repair clicks, clipping and mains hum in waveform selections
 
@@ -21,7 +21,7 @@ Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable tar
 
 ### Batch process audio clips with quality checks and safe WAV export
 
-Batch and quality checks whole mono/stereo clips up to one page each. Choose clips, target LUFS and optionally the current rack. Check quality does not write files. Export WAV batch creates new files in an existing folder and reports per-clip errors. The queue handles one clip per UI pass and can be stopped between items. file.wave_batch accepts clips, target_lufs (-36 to -8), optional rack and optional dir. Positive gain is limited to 24 dB with a -1 dBTP ceiling. Stats are calculated before encoding. Clips below the loudness gate or too short for a reading report null.
+Batch and quality checks whole mono/stereo clips up to one page each. Choose clips, target LUFS and optionally the current rack. Check quality does not write files. Export WAV batch creates new files in an existing folder and reports per-clip errors. The queue handles one clip per UI pass and can be stopped between items. file.wave_batch accepts clips, target_lufs (-36 to -8), optional rack and optional dir. Automation (including personal control) accepts one clip per export request and up to one page of audio per analysis request. Positive gain is limited to 24 dB with a -1 dBTP ceiling. Stats are calculated before encoding. Clips below the loudness gate or too short for a reading report null.
 
 ### Learn a local noise mask, separate center audio and fit music to duration
 
@@ -45,3 +45,5 @@ the audible render and keeps the previous source available in the source list.
 Use the pre-downgrade copy to restore the earlier warp and its exact trim handles.
 
 Page sample positions are relative to the displayed page. Editing part of a long recording may split it into clips. After an edit, inspect the current clip ID, page and selection again. Trim changes every channel together.
+
+Linux desktop exports under automation require /proc/self/fd for verifying staged output. If verification is unavailable, choose a local interactive export.
