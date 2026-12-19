@@ -703,6 +703,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Open/Close Folder" => "展开/折叠文件夹",
         "Opened {name}" => "已打开 {name}",
         "Opened {name} ({missing} missing media)" => "已打开 {name}（缺少 {missing} 个媒体文件）",
+        "{name} ({n})" => "{name}（{n}）",
         "Operation" => "操作",
         "Options" => "选项",
         "Original Time Stamp" => "原始时间戳",

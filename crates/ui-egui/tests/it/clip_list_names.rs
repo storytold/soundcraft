@@ -41,4 +41,13 @@ fn clip_rows_of_one_name_read_differently_and_name_themselves() {
     h.get_by_role_and_label(Role::ListBoxOption, &first).click();
     h.run_steps(3);
     assert_eq!(h.get_by_role_and_label(Role::ListBoxOption, &first).accesskit_node().is_selected(), Some(true), "a clicked row reads as selected");
+
+    // The rows sit in one list a screen reader names.
+    h.get_by_role_and_label(Role::ListBox, "Clips");
+    let row = h.get_by_role_and_label(Role::ListBoxOption, &first);
+    let mut parent = row.accesskit_node().parent();
+    while let Some(p) = parent.filter(|p| p.role() != Role::ListBox) {
+        parent = p.parent();
+    }
+    assert_eq!(parent.and_then(|p| p.label()).as_deref(), Some("Clips"), "a clip row is an option of the Clips list");
 }
