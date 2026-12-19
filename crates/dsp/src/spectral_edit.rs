@@ -75,7 +75,20 @@ impl Shape {
                 for pair in cuts.windows(2) {
                     let (l, r) = (pair[0], pair[1]);
                     let mid = l + (r - l) / 2;
-                    if !self.spans(mid).is_empty() || (mid > l && !self.spans(mid - 1).is_empty()) {
+                    if [mid, l, r - 1, l + (r - l) / 4, r - (r - l) / 4, mid.saturating_sub(1)]
+                        .into_iter()
+                        .any(|at| at >= l && at < r && !self.spans(at).is_empty())
+                    {
+                        if let Some(from) = span
+                            && l > from
+                        {
+                            let prior = self.spans(l - 1);
+                            let here = self.spans(l);
+                            if !prior.is_empty() && !here.is_empty() && !prior.iter().any(|a| here.iter().any(|b| a.0 <= b.1 && b.0 <= a.1)) {
+                                out.push((self, from, l));
+                                span = None;
+                            }
+                        }
                         span.get_or_insert(l);
                     } else if let Some(start) = span.take() {
                         out.push((self, start, l));
@@ -89,7 +102,20 @@ impl Shape {
                 let radius = if let Self::Brush { samples, .. } = self { *samples } else { 0 };
                 if !points.is_empty() {
                     let (lo, hi) = points.iter().fold((usize::MAX, 0), |(a, b), p| (a.min(p.0), b.max(p.0)));
-                    out.push((self, lo.saturating_sub(radius), hi.saturating_add(radius)));
+                    let mut cuts = vec![lo.saturating_sub(radius), hi.saturating_add(radius)];
+                    for pair in points.windows(2) {
+                        if pair[0].0 == pair[1].0 && pair[0].1 != pair[1].1 {
+                            cuts.extend([pair[0].0.saturating_sub(radius), pair[0].0.saturating_add(radius)]);
+                        }
+                    }
+                    cuts.sort_unstable();
+                    cuts.dedup();
+                    if cuts.len() == 1 {
+                        out.push((self, cuts[0], cuts[0]));
+                    }
+                    for pair in cuts.windows(2) {
+                        out.push((self, pair[0], pair[1]));
+                    }
                 }
             }
         }
@@ -129,8 +155,10 @@ impl Shape {
                 for pair in cuts.windows(2) {
                     let x = pair[0] + (pair[1] - pair[0]) / 2;
                     bands = self.spans(x);
-                    if bands.is_empty() && x > pair[0] {
-                        bands = self.spans(x - 1);
+                    for probe in [pair[0], pair[1] - 1, x.saturating_sub(1), pair[0] + (x - pair[0]) / 2] {
+                        if bands.is_empty() && probe >= pair[0] {
+                            bands = self.spans(probe);
+                        }
                     }
                     if !bands.is_empty() {
                         break;
@@ -355,7 +383,12 @@ pub fn process_padded(
             }
             // Evaluate inside this shape, even when the window center falls
             // outside it. Lasso intersections are half-open at the right edge.
-            let bands = part.analysis_spans(center.saturating_sub(pad), first, last, start, end);
+            let pos = if matches!(part, Shape::Brush { .. }) && last > first + 1 {
+                center.saturating_sub(pad).clamp(first + 1, last - 1)
+            } else {
+                center.saturating_sub(pad)
+            };
+            let bands = part.analysis_spans(pos, first, last, start, end);
             // Shapes with identical tapers share one owner. In interior
             // windows even differently sized shapes share the outer ramp.
             let flat = left.saturating_sub(pad) >= start.saturating_add(ramp) && right.saturating_sub(pad).saturating_add(ramp) <= end;
@@ -406,13 +439,32 @@ pub fn process_padded(
                 }
             }
             inv.process_with_scratch(&mut work, &mut scratch);
+            let mut intervals: Vec<_> = ids
+                .iter()
+                .map(|&(i, b)| {
+                    let (part, l, h) = spans[i];
+                    (l, h, b, matches!(part, Shape::Lasso(_)))
+                })
+                .collect();
+            intervals.sort_unstable_by_key(|x| (x.2, x.3, x.0));
+            let mut joined: Vec<(usize, usize, u32, bool)> = Vec::new();
+            for (l, h, b, half_open) in intervals {
+                if let Some(last) = joined.last_mut()
+                    && last.2 == b
+                    && last.3 == half_open
+                    && l == last.1
+                {
+                    last.1 = h;
+                } else {
+                    joined.push((l, h, b, half_open));
+                }
+            }
             for pos in left..right {
                 let at = pos.saturating_sub(pad);
                 let mut envelope = 0.0_f32;
                 let outer = (pos - range.start + 1).min(range.end - pos) as f32 / ramp as f32;
-                for &(index, bits) in &ids {
-                    let (part, lo, hi) = spans[index];
-                    if at == hi && matches!(part, Shape::Lasso(_)) {
+                for &(lo, hi, bits, half_open) in &joined {
+                    if at == hi && half_open {
                         continue;
                     }
                     if !(lo..=hi).contains(&at) {
@@ -430,6 +482,9 @@ pub fn process_padded(
     if !covered {
         return Err("Draw a wider spectral selection");
     }
+    if input[range.clone()].iter().zip(&diff).any(|(s, d)| !(s + d).is_finite()) {
+        return Err("Spectral result is out of range");
+    }
     for (sample, delta) in input[range].iter_mut().zip(diff) {
         *sample += delta;
     }
@@ -439,6 +494,12 @@ pub fn process_padded(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn crossing_lasso_is_not_lost_between_midpoint_probes() {
+        let shape =
+            Shape::Lasso(vec![(4096, 4096.), (4224, 4096.), (4224, 16641.), (4096, 1.), (4096, 16384.), (4224, 0.), (4224, 4225.), (4096, 4225.)]);
+        assert!(!shape.analysis_spans(4160, 4096, 4223, 4096, 4224).is_empty());
+    }
     #[test]
     fn an_edit_preserves_the_other_tone_and_every_sample_outside() {
         let sine = |k: usize, i: usize| (std::f32::consts::TAU * ((i * k) % SIZE) as f32 / SIZE as f32).sin();

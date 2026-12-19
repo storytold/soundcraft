@@ -121,7 +121,7 @@ impl Purpose {
 
 /// Files picked or dropped, read asynchronously (browsers can only read files that way) and
 /// handled on the next frame. The browser has no paths: files travel as bytes.
-type Inbox = Rc<RefCell<Vec<(Purpose, String, Vec<u8>)>>>;
+type Inbox = Rc<RefCell<Vec<(Purpose, String, Vec<u8>, Option<(u64, u64)>)>>>;
 
 /// Audio dropped on an instrument track or a Sampler window, its bytes read, waiting for the
 /// next frame to load into that track's sampler.
@@ -142,6 +142,7 @@ impl WebShell {
             _ => None,
         };
         let Some(purpose) = purpose else { return };
+        let owner = self.app.file_picker_owner();
         self.app.dialogs.open = None;
         let (inbox, ctx) = (self.inbox.clone(), ctx.clone());
         let (label, exts) = {
@@ -151,7 +152,7 @@ impl WebShell {
         wasm_bindgen_futures::spawn_local(async move {
             let Some(file) = rfd::AsyncFileDialog::new().add_filter(&label, &exts).pick_file().await else { return };
             let bytes = file.read().await;
-            inbox.borrow_mut().push((purpose, file.file_name(), bytes));
+            inbox.borrow_mut().push((purpose, file.file_name(), bytes, Some(owner)));
             ctx.request_repaint();
         });
     }
@@ -176,7 +177,7 @@ impl WebShell {
             wasm_bindgen_futures::spawn_local(async move {
                 match f.bytes_async().await {
                     Ok(bytes) => {
-                        inbox.borrow_mut().push((Purpose::of(&name), name, bytes));
+                        inbox.borrow_mut().push((Purpose::of(&name), name, bytes, None));
                         ctx.request_repaint();
                     }
                     Err(e) => log::error!("couldn't read dropped file {name}: {e}"),
@@ -209,6 +210,8 @@ impl WebShell {
             }
         };
         self.app.ui.status = result.unwrap_or_else(|err| err.to_string());
+        self.app.ui.announcement = self.app.ui.status.clone();
+        self.app.ui.announcements += 1;
     }
 }
 
@@ -217,7 +220,13 @@ impl eframe::App for WebShell {
         self.take_drops(ctx);
         self.take_path_prompt(ctx);
         let pending = std::mem::take(&mut *self.inbox.borrow_mut());
-        for (purpose, name, bytes) in pending {
+        for (purpose, name, bytes, owner) in pending {
+            if matches!(purpose, Purpose::Audio) && owner.is_some_and(|o| o != self.app.file_picker_owner()) {
+                self.app.ui.status = localization::text("Import cancelled because the document changed").to_string();
+                self.app.ui.announcement = self.app.ui.status.clone();
+                self.app.ui.announcements += 1;
+                continue;
+            }
             self.handle(purpose, name, bytes);
         }
         let samples = std::mem::take(&mut *self.samples.borrow_mut());

@@ -72,11 +72,12 @@ impl Editor {
 
     fn diagnostics(&mut self, ui: &mut Ui, app: &mut SoundApp) {
         if ui.button(text("Scan selection")).clicked() {
+            self.attempts = self.attempts.wrapping_add(1);
             match app.run("clip.wave_scan", self.params("scan")) {
                 Ok(v) => {
                     self.studio.scan = v;
                     self.studio.scan["origin"] = json!(self.selection.start);
-                    self.message.clear();
+                    self.message = text("Scan complete").to_string();
                 }
                 Err(e) => self.message = e,
             }
@@ -97,7 +98,7 @@ impl Editor {
                     ui.horizontal_wrapped(|ui| {
                         for offset in hits.iter().filter_map(Value::as_u64) {
                             let at = start + offset;
-                            if ui.small_button(format!("#{at}")).clicked() {
+                            if ui.small_button(crate::localized_format!("Channel {} #{}", i + 1, at)).clicked() {
                                 focus = Some((at as usize, i));
                             }
                         }
