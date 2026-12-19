@@ -564,6 +564,57 @@ fn a_shift_press_drag_keeps_the_selected_tracks() {
     assert!(s.edit.selection.end > sample_at(s, timeline(&h), b.x));
 }
 
+/// #2638: a Shift-press drag keeps a selected track that has no row in the Edit window (a hidden one), and adds no hidden track that was
+/// not selected, also when the hidden tracks sit before visible rows.
+#[test]
+fn a_shift_press_drag_keeps_a_selected_hidden_track() {
+    let mut h = harness(5);
+    let ids = row_ids(&h);
+    let (hidden, other) = (ids[1], ids[2]);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.hide", &json!({"tracks": [hidden.0, other.0], "hidden": true})).unwrap();
+    e.execute("edit.select", &json!({"tracks": [ids[0].0, hidden.0], "start": 0, "end": 48_000})).unwrap();
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), [ids[0], ids[3], ids[4]], "the hidden tracks have no row");
+    // Up from the last row to the first: the rows span the unselected hidden track, which must stay out.
+    let (from, to) = (lane_point(&h, 2) + vec2(100.0, 0.0), lane_point(&h, 0) + vec2(300.0, 0.0));
+    drag_with(&mut h, from, to, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], hidden, ids[3], ids[4]], "the drag dropped the hidden track, or added one that was not selected");
+}
+
+/// #2638: a kept hidden track does not pull in the unselected members of its edit group; a dragged row still does.
+#[test]
+fn a_shift_drag_adds_group_members_only_for_the_dragged_rows() {
+    let mut h = harness(6);
+    let ids = row_ids(&h);
+    let e = &mut h.state_mut().engine;
+    e.execute("track.hide", &json!({"tracks": [ids[1].0, ids[2].0], "hidden": true})).unwrap();
+    e.execute("track.group", &json!({"tracks": [ids[1].0, ids[2].0], "name": "Hidden pair"})).unwrap();
+    e.execute("track.group", &json!({"tracks": [ids[4].0, ids[5].0], "name": "Visible pair"})).unwrap();
+    e.execute("edit.select", &json!({"tracks": [ids[0].0, ids[1].0], "start": 0, "end": 48_000, "exact": true})).unwrap();
+    h.run_steps(2);
+    assert_eq!(row_ids(&h), [ids[0], ids[3], ids[4], ids[5]]);
+    let (from, to) = (lane_point(&h, 1) + vec2(100.0, 0.0), lane_point(&h, 2) + vec2(300.0, 0.0));
+    drag_with(&mut h, from, to, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], ids[1], ids[3], ids[4], ids[5]], "the hidden group member came in, or the dragged row's member stayed out");
+}
+
+/// #2638: a Shift-click (no drag) on a track of an active edit group still brings in its group partner.
+#[test]
+fn a_shift_click_adds_the_group_members_of_the_clicked_track() {
+    let mut h = harness(4);
+    let ids = row_ids(&h);
+    h.state_mut().engine.execute("track.group", &json!({"tracks": [ids[2].0, ids[3].0], "name": "Pair"})).unwrap();
+    h.run_steps(2);
+    let (first, grouped) = (lane_point(&h, 0), lane_point(&h, 2) + vec2(200.0, 0.0));
+    click(&mut h, first);
+    click_with(&mut h, grouped, egui::Modifiers::SHIFT);
+    let selected = &h.state().engine.session().edit.selected_tracks;
+    assert_eq!(*selected, [ids[0], ids[2], ids[3]], "the clicked track's group partner stayed out");
+}
+
 /// #2041: a Shift-press inside the selection on another track keeps the whole range; the drag only grows it.
 #[test]
 fn a_shift_press_drag_inside_the_selection_keeps_both_ends() {
