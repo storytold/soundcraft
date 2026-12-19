@@ -123,15 +123,7 @@ fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2], Sender<Control
     engine.execute("edit.tool", &json!({"tool": "grabber"})).unwrap();
     let (tx, rx) = channel();
     let app = SoundApp::new(engine, None, Services::default()).with_control(rx);
-    let mut h =
-        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
-            |ui, app: &mut SoundApp| {
-                app.logic(&ui.ctx().clone());
-                app.ui(ui);
-            },
-            app,
-        );
-    h.run_steps(5);
+    let h = gain_harness(app);
     let (tl, lane) = timeline_lane(h.state());
     let session = h.state().engine.session();
     let [narrow, wide] = ids.map(|id| clip(&h, id));
@@ -143,6 +135,19 @@ fn narrow_and_wide() -> (Harness<'static, SoundApp>, [ClipId; 2], Sender<Control
     assert!(edit_window::clip_gain_icon(session, tl, lane, narrow).is_none());
     assert!(edit_window::clip_gain_icon(session, tl, lane, wide).is_some());
     (h, ids, tx)
+}
+
+fn gain_harness(app: SoundApp) -> Harness<'static, SoundApp> {
+    let mut h =
+        Harness::builder().with_context_setup(soundcraft_ui_egui::framework::install_headless).with_size(vec2(1600.0, 1000.0)).build_ui_state(
+            |ui, app: &mut SoundApp| {
+                app.logic(&ui.ctx().clone());
+                app.ui(ui);
+            },
+            app,
+        );
+    h.run_steps(5);
+    h
 }
 
 fn clip<'a>(h: &'a Harness<'_, SoundApp>, id: ClipId) -> &'a Clip {
@@ -423,6 +428,47 @@ fn the_clip_gain_dialog_follows_live_gain_until_edited_and_can_restore_its_openi
     h.state_mut().run("edit.undo", json!({})).unwrap();
     assert_eq!(clip(&h, narrow).gain_db, -6.0);
     assert_eq!(h.state().engine.undo_history(), history);
+}
+
+#[test]
+fn undo_discards_a_pending_clip_gain_edit() {
+    let (mut h, [narrow, wide], _control) = narrow_and_wide();
+    h.state_mut().run("edit.select", json!({"clips": [narrow.0]})).unwrap();
+    h.state_mut().run("clip.gain", json!({"clips": [narrow.0], "db": -6.0})).unwrap();
+    open_with_search(&mut h);
+    h.get_by_role_and_label(Role::Slider, GAIN_LABEL).set_value_accesskit(-3.0);
+    h.run_steps(2);
+    assert!(!h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+
+    h.state_mut().run("edit.undo", json!({})).unwrap();
+    h.run_steps(3);
+    assert!(h.state().dialogs.open_name().is_none());
+    assert_eq!(clip(&h, narrow).gain_db, 0.0);
+    assert_eq!(clip(&h, wide).gain_db, 0.0);
+}
+
+#[test]
+fn replacing_the_session_discards_a_pending_clip_gain_edit_for_a_reused_id() {
+    let app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let mut h = gain_harness(app);
+    let target = h.state().engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+    let original_db = clip(&h, target).gain_db;
+
+    h.state_mut().run("edit.select", json!({"clips": [target.0]})).unwrap();
+    open_with_search(&mut h);
+    h.get_by_role_and_label(Role::Slider, GAIN_LABEL).set_value_accesskit(-6.0);
+    h.run_steps(2);
+    assert_eq!(gain_value(&h), -6.0);
+    assert_eq!(clip(&h, target).gain_db, original_db);
+    assert!(!h.get_by_role_and_label(Role::Button, "Apply").accesskit_node().is_disabled());
+
+    h.state_mut().run("session.new", json!({"template": "demo", "name": "Replacement"})).unwrap();
+    assert_eq!(h.state().engine.session().name, "Replacement");
+    assert_eq!(clip(&h, target).gain_db, original_db, "the new session reuses the old clip id");
+    assert!(h.state().dialogs.open_name().is_none());
+    h.run_steps(3);
+    assert!(h.query_by_role_and_label(Role::Slider, GAIN_LABEL).is_none());
+    assert!(h.state().engine.undo_history().is_empty());
 }
 
 #[test]

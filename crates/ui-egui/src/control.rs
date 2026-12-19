@@ -16,7 +16,8 @@
 //! An agent's request (through the shared agent link, `crate::agents`) runs inside its
 //! agent folders: every file its commands read or write goes through the engine's folder checks
 //! (`soundcraft_engine::file_access`), and so does what the input it queues runs until a UI pass
-//! has applied it. A screenshot path is checked before the capture, which writes it later.
+//! has applied it. A screenshot path is checked before the capture, and again when the capture writes it
+//! after the frame, under the same folders.
 //!
 //! Scripted-input methods reply only after a UI pass applied their events, and later requests wait
 //! behind that gesture. The connection's one-request-at-a-time reply order therefore also orders an
@@ -73,7 +74,7 @@ fn unrestricted_folders() -> Value {
         "read_folder": null,
         "write_folder": null,
         "unrestricted": true,
-        "note": "This channel was opened with --control: its file commands open and save wherever the user can.",
+        "note": "This channel was opened with --control: its file commands open and save anywhere the user can, except that on Windows a network or device path is refused from its text.",
     })
 }
 
@@ -102,6 +103,9 @@ pub(crate) struct PendingShot {
     /// Taken once the single reply (success, timeout, cancellation or failure) was sent.
     reply: Option<Sender<Value>>,
     path: Option<String>,
+    /// The roots the request ran under (an agent's folders), in force again when the file is
+    /// written after the frame.
+    roots: Option<Arc<AutomationRoots>>,
     /// Geometry the request was admitted with; a change before completion cancels and retries.
     geometry: CaptureGeometry,
     /// Session identity at admission. A different document never receives these pixels.
@@ -499,16 +503,20 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 }
 
 /// Run one request and send its reply, unless it replies later. An agent's request runs inside its
-/// agent folders, and input it queues keeps them until a UI pass has applied it.
+/// agent folders, and input it queues keeps them until a UI pass has applied it. A request on the
+/// person's own channel (`--control`) is not confined: it may reach any file the person can, except
+/// a path written as a network or device path ([`AutomationRoots::local`], which lists what that
+/// check can't see, such as a mapped drive).
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
-    let roots = req.agent.as_ref().map(|scope| scope.roots.clone());
+    let agent_roots = req.agent.as_ref().map(|scope| scope.roots.clone());
+    let roots = Some(agent_roots.clone().unwrap_or_else(AutomationRoots::local));
     // A handler that panics must not take the receiver with it: the UI pass catches the panic
     // one level up, and a dead control channel afterwards would be a second failure.
     app.remote_request = true;
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
     app.remote_request = false;
-    if roots.is_some() && gesture_pending(app) {
-        app.agent_input_roots = roots;
+    if agent_roots.is_some() && gesture_pending(app) {
+        app.agent_input_roots = agent_roots;
     }
     match outcome {
         Ok(Some(v)) => {
@@ -558,7 +566,7 @@ fn command_list(app: &mut SoundApp, p: &Value) -> Value {
         |id: &str, label: &str| filter.as_deref().is_none_or(|f| id.to_ascii_lowercase().contains(f) || label.to_ascii_lowercase().contains(f));
     if let Some(arr) = list.as_array_mut() {
         for (id, label, path, sc) in crate::menus::UI_COMMANDS.iter().filter(|c| matches(c.0, c.1)) {
-            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": "{}"}));
+            arr.push(json!({"id": id, "label": label, "menu": path, "shortcut": sc, "enabled": true, "params": crate::plugin_windows::params_doc(id).unwrap_or("{}")}));
         }
     }
     ok(list)
@@ -627,6 +635,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
+                Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) => {
                     if id == crate::menus::CLIP_GAIN_DIALOG_COMMAND {
                         if let Err(message) = crate::menus::invoke_clip_gain_dialog(app) {
@@ -767,6 +776,7 @@ fn admit(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Resul
         token,
         reply: Some(req.reply.clone()),
         path: path.map(str::to_string),
+        roots: file_access::current(),
         geometry,
         document: app.doc_epoch,
         deadline: app.clock_now() + SHOT_TIMEOUT,
@@ -930,7 +940,8 @@ pub fn drain_screenshots(app: &mut SoundApp, ctx: &egui::Context) {
             shot.fail(why);
             continue;
         }
-        shot.reply(encode(&image, shot.path.as_deref(), shot.token));
+        let reply = file_access::confine(shot.roots.as_ref(), || encode(&image, shot.path.as_deref(), shot.token));
+        shot.reply(reply);
     }
     app.pending_shots = keep;
     if !app.pending_shots.is_empty() {
@@ -971,16 +982,17 @@ pub fn png_bytes(img: &egui::ColorImage) -> Result<Vec<u8>, String> {
 }
 
 /// Encode a completed screenshot, writing it to `path` or returning base64, and report the image size and request
-/// token.
+/// token. The file is written as every export is (`soundcraft_engine::io::write_file`): checked against the roots in
+/// force, and never through a dangling link, into a file that isn't a regular one, or a hard link.
 fn encode(img: &egui::ColorImage, path: Option<&str>, token: u64) -> Value {
     let bytes = match png_bytes(img) {
         Ok(b) => b,
         Err(e) => return err(e),
     };
     match path {
-        Some(p) => match std::fs::write(p, &bytes) {
+        Some(p) => match soundcraft_engine::io::write_file(p, &bytes) {
             Ok(()) => ok(json!({"request": token, "path": p, "width": img.size[0], "height": img.size[1]})),
-            Err(e) => err(format!("{p}: {e}")),
+            Err(e) => err(e),
         },
         None => ok(json!({"request": token, "png_base64": base64(&bytes), "width": img.size[0], "height": img.size[1]})),
     }
