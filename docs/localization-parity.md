@@ -1,6 +1,6 @@
 # Localization parity
 
-> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-28 · **Change:** minor (zh-Hans catalog covers the fixed UI strings, with a Han system-font fallback and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
+> **Last reviewed:** 2026-11-13 · **Last updated:** 2026-11-28 · **Change:** minor (zh-Hans catalog covers the fixed UI strings, with the UI families appending the system Japanese, Chinese and Korean faces ordered by the interface language, and an OFL web subset; previously minor: Spanish catalog completed, with native-speaker terminology review; previously minor: French and Spanish catalogs, partial; previously minor: pt-BR catalog completed: all fixed UI strings translated and covered by tests; native-speaker review, CJK/RTL font fallbacks and RTL script shaping still pending) · **Target:** Avid Pro Tools Ultimate 2026.4.1
 
 SoundCraft defaults to English and supports selecting Brazilian Portuguese, French, Spanish and
 Simplified Chinese. The Spanish catalog covers the same fixed UI strings and engine errors as pt-BR;
@@ -41,9 +41,12 @@ when SoundCraft reads it), PR #141 (bundled multilingual font fallbacks), issue 
 
 Other languages shipped: **2**. (Pro Tools also ships Traditional Chinese, zh-Hant.)
 
-Per-language hours exclude the shared catalog and script work above. A Han face now ships for the
-desktop (system font, never redistributed) and the web (an OFL subset); Traditional Chinese and
-Japanese would need their own Han faces, since the fallback list is Simplified-first.
+Per-language hours exclude the shared catalog and script work above. Every UI family appends the
+system's Japanese, Chinese and Korean faces (desktop, never redistributed; the web build uses the
+bundled OFL subset and no system faces), ordered by the interface language: a Japanese face first
+for Japanese, the Han face before the Korean one for Chinese, and the Korean face first for Korean,
+so shared Han ideographs draw in the shape the interface language expects. Traditional Chinese
+would need its own Han face, since the Han list is Simplified-first.
 
 ## Usage
 
@@ -71,3 +74,4 @@ Japanese would need their own Han faces, since the fallback list is Simplified-f
 | 2026-11-13 | minor | Completed the pt-BR catalog: tooltips passed to buttons and toggles, `Not available yet.`, the send hover help, `no instrument`, the search placeholders, the Edit-window status bar (bit depth, track count, undo, ms/frame), the remove-session question and the transport/sample-rate readouts; engine errors now reach the status line through `error_text` |
 | 2026-11-05 | minor | Added persisted language selection, the `ui.language` command, English fallback and a pt-BR catalog (menus, dialogs, tooltips, accessibility text, formatted messages); added a Usage section and catalog tests |
 | 2026-10-10 | major | Created: English only, no catalog; the twelve key languages at 0 %; Pro Tools' 8 languages listed from its bundle |
+| 2026-10-22 | minor | CJK font fallback (#141): every UI family appends the system Japanese, Chinese and Korean faces, ordered by the interface language (`cjk_order`); readiness estimates unchanged |
