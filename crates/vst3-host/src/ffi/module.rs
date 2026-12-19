@@ -518,6 +518,7 @@ impl Bundle {
         }
         inst.editor = Arc::new(EditorLink {
             inner: Mutex::new(EditorInner { component: Some(inst.component.clone()), controller: inst.controller.clone(), ..EditorInner::default() }),
+            ..EditorLink::default()
         });
         Ok(inst)
     }

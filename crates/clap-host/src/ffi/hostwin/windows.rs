@@ -289,17 +289,28 @@ impl HostWindow {
         }
     }
 
-    /// The window's client area as RGBA pixels (top row first, opaque), for the plugin's
-    /// thumbnail. Asks the window, and the plugin's child windows in it, to draw into a bitmap of
-    /// our own (`PrintWindow` with full content, which also reads windows drawn with Direct3D or
-    /// OpenGL and ones partly off screen or covered).
-    pub fn capture(&self) -> Result<(u32, u32, Vec<u8>), String> {
-        let hwnd = self.live().ok_or_else(|| "the plugin's window is not open".to_string())?;
-        capture_window(hwnd)
+    /// A window value that names no window, for tests of the editor link.
+    #[cfg(test)]
+    pub fn stand_in() -> HostWindow {
+        HostWindow { hwnd: std::ptr::null_mut() }
     }
 }
 
-/// Reads a live window's client area; see [`HostWindow::capture`]. Main thread only.
+/// A host window's client area (`window` from [`HostWindow::raw`]) as RGBA pixels (top row
+/// first, opaque), for the plugin's thumbnail; main thread only. Asks the window, and the
+/// plugin's child windows in it, to draw into a bitmap of our own (`PrintWindow` with full
+/// content, which also reads windows drawn with Direct3D or OpenGL and ones partly off screen or
+/// covered). By handle, so the editor link can draw without holding its lock; a handle whose
+/// window is gone, or goes while it draws, fails rather than being read.
+pub fn capture(window: *mut c_void) -> Result<(u32, u32, Vec<u8>), String> {
+    // SAFETY: `IsWindow` accepts any value.
+    if !on_main_thread() || window.is_null() || unsafe { IsWindow(window) } == 0 {
+        return Err("the plugin's window is not open".into());
+    }
+    capture_window(window)
+}
+
+/// Reads a live window's client area; see [`capture`]. Main thread only.
 fn capture_window(hwnd: HWND) -> Result<(u32, u32, Vec<u8>), String> {
     use windows_sys::Win32::Graphics::Gdi::{
         BI_RGB, BITMAPINFO, BITMAPINFOHEADER, CreateCompatibleBitmap, CreateCompatibleDC, DIB_RGB_COLORS, DeleteDC, DeleteObject, GetDC, GetDIBits,
@@ -680,14 +691,14 @@ mod tests {
                     let i = (20 * w as usize + (w / 2) as usize) * 4;
                     px[i] > 150 && px[i + 1] < 90
                 };
-                let mut shot = window.capture().expect("capture");
+                let mut shot = capture(window.raw()).expect("capture");
                 for _ in 0..40 {
                     if red(&shot.2, shot.0, shot.1) {
                         break;
                     }
                     window.service();
                     std::thread::sleep(std::time::Duration::from_millis(50));
-                    shot = window.capture().expect("capture");
+                    shot = capture(window.raw()).expect("capture");
                 }
                 let (w, h, px) = shot;
                 assert!(w >= 100 && h >= 60, "{w}x{h}");
