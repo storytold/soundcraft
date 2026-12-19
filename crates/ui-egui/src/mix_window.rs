@@ -12,6 +12,7 @@ use soundcraft_model::{ChannelFormat, Route, Session, SurroundPan, Track, TrackI
 
 mod drop_notice;
 mod insert_drag;
+mod instrument_drag;
 mod modifiers;
 mod output;
 mod plugin_menu;
@@ -126,7 +127,8 @@ const BODY_SHADE: f32 = 0.06;
 /// The least height of a strip's body before its controls are measured.
 const MIN_STRIP_H: f32 = 560.0;
 /// How far in from the strips' edges the outermost frame's line runs, and how much further in each nested frame's
-/// line runs: the lines stay in the margin round a strip's controls, never across them. With Track Color shown, the
+/// line runs: the lines stay in the margin round a strip's controls, never across them. A frame's side line steps
+/// in only for the lines of other frames down the same strip edge, see [`placed_runs`]. With Track Color shown, the
 /// top and bottom lines run instead along the colour bands' rows, each in the row of its folder's colour.
 const FRAME_INSET: f32 = FRAME_STROKE / 2.0;
 const FRAME_STEP: f32 = FRAME_STROKE + GUTTER;
@@ -134,9 +136,10 @@ const FRAME_STROKE: f32 = 1.5;
 /// The dark line between a colour band's folder rows, and round a nested frame, so neighbouring colours that are
 /// alike still read apart.
 const GUTTER: f32 = 1.0;
-/// How many nesting levels' lines the 4 pt margin holds. Past that, every folder still gets its outline: a strip
-/// nested deeper is wider by one [`FRAME_STEP`] each side per extra level, so its controls keep their width, and the
-/// strips' controls start one step lower per level the deepest strip has past this, so their rows still line up.
+/// How many frame lines the 4 pt margin holds side by side. Past that, every folder still gets its outline, and no
+/// strip moves or widens: the side lines of the deeper frames down one strip edge share the innermost of these slots
+/// (see [`placed_runs`]), and the strips' controls start one step lower per level the deepest strip has past this, so
+/// the top and bottom lines each keep their own row and their rows still line up.
 const MARGIN_LEVELS: usize = 2;
 /// The margin between a strip's edges and its controls.
 const STRIP_MARGIN: f32 = 4.0;
@@ -228,10 +231,8 @@ pub(crate) fn content(app: &mut SoundApp, ui: &mut Ui) {
                 ui.ctx().request_repaint();
             }
             if levels > 0 {
-                for level in 0..levels {
-                    for frame in folder_frames(&ids, &chains, &folders, &columns, level, color) {
-                        folder_frame(ui, &tracks, &frame);
-                    }
+                for frame in folder_frames(&ids, &chains, &folders, &columns, levels, color) {
+                    folder_frame(ui, &tracks, &frame);
                 }
             }
             let rest = Rect::from_min_max(pos2(ui.cursor().min.x, ui.clip_rect().min.y), ui.clip_rect().max);
@@ -269,8 +270,11 @@ fn reveal_focused_control(ui: &Ui, strips: Rect, drawn: &[StripLayout]) {
 /// or only its strip when it is closed or empty, or only members when another strip parts them from the folder's.
 struct FolderFrame {
     folder: TrackId,
-    /// How many folders this one is nested in: deeper frames are drawn further in, inside their parents'.
+    /// How many folders this one is nested in: deeper frames' top and bottom lines are drawn further in, inside their
+    /// parents'.
     level: usize,
+    /// The margin slots its left and right lines take, see [`placed_runs`].
+    slots: (usize, usize),
     /// The frame's outline, inset from the strips it encloses.
     rect: Rect,
     /// The member strips it encloses, in order, the folder's own left out. The first tells apart two frames of one
@@ -278,23 +282,65 @@ struct FolderFrame {
     members: Vec<TrackId>,
 }
 
-/// The frames of folders nested `level` deep: each folder's strip with the run of its members' strips beside it, as
-/// one block with no line between them; a closed folder's frame holds only its strip. Members parted from their
-/// folder's strip by another strip get a frame of their own.
-fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], columns: &[Rect], level: usize, bands: bool) -> Vec<FolderFrame> {
-    let side = FRAME_INSET + FRAME_STEP * level as f32;
-    // On the bands, a frame's line runs along the row of its folder's colour, see [`band_line`].
-    let ends = if bands { band_line(level) } else { side };
-    frame_runs(ids, chains, folders, level)
+/// The frames of folders nested up to `levels` deep, outermost first: each folder's strip with the run of its
+/// members' strips beside it, as one block with no line between them; a closed folder's frame holds only its strip.
+/// Members parted from their folder's strip by another strip get a frame of their own.
+fn folder_frames(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], columns: &[Rect], levels: usize, bands: bool) -> Vec<FolderFrame> {
+    placed_runs(ids, chains, folders, levels)
         .into_iter()
-        .filter_map(|run| {
+        .filter_map(|PlacedRun { run, level, left, right }| {
+            // Every frame's top and bottom lines have a row of their own, one step in per level: the room past the
+            // margin is kept over and under the controls. On the bands, a frame's line runs along the row of its
+            // folder's colour, see [`band_line`].
+            let ends = if bands { band_line(level) } else { FRAME_INSET + FRAME_STEP * level as f32 };
             let (first, last) = (columns.get(run.start)?, columns.get(run.end - 1)?);
-            let rect = Rect::from_min_max(first.min, pos2(last.max.x, first.max.y.max(last.max.y))).shrink2(vec2(side, ends));
+            let rect = Rect::from_min_max(
+                pos2(first.min.x + slot_inset(left), first.min.y + ends),
+                pos2(last.max.x - slot_inset(right), first.max.y.max(last.max.y) - ends),
+            );
             let members =
                 (run.start..run.end).filter(|i| member(chains, *i, level) == Some(run.folder)).filter_map(|i| ids.get(i).copied()).collect();
-            Some(FolderFrame { folder: run.folder, level, rect, members })
+            Some(FolderFrame { folder: run.folder, level, slots: (left, right), rect, members })
         })
         .collect()
+}
+
+/// How far in from a strip's edge a frame line in margin slot `slot` runs.
+fn slot_inset(slot: usize) -> f32 {
+    FRAME_INSET + FRAME_STEP * slot.min(MARGIN_LEVELS - 1) as f32
+}
+
+/// A folder's run of strips, nested `level` deep, and the margin slots its left and right lines take.
+struct PlacedRun {
+    run: FrameRun,
+    level: usize,
+    left: usize,
+    right: usize,
+}
+
+/// The frame runs of folders nested up to `levels` deep, outermost first, each with the slots its side lines take in
+/// the margin. A line takes the slot outside it only when the line of a frame round it runs down the same strip edge,
+/// so the lines down one edge sit outermost first, side by side, and a nested frame that starts or ends on a strip of
+/// its own has its line at the strip's edge. The margin holds [`MARGIN_LEVELS`] slots; deeper lines down an edge share
+/// the innermost, each frame drawn over its parents', so every frame keeps its own top and bottom lines and the
+/// corners where they meet that edge, and no strip widens however deep the folders nest.
+fn placed_runs(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], levels: usize) -> Vec<PlacedRun> {
+    // How many frames' lines already run down each strip's left and right edge.
+    let (mut lefts, mut rights) = (vec![0_usize; ids.len()], vec![0_usize; ids.len()]);
+    let take = |count: &mut usize| {
+        let slot = (*count).min(MARGIN_LEVELS - 1);
+        *count += 1;
+        slot
+    };
+    let mut placed = Vec::new();
+    for level in 0..levels {
+        for run in frame_runs(ids, chains, folders, level) {
+            let left = lefts.get_mut(run.start).map_or(0, take);
+            let right = rights.get_mut(run.end - 1).map_or(0, take);
+            placed.push(PlacedRun { run, level, left, right });
+        }
+    }
+    placed
 }
 
 /// The strips one folder's frame encloses, by index: from `start` to before `end`, its own strip and its members'.
@@ -335,15 +381,13 @@ fn frame_runs(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], level:
 /// frame, its left line and those of the frames round it that start there too; on the last, the right lines.
 fn frame_sides(ids: &[TrackId], chains: &[Vec<TrackId>], folders: &[bool], levels: usize) -> Vec<(f32, f32)> {
     let mut sides = vec![(0.0_f32, 0.0_f32); ids.len()];
-    for level in 0..levels {
-        let reach = FRAME_STEP * level as f32 + FRAME_STROKE;
-        for run in frame_runs(ids, chains, folders, level) {
-            if let Some(s) = sides.get_mut(run.start) {
-                s.0 = s.0.max(reach);
-            }
-            if let Some(s) = sides.get_mut(run.end - 1) {
-                s.1 = s.1.max(reach);
-            }
+    let reach = |slot: usize| slot_inset(slot) + FRAME_STROKE / 2.0;
+    for PlacedRun { run, left, right, .. } in placed_runs(ids, chains, folders, levels) {
+        if let Some(s) = sides.get_mut(run.start) {
+            s.0 = s.0.max(reach(left));
+        }
+        if let Some(s) = sides.get_mut(run.end - 1) {
+            s.1 = s.1.max(reach(right));
         }
     }
     sides
@@ -371,13 +415,18 @@ fn folder_frame(ui: &mut Ui, tracks: &std::collections::HashMap<TrackId, &Track>
     if !ui.is_rect_visible(frame.rect) {
         return;
     }
+    if frame.level > 0 {
+        // A gutter round a nested frame, between its line and its parent's: over and under it, and beside a side line
+        // that sits inside another's. A side line at the strip's edge has none beside it; that side of the gutter runs
+        // under the line, which is wider and drawn over it.
+        let gutter = Stroke::new(GUTTER, Tokens::current().border);
+        let out = (FRAME_STROKE + GUTTER) / 2.0;
+        let beside = |slot: usize| if slot > 0 { out } else { 0.0 };
+        let round = Rect::from_min_max(frame.rect.min - vec2(beside(frame.slots.0), out), frame.rect.max + vec2(beside(frame.slots.1), out));
+        ui.painter().rect_stroke(round, CornerRadius::ZERO, gutter, StrokeKind::Middle);
+    }
     let stroke = Stroke::new(FRAME_STROKE, rgb(folder.color));
     ui.painter().rect_stroke(frame.rect, CornerRadius::ZERO, stroke, StrokeKind::Middle);
-    if frame.level > 0 {
-        // A gutter round a nested frame, between its line and its parent's.
-        let gutter = Stroke::new(GUTTER, Tokens::current().border);
-        ui.painter().rect_stroke(frame.rect.expand((FRAME_STROKE + GUTTER) / 2.0), CornerRadius::ZERO, gutter, StrokeKind::Middle);
-    }
     // The node takes only the frame's top edge, the strips' empty margin over their controls, so it never sits on a
     // control's pointer area.
     let edge = Rect::from_min_max(frame.rect.min - vec2(0.0, FRAME_STROKE), pos2(frame.rect.max.x, frame.rect.min.y + FRAME_STROKE));
@@ -578,7 +627,7 @@ struct StripLayout {
 /// Returns the strip's `h` tall column and the height its controls need: the sections above the fader, the fader's
 /// least height and the footer. The track sits in the folders `chain`, and frame lines run `frame_sides` in from its
 /// left and right edges. Its controls keep `deep_top` clear above and below them for the lines of folders nested past
-/// the margin, and a strip nested past it is wider by its own. With Track Color shown, the colour bands at its top and
+/// the margin; every strip is as wide, however deep it is nested. With Track Color shown, the colour bands at its top and
 /// foot take their height from the controls' area, so the fader gives it up.
 fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll_here: bool, deep_top: f32, h: f32) -> StripLayout {
     let StripPlace { chain, frame_sides, bands } = place;
@@ -586,12 +635,9 @@ fn strip(app: &mut SoundApp, ui: &mut Ui, id: TrackId, place: StripPlace, scroll
     let session = app.engine.session_arc();
     let Some(track) = session.track(id) else { return StripLayout { column: Rect::NOTHING, needed: 0.0, comments: None } };
     let narrow = app.ui.narrow_mix;
-    // A folder's own strip sits inside its frame, so its lines are one level deeper than its chain.
-    let lines = chain.len() + usize::from(track.is_folder());
-    let deep_side = lines.saturating_sub(MARGIN_LEVELS) as f32 * FRAME_STEP;
-    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow) + 2.0 * deep_side, h), Sense::hover());
+    let (column, _) = ui.allocate_exact_size(vec2(strip_width(narrow), h), Sense::hover());
     let color = app.ui.mix_views.iter().any(|v| v == "color");
-    let mut r = column.shrink2(vec2(deep_side, deep_top));
+    let mut r = column.shrink2(vec2(0.0, deep_top));
     if scroll_here {
         // egui stops `item_spacing` short of the edge (the scroll area's, not the strips' 1 pt),
         // which would leave a sliver of the previous strip showing.

@@ -992,11 +992,10 @@ pub fn show(app: &mut SoundApp, ui: &mut egui::Ui) {
                         });
                     });
                     crate::widgets::checkbox(ui, normalize, crate::localization::text("Normalize to -0.1 dBFS"));
-                    // 32-bit float keeps every sample as it is: there is nothing to dither.
-                    ui.add_enabled_ui(bit_depth.as_str() != "32f", |ui| {
-                        crate::widgets::checkbox(ui, dither, crate::localization::text("Dither (TPDF)"))
-                            .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
-                    });
+                    // 32-bit float keeps every sample as it is: there is nothing to dither. Disabled in place, not in a
+                    // scope of its own, so a drag from Normalize still reaches it.
+                    crate::widgets::checkbox_enabled(ui, bit_depth.as_str() != "32f", dither, crate::localization::text("Dither (TPDF)"))
+                        .on_hover_text(crate::localization::text("Adds ±1 LSB triangular dither when writing 16- or 24-bit files. Leave it off when the master chain already dithers."));
                     ui.label(
                         egui::RichText::new(crate::localization::text("Bounces the edit selection, or the whole session when nothing is selected."))
                             .small()
@@ -1347,7 +1346,7 @@ fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
             ui.horizontal_wrapped(|ui| {
                 for (k, a) in in_section(section) {
                     if let Some(on) = flags.get_mut(k) {
-                        crate::widgets::checkbox(ui, on, attribute_name(a));
+                        crate::widgets::checkbox(ui, on, &attribute_name(a));
                     }
                 }
             });
@@ -1372,7 +1371,7 @@ fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
                             }
                             row = a.slot;
                             if let Some(on) = flags.get_mut(k) {
-                                crate::widgets::checkbox(ui, on, attribute_name(a));
+                                crate::widgets::checkbox(ui, on, &attribute_name(a));
                             }
                         }
                         ui.end_row();
