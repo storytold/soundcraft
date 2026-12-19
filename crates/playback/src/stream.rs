@@ -62,19 +62,33 @@ where
     let frame = channels.max(1);
     let mut scratch = vec![0.0f32; 8192 * frame];
     let chunk = scratch.len();
-    let (failed, guard, gone) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault));
+    let (failed, guard, gone, lost) = (Arc::clone(fault), Arc::clone(shared), Arc::clone(fault), Arc::clone(shared));
     let host = device.id().ok().map(|id| id.host().name());
+    let device_latency = crate::latency::coreaudio_device_latency(device, false, config.sample_rate);
+    let shared_clock = crate::latency::clock_usable(crate::latency::device_shares_stream_clock(device), device_latency);
+    // Set by the error callback when cpal moves the stream to another default device.
+    let moved = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let moved_by = Arc::clone(&moved);
     #[cfg(not(target_arch = "wasm32"))]
     let rate = f64::from(config.sample_rate);
     device.build_output_stream(
         config,
         move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
             mark_audio_thread();
-            let t = info.timestamp();
-            guard.output_latency.observe(super::OutputLatency::report_of(host, t.playback.checked_duration_since(t.callback)));
             #[cfg(not(target_arch = "wasm32"))]
             let started = std::time::Instant::now();
-            for out in data.chunks_mut(chunk) {
+            guard.output_latency.observe(crate::latency::report_of(host, crate::latency::output_report(info)));
+            // `std::time::Instant::now` panics on wasm32-unknown-unknown (WebAudio): there the
+            // callback is not timed, so no heard moment is stamped and takes are placed by the
+            // record offset alone.
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                state.callback_at = Some(std::time::Instant::now());
+            }
+            let clock = crate::latency::clock_still_usable(shared_clock, device_latency, moved.load(std::sync::atomic::Ordering::Relaxed));
+            state.playback_clock = crate::latency::playback_clock(info, device_latency, clock);
+            for (index, out) in data.chunks_mut(chunk).enumerate() {
+                state.chunk_offset = index * (chunk / frame);
                 let Some(s) = scratch.get_mut(..out.len()) else { return };
                 guarded_block(&failed, &guard, s, |d| state.fill(d, channels));
                 for (o, x) in out.iter_mut().zip(s.iter()) {
@@ -91,8 +105,16 @@ where
             // cpal 0.18 uses one error type for every operation. A device that went away, or a
             // stream that must be rebuilt (`StreamInvalidated`), stops playback until the user
             // reconnects; a rerouted default device (`DeviceChanged`) keeps playing on the new
-            // route, and an xrun is transient, so neither counts as losing the stream.
+            // route (with no stream-clock time where that used the former device's latency, see
+            // `latency::clock_still_usable`), and an xrun is transient, so neither counts as
+            // losing the stream.
             gone.note_stream_error(&e);
+            if devices::stream_lost(&e) {
+                lost.output_latency.lose();
+            }
+            if crate::latency::rerouted(&e) {
+                moved_by.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             log::warn!("audio stream error: {e}");
         },
         None,
