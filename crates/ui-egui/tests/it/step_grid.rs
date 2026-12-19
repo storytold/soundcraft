@@ -12,6 +12,9 @@ use soundcraft_ui_egui::{Services, SoundApp, menus};
 const KICK: &str = "Bass Drum 1 (C1)";
 const SNARE: &str = "Acoustic Snare (D1)";
 const CLAP: &str = "Hand Clap (D#1)";
+/// The app's minimum window width: the MIDI Editor is narrower than the grid there. Below it the dock lays the editor
+/// over the track list, whose rows then take the clicks.
+const NARROW: f32 = 960.0;
 
 /// A MIDI clip selected, the MIDI Editor open on the Step Sequencer. At 120 bpm 96 000 samples are one bar (16 steps).
 fn harness_with(length: i64, open: bool) -> Harness<'static, SoundApp> {
@@ -268,8 +271,7 @@ fn many_rows_scroll_and_the_focused_row_stays_in_view() {
 
 #[test]
 fn in_a_narrow_editor_end_and_home_scroll_the_focused_step_into_view() {
-    let width = 500.0;
-    let mut h = harness_sized(96_000, true, width);
+    let mut h = harness_sized(96_000, true, NARROW);
     let focused_x = |h: &Harness<'_, SoundApp>| h.query_all_by_role(Role::Cell).find(|n| n.is_focused()).expect("a cell has focus").rect().x_range();
     let body = h.ctx.data(|d| d.get_temp::<egui::Rect>(egui::Id::unique("soundcraft-midi-body"))).expect("the MIDI Editor is drawn");
     let start = focused_x(&h);
@@ -288,7 +290,7 @@ fn in_a_narrow_editor_end_and_home_scroll_the_focused_step_into_view() {
 
 #[test]
 fn in_a_narrow_editor_a_click_on_a_visible_first_step_does_not_scroll() {
-    let mut h = harness_sized(96_000, true, 500.0);
+    let mut h = harness_sized(96_000, true, NARROW);
     let step_1 = format!("{KICK}, step 1");
     let start = h.get_by_role_and_label(Role::Cell, &step_1).rect().min.x;
     h.hover_at(h.get_by_role_and_label(Role::Cell, &step_1).rect().center());
@@ -311,6 +313,10 @@ fn in_a_narrow_editor_a_click_on_a_visible_first_step_does_not_scroll() {
     assert!(cell.is_focused(), "and focused it");
     let after = cell.rect().min.x;
     assert!((after - scrolled).abs() < 1.0, "the clicked cell stays under the pointer: at {after}, was {scrolled}");
+    press(&mut h, Key::Home);
+    h.run();
+    let home = h.get_by_role_and_label(Role::Cell, &step_1).rect().min.x;
+    assert!((home - start).abs() < 1.0, "Home brings the row names back although step 1 is in view: at {home}, was {start}");
 }
 
 #[test]
