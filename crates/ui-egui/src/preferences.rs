@@ -178,10 +178,12 @@ struct PreferencesDraft {
     reduce_visual_effects: ReduceVisualEffects,
     undo_levels: usize,
     sends_default: SendsDefault,
+    loop_record_new_playlists: bool,
     theme_edited: bool,
     reduce_visual_effects_edited: bool,
     undo_levels_edited: bool,
     sends_default_edited: bool,
+    loop_record_new_playlists_edited: bool,
 }
 
 impl PreferencesDraft {
@@ -192,10 +194,12 @@ impl PreferencesDraft {
             reduce_visual_effects: app.ui.reduce_visual_effects,
             undo_levels: app.ui.undo_levels,
             sends_default: app.ui.sends_default,
+            loop_record_new_playlists: app.ui.loop_record_new_playlists,
             theme_edited: false,
             reduce_visual_effects_edited: false,
             undo_levels_edited: false,
             sends_default_edited: false,
+            loop_record_new_playlists_edited: false,
         }
     }
 
@@ -213,6 +217,9 @@ impl PreferencesDraft {
         if !self.sends_default_edited {
             self.sends_default = app.ui.sends_default;
         }
+        if !self.loop_record_new_playlists_edited {
+            self.loop_record_new_playlists = app.ui.loop_record_new_playlists;
+        }
     }
 
     /// Remembers which values the user changed during the current UI frame.
@@ -221,6 +228,7 @@ impl PreferencesDraft {
         self.reduce_visual_effects_edited |= self.reduce_visual_effects != before.reduce_visual_effects;
         self.undo_levels_edited |= self.undo_levels != before.undo_levels;
         self.sends_default_edited |= self.sends_default != before.sends_default;
+        self.loop_record_new_playlists_edited |= self.loop_record_new_playlists != before.loop_record_new_playlists;
     }
 }
 
@@ -254,6 +262,7 @@ enum Control {
     ReduceVisualEffects,
     UndoLevels,
     SendsDefault,
+    LoopRecordNewPlaylists,
 }
 
 impl Control {
@@ -270,6 +279,7 @@ impl Control {
             Self::ReduceVisualEffects => "Reduce Visual Effects",
             Self::UndoLevels => "Levels of Undo",
             Self::SendsDefault => "Sends Default to",
+            Self::LoopRecordNewPlaylists => "Create New Playlists when Loop Recording",
         }
     }
 
@@ -385,7 +395,7 @@ const OPERATION: &[Section] = &[
             Control::Check("Enable DSP Mode for Record-Armed or Input-Monitored Tracks"),
             Control::Check("Disable DSP Mode when Disabling Record and Input"),
             Control::Check("Console-Style Input Monitoring Indicators"),
-            Control::Check("Create New Playlists when Loop Recording"),
+            Control::LoopRecordNewPlaylists,
             Control::Radios("Online Recording Starts", &["At Timecode Lock", "At Insertion or Selection"]),
             Control::Value("Destructive Punch File Length", "25 minutes"),
         ],
@@ -904,6 +914,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
             let _ = app.run("ui.reduce_visual_effects", json!({"mode": draft.reduce_visual_effects.id()}));
             let _ = app.run("ui.undo_levels", json!({"levels": draft.undo_levels}));
             let _ = app.run("ui.sends_default", json!({"level": draft.sends_default.id()}));
+            let _ = app.run("ui.loop_record_new_playlists", json!({"value": draft.loop_record_new_playlists}));
             open = false;
             discard_drafts(app);
         }
@@ -1158,6 +1169,10 @@ fn control_ui(ui: &mut egui::Ui, page: PreferencesPage, section: &str, index: us
                     }
                 },
             );
+        }
+        Control::LoopRecordNewPlaylists => {
+            ui.checkbox(&mut draft.loop_record_new_playlists, label("Create New Playlists when Loop Recording"))
+                .on_hover_text(crate::localization::text("Loop Record also copies each take to a new playlist of its track."));
         }
         Control::Check(text) => {
             let mut value = false;
@@ -1603,6 +1618,36 @@ mod tests {
             harness.run_steps(2);
             assert_eq!(harness.state().ui.sends_default, expected, "after {button}");
             assert!(!harness.state().ui.show_preferences);
+        }
+    }
+
+    /// Create New Playlists when Loop Recording is a working checkbox, off by default: a click
+    /// applies on OK, not on Cancel, and the window opens again showing the setting as it is.
+    #[test]
+    fn create_new_playlists_when_loop_recording_applies_on_ok_and_not_on_cancel() {
+        const LABEL: &str = "Create New Playlists when Loop Recording";
+        for (button, expected) in [("OK", true), ("Cancel", false)] {
+            let mut harness = preferences_harness(egui::vec2(1280.0, 1000.0));
+            harness.state_mut().ui.preferences_page = PreferencesPage::Operation;
+            harness.run_steps(4);
+            assert!(!harness.state().ui.loop_record_new_playlists, "off by default");
+            let check = harness.get_by_label(LABEL);
+            assert!(!check.accesskit_node().is_disabled(), "the checkbox is not a placeholder");
+            check.click();
+            harness.run_steps(2);
+            assert!(!harness.state().ui.loop_record_new_playlists, "staged until {button}");
+            harness.get_by_label(button).click();
+            harness.run_steps(2);
+            assert_eq!(harness.state().ui.loop_record_new_playlists, expected, "after {button}");
+            assert!(!harness.state().engine.is_dirty(), "a preference never modifies the session");
+            harness.state_mut().ui.show_preferences = true;
+            harness.run_steps(4);
+            let toggled = harness.get_by_label(LABEL).accesskit_node().toggled();
+            assert_eq!(
+                toggled,
+                Some(if expected { egui::accesskit::Toggled::True } else { egui::accesskit::Toggled::False }),
+                "reopened after {button}"
+            );
         }
     }
 
