@@ -49,6 +49,8 @@ craft-automation.workspace = true
 winresource = "0.1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# eframe's OpenGL renderer, for Macs where wgpu can't start (src/renderer.rs).
+eframe = { workspace = true, features = ["glow"] }
 muda = { version = "0.21.2", default-features = false }
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["NSApplication", "NSResponder"] }

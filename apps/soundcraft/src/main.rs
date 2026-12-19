@@ -27,6 +27,7 @@ mod logging;
 mod native_menu;
 mod nightly_session;
 mod process_identity;
+mod renderer;
 mod switch;
 
 use env::Env;
@@ -42,6 +43,26 @@ fn set_title(ctx: &egui::Context, title: String) {
     if ctx.data(|d| d.get_temp::<String>(id)).as_deref() != Some(title.as_str()) {
         ctx.data_mut(|d| d.insert_temp(id, title.clone()));
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+    }
+}
+
+impl App {
+    /// What the app does as it leaves, from eframe's `on_exit`.
+    fn exit(&mut self) {
+        self.0.close_autosave();
+        save_prefs(&self.2, &self.0.ui);
+        if let Some(logger) = self.1 {
+            logger.report_audio_thread();
+        }
+        // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
+        // returns: release the player's plugin instances and shut plugin hosting down here, and
+        // start the helper of an update that waits for the app to close.
+        self.0.player = None;
+        soundcraft_engine::shutdown_plugin_hosts();
+        self.0.start_pending_update();
+        // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
+        // process from inside AppKit's terminate, so this is that channel's only exit path.
+        self.0.services.run_exit_hook();
     }
 }
 
@@ -107,21 +128,15 @@ impl eframe::App for App {
         soundcraft_ui_egui::framework::before_ui(ui.ctx(), &*frame);
         self.0.guarded(|app| app.ui(ui));
     }
+    #[cfg(not(target_os = "macos"))]
     fn on_exit(&mut self) {
-        self.0.close_autosave();
-        save_prefs(&self.2, &self.0.ui);
-        if let Some(logger) = self.1 {
-            logger.report_audio_thread();
-        }
-        // The system Quit (⌘Q) ends the process from inside the event loop, so `run_native` never
-        // returns: release the player's plugin instances and shut plugin hosting down here, and
-        // start the helper of an update that waits for the app to close.
-        self.0.player = None;
-        soundcraft_engine::shutdown_plugin_hosts();
-        self.0.start_pending_update();
-        // The binary's last step: on Nightly, finishing the session-health record. macOS ends the
-        // process from inside AppKit's terminate, so this is that channel's only exit path.
-        self.0.services.run_exit_hook();
+        self.exit();
+    }
+    /// macOS builds eframe's OpenGL renderer too (see renderer.rs), which changes this signature; the
+    /// context is unused.
+    #[cfg(target_os = "macos")]
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.exit();
     }
 }
 
@@ -395,25 +410,6 @@ fn main() -> eframe::Result {
         engine.media_catalog = prefs.media_catalog.clone();
         engine.catalog_index = env.config_dir.as_ref().map(|d| d.join("media-catalog.sqlite"));
     }
-    let mut options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title(os_window::name_for(os_window::identity()))
-            .with_inner_size(sane_window_size(prefs.window_size))
-            .with_maximized(prefs.window_maximized)
-            .with_min_inner_size([960.0, 600.0])
-            .with_drag_and_drop(true)
-            .with_app_id(os_window::app_id()),
-        // Cmd/Ctrl+X/C/V arrive as keys, for Edit › Cut, Copy and Paste on clips; text fields get
-        // them back as clipboard events from `shortcuts::clipboard_keys` (#1473).
-        clipboard_shortcuts: false,
-        ..Default::default()
-    };
-    if let Some(icon) = app_icon() {
-        options.viewport = options.viewport.with_icon(icon);
-    }
-    // Before eframe creates the wgpu instance: default Windows to DirectX 12 with FXC (see graphics.rs).
-    #[cfg(target_os = "windows")]
-    graphics::configure(&mut options, eframe::wgpu::Backends::from_env(), eframe::wgpu::Dx12Compiler::from_env());
     // winit has no file drag-and-drop on Wayland (only on X11), so dropping files from the file
     // manager showed a "no" cursor. Run through XWayland when it's there; SOUNDCRAFT_WAYLAND=1
     // keeps the native Wayland backend.
@@ -421,13 +417,40 @@ fn main() -> eframe::Result {
     let forced_x11 = env.use_xwayland(std::env::var_os("DISPLAY").as_ref());
     #[cfg(not(all(unix, not(target_os = "macos"))))]
     let forced_x11 = false;
-    #[cfg(all(unix, not(target_os = "macos")))]
-    if forced_x11 {
-        options.event_loop_builder = Some(Box::new(|b| {
-            use winit::platform::x11::EventLoopBuilderExtX11;
-            b.with_x11();
-        }));
-    }
+    let (window_size, window_maximized) = (sane_window_size(prefs.window_size), prefs.window_maximized);
+    // The window options for one attempt with `renderer` (macOS may make a second, see renderer.rs).
+    let options = move |renderer: renderer::Renderer| {
+        let mut options = eframe::NativeOptions {
+            viewport: egui::ViewportBuilder::default()
+                .with_title(os_window::name_for(os_window::identity()))
+                .with_inner_size(window_size)
+                .with_maximized(window_maximized)
+                .with_min_inner_size([960.0, 600.0])
+                .with_drag_and_drop(true)
+                .with_app_id(os_window::app_id()),
+            // Set explicitly: with the OpenGL renderer built in (macOS), eframe would default to it.
+            renderer: eframe_renderer(renderer),
+            // Cmd/Ctrl+X/C/V arrive as keys, for Edit › Cut, Copy and Paste on clips; text fields get
+            // them back as clipboard events from `shortcuts::clipboard_keys` (#1473).
+            clipboard_shortcuts: false,
+            ..Default::default()
+        };
+        if let Some(icon) = app_icon() {
+            options.viewport = options.viewport.with_icon(icon);
+        }
+        // Before eframe creates the wgpu instance: default Windows to DirectX 12 with FXC (see graphics.rs).
+        #[cfg(target_os = "windows")]
+        graphics::configure(&mut options, eframe::wgpu::Backends::from_env(), eframe::wgpu::Dx12Compiler::from_env());
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if forced_x11 {
+            options.event_loop_builder = Some(Box::new(|b| {
+                use winit::platform::x11::EventLoopBuilderExtX11;
+                b.with_x11();
+            }));
+        }
+        options
+    };
+    let renderer_choice = env.renderer;
     // Nightly session health: an owned lease plus a record removed only by a clean exit, so the
     // next start can say when the previous one did not finish. Stable and a secondary window keep
     // their existing behaviour and touch nothing. No document names or paths are collected.
@@ -455,75 +478,114 @@ fn main() -> eframe::Result {
             nightly_session::finish_once(&shared, shown.load(std::sync::atomic::Ordering::Relaxed));
         }
     };
-    let result = eframe::run_native(
-        os_window::name_for(os_window::identity()),
-        options,
-        Box::new(move |cc| {
-            soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
-            let player =
-                if no_audio { None } else { Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio)) };
-            let mut app = SoundApp::new(engine, player, services());
-            // Nightly is updated by ArtCraft Launcher only, never from inside the app.
-            app.set_startup_update_check(!launch_profile::current().is_nightly());
-            app.set_system_fonts(env.system_fonts());
-            app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
-            app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
-            app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
-            app.extra.ui_scale = prefs.ui_scale;
-            app.ui = prefs;
-            // The Nightly window has no control server: no inherited port, no stable token file.
-            if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
-                let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
-                app = app.with_control(rx);
-            }
-            // Agents in the open window: while agents may use SoundCraft (Let AI agents use this window on
-            // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
-            // window serves agents and publishes where. Not in a Nightly
-            // session, which the launcher doesn't list, nor in a run without preferences.
-            if !launch_profile::current().is_nightly() && env.prefs_enabled() {
-                app = app.with_agents(agents(&cc.egui_ctx, env.config_dir.clone(), control_port));
-            }
-            if previous_nightly_unclean || session_health_warning {
-                app.ui.status = if previous_nightly_unclean {
-                    "The previous SoundCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent.".to_owned()
-                } else {
-                    "SoundCraft Nightly could not record session health in its private profile; abnormal-exit detection is unavailable.".to_owned()
-                };
-                notice_shown_in_callback.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
-            }
-            #[cfg(target_os = "macos")]
-            {
-                app.services.at_exit = Some(Box::new(finish_at_exit));
-            }
-            for f in &files {
-                dialogs::open_path(&mut app, f);
-            }
-            // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
-            #[cfg(target_os = "macos")]
-            let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx) {
-                Ok(m) => {
-                    app.native_menu_bar = true;
-                    Some(m)
-                }
-                Err(e) => {
-                    log::warn!("system menu bar unavailable, using the in-window menu bar: {e}");
-                    None
-                }
+    // Everything the window starts (audio, the control server, agents) is in here, run once by
+    // whichever attempt gets as far as creating the app.
+    let create: eframe::AppCreator<'static> = Box::new(move |cc| {
+        soundcraft_ui_egui::framework::install(&cc.egui_ctx, forced_x11)?;
+        let player = if no_audio { None } else { Some(soundcraft_playback::Player::with_config(Arc::new(engine.session().clone()), &prefs.audio)) };
+        let mut app = SoundApp::new(engine, player, services());
+        // Nightly is updated by ArtCraft Launcher only, never from inside the app.
+        app.set_startup_update_check(!launch_profile::current().is_nightly());
+        app.set_system_fonts(env.system_fonts());
+        app.autosave_dir = env.config_dir.as_ref().map(|d| d.join("Autosave"));
+        app.leftovers = app.autosave_dir.as_deref().map(soundcraft_engine::autosave::leftovers).unwrap_or_default();
+        app.preset_dir = env.config_dir.as_ref().map(|d| d.join("Presets"));
+        app.extra.ui_scale = prefs.ui_scale;
+        app.ui = prefs;
+        // The Nightly window has no control server: no inherited port, no stable token file.
+        if let Some(port) = control_port.filter(|_| !launch_profile::current().is_nightly()) {
+            let rx = control_server::start(port, cc.egui_ctx.clone(), env.config_dir.as_deref());
+            app = app.with_control(rx);
+        }
+        // Agents in the open window: while agents may use SoundCraft (Let AI agents use this window on
+        // Preferences › AI Agents; with the `AI-MCP` flag, the ArtCraft Launcher's switch), the
+        // window serves agents and publishes where. Not in a Nightly
+        // session, which the launcher doesn't list, nor in a run without preferences.
+        if !launch_profile::current().is_nightly() && env.prefs_enabled() {
+            app = app.with_agents(agents(&cc.egui_ctx, env.config_dir.clone(), control_port));
+        }
+        if previous_nightly_unclean || session_health_warning {
+            app.ui.status = if previous_nightly_unclean {
+                "The previous SoundCraft Nightly session did not finish normally. You can report a problem from About. No diagnostics have been sent."
+                    .to_owned()
+            } else {
+                "SoundCraft Nightly could not record session health in its private profile; abnormal-exit detection is unavailable.".to_owned()
             };
-            Ok(Box::new(App(
-                app,
-                logger,
-                env,
-                #[cfg(target_os = "macos")]
-                menu,
-            )))
-        }),
+            notice_shown_in_callback.store(previous_nightly_unclean, std::sync::atomic::Ordering::Relaxed);
+        }
+        #[cfg(target_os = "macos")]
+        {
+            app.services.at_exit = Some(Box::new(finish_at_exit));
+        }
+        for f in &files {
+            dialogs::open_path(&mut app, f);
+        }
+        // If the system menu bar cannot be built, keep the egui menu bar rather than fail to start.
+        #[cfg(target_os = "macos")]
+        let menu = match native_menu::NativeMenu::new(&app, &cc.egui_ctx) {
+            Ok(m) => {
+                app.native_menu_bar = true;
+                Some(m)
+            }
+            Err(e) => {
+                log::warn!("system menu bar unavailable, using the in-window menu bar: {e}");
+                None
+            }
+        };
+        Ok(Box::new(App(
+            app,
+            logger,
+            env,
+            #[cfg(target_os = "macos")]
+            menu,
+        )))
+    });
+    // wgpu first; on macOS, OpenGL if wgpu can't start before the app is created (renderer.rs).
+    let result = renderer::start(
+        renderer_choice,
+        cfg!(target_os = "macos"),
+        create,
+        |renderer, once| {
+            eframe::run_native(
+                os_window::name_for(os_window::identity()),
+                options(renderer),
+                Box::new(move |cc| {
+                    let create = once.take().ok_or("the SoundCraft window was already created")?;
+                    log_renderer(renderer, cc);
+                    create(cc)
+                }),
+            )
+        },
+        |e| matches!(e, eframe::Error::Wgpu(_)),
     );
     // A controlled return, even for a handled start-up error. On macOS a window that was created
     // has already finished in its exit hook, so this is then a no-op.
     control_server::remove_token();
     nightly_session::finish_once(&nightly_session, unclean_notice_shown.load(std::sync::atomic::Ordering::Relaxed));
     result
+}
+
+/// eframe's renderer for `renderer`. Only macOS builds the OpenGL one; elsewhere `renderer::start`
+/// never asks for it.
+fn eframe_renderer(renderer: renderer::Renderer) -> eframe::Renderer {
+    match renderer {
+        renderer::Renderer::Wgpu => eframe::Renderer::Wgpu,
+        #[cfg(target_os = "macos")]
+        renderer::Renderer::Glow => eframe::Renderer::Glow,
+        #[cfg(not(target_os = "macos"))]
+        renderer::Renderer::Glow => eframe::Renderer::Wgpu,
+    }
+}
+
+/// Logs which renderer started the window (and wgpu's backend and GPU), so a tester can report it.
+fn log_renderer(renderer: renderer::Renderer, cc: &eframe::CreationContext<'_>) {
+    match &cc.wgpu_render_state {
+        Some(state) => {
+            let info = state.adapter.get_info();
+            log::info!("renderer: wgpu, {:?} on {} ({:?})", info.backend, info.name, info.device_type);
+        }
+        None => log::info!("renderer: {}", renderer.label()),
+    }
 }
 
 /// A saved window size, or the default when the prefs file holds nonsense (NaN, negative, tiny).

@@ -8,12 +8,14 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use crate::renderer::Choice;
 use crate::switch::Switch;
 
 pub(crate) const CONFIG_DIR: &str = "SOUNDCRAFT_CONFIG_DIR";
 pub(crate) const NO_PREFS: &str = "SOUNDCRAFT_NO_PREFS";
 pub(crate) const NO_SYSTEM_FONTS: &str = "SOUNDCRAFT_NO_SYSTEM_FONTS";
 pub(crate) const WAYLAND: &str = "SOUNDCRAFT_WAYLAND";
+pub(crate) const RENDERER: &str = "SOUNDCRAFT_RENDERER";
 pub(crate) const RUST_LOG: &str = "RUST_LOG";
 
 /// The variables and their `--help` lines, in the order `--help` lists them.
@@ -24,6 +26,7 @@ pub(crate) const VARS: &[(&str, &str)] = &[
     (NO_PREFS, "1 doesn't read or write preferences and logs to stderr only; 0 or unset is off"),
     (NO_SYSTEM_FONTS, "1 uses the built-in fonts only; 0 or unset is off"),
     (WAYLAND, "Linux: 1 keeps the native Wayland backend instead of XWayland; 0 or unset is off"),
+    (RENDERER, "macOS: wgpu or gl; unset starts with wgpu and switches to OpenGL if the GPU can't start it"),
     (RUST_LOG, "Log filter, env_logger style: debug, warn,soundcraft_mix=trace"),
 ];
 
@@ -53,6 +56,8 @@ pub(crate) struct Env {
     pub(crate) no_system_fonts: Switch,
     #[cfg(any(test, all(unix, not(target_os = "macos"))))]
     pub(crate) wayland: Switch,
+    /// The window's renderer (`SOUNDCRAFT_RENDERER`); only macOS has a second one to choose.
+    pub(crate) renderer: Choice,
 }
 
 impl Env {
@@ -72,6 +77,7 @@ impl Env {
             no_system_fonts: switch(NO_SYSTEM_FONTS),
             #[cfg(any(test, all(unix, not(target_os = "macos"))))]
             wayland: switch(WAYLAND),
+            renderer: Choice::parse(RENDERER, get(RENDERER).map(|v| v.to_string_lossy().into_owned()).as_deref()),
         }
     }
 
@@ -111,6 +117,7 @@ mod tests {
         let env = lookup(&[(CONFIG_DIR, "/c"), (NO_PREFS, "yes"), (NO_SYSTEM_FONTS, "0"), (WAYLAND, "bogus")]);
         assert_eq!(env.config_dir, Some(PathBuf::from("/c")));
         assert_eq!((env.no_prefs, env.no_system_fonts, env.wayland), (Switch::On, Switch::Off, Switch::Default));
+        assert_eq!(lookup(&[(RENDERER, "gl")]).renderer, Choice::Glow);
     }
 
     #[test]
