@@ -1,0 +1,126 @@
+use super::{Editor, Mode, SoundApp, Ui, Value, json, text};
+
+#[derive(Default)]
+pub(super) struct Studio {
+    pub visible: bool,
+    pub scan: Value,
+    pub rack: super::rack::Rack,
+    pub voice: super::voice::Voice,
+    pub batch: super::batch::Batch,
+    repair: usize,
+}
+
+impl Editor {
+    pub(super) fn studio_window(&mut self, app: &mut SoundApp, ctx: &egui::Context) {
+        self.poll_batch(app, ctx);
+        let mut visible = self.studio.visible;
+        if !visible {
+            return;
+        }
+        egui::Window::new(text("Audio tools"))
+            .id(egui::Id::unique("wave-studio"))
+            .open(&mut visible)
+            .default_pos(egui::pos2(960.0, 65.0))
+            .default_width(380.0)
+            .default_height(620.0)
+            .vscroll(true)
+            .show(ctx, |ui| {
+                ui.strong(crate::localized_format!("Samples {} to {}", self.selection.start, self.selection.end));
+                let allow = self.tools.mode == Mode::Rectangle && self.band.is_none() && !app.engine.transport.recording;
+                if !allow {
+                    ui.label(text("Stop recording and select a time range on the waveform."));
+                }
+                ui.add_enabled_ui(!app.engine.transport.recording, |ui| {
+                    ui.collapsing(text("Batch and quality"), |ui| self.batch_panel(ui, app));
+                });
+                ui.add_enabled_ui(allow, |ui| {
+                    ui.collapsing(text("Effect rack"), |ui| self.rack_panel(ui, app));
+                    ui.collapsing(text("Speech and ducking"), |ui| self.voice_panel(ui, app));
+
+                    ui.collapsing(text("Diagnostics"), |ui| self.diagnostics(ui, app));
+                });
+                if !self.message.is_empty() {
+                    ui.label(&self.message);
+                }
+            });
+        self.studio.visible = visible;
+    }
+
+    pub(super) fn params(&self, op: &str) -> Value {
+        json!({"clip":self.clip.0,"start":self.selection.start,"end":self.selection.end,"operation":op,"page":self.page,"channel":self.tools.channel})
+    }
+
+    pub(super) fn actions(&mut self, ui: &mut Ui, app: &mut SoundApp, p: &Value) {
+        ui.horizontal_wrapped(|ui| {
+            for (mode, label) in [("before", "Original"), ("after", "Preview"), ("difference", "Hear difference")] {
+                if ui.button(text(label)).clicked() {
+                    self.listen(app, p, mode);
+                }
+            }
+            if ui.button(text("Apply")).clicked() {
+                self.attempts = self.attempts.wrapping_add(1);
+                self.message = match app.run("clip.waveform_edit", p.clone()) {
+                    Ok(v) if v["unchanged"] == true => text("No change").to_owned(),
+                    Ok(_) => text("Applied").to_owned(),
+                    Err(e) => e,
+                };
+            }
+        });
+    }
+
+    fn diagnostics(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        if ui.button(text("Scan selection")).clicked() {
+            self.attempts = self.attempts.wrapping_add(1);
+            match app.run("clip.wave_scan", self.params("scan")) {
+                Ok(v) => {
+                    self.studio.scan = v;
+                    self.studio.scan["origin"] = json!(self.selection.start);
+                    self.message = text("Scan complete").to_string();
+                }
+                Err(e) => self.message = e,
+            }
+        }
+        let mut focus = None;
+        if let Some(channels) = self.studio.scan["channels"].as_array() {
+            ui.weak(text("Last scan. Choose a sample to inspect it."));
+            for (i, c) in channels.iter().enumerate() {
+                ui.label(crate::localized_format!("Channel {}: {} clicks, {} clipped samples", i + 1, c["clicks"], c["clipped"]));
+                ui.label(format!("50 Hz {:.4}    60 Hz {:.4}", c["hz50"].as_f64().unwrap_or_default(), c["hz60"].as_f64().unwrap_or_default()));
+                ui.label(crate::localized_format!(
+                    "Peak {:.3}   RMS {:.3}",
+                    c["peak"].as_f64().unwrap_or_default(),
+                    c["rms"].as_f64().unwrap_or_default()
+                ));
+                if let Some(hits) = c["positions"].as_array().filter(|v| !v.is_empty()) {
+                    let start = self.studio.scan["origin"].as_u64().unwrap_or_default();
+                    ui.horizontal_wrapped(|ui| {
+                        for offset in hits.iter().filter_map(Value::as_u64) {
+                            let at = start + offset;
+                            if ui.small_button(crate::localized_format!("Channel {} #{}", i + 1, at)).clicked() {
+                                focus = Some((at as usize, i));
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        if let Some((i, channel)) = focus {
+            self.tools.channel = if self.audio.len() == 1 {
+                "both"
+            } else if channel == 0 {
+                "left"
+            } else {
+                "right"
+            };
+            let count = self.audio[0].len();
+            self.selection = i.saturating_sub(256)..(i + 257).min(count);
+            self.set_view(i.saturating_sub(2048)..(i + 2049).min(count));
+        }
+        let ops =
+            [("declick", "Remove clicks"), ("declip", "Rebuild short clipped peaks"), ("hum50", "Remove 50 Hz hum"), ("hum60", "Remove 60 Hz hum")];
+        for (i, (_, label)) in ops.iter().enumerate() {
+            ui.radio_value(&mut self.studio.repair, i, text(label));
+        }
+        self.actions(ui, app, &self.params(ops[self.studio.repair].0));
+    }
+}
