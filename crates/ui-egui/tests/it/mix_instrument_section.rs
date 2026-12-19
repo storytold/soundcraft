@@ -14,7 +14,8 @@ fn only_strips_that_can_host_an_instrument_show_the_instrument_section() {
     }
     let synth = engine.session().tracks.iter().find(|t| t.name == "Synth").unwrap().id;
     let instrument = soundcraft_dsp::plugins().iter().find(|p| p.is_instrument).unwrap();
-    engine.execute("mix.insert", &json!({"track": synth.0, "slot": 0, "plugin": instrument.id})).unwrap();
+    // `mix.insert` refuses an instrument now; a session saved before it did can still hold one.
+    engine.session_mut().track_mut(synth).unwrap().mixer.inserts[0] = Some(soundcraft_model::Insert::new(instrument.id));
     let mut app = SoundApp::new(engine, None, Services::default());
     app.run("window.mix", json!({})).unwrap();
     app.run("view.mix_section", json!({"section": "instruments"})).unwrap();

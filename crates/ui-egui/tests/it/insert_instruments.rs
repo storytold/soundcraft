@@ -25,8 +25,9 @@ fn harness(kind: &str) -> Harness<'static, SoundApp> {
     h
 }
 
+/// The slot's quick menu: a right-click away (a click on an empty slot opens the plugin browser).
 fn open_insert_menu(h: &mut Harness<SoundApp>) {
-    h.get_by_label("Insert A for Keys").click();
+    h.get_by_label("Insert A for Keys").click_secondary();
     h.run_steps(3);
 }
 
