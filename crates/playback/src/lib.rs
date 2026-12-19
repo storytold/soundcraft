@@ -132,8 +132,11 @@ pub type StateGenerations = BTreeMap<(TrackId, usize), u64>;
 pub type EditorEdit = (TrackId, usize, String, f32);
 
 enum Cmd {
-    /// A new snapshot plus the third-party instances it needs (created on the UI thread).
-    Session(Arc<Session>, Vec<PreparedInstance>),
+    /// A new snapshot plus the third-party instances it needs (created on the UI thread), and the
+    /// live slots those instances replace (or whose replacement could not be made). The retirements
+    /// travel in the same handoff, so the callback cannot install the snapshot in one drain and a
+    /// retirement only in a later one.
+    Session(Arc<Session>, Vec<PreparedInstance>, Vec<(TrackId, usize)>),
     /// Where the callback sends the snapshots it replaces (freeing one takes thousands of frees).
     OldSessions(SyncSender<Arc<Session>>),
     Input(Arc<record::InputRing>),
@@ -152,8 +155,6 @@ enum Cmd {
     Locate(Samples),
     /// Tracks the latest session no longer has (worked out on the UI thread): their meters go.
     Forget(Vec<TrackId>),
-    /// Slots given a new state whose new instance could not be made: their old one goes.
-    Unload(Vec<(TrackId, usize)>),
 }
 
 struct Shared {
@@ -486,15 +487,12 @@ impl Player {
     /// given to its slot on purpose, which `gens` (the engine's) tells from a live instance's own
     /// state read back. Call on the UI thread.
     pub fn update_session(&self, s: Arc<Session>, gens: &StateGenerations) {
-        let (instances, failed, gone) = {
+        let (instances, retired, gone) = {
             let mut side = self.side();
             let instances = side.prepare(&s, gens);
-            (instances, side.take_failed(), side.gone_tracks(&s))
+            (instances, side.take_retired(), side.gone_tracks(&s))
         };
-        let _ = self.tx.send(Cmd::Session(s, instances));
-        if !failed.is_empty() {
-            let _ = self.tx.send(Cmd::Unload(failed));
-        }
+        let _ = self.tx.send(Cmd::Session(s, instances, retired));
         if !gone.is_empty() {
             let _ = self.tx.send(Cmd::Forget(gone));
         }

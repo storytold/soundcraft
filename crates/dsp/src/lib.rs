@@ -245,6 +245,18 @@ pub struct Transport {
 pub trait Plugin: Send {
     fn info(&self) -> &'static PluginInfo;
     fn prepare(&mut self, sample_rate: f32, max_block: usize, channels: usize);
+    /// Whether preparation and activation left the processor ready for `process` now. Built-in
+    /// processors always are; hosted ones can fail activation or wait for a restart. This is a
+    /// readiness state, not whether the processor's current output is silent.
+    fn ready(&self) -> bool {
+        true
+    }
+    /// Whether the last processing attempt failed before the processor could run (for example a
+    /// hosted plugin refused to enter its processing state). Built-in processors do not fail this
+    /// way. Resetting the plugin may clear the condition and let the mixer's normal retry logic run.
+    fn processing_failed(&self) -> bool {
+        false
+    }
     /// The plugin renders offline (a bounce: faster or slower than realtime, no deadline) rather
     /// than in realtime. Hosted plugins pass it on (VST3 `processMode`, CLAP `clap.render`): some
     /// use better algorithms then, or wait for what they load instead of playing on without it.

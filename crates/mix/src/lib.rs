@@ -81,7 +81,10 @@ mod threads;
 
 use automation::{copy_with_gain, pan_at, pan_segment, send_level, transport_at, volume_level};
 pub use instances::{INSTRUMENT_SLOT, InstanceSpec, NewInstance, PluginFailures, PreparedInstance, create_instance, instance_specs, is_third_party};
-pub use live_midi::{LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, midi_port_bit, midi_thru, monitors_armed_input};
+pub use live_midi::{
+    LiveMidi, MAX_MIDI_PORTS, MAX_OWNERS, MONITOR_ARMED_INPUT, MidiPorts, instrument_live_while_stopped, midi_port_bit, midi_thru,
+    monitors_armed_input,
+};
 pub use meter::StripMeter;
 use midi::sync_sample;
 pub use midi::{delayed_tick, rtp_delay};
@@ -100,8 +103,8 @@ pub use stream::{
     whole,
 };
 use strip::{
-    ArmedInput, Block, BusBuf, LiveInput, SlotCtx, Strip, apply_params, contain_failure, note_insert_latency, process_strip, strip_channels,
-    strip_format,
+    ArmedInput, Block, BusBuf, LiveInput, RouteMute, SlotCtx, Strip, apply_params, close_instrument_route, contain_failure,
+    hosted_instrument_working, note_insert_latency, process_strip, reset_insert_history, strip_channels, strip_format,
 };
 #[cfg(test)]
 use strip::{DelayLine, MAX_LATENCY};
@@ -170,6 +173,13 @@ pub struct MixEngine {
     pub midi_lost: u64,
     /// Transport stopped: only monitored inputs sound (no clips).
     pub monitor_only: bool,
+    /// While [`Self::monitor_only`]: the engine runs only to keep hosted instruments
+    /// ([`instrument_live_while_stopped`]) processing, nothing is monitored. Those instruments'
+    /// tracks sound (their own keyboards play through their inserts and routing) and every other
+    /// source track stays silent, inserts included, so loading an instrument does not make the
+    /// rest of the session audible. Auxes, folders and the main outputs still carry what those
+    /// instruments send them.
+    pub instruments_only: bool,
     /// Recording: plug-ins see a recording transport. Input-monitored tracks hear their input;
     /// record-armed tracks do too with Options > Monitor Input on Record-Enabled Tracks, and are
     /// silent where they record with it off (see `punch`).
@@ -198,6 +208,13 @@ pub struct MixEngine {
     retired: Vec<Box<dyn Plugin>>,
     /// Ownership workspace reused for parallel strip processing.
     work: Vec<(usize, Strip)>,
+    /// While the engine runs only for hosted instruments: the busses they reach this block.
+    instrument_busses: Vec<BusId>,
+    /// And whether they reach the main mix (the master faders' inserts run only then).
+    instrument_main: bool,
+    /// Master inserts processed on the last block. In stopped instruments-only rendering, losing
+    /// the main route is the transition after which they would otherwise keep frozen history.
+    master_inserts_ran: bool,
 }
 
 impl MixEngine {
@@ -225,6 +242,7 @@ impl MixEngine {
             midi_ports: None,
             midi_lost: 0,
             monitor_only: false,
+            instruments_only: false,
             recording: false,
             punch: None,
             metronome: false,
@@ -234,6 +252,9 @@ impl MixEngine {
             unload: Vec::new(),
             retired: Vec::new(),
             work: Vec::new(),
+            instrument_busses: Vec::new(),
+            instrument_main: false,
+            master_inserts_ran: false,
         }
     }
 
@@ -246,6 +267,14 @@ impl MixEngine {
     /// Offline render (a bounce): plugins created from now on are told they render offline.
     pub fn set_offline(&mut self, on: bool) {
         self.offline = on;
+    }
+
+    /// Whether a track of `s` has a hosted instrument that keeps processing while stopped
+    /// ([`instrument_live_while_stopped`]) and a working instance of it in place. A stored
+    /// instrument without one (a plugin that is not installed, or one that failed) has nothing to
+    /// keep running, so it does not keep a stopped engine awake. Does not allocate.
+    pub fn hosted_instrument_live(&self, s: &Session) -> bool {
+        s.tracks.iter().any(|t| self.strips.get(&t.id).is_some_and(|st| hosted_instrument_working(t, st)))
     }
 
     /// Takes instances created off the audio thread; the next render's `sync` places them.
@@ -332,6 +361,7 @@ impl MixEngine {
             }
             s.held.clear();
             s.chase = true;
+            s.route_muted = RouteMute::Open;
             s.fader_db = None;
             s.live.clear();
             s.align.clear();
@@ -355,6 +385,30 @@ impl MixEngine {
             s.forget_delay();
             s.listening = false;
         }
+    }
+
+    /// Close the routes the last stopped instruments-only block kept alive, without rendering
+    /// another block. Used when the last working hosted instrument goes away and the realtime
+    /// callback becomes idle: insert tails that were legitimately still decaying must not freeze
+    /// and return if a silent instrument later reopens the same route. Zeroed in place, no allocation.
+    pub fn close_instrument_routes(&mut self, s: &Session) {
+        for t in &s.tracks {
+            let Some(strip) = self.strips.get_mut(&t.id) else { continue };
+            let master_on_route = t.kind == TrackKind::Master && self.instrument_main;
+            if !strip.on_instrument_route && !master_on_route {
+                continue;
+            }
+            close_instrument_route(strip);
+            // Masters do not pass through `process_strip`, where a reopened strip would clear
+            // this again. Leave theirs untouched so a later close of a reopened route still resets.
+            if t.kind != TrackKind::Master {
+                strip.silenced = true;
+            }
+            strip.on_instrument_route = false;
+        }
+        self.instrument_busses.clear();
+        self.instrument_main = false;
+        self.master_inserts_ran = false;
     }
 
     /// [`MixEngine::reset`], then prepares the hosted plugins again: their own `reset` may keep
@@ -477,6 +531,7 @@ impl MixEngine {
             }
         }
         self.busses.retain(|id, _| s.bus(*id).is_some());
+        self.instrument_busses.reserve(s.busses.len());
     }
 
     /// Re-syncs plugin instances and the routing order when the session's structure changed
@@ -504,6 +559,10 @@ impl MixEngine {
         let blk = Block { pos, frames, any_solo: any_solo(s) };
         let armed_input = self.armed_input(pos, frames);
         let order = std::mem::take(&mut self.order);
+        let instruments_only = self.monitor_only && self.instruments_only;
+        if instruments_only {
+            self.mark_instrument_sources(s, &order);
+        }
         // Phase 1: independent strips (audio, instrument, MIDI), in parallel except on the audio thread.
         let mut work = std::mem::take(&mut self.work);
         work.clear();
@@ -525,6 +584,21 @@ impl MixEngine {
                 process_strip(s, t, st, &busses, &live_in, blk);
             }
         });
+        if instruments_only {
+            // The alignment delay `compensate_delay` is about to give each strip, so the sends'
+            // mute lanes are read over the source positions the sends will carry.
+            let lmax_t = slowest_track(s, &work);
+            for (i, st) in work.iter_mut() {
+                if let Some(t) = s.tracks.get(*i) {
+                    let align = lmax_t.saturating_sub(st.latency);
+                    route_onward(t, st, &busses, &mut self.instrument_busses, &mut self.instrument_main, blk, [align, align]);
+                }
+            }
+        } else {
+            // Its delay lines fill again meanwhile: a strip found muted at the next such stop
+            // has to let them go then.
+            work.iter_mut().for_each(|(_, st)| st.route_muted = RouteMute::Open);
+        }
         self.busses = busses;
         // Delay compensation: align every strip to the slowest. Direct-to-main outputs also wait
         // for the slowest aux return. Aux latency has to be read before those outputs are routed,
@@ -537,6 +611,21 @@ impl MixEngine {
         self.write_output(s, blk, out);
     }
 
+    /// While the engine runs only for hosted instruments, starts this block's route marking: the
+    /// instruments' own tracks are on their routes. What they reach is added as each strip is
+    /// processed ([`route_onward`]), so the auxes and folders reading those busses follow in
+    /// processing order. Everything else stays silent.
+    fn mark_instrument_sources(&mut self, s: &Session, order: &[usize]) {
+        self.instrument_busses.clear();
+        self.instrument_main = false;
+        for &i in order {
+            let Some(t) = s.tracks.get(i).filter(|t| !is_aux(t)) else { continue };
+            if let Some(st) = self.strips.get_mut(&t.id) {
+                st.on_instrument_route = is_live(t) && hosted_instrument_working(t, st);
+            }
+        }
+    }
+
     /// The live audio and MIDI input of the block.
     fn live_input(&self, armed_input: ArmedInput) -> LiveInput<'_> {
         LiveInput {
@@ -545,6 +634,7 @@ impl MixEngine {
             ports: self.midi_ports.as_deref(),
             midi_lost: self.midi_lost,
             monitor_only: self.monitor_only,
+            instruments_only: self.monitor_only && self.instruments_only,
             recording: self.recording,
             armed_input,
         }
@@ -604,7 +694,7 @@ impl MixEngine {
                 }
             }
         }
-        let lmax_t = if pdc { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
+        let lmax_t = slowest_track(s, work);
         let lmax_a =
             if pdc { self.strips.iter().filter(|(id, _)| s.track(**id).is_some_and(is_aux)).map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 };
         self.track_latency = lmax_t;
@@ -663,10 +753,20 @@ impl MixEngine {
             if st.scratch.len() < self.max_block {
                 st.scratch.resize(self.max_block, 0.0);
             }
+            let instruments_only = self.monitor_only && self.instruments_only;
+            if instruments_only {
+                st.on_instrument_route = matches!(&t.mixer.input, Route::Bus(b) if self.instrument_busses.contains(b));
+            }
             let live_in = self.live_input(armed_input);
             process_strip(s, t, &mut st, &self.busses, &live_in, blk);
+            let align = if pdc { lmax_a.saturating_sub(st.latency) } else { 0 };
+            if instruments_only {
+                route_onward(t, &mut st, &self.busses, &mut self.instrument_busses, &mut self.instrument_main, blk, [align, 0]);
+            } else {
+                st.route_muted = RouteMute::Open;
+            }
             let ch = st.buf.len();
-            st.align.set(if pdc { lmax_a.saturating_sub(st.latency) } else { 0 }, ch);
+            st.align.set(align, ch);
             st.align.process(&mut st.buf, frames);
             st.send_post_age = st.send_post_age.delayed(st.align.len);
             st.out_extra.set(0, ch);
@@ -680,6 +780,19 @@ impl MixEngine {
         let Block { pos, frames, .. } = blk;
         // Master faders process the main mix.
         let transport = transport_at(s, pos, !self.monitor_only, self.recording);
+        // Kept running only for hosted instruments that do not reach the main mix: it is silent,
+        // and so are the master faders' inserts.
+        let quiet = self.monitor_only && self.instruments_only && !self.instrument_main;
+        let inserts_ran = std::mem::replace(&mut self.master_inserts_ran, !quiet);
+        if quiet && inserts_ran {
+            // Master inserts are skipped from here on. Clear what they still hold once, or it
+            // comes back when an instrument reaches the main mix again.
+            for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master) {
+                if let Some(strip) = self.strips.get_mut(&t.id) {
+                    reset_insert_history(strip);
+                }
+            }
+        }
         for t in s.tracks.iter().filter(|t| t.kind == TrackKind::Master && !t.inactive) {
             if let Some(strip) = self.strips.get_mut(&t.id) {
                 for (dst, src) in strip.buf.iter_mut().zip(self.main.iter()) {
@@ -689,6 +802,7 @@ impl MixEngine {
                 }
                 for (i, ins) in t.mixer.inserts.iter().enumerate() {
                     if let (Some(ins), Some(Some(slot))) = (ins, strip.plugins.get_mut(i))
+                        && !quiet
                         && ins.active
                         && !ins.bypass
                         && !slot.failed
@@ -777,15 +891,11 @@ impl MixEngine {
             let Route::Bus(b) = &snd.target else { continue };
             let Some(dst) = self.busses.get_mut(b) else { continue };
             let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
+            if !send_carries(t, i, snd, ordinary, pos, clock, frames) {
+                continue;
+            }
             let mute = ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, clock.at(0))).flatten();
-            if mute.is_none() && snd.mute {
-                continue;
-            }
-            let lvl = send_level(t, i, snd.level_db, pos);
-            let gain = db_to_gain(lvl);
-            if gain <= 0.0 {
-                continue;
-            }
+            let gain = db_to_gain(send_level(t, i, snd.level_db, pos));
             dst.age.include(age);
             let pan = (ordinary && src.len() == 1 && dst.fmt == ChannelFormat::Stereo)
                 .then(|| send_automation::Reader::for_send(t, AutoParam::SendPan, i, clock.at(0)))
@@ -842,6 +952,96 @@ impl MixEngine {
 
 std::thread_local! {
     static AUDIO_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Whether send `i` of `t` can carry anything onto its bus in the block of `frames` at `pos`,
+/// whose source samples sit at `clock` (`ordinary`: neither end is ambisonic, so the send's mute
+/// lane applies): one at no gain
+/// carries nothing, nor one muted throughout the block (by its mute, or by its Send Mute lane
+/// over the same source positions the send's gate reads). [`MixEngine::route_strip`] skips such
+/// a send, and so does the route marking of a stopped engine kept running for hosted instruments.
+fn send_carries(
+    t: &Track,
+    i: usize,
+    snd: &soundcraft_model::SendSlot,
+    ordinary: bool,
+    pos: Samples,
+    clock: send_automation::Clock,
+    frames: usize,
+) -> bool {
+    if db_to_gain(send_level(t, i, snd.level_db, pos)) <= 0.0 {
+        return false;
+    }
+    let start = clock.at(0);
+    match ordinary.then(|| send_automation::Reader::for_send(t, AutoParam::SendMute, i, start)).flatten() {
+        Some(mute) => mute.opens_within(start, clock.at(frames.saturating_sub(1))),
+        None => !snd.mute,
+    }
+}
+
+/// Route marking of a stopped engine kept running for hosted instruments, after `st` (of track
+/// `t`) was processed: a strip on an instrument's route adds the busses and the main mix it
+/// reaches, through its output and the sends [`MixEngine::route_strip`] will not skip. A muted
+/// strip (its own mute, solo or a VCA's: the value the fader used; or its Mute lane closed for
+/// the whole block, which silenced its audio after the fader) reaches nothing through its output
+/// or its post-fader sends, but its pre-fader sends tap the signal before the mute and keep
+/// sending, as they do while playing. When it turns muted, or what mutes it changes, what its
+/// post-fader delay compensation holds is let go, so none of it reaches an output that the
+/// marking no longer keeps awake (the master inserts would be passed by). `align` is the
+/// alignment delay the strip's post- and pre-fader sends will be given in this block, so a
+/// send's mute lane is read at the same source positions [`MixEngine::route_strip`] gates.
+fn route_onward(
+    t: &Track,
+    st: &mut Strip,
+    busses: &HashMap<BusId, BusBuf>,
+    reached: &mut Vec<BusId>,
+    main: &mut bool,
+    blk: Block,
+    align: [usize; 2],
+) {
+    let Block { pos, frames, .. } = blk;
+    let mute = match st.on_instrument_route {
+        true if st.muted => RouteMute::Fader,
+        true if st.mute_gated => RouteMute::Lane,
+        _ => RouteMute::Open,
+    };
+    let muted = mute != RouteMute::Open;
+    // Only what comes after the fader is muted: the pre-fader delay line goes on feeding the
+    // pre-fader sends, which stay open.
+    if muted && mute != st.route_muted {
+        st.align.clear();
+        st.out_extra.clear();
+    }
+    st.route_muted = mute;
+    if !st.on_instrument_route {
+        return;
+    }
+    let src_fmt = strip_format(t, st.buf.len());
+    let open_sends = t.mixer.sends.iter().enumerate().filter_map(|(k, x)| x.as_ref().map(|x| (k, x))).filter(|(k, x)| {
+        let Route::Bus(b) = &x.target else { return false };
+        if muted && !x.pre_fader {
+            return false;
+        }
+        let age = if x.pre_fader { st.send_pre_age.delayed(align[1]) } else { st.send_post_age.delayed(align[0]) };
+        busses.get(b).is_some_and(|dst| {
+            let ordinary = !src_fmt.is_ambisonic() && !dst.fmt.is_ambisonic();
+            send_carries(t, *k, x, ordinary, pos, age.clock(pos), frames)
+        })
+    });
+    let output = (!muted).then_some(&t.mixer.output);
+    for route in output.into_iter().chain(open_sends.map(|(_, x)| &x.target)) {
+        match route {
+            Route::Main => *main = true,
+            Route::Bus(b) if !reached.contains(b) => reached.push(*b),
+            _ => {}
+        }
+    }
+}
+
+/// The slowest insert latency among the independent strips in `work`, which every one of them
+/// is aligned to (zero without delay compensation).
+fn slowest_track(s: &Session, work: &[(usize, Strip)]) -> usize {
+    if s.edit.delay_compensation { work.iter().map(|(_, st)| st.latency).max().unwrap_or(0) } else { 0 }
 }
 
 fn is_live(t: &Track) -> bool {

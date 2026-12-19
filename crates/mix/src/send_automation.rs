@@ -93,6 +93,20 @@ impl<'a> Reader<'a> {
         let fraction = ((i128::from(pos) - i128::from(a.at)) as f64 / width as f64).clamp(0.0, 1.0);
         (f64::from(av) + (f64::from(b.value.clamp(lo, 1.0)) - f64::from(av)) * fraction) as f32
     }
+
+    /// For a Send Mute reader: whether the gate is open (below 0.5, as [`apply_gated`] and
+    /// [`apply_mono_stereo`] read it) at any position from `start` to `end`, both included.
+    /// Steps only change at knots, and at a time several knots share the last one holds, so the
+    /// value at `start` and at each later distinct knot time up to `end` covers the whole span.
+    pub(super) fn opens_within(mut self, start: Samples, end: Samples) -> bool {
+        if self.value(start) < 0.5 {
+            return true;
+        }
+        let rest = self.points.get(self.next..).unwrap_or(&[]);
+        let within = rest.partition_point(|p| p.at <= end);
+        let rest_within = rest.get(..within).unwrap_or(&[]);
+        rest_within.iter().enumerate().any(|(k, p)| rest.get(k + 1).is_none_or(|q| q.at != p.at) && p.value.clamp(0.0, 1.0) < 0.5)
+    }
 }
 
 /// Timeline position represented by a delayed source tap. Widen the entire expression before
@@ -207,6 +221,21 @@ mod tests {
         t.automation.push(lane);
         t.clone()
     }
+    #[test]
+    fn a_mute_gate_opens_within_a_span_only_where_a_step_below_half_holds() {
+        let opens = |points: &[(i64, f32)], start, end| {
+            Reader::for_send(&track(points, true), AutoParam::SendMute, 0, start).unwrap().opens_within(start, end)
+        };
+        assert!(!opens(&[(0, 1.0)], 0, 511), "muted throughout");
+        assert!(opens(&[(0, 0.0)], 0, 511), "open throughout");
+        assert!(opens(&[(0, 1.0), (300, 0.0)], 0, 511), "opens partway");
+        assert!(opens(&[(0, 0.0), (300, 1.0)], 0, 511), "closes partway");
+        assert!(!opens(&[(0, 1.0), (512, 0.0)], 0, 511), "opens only after the span");
+        // Knots that share a time: the last holds, so the earlier open one is never heard.
+        assert!(!opens(&[(0, 1.0), (300, 0.0), (300, 1.0)], 0, 511));
+        assert!(opens(&[(0, 1.0), (300, 1.0), (300, 0.0)], 0, 511));
+    }
+
     #[test]
     fn wide_interpolation_does_not_overflow() {
         let t = track(&[(i64::MIN, -1.0), (i64::MAX, 1.0)], false);

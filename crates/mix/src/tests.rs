@@ -1738,6 +1738,118 @@ fn stopped_monitoring_does_not_click() {
     }
 }
 
+/// An instrument that counts its `process()` calls.
+struct Live {
+    inner: Box<dyn Plugin>,
+    blocks: Arc<std::sync::atomic::AtomicUsize>,
+    offs: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl Plugin for Live {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.blocks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.process(io, frames);
+    }
+    fn all_notes_off(&mut self) {
+        self.offs.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.inner.all_notes_off();
+    }
+}
+
+/// Renders 4 stopped blocks on an instrument track and returns its plugin's `process()` count.
+fn stopped_instrument_blocks(arm: bool, monitor: bool) -> usize {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.live"));
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.record_arm = arm;
+    tr.mixer.input_monitor = monitor;
+    let blocks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let live =
+        Live { inner: soundcraft_dsp::create("gain").unwrap(), blocks: Arc::clone(&blocks), offs: Arc::new(std::sync::atomic::AtomicUsize::new(0)) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.monitor_only = true;
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin: Box::new(live) }]);
+    for b in 0..4 {
+        render_block(&mut eng, &s, b * 512);
+    }
+    blocks.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+#[test]
+fn instruments_stay_live_while_stopped() {
+    // Armed, monitored or neither: the plugin keeps processing while stopped so its
+    // on-screen keyboard and editor respond (#1600).
+    assert_eq!(stopped_instrument_blocks(true, false), 4);
+    assert_eq!(stopped_instrument_blocks(false, true), 4);
+    assert_eq!(stopped_instrument_blocks(false, false), 4);
+}
+
+#[test]
+fn stationary_stopped_blocks_do_not_kill_held_notes() {
+    // While stopped the playhead does not move, and a hosted instrument keeps processing with
+    // no live input armed: treating each stopped block as a seek would cut the notes played on
+    // the plugin's own keyboard at every block edge.
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.live"));
+    let offs = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let live =
+        Live { inner: soundcraft_dsp::create("gain").unwrap(), blocks: Arc::new(std::sync::atomic::AtomicUsize::new(0)), offs: Arc::clone(&offs) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.monitor_only = true;
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin: Box::new(live) }]);
+    for _ in 0..4 {
+        render_block(&mut eng, &s, 0);
+    }
+    let at = || offs.load(std::sync::atomic::Ordering::Relaxed);
+    assert_eq!(at(), 0, "stationary blocks fired all_notes_off");
+    // Nor does a stopped block somewhere else: a move while stopped is a Locate, which resets
+    // the engine itself, so the blocks that follow it are not seeks either.
+    render_block(&mut eng, &s, 48_000);
+    render_block(&mut eng, &s, 48_000);
+    assert_eq!(at(), 0, "a stopped block elsewhere fired all_notes_off");
+}
+
+#[test]
+fn stopped_instrument_does_not_retrigger_clip_notes() {
+    // A note that starts under the frozen playhead must not retrigger every block.
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.keys"));
+    let mut seq = soundcraft_midi::Sequence::default();
+    seq.notes.push(soundcraft_midi::Note { pitch: 60, velocity: 100, release_velocity: 64, channel: 0, start: 0, length: 480 });
+    let cid = s.new_clip_id();
+    s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(Clip::midi(cid, "m", 0, 48_000, seq));
+    let heard = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let keys = Keys { inner: soundcraft_dsp::create("gain").unwrap(), heard: Arc::clone(&heard) };
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.monitor_only = true;
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.keys".into(), ch: 2, plugin: Box::new(keys) }]);
+    for _ in 0..4 {
+        render_block(&mut eng, &s, 0);
+    }
+    assert!(heard.lock().unwrap().is_empty());
+}
+
 /// Renders `len` frames from zero the way playback does (metronome on), in blocks of `block`.
 fn render_playback(s: &Session, len: usize, block: usize, recording: bool) -> Vec<Vec<f32>> {
     let mut eng = MixEngine::new(s.sample_rate.as_f64() as f32, block);
@@ -3023,4 +3135,832 @@ fn a_clip_volume_moved_earlier_by_the_track_delay_counts_as_set_when_a_device_go
     eng.midi_lost = midi_port_bit(0);
     render_block(&mut eng, &s, 1024);
     assert_eq!(std::mem::take(&mut *heard.lock().unwrap()), vec![(0, [0xB0, 121, 0]), (0, [0xB0, 7, 80])], "the clip's volume, not the default");
+}
+
+/// A stopped engine kept running only for one hosted instrument (`clap:test.live`, the built-in
+/// `inner` inside: "signal_generator" sounds, "gain" is quiet) on track `t`.
+fn instruments_only_engine(inner: &str) -> (Session, TrackId, MixEngine) {
+    let mut s = Session::default();
+    let t = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(t).unwrap().instrument = Some(Insert::new("clap:test.live"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.monitor_only = true;
+    eng.instruments_only = true;
+    let plugin = soundcraft_dsp::create(inner).unwrap();
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin }]);
+    (s, t, eng)
+}
+
+/// The loudest sample `eng` metered on `t` in its last block.
+fn metered(eng: &MixEngine, t: TrackId) -> f32 {
+    eng.meters.get(&t).map_or(0.0, |m| m.peak.iter().copied().fold(0.0, f32::max))
+}
+
+/// Adds a track of `kind` whose first insert is a signal generator.
+fn with_generator(s: &mut Session, kind: TrackKind) -> TrackId {
+    let g = s.add_track(kind, ChannelFormat::Stereo, None);
+    s.track_mut(g).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    g
+}
+
+#[test]
+fn a_hosted_instrument_wakes_only_the_auxes_on_its_route() {
+    // An aux with no input, routed to the main mix: its generator stays silent.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    let idle_aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(idle_aux).unwrap().mixer.input = Route::None;
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, idle_aux) <= 1e-6, "an aux off the instrument's route sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries an unrelated aux");
+    // One reading a bus the instrument feeds carries it, through its own inserts.
+    let bus = s.add_bus("Inst", ChannelFormat::Stereo);
+    s.track_mut(t).unwrap().mixer.output = Route::Bus(bus);
+    let on_route = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(on_route).unwrap().mixer.input = Route::Bus(bus);
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, on_route) > 0.01, "the aux on the instrument's route is silent");
+    assert!(metered(&eng, idle_aux) <= 1e-6, "an aux off the instrument's route sounds");
+}
+
+#[test]
+fn a_hosted_instrument_that_misses_the_main_mix_leaves_the_master_inserts_quiet() {
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let master = with_generator(&mut s, TrackKind::Master);
+    let bus = s.add_bus("Nowhere", ChannelFormat::Stereo);
+    s.track_mut(t).unwrap().mixer.output = Route::Bus(bus);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, t) > 0.01, "the instrument is not processed");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the master's generator sounds though no instrument reaches it");
+    // Routed to the main mix, the instrument plays through the master as usual.
+    s.track_mut(t).unwrap().mixer.output = Route::Main;
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, master) > 0.01);
+}
+
+#[test]
+fn an_instrument_track_without_a_working_instance_stays_silent_while_another_keeps_the_engine_live() {
+    let (mut s, _, mut eng) = instruments_only_engine("gain");
+    let other = with_generator(&mut s, TrackKind::Instrument);
+    s.track_mut(other).unwrap().instrument = Some(Insert::new("clap:test.missing"));
+    (0..3).for_each(|b| {
+        render_block(&mut eng, &s, b * 512);
+    });
+    assert!(metered(&eng, other) <= 1e-6, "an instrument with no processor kept its track sounding");
+}
+
+#[test]
+fn a_bent_synth_disarmed_and_rearmed_while_a_hosted_instrument_runs_plays_at_its_own_pitch() {
+    // A hosted instrument keeps the stopped engine running; the built-in synth on another track
+    // is armed, bent live (or not), disarmed (its track goes silent) and armed again. A key
+    // played then must sound at the synth's own pitch: the live bend may not stay on it.
+    let crossings = |bend: bool| {
+        let (mut s, _, mut eng) = instruments_only_engine("gain");
+        let synth = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+        let tr = s.track_mut(synth).unwrap();
+        tr.instrument = Some(Insert::new("subtractive_synth"));
+        tr.mixer.record_arm = true;
+        let ev = |status, data1, data2| LiveMidi { offset: 0, port: 0, status, data1, data2 };
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        // Armed (monitoring): a device bends the pitch full up.
+        eng.instruments_only = false;
+        if bend {
+            eng.midi.push(ev(0xE0, 0x7F, 0x7F));
+        }
+        eng.render(&s, 0, 512, &mut out);
+        eng.midi.clear();
+        // Disarmed: nothing is monitored, only the hosted instrument keeps the engine running.
+        s.track_mut(synth).unwrap().mixer.record_arm = false;
+        eng.instruments_only = true;
+        (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+        // Armed again, a key goes down and is held.
+        s.track_mut(synth).unwrap().mixer.record_arm = true;
+        eng.instruments_only = false;
+        eng.render(&s, 0, 512, &mut out);
+        eng.midi.push(ev(0x90, 84, 100));
+        eng.render(&s, 0, 512, &mut out);
+        eng.midi.clear();
+        let mut count = 0usize;
+        let mut last = 0.0f32;
+        for _ in 0..8 {
+            eng.render(&s, 0, 512, &mut out);
+            for &x in &out[0] {
+                if x != 0.0 {
+                    count += usize::from((x > 0.0) != (last > 0.0) && last != 0.0);
+                    last = x;
+                }
+            }
+        }
+        count
+    };
+    let own = crossings(false);
+    let after_bend = crossings(true);
+    assert!(own > 50, "the held key is not heard: {own} crossings");
+    assert!(after_bend.abs_diff(own) * 100 <= own, "the live bend stayed on the synth: {after_bend} crossings against {own}");
+}
+
+#[test]
+fn live_notes_left_on_a_track_that_lost_its_instrument_end_when_monitoring_stops() {
+    let (mut s, _, mut eng) = instruments_only_engine("gain");
+    let keys = with_generator(&mut s, TrackKind::Instrument);
+    let tr = s.track_mut(keys).unwrap();
+    tr.instrument = Some(Insert::new("subtractive_synth"));
+    tr.mixer.record_arm = true;
+    // Monitoring: a key goes down on the built-in instrument.
+    eng.instruments_only = false;
+    eng.midi.push(LiveMidi { offset: 0, port: 0, status: 0x90, data1: 60, data2: 100 });
+    render_block(&mut eng, &s, 0);
+    eng.midi.clear();
+    // In one update the instrument goes and monitoring stops; the hosted one keeps the engine live.
+    let tr = s.track_mut(keys).unwrap();
+    tr.instrument = None;
+    tr.mixer.record_arm = false;
+    eng.instruments_only = true;
+    (0..4).for_each(|b| {
+        render_block(&mut eng, &s, b * 512);
+    });
+    assert!(metered(&eng, keys) <= 1e-6, "a stale live note kept the track's generator sounding");
+}
+
+/// A plugin that reports `0` samples of latency and passes its input through.
+struct Lat(usize, Box<dyn Plugin>);
+
+impl Plugin for Lat {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.1.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.1.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.1.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.1.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.1.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.1.process(io, frames);
+    }
+    fn latency(&self) -> usize {
+        self.0
+    }
+}
+
+#[test]
+fn a_silent_strip_does_not_mix_the_age_of_a_bus_the_instrument_feeds() {
+    // A hosted instrument with a latent insert and a silent audio track share a bus. The silent
+    // track's zero contribution must not make the bus a mix of ages.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    let bus = s.add_bus("Shared", ChannelFormat::Stereo);
+    s.track_mut(t).unwrap().mixer.output = Route::Bus(bus);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Stereo, None);
+    s.track_mut(audio).unwrap().mixer.output = Route::Bus(bus);
+    eng.adopt(vec![PreparedInstance {
+        track: t,
+        slot: 0,
+        id: "clap:test.lat".into(),
+        ch: 2,
+        plugin: Box::new(Lat(64, soundcraft_dsp::create("gain").unwrap())),
+    }]);
+    // A block with the audio track processed first (as while monitoring), then stopped ones.
+    eng.instruments_only = false;
+    render_block(&mut eng, &s, 0);
+    eng.instruments_only = true;
+    for b in 0..4 {
+        render_block(&mut eng, &s, b * 512);
+        assert_ne!(eng.busses[&bus].age, send_automation::SignalAge::Mixed, "block {b}: the silent strip mixed the bus's age");
+    }
+}
+
+#[test]
+fn a_muted_send_does_not_wake_the_aux_it_points_at() {
+    // The instrument's output goes to a bus nobody reads; its only send to the aux is muted.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.mute = true;
+    send.level_db = 0.0;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.sends[0] = Some(send);
+    let aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, t) > 0.01, "the instrument is not processed");
+    assert!(metered(&eng, aux) <= 1e-6, "an aux reached only through a muted send sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries what a muted send points at");
+    // Unmuted, the send carries the instrument there and the aux wakes.
+    s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().mute = false;
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux on an open send is silent");
+}
+
+#[test]
+fn a_send_muted_by_automation_wakes_its_aux_only_in_blocks_where_it_opens() {
+    // The instrument's output goes to a bus nobody reads; its only send to the aux is unmuted,
+    // but a Send Mute lane decides what it carries.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.level_db = 0.0;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.sends[0] = Some(send);
+    let aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let set_lane = |s: &mut Session, points: &[(i64, f32)]| {
+        let tr = s.track_mut(t).unwrap();
+        tr.automation.clear();
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::SendMute(0));
+        for &(at, value) in points {
+            lane.set_point(at, value);
+        }
+        tr.automation.push(lane);
+    };
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    // Muted by the lane for every block: the aux stays asleep.
+    set_lane(&mut s, &[(0, 1.0)]);
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, t) > 0.01, "the instrument is not processed");
+    assert!(metered(&eng, aux) <= 1e-6, "an aux reached only through an automation-muted send sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries what an automation-muted send points at");
+    // The lane opens the send partway through the block at 1536: that block wakes the aux.
+    set_lane(&mut s, &[(0, 1.0), (1536 + 256, 0.0)]);
+    eng.render(&s, 1536, 512, &mut out);
+    assert!(metered(&eng, aux) > 0.01, "the aux is silent in the block where its send opens");
+    // Open at the block's start and muted partway through: still carried for part of the block.
+    set_lane(&mut s, &[(0, 0.0), (2048 + 256, 1.0)]);
+    eng.render(&s, 2048, 512, &mut out);
+    assert!(metered(&eng, aux) > 0.01, "the aux is silent in the block where its send closes");
+    // Unmuted by the lane throughout: the aux carries the instrument.
+    set_lane(&mut s, &[(0, 0.0)]);
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux on an automation-open send is silent");
+}
+
+#[test]
+fn a_send_mute_lane_is_read_at_the_aligned_source_positions_while_stopped() {
+    // A latent insert on a silent audio track delays the instrument by 512 samples for delay
+    // compensation, so in the block at 512 its send carries source positions 0..=511. The Send
+    // Mute lane steps at 512: only the aligned span decides whether the aux wakes.
+    let aux_heard = |muted_before: f32| {
+        let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+        s.edit.delay_compensation = true;
+        let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+        eng.adopt(vec![PreparedInstance {
+            track: audio,
+            slot: 0,
+            id: "clap:test.lat".into(),
+            ch: 1,
+            plugin: Box::new(Lat(512, soundcraft_dsp::create("gain").unwrap())),
+        }]);
+        let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+        let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+        let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+        send.level_db = 0.0;
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::SendMute(0));
+        lane.set_point(0, muted_before);
+        lane.set_point(512, 1.0 - muted_before);
+        let tr = s.track_mut(t).unwrap();
+        tr.mixer.output = Route::Bus(unused);
+        tr.mixer.sends[0] = Some(send);
+        tr.automation.push(lane);
+        let aux = with_generator(&mut s, TrackKind::Aux);
+        s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+        let mut out = vec![vec![0.0f32; 512]; 2];
+        // Stopped: every block renders the same position.
+        (0..3).for_each(|_| eng.render(&s, 512, 512, &mut out));
+        assert!(metered(&eng, t) > 0.01, "the instrument is not processed");
+        metered(&eng, aux) > 0.01
+    };
+    assert!(!aux_heard(1.0), "muted over the aligned span 0..=511, the aux woke for the open span 512..=1023");
+    assert!(aux_heard(0.0), "open over the aligned span 0..=511, the aux stayed asleep for the muted span 512..=1023");
+}
+
+#[test]
+fn a_track_that_stops_being_monitored_does_not_replay_its_delay_compensation() {
+    // A latent insert on the hosted instrument (routed away from the main mix) delays every other
+    // track: the monitored audio track's input waits in its alignment delay.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    s.edit.delay_compensation = true;
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    eng.adopt(vec![PreparedInstance {
+        track: t,
+        slot: 0,
+        id: "clap:test.lat".into(),
+        ch: 2,
+        plugin: Box::new(Lat(256, soundcraft_dsp::create("gain").unwrap())),
+    }]);
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(audio).unwrap().mixer.input_monitor = true;
+    s.track_mut(audio).unwrap().mixer.input = Route::Hardware("In 1".into());
+    eng.input = vec![vec![0.5; 512]];
+    eng.instruments_only = false;
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(out[0][500] > 0.1, "the monitored input is not heard");
+    // Monitoring stops; the hosted instrument keeps the engine running.
+    s.track_mut(audio).unwrap().mixer.input_monitor = false;
+    eng.instruments_only = true;
+    for _ in 0..2 {
+        eng.render(&s, 0, 512, &mut out);
+        assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the input delayed for compensation played after monitoring stopped");
+    }
+}
+
+#[test]
+fn a_hosted_instrument_muted_by_its_vca_wakes_nothing_downstream() {
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let vca = s.add_track(TrackKind::Vca, ChannelFormat::Mono, None);
+    s.track_mut(vca).unwrap().mixer.mute = true;
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.level_db = 0.0;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.sends[0] = Some(send);
+    tr.mixer.vca = Some(vca.0);
+    let aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, aux) <= 1e-6, "an aux behind a VCA-muted instrument sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries what a VCA-muted instrument sends to");
+    // The VCA opens: the send carries the instrument to the aux.
+    s.track_mut(vca).unwrap().mixer.mute = false;
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux behind an open VCA is silent");
+}
+
+#[test]
+fn a_hosted_instrument_muted_by_its_mute_lane_wakes_only_what_its_pre_fader_send_feeds() {
+    // The instrument's output goes to a bus one aux reads, and a 0 dB pre-fader send to a bus a
+    // second aux reads; that aux plays to a bus nobody reads. The Mute lane silences what comes
+    // after the fader: the output's aux sleeps, while the pre-fader send keeps its aux awake.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let pre_fx = s.add_bus("Pre Fx", ChannelFormat::Stereo);
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(pre_fx));
+    send.level_db = 0.0;
+    send.pre_fader = true;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(fx);
+    tr.mixer.sends[0] = Some(send);
+    let aux = with_generator(&mut s, TrackKind::Aux);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let pre_aux = with_generator(&mut s, TrackKind::Aux);
+    let tr = s.track_mut(pre_aux).unwrap();
+    tr.mixer.input = Route::Bus(pre_fx);
+    tr.mixer.output = Route::Bus(unused);
+    let set_lane = |s: &mut Session, points: &[(i64, f32)]| {
+        let tr = s.track_mut(t).unwrap();
+        tr.automation.clear();
+        let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Mute);
+        for &(at, value) in points {
+            lane.set_point(at, value);
+        }
+        tr.automation.push(lane);
+    };
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    // Muted by the lane for the whole block (stopped: every block renders the same position).
+    set_lane(&mut s, &[(0, 1.0)]);
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(metered(&eng, aux) <= 1e-6, "an aux behind an automation-muted instrument's output sounds");
+    assert!(out.iter().flatten().all(|x| x.abs() <= 1e-6), "the output carries what an automation-muted instrument feeds");
+    assert!(metered(&eng, pre_aux) > 0.01, "the aux behind an automation-muted instrument's pre-fader send is silent");
+    // The lane opens partway through the block: the output's aux wakes.
+    set_lane(&mut s, &[(0, 1.0), (256, 1.0), (257, 0.0)]);
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux is silent in the block where the instrument's mute opens");
+    // Open throughout: both auxes carry the instrument.
+    set_lane(&mut s, &[(0, 0.0)]);
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(metered(&eng, aux) > 0.01, "the aux behind an automation-open instrument is silent");
+    assert!(metered(&eng, pre_aux) > 0.01, "the aux behind an automation-open instrument's pre-fader send is silent");
+}
+
+#[test]
+fn a_stop_where_the_mute_lane_closes_lets_no_delayed_audio_past_the_master_inserts() {
+    // A latent insert on a silent audio track delays the instrument for compensation; the main
+    // mix goes through a master gain insert that turns it well down. The instrument's Mute lane
+    // is closed up to 512, open up to 2048 and closed again from there.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    s.edit.delay_compensation = true;
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    eng.adopt(vec![PreparedInstance {
+        track: audio,
+        slot: 0,
+        id: "clap:test.lat".into(),
+        ch: 1,
+        plugin: Box::new(Lat(256, soundcraft_dsp::create("gain").unwrap())),
+    }]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    let mut down = Insert::new("gain");
+    down.params.insert("gain".into(), -24.0);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(down);
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Mute);
+    for (at, value) in [(0, 1.0), (511, 1.0), (512, 0.0), (2047, 0.0), (2048, 1.0)] {
+        lane.set_point(at, value);
+    }
+    s.track_mut(t).unwrap().automation.push(lane);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let loudest = |out: &[Vec<f32>]| out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+    // Stopped where the lane is closed.
+    (0..2).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    // Played through the open part, as far as the end of the range.
+    eng.monitor_only = false;
+    let mut through_master = 0.0f32;
+    for b in 1..4 {
+        eng.render(&s, b * 512, 512, &mut out);
+        through_master = through_master.max(loudest(&out));
+    }
+    assert!(through_master > 1e-3, "the instrument is not heard while playing");
+    // Playback ends there on its own (no reset), where the lane closes: what the alignment
+    // delay still holds may not reach the output past the master gain.
+    eng.monitor_only = true;
+    for _ in 0..2 {
+        eng.render(&s, 2048, 512, &mut out);
+        assert!(loudest(&out) <= through_master * 1.01, "delayed audio skipped the master inserts after the stop");
+    }
+}
+
+#[test]
+fn audio_a_muted_hosted_instrument_keeps_its_pre_fader_send_and_silences_its_post_fader_one() {
+    // A hosted generator goes to a bus nobody reads, with a 0 dB pre-fader send to an aux; a
+    // quiet hosted instrument feeds the same aux, so the aux stays on the route. A latent insert
+    // on a silent audio track gives the generator 256 samples of alignment. A pre-fader send taps
+    // the signal before the mute, so it keeps sending under the track's mute and its Mute lane,
+    // and through a change from one to the other; made post-fader, it goes silent.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    s.edit.delay_compensation = true;
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    let unused = s.add_bus("Unused", ChannelFormat::Stereo);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.level_db = 0.0;
+    send.pre_fader = true;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::Bus(unused);
+    tr.mixer.sends[0] = Some(send);
+    tr.mixer.mute = true;
+    let quiet = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    let tr = s.track_mut(quiet).unwrap();
+    tr.instrument = Some(Insert::new("clap:test.live"));
+    tr.mixer.output = Route::Bus(fx);
+    eng.adopt(vec![
+        PreparedInstance {
+            track: audio,
+            slot: 0,
+            id: "clap:test.lat".into(),
+            ch: 1,
+            plugin: Box::new(Lat(256, soundcraft_dsp::create("gain").unwrap())),
+        },
+        PreparedInstance { track: quiet, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin: soundcraft_dsp::create("gain").unwrap() },
+    ]);
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    s.track_mut(aux).unwrap().mixer.input = Route::Bus(fx);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let loudest = |out: &[Vec<f32>]| out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+    // Muted by its own mute (stopped: every block renders the same position).
+    (0..4).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    assert!(loudest(&out) > 0.01, "the muted generator's pre-fader send is not heard");
+    // Its mute comes off and its Mute lane closes it for the whole block instead.
+    let mut lane = soundcraft_model::AutomationLane::new(AutoParam::Mute);
+    lane.set_point(0, 1.0);
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.mute = false;
+    tr.automation.push(lane);
+    for b in 0..2 {
+        eng.render(&s, 0, 512, &mut out);
+        assert!(loudest(&out) > 0.01, "block {b} after the switch: the pre-fader send stopped under the Mute lane");
+    }
+    // The send turns post-fader and the track's own mute comes back on: nothing reaches the aux.
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.sends[0].as_mut().unwrap().pre_fader = false;
+    tr.mixer.mute = true;
+    for b in 0..2 {
+        eng.render(&s, 0, 512, &mut out);
+        assert!(loudest(&out) <= 1e-6, "block {b}: the muted generator's post-fader send is heard ({})", loudest(&out));
+    }
+}
+
+#[test]
+fn muting_a_delayed_hosted_instrument_lets_nothing_past_the_master_inserts() {
+    // A latent insert on a silent audio track delays the instrument for compensation; the main
+    // mix goes through a master gain insert that turns it well down.
+    let (mut s, t, mut eng) = instruments_only_engine("signal_generator");
+    s.edit.delay_compensation = true;
+    let audio = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+    s.track_mut(audio).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.lat"));
+    eng.adopt(vec![PreparedInstance {
+        track: audio,
+        slot: 0,
+        id: "clap:test.lat".into(),
+        ch: 1,
+        plugin: Box::new(Lat(256, soundcraft_dsp::create("gain").unwrap())),
+    }]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    let mut down = Insert::new("gain");
+    down.params.insert("gain".into(), -24.0);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(down);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    let loudest = |out: &[Vec<f32>]| out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()));
+    (0..3).for_each(|b| eng.render(&s, b * 512, 512, &mut out));
+    let through_master = loudest(&out);
+    assert!(through_master > 1e-3, "the instrument is not heard");
+    // Muted while its delay holds audio: none of that reaches the output past the master gain.
+    s.track_mut(t).unwrap().mixer.mute = true;
+    for b in 3..5 {
+        eng.render(&s, b * 512, 512, &mut out);
+        assert!(loudest(&out) <= through_master * 1.01, "block {b}: delayed audio skipped the master inserts");
+    }
+}
+
+/// An instrument that sounds only in the first block it processes.
+struct OneShot {
+    inner: Box<dyn Plugin>,
+    sounded: bool,
+}
+
+impl OneShot {
+    fn new() -> Self {
+        OneShot { inner: soundcraft_dsp::create("gain").unwrap(), sounded: false }
+    }
+}
+
+impl Plugin for OneShot {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.sounded = false;
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        let level = if self.sounded { 0.0 } else { 0.01 };
+        for c in io.iter_mut() {
+            c.iter_mut().take(frames).for_each(|x| *x = level);
+        }
+        self.sounded |= frames > 0;
+    }
+}
+
+/// A stable one-pole echo for route-state tests: input stops, its output decays, and `reset`
+/// clears that history.
+struct Echo {
+    inner: Box<dyn Plugin>,
+    state: Vec<f32>,
+}
+
+impl Echo {
+    fn new() -> Self {
+        Echo { inner: soundcraft_dsp::create("gain").unwrap(), state: Vec::new() }
+    }
+}
+
+impl Plugin for Echo {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+        self.state.resize(ch.max(1), 0.0);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+        self.state.fill(0.0);
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        for (c, state) in io.iter_mut().zip(self.state.iter_mut()) {
+            for x in c.iter_mut().take(frames) {
+                *x += 0.99 * *state;
+                *state = *x;
+            }
+        }
+    }
+}
+
+fn echo(track: TrackId, ch: usize) -> PreparedInstance {
+    let mut plugin = Echo::new();
+    plugin.prepare(48_000.0, 512, ch);
+    PreparedInstance { track, slot: 0, id: "clap:test.echo".into(), ch, plugin: Box::new(plugin) }
+}
+
+fn one_shot(track: TrackId) -> PreparedInstance {
+    PreparedInstance { track, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin: Box::new(OneShot::new()) }
+}
+
+fn peak_out(out: &[Vec<f32>]) -> f32 {
+    out.iter().flatten().fold(0.0f32, |m, x| m.max(x.abs()))
+}
+
+/// Adds an aux reading `bus`, with the echo test plug-in in its first insert.
+fn echo_aux(s: &mut Session, bus: BusId) -> TrackId {
+    let aux = s.add_track(TrackKind::Aux, ChannelFormat::Stereo, None);
+    let tr = s.track_mut(aux).unwrap();
+    tr.mixer.input = Route::Bus(bus);
+    tr.mixer.inserts[0] = Some(Insert::new("clap:test.echo"));
+    aux
+}
+
+#[test]
+fn a_frozen_aux_insert_tail_does_not_return_when_its_stopped_route_reopens() {
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    eng.adopt(vec![one_shot(t)]);
+    let fx = s.add_bus("Fx", ChannelFormat::Stereo);
+    let mut send = soundcraft_model::SendSlot::new(Route::Bus(fx));
+    send.level_db = 0.0;
+    let tr = s.track_mut(t).unwrap();
+    tr.mixer.output = Route::None;
+    tr.mixer.sends[0] = Some(send);
+    let aux = echo_aux(&mut s, fx);
+    eng.adopt(vec![echo(aux, 2)]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the one-shot instrument did not reach the aux");
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the reachable aux insert's tail did not decay naturally");
+    // The send closes while the echo still holds a tail. While closed the aux is skipped.
+    s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().mute = true;
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    // Reopened, the echo's input is silent (the instrument sounded only once). Its frozen tail
+    // must not come back with it.
+    s.track_mut(t).unwrap().mixer.sends[0].as_mut().unwrap().mute = false;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "the frozen insert tail returned when the route reopened");
+}
+
+#[test]
+fn a_frozen_master_insert_tail_does_not_return_when_the_main_route_reopens() {
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    eng.adopt(vec![one_shot(t)]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.echo"));
+    eng.adopt(vec![echo(master, 2)]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the one-shot instrument did not reach the master insert");
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the reachable master insert's tail did not decay naturally");
+    // No instrument route reaches the main mix now, so the master insert is skipped.
+    s.track_mut(t).unwrap().mixer.output = Route::None;
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    // Reopened, the insert starts from the silent instrument-only input, not its frozen tail.
+    s.track_mut(t).unwrap().mixer.output = Route::Main;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "the frozen master insert tail returned when the route reopened");
+}
+
+#[test]
+fn an_inactive_master_insert_tail_is_reset_on_the_quiet_transition() {
+    // The main route closes while the master is inactive. Its insert is not processing then, but
+    // its frozen history still has to be reset before the route can reopen.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    eng.adopt(vec![one_shot(t)]);
+    let master = s.add_track(TrackKind::Master, ChannelFormat::Stereo, None);
+    s.track_mut(master).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.echo"));
+    eng.adopt(vec![echo(master, 2)]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "the one-shot instrument did not reach the master insert");
+    s.track_mut(master).unwrap().inactive = true;
+    s.track_mut(t).unwrap().mixer.output = Route::None;
+    (0..3).for_each(|_| eng.render(&s, 0, 512, &mut out));
+    s.track_mut(master).unwrap().inactive = false;
+    s.track_mut(t).unwrap().mixer.output = Route::Main;
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "the inactive master's frozen insert tail returned when the route reopened");
+}
+
+/// A hosted-instrument stand-in whose processor starts out eligible, then refuses before producing
+/// audio on its first block (as a CLAP `start_processing` refusal does).
+struct StartFail {
+    inner: Box<dyn Plugin>,
+    failed: bool,
+    latency: usize,
+}
+
+impl StartFail {
+    fn new() -> Self {
+        Self::with_latency(0)
+    }
+
+    fn with_latency(latency: usize) -> Self {
+        StartFail { inner: soundcraft_dsp::create("gain").unwrap(), failed: false, latency }
+    }
+}
+
+impl Plugin for StartFail {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn ready(&self) -> bool {
+        !self.failed
+    }
+    fn processing_failed(&self) -> bool {
+        self.failed
+    }
+    fn reset(&mut self) {
+        self.failed = false;
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, _io: &mut [Vec<f32>], _frames: usize) {
+        // A CLAP whose start_processing refuses returns before writing the output buffer.
+        self.failed = true;
+    }
+    fn latency(&self) -> usize {
+        self.latency
+    }
+}
+
+#[test]
+fn an_instrument_that_cannot_start_processing_does_not_leave_its_inserts_to_emit() {
+    // The refusal happens inside the instrument's first process call. Even though a generator
+    // insert comes after it, that block stays silent instead of routing the generator.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    eng.adopt(vec![PreparedInstance { track: t, slot: INSTRUMENT_SLOT, id: "clap:test.live".into(), ch: 2, plugin: Box::new(StartFail::new()) }]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "an insert emitted on the block where processing failed to start");
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "the refused processor kept its route alive");
+}
+
+#[test]
+fn an_insert_that_cannot_start_processing_is_recorded_and_drops_its_latency() {
+    // The processor refuses before writing the buffer, so the input is finite and `contain_failure`
+    // does not fire. Its sticky refusal still retires the slot, and the bypassed insert no longer
+    // contributes its declared latency.
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.startfail"));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![PreparedInstance { track: t, slot: 0, id: "clap:test.startfail".into(), ch: 1, plugin: Box::new(StartFail::with_latency(240)) }]);
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert_eq!(eng.meters[&t].plugin_failures, PluginFailures { count: 1, last: 0 });
+    assert_eq!(eng.strips[&t].latency, 0, "a refused insert still delayed the strip");
+    eng.render(&s, 512, 512, &mut out);
+    assert_eq!(eng.meters[&t].plugin_failures.count, 1, "the retired insert ran again");
+}
+
+#[test]
+fn an_instrument_failure_does_not_leave_its_inserts_to_emit_that_block() {
+    // The instrument fails with NaN. Even though a generator insert comes after it, that block
+    // stays silent instead of routing the generator for one failure block.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    let tr = s.track_mut(t).unwrap();
+    tr.instrument = Some(Insert::new("clap:test.nan"));
+    tr.mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    eng.adopt(nan(t, INSTRUMENT_SLOT, 2));
+    let mut out = vec![vec![0.0f32; 512]; 2];
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) <= 1e-6, "an insert emitted on the block where the instrument failed");
+    // A successfully silent instrument is not a failure: inserts on its route still run.
+    let (mut s, t, mut eng) = instruments_only_engine("gain");
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("signal_generator"));
+    eng.render(&s, 0, 512, &mut out);
+    assert!(peak_out(&out) > 0.01, "a successful silent instrument disabled its inserts");
 }

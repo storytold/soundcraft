@@ -3,7 +3,7 @@ use super::{
     OutputTrouble, Plugin, PluginEditor, PluginStateReader, PluginStates, PreparedInstance, Range, Receiver, Samples, Sender, Session, Shared,
     StateGenerations, SyncSender, TrackId, devices, itu_stereo_fold, main_channels, midi, record, sync_channel,
 };
-use soundcraft_mix::{LiveMidi, midi_port_bit, midi_thru};
+use soundcraft_mix::{INSTRUMENT_SLOT, LiveMidi, instrument_live_while_stopped, midi_port_bit, midi_thru};
 use soundcraft_model::TrackKind;
 
 /// How the audio output is doing, for the UI.
@@ -146,6 +146,9 @@ pub(crate) struct AudioState {
     fold: [(f32, f32); MAX_CHANNELS],
     pub(crate) pending_len: usize,
     read: f64,
+    /// The previous callback's output was the stopped instruments-only mode. A change either way
+    /// invalidates frames rendered under the previous monitoring decision.
+    instruments_only_output: bool,
     pub(crate) device_rate: f64,
     input: Option<Arc<record::InputRing>>,
     /// The monitor input went unread (stopped, nothing monitored) since it was last read: what it
@@ -234,6 +237,23 @@ fn new_engine(sr: f32) -> MixEngine {
     m
 }
 
+/// The plugin id of a track's hosted instrument when that instrument is eligible to keep the
+/// stopped engine running.
+fn live_instrument_id(t: &soundcraft_model::Track) -> Option<&str> {
+    instrument_live_while_stopped(t).then(|| t.instrument.as_ref().map(|i| i.plugin.as_str())).flatten()
+}
+
+/// Whether the session change retires a hosted instrument that was eligible in `old`: its track
+/// or instrument went away, it became ineligible, or another plugin took the slot. A same-plugin
+/// state replacement keeps the same id here; it is caught through its prepared instance or its
+/// failed replacement instead.
+fn retires_live_instrument(old: &Session, new: &Session) -> bool {
+    old.tracks.iter().any(|t| {
+        let Some(id) = live_instrument_id(t) else { return false };
+        !new.tracks.iter().any(|n| n.id == t.id && live_instrument_id(n) == Some(id))
+    })
+}
+
 impl AudioState {
     pub(crate) fn new(
         rx: Receiver<Cmd>,
@@ -259,6 +279,7 @@ impl AudioState {
             pending: vec![vec![0.0; BLOCK]; nch],
             pending_len: 0,
             read: 0.0,
+            instruments_only_output: false,
             device_rate,
             input: None,
             input_unread: false,
@@ -302,7 +323,6 @@ impl AudioState {
                     self.midi_loss_seen = [i64::MIN; 64];
                     self.midi_flag_seen = [i64::MIN; 64];
                 }
-                Cmd::Unload(slots) => self.mix.unload(slots),
                 Cmd::Forget(gone) => {
                     self.unsent.forget(&gone);
                     if self.forget_shared.is_empty() {
@@ -339,14 +359,22 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Session(s, instances) => {
+                Cmd::Session(s, instances, retired) => {
                     changed = true;
+                    let instrument_retired = retired.iter().any(|(_, slot)| *slot == INSTRUMENT_SLOT) || retires_live_instrument(&self.session, &s);
                     if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
                         let _ = self.garbage.send(old.drain_plugins());
                         self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
                     }
+                    self.mix.unload(retired);
                     self.mix.adopt(instances);
+                    if instrument_retired && self.instruments_only_output {
+                        // Frames already rendered by the retired instrument are not part of the
+                        // stopped output any more, even when another instrument keeps it awake.
+                        self.pending_len = 0;
+                        self.read = 0.0;
+                    }
                     // The main format changed (a document edit, not steady state): resize.
                     let nch = main_channels(&s);
                     if self.pending.len() != nch {
@@ -380,6 +408,10 @@ impl AudioState {
                     self.playing = false;
                     self.end = None;
                     self.looped = None;
+                    // Drop unread playback audio: monitor-only rendering keeps the output
+                    // alive now, so leftovers in `pending` would play out after stopping.
+                    self.pending_len = 0;
+                    self.read = 0.0;
                     self.mix.reset();
                 }
                 Cmd::Locate(at) => {
@@ -863,8 +895,28 @@ impl AudioState {
             self.input_unread = !self.input.as_ref().is_none_or(|ring| ring.keep_latest(session_frames, session_rate));
         }
         let monitoring = midi_live || audio_monitoring;
-        if !self.playing && !monitoring {
+        // A working hosted instrument keeps the stopped engine running too, so its own keyboard
+        // plays and its editor responds (#1600). With nothing monitored only those instruments
+        // sound then, not the rest of the monitor mix.
+        let instruments = !monitoring && self.mix.hosted_instrument_live(&self.session);
+        self.mix.instruments_only = instruments;
+        let instruments_only_output = !self.playing && instruments;
+        let was_instruments_only_output = self.instruments_only_output;
+        if instruments_only_output != was_instruments_only_output {
+            // Frames still queued were rendered under the previous output mode. They are not
+            // part of the one that starts here.
+            self.pending_len = 0;
+            self.read = 0.0;
+        }
+        self.instruments_only_output = instruments_only_output;
+        let awake = monitoring || instruments;
+        if !self.playing && !awake {
             self.drop_midi();
+            if was_instruments_only_output {
+                // The routes kept alive for the last hosted instrument close without another
+                // render: clear their insert history before the callback goes idle.
+                self.mix.close_instrument_routes(&self.session);
+            }
             // Tracks that were hearing their input drop what their delay compensation still
             // holds of it, so monitoring that starts again does not replay it; others keep theirs.
             self.mix.forget_live_input();
@@ -886,7 +938,7 @@ impl AudioState {
         for frame in out.chunks_mut(channels) {
             while self.read >= self.pending_len as f64 {
                 self.read -= self.pending_len as f64;
-                if !self.playing && !monitoring {
+                if !self.playing && !awake {
                     break;
                 }
                 self.render_next(quantum);
@@ -896,7 +948,7 @@ impl AudioState {
             }
             let i0 = self.read.floor() as usize;
             let fr = (self.read - i0 as f64) as f32;
-            let sounding = self.playing || monitoring;
+            let sounding = self.playing || awake;
             let nch = self.pending.len();
             let sample = |c: usize| {
                 let ch = self.pending.get(c);
@@ -1196,9 +1248,11 @@ pub(crate) struct Side {
     old_sessions: Option<Receiver<Arc<Session>>>,
     /// The tracks of the session last sent, to tell the audio thread which ones went.
     tracks: HashSet<TrackId>,
-    /// Slots `prepare` was to give a new instance of the plugin they already run but could not:
-    /// the audio thread must stop playing the old one (see [`Side::take_failed`]).
-    failed: Vec<(TrackId, usize)>,
+    /// Slots whose prior live instance the next session handoff retires: a replacement whether
+    /// or not its new instance could be made. Successful replacements carry their new instance in
+    /// the same handoff; failed same-plugin replacements need this explicit retirement because the
+    /// old instance still matches the session's plugin id and channel count.
+    retired: Vec<(TrackId, usize)>,
 }
 
 impl Side {
@@ -1213,7 +1267,7 @@ impl Side {
             garbage,
             old_sessions: None,
             tracks: HashSet::new(),
-            failed: Vec::new(),
+            retired: Vec::new(),
         }
     }
 
@@ -1326,9 +1380,10 @@ impl Side {
         Ok(())
     }
 
-    /// The slots the last `prepare` could not make a new instance of the plugin they run for.
-    pub(crate) fn take_failed(&mut self) -> Vec<(TrackId, usize)> {
-        std::mem::take(&mut self.failed)
+    /// The slots whose prior live instance the last `prepare` replaced, whether its new instance
+    /// could be made or not.
+    pub(crate) fn take_retired(&mut self) -> Vec<(TrackId, usize)> {
+        std::mem::take(&mut self.retired)
     }
 
     /// The state generation the live instance of `key` was made for, if it has one.
@@ -1366,12 +1421,12 @@ impl Side {
                 continue;
             }
             // The audio thread keeps an instance of the same plugin unless it is told otherwise.
-            let was_live = self.shadow.get(&key).is_some_and(|(id, ch, made)| *made && *id == spec.id && *ch == spec.ch);
+            let had_live = self.shadow.get(&key).is_some_and(|(_, _, made)| *made);
             self.forget(key);
             self.made_for.insert(key, generation);
             let made = soundcraft_mix::create_instance(&spec.id, spec.state.as_deref(), sr, BLOCK, spec.ch);
-            if made.is_none() && was_live {
-                self.failed.push(key);
+            if had_live {
+                self.retired.push(key);
             }
             log::debug!("plugin instance for {:?} slot {}: {} ({} ch, created: {})", spec.track, spec.slot, spec.id, spec.ch, made.is_some());
             self.shadow.insert(key, (spec.id.clone(), spec.ch, made.is_some()));

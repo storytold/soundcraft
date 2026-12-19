@@ -107,6 +107,9 @@ pub(crate) struct Instance {
     pub(super) out_params: Vec<(u32, f64)>,
     pub(super) active: bool,
     pub(super) processing: bool,
+    /// `start_processing` refused after activation. Sticky until a host reset or reactivation,
+    /// so the processor is not called again in the meantime.
+    pub(super) processing_failed: bool,
     pub(super) max_frames: usize,
     pub(super) created: bool,
     // Field order matters for drop: the plugin is destroyed in `Drop::drop` first; then the host
@@ -285,6 +288,11 @@ impl Instance {
         self.active
     }
 
+    /// Whether `start_processing` refused since the last reset or activation.
+    pub fn processing_failed(&self) -> bool {
+        self.processing_failed
+    }
+
     pub fn activate(&mut self, sample_rate: f64, min_frames: u32, max_frames: u32) -> Result<(), ClapError> {
         self.deactivate();
         let f = self.vt().activate.ok_or_else(|| ClapError::Process("plugin has no activate".into()))?;
@@ -293,6 +301,7 @@ impl Instance {
             return Err(ClapError::Process("activate failed".into()));
         }
         self.active = true;
+        self.processing_failed = false;
         self.max_frames = max_frames as usize;
         Ok(())
     }
@@ -319,6 +328,8 @@ impl Instance {
     }
 
     pub fn reset(&mut self) {
+        // A host reset is also the retry point for a processor that refused to start.
+        self.processing_failed = false;
         if self.active
             && let Some(f) = self.vt().reset
         {
@@ -337,6 +348,9 @@ impl Instance {
         if frames == 0 || frames > self.max_frames || frames > inputs.frames || frames > outputs.frames {
             return Err(ClapError::Process("block larger than the activated size".into()));
         }
+        if self.processing_failed {
+            return Err(ClapError::Process("start_processing failed".into()));
+        }
         if !self.processing {
             let ok = match self.vt().start_processing {
                 // SAFETY: valid, active instance.
@@ -344,6 +358,7 @@ impl Instance {
                 None => true,
             };
             if !ok {
+                self.processing_failed = true;
                 return Err(ClapError::Process("start_processing failed".into()));
             }
             self.processing = true;
