@@ -62,11 +62,17 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(bad(EDIT, "Start the local processor outside automation"));
     }
+    if params.get("channel").is_some_and(|v| v != "both") {
+        return Err(bad(EDIT, "Studio processes all channels"));
+    }
     let input = files::interval(&source, &params)?;
     if input.sample_rate < 8000 || input.sample_rate > 192000 || input.channels[0].len() < 128 {
         return Err(bad(EDIT, "Select at least 128 samples at 8 to 192 kHz"));
     }
-    let (report, audio) = process(&input, &params, cancel)?;
+    let (report, audio) = process(&input, &params, &cancel)?;
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
+    }
     Ok(Render { source, params, report, audio })
 }
 
@@ -104,6 +110,12 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
             .filter(|v| *v > 0 && *v <= super::MAX_SAMPLES as u64 / input.channels.len() as u64)
             .ok_or_else(|| bad(EDIT, "Invalid arrangement length"))?;
         let ratio = n as f64 / audio[0].len() as f64;
+        if !(0.1..=10.).contains(&ratio) {
+            return Err(bad(EDIT, "Arrangement outside stretch range"));
+        }
+        if p["plan_only"] == true {
+            return Ok((report, audio));
+        }
         let audio =
             soundcraft_dsp::offline::stretch_cancellable(&audio, ratio, input.sample_rate as f32, cancel).ok_or_else(|| bad(EDIT, "Cancelled"))?;
         return Ok((report, audio));
@@ -112,7 +124,9 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
 }
 
 pub(super) fn analyze(e: &mut Engine, p: &Value) -> Result<Value> {
-    Ok(prepare(e.session_arc(), p.clone(), synchronous_deadline())?.report)
+    let mut request = p.clone();
+    request["plan_only"] = json!(true);
+    Ok(prepare(e.session_arc(), request, synchronous_deadline())?.report)
 }
 pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     if e.transport.recording {
@@ -124,6 +138,9 @@ pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = super::clip_id(p, EDIT)?;
     if e.session().find_clip(id).is_some_and(|(_, clip)| crate::edit::locked(clip)) {
         return Err(bad(EDIT, "Locked clip"));
+    }
+    if p["plan_only"] == true {
+        return Err(bad(EDIT, "Cannot install a plan"));
     }
     let job = match e.wave_render.take() {
         Some(job) => job,
