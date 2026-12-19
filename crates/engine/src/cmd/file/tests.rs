@@ -335,6 +335,32 @@ fn same_named_clips_export_as_separate_files() {
 }
 
 #[test]
+fn an_exported_clip_does_not_contain_a_clip_that_overlaps_it() {
+    let (mut e, track) = tone_engine();
+    let first = e.session().tracks[0].clips()[0].id;
+    let src = e.session().tracks[0].clips()[0].source().unwrap();
+    let second = e.session_mut().new_clip_id();
+    // pushed directly: place_clip would trim the first clip, and overlaps come from imports and takes over locked clips
+    let overlapping = soundcraft_model::Clip::audio(second, "other", src, 0, 2_400, 4_800);
+    if let Some(pl) = e.session_mut().track_mut(soundcraft_model::TrackId(track)).and_then(|t| t.playlist_mut()) {
+        pl.clips.push(overlapping);
+        pl.sort();
+    }
+    e.session_mut().find_clip_mut(first).unwrap().name = "Alone".into();
+    let dir = std::env::temp_dir().join(format!("sc-export-overlap-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    e.execute("file.export_clips", &json!({"dir": dir.to_string_lossy(), "clips": [first.0]})).unwrap();
+    let bytes = std::fs::read(dir.join("Alone.wav")).unwrap();
+    let _ = std::fs::remove_dir_all(&dir);
+    let (_, decoded) = craft_audio::decode(&bytes, None).unwrap();
+    let expected: Vec<f32> = (0..4_800).map(|i| (i as f32 * 0.05).sin() * 0.5).collect();
+    let got = &decoded.channels[0];
+    assert_eq!(got.len(), expected.len());
+    assert!(got.iter().zip(&expected).all(|(a, b)| (a - b).abs() < 1e-3), "overlapping clip leaked into the file");
+}
+
+#[test]
 fn exports_the_selected_clips_and_refuses_an_empty_selection() {
     let mut e = crate::demo::demo_engine();
     let dir = std::env::temp_dir().join(format!("soundcraft-clips-{}", std::process::id()));
