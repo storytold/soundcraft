@@ -7,7 +7,7 @@
 
 use soundcraft_model::{AutoParam, AutomationPoint, Clip, ClipContent, ClipId, Fade, FadeShape, Session, Track, TrackId};
 use soundcraft_time::{Range, SampleRate, Samples, TempoMap};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Edit-state flag: the Edit cursor and selections snap to the grid in Shuffle, Slip and Spot.
 pub const SNAP_TO_GRID: &str = "edit.snap_to_grid";
@@ -347,16 +347,26 @@ pub fn consolidate_midi(s: &mut Session, track: TrackId, range: Range) -> bool {
 /// Insert `clips` (positions relative to 0) at `at`. Overwrites what's underneath unless
 /// `shuffle`, which first makes room for `length` (see [`make_room`], whose refusal it returns).
 pub fn paste(s: &mut Session, track: TrackId, at: Samples, clips: &[Clip], length: Samples, shuffle: bool) -> Result<Vec<ClipId>, &'static str> {
+    paste_owned(s, track, at, clips.to_vec(), length, shuffle)
+}
+
+pub(crate) fn paste_owned(
+    s: &mut Session,
+    track: TrackId,
+    at: Samples,
+    clips: Vec<Clip>,
+    length: Samples,
+    shuffle: bool,
+) -> Result<Vec<ClipId>, &'static str> {
     let length = length.max(clips.iter().map(Clip::end).max().unwrap_or(0));
     if shuffle {
         make_room(s, track, at, length)?;
     }
     let mut ids = Vec::new();
     let mut placed = Vec::new();
-    for c in clips {
-        let mut nc = c.clone();
+    for mut nc in clips {
         nc.id = s.new_clip_id();
-        nc.start += at;
+        nc.start = nc.start.saturating_add(at);
         ids.push(nc.id);
         placed.push((track, nc));
     }
@@ -949,12 +959,28 @@ pub fn shuffle_copy(s: &mut Session, ids: &[ClipId], delta: Samples, dest: &[(Tr
 /// Place moved clips, overwriting what they cover but not each other, so a crossfaded pair
 /// moved together stays a crossfade.
 fn put_clips(s: &mut Session, placed: Vec<(TrackId, Clip)>) {
-    for (t, c) in &placed {
-        clear_range(s, *t, c.range(), false);
-    }
+    let mut ranges: BTreeMap<TrackId, Vec<Range>> = BTreeMap::new();
+    let mut clips: BTreeMap<TrackId, Vec<Clip>> = BTreeMap::new();
     for (t, c) in placed {
+        ranges.entry(t).or_default().push(c.range());
+        clips.entry(t).or_default().push(c);
+    }
+    for (t, mut spans) in ranges {
+        spans.sort_by_key(|r| (r.start, r.end));
+        let mut merged: Vec<Range> = Vec::with_capacity(spans.len());
+        for r in spans.into_iter().filter(|r| !r.is_empty()) {
+            match merged.last_mut() {
+                Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+                _ => merged.push(r),
+            }
+        }
+        for r in merged {
+            clear_range(s, t, r, false);
+        }
+    }
+    for (t, cs) in clips {
         if let Some(pl) = s.track_mut(t).and_then(|t| t.playlist_mut()) {
-            pl.clips.push(c);
+            pl.clips.extend(cs);
             pl.sort();
         }
     }
