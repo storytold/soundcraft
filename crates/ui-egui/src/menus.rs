@@ -879,6 +879,7 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.midi_editor" => toggle(&mut app.ui.show_midi_editor),
         "window.midi_front" => {
             app.ui.show_midi_editor = true;
+            app.ui.reveal_midi_editor = true;
             json!({"value": true})
         }
         "window.midi_back" => {
@@ -930,7 +931,12 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
             }
             if on {
                 app.ui.show_midi_editor = true;
+                app.ui.reveal_midi_editor = true;
                 app.ui.focus_step_grid = true;
+                // The editor lives in the Edit layout; a separate Mix window leaves the Edit window as it is.
+                if !app.ui.mix_separate {
+                    app.ui.window = MainWindow::Edit;
+                }
             }
             json!({"value": on})
         }

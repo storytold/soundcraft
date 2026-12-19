@@ -187,6 +187,9 @@ pub struct UiState {
     /// The Event menu asked for the Step Sequencer: its grid takes the keyboard focus on its next frame.
     #[serde(skip)]
     pub focus_step_grid: bool,
+    /// The MIDI Editor was asked for while it may be a tab behind another panel: brought to the front on the next layout sync.
+    #[serde(skip)]
+    pub reveal_midi_editor: bool,
     pub show_workspace: bool,
     pub show_configurations: bool,
     pub show_playback_engine: bool,
@@ -293,6 +296,7 @@ impl Default for UiState {
             show_event_list: false,
             show_midi_keyboard: false,
             focus_step_grid: false,
+            reveal_midi_editor: false,
             show_workspace: false,
             show_configurations: false,
             show_playback_engine: false,

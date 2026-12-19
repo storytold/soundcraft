@@ -165,75 +165,78 @@ fn body(app: &mut SoundApp, ui: &mut egui::Ui, first: bool) {
     let count = (steps - first_step).min(PAGE);
     let x_of = |i: i64| MARGIN + NAME_WIDTH + i as f32 * (CELL + GAP) + (i / 4) as f32 * BEAT_GAP;
     let width = x_of(PAGE) + MARGIN;
-    // Step numbers stay put while the rows scroll. The playing step is bold and carries a triangle in the playhead colour.
-    let (header, _) = ui.allocate_exact_size(vec2(width, CELL), Sense::hover());
-    for i in 0..count {
-        let n = first_step + i;
-        let x = header.min.x + x_of(i) + CELL / 2.0;
-        let playing = now == Some(n);
-        ui.painter().text(
-            pos2(x, header.min.y + CELL / 2.0 - 2.0),
-            Align2::CENTER_CENTER,
-            (n + 1).to_string(),
-            if playing { bold(11.0) } else { regular(11.0) },
-            t.text,
-        );
-        if playing {
-            let p = pos2(x, header.min.y + CELL - 2.0);
-            ui.painter().add(egui::Shape::convex_polygon(vec![p + vec2(-4.0, -5.0), p + vec2(4.0, -5.0), p], t.playhead, Stroke::NONE));
-        }
-    }
-
     let mut ring: Option<Rect> = None;
-    // The rows scroll in what the editor has left above the help line.
-    let room = (ui.available_height() - HELP_H).max(CELL + GAP + MARGIN * 2.0);
-    egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
-        let (area, _) = ui.allocate_exact_size(vec2(width, (CELL + GAP) * rows.len() as f32 + MARGIN * 2.0), Sense::hover());
-        for (r, &pitch) in rows.iter().enumerate() {
-            let y = area.min.y + MARGIN + (CELL + GAP) * r as f32;
-            let name = row_name(pitch);
-            ui.painter().text(pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0), Align2::RIGHT_CENTER, &name, regular(12.0), t.text);
-            for i in 0..count {
-                let step = first_step + i;
-                let rect = Rect::from_min_size(pos2(area.min.x + x_of(i), y), vec2(CELL, CELL));
-                let id = cell_id(pitch, step);
-                let here = Cursor { pitch, step };
-                // One tab stop: only the cursor cell takes keyboard focus, the others still click.
-                let sense = if here == cursor { Sense::click() } else { Sense::CLICK };
-                let resp = ui.interact(rect, id, sense);
-                let velocity = on.get(&(pitch, step)).copied();
-                let label = crate::localized_format!("{row}, step {step}", row = name, step = step + 1);
-                resp.widget_info(|| {
-                    let mut info = WidgetInfo::selected(Role::Cell, true, velocity.is_some(), label.clone());
-                    info.value = velocity.map(f64::from);
-                    info
-                });
-                if now == Some(step) {
-                    ctx.accesskit_node_builder(id, |n| n.set_description(crate::localization::text("Playing")));
-                }
-                if want == Some(id) {
-                    resp.request_focus();
-                    resp.scroll_to_me(None);
-                    want = None;
-                }
-                if resp.has_focus() {
-                    ring = Some(rect);
-                    ctx.memory_mut(|m| {
-                        m.set_focus_lock_filter(id, EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false })
-                    });
-                }
-                if resp.clicked() {
-                    cursor = here;
-                    want = Some(id);
-                    toggle = Some((here, velocity.is_some()));
-                }
-                paint_cell(ui, rect, velocity, now == Some(step), (step / 4) % 2 == 1, &t);
+    // The editor can be narrower than the grid: the header and the rows scroll sideways together.
+    egui::ScrollArea::horizontal().auto_shrink([false, true]).show(ui, |ui| {
+        // Step numbers stay put while the rows scroll. The playing step is bold and carries a triangle in the playhead colour.
+        let (header, _) = ui.allocate_exact_size(vec2(width, CELL), Sense::hover());
+        for i in 0..count {
+            let n = first_step + i;
+            let x = header.min.x + x_of(i) + CELL / 2.0;
+            let playing = now == Some(n);
+            ui.painter().text(
+                pos2(x, header.min.y + CELL / 2.0 - 2.0),
+                Align2::CENTER_CENTER,
+                (n + 1).to_string(),
+                if playing { bold(11.0) } else { regular(11.0) },
+                t.text,
+            );
+            if playing {
+                let p = pos2(x, header.min.y + CELL - 2.0);
+                ui.painter().add(egui::Shape::convex_polygon(vec![p + vec2(-4.0, -5.0), p + vec2(4.0, -5.0), p], t.playhead, Stroke::NONE));
             }
         }
-        // After every cell, so a neighbour never covers it.
-        if let Some(r) = ring {
-            ui.painter().rect_stroke(r.expand(2.0), 4.0, Stroke::new(2.0, t.accent), StrokeKind::Outside);
-        }
+
+        // The rows scroll in what the editor has left above the help line.
+        let room = (ui.available_height() - HELP_H).max(CELL + GAP + MARGIN * 2.0);
+        egui::ScrollArea::vertical().max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+            let (area, _) = ui.allocate_exact_size(vec2(width, (CELL + GAP) * rows.len() as f32 + MARGIN * 2.0), Sense::hover());
+            for (r, &pitch) in rows.iter().enumerate() {
+                let y = area.min.y + MARGIN + (CELL + GAP) * r as f32;
+                let name = row_name(pitch);
+                ui.painter().text(pos2(area.min.x + MARGIN + NAME_WIDTH - 8.0, y + CELL / 2.0), Align2::RIGHT_CENTER, &name, regular(12.0), t.text);
+                for i in 0..count {
+                    let step = first_step + i;
+                    let rect = Rect::from_min_size(pos2(area.min.x + x_of(i), y), vec2(CELL, CELL));
+                    let id = cell_id(pitch, step);
+                    let here = Cursor { pitch, step };
+                    // One tab stop: only the cursor cell takes keyboard focus, the others still click.
+                    let sense = if here == cursor { Sense::click() } else { Sense::CLICK };
+                    let resp = ui.interact(rect, id, sense);
+                    let velocity = on.get(&(pitch, step)).copied();
+                    let label = crate::localized_format!("{row}, step {step}", row = name, step = step + 1);
+                    resp.widget_info(|| {
+                        let mut info = WidgetInfo::selected(Role::Cell, true, velocity.is_some(), label.clone());
+                        info.value = velocity.map(f64::from);
+                        info
+                    });
+                    if now == Some(step) {
+                        ctx.accesskit_node_builder(id, |n| n.set_description(crate::localization::text("Playing")));
+                    }
+                    if want == Some(id) {
+                        resp.request_focus();
+                        resp.scroll_to_me(None);
+                        want = None;
+                    }
+                    if resp.has_focus() {
+                        ring = Some(rect);
+                        ctx.memory_mut(|m| {
+                            m.set_focus_lock_filter(id, EventFilter { horizontal_arrows: true, vertical_arrows: true, tab: false, escape: false })
+                        });
+                    }
+                    if resp.clicked() {
+                        cursor = here;
+                        want = Some(id);
+                        toggle = Some((here, velocity.is_some()));
+                    }
+                    paint_cell(ui, rect, velocity, now == Some(step), (step / 4) % 2 == 1, &t);
+                }
+            }
+            // After every cell, so a neighbour never covers it.
+            if let Some(r) = ring {
+                ui.painter().rect_stroke(r.expand(2.0), 4.0, Stroke::new(2.0, t.accent), StrokeKind::Outside);
+            }
+        });
     });
 
     ui.add_space(4.0);
