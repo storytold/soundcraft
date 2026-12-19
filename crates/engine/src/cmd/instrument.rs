@@ -240,6 +240,7 @@ mod tests {
 
     #[test]
     fn refuses_effects_unknown_plugins_and_other_track_kinds() {
+        crate::cmd::clap::leave_out_system_plugin_folders();
         let mut e = Engine::default();
         let inst = track(&mut e, "instrument");
         let audio = track(&mut e, "audio");

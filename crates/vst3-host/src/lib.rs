@@ -170,6 +170,9 @@ mod api {
     pub fn add_search_dir(dir: &Path) -> usize {
         registry::add_search_dir(dir)
     }
+    pub fn set_system_folders(on: bool) {
+        registry::set_system_folders(on);
+    }
     pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         registry::scan_paths(dirs)
     }
@@ -227,6 +230,7 @@ mod api {
     pub fn add_search_dir(_dir: &Path) -> usize {
         0
     }
+    pub fn set_system_folders(_on: bool) {}
     pub fn scan_paths(_dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
         Vec::new()
     }
@@ -329,10 +333,18 @@ pub fn scan_in_background() -> ScanState {
     api::scan_in_background()
 }
 
-/// Adds a folder to the search path and merges its plugins into the cache. Returns how many plugins the files read
-/// hold (a file that changed while its code is loaded isn't read again, and isn't counted).
+/// Adds a folder to the search path and returns how many plugins the files read hold (a file that changed while its
+/// code is loaded isn't read again, and isn't counted). A cached scan takes the folder's plugins now; with none
+/// cached, every root is scanned now, this folder's files kept as just read.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
+}
+
+/// Whether scans read the machine's standard plugin folders (on by default). A test harness
+/// turns them off, so tests load only fixtures and the `..._PATH` folders, never the installed
+/// plugins; changing it forgets the cached scan.
+pub fn set_system_folders(on: bool) {
+    api::set_system_folders(on);
 }
 
 /// Scans the given folders without touching the cache.
@@ -422,6 +434,8 @@ mod tests {
 
     #[test]
     fn garbage_files_are_errors_not_crashes() {
+        // The unknown ids below are looked up by a scan: of the test folders only.
+        set_system_folders(false);
         let d = std::env::temp_dir().join(format!("soundcraft-vst3-garbage-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&d);
         let arch = if cfg!(target_os = "macos") {

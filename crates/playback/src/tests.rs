@@ -669,6 +669,8 @@ fn a_state_marked_changed_while_loading_is_not_a_change() {
 #[test]
 fn side_creates_each_missing_instance_once() {
     use soundcraft_model::{ChannelFormat, Insert, TrackKind};
+    // Looking up the unknown `clap:` id scans for it: never in the machine's installed plugins.
+    soundcraft_clap_host::set_system_folders(false);
     let mut side = Side::new(48_000.0, channel().1);
     let mut s = soundcraft_model::Session::default();
     let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);

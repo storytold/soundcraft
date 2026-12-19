@@ -32,6 +32,9 @@ fn scan_lists_both_audio_modules_but_not_the_controller_class() {
     assert!(s.is_instrument);
     let global = soundcraft_vst3_host::scan();
     assert!(global.iter().any(|d| d.id == g.id) && global.iter().any(|d| d.id == s.id));
+    if std::env::var_os("VST3_PATH").is_none() {
+        assert!(global.iter().all(|d| d.path.starts_with(dir)), "the harness scan reads no system folder: {global:?}");
+    }
 }
 
 #[test]
@@ -232,13 +235,15 @@ fn many_instances_create_and_drop_cleanly() {
 }
 
 /// Smoke test against whatever real VST3 plugins are installed (none are required): scan, then
-/// instantiate, prepare and process each one briefly. Set `SOUNDCRAFT_VST3_SMOKE=1` to run it.
+/// instantiate, prepare and process each one briefly. Set `SOUNDCRAFT_VST3_SMOKE=1` to run it, on its
+/// own: it turns the system folders back on.
 #[test]
 fn installed_plugins_smoke() {
     if std::env::var_os("SOUNDCRAFT_VST3_SMOKE").is_none() {
         return;
     }
-    for d in soundcraft_vst3_host::scan() {
+    soundcraft_vst3_host::set_system_folders(true);
+    for d in soundcraft_vst3_host::rescan() {
         eprintln!("found {} ({}) {:?} [{}] at {}", d.name, d.vendor, d.category, d.sub_categories.join("|"), d.path.display());
         let info = soundcraft_vst3_host::plugin_info(&d.id);
         eprintln!(

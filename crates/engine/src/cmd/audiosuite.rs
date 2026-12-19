@@ -261,6 +261,7 @@ mod tests {
 
     #[test]
     fn hosted_plugin_ids_are_refused_with_the_reason() {
+        crate::cmd::clap::leave_out_system_plugin_folders();
         let (mut e, id) = gained_clip();
         for plugin in ["clap:com.example.reverb", "vst3:00112233445566778899AABBCCDDEEFF", "au:aufx:dely:appl"] {
             let err = e.execute("audiosuite.process", &json!({"process": plugin, "clips": [id.0]})).unwrap_err().to_string();
