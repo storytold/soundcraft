@@ -115,9 +115,6 @@ impl SoundApp {
                 {
                     midi_editor::reconcile_note_history(self, &before);
                 }
-                if matches!(id, "edit.undo" | "edit.redo") {
-                    self.dialogs.track_history_changed();
-                }
                 if replacing || (id.starts_with("session.save") && !self.engine.is_dirty()) {
                     self.release_autosave(false);
                 }

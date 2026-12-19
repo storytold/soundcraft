@@ -348,13 +348,6 @@ impl Dialogs {
         true
     }
 
-    /// Undo and Redo can restore an older ID allocator, so a captured track ID can be reused.
-    pub(crate) fn track_history_changed(&mut self) {
-        if matches!(self.open, Some(Dialog::DuplicateTracks { .. })) {
-            self.open = None;
-        }
-    }
-
     pub fn open_rename_clip(&mut self, id: ClipId, name: &str) {
         self.set(Dialog::RenameClip { id, name: name.to_string() });
     }
@@ -446,6 +439,7 @@ impl Dialogs {
             self.open,
             Some(
                 Dialog::DeleteTracks { .. }
+                    | Dialog::DuplicateTracks { .. }
                     | Dialog::Group { .. }
                     | Dialog::RenameTrack { .. }
                     | Dialog::RenameClip { .. }
