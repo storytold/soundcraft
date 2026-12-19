@@ -200,10 +200,11 @@ pub trait Plugin: Send {
     /// use better algorithms then, or wait for what they load instead of playing on without it.
     /// Called before `prepare`; plugins are realtime until told otherwise.
     fn set_offline(&mut self, _offline: bool) {}
-    /// Services plugin-internal work that no editor or UI idle loop reaches, once per
-    /// rendered block: a VST3 delivers its queued component↔controller messages here, which
-    /// an offline render like `file.bounce_mix` needs or the plugin renders on stale state
-    /// (#1358). This is UI-thread time, as a plugin's UI-thread contract reaches it: an
+    /// Services plugin-internal work that no editor or UI idle loop reaches, before each
+    /// rendered block and once more when the render completes: a VST3 delivers its queued
+    /// component↔controller messages here. Without that servicing an offline render like
+    /// `file.bounce_mix` leaves the plugin on stale state and can drop the final block's
+    /// message (#1358). This is UI-thread time, as a plugin's UI-thread contract reaches it: an
     /// offline render must be driven on the thread the host registered for those callbacks,
     /// as SoundCraft's bounce and CLI drivers are. Blocking is fine: the caller is never realtime.
     fn render_idle(&mut self) {}

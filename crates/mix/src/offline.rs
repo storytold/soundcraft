@@ -103,6 +103,12 @@ impl RangeRender {
         }
         let skip = self.latency.saturating_sub(self.done).min(n);
         self.done += n;
+        // A plugin can post a connection message in its final process block too. Service once
+        // more before completion, while the instance is still live: after this the renderer is
+        // finalized or replaced, and teardown must not be where that message is first accounted for.
+        if self.done >= self.total {
+            self.eng.idle_plugins();
+        }
         if skip > 0 && skip < n {
             for c in &mut self.tmp {
                 c.copy_within(skip..n, 0);

@@ -1622,3 +1622,20 @@ fn a_fresh_offline_render_services_a_new_plugin_before_its_first_process() {
     let process = events.iter().position(|&e| e == "process");
     assert!(idle.is_some_and(|i| process.is_some_and(|p| i < p)), "events: {events:?}");
 }
+
+#[test]
+fn an_offline_render_services_a_plugin_after_its_final_process() {
+    let (mut s, t) = session_with_dc(0.5, 512);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("test.render-order"));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    instances::register_test_plugin("test.render-order", move || {
+        Box::new(RenderOrder { inner: soundcraft_dsp::create("gain").unwrap(), events: Arc::clone(&factory_events) })
+    });
+    let _out = render_range(&s, Range::new(0, 512), 512);
+    instances::unregister_test_plugin("test.render-order");
+    let events = events.lock().unwrap();
+    let final_idle = events.iter().rposition(|&e| e == "idle");
+    let final_process = events.iter().rposition(|&e| e == "process");
+    assert!(final_idle.is_some_and(|i| final_process.is_some_and(|p| i > p)), "events: {events:?}");
+}
