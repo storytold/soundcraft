@@ -672,15 +672,20 @@ mod duplicate_tracks_tests {
             let before = app.engine.session_arc();
             let expected: Vec<_> = expected.into_iter().map(|name| before.track_by_name(name).unwrap().id).collect();
             let opener = egui::Id::unique("context-menu-duplicate");
-            let mut h = Harness::builder().with_context_setup(crate::framework::install_headless).build_ui_state(
-                move |ui, app| {
-                    let (_, rect) = ui.allocate_space(vec2(80.0, 20.0));
-                    ui.interact(rect, opener, Sense::click());
-                    track_context_menu(app, ui, id, opener);
-                    crate::dialogs::show(app, ui);
-                },
-                app,
-            );
+            let mut h = Harness::builder()
+                .with_context_setup(|ctx| {
+                    crate::framework::install_headless(ctx);
+                    crate::fonts::install(ctx, false);
+                })
+                .build_ui_state(
+                    move |ui, app| {
+                        let (_, rect) = ui.allocate_space(vec2(80.0, 20.0));
+                        ui.interact(rect, opener, Sense::click());
+                        track_context_menu(app, ui, id, opener);
+                        crate::dialogs::show(app, ui);
+                    },
+                    app,
+                );
             h.run_steps(3);
             h.get_by_role_and_label(Role::Button, "Duplicate...").click();
             h.run_steps(2);
