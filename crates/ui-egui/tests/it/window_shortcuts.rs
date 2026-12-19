@@ -1,6 +1,6 @@
 use egui::os::OperatingSystem;
 use egui::{Key, Modifiers};
-use soundcraft_ui_egui::{MainWindow, Services, SoundApp, shortcuts};
+use soundcraft_ui_egui::{MainWindow, Services, SoundApp, menus, shortcuts};
 
 const MAC_CMD: Modifiers = Modifiers { mac_cmd: true, command: true, ..Modifiers::NONE };
 
@@ -61,12 +61,28 @@ fn command_m_inverts_selected_clips_once_per_press() {
         let states = |app: &SoundApp| ids.iter().map(|id| app.engine.session().find_clip(*id).unwrap().1.muted).collect::<Vec<_>>();
         let ctx = egui::Context::default();
         ctx.set_os(os);
+        let announcements = app.ui.announcements;
         press(&ctx, &mut app, Key::M, cmd);
         assert_eq!(states(&app), [true, false, false], "{os:?}");
         assert_eq!(app.engine.undo_history().len(), depth + 1);
+        assert_eq!(app.ui.announcement, "Inverted mute on 2 clips");
+        assert_eq!(app.ui.announcements, announcements + 1);
+
         press(&ctx, &mut app, Key::M, cmd);
         assert_eq!(states(&app), [false, true, false], "{os:?}");
         assert_eq!(app.engine.session().edit.selected_clips, selected);
         assert_eq!(app.engine.undo_history().len(), depth + 2);
+        assert_eq!(app.ui.announcement, "Inverted mute on 2 clips");
+        assert_eq!(app.ui.announcements, announcements + 2);
+
+        app.run("edit.select", json!({"clips": [ids[0].0]})).unwrap();
+        menus::invoke_menu(&mut app, "edit.invert_clip_mute", "Edit > Invert Clip Mute");
+        assert_eq!(states(&app), [true, true, false], "{os:?}");
+        assert_eq!(app.ui.announcement, "Inverted mute on 1 clip");
+        assert_eq!(app.ui.announcement, app.ui.status);
+        assert_eq!(app.ui.announcements, announcements + 3);
+
+        assert_eq!(app.run("edit.invert_clip_mute", json!({"clips": []})).unwrap(), json!({"clips": 0}));
+        assert_eq!(app.ui.announcements, announcements + 3, "an empty target makes no announcement");
     }
 }

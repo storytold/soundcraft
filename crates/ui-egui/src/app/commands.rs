@@ -134,6 +134,17 @@ impl SoundApp {
                 if id == "edit.move_clips" {
                     self.announce_clip_move(&v);
                 }
+                if id == "edit.invert_clip_mute"
+                    && let Some(count) = v["clips"].as_u64()
+                    && count > 0
+                {
+                    self.ui.status = if count == 1 {
+                        crate::localized_format!("Inverted mute on 1 clip")
+                    } else {
+                        crate::localized_format!("Inverted mute on {count} clips", count = count)
+                    };
+                    self.ui.announce_status();
+                }
                 if id == "track.clear_clip_indicators" {
                     self.meters.values_mut().chain([&mut self.main_meter]).for_each(|m| m.clip = false);
                 }
