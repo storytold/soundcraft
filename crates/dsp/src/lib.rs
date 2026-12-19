@@ -270,6 +270,12 @@ pub trait Plugin: Send {
     /// so it may allocate, block and re-activate the plugin, and it may change what `latency()`
     /// reports; callers read `latency()` again afterwards.
     fn idle(&mut self) {}
+    /// Return false if servicing the host interrupted the current render.
+    /// Hosts which reactivate an instance must report even same-latency restarts.
+    fn offline_idle(&mut self) -> bool {
+        self.idle();
+        true
+    }
     /// How long the output keeps ringing after the input stops, in samples.
     fn tail_samples(&self) -> usize {
         0
