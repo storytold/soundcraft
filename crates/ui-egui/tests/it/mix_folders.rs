@@ -75,7 +75,7 @@ fn toggle(h: &mut Harness<'_, SoundApp>, folder: &str, open: bool) {
 
 /// A strip's column, full height, read from the lines painted down its edges: the light line just inside its left
 /// edge and the border on its right, the nearest lines either side of its fader that run past the fader's ends.
-/// Strips nested deeper than the margin holds are wider than others, so the width isn't assumed.
+/// The width isn't assumed, so the tests can compare it.
 fn column(h: &Harness<'_, SoundApp>, track: &str) -> Rect {
     let fader = h.get_by_role_and_label(Role::Slider, &format!("{track} level")).rect();
     let reach = fader.y_range().expand(20.0);
@@ -274,9 +274,10 @@ fn a_track_between_a_folders_members_splits_its_frame_into_two_frames() {
 }
 
 /// Six folders nested in one another, and a track outside them all: every folder gets an outline in its colour round
-/// its strip and its members, strictly inside its parent's on all four sides and clear of every control, past the
-/// colour bands' rows and the comments box over them too. None is left out or drawn another way. The track outside the folders keeps a plain strip's
-/// width.
+/// its strip and its members, inside its parent's and clear of every control, past the colour bands' rows and the
+/// comments box over them too. None is left out or drawn another way. Its top, bottom and left lines are strictly
+/// inside its parent's; all six end on the last strip, whose margin holds two lines side by side, so past the second
+/// the right lines share the inner one. The track outside the folders keeps a plain strip's width.
 #[test]
 fn every_level_of_deep_nesting_gets_its_own_outline_inside_its_parents() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
@@ -306,18 +307,97 @@ fn every_level_of_deep_nesting_gets_its_own_outline_inside_its_parents() {
                 frame
             })
             .collect();
-        for pair in frames.windows(2) {
+        for (k, pair) in frames.windows(2).enumerate() {
             let (o, i) = (pair[0].rect, pair[1].rect);
             let gap = (pair[0].stroke.width + pair[1].stroke.width) / 2.0;
-            for (side, inside) in
-                [("left", i.min.x - o.min.x), ("top", i.min.y - o.min.y), ("right", o.max.x - i.max.x), ("bottom", o.max.y - i.max.y)]
-            {
-                assert!(inside >= gap, "{what}: a nested outline's {side} line is {inside} pt in from its parent's, under {gap} pt");
+            // The first two right lines sit side by side; the deeper ones share the second's place.
+            let right_gap = if k == 0 { gap } else { 0.0 };
+            for (side, inside, want) in [
+                ("left", i.min.x - o.min.x, gap),
+                ("top", i.min.y - o.min.y, gap),
+                ("right", o.max.x - i.max.x, right_gap),
+                ("bottom", o.max.y - i.max.y, gap),
+            ] {
+                assert!(inside >= want, "{what}: a nested outline's {side} line is {inside} pt in from its parent's, under {want} pt");
             }
         }
         let plain = soundcraft_ui_egui::mix_window::strip_width(narrow);
         assert!((column(&h, "Solo").width() - plain).abs() < 0.5, "{what}: a strip outside the folders is {} pt wide", column(&h, "Solo").width());
         assert_frames_clear_controls(&h, what);
+    }
+}
+
+/// A session of `Solo`, `depth` folders nested in one another round `Leaf`, and `Tail` after them, or with `depth` 0
+/// the same strips as plain tracks of the same names, so the two Mixes have the same strips in the same order.
+fn nested(depth: usize, folders: bool) -> Harness<'static, SoundApp> {
+    let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
+    let names: Vec<String> = (1..=depth).map(|k| format!("F{k}")).collect();
+    if folders {
+        for name in ["Solo", "Leaf", "Tail"] {
+            app.run("track.new", json!({"name": name})).unwrap();
+        }
+        let mut inner = "Leaf".to_owned();
+        for name in names.iter().rev() {
+            app.run("track.move_to_new_folder", json!({"tracks": [inner], "name": name})).unwrap();
+            inner = name.clone();
+        }
+    } else {
+        for name in std::iter::once("Solo").chain(names.iter().map(String::as_str)).chain(["Leaf", "Tail"]) {
+            app.run("track.new", json!({"name": name})).unwrap();
+        }
+    }
+    let mut h = harness(app, 900.0);
+    h.state_mut().run("view.mix_section", json!({"section": "comments"})).unwrap();
+    h.run_steps(4);
+    h
+}
+
+/// Framing folders never moves a strip or widens the Mix, however deep they nest: with one, three and six folders
+/// nested in one another, every strip's column, and so the strips' whole reach, is where it is when the same strips
+/// sit in no folder, with Track Color shown and hidden, wide and narrow; and every frame's top and bottom lines
+/// still keep a row of their own inside its parent's.
+#[test]
+fn nested_folders_never_move_the_strips_or_widen_the_mix() {
+    for depth in [1, 3, 6] {
+        let (mut framed, mut plain) = (nested(depth, true), nested(depth, false));
+        assert_eq!(strips(&framed), strips(&plain), "depth {depth}: the same strips in the same order");
+        for color in [true, false] {
+            for narrow in [false, true] {
+                for h in [&mut framed, &mut plain] {
+                    set_narrow(h, narrow);
+                    let shown = h.state().ui.mix_views.iter().any(|v| v == "color");
+                    if shown != color {
+                        h.state_mut().run("view.mix_section", json!({"section": "color"})).unwrap();
+                        h.run_steps(4);
+                    }
+                }
+                let what = format!("depth {depth}, colour {color}, narrow {narrow}");
+                // Each frame round the next, outermost (widest) first: every top and bottom line keeps a row of its own.
+                let mut frames = frame_outlines(&framed);
+                assert_eq!(frames.len(), depth, "{what}: one frame a folder");
+                frames.sort_by(|a, b| b.rect.width().total_cmp(&a.rect.width()));
+                for pair in frames.windows(2) {
+                    let (o, i) = (pair[0].rect, pair[1].rect);
+                    let gap = (pair[0].stroke.width + pair[1].stroke.width) / 2.0;
+                    assert!(o.contains_rect(i), "{what}: the frame {i:?} isn't inside its parent's {o:?}");
+                    for (side, inside) in [("top", i.min.y - o.min.y), ("bottom", o.max.y - i.max.y)] {
+                        assert!(inside >= gap, "{what}: a nested frame's {side} line is {inside} pt in from its parent's, under {gap} pt");
+                    }
+                }
+                for track in strips(&plain) {
+                    let (f, p) = (column(&framed, &track), column(&plain, &track));
+                    assert!(
+                        (f.min.x - p.min.x).abs() < 0.5 && (f.max.x - p.max.x).abs() < 0.5,
+                        "{what}: {track}'s strip runs {:?} in folders, {:?} outside them",
+                        f.x_range(),
+                        p.x_range()
+                    );
+                }
+                let (f, p) = (strips_reach(&framed), strips_reach(&plain));
+                assert!((f.span() - p.span()).abs() < 0.5, "{what}: the strips reach {f:?} in folders, {p:?} outside them");
+                assert_frames_clear_controls(&framed, &what);
+            }
+        }
     }
 }
 

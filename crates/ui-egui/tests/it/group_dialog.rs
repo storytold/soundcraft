@@ -387,14 +387,14 @@ fn tab_to_a_clipped_attribute_scrolls_it_into_view() {
         app,
     );
     h.run_steps(3);
-    let ok_top = h.get_by_role_and_label(Role::Button, "OK").rect().top();
-    // The lowest box of the form starts below the part that shows.
-    let (label, start) = h
-        .query_all_by_role(Role::CheckBox)
-        .filter_map(|n| n.accesskit_node().label().map(|l| (l, n.rect())))
-        .max_by(|a, b| a.1.top().total_cmp(&b.1.top()))
-        .expect("the form's check boxes");
-    assert!(start.top() >= ok_top, "`{label}` starts out of view: {start:?}, OK at {ok_top}");
+    let ok = h.get_by_role_and_label(Role::Button, "OK").rect();
+    let ok_top = ok.top();
+    // The lowest box of the form starts below the part that shows. A box the scroll area hides
+    // reports its rect clipped to the visible part, so it shows up as shorter than a whole box.
+    let boxes: Vec<_> = h.query_all_by_role(Role::CheckBox).filter_map(|n| n.accesskit_node().label().map(|l| (l, n.rect()))).collect();
+    let whole = boxes.iter().map(|b| b.1.height()).fold(0.0_f32, f32::max);
+    let (label, start) = boxes.into_iter().max_by(|a, b| a.1.top().total_cmp(&b.1.top())).expect("the form's check boxes");
+    assert!(start.top() >= ok_top || start.height() < whole, "`{label}` starts out of view: {start:?}, OK at {ok_top}");
     h.get_by_role_and_label(Role::TextInput, "Name").focus();
     h.run_steps(2);
     let focused = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::CheckBox, &label).accesskit_node().is_focused();
@@ -408,7 +408,7 @@ fn tab_to_a_clipped_attribute_scrolls_it_into_view() {
     assert!(focused(&h), "Tab reaches `{label}`");
     h.run_steps(3);
     let at = h.get_by_role_and_label(Role::CheckBox, &label).rect();
-    assert!(at.top() >= 0.0 && at.bottom() <= ok_top, "`{label}` scrolled into view: {at:?}, OK at {ok_top}");
+    assert!(at.top() >= 0.0 && at.bottom() <= ok_top && at.height() >= whole - 0.5, "`{label}` scrolled into view: {at:?}, OK at {ok_top}");
 
     // On to the preset row at the bottom of the form.
     let save_focused = |h: &Harness<'_, SoundApp>| h.get_by_role_and_label(Role::Button, "Save preset").accesskit_node().is_focused();
@@ -423,5 +423,5 @@ fn tab_to_a_clipped_attribute_scrolls_it_into_view() {
     let at = h.get_by_role_and_label(Role::Button, "Save preset").rect();
     let _ = std::fs::remove_dir_all(&dir);
     assert!(save_focused(&h), "Tab reaches Save preset");
-    assert!(at.top() >= 0.0 && at.bottom() <= ok_top, "Save preset scrolled into view: {at:?}, OK at {ok_top}");
+    assert!(at.top() >= 0.0 && at.bottom() <= ok_top && at.height() >= ok.height() - 0.5, "Save preset scrolled into view: {at:?}, OK at {ok_top}");
 }
