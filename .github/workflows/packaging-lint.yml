@@ -34,6 +34,9 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Check stable compilation inherits no signing material
+        shell: pwsh
+        run: ./packaging/windows/test-package.ps1
       - name: Install the pinned packaging toolchain
         shell: pwsh
         run: |
