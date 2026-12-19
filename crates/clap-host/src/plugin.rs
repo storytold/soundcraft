@@ -53,7 +53,16 @@ pub struct ClapPlugin {
 
 impl ClapPlugin {
     pub(crate) fn new(inst: Instance, info: &'static PluginInfo) -> ClapPlugin {
-        let ids: Vec<u32> = info.params.iter().map(|p| p.id.parse::<u32>().unwrap_or(u32::MAX)).collect();
+        let ids: Vec<u32> = info
+            .params
+            .iter()
+            .map(|p| {
+                p.id.parse::<u32>().unwrap_or_else(|e| {
+                    log::warn!("clap: parameter id {:?} is not a number: {e}", p.id);
+                    u32::MAX
+                })
+            })
+            .collect();
         let values = info.params.iter().zip(&ids).map(|(p, id)| inst.param_value(*id).map_or(p.default, |v| p.clamp(v as f32))).collect();
         ClapPlugin {
             inst,
