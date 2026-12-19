@@ -1,4 +1,6 @@
-//! The MIDI Editor: a piano roll with a velocity lane, docked under the Edit window.
+//! The MIDI Editor: a piano roll with a velocity lane, or a fretboard, docked under the Edit window.
+
+mod fretboard;
 
 use crate::SoundApp;
 use crate::theme::{Tokens, bold, regular};
@@ -32,6 +34,11 @@ pub struct MidiEditorState {
     /// What the editor last said through its live region (see [`live_region`]), and how many
     /// times it has spoken, which gives each announcement a node of its own.
     pub announcement: Option<(u64, String)>,
+    /// Where the Fretboard view's cursor is.
+    pub(crate) fret: fretboard::FretCursor,
+    /// The string each note written from the Fretboard view went on, so the neck marks it there
+    /// rather than at the lowest fret that plays it.
+    pub(crate) fingering: Fingerings,
     /// An Erase drag in progress: the notes it has crossed, deleted together when it ends.
     pub erasing: Option<EraseDrag>,
     /// The header toolbar's width last frame, so it can be laid out left to right yet end at the
@@ -159,33 +166,116 @@ pub(crate) fn reconcile_note_history(app: &mut SoundApp, before: &Session) {
         app.midi.clear_note_interaction();
         return;
     };
-    if old == new {
-        return;
-    }
-    // A gesture started on the old note layout. A selected note can keep its identity only
-    // if its exact value identifies a single note in both snapshots.
-    app.midi.drag = None;
-    app.midi.band = None;
-    // The velocity drag ends but stays until the button comes up, so the held press cannot
-    // start a new one on notes the selection no longer holds.
-    if let Some(drag) = app.midi.vel_drag.as_mut() {
-        drag.end();
-    }
-    app.midi.erasing = None;
-    if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
-        app.midi.selected.clear();
-        return;
-    }
-    app.midi.selected.retain_mut(|index| {
-        let Some(note) = old.get(*index) else { return false };
-        if unique_note_index(old, note) != Some(*index) {
-            return false;
+    app.midi.notes_changed(old, new);
+}
+
+impl MidiEditorState {
+    /// The edited clip's notes went from `old` to `new` without the piano roll's knowledge.
+    /// A gesture started on the old note layout is dropped, and a selected note keeps its
+    /// identity only if its exact value identifies a single note in both lists.
+    pub(crate) fn notes_changed(&mut self, old: &[Note], new: &[Note]) {
+        if old == new {
+            return;
         }
-        let Some(current) = unique_note_index(new, note) else { return false };
-        *index = current;
-        true
-    });
-    app.midi.selected.sort_unstable();
+        self.drag = None;
+        self.band = None;
+        // The velocity drag ends but stays until the button comes up, so the held press cannot
+        // start a new one on notes the selection no longer holds.
+        if let Some(drag) = self.vel_drag.as_mut() {
+            drag.end();
+        }
+        self.erasing = None;
+        if !old.is_sorted_by_key(note_position) || !new.is_sorted_by_key(note_position) {
+            self.selected.clear();
+            return;
+        }
+        self.selected.retain_mut(|index| {
+            let Some(note) = old.get(*index) else { return false };
+            if unique_note_index(old, note) != Some(*index) {
+                return false;
+            }
+            let Some(current) = unique_note_index(new, note) else { return false };
+            *index = current;
+            true
+        });
+        self.selected.sort_unstable();
+    }
+}
+
+/// A note as the Fretboard view knows it: its clip, start tick and pitch, and which of the notes
+/// with that start and pitch it is, in the clip's order. A note that Undo takes back and Redo
+/// brings again has the same key, and so has one whose velocity or length is edited; another
+/// note of the same pitch at the same tick has another.
+pub(crate) type FingerKey = (u64, i64, u8, u32);
+
+/// How many written notes keep their string; past that the one written longest ago is forgotten.
+const MAX_FINGERINGS: usize = 4096;
+
+/// The string each note written from the Fretboard view went on. Nothing is dropped when a note
+/// goes (Undo, delete), so Redo finds it again; the store is bounded instead.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct Fingerings {
+    strings: std::collections::HashMap<FingerKey, usize>,
+    /// Oldest first.
+    order: std::collections::VecDeque<FingerKey>,
+}
+
+impl Fingerings {
+    /// The keys of `notes` in `clip`, in order, in one pass.
+    pub(crate) fn keys(clip: ClipId, notes: &[Note]) -> impl Iterator<Item = FingerKey> + '_ {
+        let mut seen: std::collections::HashMap<(i64, u8), u32> = std::collections::HashMap::new();
+        notes.iter().map(move |n| {
+            let k = seen.entry((n.start, n.pitch)).or_insert(0);
+            let key = (clip.0, n.start, n.pitch, *k);
+            *k = k.saturating_add(1);
+            key
+        })
+    }
+
+    /// The key of `notes[i]` in `clip`, for one note.
+    pub(crate) fn key(clip: ClipId, notes: &[Note], i: usize) -> Option<FingerKey> {
+        let n = notes.get(i)?;
+        let before = notes[..i].iter().filter(|m| (m.start, m.pitch) == (n.start, n.pitch)).count();
+        Some((clip.0, n.start, n.pitch, u32::try_from(before).unwrap_or(u32::MAX)))
+    }
+
+    pub(crate) fn get(&self, key: &FingerKey) -> Option<usize> {
+        self.strings.get(key).copied()
+    }
+
+    /// The key of the note just added to `clip` whose reply named `index`: that is the first
+    /// note equal to it, and a new note goes after the notes equal to it.
+    pub(crate) fn added_key(s: &Session, clip: ClipId, index: u64) -> Option<FingerKey> {
+        let notes = clip_notes(s, clip)?;
+        let n = notes.get(usize::try_from(index).ok()?)?;
+        let at = notes.iter().rposition(|m| m == n)?;
+        Self::key(clip, notes, at)
+    }
+
+    /// A note was added outside the Fretboard view (the piano roll, a command): it does not take
+    /// the string of a note that was in its place before (taken back by Undo, deleted).
+    pub(crate) fn note_added(&mut self, s: &Session, clip: ClipId, index: u64) {
+        if let Some(key) = Self::added_key(s, clip, index)
+            && self.strings.remove(&key).is_some()
+        {
+            self.order.retain(|k| *k != key);
+        }
+    }
+
+    /// Remember `string` for `key`, as the newest entry.
+    pub(crate) fn remember(&mut self, key: FingerKey, string: usize) {
+        if self.strings.insert(key, string).is_some()
+            && let Some(at) = self.order.iter().position(|k| *k == key)
+        {
+            self.order.remove(at);
+        }
+        self.order.push_back(key);
+        while self.order.len() > MAX_FINGERINGS {
+            if let Some(old) = self.order.pop_front() {
+                self.strings.remove(&old);
+            }
+        }
+    }
 }
 
 fn clip_notes(session: &Session, id: ClipId) -> Option<&[Note]> {
@@ -380,7 +470,18 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     }
     let hint_end = if own_row { header.max.x } else { toolbar_left };
     let (name, notes, selected) = (clip.name.as_str(), sequence.notes.len(), app.midi.selected.len());
+    let fretboard_view = MidiEditorView::current(app.engine.session()) == MidiEditorView::Fretboard;
     let hint = match MidiEditorTool::current(app.engine.session()) {
+        MidiEditorTool::Erase if fretboard_view => crate::localized_format!(
+            "{name} · {notes} notes · Erase does nothing on the neck: choose Select or Draw to write a fret",
+            name = name,
+            notes = notes
+        ),
+        _ if fretboard_view => crate::localized_format!(
+            "{name} · {notes} notes · click a fret, or use the arrows and Enter, to write it at the insertion point",
+            name = name,
+            notes = notes
+        ),
         MidiEditorTool::Erase => crate::localized_format!(
             "{name} · {notes} notes · {selected} selected · click or drag across notes: erase · Esc: cancel",
             name = name,
@@ -403,6 +504,14 @@ pub fn show(app: &mut SoundApp, ui: &mut Ui) {
     // The hint stops short of the toolbar rather than running under it in a narrow editor.
     let hint_room = Rect::from_min_max(pos2(info_x, header.min.y), pos2(hint_end - 8.0, header.max.y));
     ui.painter().with_clip_rect(hint_room).text(pos2(info_x, header.center().y), Align2::LEFT_CENTER, hint, regular(11.0), t.text_dim);
+    if fretboard_view {
+        let at = {
+            let s = app.engine.session();
+            s.tempo.samples_to_ticks(s.edit.selection.start, s.sample_rate) - s.tempo.samples_to_ticks(clip.start, s.sample_rate)
+        };
+        fretboard::show(app, ui, Rect::from_min_max(pos2(full.min.x, body_top), full.max), cid, &sequence.notes, at);
+        return;
+    }
     let s = app.engine.session_arc();
     let sr = s.sample_rate;
     let base_tick = s.tempo.samples_to_ticks(clip.start, sr);
@@ -447,7 +556,7 @@ fn view_icon_and_name(view: MidiEditorView) -> (&'static str, &'static str) {
     match view {
         MidiEditorView::PianoRoll => ("piano_keys", crate::localization::text("Piano roll")),
         MidiEditorView::StepGrid => ("drum", crate::localization::text("Step Sequencer (not available yet)")),
-        MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard (not available yet)")),
+        MidiEditorView::Fretboard => ("guitar", crate::localization::text("Fretboard")),
     }
 }
 
@@ -523,18 +632,23 @@ fn tool_icon_and_name(tool: MidiEditorTool) -> (&'static str, &'static str) {
 /// `midi.editor_tool`. Returns where the header's text goes next.
 fn tool_palette(app: &mut SoundApp, ui: &mut Ui, header: Rect, left: f32) -> f32 {
     let current = MidiEditorTool::current(app.engine.session());
+    // A tool with nothing to do in this view (Erase on the neck) shows as unavailable but stays in
+    // the Tab order; choosing it runs `midi.editor_tool`, whose refusal is announced.
+    let view = MidiEditorView::current(app.engine.session());
     let mut x = left;
     let mut chosen = None;
     for tool in MidiEditorTool::ALL {
         let (icon, name) = tool_icon_and_name(tool);
         let r = Rect::from_min_size(pos2(x, header.center().y - SWITCH_BUTTON.y / 2.0), SWITCH_BUTTON);
         x = r.max.x + 2.0;
-        if header_radio(ui, r, ("midi_tool", tool.id()), icon, name, tool == current, true).clicked() {
+        if header_radio(ui, r, ("midi_tool", tool.id()), icon, name, tool == current, tool.works_in(view)).clicked() {
             chosen = Some(tool);
         }
     }
-    if let Some(tool) = chosen {
-        let _ = app.run("midi.editor_tool", json!({"tool": tool.id()}));
+    if let Some(tool) = chosen
+        && let Err(e) = app.run("midi.editor_tool", json!({"tool": tool.id()}))
+    {
+        announce(app, e);
     }
     x + SWITCH_GAP
 }
@@ -1392,6 +1506,31 @@ fn velocity_targets(grab: usize, selected: &[usize]) -> Vec<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn notes_at_one_tick_get_their_keys_in_one_pass() {
+        let n = |velocity| Note { pitch: 64, velocity, release_velocity: 64, channel: 0, start: 0, length: 240 };
+        let notes: Vec<Note> = (0..10_000).map(|i| n((i % 127 + 1) as u8)).collect();
+        let keys: Vec<FingerKey> = Fingerings::keys(ClipId(1), &notes).collect();
+        // One key per note, each the note's place among those at its tick: no note looks back.
+        assert!(keys.iter().enumerate().all(|(i, k)| k.3 as usize == i));
+        assert_eq!(Fingerings::key(ClipId(1), &notes, 4321), Some(keys[4321]), "the one-note key agrees");
+    }
+
+    #[test]
+    fn a_rewritten_fingering_is_the_newest_and_outlives_the_next_eviction() {
+        let mut f = Fingerings::default();
+        let key = |i: usize| (1, i as i64, 60, 0);
+        for i in 0..MAX_FINGERINGS {
+            f.remember(key(i), 1);
+        }
+        // The oldest is written again: it becomes the newest.
+        f.remember(key(0), 2);
+        f.remember(key(MAX_FINGERINGS), 3);
+        assert_eq!(f.get(&key(0)), Some(2), "the rewritten one is kept");
+        assert_eq!(f.get(&key(1)), None, "the oldest other one goes");
+        assert_eq!(f.order.len(), MAX_FINGERINGS);
+    }
 
     #[test]
     fn an_erase_path_that_clips_a_note_corner_crosses_it() {

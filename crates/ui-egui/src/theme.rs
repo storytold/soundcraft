@@ -237,6 +237,17 @@ pub struct Tokens {
     pub slot_pre_fader: Color32,
     pub slot_bypassed: [Color32; 2],
     pub slot_mark: Color32,
+    /// The MIDI Editor's Fretboard view: the neck's wood, its metal fret wires, the strings, the
+    /// pearl inlays and nut, the marker of a note written in the clip with its label, and the
+    /// cursor's marker with its label.
+    pub fretboard: Color32,
+    pub fret_wire: Color32,
+    pub fret_string: Color32,
+    pub fret_inlay: Color32,
+    pub fret_note: Color32,
+    pub fret_note_text: Color32,
+    pub fret_cursor: Color32,
+    pub fret_cursor_text: Color32,
 }
 
 impl Tokens {
@@ -345,6 +356,14 @@ impl Tokens {
         slot_pre_fader: Color32::from_rgb(132, 190, 231),
         slot_bypassed: [Color32::from_rgb(66, 96, 146), Color32::from_rgb(50, 76, 120)],
         slot_mark: Color32::from_rgb(159, 159, 159),
+        fretboard: Color32::from_rgb(160, 112, 70),
+        fret_wire: Color32::from_rgb(205, 207, 212),
+        fret_string: Color32::from_rgb(232, 230, 222),
+        fret_inlay: Color32::from_rgb(240, 236, 224),
+        fret_note: Color32::from_rgb(24, 26, 32),
+        fret_note_text: Color32::from_rgb(255, 255, 255),
+        fret_cursor: Color32::from_rgb(236, 186, 40),
+        fret_cursor_text: Color32::from_rgb(20, 20, 20),
     };
 
     pub const LIGHT: Tokens = Tokens {
@@ -440,6 +459,14 @@ impl Tokens {
         slot_pre_fader: Color32::from_rgb(151, 200, 237),
         slot_bypassed: [Color32::from_rgb(190, 210, 240), Color32::from_rgb(160, 186, 228)],
         slot_mark: Color32::from_rgb(92, 95, 102),
+        fretboard: Color32::from_rgb(120, 80, 48),
+        fret_wire: Color32::from_rgb(200, 202, 206),
+        fret_string: Color32::from_rgb(232, 230, 222),
+        fret_inlay: Color32::from_rgb(240, 236, 224),
+        fret_note: Color32::from_rgb(24, 26, 32),
+        fret_note_text: Color32::from_rgb(255, 255, 255),
+        fret_cursor: Color32::from_rgb(236, 186, 40),
+        fret_cursor_text: Color32::from_rgb(20, 20, 20),
     };
 
     /// The active palette, resolved from SoundCraft's built-in craft-theme definition.
@@ -1141,19 +1168,36 @@ mod tests {
     }
 
     #[test]
+    fn the_fretboard_reads_against_the_panel_and_its_markers_against_the_wood() {
+        for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
+            assert!(contrast(t.fretboard, t.panel_bg) >= 3.0, "{name}: the neck against the panel");
+            for (part, c) in [("strings", t.fret_string), ("inlays", t.fret_inlay)] {
+                assert!(contrast(c, t.fretboard) >= 3.0, "{name}: {part} against the wood");
+            }
+            // Markers are ringed in the note colour and the string colour: one of them stands out on the wood.
+            assert!(contrast(t.fret_note, t.fretboard).max(contrast(t.fret_string, t.fretboard)) >= 3.0, "{name}: marker rings");
+            assert!(contrast(t.fret_note_text, t.fret_note) >= 4.5, "{name}: a written note's name");
+            assert!(contrast(t.fret_cursor_text, t.fret_cursor) >= 4.5, "{name}: the cursor's note name");
+        }
+    }
+
+    /// WCAG relative luminance.
+    fn lum(c: Color32) -> f64 {
+        let lin = |v: u8| {
+            let v = f64::from(v) / 255.0;
+            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+        };
+        0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
+    }
+
+    /// WCAG contrast ratio.
+    fn contrast(a: Color32, b: Color32) -> f64 {
+        let (a, b) = (lum(a), lum(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
     fn each_edit_mode_has_its_own_readable_active_colour() {
-        // WCAG relative luminance and contrast ratio.
-        fn lum(c: Color32) -> f64 {
-            let lin = |v: u8| {
-                let v = f64::from(v) / 255.0;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * lin(c.r()) + 0.7152 * lin(c.g()) + 0.0722 * lin(c.b())
-        }
-        fn contrast(a: Color32, b: Color32) -> f64 {
-            let (a, b) = (lum(a), lum(b));
-            (a.max(b) + 0.05) / (a.min(b) + 0.05)
-        }
         let modes = [EditMode::Shuffle, EditMode::Spot, EditMode::Slip, EditMode::Grid, EditMode::GridRelative];
         for (name, t) in [("dark", Tokens::DARK), ("light", Tokens::LIGHT)] {
             for (i, a) in modes.into_iter().enumerate() {
