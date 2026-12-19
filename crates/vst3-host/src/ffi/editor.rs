@@ -874,6 +874,50 @@ mod capture_tests {
         .unwrap();
     }
 
+    /// The instance dropped off the main thread while a capture draws the editor (closed from
+    /// inside the drawing) waits for the capture: the plugin is cut off only after the drawing
+    /// returned, and the view and window are torn down once, on the main thread, by the capture's
+    /// deferred close, with nothing left for the drop to leak.
+    #[test]
+    fn an_off_thread_drop_during_a_capture_waits_for_it() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        on_main_within(|| {
+            let view = ComWrapper::new(CountingView::default());
+            let link = open_link(&view).unwrap();
+            let host = link.lock().window.as_ref().map(window::HostWindow::raw).unwrap();
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let (killed_tx, killed) = channel();
+            let shot = link.capture_with(|raw| {
+                link.close();
+                let (dying, log) = (link.clone(), order.clone());
+                std::thread::spawn(move || {
+                    let leaked = dying.kill();
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push("killed");
+                    let _ = killed_tx.send(leaked);
+                });
+                // Time for a kill that doesn't wait to finish under the drawing; the order below
+                // is what tells.
+                let _ = killed.recv_timeout(Duration::from_millis(250));
+                assert!(link.lock().view.is_some(), "the view was taken while it was drawn");
+                order.lock().unwrap_or_else(PoisonError::into_inner).push("released");
+                picture(raw)
+            });
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            let leaked = killed.recv_timeout(Duration::from_secs(5));
+            assert_eq!(
+                *order.lock().unwrap_or_else(PoisonError::into_inner),
+                ["released", "killed"],
+                "the off-thread drop didn't wait for the capture"
+            );
+            assert_eq!(leaked, Ok(false), "the drop leaked an editor the capture had torn down");
+            assert_eq!(view.removed.load(Ordering::Relaxed), 1, "the view wasn't removed exactly once");
+            // SAFETY: `IsWindow` accepts any value.
+            assert_eq!(unsafe { IsWindow(host) }, 0, "the host window outlived the close");
+        })
+        .unwrap();
+    }
+
     /// A close from the title bar handled inside a capture (a nested event loop), with no `idle`
     /// after it, hides the window: the capture reports the closed editor, as `is_open` does,
     /// rather than its picture.

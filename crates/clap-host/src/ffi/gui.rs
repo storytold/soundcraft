@@ -809,6 +809,53 @@ mod tests {
         .unwrap();
     }
 
+    static AWAITED_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn count_awaited_destroy(_p: *const clap_plugin) {
+        AWAITED_DESTROYS.fetch_add(1, Ordering::Relaxed);
+    }
+    static AWAITED_GUI: clap_plugin_gui = counting_gui(count_awaited_destroy);
+
+    /// The instance dropped off the main thread while a capture draws the editor (closed from
+    /// inside the drawing) waits for the capture: the plugin is killed only after the drawing
+    /// returned, and the GUI is destroyed once, on the main thread, by the capture's deferred close.
+    #[test]
+    fn an_off_thread_drop_during_a_capture_waits_for_it() {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        on_main_within(|| {
+            let link = open_link(&AWAITED_GUI, hostwin::HostWindow::stand_in());
+            let order = Arc::new(Mutex::new(Vec::new()));
+            let (killed_tx, killed) = channel();
+            let shot = link.capture_with(|_| {
+                link.close();
+                let (dying, log) = (link.clone(), order.clone());
+                std::thread::spawn(move || {
+                    dying.kill();
+                    log.lock().unwrap_or_else(PoisonError::into_inner).push("killed");
+                    let _ = killed_tx.send(());
+                });
+                // Time for a kill that doesn't wait to finish under the drawing; the order below
+                // is what tells.
+                let _ = killed.recv_timeout(Duration::from_millis(250));
+                assert!(link.lock().alive, "the plugin was killed while its window was drawn");
+                order.lock().unwrap_or_else(PoisonError::into_inner).push("released");
+                Ok((1, 1, vec![0; 4]))
+            });
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            let _ = killed.recv_timeout(Duration::from_secs(5));
+            assert_eq!(
+                *order.lock().unwrap_or_else(PoisonError::into_inner),
+                ["released", "killed"],
+                "the off-thread drop didn't wait for the capture"
+            );
+            assert!(!link.lock().alive, "the drop never killed the link");
+            assert!(link.lock().window.is_none(), "the host window outlived the close");
+            let _ = link.idle();
+            assert_eq!(AWAITED_DESTROYS.load(Ordering::Relaxed), 1, "the GUI wasn't destroyed exactly once");
+        })
+        .unwrap();
+    }
+
     /// A shown host window, on the main thread. (The first `ShowWindow` of a process may follow
     /// how its launcher started it, hidden, instead: shown twice.)
     #[cfg(windows)]
