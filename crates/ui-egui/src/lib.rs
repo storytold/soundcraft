@@ -40,6 +40,7 @@ pub mod panels;
 pub mod plugin_browser;
 pub mod plugin_manager;
 pub mod plugin_slot;
+pub mod plugin_thumbnails;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;

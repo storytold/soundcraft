@@ -482,6 +482,11 @@ impl PluginMarks {
         self.dir.is_some()
     }
 
+    /// The settings folder, when there is one.
+    pub fn dir(&self) -> Option<&Path> {
+        self.dir.as_deref()
+    }
+
     /// Are the marks in force all in the file?
     pub fn saved(&self) -> bool {
         self.saved_as(true)

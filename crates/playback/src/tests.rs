@@ -636,6 +636,29 @@ impl PluginEditor for Dirty {
     }
 }
 
+/// A slot replaced since its instance was made still holds the old plugin's editor: its picture isn't taken for the
+/// new plugin.
+#[test]
+fn an_editor_picture_comes_only_from_the_plugin_asked_for() {
+    let mut side = Side::new(48_000.0, channel().1);
+    let k = (TrackId(1), 0);
+    side.shadow.insert(k, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k, Box::new(Dirty(false)));
+    let replaced = side.capture(k, "clap:new").unwrap_err();
+    assert!(replaced.contains("still loading"), "{replaced}");
+    let same = side.capture(k, "clap:old").unwrap_err();
+    assert!(!same.contains("still loading"), "the right plugin reaches its editor: {same}");
+    let built_in = side.capture((TrackId(2), 0), "gain").unwrap_err();
+    assert!(built_in.contains("no window"), "a built-in plugin never loads here: {built_in}");
+    // A hosted plugin replaced by a built-in one whose update hasn't reached playback: its open editor still sits in
+    // the slot, and its picture isn't the built-in's.
+    let k2 = (TrackId(3), 0);
+    side.shadow.insert(k2, ("clap:old".to_string(), 2, true));
+    side.editors.insert(k2, Box::new(Dirty(false)));
+    let replaced_by_built_in = side.capture(k2, "gain").unwrap_err();
+    assert_eq!(replaced_by_built_in, built_in, "refused before the old editor is reached");
+}
+
 #[test]
 fn changed_states_are_reported_once_and_read_for_the_session() {
     let mut side = Side::new(48_000.0, channel().1);

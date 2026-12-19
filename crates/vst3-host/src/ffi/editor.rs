@@ -372,6 +372,16 @@ impl EditorLink {
         }
     }
 
+    /// The open editor window's pixels (RGBA, top row first). Main thread only.
+    pub fn capture(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        let g = self.lock();
+        match &g.window {
+            Some(w) if window::on_main_thread() && w.is_visible() => w.capture(),
+            Some(_) if !window::on_main_thread() => Err("plugin windows are captured on the main thread".into()),
+            _ => Err("the plugin's window is not open".into()),
+        }
+    }
+
     /// Main-thread housekeeping: tears the view down when the user closed its window.
     pub fn idle(&self) {
         if !window::on_main_thread() {

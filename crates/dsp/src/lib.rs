@@ -357,6 +357,22 @@ pub trait PluginEditor: Send {
     fn value_text(&mut self, _id: &str, _value: f32) -> Option<String> {
         None
     }
+    /// The open editor window's pixels, for the plugin's thumbnail. Main thread only. An error
+    /// says why not: no window open, or capturing isn't supported on this system yet.
+    fn capture(&mut self) -> Result<EditorImage, String> {
+        Err(CAPTURE_UNSUPPORTED.into())
+    }
+}
+
+/// Why [`PluginEditor::capture`] gives no picture on a system that can't capture plugin windows.
+pub const CAPTURE_UNSUPPORTED: &str = "capturing a plugin window isn't supported on this system yet";
+
+/// A plugin editor window's pixels: `width` × `height` RGBA, top row first, opaque.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EditorImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
 }
 
 /// Reads a plugin's state on the main (UI) thread while the instance processes on the audio

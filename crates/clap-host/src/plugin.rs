@@ -496,6 +496,11 @@ impl PluginEditor for ClapEditor {
     fn state_changed(&mut self) -> bool {
         self.link.host().dirty.swap(false, Ordering::Relaxed)
     }
+
+    fn capture(&mut self) -> Result<soundcraft_dsp::EditorImage, String> {
+        let (width, height, rgba) = self.link.capture()?;
+        Ok(soundcraft_dsp::EditorImage { width, height, rgba })
+    }
 }
 
 #[cfg(test)]

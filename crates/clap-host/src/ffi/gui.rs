@@ -324,6 +324,22 @@ impl GuiLink {
         GuiLink::close_gui(&mut self.lock());
     }
 
+    /// The open editor's pixels (RGBA, top row first). Main thread only. A floating editor
+    /// (a window the plugin made itself) isn't captured: SoundCraft has no handle to it.
+    pub fn capture(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        if !on_main_thread() {
+            return Err("plugin windows are captured on the main thread".into());
+        }
+        let g = self.lock();
+        if !(g.alive && g.created && g.visible) {
+            return Err("the plugin's window is not open".into());
+        }
+        match &g.window {
+            Some(w) => w.capture(),
+            None => Err("this plugin draws its own floating window, which SoundCraft can't capture".into()),
+        }
+    }
+
     pub fn is_open(&self) -> bool {
         let g = self.lock();
         g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_visible)

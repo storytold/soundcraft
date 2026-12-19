@@ -431,6 +431,18 @@ pub(crate) fn rename_path(from: impl AsRef<Path>, to: impl AsRef<Path>) -> Resul
     std::fs::rename(from, to).map_err(|err| EngineError::Io(format!("{}: {err}", from.display())))
 }
 
+/// Removes the file at `path`, inside the automation write root when there is one: `Ok(false)` when nothing was
+/// there.
+pub(crate) fn remove_path(path: impl AsRef<Path>) -> Result<bool> {
+    let path = path.as_ref();
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(EngineError::Io(format!("{}: {err}", path.display()))),
+    }
+}
+
 /// Write `bytes` to the file at `path`, inside the automation write root when there is one.
 pub(crate) fn write_path(path: impl AsRef<Path>, bytes: impl AsRef<[u8]>) -> Result<()> {
     let path = path.as_ref();

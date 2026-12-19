@@ -162,6 +162,11 @@ impl HostWindow {
         let _ = x.conn.destroy_window(self.id);
         let _ = x.conn.flush();
     }
+
+    /// Capturing the window isn't built on this system yet (see `PluginEditor::capture`).
+    pub fn capture(&self) -> Result<(u32, u32, Vec<u8>), String> {
+        Err(soundcraft_dsp::CAPTURE_UNSUPPORTED.into())
+    }
 }
 
 /// Resizes a host window (`window` from [`HostWindow::raw`]); main thread only.

@@ -596,6 +596,11 @@ impl PluginEditor for Vst3Editor {
         }
     }
 
+    fn capture(&mut self) -> Result<soundcraft_dsp::EditorImage, String> {
+        let (width, height, rgba) = self.link.capture()?;
+        Ok(soundcraft_dsp::EditorImage { width, height, rgba })
+    }
+
     fn value_text(&mut self, id: &str, value: f32) -> Option<String> {
         let &i = self.index.get(id)?;
         let pi = self.info.params.get(i)?;

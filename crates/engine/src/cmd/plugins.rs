@@ -19,7 +19,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "List Plugin Catalog",
             [],
             None,
-            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, recent?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden}], total, failures: [{format, path, reason}], saved: bool} — favorites first (recent: true lists the plugins mix.insert / mix.instrument put in lately, newest first, at most 20); hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true has each switched-on host scan for new and changed files (every file on its first scan). Every plugins.* reply may add warnings: [text] (a settings file that couldn't be read or saved) and warnings_dropped: count",
+            "{search?, format?: builtin|clap|vst3|au, kind?: effect|instrument, category?, vendor?, favorites?: bool, hidden?: bool, recent?: bool, all?: bool, scan?: bool} → {plugins: [{id, name, vendor, format, kind, category, version, path?, status: new|scanned|disabled, favorite, hidden, thumbnail?: path}], total, failures: [{format, path, reason}], saved: bool} — favorites first (recent: true lists the plugins mix.insert / mix.instrument put in lately, newest first, at most 20); hidden plugins only with hidden: true, every plugin (hidden and switched-off formats too) with all: true; total counts every plugin known; scan: true has each switched-on host scan for new and changed files (every file on its first scan). Every plugins.* reply may add warnings: [text] (a settings file that couldn't be read or saved) and warnings_dropped: count",
             always,
             |e, p| warned(e, p, list)
         ),
@@ -94,6 +94,24 @@ pub fn specs() -> Vec<CommandSpec> {
             "{mode?: new|all, plugin?, file?} — new (default) reads only plugin files that are new or changed, all reads every file again, plugin reads that plugin's file again, file reads again a file a scan couldn't load (a path from plugins.list failures); switched-off formats are skipped; loads plugin binaries, so it can take a while → {scanned: plugins in the files scanned, files: files scanned (mode only; a file kept from an earlier scan isn't counted), failures: of those files, the ones that couldn't be loaded (plugins.list failures has every one on record), reason?: why the one file named couldn't be}",
             always,
             |e, p| warned(e, p, scan)
+        ),
+        cmd!(
+            query "plugins.set_thumbnail",
+            "Set Plugin Thumbnail",
+            [],
+            None,
+            "{plugin, file} — the picture the Plugin Browser and slot panel grids show for the plugin: reads the PNG at file (a capture of the plugin's window, or any picture), scales it to fit 320x200 and keeps it in the settings folder, replacing the old one; kept per user and on this machine only → {plugin, thumbnail: path}",
+            always,
+            |e, p| warned(e, p, |e, p| thumbnail(e, p, true))
+        ),
+        cmd!(
+            query "plugins.clear_thumbnail",
+            "Clear Plugin Thumbnail",
+            [],
+            None,
+            "{plugin} — the grids go back to the plugin's coloured tile → {plugin, cleared: bool}",
+            always,
+            |e, p| warned(e, p, |e, p| thumbnail(e, p, false))
         ),
         cmd!(
             query "plugins.mark_seen",
@@ -517,6 +535,12 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
         // Favorites first, then by name; the id breaks ties so the order never changes between calls.
         found.sort_by(|(fa, a), (fb, b)| fb.cmp(fa).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())).then_with(|| a.id.cmp(&b.id)));
     }
+    // Thumbnails are looked up only when the settings folder may be read here.
+    let thumbs = e
+        .plugin_marks
+        .dir()
+        .filter(|d| crate::file_access::check_read(crate::plugin_thumbnails::folder(d)).is_ok())
+        .map(std::path::Path::to_path_buf);
     let plugins: Vec<Value> = found
         .into_iter()
         .map(|(favorite, x)| {
@@ -534,10 +558,67 @@ fn list(e: &mut Engine, p: &Value) -> Result<Value> {
             v["status"] = json!(status);
             v["favorite"] = json!(favorite);
             v["hidden"] = json!(hidden);
+            if let Some(t) = thumbs.as_deref().and_then(|dir| crate::plugin_thumbnails::existing(dir, &x.id)) {
+                v["thumbnail"] = json!(t.display().to_string());
+            }
             v
         })
         .collect();
     Ok(json!({"plugins": plugins, "total": total, "failures": failures(marks, &hidden_folders), "saved": saved}))
+}
+
+/// Sets (`set`, from a picture file) or clears a plugin's thumbnail in the settings folder.
+fn thumbnail(e: &mut Engine, p: &Value, set: bool) -> Result<Value> {
+    let id = if set { "plugins.set_thumbnail" } else { "plugins.clear_thumbnail" };
+    let plugin = str_param(p, "plugin").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`plugin` required"))?.to_string();
+    let dir = e
+        .plugin_marks
+        .dir()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| bad(id, "there is no settings folder to keep thumbnails in (this run keeps no settings)"))?;
+    if !set {
+        let cleared = crate::plugin_thumbnails::clear(&dir, &plugin).map_err(|why| bad(id, why))?;
+        if cleared {
+            e.plugin_marks.touch();
+        }
+        return Ok(json!({"plugin": plugin, "cleared": cleared}));
+    }
+    let file = str_param(p, "file").filter(|s| !s.is_empty()).ok_or_else(|| bad(id, "`file` required"))?;
+    known_plugin(id, &plugin)?;
+    let picture = crate::plugin_thumbnails::import(std::path::Path::new(file)).map_err(|why| bad(id, why))?;
+    let stored = keep_thumbnail(e, &dir, &plugin, &picture).map_err(|why| bad(id, why))?;
+    Ok(json!({"plugin": plugin, "thumbnail": stored.display().to_string()}))
+}
+
+/// Only a plugin the catalog knows gets a picture; never scans or loads one.
+fn known_plugin(id: &str, plugin: &str) -> Result<()> {
+    if plugin_catalog::known(plugin) == Known::Unknown {
+        return Err(bad(id, format!("unknown plugin `{plugin}` (plugins.list)")));
+    }
+    Ok(())
+}
+
+fn keep_thumbnail(
+    e: &mut Engine,
+    dir: &std::path::Path,
+    plugin: &str,
+    picture: &image::RgbaImage,
+) -> std::result::Result<std::path::PathBuf, String> {
+    let stored = crate::plugin_thumbnails::store(dir, plugin, picture)?;
+    e.plugin_marks.touch();
+    Ok(stored)
+}
+
+impl Engine {
+    /// Keeps a picture already in memory (a capture of the plugin's window) as `plugin`'s thumbnail, as
+    /// `plugins.set_thumbnail` does with a file: scaled to fit, written once, under the same write checks. The window's
+    /// `ui.plugin_thumbnail` uses it, so a capture is never written anywhere but here.
+    pub fn set_plugin_thumbnail(&mut self, plugin: &str, picture: &image::RgbaImage) -> std::result::Result<std::path::PathBuf, String> {
+        const ID: &str = "plugins.set_thumbnail";
+        known_plugin(ID, plugin).map_err(|e| e.to_string())?;
+        let dir = self.plugin_marks.dir().map(std::path::Path::to_path_buf).ok_or("there is no settings folder to keep thumbnails in")?;
+        keep_thumbnail(self, &dir, plugin, picture)
+    }
 }
 
 /// Sets or toggles one mark and saves the marks when there is a settings folder. Marking needs a
@@ -1560,6 +1641,48 @@ mod tests {
         assert_eq!(r["saved"], true, "{r}");
         assert!(std::fs::metadata(&path).unwrap().len() <= crate::plugin_catalog::MAX_PREFS_BYTES);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A picture set for a plugin is listed with it, scaled to fit; clearing it takes it away; a file that is no
+    /// picture is refused and leaves the one there.
+    #[test]
+    fn a_thumbnail_is_kept_listed_and_cleared_and_a_bad_file_changes_nothing() {
+        let dir = settings_dir("thumbs");
+        let mut e = Engine::default();
+        e.set_settings_dir(&dir);
+        let plugin = soundcraft_dsp::plugins()[0].id;
+        let picture = dir.join("grab.png");
+        image::RgbaImage::from_pixel(1200, 600, image::Rgba([200, 40, 40, 255])).save(&picture).unwrap();
+        let before = e.plugin_changes();
+        let r = e.execute("plugins.set_thumbnail", &json!({"plugin": plugin, "file": picture})).unwrap();
+        assert!(e.plugin_changes() > before, "a window showing the grid reads it again");
+        let kept = PathBuf::from(r["thumbnail"].as_str().unwrap());
+        let (w, h) = image::image_dimensions(&kept).unwrap();
+        assert!(w <= crate::plugin_thumbnails::MAX_WIDTH && h <= crate::plugin_thumbnails::MAX_HEIGHT && w > h, "{w}x{h}");
+        let listed = |e: &mut Engine| {
+            let v = e.execute("plugins.list", &json!({"search": soundcraft_dsp::plugins()[0].name})).unwrap();
+            v["plugins"].as_array().unwrap().iter().find(|p| p["id"] == plugin).unwrap()["thumbnail"].clone()
+        };
+        assert_eq!(listed(&mut e), json!(kept.display().to_string()));
+        let junk = dir.join("junk.png");
+        std::fs::write(&junk, b"not a picture at all").unwrap();
+        assert!(e.execute("plugins.set_thumbnail", &json!({"plugin": plugin, "file": junk})).is_err());
+        assert_eq!(image::image_dimensions(&kept).unwrap(), (w, h), "the picture there stays");
+        assert!(e.execute("plugins.set_thumbnail", &json!({"plugin": "no.such.plugin", "file": picture})).is_err());
+        let r = e.execute("plugins.clear_thumbnail", &json!({"plugin": plugin})).unwrap();
+        assert_eq!(r["cleared"], true);
+        assert!(!kept.exists());
+        assert_eq!(listed(&mut e), Value::Null);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without a settings folder there is nowhere to keep a picture: refused, not pretended.
+    #[test]
+    fn without_a_settings_folder_a_thumbnail_is_refused() {
+        let mut e = Engine::default();
+        let plugin = soundcraft_dsp::plugins()[0].id;
+        let err = e.execute("plugins.set_thumbnail", &json!({"plugin": plugin, "file": "x.png"})).unwrap_err();
+        assert!(err.to_string().contains("settings folder"), "{err}");
     }
 
     /// An insert that couldn't put its plugin in the saved Recent list still stands, and says why (here the broken

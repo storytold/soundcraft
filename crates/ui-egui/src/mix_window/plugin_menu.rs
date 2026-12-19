@@ -34,6 +34,7 @@ pub(super) fn plugin_menu_with_search(app: &mut SoundApp, ui: &mut Ui, id: Track
         if ui.button(crate::localization::text("no insert")).clicked() {
             run_pick(app, ui, "mix.insert_remove", json!({"track": id.0, "slot": slot}));
         }
+        capture_item(app, ui, id, json!(slot), slot);
         move_or_copy_menus(app, ui, id, slot);
         ui.separator();
     }
@@ -314,6 +315,7 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
                     p.close_editor(id, slot);
                     ui.close();
                 }
+                capture_item(app, ui, id, json!("instrument"), slot);
             } else if ui.button(crate::localization::text("Open Plugin Editor")).clicked() {
                 if let Err(e) = p.open_editor(id, slot) {
                     app.ui.status = format!("{}: {}", info.name, crate::localization::error_text(&e.to_string()));
@@ -336,6 +338,20 @@ pub fn instrument_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId) {
     }
     if let Some(plugin) = picked {
         run_pick(app, ui, "mix.instrument", json!({"track": id.0, "plugin": plugin}));
+    }
+}
+
+/// "Capture Thumbnail" while the plugin's own editor window is open: its picture becomes the plugin's tile in the
+/// grids (`ui.plugin_thumbnail`).
+fn capture_item(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot_param: serde_json::Value, slot: usize) {
+    if !app.player.as_ref().is_some_and(|p| p.editor_open(id, slot)) {
+        return;
+    }
+    if ui.button(crate::localization::text("Capture Thumbnail")).clicked() {
+        if let Err(e) = app.run("ui.plugin_thumbnail", json!({"track": id.0, "slot": slot_param})) {
+            app.ui.status = crate::localization::error_text(&e);
+        }
+        ui.close();
     }
 }
 

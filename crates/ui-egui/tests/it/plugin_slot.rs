@@ -265,6 +265,95 @@ fn a_grid_preset_line_inserts_by_keyboard() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Grid tiles drawn with a texture other than egui's own (fonts and plain fills use the default one).
+fn pictures(h: &egui_kittest::Harness<'_, soundcraft_ui_egui::SoundApp>) -> usize {
+    h.output().shapes.iter().filter(|s| matches!(&s.shape, egui::epaint::Shape::Rect(r) if r.fill_texture_id() != egui::TextureId::default())).count()
+}
+
+/// A plugin whose thumbnail was kept shows that picture on its grid tile; once cleared, its tile is the coloured one
+/// again, without restarting the panel.
+#[test]
+fn a_kept_thumbnail_is_drawn_on_the_grid_tile_until_it_is_cleared() {
+    let dir = std::env::temp_dir().join(format!("sc-slot-thumbnail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut a = app(true);
+    a.engine.set_settings_dir(&dir);
+    a.run("plugins.set_view", json!({"setting": "slot_view", "value": "grid"})).unwrap();
+    let mut h = harness(a);
+    let (plugin, name) = unique_effect();
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.event(Event::Text(name.clone()));
+    h.run_steps(4);
+    assert_eq!(h.state().plugin_slot.view, View::Grid);
+    assert_eq!(pictures(&h), 0, "no thumbnail yet: the coloured tile");
+    let grab = dir.join("grab.png");
+    image::RgbaImage::from_pixel(400, 250, image::Rgba([30, 160, 90, 255])).save(&grab).unwrap();
+    h.state_mut().run("plugins.set_thumbnail", json!({"plugin": plugin, "file": grab})).unwrap();
+    h.run_steps(4);
+    assert!(pictures(&h) > 0, "the kept picture is drawn on {name}'s tile");
+    h.state_mut().run("plugins.clear_thumbnail", json!({"plugin": plugin})).unwrap();
+    h.run_steps(4);
+    assert_eq!(pictures(&h), 0, "cleared: the coloured tile again");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A stored thumbnail is read as hostile input: one larger than any thumbnail (swapped in on disk) isn't decoded or
+/// drawn; the tile stays the coloured one.
+#[test]
+fn a_stored_picture_larger_than_a_thumbnail_is_not_drawn() {
+    let dir = std::env::temp_dir().join(format!("sc-slot-big-thumbnail-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (plugin, name) = unique_effect();
+    let at = soundcraft_engine::plugin_thumbnails::path(&dir, &plugin);
+    std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+    image::RgbaImage::from_pixel(2400, 1500, image::Rgba([200, 60, 30, 255])).save(&at).unwrap();
+    let mut a = app(true);
+    a.engine.set_settings_dir(&dir);
+    a.run("plugins.set_view", json!({"setting": "slot_view", "value": "grid"})).unwrap();
+    let mut h = harness(a);
+    h.state_mut().run("ui.plugin_slot", json!({"slot": 0})).unwrap();
+    h.run_steps(4);
+    h.event(Event::Text(name.clone()));
+    h.run_steps(4);
+    assert!(h.query_by_label_contains(&format!("{name}, ")).is_some(), "{name}'s tile is shown");
+    assert_eq!(pictures(&h), 0, "the oversized picture isn't drawn");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Capturing needs a plugin window open: with no audio engine (so no editor), the command says why instead of keeping
+/// an empty picture.
+#[test]
+fn capturing_without_an_open_plugin_window_is_refused_and_keeps_nothing() {
+    let dir = std::env::temp_dir().join(format!("sc-slot-capture-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mut a = app(true);
+    a.engine.set_settings_dir(&dir);
+    let (plugin, _) = unique_effect();
+    a.run("mix.insert", json!({"plugin": plugin, "slot": 0})).unwrap();
+    let err = a.run("ui.plugin_thumbnail", json!({"slot": 0})).unwrap_err();
+    assert!(err.contains("window"), "{err}");
+    assert!(a.run("ui.plugin_thumbnail", json!({"slot": 1})).unwrap_err().contains("no plugin"));
+    assert!(!soundcraft_engine::plugin_thumbnails::path(&dir, &plugin).exists());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A `track` that names no track (a fraction, a negative number, an unknown name) is refused, never taken as the
+/// selected track's plugin.
+#[test]
+fn a_thumbnail_for_a_mistyped_track_is_refused_not_taken_from_the_selected_one() {
+    let mut a = app(true);
+    let (plugin, _) = unique_effect();
+    a.run("mix.insert", json!({"plugin": plugin, "slot": 0})).unwrap();
+    for track in [json!(1.5), json!(-1), json!("No such track"), json!(true)] {
+        let err = a.run("ui.plugin_thumbnail", json!({"track": track, "slot": 0})).unwrap_err();
+        assert!(err.contains("track") && !err.contains("window"), "{track}: {err}");
+    }
+}
+
 #[test]
 fn a_browser_handed_an_empty_slot_never_replaces_what_filled_it_meanwhile() {
     let mut h = harness(app(true));
