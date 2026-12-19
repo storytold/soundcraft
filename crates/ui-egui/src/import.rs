@@ -383,8 +383,15 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 /// Cancels the running import and the ones waiting, saying so on the status line.
 pub fn cancel_imports(app: &mut SoundApp) {
     if app.imports.busy() {
+        let queued = app.imports.queue.iter();
+        #[cfg(not(target_arch = "wasm32"))]
+        let queued = queued.chain(app.imports.running.iter().map(|r| &r.job));
+        let owner = queued.filter_map(|job| job.params["wave_generation"].as_u64()).find(|n| *n == app.wave_generation);
         app.imports.cancel();
         app.ui.status = crate::localization::text("Import cancelled").into();
+        if owner.is_some() {
+            announce_import(app, owner);
+        }
     }
 }
 

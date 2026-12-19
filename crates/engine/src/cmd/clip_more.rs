@@ -279,6 +279,7 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         let len0 = match s.edit.values.get(&len_key) {
             Some(&n) if n.is_finite() && n >= 1. && (recovered || soundcraft_time::to_samples(n * c.stretch).max(1) == c.length) => n,
             Some(_) => frames as f64,
+            None if soundcraft_time::to_samples(frames as f64 * c.stretch).max(1) == c.length => frames as f64,
             None => (c.length as f64 / c.stretch).max(1.),
         };
         s.edit.values.insert(bpm_key, src_bpm);
