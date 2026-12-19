@@ -171,6 +171,15 @@ mod tests {
         (app, a, b)
     }
 
+    /// Give `app` a player that counts as a sounding output, as on a machine with an audio device.
+    /// Without one (a CI runner) the player runs a silent clock, and the frame's transport pass
+    /// would turn the engine's live audio off, so later notes would not sound at all.
+    fn with_player(app: &mut SoundApp) {
+        let mut player = soundcraft_playback::Player::new(app.engine.session_arc());
+        player.silent = false;
+        app.player = Some(player);
+    }
+
     /// One UI pass: `widgets` claim what they hold, then the pass settles.
     fn pass(app: &mut SoundApp, ctx: &egui::Context, focused: bool, widgets: impl FnOnce(&mut SoundApp)) {
         ctx.begin_pass(egui::RawInput { focused, ..Default::default() });
@@ -272,7 +281,7 @@ mod tests {
     #[test]
     fn a_note_the_full_queue_drops_is_reported_unsent_and_not_held() {
         let (mut app, a, _) = app();
-        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        with_player(&mut app);
         app.engine.live_audio = true;
         app.last_rev = app.engine.revision;
         let all_off = soundcraft_mix::AuditionEvent::AllOff;
@@ -301,7 +310,7 @@ mod tests {
     #[test]
     fn a_note_asked_for_after_a_stop_goes_out_after_it_and_is_not_told_as_sent_before() {
         let (mut app, a, _) = app();
-        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        with_player(&mut app);
         app.engine.live_audio = true;
         app.last_rev = app.engine.revision;
         // One drain pass: Stop, then a note. The Stop has to reach the player first, or it would
@@ -324,7 +333,7 @@ mod tests {
     #[test]
     fn a_pending_note_the_full_queue_drops_later_does_not_stay_lit() {
         let (mut app, a, _) = app();
-        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        with_player(&mut app);
         app.engine.live_audio = true;
         let ctx = egui::Context::default();
         let dropped = (60..65).any(|pitch| {
@@ -347,7 +356,7 @@ mod tests {
     #[test]
     fn a_key_pressed_after_a_stop_waits_for_it_and_a_drop_then_turns_it_off() {
         let (mut app, a, _) = app();
-        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        with_player(&mut app);
         app.engine.live_audio = true;
         app.last_rev = app.engine.revision;
         let ctx = egui::Context::default();
@@ -379,7 +388,7 @@ mod tests {
     #[test]
     fn a_pending_key_a_second_stop_cancels_goes_dark() {
         let (mut app, a, _) = app();
-        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        with_player(&mut app);
         app.engine.live_audio = true;
         app.last_rev = app.engine.revision;
         let ctx = egui::Context::default();
