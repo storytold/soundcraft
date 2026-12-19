@@ -174,7 +174,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 let edited=ui.add_enabled(state.busy.is_none(),egui::TextEdit::singleline(&mut state.path).desired_width((ui.available_width()-200.0).max(200.0))).changed();
                 if edited { state.path_edited(&before); }
                 if ui.add_enabled(state.busy.is_none(),egui::Button::new("Browse…")).clicked()
-                    && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf"])) {
+                    && let Some(path)=app.services.pick_open.as_ref().and_then(|pick|pick("file.import_aaf",&["aaf","omf"])) {
                     match crate::dialogs::unicode(&path) { Ok(p)=>state.set_path(p.to_string()), Err(e)=>state.error=Some(e.to_string()) }
                 }
                 if ui.add_enabled(state.busy.is_none()&&!state.path.is_empty()&&!state.media_dir.is_empty(),egui::Button::new("Analyze AAF")).clicked() { state.analyze(ctx, &app.engine); }
@@ -206,7 +206,7 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
                         ui.label(RichText::new("Source Properties").strong());
                         if let Some(p)=&preview {
                             ui.label(format!("Name: {}",p["name"].as_str().unwrap_or("")));
-                            ui.label(crate::localization::text(if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV"}));
+                            ui.label(crate::localization::text(if embedded&&p["format"]=="omf" {"OMF with embedded audio"} else if embedded {"AAF with embedded audio"} else if linked>0 {"Type: AAF • external MXF recordings"} else {"Type: AAF • external PCM WAV"}));
                             ui.label(format!("Start: {}",p["start_timecode"].as_str().unwrap_or("")));
                             ui.label(format!("Frame rate: {} fps",p["frame_rate"].as_str().unwrap_or("")));
                             ui.label(format!("Sample rate: {} Hz",p["sample_rate"]));
@@ -353,7 +353,9 @@ fn composition_choices(error: &str) -> Vec<(String, String)> {
         .filter_map(|entry| {
             let (name, rest) = entry.split_once("\", \"")?;
             let id = rest.split('"').next()?;
-            (id.starts_with("urn:smpte:umid:") || (id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())))
+            // An AAF names its compositions by MobID; an OMF's are numbered by the engine (`omf-composition-1`).
+            let omf = id.strip_prefix("omf-composition-").is_some_and(|n| !n.is_empty() && n.bytes().all(|c| c.is_ascii_digit()));
+            (id.starts_with("urn:smpte:umid:") || (id.len() == 64 && id.bytes().all(|c| c.is_ascii_hexdigit())) || omf)
                 .then(|| (name.to_string(), id.to_string()))
         })
         .collect()
@@ -370,6 +372,10 @@ mod tests {
             [("Reel 1".to_string(), "urn:smpte:umid:060a2b34.01".to_string()), ("Alt cut".to_string(), "urn:smpte:umid:060a2b34.02".to_string())]
         );
         assert!(composition_choices("Missing media: x.wav").is_empty());
+        // The ids the engine gives an OMF's compositions are offered too.
+        let omf = r#"io: interchange: Choose exactly one composition by MobID: [("Reel 1", "omf-composition-1"), ("Reel 2", "omf-composition-2"), ("Odd", "omf-composition-x")]"#;
+        let ids: Vec<String> = composition_choices(omf).into_iter().map(|(_, id)| id).collect();
+        assert_eq!(ids, ["omf-composition-1", "omf-composition-2"]);
     }
     #[test]
     fn a_new_file_discards_the_analysis_still_running_for_the_previous_one() {

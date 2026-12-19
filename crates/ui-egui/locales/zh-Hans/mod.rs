@@ -709,6 +709,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Number of Places" => "位数",
         "OBJECT" => "对象",
         "OK" => "确定",
+        "OMF with embedded audio" => "带内嵌音频的 OMF",
         "Object" => "对象",
         "Object / Bed" => "对象/声床",
         "On Grid" => "在网格",
