@@ -92,6 +92,42 @@ fn play_from_while_looping_drops_the_selection_loop() {
     assert_eq!(app.engine.transport.position, 480_000 + 24_000);
 }
 
+/// Loop Playback with Pre/Post-Roll on starts at the pre-roll point, plays it once, and then
+/// goes round the selection alone: no post-roll after the end and no pre-roll on each round.
+#[test]
+fn loop_playback_plays_the_pre_roll_once_then_loops_the_selection() {
+    let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+    let (start, end) = (144_000, 240_000);
+    // Set directly: these lengths have no UI path yet, and naming their commands here would hide that
+    // from `command_reachability`.
+    let edit = &mut app.engine.session_mut().edit;
+    (edit.pre_roll, edit.post_roll) = (48_000, 48_000);
+    app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+    app.run("options.loop_playback", json!({"value": true})).unwrap();
+    app.run("edit.select", json!({"tracks": ["Kick"], "start": start, "end": end})).unwrap();
+    app.run("transport.play", json!({})).unwrap();
+    app.handle_transport(0.0);
+    assert!(app.is_playing());
+    let first = app.engine.transport.position;
+    assert!(first < start, "playback starts before the selection, at the pre-roll point: {first}");
+    let mut wrapped = false;
+    let mut last = first;
+    for _ in 0..40 {
+        app.handle_transport(0.1);
+        let pos = app.engine.transport.position;
+        assert!(pos < end, "no post-roll: the loop goes round at the selection end ({pos})");
+        if pos < last {
+            wrapped = true;
+            assert!(pos >= start, "each round starts at the selection, not at the pre-roll point ({pos})");
+        }
+        if wrapped {
+            assert!(pos >= start, "after the first round playback stays inside the selection ({pos})");
+        }
+        last = pos;
+    }
+    assert!(wrapped, "the selection loops");
+}
+
 #[test]
 fn record_with_nothing_armed_says_what_to_do() {
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
