@@ -481,19 +481,34 @@ pub(crate) fn from_host_time(host_time: f64, device_latency: Duration, input: bo
 /// trip the converters show; cpal's capture and playback times give twice the buffer and both
 /// safety offsets more. `None` when the device or the property cannot be read; that stream then
 /// stamps no time on the stream clock (see [`clock_usable`]) and the callback timing places the
-/// take (see [`placement_offset`]).
+/// take (see [`placement_offset`]). So does a device whose name another device of the same
+/// direction shares: the property is read from a device found by its name, which could then be
+/// the other one.
 #[cfg(target_os = "macos")]
 pub(crate) fn coreaudio_device_latency(device: &cpal::Device, input: bool, rate: u32) -> Option<Duration> {
-    use coreaudio::audio_unit::macos_helpers::{audio_unit_from_device_id_uninitialized, get_device_id_from_name};
+    use coreaudio::audio_unit::macos_helpers::{
+        audio_unit_from_device_id_uninitialized, get_audio_device_ids, get_audio_device_supports_scope, get_device_name,
+    };
     use coreaudio::audio_unit::{Element, Scope};
     /// `kAudioDevicePropertyLatency` ('ltnc').
     const DEVICE_LATENCY: u32 = u32::from_be_bytes(*b"ltnc");
     let name = crate::devices::device_name(device)?;
-    let id = get_device_id_from_name(&name, input)?;
-    let unit = audio_unit_from_device_id_uninitialized(id, input).ok()?;
     let scope = if input { Scope::Input } else { Scope::Output };
+    let named = get_audio_device_ids()
+        .ok()?
+        .into_iter()
+        .filter(|id| get_device_name(*id).is_ok_and(|n| n == name) && get_audio_device_supports_scope(*id, scope).unwrap_or_default());
+    let id = only(named)?;
+    let unit = audio_unit_from_device_id_uninitialized(id, input).ok()?;
     let frames: u32 = unit.get_property(DEVICE_LATENCY, scope, Element::Output).ok()?;
     Some(Duration::from_secs_f64(f64::from(frames) / f64::from(rate.max(1))))
+}
+
+/// The one item of `items`: `None` when there is none, or more than one to tell apart.
+#[cfg(any(target_os = "macos", test))]
+fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
+    let first = items.next()?;
+    items.next().is_none().then_some(first)
 }
 
 /// Elsewhere the backends' own capture and playback times are used as they are.
@@ -555,6 +570,16 @@ mod tests {
 
     use super::*;
     use cpal::{InputCallbackInfo, InputStreamTimestamp, OutputCallbackInfo, OutputStreamTimestamp, StreamInstant};
+
+    /// A Core Audio device is found by its name: one whose name another device of the same
+    /// direction shares is not told apart, and its latency is not read (the callback timing then
+    /// places the take).
+    #[test]
+    fn a_device_name_two_devices_share_names_neither() {
+        assert_eq!(only([7].into_iter()), Some(7));
+        assert_eq!(only([7, 9].into_iter()), None);
+        assert_eq!(only(std::iter::empty::<u32>()), None);
+    }
 
     fn at(micros: u64) -> StreamInstant {
         StreamInstant::from_micros(micros)
