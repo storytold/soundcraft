@@ -64,6 +64,16 @@ pub(super) fn authorize_stream(stream: &soundcraft_mix::StreamedAudio) -> Result
     }
     Ok(())
 }
+
+fn preserve_warp_original(s: &mut Session, id: ClipId) {
+    // Once the warp link is gone, retain its original as ordinary project media.
+    if let Some(src) = s.edit.values.get(&format!("elastic.{}.src", id.0)).copied() {
+        s.edit.values.remove(&format!("wave_private.{}", src as u64));
+    }
+    for part in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len", "split_at", "split_frames"] {
+        s.edit.values.remove(&format!("elastic.{}.{part}", id.0));
+    }
+}
 fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = clip_id(p, EDIT)?;
     let s = e.session();
@@ -128,7 +138,7 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
         return Ok(json!({"clip":id.0,"frames":b-a}));
     }
     let rate = s.sample_rate.hz();
-    let number = |key: &str| p[key].as_f64().map(|v| v as f32).filter(|v| v.is_finite()).ok_or_else(|| bad(EDIT, format!("Invalid {key}")));
+    let number = |key: &str| p[key].as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(EDIT, format!("Invalid {key}")));
     let gain = if matches!(op, "gain" | "band") {
         let db = p["db"].as_f64().filter(|v| (-96.0..=24.0).contains(v)).ok_or_else(|| bad(EDIT, "Invalid gain"))? as f32;
         if !(-96.0..=24.0).contains(&db) {
@@ -140,14 +150,15 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     };
     let band = if op == "band" {
         let (lo, hi) = (number("low_hz")?, number("high_hz")?);
-        if lo < 0.0 || lo >= hi || hi > rate as f32 * 0.5 {
+        if lo < 0.0 || lo as f32 >= hi as f32 || hi > rate as f64 * 0.5 {
             return Err(bad(EDIT, "Invalid frequency interval"));
         }
-        Some((lo, hi))
+        Some((lo as f32, hi as f32))
     } else {
         None
     };
     let mut channels = samples(s, id)?;
+    let dry = matches!(op, "gain" | "fade_in" | "fade_out").then(|| channels.iter().map(|c| c[a as usize..b as usize].to_vec()).collect::<Vec<_>>());
     let range = a as usize..b as usize;
     for ch in &mut channels {
         if let Some(hz) = band {
@@ -169,6 +180,11 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
             _ => return Err(bad(EDIT, "Unknown waveform operation")),
         }
     }
+    if let Some(reference) = dry
+        && channels.iter().zip(reference).all(|(c, old)| c[a as usize..b as usize] == old)
+    {
+        return Ok(json!({"clip":id.0,"frames":b-a,"unchanged":true}));
+    }
     if channels.iter().flatten().any(|x| !x.is_finite()) {
         return Err(bad(EDIT, "Non-finite audio after edit"));
     }
@@ -181,9 +197,7 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     let source = crate::io::add_source(s, &name, AudioBuffer { sample_rate: rate, channels }, None, FileFormat::Wav);
     let c = s.find_clip_mut(id).ok_or_else(|| bad(EDIT, "Clip unavailable"))?;
     c.content = ClipContent::Audio { source, offset: 0 };
-    for part in ["src", "off", "len", "ratio", "render", "anchor", "base_off", "base_len", "split_at", "split_frames"] {
-        s.edit.values.remove(&format!("elastic.{}.{part}", id.0));
-    }
+    preserve_warp_original(s, id);
     s.edit.values.remove(&format!("clip.len0.{}", id.0));
     s.edit.values.insert(format!("wave_private.{}", source.0), 1.);
     retire_private(e, old);
@@ -290,7 +304,11 @@ fn resolve_audio(s: &Session, id: soundcraft_model::SourceId, media: &mut crate:
     if let Some(roots) = crate::file_access::current()
         && !ids().any(|key| s.pool.get(key).is_some_and(|a| media.knows(a)))
         && !detached
-        && !media.3.as_ref().and_then(std::sync::Weak::upgrade).is_some_and(|owner| std::sync::Arc::ptr_eq(&owner, &roots))
+        && !media
+            .3
+            .as_ref()
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|owner| std::sync::Arc::ptr_eq(&owner, &roots) || (owner.is_local() && roots.is_local()))
     {
         return Err(bad("edit.paste", "Copy the recording again in this session"));
     }
@@ -364,7 +382,6 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
         // take again without pinning a previous document or its undo history.
         if let Some(entry) = e.clipboard.retained_audio.get_mut(&old) {
             entry.remember(id, &media.1);
-            entry.1 = media.1.clone();
         }
         remap.insert(old, id);
         cb.retained_audio.insert(id, media);

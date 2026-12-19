@@ -365,6 +365,9 @@ impl Plugin for ClapPlugin {
     }
 
     fn idle(&mut self) {
+        self.offline_idle();
+    }
+    fn offline_idle(&mut self) -> bool {
         // A plugin that finds a new latency while processing asks for `on_main_thread`, and from
         // there for a restart (maybe after more callbacks): the new value only counts once it is
         // activated again. Run every callback it asks for here, a bounded number of them.
@@ -378,9 +381,11 @@ impl Plugin for ClapPlugin {
             if let Some((sr, mb, ch)) = self.prepared {
                 self.prepare(sr, mb, ch);
             }
+            return false;
         } else if self.inst.is_active() && self.inst.state().latency_changed.swap(false, Ordering::Relaxed) {
             self.latency = self.inst.latency() as usize;
         }
+        self.inst.is_active()
     }
 
     fn set_transport(&mut self, transport: &Transport) {

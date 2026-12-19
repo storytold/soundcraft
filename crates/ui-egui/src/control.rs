@@ -450,6 +450,11 @@ pub(crate) fn expire_gestures(app: &mut SoundApp, ctx: &egui::Context) {
     if !app.gesture_acks.iter().any(|ack| now >= ack.deadline) {
         return;
     }
+    ctx.data_mut(|d| {
+        if d.remove_temp::<usize>(egui::Id::unique("audio_spot_delivery")).is_some() {
+            d.remove::<(f64, u64, u64)>(egui::Id::unique("audio_spot"));
+        }
+    });
     // A batch that the hook already appended to a pass may still be sitting in that pass's
     // `InputState`. Mark it so `ui` drops it before shortcuts or widgets dispatch it.
     if !app.injected_events.is_empty() {
