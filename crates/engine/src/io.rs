@@ -11,8 +11,201 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// Write a new waveform export, refusing to replace any existing file.
+pub(crate) fn save_new_wave(path: &Path, data: &AudioBuffer) -> Result<Option<String>> {
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    let bytes = craft_audio::encode(data, &EncodeOptions::default()).map_err(|e| EngineError::Io(e.to_string()))?;
+    if cfg!(target_arch = "wasm32") {
+        return write_file(&path.to_string_lossy(), &bytes).map(|_| None);
+    }
+    publish_new(path, &bytes)
+}
+
+// Staging writes use the **directory** grant independently from the final
+// filename. Keep the file open through publication and verify its identity.
+pub(crate) fn preflight_wave(path: &Path) -> Result<()> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    check_export_slot(path, dir)?;
+    if !dir.is_dir() {
+        return Err(EngineError::Io("Choose an existing folder".into()));
+    }
+    Ok(())
+}
+fn check_export_slot(path: &Path, dir: &Path) -> Result<()> {
+    let literal = path.as_os_str();
+    if path.file_name().is_none_or(|name| !literal.as_encoded_bytes().ends_with(name.as_encoded_bytes())) {
+        return Err(EngineError::Io("Specify a file name, not a directory".into()));
+    }
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    crate::file_access::check_write(path).map_err(EngineError::Io)?;
+    match std::fs::symlink_metadata(path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(EngineError::Io(err.to_string())),
+        Ok(_) => Err(EngineError::Io("An export already exists at this destination".into())),
+    }
+}
+
+#[cfg(any(unix, windows))]
+pub(crate) fn checked_stream_path(path: &Path) -> Result<PathBuf> {
+    crate::file_access::check_read(path).map_err(EngineError::Io)?;
+    let resolved = std::fs::canonicalize(path).map_err(|err| EngineError::Io(err.to_string()))?;
+    crate::file_access::check_read_canonical(&resolved).map_err(EngineError::Io)?;
+    Ok(resolved)
+}
+pub(crate) fn verify_export(file: &std::fs::File, candidate: &Path) -> Result<bool> {
+    let err = |e: std::io::Error| EngineError::Io(e.to_string());
+    let entry = std::fs::symlink_metadata(candidate).map_err(err)?;
+    if !entry.is_file() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let open = file.metadata().map_err(err)?;
+        Ok(entry.dev() == open.dev() && entry.ino() == open.ino())
+    }
+    #[cfg(windows)]
+    {
+        Ok(same_file::Handle::from_file(file.try_clone().map_err(err)?).map_err(err)? == same_file::Handle::from_path(candidate).map_err(err)?)
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = file;
+        Ok(true)
+    }
+}
+// Native publication assumes an operator-controlled directory. The
+// no-clobber primitive is pathname based. Check the opened staging file
+// immediately before and after the operation, without deleting a replacement.
+fn stage_bytes(dir: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
+    use std::io::Write;
+    let err = |e: std::io::Error| EngineError::Io(e.to_string());
+    crate::file_access::check_write(dir).map_err(EngineError::Io)?;
+    let dir = std::fs::canonicalize(dir).map_err(err)?;
+    crate::file_access::check_write_canonical(&dir).map_err(EngineError::Io)?;
+    #[cfg(windows)]
+    let _guard = if crate::file_access::current().is_some() {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Open the directory for attributes, without FILE_SHARE_DELETE.
+        Some(std::fs::OpenOptions::new().access_mode(0).share_mode(3).custom_flags(0x02000000).open(&dir).map_err(err)?)
+    } else {
+        None
+    };
+    let mut file = tempfile::Builder::new().prefix(".soundcraft-").tempfile_in(&dir).map_err(err)?;
+    file.disable_cleanup(true);
+    crate::file_access::check_write_canonical(file.path()).map_err(EngineError::Io)?;
+    if !verify_export(file.as_file(), file.path())? {
+        return Err(EngineError::Io("Invalid staging file".into()));
+    }
+    #[cfg(target_os = "linux")]
+    if crate::file_access::current().is_some() {
+        use std::os::fd::AsRawFd;
+        let checked = (|| -> Result<()> {
+            let actual = std::fs::read_link(format!("/proc/self/fd/{}", file.as_file().as_raw_fd())).map_err(err)?;
+            crate::file_access::check_write(&actual).map_err(EngineError::Io)?;
+            if actual != file.path() {
+                return Err(EngineError::Io("Staging location changed".into()));
+            }
+            Ok(())
+        })();
+        if let Err(e) = checked {
+            if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
+                file.disable_cleanup(false);
+            }
+            return Err(e);
+        }
+    }
+    let written = file.write_all(bytes).and_then(|_| file.as_file().sync_all());
+    if !verify_export(file.as_file(), file.path())? {
+        return Err(EngineError::Io("Staging location changed".into()));
+    }
+    file.disable_cleanup(false);
+    written.map_err(err)?;
+    Ok(file)
+}
+
+fn publish_staged(mut file: tempfile::NamedTempFile, path: &Path) -> Result<Option<String>> {
+    if !matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
+        file.disable_cleanup(true);
+        return Err(EngineError::Io("Export file changed during publication".into()));
+    }
+    file.disable_cleanup(true);
+    let checked = (|| -> Result<()> {
+        let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        check_export_slot(path, dir)?;
+        let parent = std::fs::canonicalize(dir).map_err(|e| EngineError::Io(e.to_string()))?;
+        if file.path().parent() != Some(parent.as_path()) {
+            return Err(EngineError::Io("Export folder changed during staging".into()));
+        }
+        crate::file_access::check_write_canonical(file.path()).map_err(EngineError::Io)
+    })();
+    if let Err(err) = checked {
+        if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
+            file.disable_cleanup(false);
+        }
+        return Err(err);
+    }
+    if !verify_export(file.as_file(), file.path())? {
+        return Err(EngineError::Io("Export destination changed".into()));
+    }
+    let staging = file.path().to_owned();
+    // Publish beside the verified staging entry, even for an aliased parent.
+    let target = staging.with_file_name(path.file_name().ok_or_else(|| EngineError::Io("Invalid export name".into()))?);
+    crate::file_access::check_write_canonical(&target).map_err(EngineError::Io)?;
+    let published = file.persist_noclobber(&target).map_err(|mut e| {
+        if matches!(verify_export(e.file.as_file(), e.file.path()), Ok(true)) {
+            e.file.disable_cleanup(false);
+        }
+        EngineError::Io(e.error.to_string())
+    })?;
+    // Publication cannot be rolled back safely. Never unlink the public path.
+    Ok(match verify_export(&published, path) {
+        Ok(true) => match std::fs::symlink_metadata(&staging) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            _ => Some("Export published. Check the destination folder for a leftover staging file.".into()),
+        },
+        Ok(false) => return Err(EngineError::Io("Export name occupied but destination changed. Inspect it before using it.".into())),
+        Err(err) => Some(format!("Export published at {} but could not verify destination identity: {err}", path.display())),
+    })
+}
+
+#[cfg(all(test, any(unix, windows)))]
+#[test]
+fn waveform_publish_checks_the_open_file_and_never_replaces_output() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("output.wav");
+    let mut tmp = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+    tmp.write_all(b"original").unwrap();
+    std::fs::rename(tmp.path(), dir.path().join("moved")).unwrap();
+    std::fs::write(tmp.path(), b"other").unwrap();
+    let replacement = tmp.path().to_owned();
+    assert!(publish_staged(tmp, &path).is_err());
+    assert_eq!(std::fs::read(replacement).unwrap(), b"other");
+    assert!(!path.exists());
+    publish_new(&path, b"first").unwrap();
+    assert!(publish_new(&path, b"second").is_err());
+    assert_eq!(std::fs::read(path).unwrap(), b"first");
+}
+
+// Keep failed writes private. Never unlink the public destination by name.
+fn publish_new(path: &Path, bytes: &[u8]) -> Result<Option<String>> {
+    let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    check_export_slot(path, dir)?;
+    let tmp = stage_bytes(dir, bytes)?;
+    let warning = publish_staged(tmp, path)?;
+    #[cfg(unix)]
+    if let Err(e) = std::fs::File::open(dir).and_then(|f| f.sync_all()) {
+        return Ok(Some(format!("{} Export published but directory sync failed: {e}", warning.unwrap_or_default())));
+    }
+    Ok(warning)
+}
+
 mod bundle;
 mod import;
+pub(crate) fn adopt_wave_audio(s: &mut Session, name: &str, audio: Arc<SourceAudio>) -> SourceId {
+    import::add_source_audio(s, name, audio, None, FileFormat::Wav)
+}
 #[cfg(any(unix, windows))]
 pub mod managed;
 mod midi;
