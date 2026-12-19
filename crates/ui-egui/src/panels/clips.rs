@@ -1,4 +1,4 @@
-use super::{Align2, ClipId, Rect, Sense, SoundApp, SourceId, Tokens, Ui, bold, json, panel_header, pos2, regular, rgb, vec2, with_pending_offset};
+use super::{ClipId, Rect, Sense, SoundApp, SourceId, Tokens, Ui, bold, json, panel_header, pos2, regular, rgb, vec2, with_pending_offset};
 
 /// One row of the clip list: a whole file, or a clip on a track (positions in the session).
 #[derive(Clone, Copy)]
@@ -14,17 +14,52 @@ struct ClipRows {
     revision: u64,
     filter: String,
     rows: std::sync::Arc<Vec<ClipRow>>,
+    numbers: std::sync::Arc<std::collections::HashMap<u64, usize>>,
 }
 
-fn clip_rows(s: &soundcraft_model::Session, needle: &str) -> Vec<ClipRow> {
+/// For each clip whose name another clip also has: its number among the clips of that name, from 1, in track order.
+/// The list shows it after the name, so clips of one name tell apart; filtering keeps each clip's number.
+/// A number whose label another clip already has as its own name (`Kick (1)`) is skipped, so no two rows read the same.
+fn repeated_name_numbers(s: &soundcraft_model::Session) -> std::collections::HashMap<u64, usize> {
+    let clips = || s.tracks.iter().flat_map(|tr| tr.clips().iter());
+    let mut total: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for c in clips() {
+        *total.entry(c.name.as_str()).or_default() += 1;
+    }
+    let mut seen: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    let mut numbers = std::collections::HashMap::new();
+    for c in clips().filter(|c| total.get(c.name.as_str()).is_some_and(|&n| n > 1)) {
+        let n = seen.entry(c.name.as_str()).or_default();
+        *n += 1;
+        while total.contains_key(row_name(&c.name, Some(*n)).as_str()) {
+            *n += 1;
+        }
+        numbers.insert(c.id.0, *n);
+    }
+    numbers
+}
+
+/// The name a clip row shows: the clip's name, numbered when another clip has the same name.
+fn row_name(name: &str, number: Option<usize>) -> String {
+    match number {
+        Some(n) => crate::localized_format!("{name} ({n})", name = name, n = n),
+        None => name.to_string(),
+    }
+}
+
+/// The rows whose shown name holds `needle` (lower case): a numbered clip matches by its number too.
+fn clip_rows(s: &soundcraft_model::Session, needle: &str, numbers: &std::collections::HashMap<u64, usize>) -> Vec<ClipRow> {
     let shown = |name: &str| needle.is_empty() || name.to_lowercase().contains(needle);
     // Whole files first (bold), then clips on tracks.
     let sources =
         s.sources.iter().enumerate().filter(|(_, src)| shown(&format!("{} ({}ch)", src.name, src.channels))).map(|(i, _)| ClipRow::Source(i));
-    let clips =
-        s.tracks.iter().enumerate().flat_map(|(track, tr)| {
-            tr.clips().iter().enumerate().filter(|(_, c)| shown(&c.name)).map(move |(clip, _)| ClipRow::Clip { track, clip })
-        });
+    let clips = s.tracks.iter().enumerate().flat_map(|(track, tr)| {
+        tr.clips()
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| shown(&row_name(&c.name, numbers.get(&c.id.0).copied())))
+            .map(move |(clip, _)| ClipRow::Clip { track, clip })
+    });
     sources.chain(clips).collect()
 }
 
@@ -44,37 +79,46 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
     let rkey = egui::Id::unique("clip_rows");
     let revision = app.engine.revision;
     let cached = ui.ctx().memory(|m| m.data.get_temp::<ClipRows>(rkey)).filter(|c| c.revision == revision && c.filter == needle);
-    let rows = match cached {
-        Some(c) => c.rows,
+    let (rows, numbers) = match cached {
+        Some(c) => (c.rows, c.numbers),
         None => {
-            let rows = std::sync::Arc::new(clip_rows(app.engine.session(), &needle));
-            ui.ctx().memory_mut(|m| m.data.insert_temp(rkey, ClipRows { revision, filter: needle, rows: rows.clone() }));
-            rows
+            let numbers = std::sync::Arc::new(repeated_name_numbers(app.engine.session()));
+            let rows = std::sync::Arc::new(clip_rows(app.engine.session(), &needle, &numbers));
+            let cache = ClipRows { revision, filter: needle, rows: rows.clone(), numbers: numbers.clone() };
+            ui.ctx().memory_mut(|m| m.data.insert_temp(rkey, cache));
+            (rows, numbers)
         }
     };
     let row_h = 17.0;
     let clips_area = with_pending_offset(egui::ScrollArea::vertical().id_salt("clips_scroll"), ui, "clips_scroll");
     clips_area.auto_shrink([false, false]).show_rows(ui, row_h, rows.len(), |ui, shown| {
         // Only the rows in view: what they show is read now, before any of them acts on the session.
-        let items: Vec<(u64, String, bool, [u8; 3], bool)> = {
+        // (id, shown name, the clip's own name, whole file, colour, selected)
+        let items: Vec<(u64, String, String, bool, [u8; 3], bool)> = {
             let s = app.engine.session();
             rows.get(shown)
                 .unwrap_or_default()
                 .iter()
                 .filter_map(|row| match *row {
                     ClipRow::Source(i) => s.sources.get(i).map(|src| {
-                        (src.id.0, format!("{} ({}ch)", src.name, src.channels), true, [150, 150, 150], s.edit.selected_sources.contains(&src.id))
+                        let name = format!("{} ({}ch)", src.name, src.channels);
+                        (src.id.0, name.clone(), name, true, [150, 150, 150], s.edit.selected_sources.contains(&src.id))
                     }),
                     ClipRow::Clip { track, clip } => {
                         let tr = s.tracks.get(track)?;
                         let c = tr.clips().get(clip)?;
-                        Some((c.id.0, c.name.clone(), false, c.color.unwrap_or(tr.color), s.edit.selected_clips.contains(&c.id)))
+                        let name = row_name(&c.name, numbers.get(&c.id.0).copied());
+                        Some((c.id.0, name, c.name.clone(), false, c.color.unwrap_or(tr.color), s.edit.selected_clips.contains(&c.id)))
                     }
                 })
                 .collect()
         };
-        for (id, name, whole, color, selected) in items {
+        for (id, name, own, whole, color, selected) in items {
             let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), row_h), if whole { Sense::click_and_drag() } else { Sense::click() });
+            // A painted row: screen readers get its shown name and whether it is selected (a list option is
+            // selected, not toggled, so the state is set on the node itself).
+            resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::ListBoxOption, true, &name));
+            ui.ctx().accesskit_node_builder(resp.id, |node| node.set_selected(selected));
             resp.context_menu(|ui| {
                 if whole {
                     if ui.button(crate::localization::text("Place on New Track")).clicked() {
@@ -113,18 +157,44 @@ pub fn clip_list(app: &mut SoundApp, ui: &mut Ui) {
                 ui.painter().rect_filled(r, 0.0, t.row_selected);
             }
             ui.painter().rect_filled(Rect::from_min_size(pos2(r.min.x + 6.0, r.min.y + 4.0), vec2(9.0, 9.0)), 1.0, rgb(color));
-            ui.painter().with_clip_rect(r).text(
-                pos2(r.min.x + 22.0, r.center().y),
-                Align2::LEFT_CENTER,
-                &name,
-                if whole { bold(11.0) } else { regular(11.0) },
-                t.text,
-            );
+            let left = r.min.x + 22.0;
+            let font = if whole { bold(11.0) } else { regular(11.0) };
+            let (head, tail) = row_galleys(ui.painter(), &name, &own, font, t.text, r.max.x - left - 4.0);
+            let painter = ui.painter().with_clip_rect(r);
+            painter.galley(pos2(left, r.center().y - head.size().y / 2.0), head.clone(), t.text);
+            painter.galley(pos2(left + head.size().x, r.center().y - tail.size().y / 2.0), tail, t.text);
             if resp.clicked() {
                 let _ = app.run("edit.select", if whole { json!({"sources": [id]}) } else { json!({"clips": [id]}) });
             }
         }
+        // The rows are the options of one list, named for screen readers (a widget's node hangs under its Ui's unique id).
+        ui.ctx().accesskit_node_builder(ui.unique_id(), |node| {
+            node.set_role(egui::accesskit::Role::ListBox);
+            node.set_label(crate::localization::text("Clips"));
+        });
     });
+}
+
+/// A row's text laid out in `room` points: the clip's own name, shortened with "…" when it doesn't fit, then what the
+/// shown name adds after it (the number of a repeated name), which always stays whole so rows of one name never look
+/// the same. A shown name that doesn't start with the clip's name (a translation that puts the number first) is
+/// shortened as one piece.
+fn row_galleys(
+    painter: &egui::Painter,
+    shown: &str,
+    own: &str,
+    font: egui::FontId,
+    color: egui::Color32,
+    room: f32,
+) -> (std::sync::Arc<egui::Galley>, std::sync::Arc<egui::Galley>) {
+    let (head, tail) = match shown.strip_prefix(own) {
+        Some(tail) if !own.is_empty() => (own, tail),
+        _ => (shown, ""),
+    };
+    let tail = painter.layout_no_wrap(tail.to_owned(), font.clone(), color);
+    let mut job = egui::text::LayoutJob::simple_singleline(head.to_owned(), font, color);
+    job.wrap = egui::text::TextWrapping::truncate_at_width((room - tail.size().x).max(0.0));
+    (painter.layout_job(job), tail)
 }
 
 #[cfg(test)]
@@ -150,8 +220,87 @@ mod tests {
                 })
                 .collect()
         };
-        assert_eq!(names(clip_rows(&s, "")), ["Kick 1", "Snare 1", "Kick 2", "Tom"]);
-        assert_eq!(names(clip_rows(&s, "kick")), ["Kick 1", "Kick 2"]);
-        assert!(clip_rows(&s, "cowbell").is_empty());
+        let none = std::collections::HashMap::new();
+        assert_eq!(names(clip_rows(&s, "", &none)), ["Kick 1", "Snare 1", "Kick 2", "Tom"]);
+        assert_eq!(names(clip_rows(&s, "kick", &none)), ["Kick 1", "Kick 2"]);
+        assert!(clip_rows(&s, "cowbell", &none).is_empty());
+    }
+
+    #[test]
+    fn clips_sharing_a_name_get_distinct_numbers_in_track_order_and_unique_names_none() {
+        let mut s = Session::default();
+        let mut ids = Vec::new();
+        for names in [["Kick", "Snare"], ["Kick", "Tom"], ["Kick", "Snare"]] {
+            let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+            for (i, n) in names.into_iter().enumerate() {
+                let c = Clip::audio(s.new_clip_id(), n, SourceId(1), 0, i as i64 * 100, 100);
+                ids.push((n, c.id.0));
+                s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(c);
+            }
+        }
+        let numbers = repeated_name_numbers(&s);
+        let shown: Vec<String> = ids.iter().map(|(n, id)| row_name(n, numbers.get(id).copied())).collect();
+        let distinct: std::collections::HashSet<&String> = shown.iter().collect();
+        assert_eq!(distinct.len(), shown.len(), "no two rows read the same: {shown:?}");
+        let tom = ids.iter().position(|(n, _)| *n == "Tom").unwrap();
+        assert_eq!(shown[tom], "Tom", "a name no other clip has stays as it is");
+        let kicks: Vec<usize> = ids.iter().filter(|(n, _)| *n == "Kick").map(|(_, id)| numbers[id]).collect();
+        assert!(kicks.windows(2).all(|w| w[0] < w[1]), "numbers rise in track order: {kicks:?}");
+        assert!(shown.iter().all(|row| ids.iter().any(|(n, _)| row.starts_with(n))), "each row starts with the clip's name");
+    }
+
+    /// A session of one track holding clips with these names; returns it and the clip ids in order.
+    fn session_of(names: &[&str]) -> (Session, Vec<u64>) {
+        let mut s = Session::default();
+        let t = s.add_track(TrackKind::Audio, ChannelFormat::Mono, None);
+        let mut ids = Vec::new();
+        for (i, n) in names.iter().enumerate() {
+            let c = Clip::audio(s.new_clip_id(), *n, SourceId(1), 0, i as i64 * 100, 100);
+            ids.push(c.id.0);
+            s.track_mut(t).unwrap().playlist_mut().unwrap().clips.push(c);
+        }
+        (s, ids)
+    }
+
+    #[test]
+    fn a_long_name_is_shortened_but_its_number_stays_whole() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let own = "A very long take name recorded late at night";
+            let shown = row_name(own, Some(12));
+            let fit = |room| row_galleys(ui.painter(), &shown, own, regular(11.0), egui::Color32::WHITE, room);
+            let (head, tail) = fit(80.0);
+            assert_eq!(tail.text(), &shown[own.len()..], "the number is laid out whole");
+            assert!(head.size().x + tail.size().x <= 80.0 + 0.5, "name and number fit the row together");
+            assert!(head.elided, "the name gives way to the number");
+            let (head, _) = fit(1000.0);
+            assert!(!head.elided, "a name that fits is not shortened");
+        });
+        output.textures_delta.clear();
+    }
+
+    #[test]
+    fn a_number_never_repeats_a_name_a_clip_already_has() {
+        let names = ["Kick", "Kick", "Kick (1)"];
+        let (s, ids) = session_of(&names);
+        let numbers = repeated_name_numbers(&s);
+        let shown: Vec<String> = names.iter().zip(&ids).map(|(n, id)| row_name(n, numbers.get(id).copied())).collect();
+        let distinct: std::collections::HashSet<&String> = shown.iter().collect();
+        assert_eq!(distinct.len(), shown.len(), "no two rows read the same: {shown:?}");
+    }
+
+    #[test]
+    fn the_filter_finds_a_clip_by_its_shown_number() {
+        let (s, ids) = session_of(&["Kick", "Kick", "Snare"]);
+        let numbers = repeated_name_numbers(&s);
+        let second = row_name("Kick", numbers.get(&ids[1]).copied()).to_lowercase();
+        let found: Vec<usize> = clip_rows(&s, &second, &numbers)
+            .into_iter()
+            .filter_map(|r| match r {
+                ClipRow::Clip { clip, .. } => Some(clip),
+                ClipRow::Source(_) => None,
+            })
+            .collect();
+        assert_eq!(found, [1], "only the row showing that name: {second}");
     }
 }

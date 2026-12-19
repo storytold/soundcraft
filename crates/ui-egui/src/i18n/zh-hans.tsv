@@ -1347,6 +1347,7 @@ automation	trim	微调
 	“{}” already exists. Do you want to replace it?	“{}”已存在。要替换吗？
 	Opened {name}	已打开 {name}
 	Opened {name} ({missing} missing media)	已打开 {name}（缺少 {missing} 个媒体文件）
+	{name} ({n})	{name}（{n}）
 	Could not open {path}: {e}	无法打开 {path}：{e}
 	{path}\nnot found	{path}\n未找到
 	{}  (missing)	{}  （缺失）
