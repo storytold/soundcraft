@@ -300,7 +300,7 @@ pub fn scan_in_background() -> ScanState {
 
 /// Adds a folder to the search path and returns how many plugins the files read hold (a file that changed while its
 /// code is loaded isn't read again, and isn't counted). A cached scan takes the folder's plugins now; with none
-/// cached, the next scan reads the folder with every other root.
+/// cached, every root is scanned now, this folder's files kept as just read.
 pub fn add_search_dir(dir: &Path) -> usize {
     api::add_search_dir(dir)
 }

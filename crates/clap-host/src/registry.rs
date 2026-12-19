@@ -845,12 +845,18 @@ pub fn add_search_dir(dir: &Path) -> usize {
         }
     }
     publish_added(&mut r);
+    // With no cached scan, the scan the next lookup would run reads every root now, the folder's files kept as just
+    // read: a caller that only reads the cache finds the folder's plugins at once, and no other root's is hidden.
+    if r.scanned.is_none() {
+        let force = std::mem::take(&mut r.force_next);
+        drop(scan_into(r, true, force));
+    }
     ids.len()
 }
 
 /// Publishes what a folder added to the cache, once for the folder rather than once per file. With no cached scan
-/// (none yet, or one dropped by `set_system_folders`) no list is published, only the change: the next lookup scans
-/// every root, this folder included, and publishing only this folder's plugins would hide the others until a rescan.
+/// (none yet, or one dropped by `set_system_folders`) no list is published, only the change: publishing only this
+/// folder's plugins would hide the other roots' until a rescan, so `add_search_dir` then scans every root.
 fn publish_added(r: &mut Registry) {
     if r.scanned.is_some() {
         r.publish_merged();
