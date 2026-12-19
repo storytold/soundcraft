@@ -71,33 +71,50 @@ impl Budget {
     }
 }
 
-fn metadata_suffix(key: &str, id: ClipId) -> Option<String> {
-    for family in ["clip_fx", "elastic"] {
-        let prefix = format!("{family}.{}.", id.0);
-        if let Some(suffix) = key.strip_prefix(&prefix) {
-            return Some(format!("{family}.{{id}}.{suffix}"));
+struct ClipMetadataKey<'a> {
+    owner: u64,
+    before_owner: &'static str,
+    after_owner: &'a str,
+}
+
+impl<'a> ClipMetadataKey<'a> {
+    fn parse(key: &'a str) -> Option<Self> {
+        let (before_owner, owner, after_owner) = metadata_parts(key)?;
+        let first = *owner.as_bytes().first()?;
+        // Keys we can copy must spell the ID exactly as its decimal Display does.
+        if !first.is_ascii_digit() || (first == b'0' && owner.len() > 1) {
+            return None;
+        }
+        Some(Self { owner: owner.parse().ok()?, before_owner, after_owner })
+    }
+
+    fn for_clip(&self, id: ClipId) -> String {
+        format!("{}{}{}", self.before_owner, id.0, self.after_owner)
+    }
+}
+
+fn metadata_parts(key: &str) -> Option<(&'static str, &str, &str)> {
+    for prefix in ["clip_fx.bypass.", "clip.bpm.", "clip.len0.", "clip.pitch."] {
+        if let Some(id) = key.strip_prefix(prefix) {
+            return Some((prefix, id, ""));
         }
     }
-    for family in ["clip.bpm", "clip.len0", "clip.pitch", "clip_fx.bypass"] {
-        if key == format!("{family}.{}", id.0) {
-            return Some(format!("{family}.{{id}}"));
+    for prefix in ["clip_fx.", "elastic."] {
+        if let Some(rest) = key.strip_prefix(prefix) {
+            let (id, _) = rest.split_once('.')?;
+            return Some((prefix, id, &rest[id.len()..]));
         }
     }
     None
 }
 
 fn metadata_owner(key: &str) -> Option<u64> {
-    for prefix in ["clip_fx.bypass.", "clip.bpm.", "clip.len0.", "clip.pitch."] {
-        if let Some(rest) = key.strip_prefix(prefix) {
-            return rest.parse().ok();
-        }
-    }
-    for prefix in ["clip_fx.", "elastic."] {
-        if let Some(rest) = key.strip_prefix(prefix) {
-            return rest.split_once('.').and_then(|(id, _)| id.parse().ok());
-        }
-    }
-    None
+    // Reserve even a non-canonically spelled numeric owner when allocating IDs.
+    metadata_parts(key)?.1.parse().ok()
+}
+
+fn clip_owns_metadata(key: &str, id: ClipId) -> bool {
+    ClipMetadataKey::parse(key).is_some_and(|metadata| metadata.owner == id.0)
 }
 
 fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
@@ -123,7 +140,7 @@ fn clip_cost(s: &Session, c: &Clip) -> Result<(usize, usize, usize)> {
         .ok_or_else(|| unsupported("clip size overflow"))?;
     let mut metadata = 0;
     for key in s.edit.values.keys().chain(s.edit.flags.iter()) {
-        if metadata_suffix(key, c.id).is_some() {
+        if clip_owns_metadata(key, c.id) {
             metadata += 1;
             bytes = bytes.checked_add(key.len().saturating_add(128)).ok_or_else(|| unsupported("metadata size overflow"))?;
         }
@@ -203,7 +220,7 @@ fn check_clip(s: &Session, c: &Clip) -> Result<()> {
         ClipContent::Video { .. } => return Err(unsupported("video repetition is not supported by this planner")),
     }
     for (key, value) in &s.edit.values {
-        if metadata_suffix(key, c.id).is_some() && !value.is_finite() {
+        if clip_owns_metadata(key, c.id) && !value.is_finite() {
             return Err(unsupported("clip metadata contains a nonfinite value"));
         }
     }
@@ -217,7 +234,7 @@ fn check_fragment(s: &Session, c: &Clip, range: Range) -> Result<()> {
     }
     // Per-clip effect, elastic and saved-performance settings describe the whole clip,
     // so a piece can't carry them.
-    if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| metadata_suffix(key, c.id).is_some()) {
+    if s.midi_originals.contains_key(&c.id.0) || s.edit.values.keys().chain(s.edit.flags.iter()).any(|key| clip_owns_metadata(key, c.id)) {
         return Err(unsupported("a piece of a clip with clip effects or a saved performance cannot be copied or split safely"));
     }
     Ok(())
@@ -335,9 +352,7 @@ struct Plan {
     tracks: Vec<TrackPlan>,
     mappings: Vec<(ClipId, ClipId)>,
     removed: BTreeSet<ClipId>,
-    values: Vec<(String, f64)>,
-    flags: Vec<String>,
-    performances: Vec<(u64, soundcraft_midi::Sequence)>,
+    metadata: CopiedClipMetadata,
     next_id: u64,
     selection: Range,
     selected_clips: Vec<ClipId>,
@@ -722,26 +737,107 @@ fn place_copies(s: &Session, c: &Clip, span: Span, positions: &[i64], ids: &mut 
     Ok(copied_ids)
 }
 
-/// Give every new clip identity the per-clip settings and saved performance of the clip it came from.
-fn map_metadata(s: &Session, plan: &mut Plan) -> Result<()> {
-    for (old, new) in &plan.mappings {
+fn metadata_targets<'key, 'copies, T>(key: &'key str, copies: &'copies BTreeMap<u64, T>) -> Option<(ClipMetadataKey<'key>, &'copies T)> {
+    let key = ClipMetadataKey::parse(key)?;
+    let targets = copies.get(&key.owner)?;
+    Some((key, targets))
+}
+
+fn clip_metadata_count(s: &Session) -> usize {
+    s.edit.values.len().saturating_add(s.edit.flags.len())
+}
+
+fn duplicate_track_metadata_limit() -> EngineError {
+    cmd::bad("track.duplicate", "resulting clip metadata exceeds 65536 entries")
+}
+
+/// Check the playlist metadata count before the command changes the document.
+pub(crate) fn check_duplicate_track_metadata(s: &Session, tracks: &[TrackId]) -> Result<()> {
+    let existing = clip_metadata_count(s);
+    if existing == 0 {
+        return Ok(());
+    }
+
+    let mut copies = BTreeMap::<u64, usize>::new();
+    let mut most_copies = 0;
+    for track in tracks.iter().filter_map(|id| s.track(*id)) {
+        for clip in track.playlists.iter().flat_map(|playlist| &playlist.clips) {
+            let count = copies.entry(clip.id.0).or_default();
+            *count += 1;
+            most_copies = most_copies.max(*count);
+        }
+    }
+
+    let mut remaining = MAX_METADATA.saturating_sub(existing);
+    // Each metadata key belongs to at most one clip ID. Scan the keys only if
+    // the upper bound across all keys can't prove there is room.
+    if existing.saturating_mul(most_copies) <= remaining {
+        return Ok(());
+    }
+    for key in s.edit.values.keys().chain(s.edit.flags.iter()) {
+        if let Some((_, count)) = metadata_targets(key, &copies) {
+            remaining = remaining.checked_sub(*count).ok_or_else(duplicate_track_metadata_limit)?;
+        }
+    }
+    Ok(())
+}
+
+/// Settings stored by clip ID instead of in the clip record.
+#[derive(Default)]
+struct CopiedClipMetadata {
+    values: Vec<(String, f64)>,
+    flags: Vec<String>,
+    performances: Vec<(u64, soundcraft_midi::Sequence)>,
+}
+
+impl CopiedClipMetadata {
+    fn collect(s: &Session, mappings: &[(ClipId, ClipId)], capacity_error: impl Fn() -> EngineError) -> Result<Self> {
+        let mut copies = BTreeMap::<u64, Vec<ClipId>>::new();
+        for (old, new) in mappings {
+            copies.entry(old.0).or_default().push(*new);
+        }
+        let mut metadata = Self::default();
+        if copies.is_empty() {
+            return Ok(metadata);
+        }
+
+        let remaining = MAX_METADATA.saturating_sub(clip_metadata_count(s));
+        let check_capacity = |used: usize, additional: usize| {
+            if used.saturating_add(additional) > remaining {
+                return Err(capacity_error());
+            }
+            Ok(())
+        };
         for (key, value) in &s.edit.values {
-            if let Some(template) = metadata_suffix(key, *old) {
-                plan.values.push((template.replacen("{id}", &new.0.to_string(), 1), *value));
+            if let Some((metadata_key, targets)) = metadata_targets(key, &copies) {
+                check_capacity(metadata.values.len(), targets.len())?;
+                metadata.values.extend(targets.iter().map(|id| (metadata_key.for_clip(*id), *value)));
             }
         }
         for key in &s.edit.flags {
-            if let Some(template) = metadata_suffix(key, *old) {
-                plan.flags.push(template.replacen("{id}", &new.0.to_string(), 1));
+            if let Some((metadata_key, targets)) = metadata_targets(key, &copies) {
+                check_capacity(metadata.values.len().saturating_add(metadata.flags.len()), targets.len())?;
+                metadata.flags.extend(targets.iter().map(|id| metadata_key.for_clip(*id)));
             }
         }
-        if let Some(sequence) = s.midi_originals.get(&old.0) {
-            plan.performances.push((new.0, sequence.clone()));
+        for (old, targets) in copies {
+            if let Some(performance) = s.midi_originals.get(&old) {
+                metadata.performances.extend(targets.into_iter().map(|id| (id.0, performance.clone())));
+            }
         }
+        Ok(metadata)
     }
-    if plan.values.len().saturating_add(plan.flags.len()).saturating_add(s.edit.values.len()).saturating_add(s.edit.flags.len()) > MAX_METADATA {
-        return Err(unsupported("resulting clip metadata exceeds 65536 entries"));
+
+    fn install(self, s: &mut Session) {
+        s.edit.values.extend(self.values);
+        s.edit.flags.extend(self.flags);
+        s.midi_originals.extend(self.performances);
     }
+}
+
+/// Copy the settings of whole clips to IDs allocated by a track duplication.
+pub(crate) fn duplicate_whole_clip_metadata(s: &mut Session, mappings: &[(ClipId, ClipId)]) -> Result<()> {
+    CopiedClipMetadata::collect(s, mappings, duplicate_track_metadata_limit)?.install(s);
     Ok(())
 }
 
@@ -768,7 +864,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
     if targets.is_empty() {
         return Err(unsupported("no selected track is of a kind that holds clips"));
     }
-    if targets.len() > MAX_TRACKS || s.edit.values.len().saturating_add(s.edit.flags.len()) > MAX_METADATA {
+    if targets.len() > MAX_TRACKS || clip_metadata_count(s) > MAX_METADATA {
         return Err(unsupported("target or metadata limit exceeded"));
     }
     let Inventory { all_ids, first_id } = inventory(s)?;
@@ -810,9 +906,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         tracks: Vec::new(),
         mappings: Vec::new(),
         removed: BTreeSet::new(),
-        values: Vec::new(),
-        flags: Vec::new(),
-        performances: Vec::new(),
+        metadata: CopiedClipMetadata::default(),
         next_id: first_id,
         selection: range,
         selected_clips: Vec::new(),
@@ -841,7 +935,7 @@ fn prepare(e: &Engine, p: &Value, kind: Kind) -> Result<Plan> {
         };
         plan.tracks.push(TrackPlan { id, clips, automation });
     }
-    map_metadata(s, &mut plan)?;
+    plan.metadata = CopiedClipMetadata::collect(s, &plan.mappings, || unsupported("resulting clip metadata exceeds 65536 entries"))?;
     plan.next_id = ids.next;
     plan.selection = match kind {
         Kind::Duplicate => destination,
@@ -875,12 +969,10 @@ pub(crate) fn run(e: &mut Engine, p: &Value, kind: Kind) -> Result<Value> {
             }
         }
     }
-    s.edit.values.retain(|key, _| !plan.removed.iter().any(|id| metadata_suffix(key, *id).is_some()));
-    s.edit.flags.retain(|key| !plan.removed.iter().any(|id| metadata_suffix(key, *id).is_some()));
+    s.edit.values.retain(|key, _| !ClipMetadataKey::parse(key).is_some_and(|key| plan.removed.contains(&ClipId(key.owner))));
+    s.edit.flags.retain(|key| !ClipMetadataKey::parse(key).is_some_and(|key| plan.removed.contains(&ClipId(key.owner))));
     s.midi_originals.retain(|id, _| !plan.removed.contains(&ClipId(*id)));
-    s.edit.values.extend(plan.values);
-    s.edit.flags.extend(plan.flags);
-    s.midi_originals.extend(plan.performances);
+    plan.metadata.install(s);
     s.next_id = plan.next_id;
     s.edit.selection = plan.selection;
     s.edit.selected_clips = plan.selected_clips;

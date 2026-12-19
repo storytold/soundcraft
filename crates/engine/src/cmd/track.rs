@@ -889,8 +889,12 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
     let (pl, auto, ins, snd) =
         (bool_or(p, "playlists", true), bool_or(p, "automation", true), bool_or(p, "inserts", true), bool_or(p, "sends", true));
     let groups = bool_or(p, "groups", false);
+    if pl {
+        crate::selection_repeat::check_duplicate_track_metadata(e.session(), &tracks)?;
+    }
     let s = e.session_mut();
     let mut out = Vec::new();
+    let mut copied_clips = Vec::new();
     for t in tracks {
         let Some(idx) = s.track_index(t) else { continue };
         let Some(mut nt) = s.tracks.get(idx).cloned() else { continue };
@@ -903,7 +907,9 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         } else {
             for p in &mut nt.playlists {
                 for c in &mut p.clips {
-                    c.id = s.new_clip_id();
+                    let copied_id = s.new_clip_id();
+                    copied_clips.push((c.id, copied_id));
+                    c.id = copied_id;
                 }
             }
         }
@@ -927,6 +933,7 @@ fn duplicate(e: &mut Engine, p: &Value) -> Result<Value> {
         // A folder's copy lands after the folder's members: `Engine::execute` restores folder order.
         s.tracks.insert((idx + 1).min(s.tracks.len()), nt);
     }
+    crate::selection_repeat::duplicate_whole_clip_metadata(s, &copied_clips)?;
     s.edit.selected_tracks = out.clone();
     Ok(json!({"tracks": out}))
 }
@@ -1872,6 +1879,160 @@ mod tests {
         assert!(e.redo());
         assert_eq!(e.session().groups, expected);
         assert_eq!(e.session().edit.selected_tracks, ids);
+    }
+
+    #[test]
+    fn duplicate_playlists_keep_clip_settings_and_midi_restore_data_on_fresh_ids() {
+        let mut e = crate::demo::demo_engine();
+        e.execute("track.playlist_duplicate", &json!({"track": "Pad"})).unwrap();
+        let s = e.session_mut();
+        let pad = s.track_by_name("Pad").unwrap();
+        let old_audio: Vec<_> = pad.playlists.iter().map(|playlist| playlist.clips[0].id).collect();
+        let old_midi = s.track_by_name("Keys").unwrap().clips()[0].id;
+        let ClipContent::Midi { sequence } = &mut s.find_clip_mut(old_midi).unwrap().content else {
+            panic!("instrument fixture needs a MIDI performance");
+        };
+        let original = sequence.clone();
+        sequence.notes[0].velocity = if sequence.notes[0].velocity == 1 { 2 } else { 1 };
+        let edited = sequence.clone();
+        s.midi_originals.insert(old_midi.0, original.clone());
+        for (idx, id) in old_audio.iter().enumerate() {
+            s.edit.values.insert(format!("clip_fx.{}.gain", id.0), -6.0 - idx as f64);
+            s.edit.values.insert(format!("elastic.{}.test", id.0), 2.0);
+            s.edit.values.insert(format!("elastic.{}.literal.{{id}}", id.0), 3.0);
+            s.edit.values.insert(format!("clip.bpm.{}", id.0), 120.0);
+            s.edit.values.insert(format!("clip_fx.0{}.legacy", id.0), 17.0);
+        }
+        s.edit.set_flag(&format!("clip_fx.bypass.{}", old_audio[1].0), true);
+        let before = e.session_arc();
+        let undo = e.undo_history().len();
+
+        e.execute("track.duplicate", &json!({"tracks": ["Pad", "Keys"], "playlists": true})).unwrap();
+        let s = e.session();
+        let pad_copy = s.track_by_name("Pad.dup").unwrap();
+        let midi_copy = s.track_by_name("Keys.dup").unwrap().clips()[0].id;
+        let copied_audio: Vec<_> = pad_copy.playlists.iter().map(|playlist| playlist.clips[0].id).collect();
+        assert_ne!(midi_copy, old_midi);
+        assert_eq!(s.midi_originals.get(&old_midi.0), Some(&original));
+        assert_eq!(copied_audio.len(), old_audio.len());
+        for (idx, (old, new)) in old_audio.iter().zip(&copied_audio).enumerate() {
+            assert_ne!(old, new);
+            for (key, value) in [
+                (format!("clip_fx.{}.gain", new.0), -6.0 - idx as f64),
+                (format!("elastic.{}.test", new.0), 2.0),
+                (format!("elastic.{}.literal.{{id}}", new.0), 3.0),
+                (format!("clip.bpm.{}", new.0), 120.0),
+            ] {
+                assert_eq!(s.edit.values.get(&key), Some(&value), "{key}");
+            }
+            assert_eq!(s.edit.flag(&format!("clip_fx.bypass.{}", new.0)), idx == 1);
+            assert_eq!(s.edit.values.get(&format!("clip_fx.0{}.legacy", old.0)), Some(&17.0));
+            assert!(!s.edit.values.contains_key(&format!("clip_fx.{}.legacy", new.0)));
+        }
+        assert_eq!(e.undo_history().len(), undo + 1);
+        assert!(e.undo());
+        assert_eq!(e.session().edit.values, before.edit.values);
+        assert_eq!(e.session().edit.flags, before.edit.flags);
+        assert_eq!(e.session().midi_originals, before.midi_originals);
+        assert!(e.redo());
+        assert_eq!(&e.session().find_clip(midi_copy).unwrap().1.content, &ClipContent::Midi { sequence: edited.clone() });
+        let restored = e.execute("event.restore_performance", &json!({"clips": [midi_copy.0]})).unwrap();
+        assert_eq!(restored["clips"], 1, "the copied clip can restore its saved performance after redo");
+        assert_eq!(e.session().midi_originals.get(&midi_copy.0), Some(&original));
+        assert_eq!(&e.session().find_clip(midi_copy).unwrap().1.content, &ClipContent::Midi { sequence: original });
+        assert_eq!(&e.session().find_clip(old_midi).unwrap().1.content, &ClipContent::Midi { sequence: edited.clone() });
+        assert!(e.undo());
+        assert_eq!(&e.session().find_clip(midi_copy).unwrap().1.content, &ClipContent::Midi { sequence: edited });
+        assert!(e.undo());
+
+        e.execute("track.duplicate", &json!({"tracks": ["Pad", "Keys"], "playlists": false})).unwrap();
+        let s = e.session();
+        assert!(s.track_by_name("Pad.dup").unwrap().playlists.iter().all(|playlist| playlist.clips.is_empty()));
+        assert!(s.track_by_name("Keys.dup").unwrap().clips().is_empty());
+        assert_eq!(s.edit.values, before.edit.values);
+        assert_eq!(s.edit.flags, before.edit.flags);
+        assert_eq!(s.midi_originals, before.midi_originals);
+    }
+
+    #[test]
+    fn copied_inactive_playlist_keeps_its_saved_midi_performance_after_reopen() {
+        use soundcraft_midi::{Note, Sequence};
+        use soundcraft_model::{ChannelFormat, Clip, Session, TrackKind};
+
+        let mut session = Session::default();
+        let source = session.add_track(TrackKind::Midi, ChannelFormat::Mono, Some("MIDI source"));
+        let mut e = crate::Engine::new(session);
+        e.execute("track.playlist_new", &json!({"track": source.0, "name": "Second take"})).unwrap();
+        let mut performance = Sequence::default();
+        performance.notes.push(Note { pitch: 60, velocity: 96, release_velocity: 64, channel: 0, start: 0, length: 960 });
+        let mut edited = performance.clone();
+        edited.notes[0].velocity = 32;
+        let session = e.session_mut();
+        let old_clip = session.new_clip_id();
+        let alternate = session.track_mut(source).unwrap().playlist_mut().unwrap();
+        alternate.clips.push(Clip::midi(old_clip, "Second take", edited.clone(), 0, 48_000));
+        session.midi_originals.insert(old_clip.0, performance.clone());
+
+        e.execute("track.playlist_select", &json!({"track": source.0, "index": 0})).unwrap();
+        e.execute("track.duplicate", &json!({"tracks": [source.0], "playlists": true})).unwrap();
+        let duplicate = e.session().track_by_name("MIDI source.dup").unwrap();
+        assert_eq!(duplicate.active_playlist, 0);
+        assert!(duplicate.clips().is_empty());
+        let (copied_track, copied_clip) = (duplicate.id, duplicate.playlists[1].clips[0].id);
+        assert_ne!(copied_clip, old_clip);
+
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("copied.scraft");
+        e.execute("session.save", &json!({"path": file})).unwrap();
+        let mut reopened = crate::Engine::default();
+        reopened.execute("session.open", &json!({"path": file})).unwrap();
+        let duplicate = reopened.session().track(copied_track).unwrap();
+        assert_eq!(duplicate.active_playlist, 0);
+        assert_eq!(duplicate.playlists[1].clips[0].id, copied_clip);
+        assert!(reopened.undo_history().is_empty());
+
+        reopened.execute("track.playlist_select", &json!({"track": copied_track.0, "index": 1})).unwrap();
+        let restored = reopened.execute("event.restore_performance", &json!({"clips": [copied_clip.0]})).unwrap();
+        assert_eq!(restored["clips"], 1, "the saved inactive playlist must retain the copied backup");
+        assert_eq!(&reopened.session().find_clip(copied_clip).unwrap().1.content, &ClipContent::Midi { sequence: performance.clone() });
+        let original = reopened.session().track(source).unwrap();
+        assert_eq!(&original.playlists[1].clips[0].content, &ClipContent::Midi { sequence: edited });
+        assert_eq!(reopened.session().midi_originals.get(&old_clip.0), Some(&performance));
+    }
+
+    #[test]
+    fn declining_a_duplicate_at_the_clip_metadata_limit_keeps_the_active_gesture() {
+        let mut e = crate::demo::demo_engine();
+        let target = e.session().track_by_name("Kick").unwrap();
+        let old_id = target.clips()[0].id;
+        let original_volume = target.mixer.volume_db;
+        let gain_key = format!("clip_fx.{}.gain", old_id.0);
+        let s = e.session_mut();
+        s.edit.values.insert(gain_key, -6.0);
+        let extra = 65_536 - s.edit.values.len() - s.edit.flags.len();
+        s.edit.values.extend((0..extra).map(|i| (format!("other-setting-{i}"), 0.0)));
+
+        let moved_volume = original_volume - 1.0;
+        e.execute_merged("mix.volume", &json!({"track": "Kick", "db": moved_volume}), "fader").unwrap();
+        assert_eq!(e.session().track_by_name("Kick").unwrap().mixer.volume_db, moved_volume);
+        assert_eq!(e.merge_key(), Some("fader"));
+        let before = e.session_arc();
+        let history = e.undo_history();
+        let params = json!({"tracks": ["Kick"], "playlists": true});
+        let error = e.execute("track.duplicate", &params).unwrap_err();
+        assert!(error.to_string().contains("65536 entries"));
+        assert!(std::sync::Arc::ptr_eq(&before, &e.session_arc()));
+        assert_eq!(e.undo_history(), history);
+        assert_eq!(e.merge_key(), Some("fader"));
+        assert!(e.cancel_merge("fader"));
+        assert_eq!(e.session().track_by_name("Kick").unwrap().mixer.volume_db, original_volume);
+
+        e.session_mut().edit.values.remove("other-setting-0");
+        e.execute("track.duplicate", &params).unwrap();
+        let s = e.session();
+        let new = s.track_by_name("Kick.dup").unwrap().clips()[0].id;
+        assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", new.0)), Some(&-6.0));
+        assert_eq!(s.edit.values.len() + s.edit.flags.len(), 65_536);
     }
 
     #[test]

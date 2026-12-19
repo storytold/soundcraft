@@ -95,6 +95,37 @@ fn duplicate_tracks_menu_and_shortcut_use_a_frozen_selection_and_cancel_is_clean
 }
 
 #[test]
+fn duplicate_tracks_dialog_only_copies_clip_effects_when_playlists_are_selected() {
+    for copy_playlists in [true, false] {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, Services::default());
+        let original = app.engine.session().track_by_name("Kick").unwrap().clips()[0].id;
+        app.run("clip.effects_set", json!({"clip": original.0, "params": {"gain": -6.0}})).unwrap();
+        app.run("edit.select", json!({"tracks": ["Kick"]})).unwrap();
+        let undo = app.engine.undo_history().len();
+        menus::invoke_menu(&mut app, "track.duplicate", "Track > Duplicate...");
+        let mut h = harness(app);
+        if !copy_playlists {
+            h.get_by_role_and_label(Role::CheckBox, "Playlists").click();
+            h.run_steps(2);
+        }
+        h.get_by_role_and_label(Role::Button, "Duplicate").click();
+        h.run_steps(2);
+
+        let s = h.state().engine.session();
+        let copied = s.track_by_name("Kick.dup").unwrap();
+        if copy_playlists {
+            let new = copied.clips()[0].id;
+            assert_ne!(new, original);
+            assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", new.0)), Some(&-6.0));
+        } else {
+            assert!(copied.playlists.iter().all(|playlist| playlist.clips.is_empty()));
+        }
+        assert_eq!(s.edit.values.get(&format!("clip_fx.{}.gain", original.0)), Some(&-6.0));
+        assert_eq!(h.state().engine.undo_history().len(), undo + 1);
+    }
+}
+
+#[test]
 fn duplicate_tracks_uses_english_for_untranslated_group_membership() {
     use egui::accesskit::Toggled;
     use egui_kittest::kittest::NodeT;
