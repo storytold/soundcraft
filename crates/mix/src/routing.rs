@@ -166,7 +166,25 @@ pub(crate) fn receives_solo(s: &Session, t: &Track) -> bool {
 
 /// A track's own solo, or the solo of the active VCA master it belongs to: soloing a VCA solos its members.
 fn soloed(s: &Session, t: &Track) -> bool {
-    t.mixer.solo || t.mixer.vca.is_some_and(|vid| s.tracks.iter().any(|v| v.id.0 == vid && v.kind == TrackKind::Vca && !v.inactive && v.mixer.solo))
+    t.mixer.solo
+        || t.mixer.vca.is_some_and(|vid| s.tracks.iter().any(|v| v.id.0 == vid && v.kind == TrackKind::Vca && !v.inactive && v.mixer.solo))
+        || folder_soloed(s, t)
+}
+
+/// A soloed folder keeps each descendant in the solo path, including through nested folders.
+fn folder_soloed(s: &Session, t: &Track) -> bool {
+    let mut parent = t.folder;
+    // A valid hierarchy may be deeper than an arbitrary fixed limit. Bounding by the number of
+    // tracks still guarantees termination if malformed data contains a folder cycle.
+    for _ in 0..s.tracks.len() {
+        let Some(id) = parent else { return false };
+        let Some(folder) = s.track(id) else { return false };
+        if folder.kind == TrackKind::Folder && !folder.inactive && folder.mixer.solo {
+            return true;
+        }
+        parent = folder.folder;
+    }
+    false
 }
 
 /// `t` makes the solo: it plays and is soloed, by itself or through its VCA. A VCA passes no audio, so it is no source.
@@ -176,6 +194,11 @@ fn solo_source(s: &Session, t: &Track) -> bool {
 
 /// The solo is on: a track makes it ([`solo_source`]). A soloed VCA with no members solos nothing.
 pub(crate) fn any_solo(s: &Session) -> bool {
+    // Without an active explicit solo, no track can be a solo source: VCA and folder membership
+    // only extend an active track's solo. Avoid walking folder ancestry for every track otherwise.
+    if !s.tracks.iter().any(|t| !t.inactive && t.mixer.solo) {
+        return false;
+    }
     s.tracks.iter().any(|t| solo_source(s, t))
 }
 
