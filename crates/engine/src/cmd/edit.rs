@@ -1,7 +1,7 @@
 //! Edit menu commands.
 use super::{
-    CommandSpec, always, bad, bool_or, can_redo, can_undo, clip_id, clip_ids_param, f32_or, has_clipboard, has_range, has_selection, has_tracks,
-    i64_or, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
+    CommandSpec, always, bad, bool_or, can_redo, can_undo, clip_id, clip_ids_param, f32_or, flag_param, has_clipboard, has_range, has_selection,
+    has_tracks, i64_or, position_param, range_param, str_param, track_param, tracks_param, tracks_required,
 };
 use soundcraft_time::Samples;
 
@@ -191,7 +191,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Clips",
             [],
             None,
-            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance}",
+            "{clips?: [id], by?: samples, to?: position for the first clip that can move (Grid modes snap its sync point), track?: where the first clip's track goes; the others keep their distance, copy?: true or false} — with `copy` the clips are not lifted and copies (same audio, gain, fades and settings) land as a move would outside Shuffle, are selected with their range and tracks, and are returned as `clips`. Outside Shuffle a copy that lands over a clip, its own original included, overwrites it as any landing does. In Shuffle the originals keep their slots: the copies land on the slot nearest `by` away and are inserted there, pushing later clips right; a track whose copies would land back on their own clips gets none",
             has_selection,
             move_clips
         ),
@@ -994,6 +994,9 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
         None => Vec::new(),
     };
     let first = ops::first_movable(s, &ids);
+    let copy = flag_param(p, "edit.move_clips", "copy")?;
+    // A copy leaves the clips, so their edges stay grid points it can snap to.
+    let excluded: &[ClipId] = if copy { &[] } else { &ids };
     let delta = match (position_param(e, "edit.move_clips", p, "by")?, position_param(e, "edit.move_clips", p, "to")?) {
         (Some(by), _) => by,
         (None, Some(to)) => to.saturating_sub(first.map_or(0, |c| c.start)),
@@ -1002,14 +1005,42 @@ fn move_clips(e: &mut Engine, p: &Value) -> Result<Value> {
     let mode = s.edit.edit_mode;
     let delta = match first {
         Some(_) if mode.is_grid() && p.get("to").is_some() && delta == 0 && dest.iter().all(|(from, to)| from == to) => 0,
-        Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, &ids),
+        Some(c) if mode.is_grid() && p.get("to").is_some() => ops::grid_delta(s, c, delta, mode == EditMode::GridRelative, excluded),
         _ => delta,
     };
     let effective_delta = first.map_or(delta, |clip| delta.max(clip.start.saturating_neg()));
+    let stays = dest.iter().all(|(from, to)| from == to);
+    if copy {
+        let by = if mode == EditMode::Shuffle { delta } else { effective_delta };
+        // A copy needs somewhere else to go: one landing on its clip would only replace it. In
+        // Shuffle that is every clip's group landing back on the slot it starts at.
+        let home = |(d, first): (TrackId, Samples)| ops::shuffle_slot(s, d, first.saturating_add(delta), &[]) == first;
+        let lands_home = if mode == EditMode::Shuffle { ops::shuffle_groups(s, &ids, &dest).into_iter().all(home) } else { by == 0 };
+        // Nothing to copy (every clip locked or gone) is no edit, so it leaves the undo and redo
+        // history alone.
+        if first.is_none() || lands_home && stays {
+            return Ok(json!({"moved": 0, "by": 0, "copy": true, "clips": []}));
+        }
+        e.name_undo("Copy Clips");
+        let s = e.session_mut();
+        let copies = if mode == EditMode::Shuffle {
+            ops::shuffle_copy(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
+        } else {
+            ops::copy_clips(s, &ids, effective_delta, &dest)
+        };
+        if !copies.is_empty() {
+            // The copies are what the next edit acts on: their range and tracks too, not the
+            // originals' (a Cut would take an original otherwise).
+            let mut ed = s.edit.clone();
+            select_clip_ids(s, &mut ed, copies.clone());
+            s.edit = ed;
+        }
+        return Ok(json!({"moved": copies.len(), "by": by, "copy": true, "clips": copies.iter().map(|c| c.0).collect::<Vec<_>>()}));
+    }
     let s = e.session_mut();
     let n = if mode == EditMode::Shuffle {
         ops::shuffle_clips(s, &ids, delta, &dest).map_err(|why| bad("edit.move_clips", why))?
-    } else if effective_delta == 0 && dest.iter().all(|(from, to)| from == to) {
+    } else if effective_delta == 0 && stays {
         0
     } else {
         ops::move_clips(s, &ids, effective_delta, &dest)
