@@ -32,13 +32,27 @@ enum Mapping {
 /// a snapshot taken when the instance is created and inverted in `normalized_from_plain`.
 const CURVE_SAMPLES: usize = 129;
 
-/// `normalizedParamToPlain` sampled at [`CURVE_SAMPLES`] points, or an empty curve when the
-/// answers are unusable (non-finite or not monotonic: the parameter then falls back to the linear
-/// mapping).
-fn plain_curve(inst: &Instance, id: u32) -> Curve {
+/// `normalizedParamToPlain` sampled at [`CURVE_SAMPLES`] points over the range `min..=max`.
+fn plain_curve(inst: &Instance, id: u32, min: f64, max: f64) -> Curve {
     let c: Vec<f64> = (0..CURVE_SAMPLES).map(|i| inst.to_plain(id, i as f64 / (CURVE_SAMPLES - 1) as f64).unwrap_or(f64::NAN)).collect();
+    curve_from_samples(&c, min, max)
+}
+
+/// The curve to store for samples of a parameter whose range is `min..=max`. Empty when the
+/// samples are unusable (non-finite or not monotonic) or already lie on the line from `min` to
+/// `max`, which is what `normalized_from_plain` falls back to: a linear parameter then costs no
+/// memory (most plugins map every parameter linearly).
+fn curve_from_samples(c: &[f64], min: f64, max: f64) -> Curve {
     let monotonic = c.windows(2).all(|w| w[0] <= w[1]) || c.windows(2).all(|w| w[0] >= w[1]);
-    if monotonic && c.iter().all(|v| v.is_finite()) { Curve::new(&c) } else { Curve::default() }
+    if !monotonic || !c.iter().all(|v| v.is_finite()) {
+        return Curve::default();
+    }
+    let span = max - min;
+    let last = c.len().saturating_sub(1).max(1) as f64;
+    // Within a millionth of the span, so the fallback answers within a millionth of the curve:
+    // below what an f32 plain value resolves.
+    let linear = span > 0.0 && c.iter().enumerate().all(|(i, &v)| (v - (min + span * i as f64 / last)).abs() <= 1e-6 * span);
+    if linear { Curve::default() } else { Curve::new(c) }
 }
 
 /// A sampled plain curve, ready to invert. Everything the inverse needs is worked out here, on
@@ -198,8 +212,9 @@ impl Vst3Plugin {
         let curves: Vec<Curve> = ids
             .iter()
             .zip(&maps)
-            .map(|(&id, m)| match m {
-                Mapping::Plain => plain_curve(&inst, id),
+            .zip(info.params.iter())
+            .map(|((&id, m), p)| match m {
+                Mapping::Plain => plain_curve(&inst, id, f64::from(p.min), f64::from(p.max)),
                 _ => Curve::default(),
             })
             .collect();
@@ -759,6 +774,36 @@ mod tests {
             assert!(n >= prev - 1e-9, "not monotone at {v}");
             prev = n;
         }
+    }
+
+    /// A parameter that maps linearly over its range stores no curve, so the linear fallback
+    /// answers, and agrees with what the sampled curve would have said; a curved one keeps its
+    /// curve and converts as before.
+    #[test]
+    fn linear_params_store_no_curve() {
+        let (min, max) = (-48.0, 12.0);
+        let line: Vec<f64> = (0..CURVE_SAMPLES).map(|i| min + (max - min) * i as f64 / (CURVE_SAMPLES - 1) as f64).collect();
+        assert!(curve_from_samples(&line, min, max).xs.is_empty());
+        let sampled = Curve::new(&line);
+        for i in 0..=100 {
+            let v = min + (max - min) * f64::from(i) / 100.0;
+            let fallback = (v - min) / (max - min);
+            let n = sampled.normalized(v).unwrap();
+            assert!((n - fallback).abs() < 1e-9, "plain {v}: curve {n}, fallback {fallback}");
+        }
+        // f32 rounding of the samples still counts as linear.
+        let rounded: Vec<f64> = line.iter().map(|&v| f64::from(v as f32)).collect();
+        assert!(curve_from_samples(&rounded, min, max).xs.is_empty());
+        // A log mapping, and a line over another range, keep their curves.
+        let log: Vec<f64> = (0..CURVE_SAMPLES).map(|i| 20.0 * 1000f64.powf(i as f64 / (CURVE_SAMPLES - 1) as f64)).collect();
+        let kept = curve_from_samples(&log, 20.0, 20_000.0);
+        assert!(!kept.xs.is_empty());
+        let fresh = Curve::new(&log);
+        for i in 0..=64 {
+            let v = 20.0 * 1000f64.powf(f64::from(i) / 64.0);
+            assert_eq!(kept.normalized(v), fresh.normalized(v));
+        }
+        assert!(!curve_from_samples(&line, min, max + 1.0).xs.is_empty());
     }
 
     /// A curve so steep that a Fritsch–Carlson slope overflows still inverts every knot: the
