@@ -825,24 +825,39 @@ mod tests {
         on_main_within(|| {
             let link = open_link(&AWAITED_GUI, hostwin::HostWindow::stand_in());
             let order = Arc::new(Mutex::new(Vec::new()));
+            let (entering_tx, entering) = channel();
             let (killed_tx, killed) = channel();
+            let mut worker = None;
+            // Nothing in the drawing panics: a capture left running would leave a waiting kill
+            // blocked for ever. What it saw is checked once the capture is done.
+            let mut entered = false;
+            let mut killed_early = false;
+            let mut alive_while_drawn = false;
             let shot = link.capture_with(|_| {
                 link.close();
                 let (dying, log) = (link.clone(), order.clone());
-                std::thread::spawn(move || {
+                worker = Some(std::thread::spawn(move || {
+                    let _ = entering_tx.send(());
                     dying.kill();
                     log.lock().unwrap_or_else(PoisonError::into_inner).push("killed");
                     let _ = killed_tx.send(());
-                });
-                // Time for a kill that doesn't wait to finish under the drawing; the order below
-                // is what tells.
-                let _ = killed.recv_timeout(Duration::from_millis(250));
-                assert!(link.lock().alive, "the plugin was killed while its window was drawn");
+                }));
+                // The drop is under way while the window is still drawn...
+                entered = entering.recv_timeout(Duration::from_secs(4)).is_ok();
+                // ...and given time to finish, which a kill that doesn't wait would.
+                killed_early = killed.recv_timeout(Duration::from_millis(250)).is_ok();
+                alive_while_drawn = link.lock().alive;
                 order.lock().unwrap_or_else(PoisonError::into_inner).push("released");
                 Ok((1, 1, vec![0; 4]))
             });
+            assert!(entered, "the drop never started while the window was drawn");
+            assert!(!killed_early && alive_while_drawn, "the plugin was killed while its window was drawn");
             assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
-            let _ = killed.recv_timeout(Duration::from_secs(5));
+            // A kill still waiting once the capture is done (never woken) fails here, not hangs.
+            assert!(killed.recv_timeout(Duration::from_secs(4)).is_ok(), "the drop was never woken after the capture");
+            if let Some(w) = worker {
+                w.join().expect("drop thread");
+            }
             assert_eq!(
                 *order.lock().unwrap_or_else(PoisonError::into_inner),
                 ["released", "killed"],

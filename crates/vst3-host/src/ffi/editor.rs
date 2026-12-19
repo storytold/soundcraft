@@ -887,24 +887,40 @@ mod capture_tests {
             let link = open_link(&view).unwrap();
             let host = link.lock().window.as_ref().map(window::HostWindow::raw).unwrap();
             let order = Arc::new(Mutex::new(Vec::new()));
+            let (entering_tx, entering) = channel();
             let (killed_tx, killed) = channel();
+            let mut worker = None;
+            // Nothing in the drawing panics: a capture left running would leave a waiting kill
+            // blocked for ever. What it saw is checked once the capture is done.
+            let mut entered = false;
+            let mut killed_early = false;
+            let mut attached_while_drawn = false;
             let shot = link.capture_with(|raw| {
                 link.close();
                 let (dying, log) = (link.clone(), order.clone());
-                std::thread::spawn(move || {
+                worker = Some(std::thread::spawn(move || {
+                    let _ = entering_tx.send(());
                     let leaked = dying.kill();
                     log.lock().unwrap_or_else(PoisonError::into_inner).push("killed");
                     let _ = killed_tx.send(leaked);
-                });
-                // Time for a kill that doesn't wait to finish under the drawing; the order below
-                // is what tells.
-                let _ = killed.recv_timeout(Duration::from_millis(250));
-                assert!(link.lock().view.is_some(), "the view was taken while it was drawn");
+                }));
+                // The drop is under way while the window is still drawn...
+                entered = entering.recv_timeout(Duration::from_secs(4)).is_ok();
+                // ...and given time to finish, which a kill that doesn't wait would.
+                killed_early = killed.recv_timeout(Duration::from_millis(250)).is_ok();
+                attached_while_drawn = link.lock().view.is_some();
                 order.lock().unwrap_or_else(PoisonError::into_inner).push("released");
                 picture(raw)
             });
+            assert!(entered, "the drop never started while the window was drawn");
+            assert!(!killed_early && attached_while_drawn, "the view was taken while it was drawn");
             assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
-            let leaked = killed.recv_timeout(Duration::from_secs(5));
+            // A kill still waiting once the capture is done (never woken) fails here, not hangs.
+            let leaked = killed.recv_timeout(Duration::from_secs(4));
+            assert!(leaked.is_ok(), "the drop was never woken after the capture");
+            if let Some(w) = worker {
+                w.join().expect("drop thread");
+            }
             assert_eq!(
                 *order.lock().unwrap_or_else(PoisonError::into_inner),
                 ["released", "killed"],
