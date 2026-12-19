@@ -466,7 +466,11 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
         (edit.value(setting, default) != value).then_some((setting, value))
     });
     let note_value = note_value.filter(|value| edit.values.get("click.note_value").copied() != *value);
-    let dotted = p.get("dotted").and_then(Value::as_bool).filter(|&value| value != edit.flag("click.dotted"));
+    let dotted = p
+        .get("dotted")
+        .map(|value| value.as_bool().ok_or_else(|| bad("setup.click_countoff", "`dotted` must be true or false")))
+        .transpose()?
+        .filter(|&value| value != edit.flag("click.dotted"));
     let countoff = p.get("countoff").and_then(Value::as_bool).filter(|&value| value != edit.countoff);
     let bars = p.get("countoff_bars").and_then(Value::as_u64).map(|value| value.clamp(1, 16) as u32).filter(|&value| value != edit.countoff_bars);
     let only_during_record = p.get("only_during_record").and_then(Value::as_bool).filter(|&value| value != edit.flag("click.only_during_record"));
@@ -834,6 +838,16 @@ mod tests {
         for bad_value in [json!(3), json!(4.5), json!("4"), json!(true), json!([]), json!(-4), json!(128)] {
             let error = restored.execute("setup.click_countoff", &json!({"note_value": bad_value, "dotted": false, "volume_db": -21.0})).unwrap_err();
             assert!(error.to_string().contains("note_value"), "{error}");
+            assert_eq!(restored.execute("setup.click_countoff", &json!({})).unwrap(), readback);
+        }
+
+        let before_revision = restored.revision;
+        let before_session = restored.session_arc();
+        for bad_value in [json!("true"), json!(1), json!(null), json!({})] {
+            let error = restored.execute("setup.click_countoff", &json!({"dotted": bad_value, "note_value": 8, "volume_db": -21.0})).unwrap_err();
+            assert!(error.to_string().contains("dotted"), "{error}");
+            assert_eq!(restored.revision, before_revision);
+            assert!(std::sync::Arc::ptr_eq(&restored.session_arc(), &before_session));
             assert_eq!(restored.execute("setup.click_countoff", &json!({})).unwrap(), readback);
         }
 
