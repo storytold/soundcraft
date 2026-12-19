@@ -304,7 +304,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
         .session()
         .markers
         .iter()
-        .filter(|m| m.kind == soundcraft_model::MarkerKind::Marker && range.contains(m.start))
+        .filter(|m| m.kind == soundcraft_model::MarkerKind::Marker && range.contains(m.start) && m.track.is_none_or(|t| tracks.contains(&t)))
         .map(|m| {
             let mut m = m.clone();
             m.end -= m.start;
