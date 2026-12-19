@@ -137,6 +137,25 @@ fn alt_scroll_zooms_around_the_centred_playhead_without_scrolling_tracks() {
     assert!((cursor_col(&r) - f64::from(tl.width()) * 0.5).abs() < 2.0, "playhead at {}px, expected ~{}px", cursor_col(&r), tl.width() * 0.5);
     r.send("ui.scroll", json!({"x": x, "y": y, "dy": -60.0}));
     assert!(r.app.edit_layout.scroll_y > scroll_y, "plain vertical scroll should work again after Alt+scroll");
+
+    // Releasing Alt mid-gesture must keep vertical track scroll suppressed until a new gesture starts.
+    let scroll_y = r.app.edit_layout.scroll_y;
+    assert!(scroll_y > 0.0);
+    let wheel = |phase, dy, modifiers| Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Point,
+        delta: egui::vec2(0.0, dy),
+        phase,
+        source: egui::MouseWheelSource::Trackpad,
+        modifiers,
+    };
+    r.frame(vec![Event::PointerMoved(egui::pos2(x, y)), wheel(egui::TouchPhase::Start, 20.0, Modifiers::ALT)]);
+    r.frame(vec![wheel(egui::TouchPhase::Move, 40.0, Modifiers::NONE)]);
+    r.frame(vec![wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    assert_eq!(r.app.edit_layout.scroll_y, scroll_y, "releasing Alt mid-gesture must not scroll tracks vertically");
+    r.frame(vec![wheel(egui::TouchPhase::Start, 0.0, Modifiers::NONE)]);
+    r.frame(vec![wheel(egui::TouchPhase::Move, 40.0, Modifiers::NONE)]);
+    r.frame(vec![wheel(egui::TouchPhase::End, 0.0, Modifiers::NONE)]);
+    assert!(r.app.edit_layout.scroll_y < scroll_y, "a new plain-scroll gesture should scroll tracks again");
 }
 
 /// SoundCraft unbinds the runtime's pane keys, so F6 reaches its own shortcuts.

@@ -28,17 +28,25 @@ fn is_alt_zoom_mods(m: egui::Modifiers) -> bool {
 
 pub(super) fn scroll_and_zoom(app: &mut SoundApp, ui: &Ui, area: Rect, tl: Rect) {
     let zoom_speed = ui.ctx().options(|o| o.input_options.scroll_zoom_speed);
-    let (delta, zoom, pointer, scrolling, wheel_alt, cur_alt) = ui.input(|i| {
-        let wheel_alt = i.events.iter().rev().find_map(|e| match e {
-            egui::Event::MouseWheel { modifiers, .. } => Some(is_alt_zoom_mods(*modifiers)),
-            _ => None,
-        });
-        (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling(), wheel_alt, is_alt_zoom_mods(i.modifiers))
+    let (delta, zoom, pointer, scrolling, wheel_start_alt, wheel_has_alt) = ui.input(|i| {
+        let (mut start_alt, mut has_alt) = (None, false);
+        for e in &i.events {
+            if let egui::Event::MouseWheel { phase, modifiers, .. } = e {
+                let alt = is_alt_zoom_mods(*modifiers);
+                if matches!(phase, egui::TouchPhase::Start) {
+                    start_alt = Some(alt);
+                }
+                has_alt |= alt;
+            }
+        }
+        (i.smooth_scroll_delta, i.zoom_delta(), i.pointer.hover_pos(), i.is_scrolling(), start_alt, has_alt)
     });
-    let alt_zoom = match wheel_alt {
+    // Latch Option/Alt-zoom for the active scroll gesture so releasing Option before lifting fingers
+    // cannot leak vertical deltas into track scrolling; a new Start event or gesture end resets it.
+    let alt_zoom = match wheel_start_alt {
         Some(v) => v,
-        None if scrolling => app.edit_layout.alt_zoom || cur_alt,
-        None => false,
+        None if scrolling => app.edit_layout.alt_zoom || wheel_has_alt,
+        None => wheel_has_alt,
     };
     app.edit_layout.alt_zoom = alt_zoom;
     let mut swipe = if scrolling && !alt_zoom { app.edit_layout.swipe } else { egui::Vec2::ZERO };
