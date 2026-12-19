@@ -382,7 +382,7 @@ fn rng(seed: &mut u64) -> u64 {
 
 #[test]
 fn mutated_and_truncated_movies_never_panic() {
-    let sources = [h264_mp4(12, 4).unwrap(), prores_mov(3).unwrap(), mjpeg_mov(3).unwrap()];
+    let sources = [h264_mp4(12, 4).unwrap(), prores_mov(3).unwrap(), mjpeg_mov(3).unwrap(), synth::h264_mkv(0, Some(0)).unwrap()];
     let mut seed = 0x5eed_u64;
     for src in &sources {
         for round in 0..150 {
