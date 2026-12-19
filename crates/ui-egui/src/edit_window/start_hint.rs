@@ -52,8 +52,7 @@ pub(super) fn show(app: &mut SoundApp, ui: &mut Ui, room: Rect) {
     if !room.is_positive() {
         return;
     }
-    let now = ui.ctx().input(|i| i.time);
-    let exists = app.recent_exists(now);
+    let exists = app.recent_exists();
     let actions = actions(&app.ui.recent_sessions, &exists);
     let mut notice = Notice::new(Tone::Neutral, crate::localization::text("Add a track, bring in audio or record to begin."))
         .layout(NoticeLayout::Centred)
