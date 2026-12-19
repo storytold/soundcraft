@@ -299,7 +299,7 @@ fn underruns_and_late_callbacks_are_counted_until_taken() {
     use std::time::Duration;
     let f = Fault::default();
     let error = |kind| cpal::Error::with_message(kind, "test");
-    f.note_stream_error(&error(cpal::ErrorKind::Xrun));
+    assert!(f.note_stream_error(&error(cpal::ErrorKind::Xrun)), "an underrun is reported as one");
     f.note_stream_error(&error(cpal::ErrorKind::Xrun));
     // 512 frames at 48 kHz last 10.67 ms.
     f.note_callback(Duration::from_millis(4), 512, 48_000.0);
@@ -312,7 +312,7 @@ fn underruns_and_late_callbacks_are_counted_until_taken() {
     assert_eq!(f.health(), AudioHealth::default());
     f.note_callback(Duration::from_millis(2), 512, 48_000.0);
     assert_eq!(f.health().callbacks, 1);
-    f.note_stream_error(&error(cpal::ErrorKind::DeviceNotAvailable));
+    assert!(!f.note_stream_error(&error(cpal::ErrorKind::DeviceNotAvailable)), "a lost device is not an underrun");
     assert!(f.gone.load(Ordering::Relaxed));
 }
 

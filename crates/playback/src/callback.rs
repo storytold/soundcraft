@@ -72,13 +72,15 @@ impl Fault {
     }
 
     /// The stream reported an error (on the audio thread or another). A lost stream is recorded
-    /// as gone; a transient xrun is counted and the stream keeps playing.
-    pub(crate) fn note_stream_error(&self, e: &cpal::Error) {
+    /// as gone; a transient xrun is counted and the stream keeps playing. True for an xrun.
+    pub(crate) fn note_stream_error(&self, e: &cpal::Error) -> bool {
         if devices::stream_lost(e) {
             self.gone.store(true, Ordering::Relaxed);
         } else if e.kind() == cpal::ErrorKind::Xrun {
             self.xruns.fetch_add(1, Ordering::Relaxed);
+            return true;
         }
+        false
     }
 
     pub(crate) fn health(&self) -> AudioHealth {

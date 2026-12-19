@@ -8,7 +8,8 @@
 //! before the callback returned, which is heard as a dropout. The callback's timing also feeds
 //! `Fault::note_callback` (`audio.health`), which counts the same late callbacks over the whole
 //! stream and adds the underruns the device reports; this meter adds the half-second average and
-//! peak the System Usage window shows, with a reset of its own.
+//! peak the System Usage window shows, and its own count of those underruns, with a reset of its
+//! own (so resetting the window does not reset `audio.health`).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 
@@ -32,6 +33,9 @@ pub struct AudioLoad {
     pub late: u64,
     /// Callbacks timed since the stream opened, or since the last reset.
     pub callbacks: u64,
+    /// Underruns the device itself reported (xruns), since the stream opened or the last reset.
+    /// Counted with or without a late callback: the device can drop audio for its own reasons.
+    pub xruns: u64,
     /// How long the last callback's buffer lasts, in milliseconds.
     pub buffer_ms: f32,
 }
@@ -45,6 +49,7 @@ pub(crate) struct LoadMeter {
     worst: AtomicU32,
     late: AtomicU64,
     callbacks: AtomicU64,
+    xruns: AtomicU64,
     buffer_ms: AtomicU32,
     /// Asked by the UI; published values are cleared at once, and the audio thread drops the
     /// in-progress window at its next callback. A callback already past that check finishes
@@ -110,6 +115,7 @@ impl LoadMeter {
             worst: f(&self.worst),
             late: self.late.load(Relaxed),
             callbacks: self.callbacks.load(Relaxed),
+            xruns: self.xruns.load(Relaxed),
             buffer_ms: f(&self.buffer_ms),
         }
     }
@@ -120,6 +126,14 @@ impl LoadMeter {
     pub(crate) fn reset(&self) {
         self.reset.store(true, Relaxed);
         self.clear_published();
+        // Here and not in `clear_published`, which the next callback runs again: an xrun reported
+        // between the reset and that callback still counts.
+        self.xruns.store(0, Relaxed);
+    }
+
+    /// The device reported an underrun. Lock-free; any thread.
+    pub(crate) fn note_xrun(&self) {
+        self.xruns.fetch_add(1, Relaxed);
     }
 
     fn clear_published(&self) {
@@ -170,6 +184,21 @@ mod tests {
         let s = m.snapshot();
         assert_eq!((s.late, s.callbacks), (0, 1));
         assert!((s.worst - 0.3).abs() < 1e-6);
+    }
+
+    #[test]
+    fn device_underruns_are_counted_and_cleared_only_by_a_reset() {
+        let m = LoadMeter::default();
+        let mut w = LoadWindow::default();
+        m.note_xrun();
+        m.note_xrun();
+        assert_eq!(m.snapshot().xruns, 2);
+        m.reset();
+        assert_eq!(m.snapshot().xruns, 0);
+        // Reported after the reset but before the callback that drops the window: it stays.
+        m.note_xrun();
+        m.record(&mut w, 0.01, 0.125);
+        assert_eq!(m.snapshot().xruns, 1);
     }
 
     #[test]

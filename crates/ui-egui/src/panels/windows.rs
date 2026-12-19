@@ -148,7 +148,7 @@ fn disk_usage(app: &mut SoundApp, ctx: &egui::Context) {
 
 fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
     let mut open = app.ui.show_system_usage;
-    win(ctx, &mut open, "System Usage", vec2(320.0, 240.0), |ui| {
+    win(ctx, &mut open, "System Usage", vec2(320.0, 260.0), |ui| {
         let t = Tokens::current();
         ui.label(crate::localized_format!("UI frame time: {:.1} ms", app.frame_ms));
         ui.label(crate::localized_format!(
@@ -170,6 +170,8 @@ fn system_usage(app: &mut SoundApp, ctx: &egui::Context) {
             ui.add(bar);
             let late = crate::localized_format!("Late callbacks (dropouts): {} · worst {}", load.late, load_pct(load.worst));
             ui.label(if load.late > 0 { egui::RichText::new(late).color(t.meter_red) } else { egui::RichText::new(late) });
+            let xruns = crate::localized_format!("Device dropouts (xruns): {}", load.xruns);
+            ui.label(if load.xruns > 0 { egui::RichText::new(xruns).color(t.meter_red) } else { egui::RichText::new(xruns) });
             if ui.small_button(crate::localization::text("Reset")).clicked() {
                 let _ = app.run("ui.audio_load", json!({"reset": true}));
             }
@@ -802,7 +804,8 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
 /// `ui.audio_load`: `{reset?: bool}` → the audio callback's load (`soundcraft_playback::AudioLoad`):
 /// render time over buffer duration, averaged (`average`) and at its heaviest (`peak`) over the
 /// last half second, the heaviest (`worst`) and the callbacks that ran past their buffer (`late`,
-/// dropouts) since the stream opened. `reset: true` returns the current values, then clears them.
+/// dropouts) and the underruns the device reported (`xruns`) since the stream opened. `reset: true`
+/// returns the current values, then clears them; `audio.health` keeps its own counts.
 /// Without an audio device `measured` is false.
 pub fn audio_load_command(app: &mut SoundApp, p: &serde_json::Value) -> Result<serde_json::Value, String> {
     let Some(player) = &app.player else {

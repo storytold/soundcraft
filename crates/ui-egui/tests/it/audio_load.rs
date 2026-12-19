@@ -8,7 +8,7 @@ fn the_audio_load_is_unmeasured_without_an_audio_engine() {
     for p in [json!({}), json!({"reset": true})] {
         let r = app.run("ui.audio_load", p).unwrap();
         assert_eq!(r["measured"], false, "{r}");
-        for key in ["average", "peak", "worst", "late", "callbacks", "buffer_ms"] {
+        for key in ["average", "peak", "worst", "late", "callbacks", "xruns", "buffer_ms"] {
             assert!(r[key].is_number(), "{key}: {r}");
         }
     }
@@ -26,7 +26,7 @@ fn reset_without_an_audio_engine_returns_the_unmeasured_default_then_stays_clear
     assert_eq!(first["measured"], false, "{first}");
     let second = app.run("ui.audio_load", json!({})).unwrap();
     assert_eq!(second["measured"], false, "{second}");
-    for key in ["average", "peak", "worst", "late", "callbacks", "buffer_ms"] {
+    for key in ["average", "peak", "worst", "late", "callbacks", "xruns", "buffer_ms"] {
         assert_eq!(second[key].as_f64(), Some(0.0), "{key}: {second}");
     }
 }
