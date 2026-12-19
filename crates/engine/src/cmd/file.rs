@@ -11,7 +11,7 @@ use soundcraft_time::SampleRate;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
-        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo}", always, new_session),
+        cmd!(noundo "session.new", "New...", ["File"], Some("Cmd+N"), "{name?: 'Untitled', sample_rate?: 48000, bit_depth?: 24, template?: blank|demo|<path of a saved template> (a template keeps its tracks, routing and settings, but no clips, at its own sample rate: a different `sample_rate` is refused; it keeps its own bit depth unless `bit_depth` is given)}", always, new_session),
         cmd!(noundo "session.open", "Open Session...", ["File"], Some("Cmd+O"), "{path}", always, |e, p| {
             let path = str_param(p, "path").ok_or_else(|| bad("session.open", "`path` required"))?.to_string();
             let missing = crate::io::open_session(e, &path)?;
@@ -47,10 +47,7 @@ pub fn specs() -> Vec<CommandSpec> {
             let file = crate::io::session_file(&path);
             refuse_replacing(e, "session.save_template", &file, p)?;
             let mut s = e.session().clone();
-            for t in &mut s.tracks { for pl in &mut t.playlists { pl.clips.clear() } }
-            s.sources.clear();
-            s.videos.clear();
-            s.room_tone = None;
+            strip_to_template(&mut s);
             let text = s.to_json().map_err(|err| EngineError::Io(err.to_string()))?;
             // A template too large to open is not saved (#892).
             crate::io::session_size(file.display(), text.len() as u64, true)?;
@@ -253,19 +250,94 @@ fn new_session(e: &mut Engine, p: &Value) -> Result<Value> {
     let name = str_param(p, "name").unwrap_or("Untitled").to_string();
     let sr =
         SampleRate::new(i64_or(p, "sample_rate", 48_000).clamp(0, i64::from(u32::MAX)) as u32).map_err(|err| bad("session.new", err.to_string()))?;
-    let mut s = if str_param(p, "template") == Some("demo") { crate::demo::demo_session() } else { Session::new(name.clone(), sr) };
+    let bit_depth = match p.get("bit_depth").map(Value::to_string).as_deref().map(|depth| depth.trim_matches('"')) {
+        None => None,
+        Some("16") => Some(soundcraft_model::BitDepthSetting::Int16),
+        Some("24") => Some(soundcraft_model::BitDepthSetting::Int24),
+        Some("32" | "32f") => Some(soundcraft_model::BitDepthSetting::Float32),
+        Some(_) => return Err(bad("session.new", "bit_depth must be 16, 24, 32, or \"32f\"")),
+    };
+    let mut s = match str_param(p, "template").map(str::trim) {
+        None | Some("" | "blank") => {
+            let mut s = Session::new(name.clone(), sr);
+            crate::new_session_view(&mut s);
+            s
+        }
+        Some("demo") => {
+            let mut s = crate::demo::demo_session();
+            crate::new_session_view(&mut s);
+            s
+        }
+        Some(path) => template_session(path, requested_rate(p)?)?,
+    };
     s.name = name;
-    crate::new_session_view(&mut s);
-    if let Some(b) = p.get("bit_depth") {
-        s.bit_depth = match b.to_string().trim_matches('"') {
-            "16" => soundcraft_model::BitDepthSetting::Int16,
-            "32" | "32f" => soundcraft_model::BitDepthSetting::Float32,
-            _ => soundcraft_model::BitDepthSetting::Int24,
-        };
+    if let Some(bit_depth) = bit_depth {
+        s.bit_depth = bit_depth;
     }
     e.replace_session(s);
     e.path = None;
     Ok(json!({"name": e.session().name, "sample_rate": e.session().sample_rate.hz()}))
+}
+
+/// The sample rate `p` asks for, or `None` when it names none. Only a whole number of Hz is a
+/// rate: any other value is refused rather than rounded or defaulted, so a template is never
+/// measured against a rate the caller didn't give.
+fn requested_rate(p: &Value) -> Result<Option<SampleRate>> {
+    let refused = |v: &Value| bad("session.new", format!("`sample_rate` must be a whole number of Hz, not {v}"));
+    let hz = match p.get("sample_rate") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(v @ Value::Number(n)) => n
+            .as_u64()
+            .or_else(|| n.as_f64().filter(|f| f.fract() == 0.0 && *f >= 0.0 && *f <= f64::from(u32::MAX)).map(|f| f as u64))
+            .and_then(|hz| u32::try_from(hz).ok())
+            .ok_or_else(|| refused(v))?,
+        Some(v) => return Err(refused(v)),
+    };
+    SampleRate::new(hz).map(Some).map_err(|err| bad("session.new", err.to_string()))
+}
+
+/// What a template keeps of `s`: its tracks, routing and settings, without clips or media, or
+/// anything kept for a clip or file (MIDI performances, Auto Rename schemes, the selection of them,
+/// the sample a Sampler plays).
+fn strip_to_template(s: &mut Session) {
+    for t in &mut s.tracks {
+        for pl in &mut t.playlists {
+            pl.clips.clear()
+        }
+        // The sample names a source, and the sources go.
+        if let Some(ins) = t.instrument.as_mut() {
+            ins.sample = None;
+        }
+    }
+    s.sources.clear();
+    s.videos.clear();
+    s.room_tone = None;
+    s.midi_originals.clear();
+    s.auto_names.clear();
+    s.edit.selected_clips.clear();
+    s.edit.selected_sources.clear();
+}
+
+/// The session the template file at `path` starts, read with the checks and size limit any
+/// session has. It has no clips, media or folder, whatever the file holds. Markers, automation
+/// and the tempo map are kept in samples, so the template's own rate is kept: a different
+/// `rate` is refused rather than moving them.
+fn template_session(path: &str, rate: Option<SampleRate>) -> Result<Session> {
+    let refused = |why: String| bad("session.new", format!("cannot use the template: {why}"));
+    let text = crate::io::read_session_text(path).map_err(|err| refused(err.to_string()))?;
+    let mut s = Session::from_json(&text).map_err(|err| refused(format!("{path}: {err}")))?;
+    if let Some(rate) = rate
+        && rate != s.sample_rate
+    {
+        return Err(refused(format!(
+            "{path} is at {} Hz, not {} Hz: leave out `sample_rate` to use the template's rate",
+            s.sample_rate.hz(),
+            rate.hz()
+        )));
+    }
+    strip_to_template(&mut s);
+    s.folder = None;
+    Ok(s)
 }
 
 #[cfg(any(unix, windows))]
@@ -319,6 +391,8 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
     let target = import_audio_target(e, p)?;
     let link = bool_or(p, "link", false);
     let mut out = Vec::new();
+    // Files converted on the way are kept only once every file is placed.
+    let mut converted: Vec<crate::io::Placed> = Vec::new();
     for path in &paths {
         let name = std::path::Path::new(path).file_name().and_then(std::ffi::OsStr::to_str).unwrap_or("Audio").to_string();
         // Audio the app decoded on a worker thread (`Engine::offer_import`) is only placed here;
@@ -332,15 +406,20 @@ fn import_audio(e: &mut Engine, p: &Value) -> Result<Value> {
             }
             decoded = Some(d);
         }
-        let r = match decoded {
+        let (r, placed) = match decoded {
             Some(d) => crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?,
+            // A file too long to hold in memory is converted into the saved session's folder;
+            // a session never saved has none here, so such a file is refused as before.
             None => {
-                let bytes = crate::io::read_file(path)?;
-                crate::io::import_audio_bytes(e, &name, &bytes, Some(path.as_str()), target, at)?
+                let large = crate::io::LargeImport::for_session(e, None);
+                let d = crate::io::decode_import_into(path, e.session().sample_rate.hz(), large.as_ref())?;
+                crate::io::place_decoded(e, &name, d, Some(path.as_str()), target, at)?
             }
         };
         out.push(r);
+        converted.push(placed);
     }
+    converted.into_iter().for_each(crate::io::Placed::keep);
     Ok(json!({"imported": out}))
 }
 
