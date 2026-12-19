@@ -304,6 +304,13 @@ very welcome, in the issues or on Discord.
 
 **Download SoundCraft** from GitHub: the [latest release](https://github.com/storytold/soundcraft/releases/latest) has every build listed below, and [all releases](https://github.com/storytold/soundcraft/releases) have earlier versions and their notes. `<ver>` in the file names is the version number, and `SHA256SUMS.txt` lists a checksum for every file.
 
+**With [Homebrew](https://brew.sh)** on macOS or Linux, which keeps them current with `brew upgrade`:
+
+```sh
+brew install --cask soundcraft    # the app
+brew install soundcraft-cli       # the command-line tool
+```
+
 ### Windows
 
 | Build | Installer | Portable |
