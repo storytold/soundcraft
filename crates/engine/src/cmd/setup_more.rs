@@ -442,7 +442,7 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
         Some(value) => {
             let denominator = value
                 .as_f64()
-                .filter(|v| [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0].contains(v))
+                .filter(|value| soundcraft_mix::CLICK_NOTE_DENOMINATORS.contains(value))
                 .ok_or_else(|| bad("setup.click_countoff", "`note_value` must be 1, 2, 4, 8, 16, 32, 64 or null"))?;
             Some(Some(denominator))
         }
@@ -514,7 +514,7 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
         "normal_note": s.edit.value("click.normal_note", NORMAL_NOTE),
         "accent_velocity": s.edit.value("click.accent_velocity", ACCENT_VELOCITY),
         "normal_velocity": s.edit.value("click.normal_velocity", NORMAL_VELOCITY),
-        "note_value": s.edit.values.get("click.note_value").copied(),
+        "note_value": s.edit.values.get("click.note_value").copied().filter(|value| soundcraft_mix::CLICK_NOTE_DENOMINATORS.contains(value)),
         "dotted": s.edit.flag("click.dotted"),
         "countoff": s.edit.countoff,
         "countoff_bars": s.edit.countoff_bars,
@@ -854,6 +854,26 @@ mod tests {
         let reset = restored.execute("setup.click_countoff", &json!({"note_value": null})).unwrap();
         assert!(reset["note_value"].is_null());
         assert_eq!(reset["dotted"], true, "resetting the denominator keeps the separate dotted setting");
+    }
+
+    #[test]
+    fn click_countoff_reports_the_meter_fallback_for_an_unsupported_saved_note_value() {
+        let mut session = soundcraft_model::Session::default();
+        session.edit.values.insert("click.note_value".into(), 3.0);
+        session.edit.set_flag("click.dotted", true);
+        let serialized = session.to_json().unwrap();
+        let mut e = Engine::new(soundcraft_model::Session::from_json(&serialized).unwrap());
+        let before = e.session_arc();
+        let revision = e.revision;
+        let settings = e.execute("setup.click_countoff", &json!({})).unwrap();
+        assert!(settings["note_value"].is_null(), "readback reports the effective meter fallback");
+        assert_eq!(settings["dotted"], true, "the independent preference remains stored");
+        assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &before));
+        assert_eq!(e.revision, revision);
+        assert_eq!(e.session().edit.values.get("click.note_value"), Some(&3.0));
+
+        assert_eq!(e.execute("setup.click_countoff", &settings).unwrap(), settings, "the full response is valid input");
+        assert!(!e.session().edit.values.contains_key("click.note_value"), "the explicit reset removes the unsupported stored value");
     }
 
     #[test]
