@@ -84,6 +84,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("ui.audio_device", "Audio Device", "", None),
     ("window.io_setup", "I/O Setup", "", None),
     ("window.shortcuts", "Keyboard Shortcuts", "", None),
+    ("ui.shortcut", "Set Keyboard Shortcut", "", None),
     ("view.mix_section", "Mix Window View", "", None),
     ("view.scroll_into_view", "Scroll Into View", "", None),
     ("ui.new_tracks_dialog", "New Tracks…", "", None),
@@ -428,8 +429,8 @@ fn menu_node(app: &mut SoundApp, ui: &mut egui::Ui, n: &MenuNode, extra: &[(&str
     let (enabled, checked) = item_state(app, &n.path, id.as_deref());
     let label = live_label(app, id.as_deref()).unwrap_or_else(|| crate::localization::text(&n.label).to_string());
     let label = if checked { format!("✔ {label}") } else { label };
-    let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or("");
-    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(shortcut, ui.ctx().os().is_mac()));
+    let shortcut = id.as_deref().and_then(shortcut_for).unwrap_or_default();
+    let btn = egui::Button::new(label).shortcut_text(crate::shortcuts::display_shortcut(&shortcut, ui.ctx().os().is_mac()));
     let response = ui.add_enabled(enabled, btn);
     let response =
         if says_not_available_yet(&n.path) { response.on_disabled_hover_text(crate::localization::text("Not available yet.")) } else { response };
@@ -620,7 +621,7 @@ fn agent_settings(_: &mut SoundApp, _: &Value) -> Result<Value, String> {
 }
 
 /// Menu items that open a SoundCraft window when clicked (programmatic calls still run the command).
-const MENU_WINDOWS: &[(&str, &str)] = &[
+pub(crate) const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Setup > Appearance", "window.ui_customization"),
     ("File > Import > Session Data...", "file.import_aaf"),
     ("Setup > Hardware...", "window.playback_engine"),
@@ -636,9 +637,9 @@ const MENU_WINDOWS: &[(&str, &str)] = &[
     ("Event > MIDI Real-Time Properties", "window.rtp"),
 ];
 
-/// The shortcut of an engine or window command.
-pub fn shortcut_for(id: &str) -> Option<&'static str> {
-    soundcraft_engine::find_command(id).map_or_else(|| UI_COMMANDS.iter().find(|c| c.0 == id).and_then(|c| c.3), |c| c.shortcut)
+/// The shortcut an engine or window command has now: the one the person set, else its default.
+pub fn shortcut_for(id: &str) -> Option<String> {
+    crate::keymap::shortcut_of(id)
 }
 
 pub(crate) fn track_activation_label(session: &Session, targets: impl IntoIterator<Item = TrackId>) -> &'static str {
@@ -763,6 +764,9 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
+    }
+    if id == "ui.shortcut" {
+        return Some(crate::keymap::command(app, p));
     }
     if id == "window.import_aaf" {
         return Some(crate::aaf_import::command(app, p));

@@ -189,6 +189,11 @@ pub(crate) fn tab_has_work(app: &SoundApp) -> bool {
 /// Dispatch global keyboard shortcuts once no text field or dialog wants input, ignoring non-scripted auto-repeats
 /// (except the [`REPEATING`] zoom commands and the [`zoom_key`] zooms) while still running a host press alongside a scripted one.
 pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
+    crate::keymap::sync(&app.ui.shortcuts);
+    // The Keyboard Shortcuts window is waiting for a command's new keys: they run nothing.
+    if crate::keymap::listen(app, ctx) {
+        return;
+    }
     // Cmd+= and Cmd+0 are Mix/Edit and Quantize to Grid, not egui's built-in interface zoom.
     ctx.options_mut(|o| o.zoom_with_keyboard = false);
     let floating = app.dialogs.open.as_ref().is_some_and(Dialog::floats);
@@ -265,7 +270,10 @@ pub fn handle(app: &mut SoundApp, ctx: &egui::Context) {
             }
             true
         } else {
-            fixed(app, key, mods, mac)
+            // A shortcut the person set comes before the keys with a meaning of their own.
+            rebound(app, key, mods, mac)
+                || shifted_symbol_base(key, physical, mods).is_some_and(|base| rebound(app, base, mods, mac))
+                || (!released(key, mods, mac) && fixed(app, key, mods, mac))
                 || registered(app, key, mods, mac)
                 || shifted_symbol_base(key, physical, mods).is_some_and(|base| registered(app, base, mods, mac))
         };
@@ -364,7 +372,30 @@ fn registered(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool 
 }
 
 fn ui_command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
-    crate::menus::UI_COMMANDS.iter().find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac))).map(|c| c.0)
+    crate::menus::UI_COMMANDS
+        .iter()
+        .filter(|c| crate::keymap::keeps_default(c.0))
+        .find(|c| c.3.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
+        .map(|c| c.0)
+}
+
+/// Whether these keys were the default of a command the person changed (`keymap::released`).
+fn released(key: Key, mods: Modifiers, mac: bool) -> bool {
+    crate::keymap::released(|m, k| k == key && mods_match(m, mods, mac))
+}
+
+/// The command a shortcut the person set (`keymap`) runs for this press.
+fn rebound_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
+    crate::keymap::rebound_command(|m, k| k == key && mods_match(m, mods, mac))
+}
+
+/// Run the command a shortcut the person set names for this press. Returns true when there is one.
+fn rebound(app: &mut SoundApp, key: Key, mods: Modifiers, mac: bool) -> bool {
+    let Some(id) = rebound_for(key, mods, mac) else { return false };
+    if !crate::menus::invoke_shortcut_dialog(app, id) {
+        let _ = app.run(id, json!({}));
+    }
+    true
 }
 
 /// The transport command [`fixed`] runs for a Space chord: Space plays or stops, Shift+Space plays at half speed and
@@ -384,7 +415,10 @@ fn space_command(m: Modifiers) -> Option<&'static str> {
 /// Whether a press of Space with these modifiers runs a command: the same match [`handle`] dispatches it by
 /// ([`fixed`], then the registry and UI shortcuts).
 fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
-    space_command(mods).is_some() || command_for(Key::Space, mods, mac).is_some() || ui_command_for(Key::Space, mods, mac).is_some()
+    rebound_for(Key::Space, mods, mac).is_some()
+        || (!released(Key::Space, mods, mac) && space_command(mods).is_some())
+        || command_for(Key::Space, mods, mac).is_some()
+        || ui_command_for(Key::Space, mods, mac).is_some()
 }
 
 /// The key a shortcut names for a Shift chord the layout reports by its shifted character. With
@@ -392,7 +426,7 @@ fn space_runs_a_command(mods: Modifiers, mac: bool) -> bool {
 /// "Shift+/" never matched a real press, only a scripted one built from the shortcut string. The key's
 /// position (`physical_key`, named after the US layout) gives the key back. Only punctuation: a letter
 /// or digit position must not stand in for a symbol another layout types there.
-fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Option<Key> {
+pub(crate) fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Option<Key> {
     let shifted = matches!(key, Key::Questionmark | Key::Pipe | Key::OpenCurlyBracket | Key::CloseCurlyBracket | Key::Colon | Key::Plus);
     physical.filter(|p| {
         mods.shift
@@ -420,12 +454,19 @@ fn shifted_symbol_base(key: Key, physical: Option<Key>, mods: Modifiers) -> Opti
 /// registry) without the earlier [`fixed`] / [`fixed_more`] arms, so an arm added there for one of
 /// these chords must keep the two paths in agreement.
 fn repeating_command(app: &SoundApp, key: Key, mods: Modifiers, mac: bool) -> Option<(&'static str, serde_json::Value)> {
-    zoom_key(app, key, mods, mac).or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
+    // A chord the person gave a command is that command's alone: its auto-repeat runs it when it is one of
+    // the repeating zooms, and nothing otherwise.
+    if let Some(id) = rebound_for(key, mods, mac) {
+        return REPEATING.contains(&id).then(|| (id, json!({})));
+    }
+    let own = if released(key, mods, mac) { None } else { zoom_key(app, key, mods, mac) };
+    own.or_else(|| command_for(key, mods, mac).filter(|id| REPEATING.contains(id)).map(|id| (id, json!({}))))
 }
 
 fn command_for(key: Key, mods: Modifiers, mac: bool) -> Option<&'static str> {
     soundcraft_engine::command_specs()
         .iter()
+        .filter(|c| crate::keymap::keeps_default(c.id))
         .find(|c| c.shortcut.and_then(parse).is_some_and(|(m, k)| k == key && mods_match(m, mods, mac)))
         .map(|c| c.id)
 }
