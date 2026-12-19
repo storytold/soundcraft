@@ -465,7 +465,14 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
     let id = "edit.paste_merge_midi";
     let tracks = tracks_required(e, id, p)?;
     let at = position_param(e, id, p, "at")?.unwrap_or(e.session().edit.selection.start).max(0);
-    let cb = super::edit::clipboard_for_paste(e);
+    for (i, t) in tracks.iter().enumerate() {
+        if e.clipboard.tracks.get(i % e.clipboard.tracks.len().max(1)).is_some_and(|row| !row.is_empty())
+            && e.session().track(*t).and_then(|tr| tr.playlist()).is_none()
+        {
+            return Err(bad(id, "Choose a track with an active playlist"));
+        }
+    }
+    let cb = super::edit::clipboard_for_paste(e, tracks.len())?;
     let s = e.session_mut();
     let tempo = s.tempo.clone();
     let sr = s.sample_rate;
@@ -537,7 +544,9 @@ fn paste_merge_midi(e: &mut Engine, p: &Value) -> Result<Value> {
             }
         }
     }
-    e.clipboard = cb;
+    if placed > 0 {
+        super::waveform::collect_private(e);
+    }
     Ok(json!({"merged": merged, "placed": placed}))
 }
 

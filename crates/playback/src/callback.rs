@@ -10,13 +10,14 @@ use soundcraft_model::TrackKind;
 #[derive(Default)]
 pub(crate) struct Fault {
     /// A block panicked: output stays silent from then on.
-    failed: AtomicBool,
+    pub(crate) failed: AtomicBool,
     /// The device went away or the stream was invalidated: only a reconnect can restore audio.
     pub(crate) gone: AtomicBool,
     /// Blocks so far, to tell a device that stopped asking for audio.
     pub(crate) beats: std::sync::atomic::AtomicU64,
     /// The UI has been told.
     reported: AtomicBool,
+    pub(super) inactive: AtomicBool,
     /// Underruns the device reported, callbacks that overran their buffer period, and the worst
     /// callback's share of its buffer time (‰), since the stream opened or the last
     /// [`Player::take_health`], and the device callbacks in that time.
@@ -50,7 +51,7 @@ impl Fault {
         } else if self.gone.load(Ordering::Relaxed) {
             OutputTrouble::Gone
         } else if stalled {
-            OutputTrouble::Stalled
+            return (!self.inactive.swap(true, Ordering::AcqRel)).then_some(OutputTrouble::Stalled);
         } else {
             return None;
         };
@@ -122,6 +123,7 @@ pub(crate) fn stalled(seen: &mut Option<(u64, std::time::Instant)>, beats: u64, 
 /// Fill one block with `fill`. If it panics, the block and every later one are silent and the
 /// transport stops, rather than the panic taking the app down.
 pub(crate) fn guarded_block(fault: &Fault, shared: &Shared, out: &mut [f32], fill: impl FnOnce(&mut [f32])) {
+    fault.inactive.store(false, Ordering::Release);
     fault.beats.fetch_add(1, Ordering::Relaxed);
     if fault.failed.load(Ordering::Relaxed) || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| fill(out))).is_err() {
         fault.failed.store(true, Ordering::Relaxed);
@@ -136,6 +138,12 @@ pub(crate) struct AudioState {
     pub(crate) shared: Arc<Shared>,
     pub(crate) session: Arc<Session>,
     pub(crate) mix: MixEngine,
+    mix_rate: f32,
+    other_rate: f32,
+    other_mix: Box<MixEngine>,
+    project: Option<Arc<Session>>,
+    audition: bool,
+    audition_channel: Option<usize>,
     pos: Samples,
     playing: bool,
     end: Option<Samples>,
@@ -200,6 +208,8 @@ pub(crate) struct AudioState {
     /// running: should the pass also end in this callback, its last read of the queue still
     /// counts from when it began.
     midi_started: bool,
+    deferred_take: bool,
+    deferred_end: Option<Pass>,
     /// Where the transport last started (Play), was moved to (Locate) or went round the loop to:
     /// the first position the player heard since. A recorded event heard before it (in the first
     /// output latency) goes there.
@@ -251,6 +261,12 @@ impl AudioState {
             rx,
             shared,
             mix: new_engine(sr),
+            other_mix: Box::new(new_engine(sr)),
+            mix_rate: sr,
+            other_rate: sr,
+            project: None,
+            audition: false,
+            audition_channel: None,
             session,
             pos: 0,
             playing: false,
@@ -277,6 +293,8 @@ impl AudioState {
             midi_stopped: None,
             midi_stopped_loop: None,
             midi_started: false,
+            deferred_take: false,
+            deferred_end: None,
             heard_from: 0,
             #[cfg(test)]
             before_commands: None,
@@ -287,13 +305,48 @@ impl AudioState {
         }
     }
 
+    fn begin_play(&mut self, from: Samples, end: Option<Samples>, looped: Option<Range>) {
+        self.shared.position.store(from, Ordering::Relaxed);
+        self.pos = from;
+        self.heard_from = from;
+        self.end = end;
+        self.looped = looped.filter(|r| super::loops(*r));
+        self.midi_wraps = 0;
+        self.midi_reach = Samples::MIN;
+        self.midi_stopped = None;
+        self.playing = true;
+        self.pending_len = 0;
+        self.read = 0.0;
+        self.mix.reset();
+    }
     fn drain(&mut self) {
         let mut changed = false;
+        let mut accepted = None;
         while let Ok(c) = self.rx.try_recv() {
+            let restore = match &c {
+                Cmd::ProjectPlay(from, end, looped, id) if self.audition => Some((*from, *end, *looped, *id)),
+                _ => None,
+            };
+            let c = if restore.is_some() { if let Some(doc) = self.project.take() { Cmd::Session(doc, Vec::new()) } else { c } } else { c };
+            let c = if matches!(c, Cmd::Stop)
+                && self.audition
+                && let Some(doc) = self.project.take()
+            {
+                self.playing = false;
+                self.end = None;
+                self.looped = None;
+                self.midi_stopped = None;
+                Cmd::Session(doc, Vec::new())
+            } else {
+                c
+            };
+            let preview = matches!(c, Cmd::Audition(..) | Cmd::StartAudition(..));
+            let start = if let Cmd::StartAudition(_, range, looped, id, _) = &c { Some((*range, *looped, *id)) } else { None };
             match c {
                 Cmd::Input(r) => self.input = Some(r),
                 Cmd::Midi(f) => {
                     self.mix.midi_ports = Some(Arc::clone(f.ports()));
+                    self.other_mix.midi_ports = Some(Arc::clone(f.ports()));
                     self.midi = Some(f);
                     // Another feed: releases of what is held now would never come.
                     self.midi_pending.clear();
@@ -313,6 +366,22 @@ impl AudioState {
                     self.forget_meters();
                 }
                 Cmd::Recording(r, pass) => {
+                    if !r && self.deferred_take && !self.audition && self.recording {
+                        self.deferred_end = Some(Pass {
+                            record: true,
+                            running: true,
+                            playing: self.playing,
+                            begun: true,
+                            until: self.midi_stopped.unwrap_or(i64::MAX),
+                            stopped: self.midi_stopped.is_some(),
+                            pos: self.pos,
+                            floor: self.heard_from,
+                            looped: if self.midi_stopped.is_some() { self.midi_stopped_loop } else { self.looped },
+                            wraps: self.midi_wraps,
+                            reach: self.midi_reach,
+                            rate: self.session.sample_rate.as_f64(),
+                        });
+                    }
                     self.recording = r;
                     // A new pass, or none: the last pass's punch range no longer applies.
                     self.punch = None;
@@ -328,7 +397,7 @@ impl AudioState {
                     self.midi_stopped = None;
                     // The pass has begun here: its start is no longer waited for.
                     if r && let Some(feed) = &self.midi {
-                        self.midi_started = self.playing && feed.begin_pending();
+                        self.midi_started = !self.audition && self.playing && feed.begin_pending();
                         feed.pass_begun();
                     }
                     // The UI thread waits for this pass before it builds the clips. It is told
@@ -339,11 +408,40 @@ impl AudioState {
                     }
                 }
                 Cmd::Punch(p) => self.punch = p,
-                Cmd::Session(s, instances) => {
+                Cmd::Session(s, instances) | Cmd::Audition(s, instances) | Cmd::StartAudition(s, _, _, _, instances) => {
+                    // Keep the document mixer and its plugin instances parked during audition.
+                    if preview != self.audition {
+                        std::mem::swap(&mut self.mix, &mut *self.other_mix);
+                        std::mem::swap(&mut self.mix_rate, &mut self.other_rate);
+                        if preview {
+                            self.pending_len = 0;
+                            self.read = 0.;
+                            self.project = Some(self.session.clone());
+                        } else {
+                            self.playing = false;
+                            self.end = None;
+                            self.looped = None;
+                            self.pending_len = 0;
+                            if let Some(old) = self.project.take()
+                                && let Some(tx) = &self.old_sessions
+                            {
+                                let _ = tx.try_send(old);
+                            }
+                            self.mix.reset();
+                            self.pending_len = 0;
+                            self.read = 0.;
+                        }
+                        self.audition = preview;
+                    }
+                    self.audition_channel = if preview { s.edit.values.get("wave_monitor_channel").map(|v| *v as usize) } else { None };
                     changed = true;
-                    if (s.sample_rate.as_f64() - self.session.sample_rate.as_f64()).abs() > 0.5 {
+                    if (s.sample_rate.as_f64() - f64::from(self.mix_rate)).abs() > 0.5 {
+                        self.mix_rate = s.sample_rate.as_f64() as f32;
                         let mut old = std::mem::replace(&mut self.mix, new_engine(s.sample_rate.as_f64() as f32));
-                        let _ = self.garbage.send(old.drain_plugins());
+                        let retired = old.drain_plugins();
+                        if !retired.is_empty() {
+                            let _ = self.garbage.send(retired);
+                        }
                         self.mix.midi_ports = self.midi.as_ref().map(|f| Arc::clone(f.ports()));
                     }
                     self.mix.adopt(instances);
@@ -355,26 +453,29 @@ impl AudioState {
                         self.read = 0.0;
                     }
                     self.fold = fold_gains(&s);
+                    if let Some((range, looped, id)) = start {
+                        self.begin_play(range.start, Some(range.end), looped);
+                        accepted = Some(id);
+                    }
+                    if let Some((from, end, looped, id)) = restore {
+                        self.begin_play(from, end, looped);
+                        accepted = Some(id);
+                    }
                     let old = std::mem::replace(&mut self.session, s);
                     if let Some(tx) = &self.old_sessions {
                         let _ = tx.try_send(old);
                     }
                 }
                 Cmd::OldSessions(tx) => self.old_sessions = Some(tx),
-                Cmd::Play { from, end, looped } => {
-                    self.pos = from;
-                    self.heard_from = from;
-                    self.end = end;
-                    self.looped = looped.filter(|r| super::loops(*r));
-                    self.midi_wraps = 0;
-                    self.midi_reach = Samples::MIN;
-                    self.midi_stopped = None;
-                    self.playing = true;
-                    self.pending_len = 0;
-                    self.read = 0.0;
-                    self.mix.reset();
+                Cmd::ProjectPlay(from, end, looped, id) => {
+                    self.begin_play(from, end, looped);
+                    accepted = Some(id);
                 }
+                #[cfg(test)]
+                Cmd::Play { from, end, looped } => self.begin_play(from, end, looped),
                 Cmd::Stop => {
+                    self.pending_len = 0;
+                    self.read = 0.;
                     self.midi_stopped = (self.playing && self.recording).then(|| self.midi.as_ref().map_or(i64::MAX, |f| f.clock()));
                     self.midi_stopped_loop = self.looped;
                     self.playing = false;
@@ -388,6 +489,7 @@ impl AudioState {
                     // is played next is heard from the new place (`heard_from`).
                     self.midi_wraps = 0;
                     self.midi_reach = Samples::MIN;
+                    self.shared.position.store(at, Ordering::Relaxed);
                     self.pos = at;
                     self.heard_from = at;
                     self.pending_len = 0;
@@ -403,6 +505,9 @@ impl AudioState {
         }
         self.send_garbage();
         self.shared.playing.store(self.playing, Ordering::Relaxed);
+        if let Some(id) = accepted {
+            self.shared.acknowledged.store(id, Ordering::Release);
+        }
     }
 
     fn send_garbage(&mut self) {
@@ -738,6 +843,21 @@ impl AudioState {
         self.mix.recording = self.recording;
         self.mix.punch = self.punch;
         self.mix.render(&self.session, self.pos, n, &mut self.pending);
+        if let Some(selected) = self.audition_channel
+            && let [l, r, ..] = self.pending.as_mut_slice()
+        {
+            if selected == 0 {
+                r[..n].copy_from_slice(&l[..n]);
+            } else {
+                l[..n].copy_from_slice(&r[..n]);
+            }
+            let peak = l[..n].iter().fold(0f32, |p, x| p.max(x.abs()));
+            let m = &mut self.mix.main_meter;
+            m.peak = [peak; 2];
+            for value in m.peaks.iter_mut().take(2) {
+                *value = peak;
+            }
+        }
         self.send_garbage();
         self.pending_len = n;
         self.publish_meters();
@@ -760,7 +880,12 @@ impl AudioState {
     /// Hand this block's meters to the UI without blocking: they are folded (max) into what the
     /// UI has not taken yet. If the UI holds the snapshot right now, they wait in `unsent`.
     fn publish_meters(&mut self) {
-        self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
+        if self.audition {
+            self.unsent.main.accumulate(&self.mix.main_meter);
+            self.unsent.fresh = true;
+        } else {
+            self.unsent.accumulate(&self.mix.main_meter, &self.mix.meters);
+        }
         self.forget_meters();
         if let Ok(mut m) = self.shared.meters.try_lock() {
             m.accumulate(&self.unsent.main, &self.unsent.tracks);
@@ -781,12 +906,12 @@ impl AudioState {
         // A pass runs while playing and recording, and on through a transport stop until the
         // command that ends it. One the UI has begun during playback counts from when it began,
         // though the command that starts it is only read below.
-        let running = self.recording && (self.playing || self.midi_stopped.is_some());
+        let running = !self.audition && self.recording && (self.playing || self.midi_stopped.is_some());
         let begun = self.midi.as_ref().is_some_and(|f| f.begin_pending());
         let pass = Pass {
-            record: running || (self.playing && begun),
+            record: running || (!self.audition && self.playing && begun),
             running,
-            playing: self.playing,
+            playing: self.playing && !self.audition,
             begun,
             until: self.midi_stopped.unwrap_or(i64::MAX),
             stopped: self.midi_stopped.is_some(),
@@ -802,13 +927,48 @@ impl AudioState {
         if let Some(hook) = &mut self.before_capture {
             hook();
         }
-        let _ = self.capture_midi(callback, age_speed, pass);
+        // Never pop notes against preview timing once a project pass may
+        // own them. Serialize the empty-pass check with MIDI producers.
+        if self.audition {
+            self.deferred_take = true;
+            let feed = self.midi.clone();
+            if let Some(f) = &feed
+                && let Some(_writers) = f.hold_writers()
+                && !f.begin_pending()
+                && !self.recording
+            {
+                let _ = self.capture_midi(callback, age_speed, pass);
+            }
+        } else if !self.deferred_take {
+            let _ = self.capture_midi(callback, age_speed, pass);
+        }
         let (owed, reach) = (self.midi_wraps, self.midi_reach);
         #[cfg(test)]
         if let Some(hook) = &mut self.before_commands {
             hook();
         }
         self.drain();
+        if self.deferred_take && !self.audition && !self.recording && !self.midi.as_ref().is_some_and(|f| f.begin_pending()) {
+            self.deferred_take = false;
+        }
+        if self.deferred_take && !self.audition && self.recording && self.playing {
+            self.deferred_take = false;
+            let start = Pass {
+                record: true,
+                running: true,
+                playing: true,
+                pos: self.pos,
+                floor: self.heard_from,
+                looped: self.looped,
+                stopped: false,
+                until: i64::MAX,
+                wraps: self.midi_wraps,
+                reach: self.midi_reach,
+                rate: self.session.sample_rate.as_f64(),
+                ..pass
+            };
+            let _ = self.capture_midi(callback, age_speed, start);
+        }
         if let Some(ended) = self.midi_ended.take() {
             // A command ended the pass. What arrived after the queue was read above and before
             // that command belongs to the pass too: take it in as well, with the pass as it was,
@@ -825,7 +985,8 @@ impl AudioState {
             // or a new pass read with the end forgets them for what comes next, not for this, and
             // so for how far the take reached.
             let pass = Pass { begun: pass.begun || std::mem::take(&mut self.midi_started), wraps: owed, reach, ..pass };
-            let heard = self.capture_midi(callback, age_speed, pass);
+            let capture = self.deferred_end.take().unwrap_or(pass);
+            let heard = self.capture_midi(callback, age_speed, capture);
             if let Some(feed) = &feed {
                 feed.capture_done(ended, heard);
             }
@@ -837,6 +998,8 @@ impl AudioState {
         self.midi_started = false;
         // A command may have installed a session at another sample rate: the audio is rendered
         // at the rate that is there now, at the same speed.
+        let speed = if self.audition { 1. } else { speed };
+        self.midi_speed = speed;
         let step = self.step(speed);
         // A keyboard plays through record-enabled and input-monitored MIDI and instrument tracks.
         let midi_live = self.midi.as_ref().is_some_and(|f| f.connected() > 0)
