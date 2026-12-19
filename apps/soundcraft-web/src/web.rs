@@ -121,7 +121,7 @@ impl Purpose {
 
 /// Files picked or dropped, read asynchronously (browsers can only read files that way) and
 /// handled on the next frame. The browser has no paths: files travel as bytes.
-type Inbox = Rc<RefCell<Vec<(Purpose, String, Vec<u8>, Option<(u64, u64)>)>>>;
+type Inbox = Rc<RefCell<Vec<(Purpose, String, Vec<u8>, Option<(u64, Option<u64>)>)>>>;
 
 /// Audio dropped on an instrument track or a Sampler window, its bytes read, waiting for the
 /// next frame to load into that track's sampler.
@@ -142,7 +142,8 @@ impl WebShell {
             _ => None,
         };
         let Some(purpose) = purpose else { return };
-        let owner = self.app.file_picker_owner();
+        let (doc, gen_id) = self.app.file_picker_owner();
+        let owner = (doc, self.app.take_wave_picker().then_some(gen_id));
         self.app.dialogs.open = None;
         let (inbox, ctx) = (self.inbox.clone(), ctx.clone());
         let (label, exts) = {
@@ -186,7 +187,8 @@ impl WebShell {
         }
     }
 
-    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>) {
+    fn handle(&mut self, purpose: Purpose, name: String, bytes: Vec<u8>, wave: bool) {
+        let mut clip = None;
         let _language = localization::enter(self.app.ui.language);
         let e = &mut self.app.engine;
         let at = e.session().edit.selection.start.max(0);
@@ -196,7 +198,8 @@ impl WebShell {
             // Imports are edits: one undo step each, like the import commands.
             Purpose::Audio => {
                 let before = e.session_arc();
-                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|_| {
+                io::import_audio_bytes(e, &name, &bytes, None, None, at).map(|v| {
+                    clip = v["clip"].as_u64();
                     e.push_undo(localization::text("Import Audio"), before);
                     localized_format!("Imported {name}", name = name)
                 })
@@ -210,6 +213,12 @@ impl WebShell {
             }
         };
         self.app.ui.status = result.unwrap_or_else(|err| err.to_string());
+        if wave
+            && let Some(id) = clip
+            && let Err(why) = self.app.open_imported_wave(id)
+        {
+            self.app.ui.status.push_str(&format!(" — {why}"));
+        }
         self.app.ui.announcement = self.app.ui.status.clone();
         self.app.ui.announcements += 1;
     }
@@ -220,14 +229,24 @@ impl eframe::App for WebShell {
         self.take_drops(ctx);
         self.take_path_prompt(ctx);
         let pending = std::mem::take(&mut *self.inbox.borrow_mut());
+        let mut outcomes = Vec::new();
         for (purpose, name, bytes, owner) in pending {
-            if matches!(purpose, Purpose::Audio) && owner.is_some_and(|o| o != self.app.file_picker_owner()) {
-                self.app.ui.status = localization::text("Import cancelled because the document changed").to_string();
+            let _language = localization::enter(self.app.ui.language);
+            let (doc, gen_id) = self.app.file_picker_owner();
+            if !matches!(purpose, Purpose::Session) && owner.is_some_and(|(d, g)| d != doc || g.is_some_and(|n| n != gen_id)) {
+                self.app.ui.status = localization::text("Import cancelled because the document changed").to_owned();
                 self.app.ui.announcement = self.app.ui.status.clone();
                 self.app.ui.announcements += 1;
-                continue;
+            } else {
+                self.handle(purpose, name, bytes, owner.is_some_and(|(_, g)| g.is_some()));
             }
-            self.handle(purpose, name, bytes);
+            if !matches!(purpose, Purpose::Session) {
+                outcomes.push(self.app.ui.status.clone());
+            }
+        }
+        if outcomes.len() > 1 {
+            self.app.ui.status = outcomes.join(" · ");
+            self.app.ui.announcement = self.app.ui.status.clone();
         }
         let samples = std::mem::take(&mut *self.samples.borrow_mut());
         for (read, bytes) in samples {

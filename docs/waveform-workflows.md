@@ -21,7 +21,7 @@ Speech and ducking offers level_voice (linked 10 ms RMS detector, adjustable tar
 
 ### Batch process audio clips with quality checks and safe WAV export
 
-Batch and quality checks whole mono/stereo clips up to one page each. Choose clips, target LUFS and optionally the current rack. Check quality does not write files. Export WAV batch creates new files in an existing folder and reports per-clip errors. The queue handles one clip per UI pass and can be stopped between items. file.wave_batch accepts clips, target_lufs (-36 to -8), optional rack and optional dir. Automation (including personal control) accepts one clip per export request and up to one page of audio per analysis request. Positive gain is limited to 24 dB with a -1 dBTP ceiling. Stats are calculated before encoding. Clips below the loudness gate or too short for a reading report null.
+Batch and quality checks whole mono/stereo clips up to one page each. Choose clips, target LUFS and optionally the current rack. Check quality does not write files. On desktop, Export WAV batch creates new files in an existing folder and reports per-clip errors. In a browser it requests a download for each WAV. Check the browser download list and allow multiple downloads if asked. The queue handles one clip per UI pass and can be stopped between items. file.wave_batch accepts clips, target_lufs (-36 to -8), optional rack and optional dir. Automation (including personal control) accepts one clip per export request and up to one page of audio per analysis request. Positive gain is limited to 24 dB with a -1 dBTP ceiling. Stats are calculated before encoding. Clips below the loudness gate or too short for a reading report null.
 
 ### Learn a local noise mask, separate center audio and fit music to duration
 

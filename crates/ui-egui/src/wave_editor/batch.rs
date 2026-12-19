@@ -9,11 +9,14 @@ pub(super) struct Batch {
     pending: VecDeque<Value>,
     job: Option<std::sync::mpsc::Receiver<Result<soundcraft_engine::cmd::waveform::batch::Ready, String>>>,
     pub(super) invalidation_sent: bool,
+    publishing: Option<std::sync::mpsc::Receiver<Result<Value, String>>>,
     active: u64,
     stopping: bool,
     rows: Vec<String>,
     failures: usize,
-    source: std::sync::Weak<soundcraft_model::Session>,
+    source: Option<std::sync::Arc<soundcraft_model::Session>>,
+    serial: u64,
+    dismissed: bool,
 }
 impl Default for Batch {
     fn default() -> Self {
@@ -25,11 +28,14 @@ impl Default for Batch {
             pending: VecDeque::new(),
             job: None,
             invalidation_sent: false,
+            publishing: None,
             active: 0,
             stopping: false,
             rows: Vec::new(),
             failures: 0,
-            source: std::sync::Weak::new(),
+            source: None,
+            serial: 0,
+            dismissed: false,
         }
     }
 }
@@ -62,7 +68,7 @@ impl Editor {
         }
         ui.add(egui::Slider::new(&mut batch.target, -36.0..=-8.0).text("LUFS"));
         ui.checkbox(&mut batch.rack, text("Process through effect rack"));
-        if batch.pending.is_empty() && batch.job.is_none() {
+        if batch.pending.is_empty() && batch.job.is_none() && batch.publishing.is_none() {
             for (write, label) in [(false, "Check quality"), (true, "Export WAV batch")] {
                 if ui
                     .add_enabled(
@@ -76,7 +82,9 @@ impl Editor {
                     batch.stopping = false;
                     batch.rows.clear();
                     batch.failures = 0;
-                    batch.source = std::sync::Arc::downgrade(&app.engine.session_arc());
+                    batch.source = Some(app.engine.session_arc());
+                    batch.serial = app.engine.session_serial();
+                    batch.dismissed = false;
                     for &id in &batch.ids {
                         let mut p = json!({"clips":[id],"target_lufs":batch.target});
                         if write {
@@ -97,15 +105,16 @@ impl Editor {
     }
     pub(super) fn poll_batch(&mut self, app: &mut SoundApp, ctx: &egui::Context) {
         let batch = &mut self.studio.batch;
-        if batch.pending.is_empty() && batch.job.is_none() {
+        if batch.pending.is_empty() && batch.job.is_none() && batch.publishing.is_none() {
+            batch.source = None;
             return;
         }
-        let mut cancel = !batch.source.ptr_eq(&std::sync::Arc::downgrade(&app.engine.session_arc())) || app.engine.transport.recording;
+        let mut cancel = batch.serial != app.engine.session_serial() || app.engine.transport.recording;
         egui::Window::new(text("Batch progress")).collapsible(false).resizable(false).show(ctx, |ui| {
-            ui.label(crate::localized_format!("Remaining: {}", batch.pending.len() + usize::from(batch.job.is_some())));
-            cancel |= ui.button(text("Cancel batch")).clicked();
+            ui.label(crate::localized_format!("Remaining: {}", batch.pending.len() + usize::from(batch.job.is_some() || batch.publishing.is_some())));
+            cancel |= ui.add_enabled(batch.publishing.is_none(), egui::Button::new(text("Cancel batch"))).clicked();
         });
-        if cancel || batch.stopping {
+        if (cancel || batch.stopping) && batch.publishing.is_none() {
             if !batch.stopping {
                 batch.stopping = true;
                 batch.pending.clear();
@@ -120,13 +129,17 @@ impl Editor {
             return;
         }
         if batch.job.is_none()
+            && batch.publishing.is_none()
             && let Some(p) = batch.pending.pop_front()
         {
             batch.active = p["clips"][0].as_u64().unwrap_or_default();
             let (tx, rx) = std::sync::mpsc::channel();
-            let source = app.engine.session_arc();
+            let Some(source) = batch.source.clone() else { return };
+            let roots = soundcraft_engine::file_access::current();
             let work = move || {
-                let _ = tx.send(soundcraft_engine::cmd::waveform::batch::prepare(&source, &p).map_err(|e| e.to_string()));
+                soundcraft_engine::file_access::confine(roots.as_ref(), || {
+                    let _ = tx.send(soundcraft_engine::cmd::waveform::batch::prepare(&source, &p).map_err(|e| e.to_string()));
+                })
             };
             #[cfg(not(target_arch = "wasm32"))]
             if let Err(e) = std::thread::Builder::new().spawn(work) {
@@ -140,10 +153,40 @@ impl Editor {
             batch.job = Some(rx);
         }
         if let Some(rx) = batch.job.take() {
-            let result = match rx.try_recv() {
-                Ok(r) => r.and_then(|ready| ready.publish().map_err(|e| e.to_string())).map(|v| json!({"items":[v]})),
+            let ready = match rx.try_recv() {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {
                     batch.job = Some(rx);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    return;
+                }
+                Err(_) => Err(text("Batch stopped").to_owned()),
+                Ok(r) => r,
+            };
+            // Admission is complete. Keep the final directory sync off the UI thread.
+            let (tx, rx) = std::sync::mpsc::channel();
+            let roots = soundcraft_engine::file_access::current();
+            let work = move || {
+                let outcome = soundcraft_engine::file_access::confine(roots.as_ref(), || ready.and_then(|v| v.publish().map_err(|e| e.to_string())));
+                if let Err(lost) = tx.send(outcome) {
+                    eprintln!("Batch finished after closing: {:?}", lost.0);
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Err(err) = std::thread::Builder::new().spawn(work) {
+                batch.failures += 1;
+                batch.finish(app, format!("#{}  {err}", batch.active));
+                ctx.request_repaint();
+                return;
+            }
+            #[cfg(target_arch = "wasm32")]
+            work();
+            batch.publishing = Some(rx);
+        }
+        if let Some(rx) = batch.publishing.take() {
+            let result = match rx.try_recv() {
+                Ok(v) => v.map(|item| json!({"items":[item]})),
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    batch.publishing = Some(rx);
                     ctx.request_repaint_after(std::time::Duration::from_millis(50));
                     return;
                 }
@@ -202,7 +245,7 @@ impl Batch {
         self.rows.push(row);
     }
     pub(super) fn summary(&self) -> Option<String> {
-        let remaining = self.pending.len() + usize::from(self.job.is_some());
+        let remaining = self.pending.len() + usize::from(self.job.is_some() || self.publishing.is_some());
         (remaining > 0).then(|| {
             format!(
                 "{} · {} {} · {} {} · {}",
@@ -216,16 +259,38 @@ impl Batch {
         })
     }
     pub(super) fn invalidated(&mut self, ctx: &egui::Context, app: &mut SoundApp) -> bool {
+        if let Some(rx) = self.publishing.take() {
+            match rx.try_recv() {
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    self.publishing = Some(rx);
+                    ctx.request_repaint_after(std::time::Duration::from_millis(50));
+                    return true;
+                }
+                Ok(Ok(row)) => self.finish(app, format!("#{} {}", self.active, row)),
+                Ok(Err(err)) => {
+                    self.failures += 1;
+                    self.finish(app, err);
+                }
+                Err(_) => {
+                    self.failures += 1;
+                    self.finish(app, text("Batch stopped").to_owned());
+                }
+            }
+        }
+        if !self.stopping && (self.job.is_some() || !self.pending.is_empty()) {
+            self.pending.clear();
+            self.stopping = true;
+            self.rows.push(announce_stop(app));
+        }
         if let Some(rx) = self.job.take()
             && matches!(rx.try_recv(), Err(std::sync::mpsc::TryRecvError::Empty))
         {
             self.job = Some(rx);
             ctx.request_repaint_after(std::time::Duration::from_millis(50));
         }
-        if !self.stopping && (self.job.is_some() || !self.pending.is_empty()) {
-            self.pending.clear();
-            self.stopping = true;
-            self.rows.push(announce_stop(app));
+        self.source = None;
+        if self.dismissed {
+            return self.job.is_some();
         }
         if self.rows.is_empty() {
             return false;
@@ -238,6 +303,7 @@ impl Batch {
                 }
             });
         });
+        self.dismissed = !open;
         open || self.job.is_some()
     }
 }
