@@ -18,7 +18,11 @@ def process(x, rate, p):
     minor = [0,2,3,5,7,8,10]
     scales = [major,minor]
     hist = np.bincount(quant[quant>=0].astype(int)%12,minlength=12)
-    root, mode = max(((i,m) for i in range(12) for m in range(2)),
+    chosen = number(p,"key",-1,-1,11)
+    scale = p.get("scale","auto")
+    modes = {"major":[0],"minor":[1]}.get(scale,range(2))
+    roots = range(12) if chosen<0 else [int(chosen)]
+    root, mode = max(((i,m) for i in roots for m in modes),
                      key=lambda z: sum(hist[(z[0]+k)%12] for k in scales[z[1]])+.15*hist[z[0]])
     key = number(p,"key",root,-1,11)
     if int(key) != key:

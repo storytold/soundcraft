@@ -53,9 +53,7 @@ impl super::suite::Render {
         let frames = self.audio[0].len();
         let count = self.audio.len();
         let rendered = AudioBuffer { sample_rate: rate, channels: self.audio };
-        if let Some(msg) = files::write_new(path, &rendered)? {
-            return Err(bad(EDIT, msg));
-        }
+        let warning = files::write_new(path, &rendered)?;
         let verify = || -> Result<Value> {
             let expected = craft_audio::encode(&rendered, &craft_audio::EncodeOptions::default()).map_err(|e| bad(EDIT, e.to_string()))?;
             let bytes = crate::io::read_master(path, expected.len())?;
@@ -73,7 +71,19 @@ impl super::suite::Render {
             let (l, tp, _) = measure(&decoded.channels, rate);
             Ok(json!({"lufs":l,"true_peak":tp,"frames":frames}))
         };
-        verify().map_err(|err| bad(EDIT, format!("Master WAV published but verification failed. Inspect the output before retrying. {err}")))
+        let report = verify().map_err(|err| {
+            bad(
+                EDIT,
+                format!(
+                    "Master WAV published but verification failed. Inspect the output before retrying. {err} {}",
+                    warning.as_deref().unwrap_or_default()
+                ),
+            )
+        })?;
+        if let Some(msg) = warning {
+            return Err(bad(EDIT, format!("Verified WAV. {msg}")));
+        }
+        Ok(report)
     }
 }
 #[cfg(test)]

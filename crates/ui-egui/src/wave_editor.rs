@@ -126,6 +126,9 @@ pub(crate) fn open(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
         editor.studio.rack = std::mem::take(&mut old.studio.rack);
         editor.studio.voice = std::mem::take(&mut old.studio.voice);
         editor.studio.batch = std::mem::take(&mut old.studio.batch);
+        if old.studio.unmix.reference["clip"] != id.0 {
+            editor.studio.unmix = std::mem::take(&mut old.studio.unmix);
+        }
     }
     let n = editor.view.end;
     app.wave_generation = app.wave_generation.wrapping_add(1);
@@ -181,10 +184,8 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
 fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
     let Some(mut ed) = app.wave_editor.take() else { return };
     let Some(current) = key(app, ed.clip) else {
-        if ed.import_pending {
-            app.wave_generation = app.wave_generation.wrapping_add(1);
-            ed.import_pending = false;
-        }
+        app.wave_generation = app.wave_generation.wrapping_add(1);
+        ed.import_pending = false;
         if !ed.studio.batch.invalidation_sent {
             ed.studio.batch.invalidation_sent = true;
             app.ui.status = text("Waveform clip is missing or stretched").to_owned();
@@ -203,7 +204,11 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         }
         return;
     };
-    ed.studio.batch.invalidation_sent = false;
+    if current == ed.key
+        && let Some((_, clip)) = app.engine.session().find_clip(ed.clip)
+    {
+        ed.timeline_start = clip.start.saturating_add((ed.page * PAGE) as i64);
+    }
     let replaced = current == ed.key && !ed.matches_audio(app);
     if current != ed.key || replaced {
         let start = app.engine.session().find_clip(ed.clip).map_or(0, |(_, c)| c.start);
@@ -211,7 +216,7 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         let page = if (0..current.2).contains(&anchor) { anchor as usize / PAGE } else { 0 };
         match Editor::at_page(app, ed.clip, page) {
             Ok(mut fresh) => {
-                if fresh.timeline_start == ed.timeline_start && fresh.audio[0].len() == ed.audio[0].len() && !replaced {
+                if current.0 == ed.key.0 && fresh.timeline_start == ed.timeline_start && fresh.audio[0].len() == ed.audio[0].len() && !replaced {
                     fresh.selection = ed.selection;
                     fresh.view = ed.view;
                     fresh.band = ed.band;
@@ -224,6 +229,9 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
                     fresh.studio.unmix = Default::default();
                 }
                 fresh.studio.lab.reset_results();
+                if fresh.studio.lab.config["master"]["reference"] == fresh.clip.0 {
+                    fresh.studio.lab.config["master"]["reference"] = json!(0);
+                }
                 fresh.studio.scan = Value::Null;
                 fresh.db = ed.db;
                 ed = fresh;
@@ -234,13 +242,17 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             }
             Err(msg) => {
-                app.ui.announcement = msg.clone();
-                app.ui.announcements += 1;
-                app.ui.status = msg;
-                if ed.import_pending {
-                    app.wave_generation = app.wave_generation.wrapping_add(1);
-                    ed.import_pending = false;
+                if !ed.studio.batch.invalidation_sent {
+                    ed.studio.batch.invalidation_sent = true;
+                    app.ui.announcement = msg.clone();
+                    app.ui.announcements += 1;
+                    app.ui.status = msg;
                 }
+                let batch = std::mem::take(&mut ed.studio.batch);
+                ed.studio = Default::default();
+                ed.studio.batch = batch;
+                app.wave_generation = app.wave_generation.wrapping_add(1);
+                ed.import_pending = false;
                 if ed.studio.batch.invalidated(ctx, app) {
                     app.wave_editor = Some(ed);
                 }
@@ -248,6 +260,7 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
             }
         }
     }
+    ed.studio.batch.invalidation_sent = false;
     let prior_page = ed.page;
     let attempts = ed.attempts;
     let before = (ed.selection.clone(), ed.band, ed.message.clone(), ed.tools.more.len(), ed.tools.points.clone());
@@ -265,7 +278,10 @@ fn show_editor(app: &mut SoundApp, ctx: &egui::Context) {
         }
         let prior_status = app.ui.announcements;
         ed.studio_window(app, ctx);
-        if (attempts != ed.attempts || before.2 != ed.message) && !ed.message.is_empty() {
+        if ed.selection != before.0 && ed.message == before.2 && ed.rhythm.bar_message.as_ref() == Some(&ed.message) {
+            ed.message.clear();
+        }
+        if app.ui.announcements == prior_status && (attempts != ed.attempts || before.2 != ed.message) && !ed.message.is_empty() {
             app.ui.status.clone_from(&ed.message);
             app.ui.announcement = ed.message.clone();
             app.ui.announcements += 1;
@@ -556,9 +572,9 @@ impl Editor {
                 let r=ui.label(text("File path"));
                 ui.text_edit_singleline(&mut self.path).labelled_by(r.id);
                 #[cfg(target_arch="wasm32")]
-                if ui.button(text("Import file")).clicked(){crate::menus::invoke_menu(app,"file.import_audio","");}
+                if ui.add_enabled(app.master_delivery.is_none(),egui::Button::new(text("Import file"))).clicked(){app.wave_picker=true;crate::menus::invoke_menu(app,"file.import_audio","");}
                 #[cfg(not(target_arch="wasm32"))]
-                if ui.button(text("Import file")).clicked(){
+                if ui.add_enabled(app.master_delivery.is_none(),egui::Button::new(text("Import file"))).clicked(){
                     app.wave_generation=app.wave_generation.wrapping_add(1);
                     crate::import::queue_wave(app,json!({"path":self.path,"wave_editor_epoch":app.doc_epoch,"wave_generation":app.wave_generation}));
                     self.import_pending=true;self.message=text("Import queued").to_string();
@@ -582,6 +598,9 @@ impl Editor {
                     fresh.path.clone_from(&self.path);
                     fresh.studio = std::mem::take(&mut self.studio);
                     fresh.studio.lab.reset_results();
+                    if fresh.studio.lab.config["master"]["reference"] == fresh.clip.0 {
+                        fresh.studio.lab.config["master"]["reference"] = json!(0);
+                    }
                     fresh.studio.scan = Value::Null;
                     app.wave_generation = app.wave_generation.wrapping_add(1);
                     if app.wave_origin.is_some() {
