@@ -55,10 +55,12 @@ impl PeakMeter {
         if peak_db >= self.hold_db {
             self.hold_db = peak_db;
             self.hold_left = self.hold_secs;
-        } else if self.hold_left > 0.0 {
-            self.hold_left -= dt;
         } else {
-            self.hold_db = (self.hold_db - self.release_db_per_sec * dt).max(self.level_db);
+            let release_time = (dt - self.hold_left).max(0.0);
+            self.hold_left = (self.hold_left - dt).max(0.0);
+            if release_time > 0.0 {
+                self.hold_db = (self.hold_db - self.release_db_per_sec * release_time).max(self.level_db);
+            }
         }
     }
 
@@ -399,6 +401,26 @@ impl LoudnessMeter {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn peak_hold_releases_within_the_block_that_crosses_its_deadline() {
+        let mut meter = PeakMeter::new(48_000.0);
+        meter.process(&[1.0; 750]);
+        let silence = [0.0; 750];
+        for _ in 0..127 {
+            meter.process(&silence);
+        }
+
+        let mut split = meter.clone();
+        split.process(&silence);
+        assert_eq!(split.peak_hold_db(), 0.0);
+        split.process(&silence);
+        assert!((split.peak_hold_db() + 0.3125).abs() < 0.001);
+
+        meter.process(&[0.0; 1_500]);
+        let held_db = meter.peak_hold_db();
+        assert!((held_db - split.peak_hold_db()).abs() < 0.001, "expected -0.3125 dBFS, got {held_db}");
+    }
 
     fn noise(len: usize, seed: u64, amp: f32) -> Vec<f32> {
         let mut x = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1;
