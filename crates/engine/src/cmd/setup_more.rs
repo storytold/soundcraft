@@ -447,17 +447,23 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
             Some(Some(denominator))
         }
     };
+    const VOLUME_DB: f64 = -6.0;
+    const ACCENT_NOTE: f64 = 84.0;
+    const NORMAL_NOTE: f64 = 72.0;
+    const ACCENT_VELOCITY: f64 = 127.0;
+    const NORMAL_VELOCITY: f64 = 100.0;
+
     let edit = &e.session().edit;
     let numeric_updates = [
-        ("volume_db", "click.volume_db", -60.0, 12.0),
-        ("accent_note", "click.accent_note", 0.0, 127.0),
-        ("normal_note", "click.normal_note", 0.0, 127.0),
-        ("accent_velocity", "click.accent_velocity", 1.0, 127.0),
-        ("normal_velocity", "click.normal_velocity", 1.0, 127.0),
+        ("volume_db", "click.volume_db", VOLUME_DB, -60.0, 12.0),
+        ("accent_note", "click.accent_note", ACCENT_NOTE, 0.0, 127.0),
+        ("normal_note", "click.normal_note", NORMAL_NOTE, 0.0, 127.0),
+        ("accent_velocity", "click.accent_velocity", ACCENT_VELOCITY, 1.0, 127.0),
+        ("normal_velocity", "click.normal_velocity", NORMAL_VELOCITY, 1.0, 127.0),
     ]
-    .map(|(key, setting, low, high)| {
+    .map(|(key, setting, default, low, high)| {
         let value = p.get(key)?.as_f64().filter(|v| v.is_finite())?.clamp(low, high);
-        (edit.values.get(setting) != Some(&value)).then_some((setting, value))
+        (edit.value(setting, default) != value).then_some((setting, value))
     });
     let note_value = note_value.filter(|value| edit.values.get("click.note_value").copied() != *value);
     let dotted = p.get("dotted").and_then(Value::as_bool).filter(|&value| value != edit.flag("click.dotted"));
@@ -499,11 +505,11 @@ fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let s = e.session();
     Ok(json!({
-        "volume_db": s.edit.value("click.volume_db", -6.0),
-        "accent_note": s.edit.value("click.accent_note", 84.0),
-        "normal_note": s.edit.value("click.normal_note", 72.0),
-        "accent_velocity": s.edit.value("click.accent_velocity", 127.0),
-        "normal_velocity": s.edit.value("click.normal_velocity", 100.0),
+        "volume_db": s.edit.value("click.volume_db", VOLUME_DB),
+        "accent_note": s.edit.value("click.accent_note", ACCENT_NOTE),
+        "normal_note": s.edit.value("click.normal_note", NORMAL_NOTE),
+        "accent_velocity": s.edit.value("click.accent_velocity", ACCENT_VELOCITY),
+        "normal_velocity": s.edit.value("click.normal_velocity", NORMAL_VELOCITY),
         "note_value": s.edit.values.get("click.note_value").copied(),
         "dotted": s.edit.flag("click.dotted"),
         "countoff": s.edit.countoff,
@@ -786,8 +792,14 @@ mod tests {
     fn reading_or_reapplying_click_settings_does_not_change_the_session() {
         let mut e = Engine::default();
         let initial_revision = e.revision;
-        assert_eq!(e.execute("setup.click_countoff", &json!({})).unwrap()["note_value"], Value::Null);
+        let defaults = e.execute("setup.click_countoff", &json!({})).unwrap();
+        assert_eq!(defaults["note_value"], Value::Null);
         assert_eq!(e.revision, initial_revision);
+        let initial_session = e.session_arc();
+        assert_eq!(e.execute("setup.click_countoff", &defaults).unwrap(), defaults);
+        assert_eq!(e.revision, initial_revision);
+        assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &initial_session));
+        assert!(!e.is_dirty());
 
         let params = json!({"note_value": 4.0, "volume_db": -12.0, "dotted": true, "countoff_bars": 3});
         let settings = e.execute("setup.click_countoff", &params).unwrap();
@@ -795,7 +807,7 @@ mod tests {
         e.mark_clean();
         let revision = e.revision;
         let session = e.session_arc();
-        for request in [json!({}), params, json!({"unrelated": true, "volume_db": "ignored"})] {
+        for request in [json!({}), params, settings.clone(), json!({"unrelated": true, "volume_db": "ignored"})] {
             assert_eq!(e.execute("setup.click_countoff", &request).unwrap(), settings);
             assert_eq!(e.revision, revision);
             assert!(std::sync::Arc::ptr_eq(&e.session_arc(), &session));
