@@ -62,6 +62,10 @@ pub(super) struct GuiInner {
     pub(super) capturing: u32,
     /// Host windows destroyed while a capture ran: closed once the last capture is done.
     pub(super) retired: Vec<hostwin::HostWindow>,
+    /// The instance, when it was dropped on the main thread from inside a capture (a plugin's
+    /// nested event loop while it draws): dropped, destroying its GUI and the plugin, once the
+    /// last capture is done, so the plugin's drawing never returns into a destroyed plugin.
+    pub(super) dropped: Vec<Box<dyn Send>>,
     /// The plugin's `clap.timer-support` and `clap.posix-fd-support` (null without them).
     #[cfg(all(unix, not(target_os = "macos")))]
     pub(super) timer: *const clap_plugin_timer_support,
@@ -98,6 +102,7 @@ impl Default for GuiLink {
                 closing: false,
                 capturing: 0,
                 retired: Vec::new(),
+                dropped: Vec::new(),
                 #[cfg(all(unix, not(target_os = "macos")))]
                 timer: std::ptr::null(),
                 #[cfg(all(unix, not(target_os = "macos")))]
@@ -376,7 +381,10 @@ impl GuiLink {
         let shot = draw(raw);
         let mut g = self.lock();
         g.capturing -= 1;
-        let open = g.alive && g.created && g.visible && !g.closing;
+        // Open as `is_open` sees it (a close from the title bar meanwhile only hid the window),
+        // and the instance still kept.
+        let open = GuiLink::shows(&g) && g.dropped.is_empty();
+        let mut dropped = Vec::new();
         if g.capturing == 0 {
             for w in std::mem::take(&mut g.retired) {
                 w.close();
@@ -384,9 +392,12 @@ impl GuiLink {
             if g.closing {
                 GuiLink::close_gui(&mut g);
             }
+            dropped = std::mem::take(&mut g.dropped);
             self.captured.notify_all();
         }
         drop(g);
+        // Not under the lock: dropping the instance kills this link.
+        drop(dropped);
         if !open {
             return Err("the plugin's window was closed while it was captured".into());
         }
@@ -394,8 +405,26 @@ impl GuiLink {
     }
 
     pub fn is_open(&self) -> bool {
-        let g = self.lock();
+        GuiLink::shows(&self.lock())
+    }
+
+    fn shows(g: &GuiInner) -> bool {
         g.alive && g.created && g.visible && !g.closing && g.window.as_ref().is_none_or(hostwin::HostWindow::is_visible)
+    }
+
+    /// Takes `owned` (the instance of this link's plugin, being dropped) when the main thread is
+    /// inside a capture of the editor's window, to drop it once the capture is done; gives it
+    /// back otherwise, to drop now.
+    pub(super) fn keep_while_capturing<T: Send + 'static>(&self, owned: T) -> Option<T> {
+        if !on_main_thread() {
+            return Some(owned);
+        }
+        let mut g = self.lock();
+        if g.capturing == 0 {
+            return Some(owned);
+        }
+        g.dropped.push(Box::new(owned));
+        None
     }
 
     /// Main-thread housekeeping: runs a requested `on_main_thread`, follows the plugin's
@@ -736,6 +765,84 @@ mod tests {
             assert!(link.lock().window.is_none(), "the host window outlived the close");
             let _ = link.idle();
             assert_eq!(PORTABLE_DESTROYS.load(Ordering::Relaxed), 1, "the GUI was destroyed twice");
+        })
+        .unwrap();
+    }
+
+    static KEPT_DESTROYS: AtomicUsize = AtomicUsize::new(0);
+    unsafe extern "C" fn count_kept_destroy(_p: *const clap_plugin) {
+        KEPT_DESTROYS.fetch_add(1, Ordering::Relaxed);
+    }
+    static KEPT_GUI: clap_plugin_gui = counting_gui(count_kept_destroy);
+    static KEPT_DROPS: AtomicUsize = AtomicUsize::new(0);
+
+    /// Stands in for the plugin's instance: dropping it kills the link, as `Instance::drop` does
+    /// before it destroys the plugin.
+    struct Dropped(Arc<GuiLink>);
+
+    impl Drop for Dropped {
+        fn drop(&mut self) {
+            KEPT_DROPS.fetch_add(1, Ordering::Relaxed);
+            self.0.kill();
+        }
+    }
+
+    /// The instance dropped from inside a capture (the plugin's nested event loop while it draws)
+    /// is kept, with its GUI and plugin, until the capture is done: the drawing never returns
+    /// into a destroyed plugin. Outside a capture it is dropped at once.
+    #[test]
+    fn an_instance_dropped_inside_a_capture_goes_after_it() {
+        on_main_within(|| {
+            let link = open_link(&KEPT_GUI, hostwin::HostWindow::stand_in());
+            let shot = link.capture_with(|_| {
+                assert!(link.keep_while_capturing(Dropped(link.clone())).is_none(), "the instance was dropped inside the capture");
+                assert_eq!(KEPT_DROPS.load(Ordering::Relaxed), 0, "the instance was dropped inside the capture");
+                assert_eq!(KEPT_DESTROYS.load(Ordering::Relaxed), 0, "the GUI was destroyed inside the capture");
+                Ok((1, 1, vec![0; 4]))
+            });
+            assert!(shot.is_err(), "a capture of a dropped plugin returned a picture");
+            assert_eq!(KEPT_DROPS.load(Ordering::Relaxed), 1, "the kept instance was never dropped");
+            assert_eq!(KEPT_DESTROYS.load(Ordering::Relaxed), 1, "the kept instance's GUI was never destroyed");
+            assert!(!link.lock().alive, "the kept instance never killed its link");
+            assert!(link.keep_while_capturing(()).is_some(), "an instance dropped outside a capture was kept");
+        })
+        .unwrap();
+    }
+
+    /// A shown host window, on the main thread. (The first `ShowWindow` of a process may follow
+    /// how its launcher started it, hidden, instead: shown twice.)
+    #[cfg(windows)]
+    fn shown_window(title: &str) -> Result<hostwin::HostWindow, String> {
+        let window = hostwin::HostWindow::new(title, 160.0, 100.0)?;
+        window.raise();
+        window.raise();
+        Ok(window)
+    }
+
+    #[cfg(windows)]
+    unsafe extern "C" fn no_destroy_count(_p: *const clap_plugin) {}
+    #[cfg(windows)]
+    static UNCOUNTED_GUI: clap_plugin_gui = counting_gui(no_destroy_count);
+
+    /// A close from the title bar handled inside a capture (a nested event loop), with no `idle`
+    /// after it, hides the window: the capture reports the closed editor, as `is_open` does,
+    /// rather than its picture.
+    #[cfg(windows)]
+    #[test]
+    fn a_title_bar_close_inside_a_capture_is_reported() {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_CLOSE};
+        on_main_within(|| {
+            let link = open_link(&UNCOUNTED_GUI, shown_window("capture title bar test").unwrap());
+            assert!(link.is_open(), "the editor isn't open to start with");
+            assert!(link.capture_with(|_| Ok((1, 1, vec![0; 4]))).is_ok(), "an open editor's picture was refused");
+            let shot = link.capture_with(|raw| {
+                // SAFETY: WM_CLOSE to our own live window, on its thread.
+                unsafe { SendMessageW(raw, WM_CLOSE, 0, 0) };
+                Ok((1, 1, vec![0; 4]))
+            });
+            assert!(!link.is_open(), "the title-bar close didn't close the editor");
+            assert!(shot.is_err(), "a capture of an editor closed meanwhile returned a picture");
+            link.close();
         })
         .unwrap();
     }

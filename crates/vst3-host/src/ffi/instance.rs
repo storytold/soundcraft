@@ -540,6 +540,39 @@ pub(crate) struct ProcessInput<'a> {
     pub transport: Option<&'a Transport>,
 }
 
+/// An instance owned by a plugin: dropped like any, except on the main thread from inside a
+/// capture of its editor's window (a view's nested event loop while it draws), when its editor
+/// link drops it once the capture is done.
+pub(crate) struct OwnedInstance(std::mem::ManuallyDrop<Instance>);
+
+impl OwnedInstance {
+    pub(crate) fn new(inst: Instance) -> OwnedInstance {
+        OwnedInstance(std::mem::ManuallyDrop::new(inst))
+    }
+}
+
+impl std::ops::Deref for OwnedInstance {
+    type Target = Instance;
+    fn deref(&self) -> &Instance {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for OwnedInstance {
+    fn deref_mut(&mut self) -> &mut Instance {
+        &mut self.0
+    }
+}
+
+impl Drop for OwnedInstance {
+    fn drop(&mut self) {
+        // SAFETY: taken exactly once, here, as the owner goes; `self.0` is not used again.
+        let inst = unsafe { std::mem::ManuallyDrop::take(&mut self.0) };
+        let link = Arc::clone(&inst.editor);
+        drop(link.keep_while_capturing(inst));
+    }
+}
+
 impl Drop for Instance {
     fn drop(&mut self) {
         // Close any editor and cut its handles off before the controller goes away.
