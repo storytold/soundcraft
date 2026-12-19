@@ -389,6 +389,14 @@ impl PendingMark {
     fn key(&self) -> (Mark, &str) {
         (self.mark, self.id.as_str())
     }
+
+    fn view_setting(&self) -> Option<&'static str> {
+        if self.mark != Mark::View {
+            return None;
+        }
+        let (setting, _) = self.id.split_once('=')?;
+        VIEW_SETTINGS.iter().find(|(name, _)| *name == setting).map(|(name, _)| *name)
+    }
 }
 
 impl PluginMarks {
@@ -418,6 +426,16 @@ impl PluginMarks {
         let key = Self::revision_key(pending.mark, &pending.id);
         // A settings edit can change the visible choice without advancing our revision history.
         pending.key_revision == marks.mark_revisions.get(&key).copied() && pending.disk_value == marks.has(pending.mark, &pending.id)
+    }
+
+    fn stale_view_settings(&self, marks: &SavedMarks) -> HashSet<&'static str> {
+        self.unsaved
+            .iter()
+            .filter_map(|pending| {
+                let setting = pending.view_setting()?;
+                (!self.pending_matches(pending, marks)).then_some(setting)
+            })
+            .collect()
     }
 
     fn next_lineage() -> String {
@@ -920,8 +938,10 @@ impl PluginMarks {
         let mut with_pending = next.clone();
         let mut included = Vec::new();
         let mut stale = Vec::new();
+        // A view selection writes complementary flags for the same setting. Replay all or none.
+        let mut stale_views = self.stale_view_settings(&next);
         for change in &self.unsaved {
-            if self.pending_matches(change, &next) {
+            if !change.view_setting().is_some_and(|setting| stale_views.contains(setting)) && self.pending_matches(change, &next) {
                 with_pending.apply(&(change.mark, change.id.clone(), change.value));
                 included.push(change.clone());
             } else {
@@ -1010,12 +1030,13 @@ impl PluginMarks {
         if included_pending {
             written.extend(included.iter().map(PendingMark::key));
         }
+        stale_views.extend(self.stale_view_settings(&self.disk));
         let mut retained = Vec::new();
         for pending in std::mem::take(&mut self.unsaved) {
             if written.contains(&pending.key()) {
                 continue;
             }
-            if self.pending_matches(&pending, &self.disk) {
+            if !pending.view_setting().is_some_and(|setting| stale_views.contains(setting)) && self.pending_matches(&pending, &self.disk) {
                 retained.push(pending);
             } else {
                 stale.push(pending);
@@ -1167,6 +1188,42 @@ mod retry_order_tests {
         assert!(fresh.current().is_hidden("room_reverb"), "the unrelated eligible retry still saves");
         assert!(fresh.current().is_seen("vendor:plugin"), "the current save still completes");
         assert!(!retrying.current().is_favorite("compressor"), "the stale clear remains a run-only choice");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn retry_keeps_each_plugin_view_selection_together() {
+        let dir = settings_dir("view-retry-unit");
+        let path = dir.join(PREFS_FILE);
+        let mut settings = versioned_settings();
+        std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let mut retrying = PluginMarks::new(&dir);
+        for (id, value) in [
+            ("slot_view=list", true),
+            ("slot_view=grid", false),
+            ("slot_group=category", false),
+            ("slot_group=maker", false),
+            ("slot_group=az", true),
+        ] {
+            defer_mark(&mut retrying, &dir, Mark::View, id, value, "plugins.json.test-blocked-view");
+        }
+        assert_eq!(retrying.unsaved.len(), 5);
+
+        {
+            let _lock = SaveLock::take(&dir).unwrap();
+            settings.apply(&(Mark::View, "slot_view=grid".into(), true));
+            std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        }
+        save(&mut retrying, &dir, &[(Mark::Favorite, "compressor", true)]);
+        let mut fresh = PluginMarks::new(&dir);
+        assert_eq!(fresh.read(true, false), (None, true));
+        assert_eq!(fresh.current().view("slot_view"), Some("grid"));
+        assert!(!fresh.current().has(Mark::View, "slot_view=list"), "the stale selection cannot leave a second saved option");
+        assert_eq!(fresh.current().view("slot_group"), Some("az"), "the other view setting still retries");
+        assert!(fresh.current().is_favorite("compressor"));
+        assert_eq!(retrying.current().view("slot_view"), Some("list"));
+        assert!(retrying.unsaved.is_empty());
+        assert_eq!(retrying.run_only.iter().filter(|pending| pending.mark == Mark::View).count(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
