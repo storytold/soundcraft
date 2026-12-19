@@ -388,9 +388,13 @@ impl SoundApp {
             takes: Vec::new(),
         });
         // A punch on the fly during loop playback starts mid-loop; a loop recording starts at the
-        // pass start, which is stamped exactly.
-        let looped = if plan.pass.is_none() { play_loop } else { None };
-        plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
+        // pass start, which is stamped exactly. A pass with no audio takes (MIDI only) has nothing
+        // to place by the offset, and did not arm the recorder: its capture moment is an earlier
+        // take's, so it is not measured against this pass.
+        if !takes.is_empty() {
+            let looped = if plan.pass.is_none() { play_loop } else { None };
+            plan.placement_offset = self.placement_offset(plan.start, looped, record_offset);
+        }
         let ids = soundcraft_engine::io::place_recording(&mut self.engine, &plan, takes);
         // The audio engine may have confirmed the pass while the audio takes were finished: the
         // stop position and what the user is told go by one answer.
@@ -899,6 +903,73 @@ mod tests {
         assert_eq!(app.placement_offset(48_000, None, app.ui.record_offset), -100);
         app.ui.record_offset = -64;
         assert_eq!(app.placement_offset(48_000, None, app.ui.record_offset), 64);
+    }
+
+    thread_local! {
+        /// This thread's log lines, while `logged` collects them.
+        static LOG_LINES: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+    }
+
+    struct LogCapture;
+
+    impl log::Log for LogCapture {
+        fn enabled(&self, _: &log::Metadata) -> bool {
+            true
+        }
+        fn log(&self, record: &log::Record) {
+            LOG_LINES.with(|l| {
+                if let Some(lines) = l.borrow_mut().as_mut() {
+                    lines.push(record.args().to_string());
+                }
+            });
+        }
+        fn flush(&self) {}
+    }
+
+    /// What `f` logs on this thread; other tests' threads are not collected.
+    fn logged(f: impl FnOnce()) -> Vec<String> {
+        static INSTALL: std::sync::Once = std::sync::Once::new();
+        INSTALL.call_once(|| {
+            if log::set_logger(&LogCapture).is_ok() {
+                log::set_max_level(log::LevelFilter::Info);
+            }
+        });
+        LOG_LINES.with(|l| *l.borrow_mut() = Some(Vec::new()));
+        f();
+        LOG_LINES.with(|l| l.borrow_mut().take().unwrap_or_default())
+    }
+
+    /// A MIDI-only pass after an audio take does not arm the recorder, which still holds that
+    /// take's capture moment: the pass places no audio, so it is not timed against that moment.
+    #[test]
+    fn a_midi_only_pass_after_an_audio_take_is_not_timed_by_that_take() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        let take = std::env::temp_dir().join(format!("soundcraft-audio-then-midi-take-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        std::fs::write(
+            &take,
+            craft_audio::encode(&craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.0; 4_800]] }, &opts).unwrap(),
+        )
+        .unwrap();
+        let placed = |lines: &[String]| lines.iter().any(|l| l.starts_with("recording placed"));
+        // The audio take is placed by the devices' timing (here without it: nothing is open).
+        let audio = logged(|| {
+            app.engine.transport.recording = true;
+            app.plan_recording(vec![soundcraft_engine::io::Take { track, path: take.clone(), channels: 1 }], None);
+            app.finish_recording();
+        });
+        assert!(placed(&audio), "the audio take is timed: {audio:?}");
+        // The MIDI-only pass after it is not.
+        let midi = logged(|| {
+            app.engine.transport.recording = true;
+            app.plan_recording(Vec::new(), None);
+            app.finish_recording();
+        });
+        assert!(!placed(&midi), "a MIDI-only pass is not timed: {midi:?}");
+        assert!(app.take_plan.is_none(), "the pass is finished");
+        let _ = std::fs::remove_file(&take);
     }
 
     #[test]
