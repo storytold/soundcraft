@@ -294,7 +294,7 @@ struct FrameRequest {
     movie: MovieKey,
     bucket: i64,
     secs: f64,
-    in_leading_gap: bool,
+    in_leading_gap: Option<bool>,
 }
 
 /// The UI's movie cache: decoded pictures as textures (never serialised; rebuilt from paths).
@@ -348,16 +348,19 @@ impl VideoPool {
     }
 
     fn complete_requested_frame(&mut self, ctx: &egui::Context, movie: MovieKey, secs: f64, result: Result<PlayheadFrame, String>) {
+        let current_in_gap = self
+            .last_req
+            .as_ref()
+            .is_some_and(|request| request.movie == movie && request.in_leading_gap.or_else(|| self.leading_gap(movie, request.secs)) == Some(true));
         match result {
             Ok(PlayheadFrame::LeadingGap) => {
                 // Blank completions are interchangeable within the same movie's leading gap.
-                let Some(request) =
-                    self.last_req.as_mut().filter(|request| request.movie == movie && (request.secs == secs || request.in_leading_gap))
+                let Some(request) = self.last_req.as_mut().filter(|request| request.movie == movie && (request.secs == secs || current_in_gap))
                 else {
                     return;
                 };
                 // The first request can precede receipt of the movie metadata.
-                request.in_leading_gap = true;
+                request.in_leading_gap = Some(true);
                 if self.current.as_ref().is_some_and(|frame| frame.movie == movie) {
                     self.current = None;
                 }
@@ -367,7 +370,7 @@ impl VideoPool {
             }
             // Playback can advance while a decode is running. Continue displaying those frames
             // during playback, but discard an earlier completion while the playhead is in a gap.
-            _ if self.last_req.as_ref().is_some_and(|request| request.movie == movie && request.in_leading_gap && request.secs != secs) => {}
+            _ if current_in_gap && self.last_req.as_ref().is_some_and(|request| request.secs != secs) => {}
             Ok(PlayheadFrame::Picture(frame)) => self.complete_frame(ctx, movie, Ok(frame)),
             Err(error) => self.complete_frame(ctx, movie, Err(error)),
         }
@@ -405,12 +408,21 @@ impl VideoPool {
         self.infos.get(&key)
     }
 
+    fn leading_gap(&self, key: MovieKey, secs: f64) -> Option<bool> {
+        // A failed open has a known outcome. An opening movie still has an unknown frame boundary.
+        self.info(key).map(|info| info.as_ref().is_ok_and(|info| info.in_leading_gap(secs)))
+    }
+
     /// Ask for the picture at `secs` of the movie (the Video window).
     pub fn request_frame(&mut self, ctx: &egui::Context, key: MovieKey, path: &str, secs: f64, fps: f64) {
         let bucket = (secs * fps.max(1.0) * 4.0).floor() as i64;
-        let in_leading_gap = self.info(key).and_then(|info| info.as_ref().ok()).is_some_and(|info| info.in_leading_gap(secs));
-        if self.last_req.as_ref().is_some_and(|request| request.movie == key && request.bucket == bucket && request.in_leading_gap == in_leading_gap)
-        {
+        let in_leading_gap = self.leading_gap(key, secs);
+        if self.last_req.as_ref().is_some_and(|request| {
+            request.movie == key
+                && request.bucket == bucket
+                && request.in_leading_gap == in_leading_gap
+                && (in_leading_gap.is_some() || request.secs == secs)
+        }) {
             return;
         }
         self.last_req = Some(FrameRequest { movie: key, bucket, secs, in_leading_gap });
@@ -702,7 +714,7 @@ mod tests {
         video.request_frame(&ctx, key, "gap.mkv", after, fps);
         let request = video.last_req.as_ref().unwrap();
         assert_eq!(request.bucket, bucket);
-        assert!(!request.in_leading_gap);
+        assert_eq!(request.in_leading_gap, Some(false));
         assert_eq!(request.secs, after);
         let mut delta = ctx
             .run_ui(egui::RawInput::default(), |ui| {
@@ -714,6 +726,49 @@ mod tests {
         assert!(updates.is_some_and(|updates| !updates.into_vec().is_empty()), "the first picture after the gap must be uploaded");
         video.complete_requested_frame(&ctx, key, before, Ok(PlayheadFrame::LeadingGap));
         assert!(video.current(key).is_some(), "a late blank must not clear the newer picture");
+        Ok(())
+    }
+
+    #[test]
+    fn a_same_bucket_request_can_cross_the_leading_gap_while_metadata_is_pending() -> Result<(), &'static str> {
+        let ctx = egui::Context::default();
+        let mut video = VideoPool { backend_failed: true, ..VideoPool::default() };
+        let key = MovieKey::new(SourceId(1), "opening.mkv");
+        let mut movie = soundcraft_video::Movie::open(soundcraft_video::synth::h264_mkv(25_000_000, None).unwrap()).unwrap();
+        let (before, after, fps) = (0.024, 0.026, 25.0);
+        assert!(movie.info().in_leading_gap(before));
+        assert!(!movie.info().in_leading_gap(after));
+        let frame = movie.frame_at(after).unwrap();
+        complete_in_ui_frame(&ctx, &mut video, key, Ok(frame.clone()))?;
+
+        video.request_frame(&ctx, key, "opening.mkv", before, fps);
+        let bucket = video.last_req.as_ref().unwrap().bucket;
+        assert_eq!(video.last_req.as_ref().unwrap().in_leading_gap, None);
+        video.request_frame(&ctx, key, "opening.mkv", after, fps);
+        let request = video.last_req.as_ref().unwrap();
+        assert_eq!(request.bucket, bucket);
+        assert_eq!(request.secs, after, "an unknown request must retain the newer playhead time");
+
+        // The worker sends metadata before delivering its first frame result.
+        video.infos.insert(key, Ok(movie.info().clone()));
+        video.complete_requested_frame(&ctx, key, before, Ok(PlayheadFrame::LeadingGap));
+        assert!(video.current(key).is_some(), "the earlier blank must not clear a request after the gap");
+        video.request_frame(&ctx, key, "opening.mkv", after, fps);
+        assert_eq!(video.last_req.as_ref().unwrap().in_leading_gap, Some(false));
+        video.request_frame(&ctx, key, "opening.mkv", after + 0.001, fps);
+        assert_eq!(video.last_req.as_ref().unwrap().secs, after, "known requests still deduplicate inside a bucket");
+
+        let second = MovieKey::new(SourceId(2), "second.mkv");
+        video.request_frame(&ctx, second, "second.mkv", after, fps);
+        video.request_frame(&ctx, second, "second.mkv", before, fps);
+        video.infos.insert(second, Ok(movie.info().clone()));
+        let mut delta = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                video.complete_requested_frame(ui.ctx(), second, after, Ok(PlayheadFrame::Picture(frame.clone())));
+            })
+            .textures_delta;
+        delta.clear();
+        assert!(video.current(second).is_none(), "metadata arriving before an older picture keeps the current gap blank");
         Ok(())
     }
 
