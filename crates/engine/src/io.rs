@@ -256,10 +256,12 @@ pub fn folder_found(path: impl AsRef<Path>) -> bool {
     crate::file_access::check_read(path).is_ok() && path.is_dir()
 }
 
-/// The regular files directly in `folder`, unsorted; none when [`folder_found`] doesn't see the folder or it is gone.
-/// Any other failure to list it, or to read one of its entries, is an error rather than a shorter list.
+/// The regular files directly in `folder`, unsorted; none when the folder does not exist (yet).
+/// A folder outside the automation read root is refused, and any other failure to list it, or to read one of its
+/// entries, is an error rather than a shorter list.
 pub(crate) fn folder_files(folder: &Path) -> Result<Vec<PathBuf>> {
-    if !folder_found(folder) {
+    crate::file_access::check_read(folder).map_err(EngineError::Io)?;
+    if !folder.is_dir() {
         return Ok(Vec::new());
     }
     let err = |err: std::io::Error| EngineError::Io(format!("{}: {err}", folder.display()));
