@@ -222,9 +222,7 @@ impl SoundApp {
         if focus.holder == Some(at) {
             focus.holder = None;
         }
-        if let Some(p) = &self.player
-            && p.editor_open(at.0, at.1)
-        {
+        if let Some(p) = &self.player {
             p.close_editor(at.0, at.1);
         }
     }
