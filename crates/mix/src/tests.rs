@@ -2435,6 +2435,135 @@ fn consolidate_many_tiny_effect_clips_stays_fast() {
     assert_eq!(out[0][1001], 0.0);
 }
 
+/// A plugin that counts its per-block servicing calls (a VST3 delivers queued
+/// component↔controller messages in `idle` — #1358).
+struct Serviced {
+    inner: Box<dyn Plugin>,
+    calls: Arc<std::sync::Mutex<usize>>,
+}
+
+impl Plugin for Serviced {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.inner.process(io, frames);
+    }
+    fn idle(&mut self) {
+        *self.calls.lock().unwrap() += 1;
+    }
+}
+
+#[test]
+fn idle_plugins_services_inserts_and_instruments() {
+    let (mut s, t) = session_with_dc(0.5, 48_000);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("clap:test.serviced"));
+    let vi = s.add_track(TrackKind::Instrument, ChannelFormat::Stereo, None);
+    s.track_mut(vi).unwrap().instrument = Some(Insert::new("clap:test.serviced"));
+    let ins_calls = Arc::new(std::sync::Mutex::new(0));
+    let vi_calls = Arc::new(std::sync::Mutex::new(0));
+    let mut eng = MixEngine::new(48_000.0, 512);
+    eng.set_external_instances(true);
+    eng.adopt(vec![
+        PreparedInstance {
+            track: t,
+            slot: 0,
+            id: "clap:test.serviced".into(),
+            ch: 1,
+            plugin: Box::new(Serviced { inner: soundcraft_dsp::create("gain").unwrap(), calls: Arc::clone(&ins_calls) }),
+        },
+        PreparedInstance {
+            track: vi,
+            slot: INSTRUMENT_SLOT,
+            id: "clap:test.serviced".into(),
+            ch: 2,
+            plugin: Box::new(Serviced { inner: soundcraft_dsp::create("gain").unwrap(), calls: Arc::clone(&vi_calls) }),
+        },
+    ]);
+    render_block(&mut eng, &s, 0);
+    eng.idle_plugins();
+    eng.idle_plugins();
+    assert_eq!(*ins_calls.lock().unwrap(), 2, "insert never serviced");
+    assert_eq!(*vi_calls.lock().unwrap(), 2, "instrument never serviced");
+}
+
+/// A plugin that records whether its first offline servicing or processing came first.
+struct RenderOrder {
+    inner: Box<dyn Plugin>,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+impl Plugin for RenderOrder {
+    fn info(&self) -> &'static soundcraft_dsp::PluginInfo {
+        self.inner.info()
+    }
+    fn prepare(&mut self, sr: f32, mb: usize, ch: usize) {
+        self.inner.prepare(sr, mb, ch);
+    }
+    fn reset(&mut self) {
+        self.inner.reset();
+    }
+    fn set_param(&mut self, id: &str, v: f32) -> bool {
+        self.inner.set_param(id, v)
+    }
+    fn param(&self, id: &str) -> Option<f32> {
+        self.inner.param(id)
+    }
+    fn idle(&mut self) {
+        self.events.lock().unwrap().push("idle");
+    }
+    fn process(&mut self, io: &mut [Vec<f32>], frames: usize) {
+        self.events.lock().unwrap().push("process");
+        self.inner.process(io, frames);
+    }
+}
+
+#[test]
+fn a_fresh_offline_render_services_a_new_plugin_before_its_first_process() {
+    let (mut s, t) = session_with_dc(0.5, 512);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("test.render-order"));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    instances::register_test_plugin("test.render-order", move || {
+        Box::new(RenderOrder { inner: soundcraft_dsp::create("gain").unwrap(), events: Arc::clone(&factory_events) })
+    });
+    let _out = render_range(&s, Range::new(0, 512), 512);
+    instances::unregister_test_plugin("test.render-order");
+    let events = events.lock().unwrap();
+    let idle = events.iter().position(|&e| e == "idle");
+    let process = events.iter().position(|&e| e == "process");
+    assert!(idle.is_some_and(|i| process.is_some_and(|p| i < p)), "events: {events:?}");
+}
+
+#[test]
+fn an_offline_render_services_a_plugin_after_its_final_process() {
+    let (mut s, t) = session_with_dc(0.5, 512);
+    s.track_mut(t).unwrap().mixer.inserts[0] = Some(Insert::new("test.render-order"));
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let factory_events = Arc::clone(&events);
+    instances::register_test_plugin("test.render-order", move || {
+        Box::new(RenderOrder { inner: soundcraft_dsp::create("gain").unwrap(), events: Arc::clone(&factory_events) })
+    });
+    let _out = render_range(&s, Range::new(0, 512), 512);
+    instances::unregister_test_plugin("test.render-order");
+    let events = events.lock().unwrap();
+    let final_idle = events.iter().rposition(|&e| e == "idle");
+    let final_process = events.iter().rposition(|&e| e == "process");
+    assert!(final_idle.is_some_and(|i| final_process.is_some_and(|p| i > p)), "events: {events:?}");
+}
+
 #[test]
 fn a_fader_move_between_blocks_ramps_across_the_next_block() {
     let (mut s, t) = session_with_dc(0.5, 4800);

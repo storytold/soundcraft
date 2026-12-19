@@ -15,9 +15,10 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub const PLATFORM_TYPE: Option<*const c_char> = Some(vst3::Steinberg::kPlatformTypeHWND);
 
-/// Rust names the process's first thread "main"; the app runs its UI (and message loop) there.
+/// The thread the host registered as its UI thread. A thread name is not identity: any worker
+/// can be called "main", while plugin callbacks documented as UI-thread calls must not follow it.
 pub fn on_main_thread() -> bool {
-    std::thread::current().name() == Some("main")
+    super::on_registered_ui_thread()
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -339,6 +340,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let mut window = HostWindow::new("resize test", 320.0, 240.0).expect("host window");
                 let h = window.raw() as HWND;
                 assert_eq!(client(h), (320, 240), "the client area has the view's size");
@@ -374,10 +376,11 @@ mod tests {
     /// message loop ever waiting.
     #[test]
     fn an_editors_timer_and_paint_run_while_the_thread_never_waits_for_messages() {
-        // windows are created and served on the app's UI thread — named "main" here.
+        // windows are created and served on the app's registered UI thread, which this test thread stands in for.
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 let window = HostWindow::new("timer test", 120.0, 80.0).expect("host window");
                 let h = window.raw() as HWND;
                 FIRED.store(0, Ordering::Relaxed);
@@ -405,6 +408,7 @@ mod tests {
         std::thread::Builder::new()
             .name("main".into())
             .spawn(|| {
+                let _ui = crate::ffi::claim_test_ui_thread();
                 // SAFETY: this thread owns the queue it posts to and peeks.
                 unsafe { PostQuitMessage(7) };
                 pump_timers();

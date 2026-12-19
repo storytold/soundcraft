@@ -40,14 +40,15 @@
 //! neither side can make resizes recurse. X11 windows keep the plugin's size. Content scaling
 //! (`IPlugViewContentScaleSupport`) is not hosted yet.
 //! [`Plugin::open_editor`] opens it directly; [`Plugin::editor`] returns a handle usable on the
-//! main thread while the instance processes on the audio thread (VST3's own threading model:
-//! the controller and its views live on the UI thread). Parameter edits made in the editor
+//! registered UI thread while the instance processes on the audio thread (VST3's own threading
+//! model: the controller and its views live on the UI thread). Parameter edits made in the editor
 //! (`IComponentHandler::performEdit`) are reported by the handle's `idle` so the host can write
-//! them into the session.
+//! them into the session. The host creates `IMessage`/`IAttributeList` objects for the plugin
+//! and proxies the component and controller connection points: their `notify` calls queue on the
+//! sender's side and are delivered on the registered UI thread, so a processor posting every
+//! block never runs controller work on the audio thread.
 //!
-//! Not hosted yet: `IMessage`/`IAttributeList` creation through the host (plugins that need it
-//! for processor ↔ controller messaging may lose those messages), sidechain (aux buses are kept
-//! inactive) and 64-bit processing.
+//! Not hosted yet: sidechain (aux buses are kept inactive) and 64-bit processing.
 
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 
@@ -185,6 +186,9 @@ mod api {
     pub fn shutdown() {
         ffi::exit_modules();
     }
+    pub fn register_ui_thread() {
+        ffi::register_ui_thread();
+    }
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -240,6 +244,7 @@ mod api {
         None
     }
     pub fn shutdown() {}
+    pub fn register_ui_thread() {}
 }
 
 /// Every plugin in the standard VST3 folders, `VST3_PATH` and folders added with
@@ -343,6 +348,15 @@ pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
 /// The plugins of the last scan, without scanning: `None` until something has scanned.
 pub fn cached() -> Option<Vec<Vst3Descriptor>> {
     api::cached()
+}
+
+/// Registers the calling thread as the host's UI thread: the only thread that may run plugin
+/// callbacks with a UI-thread contract (editor calls and `IConnectionPoint::notify`). Call it
+/// once at start-up, before plugins are scanned or instantiated. The first registration is
+/// authoritative for the process; a thread's name is never treated as proof of identity. On
+/// macOS the platform's own main-thread check is authoritative instead.
+pub fn register_ui_thread() {
+    api::register_ui_thread()
 }
 
 /// How many times the list of the last scan was replaced: a window that shows the catalog compares two of these to see

@@ -29,7 +29,7 @@ use vst3::Steinberg::Vst::{
 };
 use vst3::Steinberg::{self as sb};
 use vst3::Steinberg::{FUnknown, IBStreamTrait, IPlugFrameTrait, IPlugViewTrait, IPluginBaseTrait, IPluginFactory2Trait, IPluginFactoryTrait};
-use vst3::{Class, ComPtr, ComWrapper, Interface};
+use vst3::{Class, ComPtr, ComRef, ComWrapper, Interface};
 
 mod editor;
 mod host;
@@ -107,6 +107,57 @@ fn write_c16(s: &str, dst: &mut [u16]) {
 
 fn ok(r: sb::tresult) -> bool {
     r == sb::kResultOk
+}
+
+/// The host-declared UI thread. Windows and the other non-macOS platforms have no OS-level
+/// "main thread" predicate, so embedding applications register the thread that may run UI-thread
+/// plugin callbacks. The first registration is authoritative for the process.
+static UI_THREAD: OnceLock<std::thread::ThreadId> = OnceLock::new();
+
+pub(crate) fn register_ui_thread() {
+    UI_THREAD.get_or_init(|| std::thread::current().id());
+}
+
+/// Unit tests stand in for the registered UI thread. The guard serializes them: a process has
+/// only one UI thread, while libtest runs window tests beside one another.
+#[cfg(test)]
+pub(crate) struct TestUiThread {
+    _serial: std::sync::MutexGuard<'static, ()>,
+    previous: Option<std::thread::ThreadId>,
+}
+
+#[cfg(test)]
+static TEST_UI_THREAD: Mutex<()> = Mutex::new(());
+#[cfg(test)]
+static TEST_UI_THREAD_ID: Mutex<Option<std::thread::ThreadId>> = Mutex::new(None);
+
+#[cfg(test)]
+fn test_ui_thread_id() -> std::sync::MutexGuard<'static, Option<std::thread::ThreadId>> {
+    TEST_UI_THREAD_ID.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+pub(crate) fn claim_test_ui_thread() -> TestUiThread {
+    let serial = TEST_UI_THREAD.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = test_ui_thread_id().replace(std::thread::current().id());
+    TestUiThread { _serial: serial, previous }
+}
+
+#[cfg(test)]
+impl Drop for TestUiThread {
+    fn drop(&mut self) {
+        *test_ui_thread_id() = self.previous;
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn on_registered_ui_thread() -> bool {
+    let current = std::thread::current().id();
+    #[cfg(test)]
+    if test_ui_thread_id().as_ref().is_some_and(|id| *id == current) {
+        return true;
+    }
+    UI_THREAD.get().is_some_and(|id| *id == current)
 }
 
 /// VST3's numbers for the MIDI controllers that aren't CCs.
@@ -310,6 +361,150 @@ mod tests {
         assert_eq!(read_c16(&name), "SoundCraft");
         assert!(h.latency_changed.load(Ordering::Relaxed));
         assert_eq!(hex(&[0xAB; 16]), "AB".repeat(16));
+    }
+
+    /// An `IConnectionPoint` that records the ids of the messages it receives.
+    #[derive(Default)]
+    struct Recorder {
+        got: Mutex<Vec<String>>,
+    }
+
+    impl Class for Recorder {
+        type Interfaces = (sv::IConnectionPoint,);
+    }
+
+    impl IConnectionPointTrait for Recorder {
+        unsafe fn connect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn disconnect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn notify(&self, message: *mut sv::IMessage) -> sb::tresult {
+            // SAFETY: `message` is a live IMessage for the call (test provides it).
+            let id = unsafe { ComRef::from_raw(message) }
+                .and_then(|m| unsafe { std::ffi::CStr::from_ptr(m.getMessageID()) }.to_str().ok().map(str::to_string));
+            self.got.lock().unwrap_or_else(PoisonError::into_inner).push(id.unwrap_or_default());
+            sb::kResultOk
+        }
+    }
+
+    /// An `IConnectionPoint` that answers every message with a second one, as a component
+    /// replying to its controller does.
+    #[derive(Default)]
+    struct Replier {
+        got: Mutex<Vec<String>>,
+        reply_to: Mutex<Option<ComPtr<sv::IConnectionPoint>>>,
+        reply: Mutex<Option<ComPtr<sv::IMessage>>>,
+    }
+
+    impl Class for Replier {
+        type Interfaces = (sv::IConnectionPoint,);
+    }
+
+    impl IConnectionPointTrait for Replier {
+        unsafe fn connect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn disconnect(&self, _other: *mut sv::IConnectionPoint) -> sb::tresult {
+            sb::kResultOk
+        }
+        unsafe fn notify(&self, message: *mut sv::IMessage) -> sb::tresult {
+            // SAFETY: `message` is a live IMessage for the call (test provides it).
+            let id = unsafe { ComRef::from_raw(message) }
+                .and_then(|m| unsafe { std::ffi::CStr::from_ptr(m.getMessageID()) }.to_str().ok().map(str::to_string));
+            self.got.lock().unwrap_or_else(PoisonError::into_inner).push(id.unwrap_or_default());
+            let to = self.reply_to.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            let reply = self.reply.lock().unwrap_or_else(PoisonError::into_inner).clone();
+            if let (Some(to), Some(reply)) = (to, reply) {
+                // SAFETY: both connection points and the message live for the rest of the test.
+                unsafe { to.notify(reply.as_ptr()) };
+            }
+            sb::kResultOk
+        }
+    }
+
+    #[test]
+    fn connection_proxies_deliver_on_the_main_thread() {
+        use host::ConnProxy;
+        // A notify through the proxy must not reach the peer on the caller's thread — that is
+        // what pinned NI plugins' database work onto the audio thread (#1358).
+        let proxy = ComWrapper::new(ConnProxy::default());
+        let peer = ComWrapper::new(Recorder::default());
+        let host = ComWrapper::new(HostContext::default());
+        let msg = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("IMessage");
+        // SAFETY: valid message; the id is a static C string.
+        unsafe { msg.setMessageID(c"BrowserQuery".as_ptr()) };
+        let p = proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy cp");
+        let r = peer.as_com_ref::<sv::IConnectionPoint>().expect("peer cp");
+        // SAFETY: both connection points are valid for the rest of the test.
+        unsafe {
+            assert_eq!(p.connect(r.as_ptr()), sb::kResultOk);
+            assert_eq!(p.notify(msg.as_ptr()), sb::kResultOk);
+        }
+        assert!(peer.got.lock().unwrap_or_else(PoisonError::into_inner).is_empty(), "notify ran synchronously");
+        proxy.deliver();
+        assert_eq!(peer.got.lock().unwrap_or_else(PoisonError::into_inner).as_slice(), ["BrowserQuery"]);
+        // SAFETY: as above.
+        unsafe { p.disconnect(r.as_ptr()) };
+    }
+
+    #[test]
+    fn a_component_reply_is_carried_back_in_the_same_delivery_round() {
+        use host::ConnProxy;
+        // `deliver_conn` drains controller-bound messages, then component-bound ones, then the
+        // controller-bound side once more: an answer posted while the component is delivered must
+        // not wait a frame (or disappear after an offline render's final block).
+        let (to_ctrl, to_comp) = (ComWrapper::new(ConnProxy::default()), ComWrapper::new(ConnProxy::default()));
+        let (ctrl, comp) = (ComWrapper::new(Recorder::default()), ComWrapper::new(Replier::default()));
+        let host = ComWrapper::new(HostContext::default());
+        let query = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("query");
+        let answer = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("answer");
+        // SAFETY: valid messages; the ids are static C strings.
+        unsafe {
+            query.setMessageID(c"Query".as_ptr());
+            answer.setMessageID(c"Answer".as_ptr());
+        }
+        let (ptc, ppc) =
+            (to_ctrl.as_com_ref::<sv::IConnectionPoint>().expect("to ctrl"), to_comp.as_com_ref::<sv::IConnectionPoint>().expect("to comp"));
+        let (rc, rp) = (ctrl.as_com_ref::<sv::IConnectionPoint>().expect("ctrl"), comp.as_com_ref::<sv::IConnectionPoint>().expect("comp"));
+        // SAFETY: every endpoint lives for the rest of the test.
+        unsafe {
+            assert_eq!(ptc.connect(rc.as_ptr()), sb::kResultOk);
+            assert_eq!(ppc.connect(rp.as_ptr()), sb::kResultOk);
+        }
+        *comp.reply_to.lock().unwrap_or_else(PoisonError::into_inner) = to_ctrl.to_com_ptr::<sv::IConnectionPoint>();
+        *comp.reply.lock().unwrap_or_else(PoisonError::into_inner) = Some(answer);
+        // SAFETY: `query` stays alive for the test; `notify` is the interface under test.
+        assert_eq!(unsafe { ppc.notify(query.as_ptr()) }, sb::kResultOk);
+        editor::EditorLink::deliver_conn_pair(&to_ctrl, &to_comp);
+        assert_eq!(comp.got.lock().unwrap_or_else(PoisonError::into_inner).as_slice(), ["Query"]);
+        assert_eq!(ctrl.got.lock().unwrap_or_else(PoisonError::into_inner).as_slice(), ["Answer"]);
+        // SAFETY: as above.
+        unsafe {
+            ptc.disconnect(rc.as_ptr());
+            ppc.disconnect(rp.as_ptr());
+        }
+    }
+
+    #[test]
+    fn a_full_connection_queue_fails_instead_of_dropping() {
+        use host::{CONN_CAP, ConnProxy};
+        // The bound protects the audio path; a message the sender believes delivered is worse
+        // than a failure it can see.
+        let proxy = ComWrapper::new(ConnProxy::default());
+        let host = ComWrapper::new(HostContext::default());
+        let msg = create::<sv::IMessage>(&host, sv::IMessage::IID).expect("IMessage");
+        // SAFETY: valid message; the id is a static C string.
+        unsafe { msg.setMessageID(c"x".as_ptr()) };
+        let p = proxy.as_com_ref::<sv::IConnectionPoint>().expect("proxy cp");
+        // SAFETY: `msg` stays alive for the test; `notify` is the interface under test.
+        unsafe {
+            for _ in 0..CONN_CAP {
+                assert_eq!(p.notify(msg.as_ptr()), sb::kResultOk);
+            }
+            assert_eq!(p.notify(msg.as_ptr()), sb::kOutOfMemory);
+        }
     }
 
     #[test]

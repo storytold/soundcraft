@@ -261,9 +261,10 @@ pub trait Plugin: Send {
         0
     }
     /// Main-thread time between blocks, for hosted plugins: runs the callbacks the plugin asked
-    /// for, restarts it when it asked to, and reads its latency again (some plugins only know it
-    /// once they have processed). Offline renders call it after every block; the realtime audio
-    /// thread never does.
+    /// for, restarts it when it asked to, reads its latency again (some plugins only know it
+    /// once they have processed), and delivers queued plugin-internal messages (VST3
+    /// component↔controller traffic — #1358). Offline renders call it once before the first
+    /// block and again after every block, the last one included; the realtime audio thread never does.
     ///
     /// For implementors: it runs between two `process` calls, on the thread that owns the instance,
     /// so it may allocate, block and re-activate the plugin, and it may change what `latency()`

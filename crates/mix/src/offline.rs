@@ -97,6 +97,16 @@ impl RangeRender {
             return None;
         }
         let n = (self.total - self.done).min(self.eng.max_block());
+        // No UI idle loop reaches a bounce: before the first block, sync the fresh engine (its
+        // plugins only come into existence here) and flush each plugin's UI-thread work, so a
+        // queued VST3 connection message is delivered before the plugin first renders (#1358).
+        // The post-block `idle_plugins` below then carries every later block, the last included.
+        // Drive the render on the host's registered UI thread, as the app's bounce slices and
+        // the CLI do: anywhere else the delivery stays queued.
+        if self.done == 0 {
+            self.eng.ensure_synced(s);
+            self.eng.idle_plugins();
+        }
         self.render(s, self.start + self.done as i64, n);
         // Hosted plugins may only find their latency once they process, and apply it when they
         // are restarted. If one did on the first block, start over from a clean state, so that

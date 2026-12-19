@@ -332,6 +332,7 @@ fn main() -> eframe::Result {
     {
         std::process::exit(code);
     }
+    soundcraft_engine::register_plugin_ui_thread();
     let Some(arguments) = prepare_launch() else { return Ok(()) };
     // The compiled identity, so About and diagnostics report the Nightly feed version verbatim.
     soundcraft_ui_egui::set_build_version(env!("SOUNDCRAFT_BUILT_VERSION").to_owned());
