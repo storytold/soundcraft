@@ -78,7 +78,7 @@ impl SoundApp {
         }
     }
 
-    /// Where the audio engine's playhead stood when it confirmed the end of `pass`
+    /// Where the playhead the player heard stood when the audio engine confirmed the end of `pass`
     /// ([`Self::await_midi_capture`]): the stop position that goes with the take it wrote.
     /// `None` when it did not confirm, or there was no MIDI to wait for.
     pub(crate) fn midi_pass_stopped_at(&self, pass: Option<u64>) -> Option<Samples> {

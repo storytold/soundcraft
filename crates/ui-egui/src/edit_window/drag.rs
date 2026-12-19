@@ -40,11 +40,18 @@ pub(super) fn drive_drag(app: &mut SoundApp, ctx: &egui::Context) {
     let (s, tl) = (app.engine.session_arc(), rect(app.edit_layout.timeline));
     let p = ctx.pointer_latest_pos();
     if !ctx.input(|i| i.pointer.any_down()) {
+        // A gain-line drag applies where the pointer was released, in the same undo step, before it ends.
+        if let Some(p) = p {
+            super::gain_line::drive(app, &s, tl, p, sample_at(&s, tl, p.x).max(0));
+        }
         finish_drag(app, &s, tl, p);
         return;
     }
     let Some(p) = p else { return };
     let at = sample_at(&s, tl, p.x).max(0);
+    if super::gain_line::drive(app, &s, tl, p, at) {
+        return;
+    }
     let inside = pos2(p.x.max(tl.min.x).min(tl.max.x), p.y.max(tl.min.y).min(tl.max.y));
     let rows = &app.edit_layout.rows;
     let gap = |r: &[f32; 4]| (r[1] - inside.y).max(inside.y - r[3]).max(0.0);

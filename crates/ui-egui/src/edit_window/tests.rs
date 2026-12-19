@@ -581,6 +581,72 @@ fn double_clicking_a_selected_tracks_strip_keeps_the_selection() {
     assert!(h.state().ui.show_color_palette, "a Cmd double click on the strip opens the palette");
 }
 
+/// #2020: a nested track's colour strip shifts right past its folder's band, and it still opens
+/// the Color Palette where it is drawn, past where an unnested strip ends.
+#[test]
+fn a_nested_tracks_color_strip_shifts_right_and_still_opens_the_palette() {
+    let mut h = harness(2);
+    let (other, child) = (row_ids(&h)[0], row_ids(&h)[1]);
+    h.state_mut().engine.execute("track.move_to_new_folder", &json!({"tracks": [child.0]})).unwrap();
+    h.state_mut().engine.execute("edit.select", &json!({"tracks": [other.0]})).unwrap();
+    h.run_steps(2);
+    let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
+    let (s, head) = (h.state().engine.session(), row(&h, i));
+    let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+    assert!(strip.min.x > head.min.x, "the nested track's strip is not shifted");
+    let at = pos2(head.min.x + layout::STRIP_W + 1.0, head.center().y);
+    assert!(strip.contains(at), "the shifted strip should reach past an unnested strip's edge");
+    click(&mut h, at);
+    click(&mut h, at);
+    assert_eq!(h.state().engine.session().edit.selected_tracks, [child]);
+    assert!(h.state().ui.show_color_palette, "a double click where the shifted strip is drawn opens the palette");
+}
+
+/// #2020: three folders deep, a tall audio track's shifted strip and automation-lane toggle stay
+/// clear of the controls beside them: clicks where they are drawn reach them, not Freeze, the
+/// track view selector or (on a track tall enough to show it) the timebase key.
+#[test]
+fn a_deeply_nested_tracks_strip_and_lane_toggle_are_not_covered_by_the_controls_beside_them() {
+    // 80 shows Freeze; 100 also shows the row with the timebase key.
+    for height in [80, 100] {
+        let mut h = harness(2);
+        let (other, child) = (row_ids(&h)[0], row_ids(&h)[1]);
+        let e = &mut h.state_mut().engine;
+        e.execute("track.height", &json!({"tracks": [child.0], "height": height})).unwrap();
+        let mut inner = child;
+        for _ in 0..3 {
+            let folder = e.execute("track.move_to_new_folder", &json!({"tracks": [inner.0]})).unwrap()["folder"].as_u64().unwrap();
+            inner = TrackId(folder);
+        }
+        e.execute("edit.select", &json!({"tracks": [other.0]})).unwrap();
+        h.run_steps(2);
+        let i = row_ids(&h).iter().position(|id| *id == child).unwrap();
+        let (s, head) = (h.state().engine.session(), row(&h, i));
+        let strip = tracks::strip_rect(s, s.track(child).unwrap(), head);
+        assert!(head.height() >= 76.0, "the track is too short to show Freeze");
+
+        // The automation-lane toggle in the strip's bottom corner, near its right edge, where it came
+        // under Freeze before the controls beside it moved over.
+        let toggle = pos2(strip.min.x + 10.0, head.max.y - 10.0);
+        click(&mut h, toggle);
+        let track = h.state().engine.session().track(child).unwrap();
+        assert!(!track.frozen, "a click on the lane toggle froze the track (height {height})");
+        assert_eq!(track.view, "volume", "a click on the lane toggle did not show automation (height {height})");
+
+        // The strip's right edge, at the height of the view selector, of Freeze and of the timebase key.
+        let rows: &[f32] = if head.height() >= 94.0 { &[47.0, 65.0, 83.0] } else { &[47.0, 65.0] };
+        for &y in rows {
+            h.state_mut().ui.show_color_palette = false;
+            h.run_steps(30);
+            let at = pos2(strip.max.x - 1.5, head.min.y + y);
+            click(&mut h, at);
+            click(&mut h, at);
+            assert!(!h.state().engine.session().track(child).unwrap().frozen, "a double click on the strip at y {y} froze the track");
+            assert!(h.state().ui.show_color_palette, "a double click on the strip at y {y} did not open the palette (height {height})");
+        }
+    }
+}
+
 #[test]
 fn a_quick_drag_from_a_clip_edge_trims_it() {
     let mut h = smart_demo();
@@ -1899,6 +1965,130 @@ fn the_rating_stars_follow_the_rating_switch_whatever_the_name_switch_says() {
         let stars = h.output().shapes.iter().filter(|c| matches!(&c.shape, Shape::Text(t) if t.galley.text() == "★★★")).count();
         assert_eq!(stars > 0, show_rating, "names {show_name}, rating {show_rating}: {stars} rated clips drew their stars");
     }
+}
+
+#[test]
+fn collapsed_folders_paint_only_visible_active_descendant_spans() {
+    use egui::accesskit::Action;
+    use egui_kittest::kittest::NodeT;
+    use soundcraft_model::{ChannelFormat, Playlist};
+
+    let mut session = Session::default();
+    let channel = ChannelFormat::Mono;
+    let parent = session.add_track(TrackKind::Folder, channel, Some("Parent"));
+    let nested = session.add_track(TrackKind::Folder, channel, Some("Nested"));
+    let empty = session.add_track(TrackKind::Folder, channel, Some("Empty"));
+    let offscreen = session.add_track(TrackKind::Folder, channel, Some("Offscreen"));
+    for folder in [parent, nested, empty] {
+        session.track_mut(folder).unwrap().folder_open = true;
+    }
+    session.track_mut(offscreen).unwrap().folder_open = false;
+    let first = session.add_track(TrackKind::Audio, channel, Some("Direct"));
+    let deep = session.add_track(TrackKind::Audio, channel, Some("Nested audio"));
+    let last = session.add_track(TrackKind::Audio, channel, Some("Other direct"));
+    let beyond = session.add_track(TrackKind::Audio, channel, Some("Beyond view"));
+    let outside = session.add_track(TrackKind::Audio, channel, Some("Outside"));
+    for (child, folder) in [(nested, parent), (first, parent), (deep, nested), (last, parent), (beyond, offscreen)] {
+        session.track_mut(child).unwrap().folder = Some(folder);
+    }
+    session.edit.main_counter = TimeFormat::Samples;
+    session.edit.zoom.scroll = 10_000;
+    session.edit.zoom.samples_per_px = 100.0;
+    let mut h = harness_with(soundcraft_engine::Engine::new(session));
+    let tl = timeline(&h);
+    let right = sample_at(h.state().engine.session(), tl, tl.max.x);
+    assert!(right > 85_000);
+
+    let s = h.state_mut().engine.session_mut();
+    for (track, start, len) in [
+        (first, 5_000, 20_000),
+        (deep, 40_000, 8_000),
+        (last, right - 8_000, 16_000),
+        (outside, 65_000, 7_000),
+        (last, right + 30_000, 4_000),
+        (beyond, right + 30_000, 4_000),
+    ] {
+        let clip = test_clip(s.new_clip_id().0, start, len);
+        s.track_mut(track).unwrap().playlist_mut().unwrap().clips.push(clip);
+    }
+    let mut alt = Playlist::new("Alternate");
+    alt.clips.push(test_clip(s.new_clip_id().0, 28_000, 6_000));
+    s.track_mut(deep).unwrap().playlists.push(alt);
+    h.state_mut().run("edit.tool", json!({"tool": "grabber"})).unwrap();
+    h.run_steps(2);
+
+    let folder_row = |h: &Harness<SoundApp>, id: TrackId| rect(h.state().edit_layout.rows.iter().find(|(track, _)| *track == id.0).unwrap().1);
+    let toggle = |h: &mut Harness<SoundApp>, id| {
+        let point = folder_row(h, id).min + vec2(7.0, 7.0);
+        click(h, point);
+        h.run_steps(2);
+    };
+    let blocks = |h: &Harness<SoundApp>, id| -> Vec<(f32, f32)> {
+        let row = folder_row(h, id);
+        let lane = lane_rect(h.state().engine.session().track(id).unwrap(), row, tl);
+        let accent = Tokens::current().accent;
+        let mut spans: Vec<_> = h
+            .output()
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                Shape::Rect(r) if r.fill == accent && lane.contains(r.rect.center()) => Some((r.rect.min.x, r.rect.max.x)),
+                _ => None,
+            })
+            .collect();
+        spans.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        spans
+    };
+    let x = |h: &Harness<SoundApp>, at| x_of(h.state().engine.session(), tl, at);
+
+    let assert_preview = |h: &Harness<SoundApp>, name: &str, expected: &str| {
+        let label = format!("{name} clip preview");
+        let preview = h.get_by_role_and_label(Role::Image, &label);
+        let node = preview.accesskit_node();
+        assert_eq!(node.description().as_deref(), Some(expected), "{label}");
+        assert!(!node.data().supports_action(Action::Focus), "{label} cannot take focus");
+        assert!(!node.data().supports_action(Action::Click), "{label} cannot be clicked through accessibility");
+        assert_eq!(preview.children().count(), 0, "{label} is one graphic for the lane");
+    };
+    let times = |h: &Harness<SoundApp>, intervals: &[(Samples, Samples)]| {
+        let s = h.state().engine.session();
+        let mut text = String::from("Collapsed folder. Clips play at these times.");
+        for &(start, end) in intervals {
+            let start = s.format_position(start, TimeFormat::Samples);
+            let end = s.format_position(end, TimeFormat::Samples);
+            text.push_str(&format!(" From {start} to {end}."));
+        }
+        text
+    };
+
+    assert!(blocks(&h, parent).is_empty());
+    assert_preview(&h, "Parent", "Expanded folder. Clips are shown on their tracks.");
+    toggle(&mut h, nested);
+    assert_eq!(blocks(&h, nested), [(x(&h, 40_000), x(&h, 48_000))]);
+    assert!(!row_ids(&h).contains(&deep));
+    assert_preview(&h, "Nested", &times(&h, &[(40_000, 48_000)]));
+    toggle(&mut h, parent);
+    assert_eq!(blocks(&h, parent), [(tl.min.x, x(&h, 25_000)), (x(&h, 40_000), x(&h, 48_000)), (x(&h, right - 8_000), tl.max.x)]);
+    assert_preview(&h, "Parent", &times(&h, &[(10_000, 25_000), (40_000, 48_000), (right - 8_000, right)]));
+    assert!(h.query_by_role_and_label(Role::Image, "Nested clip preview").is_none());
+    assert!(h.query_by_role_and_label(Role::Image, "Outside clip preview").is_none());
+    assert!(row_ids(&h).contains(&outside));
+    assert!(!row_ids(&h).contains(&nested));
+    toggle(&mut h, empty);
+    assert!(blocks(&h, empty).is_empty());
+    assert_preview(&h, "Empty", "Collapsed folder. No clips on the active playlists.");
+    assert_preview(&h, "Offscreen", "Collapsed folder. No clips in view.");
+
+    let point = pos2(x(&h, 44_000), folder_row(&h, parent).center().y);
+    click(&mut h, point);
+    assert!(h.state().engine.session().edit.selected_clips.is_empty(), "a preview is not a selectable clip");
+    toggle(&mut h, parent);
+    assert!(blocks(&h, parent).is_empty());
+    assert_eq!(blocks(&h, nested), [(x(&h, 40_000), x(&h, 48_000))]);
+    toggle(&mut h, nested);
+    assert!(row_ids(&h).contains(&deep));
+    assert_preview(&h, "Nested", "Expanded folder. Clips are shown on their tracks.");
+    assert_eq!(h.state().engine.session().track(deep).unwrap().clips()[0].range(), Range::new(40_000, 48_000));
 }
 
 #[test]

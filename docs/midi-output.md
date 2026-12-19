@@ -6,9 +6,10 @@ another program through a MIDI output port, and play what you play on a keyboard
 
 **Where it works.** Linux (ALSA sequencer), macOS (CoreMIDI) and Windows (WinMM). It has been
 played on macOS, to a hardware synth through a USB MIDI interface and to the IAC bus, and on
-Windows, to a virtual port and to a TASCAM Model 12 over USB; on Linux the code builds but has
-not been tried with a device yet. There is no MIDI output on
-FreeBSD or in the web version: the selector says so.
+Windows, to a virtual port and to a TASCAM Model 12 over USB. On Linux it has been played to
+`aseqdump`, an ALSA sequencer client standing in for a synth (notes on the chosen channel at the
+clip's timing, mute, Stop, and a port unplugged and plugged back), not yet to a hardware synth.
+There is no MIDI output on FreeBSD or in the web version: the selector says so.
 
 ## 1. Choose an output
 
@@ -80,10 +81,12 @@ track itself (p740, step 2) is not available.
 
 - Notes, control changes, pitch bend, channel and key pressure, and program changes from the
   track's MIDI clips, with the track's MIDI Real-Time Properties applied (as the instrument hears them).
-- **When playback starts or jumps** (play, locate, loop), each controller, pitch bend, channel
-  pressure and program change that has an event before the play position is sent with its last
-  value, bank select before the program. Controllers without an event are left alone, and no Reset
-  All Controllers is sent, so the device keeps its own setup.
+- **When playback starts or jumps** (play, locate, loop), the notes still sounding get their
+  Note-Offs and the sustain pedal goes up. Then each controller, pitch bend, channel pressure and
+  program change that has an event before the play position is sent with its last value: bank
+  select, then the program, then the other controllers, so a program change cannot reset them.
+  Only then come the notes at the new position. Controllers without an event are left alone, and
+  no Reset All Controllers is sent, so the device keeps its own setup.
 - Notes that started before the play position do not sound (no note chasing yet).
 - At one position, releases go first, then control changes, program changes, bend and pressure,
   then new notes.
