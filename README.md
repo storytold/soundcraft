@@ -179,6 +179,18 @@ and **⌥⌘↑/↓** its timebase. **⇧⌃⌘↓/↑** adds/removes the active
 **⇧⌘↓/↑** works too. Windows/Linux use **Ctrl** for **⌘**. The active row follows the
 field you click. A new row starts with its count focused and selected; Enter creates and Escape cancels.
 
+### Render a MIDI file to WAV
+
+1. Start with an empty session. Choose **File › Import › MIDI…** and open your `.mid` file.
+   SoundCraft creates instrument tracks with built-in synths. Play the session to check the sound.
+2. To capture a synth's release or an effect tail, use the **Selector** tool in the Edit window to
+   drag a time selection from the start to a point past the last note, leaving enough time for the
+   sound to decay. Without a time selection, the bounce ends with the session content.
+3. Choose **File › Bounce Mix…**, choose the output file with **Browse…**, then check that the format
+   is **WAV** and click **Bounce**.
+
+For use without the app window, see the [command-line example](docs/cli.md#render-a-midi-file-to-wav).
+
 ### MIDI keyboards
 
 Plug a keyboard in, record-enable an instrument track (its **R** button) and play: the keyboard

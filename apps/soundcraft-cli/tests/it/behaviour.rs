@@ -251,6 +251,40 @@ fn a_saved_template_starts_a_new_session_headless() {
 }
 
 #[test]
+fn run_imports_a_midi_file_and_bounces_audible_wav() {
+    let dir = sandbox("midi-wav");
+    // Original format-0 Standard MIDI fixture (see ATTRIBUTION.md): one quarter-note middle C.
+    let midi = b"MThd\0\0\0\x06\0\0\0\x01\x01\xe0MTrk\0\0\0\x0d\0\x90\x3c\x64\x83\x60\x80\x3c\0\0\xff\x2f\0";
+    std::fs::write(dir.join("song.mid"), midi).unwrap();
+
+    // Run the command-file recipe from docs/cli.md without shell-specific JSON quoting.
+    std::fs::write(dir.join("render-midi.txt"), r#"file.import_midi {"path":"song.mid"}"#).unwrap();
+    let got = invoke(&dir, &["script", "render-midi.txt", "--bounce", "song.wav"]);
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    let wav = std::fs::read(dir.join("song.wav")).unwrap();
+    assert!(wav.starts_with(b"RIFF") && wav.get(8..12) == Some(&b"WAVE"[..]));
+    let (info, audio) = craft_audio::decode(&wav, None).unwrap();
+    let rate = usize::try_from(info.sample_rate).unwrap();
+    let note_end = rate / 2; // A quarter note at the default 120 BPM lasts half a second.
+    assert_eq!(audio.frames(), note_end, "the default bounce ends at the last note");
+    // Stay above a dither-only signal while allowing changes to the default synth patch.
+    let audible = |sample: &f32| sample.is_finite() && sample.abs() > 0.001;
+    assert!(audio.channels.iter().flatten().any(audible), "the imported note rendered silence");
+
+    let import = r#"file.import_midi={"path":"song.mid"}"#;
+    let got = invoke(&dir, &["run", "--cmd", import, "--bounce", "with-tail.wav", "--start", "0", "--end", "1"]);
+    assert_eq!(got.code, 0, "{}", got.stderr);
+    let wav = std::fs::read(dir.join("with-tail.wav")).unwrap();
+    let (tail_info, tail_audio) = craft_audio::decode(&wav, None).unwrap();
+    assert_eq!(tail_info.sample_rate, info.sample_rate);
+    assert_eq!(tail_audio.frames(), rate, "the explicit bounce lasts one second");
+    // Check 15–70 ms after note-off, within the default synth's 300 ms release.
+    let release = note_end + rate * 15 / 1000..note_end + rate * 70 / 1000;
+    assert!(tail_audio.channels.iter().flat_map(|channel| &channel[release.clone()]).any(audible), "the synth release rendered silence");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn run_cmd_repeats_and_runs_every_occurrence_in_order() {
     let dir = sandbox("run-repeat");
     assert_eq!(invoke(&dir, &["run", "--cmd", "track.new", "--cmd=track.new"]).stdout, "track.new: {\"tracks\":[1]}\ntrack.new: {\"tracks\":[2]}\n");
