@@ -135,14 +135,33 @@ impl SoundApp {
             self.ui.status = crate::localization::text("Stop recording before recovering other work.").into();
             return;
         }
-        self.close_autosave();
+        if self.has_unsaved_changes() {
+            self.capture_plugin_states();
+            if !self.write_autosave() {
+                self.ui.status = crate::localization::text("Save your current session before recovering another one.").into();
+                return;
+            }
+        }
+        self.release_autosave(true);
         match soundcraft_engine::autosave::recover(&mut self.engine, left) {
             Ok(missing) => {
                 self.document_replaced();
-                if self.write_autosave() {
-                    soundcraft_engine::autosave::discard(left);
+                if !self.write_autosave() {
+                    self.ui.status = crate::localization::text("Recovered in memory. Autosave failed. Save a copy now.").into();
+                    return;
+                }
+                if missing.is_empty()
+                    && left.number() <= 1
+                    && left.earlier().is_empty()
+                    && !left.is_copy()
+                    && self.engine.path == left.origin
+                    && let Err(err) = soundcraft_engine::autosave::discard(left)
+                {
+                    self.ui.status = crate::localized_format!("Recovered, but could not remove the previous backup. {err}", err = err);
+                    return;
                 }
                 self.ui.status = match missing.len() {
+                    0 if self.engine.path.is_none() => crate::localization::text("Recovered as a copy. Use Save As to keep it.").into(),
                     0 => crate::localized_format!("Recovered “{name}”. Save it to keep the changes.", name = left.name),
                     n => crate::localized_format!(
                         "Recovered “{name}”, but {n} audio file(s) are missing. Save it to keep the changes.",

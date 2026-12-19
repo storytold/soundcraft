@@ -269,6 +269,7 @@ pub struct Engine {
     dirty: bool,
     /// The document as last opened or saved, for `is_dirty`.
     saved: Arc<Session>,
+    pub(crate) recovered: Option<autosave::Leftover>,
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
@@ -411,6 +412,7 @@ impl Engine {
             #[cfg(any(unix, windows))]
             defer_catalog: false,
             saved: Arc::clone(&doc),
+            recovered: None,
             doc,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -568,6 +570,7 @@ impl Engine {
     /// members don't directly follow their folder is put back in order
     /// ([`folders::normalize_folder_order`]).
     pub fn replace_session(&mut self, mut s: Session) {
+        self.recovered = None;
         no_input::upgrade_legacy_inputs(&mut s);
         folders::normalize_folder_order(&mut s);
         open_with_zoom_toggle_off(&mut s);
