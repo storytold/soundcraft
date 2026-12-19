@@ -18,8 +18,11 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     let (_, clip) = source.find_clip(clip_id(&params, ID)?).ok_or_else(|| bad(ID, "Missing clip"))?;
     let offset = files::page_number(&params)? * files::PAGE + params["start"].as_u64().unwrap_or_default() as usize;
     let start = clip.start.checked_add(offset as i64).ok_or_else(|| bad(ID, "Invalid position"))?;
-    let parts = soundcraft_dsp::spectral_edit::stems::separate(&data.channels, data.sample_rate, cancel)
+    let parts = soundcraft_dsp::spectral_edit::stems::separate(&data.channels, data.sample_rate, &cancel)
         .ok_or_else(|| bad(ID, "Separation cancelled or invalid mono/stereo audio"))?;
+    if cancel() {
+        return Err(bad(ID, "Separation cancelled"));
+    }
     Ok(Prepared { source, params, start, parts })
 }
 impl Prepared {

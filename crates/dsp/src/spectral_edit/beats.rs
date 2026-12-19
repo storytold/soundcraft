@@ -52,7 +52,9 @@ fn accent(strength: &[f32]) -> Option<(usize, usize)> {
             let next = avg.iter().enumerate().filter(|(j, _)| *j != i).map(|(_, x)| *x).fold(0., f32::max);
             let score = (v - next) / (v + 1e-8);
             let repeated = strength[i..].iter().step_by(m).filter(|x| **x > next * 1.1).count();
-            if repeated >= 2 && score > best {
+            if repeated >= 2 && (score - best).abs() < 0.0001 && result.is_some() {
+                result = None;
+            } else if repeated >= 2 && score > best {
                 best = score;
                 result = Some((i, m));
             }
@@ -76,6 +78,8 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     let scores: Vec<_> = (0..=(fps * 1.04) as usize).map(correlation).collect();
     let weight = |i: usize| scores[i] + 0.85 * (scores[i - 1] + scores[i + 1]) + 0.45 * (scores[i - 2] + scores[i + 2]);
     let lag = ((fps * 0.30) as usize..=fps as usize).max_by(|&a, &b| weight(a).total_cmp(&weight(b)))?;
+    let third = lag / 3;
+    let lag = if (third as f64) >= fps * 0.30 && weight(third) > 0.62 * weight(lag) { third } else { lag };
     let half = lag / 2;
     let lag = if (half as f64) >= fps * 0.30 && weight(half) > 0.62 * weight(lag) && ((lag as f64) >= fps * 0.78 || weight(half) > 0.92 * weight(lag))
     {
@@ -88,7 +92,7 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
         return None;
     }
     let mut phase = vec![0f32; lag];
-    for (i, v) in x.iter().enumerate().skip(x.iter().position(|v| *v > 0.)?).take(16 * lag) {
+    for (i, v) in x.iter().enumerate() {
         phase[i % lag] += v;
     }
     let start = (0..lag).max_by(|&a, &b| phase[a].total_cmp(&phase[b]))?;
@@ -103,7 +107,7 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     let mut hits = Vec::new();
     let mut strength = Vec::new();
     let radius = lag / 8;
-    while pos < x.len() {
+    while pos.saturating_sub(radius) < x.len() {
         let a = pos.saturating_sub(radius);
         let b = (pos + radius + 1).min(x.len());
         let i = (a..b).max_by(|&i, &j| x[i].total_cmp(&x[j]))?;
@@ -126,10 +130,13 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     let step = hits.iter().map(|(i, t)| (i - mean) * t).sum::<f64>() / hits.iter().map(|(i, _)| (i - mean).powi(2)).sum::<f64>();
     let offset = hits.iter().map(|(i, t)| t - step * i).sum::<f64>() / count;
     let mut beats: Vec<_> = (0..strength.len()).map(|i| ((offset + i as f64 * step) * hop as f64).round() as usize).take_while(|i| *i < n).collect();
+    if beats.windows(2).any(|v| v[0] >= v[1]) {
+        return None;
+    }
     let nearest = ((n as f64 / hop as f64 - offset) / step).round();
     let boundary = ((offset + nearest * step) * hop as f64).round() as usize;
-    if nearest <= supported as f64 && boundary.abs_diff(n) <= hop / 2 {
-        if beats.last().is_some_and(|b| b.abs_diff(n) <= hop / 2) {
+    if nearest <= supported as f64 && boundary.abs_diff(n) <= hop {
+        if beats.last().is_some_and(|b| b.abs_diff(n) <= hop) {
             beats.pop();
         }
         beats.push(n);

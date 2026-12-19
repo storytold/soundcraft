@@ -81,7 +81,15 @@ pub(super) fn process(
     } else {
         channels.iter().map(|ch| ch[range.clone()].to_vec()).collect()
     };
-    let gains = envelope(&key, s.sample_rate.hz(), p, duck)?;
+    let mut gains = envelope(&key, s.sample_rate.hz(), p, duck)?;
+    if !duck {
+        for (j, g) in gains.iter_mut().enumerate() {
+            let peak = key.iter().enumerate().filter(|(i, _)| channel.is_none_or(|c| c == *i)).map(|(_, ch)| ch[j].abs()).fold(0f32, f32::max);
+            if peak * *g > 0.85 {
+                *g = (0.85 + 0.13 * ((peak * *g - 0.85) / 0.13).tanh()) / peak;
+            }
+        }
+    }
     for (i, ch) in channels.iter_mut().enumerate() {
         if channel.is_some_and(|c| c != i) {
             continue;
@@ -89,10 +97,6 @@ pub(super) fn process(
         let dry = ch[range.clone()].to_vec();
         for (x, g) in ch[range.clone()].iter_mut().zip(&gains) {
             *x *= g;
-            if !duck {
-                let excess = (x.abs() - 0.85).max(0.0);
-                *x = x.signum() * (x.abs().min(0.85) + 0.13 * (excess / 0.13).tanh());
-            }
         }
 
         super::blend_edges(&mut ch[range.clone()], &dry, edges.0, edges.1, s.sample_rate.hz());
