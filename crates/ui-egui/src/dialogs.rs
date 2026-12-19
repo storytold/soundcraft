@@ -830,6 +830,23 @@ fn strip_silence_form(
     (action, rename_from)
 }
 
+/// Puts what a dialog's command did on the status line, where its result says more than "done".
+fn report(app: &mut SoundApp, cmd: &str, v: &Value) {
+    let names = |key: &str| {
+        let names = v[key].as_array().map(|m| m.iter().filter_map(Value::as_str).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        (!names.is_empty()).then_some(names)
+    };
+    if cmd == "file.export_clips" {
+        app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
+    } else if let Some(names) = names("incomplete_samples") {
+        // A preset saved without its sampler's audio says so, rather than look complete.
+        app.ui.say(crate::localized_format!("Saved without the sampler's sample, which has no audio in this session: {}", names));
+    } else if let Some(names) = names("missing_samples") {
+        // A preset whose sampler sample isn't in this session says which to load again.
+        app.ui.say(crate::localized_format!("The sampler's sample isn't in this session: load {} again", names));
+    }
+}
+
 /// With no dialog open, forget the last one and give the keyboard focus back to the control that opened it.
 fn no_dialog_open(app: &mut SoundApp, ctx: &egui::Context) {
     app.dialogs.shown = false;
@@ -1246,10 +1263,7 @@ fn run_dialog_action(app: &mut SoundApp, d: &Dialog, cmd: &str, params: Value) -
         return d.floats();
     }
     match run_then(app, cmd, params) {
-        Ok(v) if cmd == "file.export_clips" => {
-            app.ui.status = crate::localized_format!("Exported {} clip(s) to {}", v["written"], v["dir"].as_str().unwrap_or_default());
-        }
-        Ok(_) => {}
+        Ok(v) => report(app, cmd, &v),
         Err(e) => {
             app.ui.status = e;
             // A floating window (Strip Silence) stays open as it does on success, so the selection or settings can be

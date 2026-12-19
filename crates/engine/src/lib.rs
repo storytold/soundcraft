@@ -301,6 +301,9 @@ pub struct Engine {
     pub(crate) plugin_marks: plugin_catalog::PluginMarks,
     /// The heights Zoom Toggle fits tracks to (see `shown_height`).
     pub(crate) zoom_fit: ZoomFit,
+    /// The identity of a source's file as decoded at the file's own rate, kept for the audio it
+    /// was found for, so a track preset doesn't decode the file again (see `cmd::track_more`).
+    pub(crate) file_audio: std::cell::RefCell<HashMap<soundcraft_model::SourceId, cmd::track_more::FileAudio>>,
     /// A finished search of the Media Folders ([`Engine::offer_refresh`]).
     #[cfg(any(unix, windows))]
     refreshed: Option<managed::Refreshed>,
@@ -439,6 +442,7 @@ impl Engine {
             serial: next_session_serial(),
             plugin_marks: plugin_catalog::PluginMarks::default(),
             zoom_fit: ZoomFit::default(),
+            file_audio: Default::default(),
             #[cfg(any(unix, windows))]
             refreshed: None,
         }
@@ -584,6 +588,7 @@ impl Engine {
         self.merge_start = None;
         self.last_selection = None;
         self.zoom_fit = ZoomFit::default();
+        self.file_audio.borrow_mut().clear();
         self.revision = self.revision.wrapping_add(1);
         self.dirty = false;
         self.serial = next_session_serial();
