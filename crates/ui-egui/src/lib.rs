@@ -492,7 +492,8 @@ pub struct SoundApp {
     /// fly (the output latency, see `Player::heard_lag`); 0 for a pass started from stop. The
     /// MIDI take starts that much earlier: MIDI is placed where it was heard.
     record_heard_lag: Samples,
-    /// Punch range to trim the take to (pre/post-roll recordings).
+    /// Punch range to trim the take to (pre/post-roll recordings), or the loop range the passes
+    /// start at when loop recording.
     punch: Option<Range>,
     recorder_failed: bool,
     /// MIDI device input, opened on the first frame of an app that has an audio engine.
