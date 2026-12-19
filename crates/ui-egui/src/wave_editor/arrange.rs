@@ -8,6 +8,7 @@ impl Editor {
         let key = self.params("arrange");
         let lab = &mut self.studio.lab;
         if lab.config["arrange"]["range"] != key {
+            lab.order.clear();
             lab.config["arrange"] = json!({"range":key});
             lab.reports["arrange"] = serde_json::Value::Null;
         }

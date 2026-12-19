@@ -49,7 +49,7 @@ impl Editor {
         if ui.button(text("Fit duration")).clicked() {
             let mut p = self.params("remix");
             p["frames"] = json!((self.studio.unmix.seconds * rate).round() as usize);
-            self.message = app.run("clip.waveform_edit", p).err().unwrap_or_default();
+            self.message = app.run("clip.waveform_edit", p).map_or_else(|e| e, |_| text("Applied").to_owned());
         }
     }
 }

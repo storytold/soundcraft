@@ -11,10 +11,13 @@ fn fail(s: &str) -> EngineError {
     EngineError::Io(s.to_owned())
 }
 
-fn send(input: &[Vec<f32>], sink: &mut impl Write) -> io::Result<()> {
+fn send(input: &[Vec<f32>], sink: &mut impl Write, stop: &std::sync::atomic::AtomicBool) -> io::Result<()> {
     let mut buf = vec![0u8; 65536];
     for ch in input {
         for block in ch.chunks(buf.len() / 4) {
+            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                return Err(io::ErrorKind::Interrupted.into());
+            }
             for (bytes, sample) in buf.as_chunks_mut::<4>().0.iter_mut().zip(block) {
                 bytes.copy_from_slice(&sample.to_le_bytes());
             }
@@ -90,11 +93,13 @@ fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
     let mut sink = child.stdin.take().ok_or_else(unavailable)?;
     let source = child.stdout.take().ok_or_else(unavailable)?;
     let failure = || fail("Hybrid Demucs failed. Check the model checksum, runtime and available memory.");
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let stop = &stopped;
     std::thread::scope(|scope| {
         let (hold, pipe) = std::sync::mpsc::channel();
         let task = std::thread::Builder::new()
             .spawn_scoped(scope, move || {
-                send(input, &mut sink)?;
+                send(input, &mut sink, stop)?;
                 hold.send(sink).map_err(|_| io::ErrorKind::BrokenPipe)?;
                 receive(input, source)
             })
@@ -106,6 +111,7 @@ fn infer(input: &[Vec<f32>], cancel: impl Fn() -> bool) -> Result<Parts> {
         let now = std::time::Instant::now();
         while !task.is_finished() {
             if cancel() || now.elapsed() > Duration::from_secs(3600) {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 drop(pipe);
                 let _ = child.kill();
                 let _ = child.wait();
@@ -136,6 +142,9 @@ pub(crate) fn separate(data: &AudioBuffer, cancel: impl Fn() -> bool) -> Result<
         || frames < 2
     {
         return Err(fail("Select a shorter interval (at most 190 seconds) with at least two samples at 8 kHz or higher"));
+    }
+    if cancel() {
+        return Err(fail("Separation cancelled"));
     }
     let input = resample(&data.channels, data.sample_rate, RATE);
     if input[0].is_empty() || cancel() {
@@ -198,7 +207,7 @@ pub(crate) fn render(
         return Err(fail("Settings too large"));
     }
     let needs_model = match p["tool"].as_str() {
-        Some("studio_voice") => p["ai"] != false,
+        Some("studio_voice") => p["ai"] != false && p["amount"].as_f64() != Some(0.),
         Some("arrange") => p["protect"] == true,
         _ => false,
     };
@@ -209,6 +218,8 @@ pub(crate) fn render(
         cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_| fail("Cannot start the local processor"))?;
     let mut sink = child.stdin.take().ok_or_else(|| fail("Missing input pipe"))?;
     let mut source = child.stdout.take().ok_or_else(|| fail("Missing output pipe"))?;
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let stop = &stopped;
     std::thread::scope(|scope| {
         let (hold, pipe) = std::sync::mpsc::channel();
         let task = std::thread::Builder::new()
@@ -216,7 +227,7 @@ pub(crate) fn render(
                 let broken = || fail("Processor stopped. Check docs/audio-tools.md and model installation.");
                 sink.write_all(&(config.len() as u32).to_le_bytes())
                     .and_then(|_| sink.write_all(&config))
-                    .and_then(|_| send(input, &mut sink))
+                    .and_then(|_| send(input, &mut sink, stop))
                     .map_err(|_| broken())?;
                 hold.send(sink).map_err(|_| broken())?;
                 let mut header = [0; 8];
@@ -225,7 +236,7 @@ pub(crate) fn render(
                 let (a, b) = ([a, b, c, d], [e, f, g, h]);
                 let bytes = u32::from_le_bytes(a) as usize;
                 let frames = u32::from_le_bytes(b) as usize;
-                if bytes > 18 * 1024 * 1024 || frames > 16777216 / input.len() {
+                if bytes > 40 * 1024 * 1024 || frames > 16777216 / input.len() {
                     return Err(fail("Invalid processor response"));
                 }
                 let mut buf = vec![0; bytes];
@@ -254,6 +265,7 @@ pub(crate) fn render(
         let now = std::time::Instant::now();
         while !task.is_finished() {
             if cancel() || now.elapsed() > Duration::from_secs(3600) {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
                 drop(pipe);
                 let _ = child.kill();
                 let _ = child.wait();
@@ -304,7 +316,7 @@ mod tests {
         let x = vec![vec![0.25], vec![-0.5]];
         let mut sent = Vec::new();
         let mut bytes: Vec<_> = (0..8).flat_map(|i| (i as f32).to_le_bytes()).collect();
-        send(&x, &mut sent).unwrap();
+        send(&x, &mut sent, &std::sync::atomic::AtomicBool::new(false)).unwrap();
         let parts = receive(&x, &bytes[..]).unwrap();
         assert_eq!(sent, [0.25f32.to_le_bytes(), (-0.5f32).to_le_bytes()].concat());
         assert_eq!(parts[2][1], vec![5.]);

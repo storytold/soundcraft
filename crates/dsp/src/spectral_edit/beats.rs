@@ -30,9 +30,18 @@ fn attacks(audio: &[&[f32]], hop: usize) -> Vec<f32> {
             }
         }
     }
-    let peak = flux.iter().copied().fold(0., f32::max);
+    // Do not let one edit transient set the threshold for the entire song.
+    let mut peaks = [0.0f32; 5];
+    for &v in &flux {
+        if v > peaks[0] {
+            peaks[0] = v;
+            peaks.sort_unstable_by(f32::total_cmp);
+        }
+    }
+    let peak = if peaks[0] > 0. { peaks[0] * 2. } else { peaks[4] };
     for x in &mut flux {
-        if *x < peak * 0.07 {
+        *x = x.min(peak);
+        if *x < peak * 0.035 {
             *x = 0.;
         }
     }
@@ -78,19 +87,20 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
         return None;
     }
     if let Some(mut grid) = adaptive::follow(&x, rate, hop) {
-        if let [.., a, b] = grid.beats.as_slice()
-            && {
-                let tail = &grid.beats[grid.beats.len().saturating_sub(6)..];
-                let period = b - a;
-                let stable = tail.windows(2).all(|p| (p[1] - p[0]).abs_diff(period) <= hop * 2);
-                let fitted = if stable { (b - tail[0]) / (tail.len() - 1) } else { period };
-                (b + fitted).abs_diff(n) <= hop || (b + period).abs_diff(n) <= hop / 2
+        if let [.., a, b] = grid.beats.as_slice() {
+            let tail = &grid.beats[grid.beats.len().saturating_sub(6)..];
+            let period = b - a;
+            let stable = tail.windows(2).all(|p| (p[1] - p[0]).abs_diff(period) <= hop * 2);
+            let fitted = if stable { (b - tail[0]) / (tail.len() - 1) } else { period };
+            let (first, m) = grid.meter.unwrap_or((0, 4));
+            let closure = grid.beats.len() > first && (grid.beats.len() - first).is_multiple_of(m);
+            let end = b + fitted;
+            if *b < n && (end.abs_diff(n) <= hop || (closure && end < n)) {
+                let at = end.min(n);
+                grid.beats.push(at);
+                grid.tempo = adaptive::tempi(&grid.beats, rate);
+                grid.bpm = 60. * rate as f64 * (grid.beats.len() - 1) as f64 / (at - grid.beats[0]) as f64;
             }
-            && *b < n
-        {
-            grid.beats.push(n);
-            grid.tempo = adaptive::tempi(&grid.beats, rate);
-            grid.bpm = 60. * rate as f64 * (grid.beats.len() - 1) as f64 / (n - grid.beats[0]) as f64;
         }
         return Some(grid);
     }
@@ -121,6 +131,18 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     // at sample zero when the period is a fractional number of hops.
     let mut pos = if lag - start <= lag / 8 && x.iter().take(lag / 8 + 1).any(|v| *v > 0.) { 0 } else { start };
     let first = x.iter().position(|v| *v > 0.)?;
+    // Use the opening attacks to seed a long grid when hop rounding
+    // puts the global phase outside the tracking radius.
+    if (0..5)
+        .filter(|n| {
+            let at = first + n * lag;
+            x.get(at.saturating_sub(lag / 8)..(at + lag / 8 + 1).min(x.len())).is_some_and(|v| v.iter().any(|a| *a > 0.))
+        })
+        .count()
+        >= 4
+    {
+        pos = first;
+    }
     while pos + lag / 8 < first {
         pos += lag;
     }
@@ -155,18 +177,12 @@ pub fn detect(audio: &[&[f32]], rate: u32) -> Option<Grid> {
     }
     let nearest = ((n as f64 / hop as f64 - offset) / step).round();
     let boundary = ((offset + nearest * step) * hop as f64).round() as usize;
-    if nearest <= supported as f64 && boundary.abs_diff(n) <= hop {
-        if beats.last().is_some_and(|b| b.abs_diff(n) <= hop) {
-            beats.pop();
-        }
-        beats.push(n);
+    if nearest == supported as f64 && boundary.abs_diff(n) <= hop && beats.len() == supported {
+        beats.push(boundary.min(n));
     }
     let meter = accent(&strength);
-    if let Some((first, m)) = meter
-        && supported > first
-        && (supported - first).is_multiple_of(m)
-        && beats.len() == supported
-    {
+    let (first, m) = meter.unwrap_or((0, 4));
+    if supported > first && (supported - first).is_multiple_of(m) && beats.len() == supported {
         let end = ((offset + supported as f64 * step) * hop as f64).round() as usize;
         if end < n && beats.last().is_some_and(|b| *b < end) {
             beats.push(end);

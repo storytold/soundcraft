@@ -12,8 +12,9 @@ fn stamp(seconds: f64, vtt: bool) -> String {
 fn captions(words: &[Value], vtt: bool) -> String {
     let mut s = if vtt { "WEBVTT\n\n".to_string() } else { String::new() };
     for (i, w) in words.iter().enumerate() {
-        let a = stamp(w["start"].as_f64().unwrap_or_default(), vtt);
-        let b = stamp(w["end"].as_f64().unwrap_or_default(), vtt);
+        let start = w["start"].as_f64().unwrap_or_default();
+        let a = stamp(start, vtt);
+        let b = stamp(w["end"].as_f64().unwrap_or_default().max(((start * 1000.).round() + 1.) / 1000.), vtt);
         let word = w["text"].as_str().unwrap_or_default().replace(['\n', '\r'], " ");
         let word = if vtt { word.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;") } else { word };
         s.push_str(&format!("{}\n{a} --> {b}\n{word}\n\n", i + 1));
@@ -41,11 +42,6 @@ impl Editor {
         });
         check(ui, p, "speakers", "Estimate two speakers", false);
         if ui.add_enabled(!busy, egui::Button::new(text("Transcribe selection"))).clicked() {
-            for k in ["fillers", "repeats", "pauses"] {
-                p[k] = json!(false);
-            }
-            p["words"] = Value::Null;
-            lab.reports["word_cuts"] = Value::Null;
             self.launch(ui, app, "word_cuts", Action::Analyze);
             return;
         }

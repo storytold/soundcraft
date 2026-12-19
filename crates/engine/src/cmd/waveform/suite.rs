@@ -2,6 +2,7 @@
 use super::{AudioBuffer, EDIT, Engine, FileFormat, Result, Session, Value, bad, files, json};
 use std::sync::Arc;
 pub struct Render {
+    serial: u64,
     source: Arc<Session>,
     params: Value,
     pub report: Value,
@@ -9,6 +10,9 @@ pub struct Render {
 }
 impl Render {
     pub fn current(&self, e: &Engine) -> bool {
+        if self.serial != e.session_serial() {
+            return false;
+        }
         if e.transport.recording {
             return false;
         }
@@ -58,12 +62,15 @@ impl Render {
     }
 }
 
-pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Render> {
+pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Render> {
     if crate::file_access::current().is_some_and(|r| !r.is_local()) {
         return Err(bad(EDIT, "Start the local processor outside automation"));
     }
     if params.get("channel").is_some_and(|v| v != "both") {
         return Err(bad(EDIT, "Studio processes all channels"));
+    }
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
     }
     let input = files::interval(&source, &params)?;
     if input.sample_rate < 8000 || input.sample_rate > 192000 || input.channels[0].len() < 128 {
@@ -73,7 +80,7 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     if cancel() {
         return Err(bad(EDIT, "Cancelled"));
     }
-    Ok(Render { source, params, report, audio })
+    Ok(Render { serial, source, params, report, audio })
 }
 
 #[cfg(not(any(windows, unix)))]
@@ -82,6 +89,9 @@ fn process(_: &AudioBuffer, _: &Value, _: impl Fn() -> bool) -> Result<(Value, V
 }
 #[cfg(any(windows, unix))]
 fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<(Value, Vec<Vec<f32>>)> {
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
+    }
     let script = match p["tool"].as_str() {
         Some("studio_voice") => include_str!("studio_voice.py"),
         Some("word_cuts") => include_str!("word_cuts.py"),
@@ -103,6 +113,9 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
         }
         let mut config = p.clone();
         config["bars"] = json!(bars);
+        if cancel() {
+            return Err(bad(EDIT, "Cancelled"));
+        }
         let (report, audio) = crate::io::neural::render(input, &config, script, &cancel)?;
         let n = report["target"]
             .as_u64()
@@ -115,9 +128,22 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
         if p["plan_only"] == true {
             return Ok((report, audio));
         }
-        let audio =
+        let mut fitted =
             soundcraft_dsp::offline::stretch_cancellable(&audio, ratio, input.sample_rate as f32, cancel).ok_or_else(|| bad(EDIT, "Cancelled"))?;
-        return Ok((report, audio));
+        // Crossfade to the end of the actual route. WSOLA can otherwise
+        // choose an earlier, equally quiet region for the final search.
+        for (src, dst) in audio.iter().zip(&mut fitted) {
+            let width = src.len().min(dst.len()).min(input.sample_rate as usize / 100);
+            let base = dst.len() - width;
+            for j in 0..width {
+                let w = (j + 1) as f32 / width as f32;
+                dst[base + j] = dst[base + j] * (1. - w) + src[src.len() - width + j] * w;
+            }
+        }
+        return Ok((report, fitted));
+    }
+    if cancel() {
+        return Err(bad(EDIT, "Cancelled"));
     }
     crate::io::neural::render(input, p, script, cancel)
 }
@@ -125,7 +151,7 @@ fn process(input: &AudioBuffer, p: &Value, cancel: impl Fn() -> bool) -> Result<
 pub(super) fn analyze(e: &mut Engine, p: &Value) -> Result<Value> {
     let mut request = p.clone();
     request["plan_only"] = json!(true);
-    Ok(prepare(e.session_arc(), request, synchronous_deadline())?.report)
+    Ok(prepare(e.session_serial(), e.session_arc(), request, synchronous_deadline())?.report)
 }
 pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     if e.transport.recording {
@@ -143,8 +169,11 @@ pub(super) fn commit(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let job = match e.wave_render.take() {
         Some(job) => job,
-        None => prepare(e.session_arc(), p.clone(), synchronous_deadline())?,
+        None => prepare(e.session_serial(), e.session_arc(), p.clone(), synchronous_deadline())?,
     };
+    if p["tool"] == "studio_voice" && p["amount"].as_f64() == Some(0.) {
+        return Ok(json!({"frames":job.audio[0].len(),"report":job.report,"unchanged":true}));
+    }
     let report = job.report.clone();
     let frames = job.audio[0].len();
     let mut local = p.clone();

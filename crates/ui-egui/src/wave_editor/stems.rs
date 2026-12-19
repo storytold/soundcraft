@@ -48,6 +48,7 @@ impl Editor {
                 self.message = text("Start AI separation locally").to_owned();
                 return;
             }
+            let serial = app.engine.session_serial();
             let source = app.engine.session_arc();
             let mut p = self.params("stems");
             if self.studio.neural {
@@ -56,8 +57,11 @@ impl Editor {
             let (tx, result) = mpsc::channel();
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = cancel.clone();
+            let scope = soundcraft_engine::file_access::current();
             match std::thread::Builder::new().spawn(move || {
-                let _ = tx.send(prepare(source, p, || flag.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
+                soundcraft_engine::file_access::confine(scope.as_ref(), || {
+                    let _ = tx.send(prepare(serial, source, p, || flag.load(Ordering::Relaxed)).map_err(|e| e.to_string()));
+                })
             }) {
                 Ok(_) => {
                     self.message.clear();
@@ -69,6 +73,10 @@ impl Editor {
         }
     }
     pub(super) fn poll_stems(&mut self, ctx: &egui::Context, app: &mut SoundApp) {
+        if soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local()) {
+            ctx.request_repaint();
+            return;
+        }
         let Some(job) = &self.studio.job else { return };
         match job.result.try_recv() {
             Err(mpsc::TryRecvError::Empty) => {
