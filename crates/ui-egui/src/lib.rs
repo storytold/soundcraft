@@ -37,6 +37,9 @@ mod name_fit;
 pub mod os_window;
 pub mod palette;
 pub mod panels;
+pub mod plugin_browser;
+pub mod plugin_manager;
+pub mod plugin_slot;
 pub mod plugin_windows;
 pub mod preferences;
 pub mod shortcuts;
@@ -83,7 +86,7 @@ mod exit_hook_tests;
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
-pub use state::{DragSource, MainWindow};
+pub use state::{DragSource, InsertDrag, InstrumentDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
@@ -119,6 +122,12 @@ pub struct UiState {
     pub show_memory_locations: bool,
     pub show_big_counter: bool,
     pub show_undo_history: bool,
+    /// The Plugin Manager window.
+    pub show_plugins: bool,
+    /// The Plugin Browser window.
+    pub show_plugin_browser: bool,
+    /// The slot panel, filling an empty insert slot.
+    pub show_plugin_slot: bool,
     pub show_session_info: bool,
     pub show_audio_health: bool,
     pub show_about: bool,
@@ -225,6 +234,15 @@ pub struct UiState {
     pub midi_inputs_off: Vec<String>,
 }
 
+impl UiState {
+    /// Has screen readers hear the status line's current message (see `app::status_live_region`),
+    /// again even when it is the same as the last one.
+    pub(crate) fn announce_status(&mut self) {
+        self.announcement.clone_from(&self.status);
+        self.announcements += 1;
+    }
+}
+
 impl Default for UiState {
     fn default() -> Self {
         UiState {
@@ -239,6 +257,9 @@ impl Default for UiState {
             show_memory_locations: false,
             show_big_counter: false,
             show_undo_history: false,
+            show_plugins: false,
+            show_plugin_browser: false,
+            show_plugin_slot: false,
             show_session_info: false,
             show_audio_health: false,
             show_about: false,
@@ -438,8 +459,26 @@ pub enum Gesture {
     },
 }
 
+/// A plugin window (or a hosted plugin's own editor) to open once the audio engine has the
+/// instance a command just gave `key`. The request holds for that instance only: once the document
+/// is replaced, or the slot is given another state (an Undo, another move onto it), it is dropped.
+pub(crate) struct DeferredOpen {
+    pub(crate) key: (TrackId, usize),
+    /// Whether the SoundCraft window opens (a kept one when `kept`), or only the plugin's own
+    /// editor, which was open without a window.
+    pub(crate) window: bool,
+    pub(crate) kept: bool,
+    epoch: u64,
+    generation: u64,
+}
+
 pub struct SoundApp {
     pub engine: Engine,
+    /// The Plugin Manager.s table, search and settings.
+    pub plugin_manager: plugin_manager::PluginManager,
+    /// The Plugin Browser's filters, cards and keyboard place.
+    pub plugin_browser: plugin_browser::PluginBrowser,
+    pub plugin_slot: plugin_slot::SlotPanel,
     /// The session path as of the last frame, and whether the recent list changed since the host
     /// last saved it (see `recent`).
     recent_seen: Option<String>,
@@ -595,9 +634,16 @@ pub struct SoundApp {
     /// When the last settled UI pass (a rendered frame) ran. Frame statistics describe rendered
     /// frames, not layout passes or hidden logic ticks.
     last_rendered_tick: Option<web_time::Instant>,
-    /// An insert just picked from its menu, opened once the audio engine has its instance.
-    pub(crate) pending_open: Option<(TrackId, usize)>,
+    /// A plugin just picked or moved, opened once the audio engine has its instance (see
+    /// [`DeferredOpen`]).
+    pub(crate) pending_open: Option<DeferredOpen>,
+    /// The document epoch, and what the source held, when the current insert drag
+    /// started: a drop after either changed (another session opened, an Undo
+    /// mid-drag) moves nothing.
+    pub(crate) drag_origin: Option<(u64, String)>,
     last_rev: u64,
+    /// `Engine::state_generation_count` as of the last session handed to the player.
+    last_gen_count: u64,
     fonts_ready: bool,
     fonts_installed: bool,
     /// Whether the system fonts are loaded next to the bundled ones; set before the first frame.
@@ -630,12 +676,17 @@ pub struct SoundApp {
     last_write_at: Samples,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
+    linked_echoes: app::LinkEchoes,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests stand in for an editor that shows host values: the corrections it was given.
+    #[cfg(test)]
+    editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     last_meter_poll: f64,

@@ -1,6 +1,6 @@
 //! Edits in clip-relative samples before mixer processing. The clip keeps its id,
 //! gain envelope and fades. A sample edit creates private media for this clip.
-use super::{CommandSpec, bad, clip_id, has_selection};
+use super::{CommandSpec, always, bad, clip_id};
 use crate::{Engine, Result, cmd};
 use craft_audio::AudioBuffer;
 use serde_json::{Value, json};
@@ -17,7 +17,7 @@ pub fn specs() -> Vec<CommandSpec> {
         [],
         None,
         "{clip, start, end, operation: gain|silence|reverse|fade_in|fade_out|trim|band|repair, db?, low_hz?, high_hz?, points?, brush_ms?, brush_hz?, strength?} — clip-relative sample range [start, end). Band and gain require db (-96..24). Band and repair use frequency limits or [sample, Hz] points. Repair strength 0..1.",
-        has_selection,
+        always,
         edit
     )]
 }
@@ -87,7 +87,7 @@ pub(super) fn authorize_stream(stream: &soundcraft_mix::StreamedAudio) -> Result
         #[cfg(any(unix, windows))]
         {
             let path = crate::io::checked_stream_path(stream.path())?;
-            crate::file_access::check_read(&path).map_err(crate::EngineError::Io)?;
+            crate::file_access::check_read_canonical(&path).map_err(crate::EngineError::Io)?;
             if !stream.backing_file().is_some_and(|file| matches!(crate::io::verify_export(file, &path), Ok(true))) {
                 return Err(bad(EDIT, "Reopen the recording before using it in automation"));
             }
@@ -228,7 +228,6 @@ fn edit(e: &mut Engine, p: &Value) -> Result<Value> {
     s.edit.values.remove(&format!("clip.len0.{}", id.0));
     s.edit.values.insert(format!("wave_private.{}", source.0), 1.);
     retire_private(e, old);
-    collect_private(e);
     Ok(json!({"clip":id.0,"source":source.0,"frames":b-a}))
 }
 
@@ -257,7 +256,9 @@ pub(crate) fn retire_replaced_warps(e: &mut Engine, before: &Session) {
     for (id, source) in stale {
         let s = e.session_mut();
         super::clip::clear_warp(s, id);
-        retire_private(e, Some(soundcraft_model::SourceId(source)));
+        // A bake is irreversible once the session is reopened. Promote its
+        // original to ordinary Clip List media, independent of the undo stack.
+        s.edit.values.remove(&format!("wave_private.{source}"));
     }
 }
 
@@ -293,6 +294,13 @@ pub(crate) fn carry_clipboard(e: &mut Engine, from: &Session) {
 // Paths and source numbers may be reused. Compare the two already-open
 // recordings in bounded blocks, without trusting a newly opened pathname.
 pub(crate) fn matching_audio(a: &soundcraft_model::SourceAudio, b: &soundcraft_model::SourceAudio) -> bool {
+    for audio in [a, b] {
+        if let Some(stream) = soundcraft_mix::streamed(audio)
+            && authorize_stream(&stream).is_err()
+        {
+            return false;
+        }
+    }
     if a.buffer.sample_rate != b.buffer.sample_rate {
         return false;
     }
@@ -397,6 +405,7 @@ pub(super) fn adopt_clipboard(e: &mut Engine, cb: &mut crate::Clipboard) -> Resu
         // take again without pinning a previous document or its undo history.
         if let Some(entry) = e.clipboard.retained_audio.get_mut(&old) {
             entry.remember(id, &media.1);
+            entry.1 = media.1.clone();
         }
         remap.insert(old, id);
         cb.retained_audio.insert(id, media);
@@ -439,7 +448,7 @@ fn retire_private(e: &mut Engine, old: Option<soundcraft_model::SourceId>) {
             // different project must never keep unused private media alive.
             && !e.clipboard.retained_audio.iter().any(|(key,media)|{
               let used=*key==old || media.2.iter().any(|(n,_)|*n==old);
-              used && (e.clipboard.audio_detached || e.clipboard.cut_from.is_some()) && s.pool.get(old).is_some_and(|a|media.knows(a))
+              used && (e.clipboard.audio_detached || e.clipboard.cut_from.is_some()) && s.pool.get(old).is_some_and(|a|media.knows(a) || (e.clipboard.audio_detached && matching_audio(&media.1,a)))
             })
             && (e.clipboard.audio_detached || e.clipboard.retained_audio.contains_key(&old)
                 || !e.clipboard.tracks.iter().flatten().any(|c|c.source()==Some(old)))

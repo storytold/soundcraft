@@ -335,7 +335,9 @@ impl Editor {
             }
             self.tools.params(&mut p);
             self.attempts = self.attempts.wrapping_add(1);
-            self.message = app.run("clip.waveform_edit", p).err().unwrap_or_default();
+            self.message = app
+                .run("clip.waveform_edit", p)
+                .map_or_else(|e| e, |v| if v["unchanged"] == true { text("No change").to_string() } else { text("Applied").to_string() });
             ui.ctx().request_repaint();
         }
         let note = if busy || soundcraft_engine::edit::locked(c) {
