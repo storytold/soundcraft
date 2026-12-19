@@ -317,4 +317,42 @@ mod tests {
         app.open_inserted();
         assert!(app.ui.plugin_windows.contains(&(track, 0)), "the insert picked still opens");
     }
+
+    /// A fake plugin editor that only records being open.
+    struct Editor(std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl soundcraft_dsp::PluginEditor for Editor {
+        fn open(&mut self) -> Result<(), String> {
+            self.0.store(true, std::sync::atomic::Ordering::Relaxed);
+            Ok(())
+        }
+        fn close(&mut self) {
+            self.0.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+        fn is_open(&self) -> bool {
+            self.0.load(std::sync::atomic::Ordering::Relaxed)
+        }
+        fn idle(&mut self) -> Vec<(String, f32)> {
+            Vec::new()
+        }
+    }
+
+    #[test]
+    fn a_window_command_right_after_an_insert_opens_the_editor_once_the_player_has_it() {
+        let mut app = crate::SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        let t = app.run("track.new", json!({"name": "Voice"})).unwrap()["tracks"][0].as_u64().unwrap();
+        let track = soundcraft_model::TrackId(t);
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "compressor"})).unwrap();
+        let player = soundcraft_playback::Player::new(std::sync::Arc::new(app.engine.session().clone()));
+        let open = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        player.set_editor(track, 0, Box::new(Editor(open.clone())));
+        app.player = Some(player);
+        // The slot is given another plugin and its window asked for in the same batch.
+        app.run("mix.insert", json!({"track": t, "slot": 0, "plugin": "chorus"})).unwrap();
+        app.run("window.plugin", json!({"track": t, "slot": 0})).unwrap();
+        assert!(app.plugin_window_role((track, 0)).is_some());
+        assert!(!open.load(std::sync::atomic::Ordering::Relaxed), "the player still holds the old instance");
+        app.open_inserted();
+        assert!(open.load(std::sync::atomic::Ordering::Relaxed), "the editor opens once the player has caught up");
+    }
 }

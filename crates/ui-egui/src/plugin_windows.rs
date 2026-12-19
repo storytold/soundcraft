@@ -148,6 +148,11 @@ impl SoundApp {
     /// player doesn't have it yet (it takes the session after the commands of a frame): the editor
     /// then opens once it does, as for a plugin picked from the menu (see `defer_open`).
     pub(crate) fn open_slot_editor(&mut self, at: Slot) {
+        let behind = self.player.is_some() && self.engine.state_generation_count() != self.last_gen_count;
+        if behind && self.pending_open.is_none() {
+            self.defer_open(at, false, false);
+            return;
+        }
         let Some(p) = &self.player else { return };
         if !p.has_editor(at.0, at.1) {
             return;
