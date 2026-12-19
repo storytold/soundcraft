@@ -693,9 +693,14 @@ mod tests {
         assert_eq!(request.bucket, bucket);
         assert!(!request.in_leading_gap);
         assert_eq!(request.secs, after);
-        let _ = ctx.run_ui(egui::RawInput::default(), |ui| {
-            video.complete_requested_frame(ui.ctx(), key, after + 0.001, Ok(PlayheadFrame::Picture(frame.clone())));
-        });
+        let mut delta = ctx
+            .run_ui(egui::RawInput::default(), |ui| {
+                video.complete_requested_frame(ui.ctx(), key, after - 0.0005, Ok(PlayheadFrame::Picture(frame.clone())));
+            })
+            .textures_delta;
+        let updates = video.current(key).map(egui::TextureHandle::id).and_then(|texture| delta.set.remove(&texture));
+        delta.clear();
+        assert!(updates.is_some_and(|updates| !updates.into_vec().is_empty()), "the first picture after the gap must be uploaded");
         video.complete_requested_frame(&ctx, key, before, Ok(PlayheadFrame::LeadingGap));
         assert!(video.current(key).is_some(), "a late blank must not clear the newer picture");
         Ok(())
