@@ -20,6 +20,15 @@ impl SoundApp {
         self.ui.announce_status();
     }
 
+    /// A punch still in its tail belongs to this document: it is placed before a save, which then
+    /// holds it, and before the document is replaced (`replacing`; the control channel comes here
+    /// with no `ask_to_save`), so it is neither dropped nor put into the new one.
+    fn settle_take_tail_for(&mut self, id: &str, replacing: bool) {
+        if replacing || id.starts_with("session.save") {
+            self.settle_take_tail();
+        }
+    }
+
     /// Run a command; errors go to the status line. Returns the result.
     pub fn run(&mut self, id: &str, mut params: Value) -> Result<Value, String> {
         let _language = crate::localization::enter(self.ui.language);
@@ -36,12 +45,7 @@ impl SoundApp {
             self.drag_origin = None;
         }
         let replacing = matches!(id, "session.new" | "session.open" | "session.close" | "session.revert");
-        // A punch still in its tail belongs to this document: it is placed before a save, which
-        // then holds it, and before the document is replaced (the control channel comes here with
-        // no `ask_to_save`), so it is neither dropped nor put into the new one.
-        if replacing || id.starts_with("session.save") {
-            self.settle_take_tail();
-        }
+        self.settle_take_tail_for(id, replacing);
         // A moved or copied plugin's new instance is made from its stored state. (Matched by the
         // part after `mix.`, so the command-reachability check, which looks for ids quoted in UI
         // code, doesn't take this list for a way to run them.)
