@@ -89,7 +89,7 @@ impl SoundApp {
     /// the front as it is, except that `keep` turns the reusable window into a kept one. Otherwise
     /// `keep` opens a kept window, and without it the reusable window shows `at`, replacing the
     /// plugin it showed (returned), or opens if there is none. A plugin's own editor goes with its
-    /// slot's window: it closes when the slot leaves the window and comes forward with it.
+    /// slot's window: it opens with the window, closes when the slot leaves the window and comes forward with it.
     pub fn show_plugin_window(&mut self, at: Slot, keep: bool) -> (Role, Option<Slot>) {
         let reusable = self.reusable_plugin_window();
         let focus = &mut self.ui.plugin_window_focus;
@@ -107,7 +107,10 @@ impl SoundApp {
             if keep && reusable == Some(at) {
                 self.ui.reusable_plugin_window = None;
             }
-            if let Some(p) = &self.player
+            if self.instance_outdated(at) {
+                // The editor open now is the replaced plugin's: the new one's opens instead.
+                self.open_slot_editor(at);
+            } else if let Some(p) = &self.player
                 && p.editor_open(at.0, at.1)
             {
                 // Opening an open editor raises it.
@@ -117,6 +120,7 @@ impl SoundApp {
         }
         if keep {
             self.ui.plugin_windows.push(at);
+            self.open_slot_editor(at);
             return (Role::Kept, None);
         }
         self.ui.reusable_plugin_window = Some(at);
@@ -131,13 +135,60 @@ impl SoundApp {
                     _ => old,
                 };
                 focus.replaced = Some((at, place));
+                self.open_slot_editor(at);
                 (Role::Reusable, Some(old))
             }
             None => {
                 self.ui.plugin_windows.push(at);
+                self.open_slot_editor(at);
                 (Role::Reusable, None)
             }
         }
+    }
+
+    /// Opens the own editor of the hosted plugin in `at`, if it has one, as its window opens. A
+    /// failure goes to the status line. When a command just gave the slot another plugin, the
+    /// player doesn't have it yet (it takes the session after the commands of a frame): the editor
+    /// then opens once it does (see `open_pending_editors`).
+    pub(crate) fn open_slot_editor(&mut self, at: Slot) {
+        if self.instance_outdated(at) {
+            if !self.pending_editors.contains(&at) {
+                self.pending_editors.push(at);
+            }
+            return;
+        }
+        self.open_editor_now(at);
+    }
+
+    /// Opens the editors that waited for the player to take the session, each only if its slot
+    /// still has a window.
+    pub(crate) fn open_pending_editors(&mut self) {
+        for at in std::mem::take(&mut self.pending_editors) {
+            if self.plugin_window_role(at).is_some() {
+                self.open_editor_now(at);
+            }
+        }
+    }
+
+    /// Whether the player has yet to take the session and its instance in `at`, if any, isn't the
+    /// one the session now holds there.
+    fn instance_outdated(&self, at: Slot) -> bool {
+        let Some(p) = &self.player else { return false };
+        let behind = self.engine.revision != self.last_rev || self.engine.state_generation_count() != self.last_gen_count;
+        behind && p.state_generation(at.0, at.1) != Some(self.engine.state_generation(at.0, at.1))
+    }
+
+    fn open_editor_now(&mut self, at: Slot) {
+        let Some(p) = &self.player else { return };
+        if !p.has_editor(at.0, at.1) {
+            return;
+        }
+        let Err(e) = p.open_editor(at.0, at.1) else { return };
+        let reason = crate::localization::error_text(&e.to_string());
+        let plugin = slot_plugin(self, at).unwrap_or_default();
+        let name = crate::mix_window::plugin_info(&plugin).map_or(plugin.as_str(), |info| info.name);
+        let status = format!("{name}: {reason}");
+        self.ui.status = status;
     }
 
     /// Closes `at`'s plugin window, if open, and sends focus back to the slot it was opened from.
@@ -376,7 +427,7 @@ fn slot_arg(app: &SoundApp, id: &str, p: &Value) -> Result<Slot, String> {
 }
 
 /// The plugin `at` holds, if any.
-fn slot_plugin(app: &SoundApp, at: Slot) -> Option<String> {
+pub(crate) fn slot_plugin(app: &SoundApp, at: Slot) -> Option<String> {
     let t = app.engine.session().track(at.0)?;
     let ins = if at.1 == soundcraft_mix::INSTRUMENT_SLOT { t.instrument.as_ref() } else { t.mixer.inserts.get(at.1)?.as_ref() };
     ins.map(|i| i.plugin.clone())
