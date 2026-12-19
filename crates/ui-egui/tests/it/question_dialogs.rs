@@ -114,22 +114,24 @@ fn each_question_is_a_dialog_named_by_its_title_with_its_answers_as_buttons() {
 fn tab_reaches_every_answer_and_comes_back_and_shift_tab_goes_back() {
     for q in &QUESTIONS {
         let mut h = asked(q);
-        let mut reached = vec![focused_name(&h).unwrap_or_default()];
-        for _ in 1..q.answers.len() {
-            press(&mut h, Modifiers::NONE, Key::Tab);
-            reached.push(focused_name(&h).unwrap_or_default());
-        }
-        let mut wanted: Vec<String> = q.answers.iter().map(|a| (*a).to_owned()).collect();
-        wanted.sort();
-        reached.sort();
-        assert_eq!(reached, wanted, "{}: Tab reaches every answer once", q.name);
-        let last = focused_name(&h);
-        press(&mut h, Modifiers::NONE, Key::Tab);
-        // Past the last answer the focus goes to the title bar's Close button, still inside the question.
+        let start = focused_name(&h);
+        // One cycle: the answers and the title bar's Close. The row's order follows the OS (the default answer is first
+        // on Windows and last on macOS and Linux), so the cycle is checked as a set, not as a sequence.
+        let cycle = q.answers.len() + 1;
         let inside = |f: &str| q.answers.contains(&f) || f == "Close";
-        assert!(focused_name(&h).is_some_and(|f| inside(&f)), "{}: Tab stays in the question, not on {:?}", q.name, focused_name(&h));
+        let mut reached = Vec::new();
+        for _ in 0..cycle {
+            press(&mut h, Modifiers::NONE, Key::Tab);
+            let f = focused_name(&h).unwrap_or_default();
+            assert!(inside(&f), "{}: Tab stays in the question, not on {f:?}", q.name);
+            reached.push(f);
+        }
+        for answer in q.answers {
+            assert!(reached.iter().any(|f| f == answer), "{}: Tab reaches {answer} within one cycle, reached {reached:?}", q.name);
+        }
+        assert_eq!(focused_name(&h), start, "{}: one cycle of Tab comes back to the default answer", q.name);
         press(&mut h, Modifiers::SHIFT, Key::Tab);
-        assert_eq!(focused_name(&h), last, "{}: Shift+Tab goes back", q.name);
+        assert_eq!(focused_name(&h).as_deref(), Some(reached[cycle - 2].as_str()), "{}: Shift+Tab goes back", q.name);
         assert_eq!(h.state().dialogs.open_name(), Some(q.name), "{}: moving the focus answers nothing", q.name);
     }
 }
