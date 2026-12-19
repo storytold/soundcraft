@@ -327,9 +327,7 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     e.clipboard = cb;
     let snapshot = e.session_arc();
     super::waveform::carry_clipboard(e, &snapshot);
-    if cut {
-        super::waveform::collect_private(e);
-    }
+    super::waveform::collect_private(e);
     Ok(json!({"clips": n, "length": range.len()}))
 }
 
@@ -429,7 +427,9 @@ fn paste(e: &mut Engine, p: &Value) -> Result<Value> {
         retain_existing_clip_selection(s);
     }
     s.edit.selection = soundcraft_time::Range::new(at, at + cb.length);
-    super::waveform::collect_private(e);
+    if pasted != 0 || (replace.is_some() && !cb.tracks.is_empty()) {
+        super::waveform::collect_private(e);
+    }
     Ok(json!({"pasted": pasted}))
 }
 
@@ -1124,16 +1124,22 @@ fn trim_clip(e: &mut Engine, p: &Value) -> Result<Value> {
     let c = ops::trim_clip(s, id, start, end, sh).ok_or_else(|| bad("edit.trim_clip", "no such clip, or it is edit-locked"))?;
     if let Some(old) = original
         && old.stretch != 1.
-        && start.is_some()
-        && end.is_none()
+        && (c.start != old.start || c.length != old.length)
         && let soundcraft_model::ClipContent::Audio { source, offset } = old.content
         && let Ok(total) = super::clip::source_frames(s, &old)
     {
         let (base, prior) = super::clip::trim_origin(s, &old).unwrap_or((offset, 0));
-        let delta = prior.saturating_add(old.length.saturating_sub(c.length));
+        let shift = sh && end.is_none();
+        let delta = prior.saturating_add(if shift { old.length.saturating_sub(c.length) } else { c.start.saturating_sub(old.start) });
         let left =
             base.saturating_add(soundcraft_time::to_samples(delta as f64 / old.stretch)).max(0).min(offset.saturating_add(total).saturating_sub(1));
-        let n = offset.saturating_add(total).saturating_sub(left);
+        let right = if shift || c.end() == old.end() {
+            offset.saturating_add(total)
+        } else {
+            base.saturating_add(soundcraft_time::to_samples(delta.saturating_add(c.length) as f64 / old.stretch))
+                .min(s.source(source).map_or(i64::MAX, |src| i64::try_from(src.frames).unwrap_or(i64::MAX)))
+        };
+        let n = right.saturating_sub(left).max(1);
         if let Some(clip) = s.find_clip_mut(id) {
             clip.content = soundcraft_model::ClipContent::Audio { source, offset: left };
         }

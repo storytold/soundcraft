@@ -547,6 +547,7 @@ pub struct SoundApp {
     pub ops: ops_windows::OpsState,
     pub extra: extra_windows::ExtraState,
     wave_generation: u64,
+    wave_picker: bool,
     wave_origin: Option<i64>,
     pub(crate) wave_editor: Option<wave_editor::Editor>,
     pub palette: palette::PaletteState,
@@ -719,6 +720,12 @@ mod tests;
 
 impl SoundApp {
     /// Ownership token for asynchronous browser file pickers.
+    pub fn take_wave_picker(&mut self) -> bool {
+        std::mem::take(&mut self.wave_picker)
+    }
+    pub fn open_imported_wave(&mut self, id: u64) -> Result<(), String> {
+        crate::wave_editor::open(self, &serde_json::json!({"clip":id})).map(|_| ())
+    }
     pub fn file_picker_owner(&self) -> (u64, u64) {
         (self.doc_epoch, self.wave_generation)
     }

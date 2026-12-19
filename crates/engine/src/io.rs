@@ -151,7 +151,12 @@ fn publish_staged(mut file: tempfile::NamedTempFile, path: &Path) -> Result<Opti
     let staging = file.path().to_owned();
     // Publish beside the verified staging entry, even for an aliased parent.
     let target = staging.with_file_name(path.file_name().ok_or_else(|| EngineError::Io("Invalid export name".into()))?);
-    crate::file_access::check_write_canonical(&target).map_err(EngineError::Io)?;
+    if let Err(err) = crate::file_access::check_write_canonical(&target) {
+        if matches!(verify_export(file.as_file(), file.path()), Ok(true)) {
+            file.disable_cleanup(false);
+        }
+        return Err(EngineError::Io(err));
+    }
     let published = file.persist_noclobber(&target).map_err(|mut e| {
         if matches!(verify_export(e.file.as_file(), e.file.path()), Ok(true)) {
             e.file.disable_cleanup(false);
@@ -159,14 +164,23 @@ fn publish_staged(mut file: tempfile::NamedTempFile, path: &Path) -> Result<Opti
         EngineError::Io(e.error.to_string())
     })?;
     // Publication cannot be rolled back safely. Never unlink the public path.
-    Ok(match verify_export(&published, path) {
-        Ok(true) => match std::fs::symlink_metadata(&staging) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-            _ => Some("Export published. Check the destination folder for a leftover staging file.".into()),
-        },
-        Ok(false) => return Err(EngineError::Io("Export name occupied but destination changed. Inspect it before using it.".into())),
-        Err(err) => Some(format!("Export published at {} but could not verify destination identity: {err}", path.display())),
-    })
+    let mut warnings = Vec::<String>::new();
+    #[cfg(unix)]
+    if let Some(dir) = target.parent()
+        && let Err(err) = std::fs::File::open(dir).and_then(|d| d.sync_all())
+    {
+        warnings.push(format!("Directory sync failed: {err}"));
+    }
+    if !matches!(verify_export(&published, &target), Ok(true)) {
+        return Err(EngineError::Io(format!("Export destination changed after publication. Inspect {} before using it.", target.display())));
+    }
+    if !matches!(verify_export(&published, path), Ok(true)) {
+        warnings.push("The requested path no longer resolves to this recording.".into());
+    }
+    if !matches!(std::fs::symlink_metadata(&staging),Err(e) if e.kind()==std::io::ErrorKind::NotFound) {
+        warnings.push("Check the destination folder for a leftover staging file.".into());
+    }
+    Ok((!warnings.is_empty()).then(|| format!("Export published at {}. {}", target.display(), warnings.join(" "))))
 }
 
 #[cfg(all(test, any(unix, windows)))]
@@ -194,10 +208,6 @@ fn publish_new(path: &Path, bytes: &[u8]) -> Result<Option<String>> {
     check_export_slot(path, dir)?;
     let tmp = stage_bytes(dir, bytes)?;
     let warning = publish_staged(tmp, path)?;
-    #[cfg(unix)]
-    if let Err(e) = std::fs::File::open(dir).and_then(|f| f.sync_all()) {
-        return Ok(Some(format!("{} Export published but directory sync failed: {e}", warning.unwrap_or_default())));
-    }
     Ok(warning)
 }
 
