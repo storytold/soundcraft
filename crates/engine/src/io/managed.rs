@@ -365,10 +365,12 @@ fn load_open(
     aaf_frames: Option<u64>,
 ) -> Result<Loaded> {
     let fail = |why: &dyn std::fmt::Display| error(format!("{}: {why}", path.display()));
+
     let (verified, digest) = verified::Verified::new(file).map_err(|e| fail(&e))?;
     if expected.is_some_and(|d| d != digest) {
         return Err(fail(&"its audio changed since the session was saved"));
     }
+    let file_identity = Some(verified.file.clone());
     let bytes = Arc::new(verified);
     let threshold = super::session::stream_min_samples();
     let other = "this is a different recording from the one the session used";
@@ -397,6 +399,9 @@ fn load_open(
                     file.read_pcm(&bytes, 0, start, len).map_err(|e| e.to_string())?.pop().ok_or_else(|| "missing mono audio".to_string())
                 })
                 .map_err(|e| fail(&e))?;
+                if let (Some(st), Some(handle)) = (soundcraft_mix::streamed(&audio), file_identity) {
+                    st.bind_file(handle);
+                }
                 return Ok(Loaded { audio, digest, metadata: (FileFormat::Mxf, 0) });
             }
             if frames == 0 || frames.saturating_mul(usize::try_from(sound.channels).unwrap_or(usize::MAX)) > MAX_IMPORT_SAMPLES {
@@ -427,6 +432,9 @@ fn load_open(
                 let audio = soundcraft_mix::open_streamed_audio(path, rate, threshold, bytes, ext, dec)
                     .map_err(|e| fail(&e))?
                     .ok_or_else(|| fail(&"cannot stream recording"))?;
+                if let (Some(st), Some(handle)) = (soundcraft_mix::streamed(&audio), file_identity) {
+                    st.bind_file(handle);
+                }
                 return Ok(Loaded { audio, digest, metadata });
             }
             let mut audio = craft_audio::AudioBuffer { sample_rate: info.sample_rate, channels: vec![Vec::new(); usize::from(info.channels)] };

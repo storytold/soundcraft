@@ -62,6 +62,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, Option<&str>)] = &[
     ("window.config_new", "New Configuration", "Window > Configurations > New Configuration...", None),
     ("window.config_update", "Update Active Configuration", "Window > Configurations > Update Active Configuration", None),
     ("window.config_auto_update", "Auto-Update Active Configuration", "Window > Configurations > Auto-Update Active Configuration", None),
+    ("window.waveform_editor", "Waveform Editor", "Clip > Waveform Editor", None),
     ("window.renderer", "Renderer", "Window > Renderer", None),
     ("window.ui_customization", "UI Customization", "Window > UI Customization", None),
     ("window.arrange_tile", "Tile", "Window > Arrange > Tile", None),
@@ -271,6 +272,7 @@ pub fn tree() -> Vec<MenuNode> {
     // Our own windows: one looks after the plugins installed, the other picks plugins to use in the session.
     insert_path(&mut roots, "Window > Plugin Manager");
     insert_path(&mut roots, "Window > Plugin Browser");
+    insert_path(&mut roots, "Clip > Waveform Editor");
     // Not in the observed catalog either; Pro Tools lists it right under Identify Sync Point.
     if let Some(clip) = roots.iter_mut().find(|n| n.path == "Clip") {
         let at = clip.children.iter().position(|n| n.path == "Clip > Identify Sync Point").map_or(clip.children.len(), |i| i + 1);
@@ -761,6 +763,15 @@ fn plugin_slot_command(app: &mut SoundApp, p: &Value) -> Result<Value, String> {
 }
 
 pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if id == "window.waveform_editor" {
+        let result = crate::wave_editor::open(app, p);
+        if let Err(message) = &result {
+            app.ui.announcement = message.clone();
+            app.ui.announcements += 1;
+            app.ui.status = message.clone();
+        }
+        return Some(result);
+    }
     if id == "ui.agent_settings" {
         return Some(agent_settings(app, p));
     }
@@ -958,6 +969,13 @@ pub fn run_ui_command(app: &mut SoundApp, id: &str, p: &Value) -> Option<Result<
         "window.video" => toggle(&mut app.ui.show_video),
         "window.video_universe" => toggle(&mut app.ui.show_video_universe),
         "window.close" | "window.hide_floating" => {
+            let preserve = app.wave_editor.is_some() && soundcraft_engine::file_access::current().is_some_and(|r| !r.is_local());
+            if preserve {
+                return Some(Err("Close the waveform editor locally".to_owned()));
+            }
+            if app.wave_editor.is_some() {
+                let _ = crate::wave_editor::open(app, &serde_json::json!({"value":false}));
+            }
             app.ui.show_transport = false;
             app.ui.show_big_counter = false;
             app.ui.show_memory_locations = false;
