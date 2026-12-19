@@ -260,7 +260,8 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
     {
         return Err(bad(id, "source_bpm must be 5..1000"));
     }
-    let s = e.session_mut();
+    let mut staged = e.session().clone();
+    let s = &mut staged;
     let mut out = Vec::new();
     for cid in ids {
         let Some((_, c)) = s.find_clip(cid).map(|(t, c)| (t, c.clone())) else { continue };
@@ -283,7 +284,8 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
         s.edit.values.insert(bpm_key, src_bpm);
         s.edit.values.insert(len_key, len0);
         let ratio = (src_bpm / now).clamp(0.05, 20.0);
-        let new_len = ((len0 * ratio).round() as Samples).max(1);
+        let new_len =
+            if ratio == c.stretch && super::clip::trim_origin(s, &c).is_some() { c.length } else { ((len0 * ratio).round() as Samples).max(1) };
         if let Some(cl) = s.find_clip_mut(cid) {
             cl.stretch = ratio;
             cl.length = new_len;
@@ -291,6 +293,9 @@ fn conform(e: &mut Engine, p: &Value) -> Result<Value> {
             cl.fade_out.len = cl.fade_out.len.min(new_len);
         }
         out.push(json!({"clip": cid, "source_bpm": src_bpm, "bpm": now, "stretch": ratio}));
+    }
+    if !out.is_empty() {
+        *e.session_mut() = staged;
     }
     Ok(json!({"clips": out}))
 }

@@ -65,7 +65,9 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
     let icon_r = level_icon(r).expand2(vec2(3.0, 0.0)).with_min_y(r.min.y).with_max_y(r.max.y);
     let level_r = if compact { r } else { icon_r.with_min_x(r.min.x + LETTER_WIDTH) };
     let route_r = Rect::from_min_max(r.min, pos2((level_r.min.x - 1.0).max(r.min.x), r.max.y));
-    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), Sense::click());
+    // A used send's letter is also its drag handle (see `send_drag`).
+    let route_sense = if snd.is_some() { Sense::click_and_drag() } else { Sense::click() };
+    let route_resp = ui.interact(if snd.is_some() { route_r } else { r }, ui.scope_id().with(("snd-route", id.0, slot)), route_sense);
     let (letter, which) = ((b'a' + slot as u8) as char, (b'A' + slot as u8) as char);
     // Each control's name starts with the text it shows: the letter, and the destination's name.
     // A short track's square shows neither.
@@ -132,8 +134,10 @@ pub(crate) fn send_slot(app: &mut SoundApp, ui: &mut Ui, track: &Track, slot: us
         }
         None => empty_slot(ui.painter(), r, ui.rect_contains_pointer(r), mark),
     }
+    super::send_drag::drag_and_drop(app, ui, &route_resp, r, crate::SendDrag { track: id, slot }, snd.is_some() && !compact);
     let route_resp = if snd.is_some() && !compact {
-        let tip = crate::localization::text("Click to change or remove the send");
+        let alt = if ui.ctx().os().is_mac() { "⌥" } else { "Alt+" };
+        let tip = crate::localized_format!("Click to change or remove the send · drag to move it · {alt}drag to copy it", alt = alt);
         match pre_fader_description {
             Some(description) => route_resp.on_hover_text(format!("{description}\n{tip}")),
             None => route_resp.on_hover_text(tip),
@@ -290,6 +294,8 @@ fn send_options_menu(app: &mut SoundApp, ui: &mut Ui, id: TrackId, slot: usize, 
         app.dialogs.open_rename_track(aux.0, &aux.1);
         ui.close();
     }
+    ui.separator();
+    super::send_drag::move_or_copy_menus(app, ui, id, slot);
 }
 
 /// A send level after a vertical drag of `dy` points: along the fader's taper, like the level bar,
@@ -703,6 +709,35 @@ mod tests {
     }
 
     #[test]
+    fn moving_or_copying_a_send_onto_a_used_slot_announces_its_changed_pre_fader() {
+        let (mut app, track) = app_with_send();
+        app.run("mix.send", json!({"track": track.0, "slot": "b", "bus": "Verb", "pre_fader": true})).unwrap();
+        app.run("mix.send", json!({"track": track.0, "slot": "c", "bus": "Verb"})).unwrap();
+        let mut h = send_harness(app);
+        assert_send_status(&mut h, None);
+        let pre = "Send A for Vox: Pre-fader";
+        let post = "Send A for Vox: Post-fader";
+        let transfer = |slot: &str, to_slot: &str, copy: bool| json!({"track": track.0, "slot": slot, "to_slot": to_slot, "copy": copy});
+
+        // The pre-fader B copied onto the post-fader A.
+        h.state_mut().run("mix.send_transfer", transfer("b", "a", true)).unwrap();
+        assert_send_status(&mut h, Some(pre));
+        // The same copy again changes nothing about A's pre/post.
+        h.state_mut().run("mix.send_transfer", transfer("b", "a", true)).unwrap();
+        assert_send_status(&mut h, None);
+        // The post-fader C moved onto A; C itself goes, and says nothing.
+        h.state_mut().run("mix.send_transfer", transfer("c", "a", false)).unwrap();
+        assert_send_status(&mut h, Some(post));
+        // Onto an empty slot there is no earlier pre/post to change.
+        h.state_mut().run("mix.send_transfer", transfer("b", "d", false)).unwrap();
+        assert_send_status(&mut h, None);
+        assert_eq!(h.state_mut().run("edit.undo", json!({})).unwrap()["undone"], true);
+        assert_send_status(&mut h, None);
+        assert_eq!(h.state_mut().run("edit.undo", json!({})).unwrap()["undone"], true);
+        assert_send_status(&mut h, Some(pre));
+    }
+
+    #[test]
     fn send_pre_fader_changes_announce_once_away_from_the_focused_toggle() {
         let (mut app, track) = app_with_send();
         app.ui.send_window = Some((track, 0));
@@ -932,6 +967,12 @@ mod tests {
                 let post_description = h.get_by_label(level_label).accesskit_node().description().unwrap().to_owned();
                 assert!(post_description.contains("Click for the send fader"));
                 assert!(!post_description.starts_with("Pre-fader"));
+                let post_route = route.map(|_| h.get_by_label(route_label).accesskit_node().description().unwrap().to_owned());
+                if let Some(post_route) = &post_route {
+                    assert!(post_route.starts_with("Click to change or remove the send"));
+                    assert!(post_route.contains("drag to move it"), "the route says it can be dragged: {post_route}");
+                    assert!(post_route.contains("drag to copy it"), "the route says how to copy it: {post_route}");
+                }
 
                 h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "pre_fader": true})).unwrap();
                 h.run_steps(3);
@@ -951,13 +992,11 @@ mod tests {
                 assert_eq!(h.get_by_label(level_label).rect(), level);
                 let expected = format!("Pre-fader\n{post_description}");
                 assert_eq!(h.get_by_label(level_label).accesskit_node().description().as_deref(), Some(expected.as_str()));
-                if let Some(route) = route {
+                if let (Some(route), Some(post_route)) = (route, &post_route) {
                     assert_eq!(h.get_by_label(route_label).rect(), route);
                     assert!(pre_mark.max.x <= level.min.x);
-                    assert_eq!(
-                        h.get_by_label(route_label).accesskit_node().description().as_deref(),
-                        Some("Pre-fader\nClick to change or remove the send")
-                    );
+                    let expected = format!("Pre-fader\n{post_route}");
+                    assert_eq!(h.get_by_label(route_label).accesskit_node().description().as_deref(), Some(expected.as_str()));
                 }
 
                 h.state_mut().run("mix.send_level", json!({"track": track.0, "slot": 0, "mute": true})).unwrap();

@@ -552,8 +552,8 @@ fn next_agent_request(_: &mut SoundApp) -> Option<ControlRequest> {
 pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) {
     if let Some((revision, pending, queued)) = &req.wave_request
         && ((cfg!(target_arch = "wasm32") && queued.elapsed().as_secs() >= 29)
-            || !pending.swap(false, std::sync::atomic::Ordering::AcqRel)
-            || *revision != Some(app.engine.revision))
+            || *revision != Some(app.engine.revision)
+            || !pending.swap(false, std::sync::atomic::Ordering::AcqRel))
     {
         let _ = req.reply.send(err("Waveform request expired or the document changed. Inspect it again."));
         return;
@@ -566,8 +566,8 @@ pub(crate) fn run_request(app: &mut SoundApp, ctx: &egui::Context, req: &Control
     let outcome = file_access::confine(roots.as_ref(), || std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handle(app, ctx, req))));
     app.remote_request = false;
     publish_revision(app, ctx);
-    if agent_roots.is_some() && gesture_pending(app) {
-        app.agent_input_roots = agent_roots;
+    if gesture_pending(app) {
+        app.agent_input_roots = roots;
     }
     match outcome {
         Ok(Some(v)) => {
@@ -738,6 +738,7 @@ fn handle(app: &mut SoundApp, ctx: &egui::Context, req: &ControlRequest) -> Opti
                 .map(str::to_string)
                 .or_else(|| soundcraft_engine::catalog::implemented_by(path, &crate::menus::ui_aliases()));
             match id {
+                Some(id) if let Some(why) = crate::menus::unavailable(&id, path) => err(why),
                 Some(id) => {
                     if id == "window.waveform_editor" {
                         if let Err(msg) = app.run(&id, json!({})) {
