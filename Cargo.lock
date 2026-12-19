@@ -8811,7 +8811,10 @@ checksum = "e450f9b2ed1dff33c94c12589a87338689467b9c4f5d8a5710bd09a847d2c8a7"
 name = "xtask"
 version = "0.21.0"
 dependencies = [
+ "proc-macro2",
  "serde_json",
+ "syn 2.0.119",
+ "toml",
 ]
 
 [[package]]
