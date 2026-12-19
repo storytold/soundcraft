@@ -90,6 +90,12 @@ pub struct EditLayout {
     pub last_follow_to: Option<Samples>,
     #[serde(skip)]
     pub scroll_carry: f64,
+    /// Last pointer position while the middle button owns timeline navigation.
+    #[serde(skip)]
+    pub(super) middle_pan: Option<egui::Pos2>,
+    /// Also suppress lane gestures on the release or cancellation frame.
+    #[serde(skip)]
+    pub(super) middle_pan_frame: bool,
     /// The current swipe's movement per axis until either passes 6 points; it scrolls only along the larger.
     #[serde(skip)]
     pub(super) swipe: egui::Vec2,
@@ -99,6 +105,11 @@ pub struct EditLayout {
 }
 
 impl EditLayout {
+    pub(crate) fn cancel_middle_pan(&mut self) {
+        self.middle_pan = None;
+        self.middle_pan_frame = false;
+    }
+
     pub(super) fn max_scroll_y(&self, view_h: f32) -> f32 {
         (self.content_h - view_h + 40.0).max(0.0)
     }
