@@ -1970,7 +1970,7 @@ mod tests {
         let session = e.session_mut();
         let old_clip = session.new_clip_id();
         let alternate = session.track_mut(source).unwrap().playlist_mut().unwrap();
-        alternate.clips.push(Clip::midi(old_clip, "Second take", edited.clone(), 0, 48_000));
+        alternate.clips.push(Clip::midi(old_clip, "Second take", 0, 48_000, edited.clone()));
         session.midi_originals.insert(old_clip.0, performance.clone());
 
         e.execute("track.playlist_select", &json!({"track": source.0, "index": 0})).unwrap();
