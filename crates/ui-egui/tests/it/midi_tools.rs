@@ -273,6 +273,9 @@ fn at_its_narrowest_the_editor_keeps_every_toolbar_control_whole_and_clickable()
         app,
     );
     h.run_steps(4);
+    // The velocity steps change the selected notes, so they wait for a selection.
+    h.state_mut().midi.selected = vec![0, 1];
+    h.run_steps(2);
     let editor = Rect::from_min_size(Pos2::ZERO, vec2(WIDTH, 320.0));
     let palette = h.get_by_role_and_label(Role::RadioButton, "Erase").rect();
     let grid = h
