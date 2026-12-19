@@ -144,6 +144,36 @@ Scripted input (`ui.click`, `ui.drag`, `ui.scroll`, `ui.zoom`, `ui.key`, `ui.tex
   `"samples:48000"`.
 - Ranges: `start` + `end` (or `start` + `length`); omitted = the current edit selection.
 
+## Waveform Editor
+
+Double-click an audio clip with the Grabber or choose **Clip > Waveform Editor**.
+Drag on the waveform to select time or draw a rectangle on the spectrogram to
+select time and frequency. The sample and frequency fields also accept typed
+values. Use **Full band** to return to time edits. **Play in mix** uses the
+session transport, including its loop and roll settings.
+
+- `window.waveform_editor` opens a clip by numeric `clip` id, or the selected
+  audio clip. Pass `{"value":false}` to close it.
+- `clip.waveform_edit` works without a window. Supply `clip`, `operation` and
+  two integer sample offsets from the **clip start**. The first sample is
+  included and the end is excluded. Use `gain` with `db`, `reverse`, `silence`,
+  `fade_in`, `fade_out` or `trim`. Trim keeps the selected interval in its
+  original timeline position. Use `band` with `db`, `low_hz` and `high_hz` to
+  change only a frequency band. The 2048-point transform softens the mask by
+  one bin and blends the change over up to 2 ms at the time edges.
+- The display reads pre-fader source samples before clip gain or fades, with
+  the louder channel in each frequency bin. It accepts unstretched mono and
+  stereo clips with at most 16,777,216 samples total. Select a shorter clip
+  or consolidate stretched audio first. Sample edits create new session media
+  and keep other clips and the original file intact. Each edit is undoable.
+
+For example, attenuate a tone near 1 kHz by 12 dB between 1 s and 2 s of
+clip 3 at 48 kHz.
+
+```json
+{"id":1,"method":"engine.execute","params":{"command":"clip.waveform_edit","params":{"clip":3,"operation":"band","start":48000,"end":96000,"low_hz":900,"high_hz":1100,"db":-12}}}
+```
+
 ## Examples
 
 ```sh
@@ -213,3 +243,16 @@ rules apply equally to both forms.
 The saved UI preferences and window configurations carry `docking_version`. Settings with no
 version, or an older one, hold the split-frame layouts of earlier releases: they load with the
 default Edit and Mix layouts and keep every other setting.
+
+## Waveform commands through the open-window agent channel
+
+For open-window agent requests only, read the numeric `waveform_revision` from `session.inspect` and include it in
+the command's inner `params` for `clip.wave*` and `file.wave*`. Inspect again
+after a change. Use the local editor for selection gestures. Personal control binds queued commands automatically and accepts an explicit inspected revision. Scripted
+processor launches require the same opt-in as direct requests.
+
+
+Open-window agents cannot open or close the waveform editor or start local audio processors.
+Personal clients should include the inspected revision for deferred edits and exports.
+After admission, the server can report an unknown outcome if the second reply interval expires.
+Check the session and destination before retrying.

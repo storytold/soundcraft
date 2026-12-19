@@ -126,6 +126,10 @@ pub struct TransportStatus {
 /// Clipboard contents: per-track clip copies relative to the copied range start.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Clipboard {
+    /// Audio belongs to one document. Keep unrelated MIDI lanes usable on Open.
+    pub audio_detached: bool,
+    /// Source identity held across history changes, adopted only on paste.
+    pub retained_audio: std::collections::BTreeMap<soundcraft_model::SourceId, ClipboardAudio>,
     pub length: Samples,
     pub tracks: Vec<Vec<Clip>>,
     /// Visible duration at copy time. An ordinary paste keeps the underlying clip's trim handles,
@@ -146,6 +150,28 @@ pub struct Clipboard {
     pub automation_only: bool,
     /// The Auto Rename schemes of the copied clips, keyed as in their `auto_name`.
     pub auto_names: std::collections::BTreeMap<u64, soundcraft_model::AutoName>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ClipboardAudio(
+    pub(crate) String,
+    pub(crate) Arc<soundcraft_model::SourceAudio>,
+    pub(crate) Vec<(soundcraft_model::SourceId, std::sync::Weak<soundcraft_model::SourceAudio>)>,
+    pub(crate) Option<std::sync::Weak<file_access::AutomationRoots>>,
+);
+impl ClipboardAudio {
+    pub(crate) fn knows(&self, a: &Arc<soundcraft_model::SourceAudio>) -> bool {
+        Arc::ptr_eq(&self.1, a) || self.2.iter().any(|(_, old)| std::ptr::eq(old.as_ptr(), Arc::as_ptr(a)))
+    }
+    pub(crate) fn remember(&mut self, id: soundcraft_model::SourceId, a: &Arc<soundcraft_model::SourceAudio>) {
+        self.2.retain(|(n, old)| old.strong_count() > 0 && (*n != id || !std::ptr::eq(old.as_ptr(), Arc::as_ptr(a))));
+        self.2.push((id, Arc::downgrade(a)));
+    }
+}
+impl PartialEq for ClipboardAudio {
+    fn eq(&self, other: &Self) -> bool {
+        self.0 == other.0 && Arc::ptr_eq(&self.1, &other.1)
+    }
 }
 
 impl Clipboard {
@@ -272,6 +298,7 @@ pub struct Engine {
     /// `is_dirty` as of a revision.
     dirty_at: Cell<(u64, bool)>,
     /// Gesture key for undo coalescing (see `execute_merged`).
+    defer_wave_limit: bool,
     merge_key: Option<String>,
     /// The key every merged gesture takes while held (see `hold_merge`).
     merge_hold: Option<String>,
@@ -426,6 +453,7 @@ impl Engine {
             revision: 1,
             dirty: false,
             dirty_at: Cell::new((0, false)),
+            defer_wave_limit: false,
             merge_key: None,
             merge_hold: None,
             undo_name: None,
@@ -576,6 +604,12 @@ impl Engine {
         self.stopped_bar_step_revision = None;
         self.transport_requests.clear();
         self.transport_requests.push(TransportRequest::ResetSession);
+        let outgoing = self.session_arc();
+        cmd::waveform::carry_clipboard(self, &outgoing);
+        // Preserve the copied identity across A -> B -> A. After switching
+        // documents, paste must validate every used audio lane against the target.
+        self.clipboard.audio_detached = self.clipboard.tracks.iter().flatten().any(|c| c.is_audio());
+
         self.doc = Arc::new(s);
         self.saved = Arc::clone(&self.doc);
         self.undo.clear();
@@ -698,6 +732,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         self.zoom_fit.forget_gone(&cur, &self.doc);
+        cmd::waveform::carry_clipboard(self, &cur);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
@@ -715,6 +750,7 @@ impl Engine {
         let cur = std::mem::replace(&mut self.doc, h.doc);
         let gens = std::mem::replace(&mut self.state_gens, h.gens);
         self.zoom_fit.forget_gone(&cur, &self.doc);
+        cmd::waveform::carry_clipboard(self, &cur);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
@@ -799,6 +835,37 @@ impl Engine {
         }
     }
 
+    // Account for shared buffers only once, keeping at least one undo point.
+    fn excess_wave_history(&self) -> usize {
+        const LIMIT: usize = 512 * 1024 * 1024;
+        let mut bytes = 0usize;
+        let mut seen = std::collections::HashSet::new();
+        let mut drop_count = 0;
+        let mut budget = LIMIT;
+        for (index, h) in self.undo.iter().enumerate().rev() {
+            for k in h.doc.edit.values.keys() {
+                if let Some(id) = k.strip_prefix("wave_private.").and_then(|n| n.parse().ok()).map(soundcraft_model::SourceId)
+                    && let Some(audio) = h.doc.pool.get(id)
+                    && seen.insert(Arc::as_ptr(audio))
+                {
+                    for ch in &audio.buffer.channels {
+                        bytes = bytes.saturating_add(ch.capacity().saturating_mul(size_of::<f32>()));
+                    }
+                }
+            }
+            // The newest step is unavoidable. Older steps sharing all of
+            // its allocations cost no additional audio storage.
+            if index + 1 == self.undo.len() {
+                budget = budget.max(bytes);
+            }
+            if bytes > budget {
+                drop_count = (index + 1).min(self.undo.len() - 1);
+                break;
+            }
+        }
+        drop_count
+    }
+
     /// Record an undo point manually (for interactive gestures committed by the UI).
     pub fn push_undo(&mut self, label: &str, before: Arc<Session>) {
         let gens = Arc::clone(&self.state_gens);
@@ -810,7 +877,10 @@ impl Engine {
             return;
         }
         self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens });
-        let excess = self.undo.len().saturating_sub(self.history_limit);
+        // A continuing tick is discarded after coalescing. A first tick keeps
+        // all entries displaced by either budget so Cancel restores them.
+        let audio_excess = if self.defer_wave_limit { 0 } else { self.excess_wave_history() };
+        let excess = self.undo.len().saturating_sub(self.history_limit).max(audio_excess);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.
             let evicted = self.undo.drain(..excess).collect();
@@ -898,6 +968,7 @@ impl Engine {
                     self.zoom_fit.forget_gone(&before, &self.doc);
                 }
                 if spec.undoable && !Arc::ptr_eq(&before, &self.doc) {
+                    cmd::waveform::retire_replaced_warps(self, &before);
                     let label = self.undo_name.take().unwrap_or(spec.label);
                     self.push_history(label, before, gens);
                 }
@@ -909,6 +980,7 @@ impl Engine {
             Err(e) => {
                 // Commands must not leave half-applied edits behind.
                 self.state_gens = gens;
+                self.clipboard = side_effects.0;
                 if !Arc::ptr_eq(&before, &self.doc) {
                     self.doc = before;
                     self.revision = self.revision.wrapping_add(1);
@@ -953,7 +1025,10 @@ impl Engine {
             None
         };
         let journaled = self.journaled;
+        let deferred = self.defer_wave_limit;
+        self.defer_wave_limit = continuing && before_len > 0;
         let r = self.execute(id, params);
+        self.defer_wave_limit = deferred;
         self.history_limit = limit;
         // The first tick's step, if it pushed one, took the capture.
         let pushed = !continuing && self.merge_capture.take().is_none();
@@ -1020,6 +1095,7 @@ impl Engine {
         let (Some(start), Some(h)) = (self.merge_start.take(), self.undo.pop()) else { return false };
         let cur = std::mem::replace(&mut self.doc, h.doc);
         self.state_gens = h.gens;
+        cmd::waveform::carry_clipboard(self, &cur);
         self.zoom_fit.forget_gone(&cur, &self.doc);
         self.keep_edit_mode(&cur);
         self.keep_view(&cur);

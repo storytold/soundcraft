@@ -982,6 +982,11 @@ fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: u
             }
         }
         plugin.process(&mut scratch, n);
+        plugin.idle();
+        // A restart invalidates alignment for blocks already produced.
+        if plugin.latency().min(MAX_OFFLINE_SAMPLES) != lat {
+            return Vec::new();
+        }
         for (s, o) in scratch.iter().zip(out.iter_mut()) {
             for (i, v) in s.iter().take(n).enumerate() {
                 let idx = done + i;
