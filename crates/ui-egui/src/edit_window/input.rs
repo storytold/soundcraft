@@ -383,12 +383,14 @@ fn lane_click(app: &mut SoundApp, ui: &mut Ui, c: &LaneCtx<'_>, resp: &egui::Res
                     let _ = app.run("edit.select", json!({"clips": ids}));
                     if s.edit.edit_mode == EditMode::Spot && c.is_audio() && !mods.shift && c_gain_free {
                         let key = egui::Id::unique("audio_spot");
-                        if matches!(app.dialogs.open, Some(Dialog::ClearClips { .. })) {
+                        if matches!(app.dialogs.open, Some(Dialog::ClearClips { .. } | Dialog::Spot(_))) {
                             app.dialogs.open = None;
                         }
                         let deadline = ui.input(|s| s.time) + 0.4;
                         ui.ctx().request_repaint_after(std::time::Duration::from_millis(405));
-                        ui.ctx().data_mut(|d| d.insert_temp(key, (deadline, c.id.0, app.doc_epoch)));
+                        if !crate::framework::escape_pressed(ui.ctx()) {
+                            ui.ctx().data_mut(|d| d.insert_temp(key, (deadline, c.id.0, app.doc_epoch)));
+                        }
                     } else if s.edit.edit_mode == EditMode::Spot {
                         match Spot::clips(s, vec![c.id], None, 0) {
                             Some(spot) => app.dialogs.set(Dialog::Spot(spot)),

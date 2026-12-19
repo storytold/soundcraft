@@ -42,7 +42,7 @@ fn stats_at(x: &[f32], rate: u32, context: &[f32], base: usize) -> Value {
             a += s * (v as f64 - mean);
             b += c * (v as f64 - mean);
         }
-        2.0 * a.hypot(b) / n.max(1) as f64
+        (n > 0).then(|| 2.0 * a.hypot(b) / n as f64)
     };
     json!({"peak":peaks,"rms":(power/x.len().max(1) as f64).sqrt(),"clipped":clipped,"clicks":clicks,"positions":positions,"hz50":tone(50.0),"hz60":tone(60.0)})
 }
@@ -96,7 +96,10 @@ pub(super) fn declip(x: &mut [f32]) {
             let room = (0.999 - knee).max(f32::EPSILON);
             *v = y.signum() * (y.abs().min(knee) + room * ((y.abs() - knee).max(0.) / room).tanh());
         }
-        if bridge.iter().all(|v| v * sign >= 0.) {
+        for v in &mut bridge {
+            *v = v.clamp(-0.9989999, 0.9989999);
+        }
+        if bridge.iter().any(|v| v.abs() > f32::EPSILON) && bridge.iter().all(|v| v * sign >= 0.) {
             x[start..i].copy_from_slice(&bridge);
         }
     }
@@ -156,6 +159,14 @@ pub(super) fn dehum(x: &mut [f32], rate: u32, f: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn short_scan_and_silent_bridge() {
+        assert!(stats(&[0.; 12], 48000)["hz50"].is_null());
+        assert_eq!(stats(&[0.; 4800], 48000)["hz50"], 0.);
+        let mut x = [0., 0., 1., 0., 0.];
+        declip(&mut x);
+        assert_eq!(x[2], 1.);
+    }
     #[test]
     fn waveform_hum_preserves_dc() {
         let mut x = vec![0.31; 5033];
