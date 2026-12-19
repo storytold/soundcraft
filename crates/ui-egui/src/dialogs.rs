@@ -1332,7 +1332,7 @@ fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
             ui.horizontal_wrapped(|ui| {
                 for (k, a) in in_section(section) {
                     if let Some(on) = flags.get_mut(k) {
-                        crate::widgets::checkbox(ui, on, attribute_name(a));
+                        crate::widgets::checkbox(ui, on, &attribute_name(a));
                     }
                 }
             });
@@ -1357,7 +1357,7 @@ fn group_attribute_boxes(ui: &mut egui::Ui, flags: &mut [bool]) {
                             }
                             row = a.slot;
                             if let Some(on) = flags.get_mut(k) {
-                                crate::widgets::checkbox(ui, on, attribute_name(a));
+                                crate::widgets::checkbox(ui, on, &attribute_name(a));
                             }
                         }
                         ui.end_row();
