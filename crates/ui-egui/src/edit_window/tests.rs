@@ -2537,15 +2537,18 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
 
     assert!(blocks(&h, parent).is_empty());
     assert_preview(&h, "Parent", "Expanded folder. Clips are shown on their tracks.");
+    // Engine::new normalizes folder blocks. The collapsed preview follows the open lane order.
+    let member_order: Vec<_> = row_ids(&h).into_iter().filter(|id| [deep, first, last, extra].contains(id)).collect();
+    assert_eq!(member_order, [deep, first, last, extra]);
     toggle(&mut h, nested);
     let nested_preview = [(1, 18_000, 26_000)];
     assert_blocks(&h, nested, &nested_preview);
     assert!(!row_ids(&h).contains(&deep));
     assert_preview(&h, "Nested", &times(&h, &[("Nested audio", 18_000, 26_000)]));
     toggle(&mut h, parent);
-    let parent_preview = [(0, 10_000, 33_000), (1, 18_000, 26_000), (2, right - 8_000, right), (3, 65_000, 71_000)];
+    let parent_preview = [(1, 18_000, 26_000), (0, 10_000, 33_000), (2, right - 8_000, right), (3, 65_000, 71_000)];
     let parent_names =
-        [("Direct", 10_000, 33_000), ("Nested audio", 18_000, 26_000), ("Other direct", right - 8_000, right), ("Fourth member", 65_000, 71_000)];
+        [("Nested audio", 18_000, 26_000), ("Direct", 10_000, 33_000), ("Other direct", right - 8_000, right), ("Fourth member", 65_000, 71_000)];
     assert_blocks(&h, parent, &parent_preview);
     assert_preview(&h, "Parent", &times(&h, &parent_names));
     assert_marker(&h, parent, None);
@@ -2571,9 +2574,9 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     let middle_end = right - 400;
     let middle = test_clip(s.new_clip_id().0, middle_start, middle_end - middle_start);
     let middle_id = middle.id;
-    s.track_mut(deep).unwrap().playlist_mut().unwrap().clips.push(middle);
+    s.track_mut(first).unwrap().playlist_mut().unwrap().clips.push(middle);
     h.run_steps(2);
-    assert_blocks(&h, parent, &[parent_preview[0], parent_preview[1], (1, middle_start, middle_end), parent_preview[2]]);
+    assert_blocks(&h, parent, &[parent_preview[0], parent_preview[1], (0, middle_start, middle_end), parent_preview[2]]);
     assert_marker(&h, parent, Some("+1"));
 
     let row = folder_row(&h, parent);
@@ -2586,7 +2589,7 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     assert!(h.query_by_label("Duplicate...").is_some(), "an ordinary track keeps its Playlists button");
     h.key_press(egui::Key::Escape);
     h.run_steps(2);
-    h.state_mut().engine.session_mut().track_mut(deep).unwrap().playlist_mut().unwrap().clips.retain(|clip| clip.id != middle_id);
+    h.state_mut().engine.session_mut().track_mut(first).unwrap().playlist_mut().unwrap().clips.retain(|clip| clip.id != middle_id);
     h.run_steps(2);
 
     let point = blocks(&h, parent)[1].1.center();
@@ -2602,7 +2605,7 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     assert_preview(
         &h,
         "Parent",
-        "Collapsed folder. Clips in view are on hidden preview rows. Direct: None\nNested audio: None\nOther direct: None\nPreview rows not shown (1): Fourth member.",
+        "Collapsed folder. Clips in view are on hidden preview rows. Nested audio: None\nDirect: None\nOther direct: None\nPreview rows not shown (1): Fourth member.",
     );
     assert_marker(&h, parent, Some("+1"));
 
@@ -2619,7 +2622,7 @@ fn collapsed_folder_previews_keep_separate_tracks_visible_and_accessible() {
     assert_preview(
         &h,
         "Parent",
-        "Collapsed folder. No clips in view. Direct: None\nNested audio: None\nOther direct: None\nPreview rows not shown (2): Fourth member, Fifth member.",
+        "Collapsed folder. No clips in view. Nested audio: None\nDirect: None\nOther direct: None\nPreview rows not shown (2): Fourth member, Fifth member.",
     );
     assert_marker(&h, parent, Some("+2"));
 
