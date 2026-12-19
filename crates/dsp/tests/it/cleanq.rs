@@ -236,6 +236,58 @@ fn soloing_a_band_before_it_is_switched_on_still_plays_its_region() {
     assert!(g > -1.0, "the soloed band's own centre plays at {g} dB");
 }
 
+/// The steady-state gain in dB a tone gets through `p` prepared for one channel (the last half
+/// second).
+fn mono_gain_db(p: &mut dyn Plugin, hz: f32) -> f32 {
+    p.prepare(SR, 512, 1);
+    let src = tone(hz, 0.25, 48_000);
+    let mut io = vec![src.clone()];
+    run(p, &mut io, 256);
+    db(rms(&io[0][24_000..]) / rms(&src[24_000..]))
+}
+
+/// On a mono track the one channel is both sides: a band placed Left or Right acts on it, and
+/// soloing it plays its region instead of silence.
+#[test]
+fn a_one_sided_band_acts_on_a_mono_track() {
+    for place in [1.0, 2.0] {
+        let bell = [("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 1000.0), ("b01_gain", 12.0), ("b01_place", place)];
+        let g = mono_gain_db(cleanq(&bell).as_mut(), 1000.0);
+        assert!((g - 12.0).abs() < 0.5, "place {place}: the bell gives {g} dB on mono");
+        let heard = mono_gain_db(cleanq(&[&bell[..], &[("solo", 1.0)]].concat()).as_mut(), 1000.0);
+        assert!(heard > -1.0, "place {place}: the soloed band's centre plays at {heard} dB, not silence");
+    }
+}
+
+/// On one channel the side signal is silent: Auto Gain does not compensate for a Side band.
+#[test]
+fn auto_gain_on_mono_ignores_side_bands() {
+    let shelf = [("b01_on", 2.0), ("b01_type", 2.0), ("b01_freq", 200.0), ("b01_gain", 24.0), ("b01_place", 4.0), ("auto_gain", 1.0)];
+    let g = mono_gain_db(cleanq(&shelf).as_mut(), 1000.0);
+    assert!(g.abs() < 0.5, "a Side shelf moved a mono track by {g} dB");
+}
+
+/// An insert that played in stereo and is prepared again for mono plays its first mono block as a
+/// fresh mono one does: a band placed Right acts on it from the first sample.
+#[test]
+fn a_played_insert_prepared_for_mono_decodes_its_bands_at_once() {
+    let bell = [("b01_on", 2.0), ("b01_type", 0.0), ("b01_freq", 1000.0), ("b01_gain", 12.0), ("b01_q", 0.3), ("b01_place", 2.0)];
+    let mut impulse = vec![0.0f32; 64];
+    impulse[0] = 0.5;
+    let mut fresh = cleanq(&bell);
+    fresh.prepare(SR, 512, 1);
+    let mut want = vec![impulse.clone()];
+    fresh.process(&mut want, 64);
+    let mut played = cleanq(&bell);
+    run(played.as_mut(), &mut [tone(1000.0, 0.25, 512), tone(1000.0, 0.25, 512)], 256);
+    played.prepare(SR, 512, 1);
+    let mut got = vec![impulse];
+    played.process(&mut got, 64);
+    assert!((want[0][0] - 0.5).abs() > 0.01, "the band acts on the first sample: {}", want[0][0]);
+    let worst = want[0][..16].iter().zip(&got[0][..16]).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+    assert!(worst < 1e-4, "the played insert's first mono samples differ by {worst}: {:?} vs {:?}", &want[0][..16], &got[0][..16]);
+}
+
 #[test]
 fn output_gain_reaches_every_channel_of_a_surround_strip() {
     let mut p = create("cleanq").unwrap();
