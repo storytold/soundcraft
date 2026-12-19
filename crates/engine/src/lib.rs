@@ -208,6 +208,9 @@ struct HistoryEntry {
     doc: Arc<Session>,
     /// The plugin-state generations that went with `doc` (see [`Engine::state_generations`]).
     gens: Arc<StateGenerations>,
+    /// Tracks whose height edit separates this snapshot from its neighbor.
+    /// A cancelled fit can make the heights equal without removing the edit.
+    height_boundaries: Vec<TrackId>,
 }
 
 /// Per plugin slot (track, insert index or `soundcraft_mix::INSTRUMENT_SLOT`), the generation of
@@ -639,8 +642,12 @@ impl Engine {
                 return;
             }
             for entry in entries.iter_mut().rev() {
+                if entry.height_boundaries.contains(&id) {
+                    break;
+                }
                 let Some(height) = entry.doc.track(id).map(|track| track.height) else { break };
                 if height != before {
+                    entry.height_boundaries.push(id);
                     break;
                 }
                 if let Some(track) = Arc::make_mut(&mut entry.doc).track_mut(id) {
@@ -726,7 +733,7 @@ impl Engine {
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens });
+        self.redo.push(HistoryEntry { label: h.label, doc: cur, gens, height_boundaries: h.height_boundaries });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -743,7 +750,7 @@ impl Engine {
         self.keep_view(&cur);
         self.keep_runtime_track_states(&cur);
         self.keep_armed_input_monitoring(&cur);
-        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens });
+        self.undo.push(HistoryEntry { label: h.label, doc: cur, gens, height_boundaries: h.height_boundaries });
         self.revision = self.revision.wrapping_add(1);
         self.dirty = true;
         true
@@ -833,7 +840,7 @@ impl Engine {
         if Arc::ptr_eq(&before, &self.doc) {
             return;
         }
-        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens });
+        self.undo.push(HistoryEntry { label: label.to_string(), doc: before, gens, height_boundaries: Vec::new() });
         let excess = self.undo.len().saturating_sub(self.history_limit);
         if let Some(key) = self.merge_capture.take() {
             // A gesture's first step: keep what it displaces, for a cancel to put back.

@@ -791,6 +791,39 @@ fn undo_after_cancel_still_restores_a_manual_height_change() {
 }
 
 #[test]
+fn repeated_zoom_cancels_preserve_manual_height_boundaries_through_undo_and_redo() {
+    let (mut e, track, _) = engine("slip");
+    run(&mut e, "edit.select", json!({"tracks": [track.0], "start": 0, "end": 4000}));
+    let document_height = |e: &Engine| e.session().track(track).unwrap().height;
+    let keep_fit = |e: &mut Engine, height_px| {
+        run(e, "view.zoom_toggle", json!({"height_px": height_px}));
+        let fitted = shown(e, track).unwrap();
+        run(e, "view.zoom_toggle_cancel", json!({}));
+        assert_eq!(document_height(e), fitted);
+        fitted
+    };
+
+    let original_fit = keep_fit(&mut e, 400.0);
+    run(&mut e, "track.height", json!({"tracks": [track.0], "height": "large"}));
+    assert_ne!(document_height(&e), original_fit);
+    assert_eq!(keep_fit(&mut e, 400.0), original_fit, "the two sides of the edit now have the same height");
+
+    assert!(e.undo());
+    assert_eq!(document_height(&e), original_fit);
+    let before_edit = keep_fit(&mut e, 200.0);
+
+    assert!(e.redo());
+    assert_eq!(document_height(&e), original_fit, "Cancel on the older side cannot rewrite Redo");
+    assert_eq!(keep_fit(&mut e, 200.0), before_edit);
+    let after_edit = keep_fit(&mut e, 300.0);
+
+    assert!(e.undo());
+    assert_eq!(document_height(&e), before_edit, "Cancel on the newer side cannot rewrite Undo");
+    assert!(e.redo());
+    assert_eq!(document_height(&e), after_edit);
+}
+
+#[test]
 fn zoom_toggle_off_after_undo_and_redo_of_a_new_track_shows_its_own_height() {
     let (mut e, ..) = engine("slip");
     let made = new_track(&mut e);
