@@ -112,6 +112,7 @@ pub(super) fn open_pending_session(app: &mut SoundApp) {
     if prior != app.ui.announcements {
         app.ui.status.push(' ');
         app.ui.status.push_str(&app.ui.announcement);
+        app.ui.announcement.clone_from(&app.ui.status);
     }
 }
 

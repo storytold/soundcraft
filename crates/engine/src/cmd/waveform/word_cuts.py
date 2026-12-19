@@ -10,7 +10,8 @@ def transcribe(x, rate, p):
     words = []
     for seg in result["segments"]:
         for item in seg.get("words", []):
-            words.append(dict(text=item["word"].strip(), start=item["start"], end=item["end"]))
+            duration = x.shape[1]/rate
+            words.append(dict(text=item["word"].strip(), start=min(item["start"],duration), end=min(item["end"],duration)))
     if not words:
         raise ValueError("No speech detected")
     # Optional two-cluster voice estimates. Group neighbours into utterances first.
@@ -36,6 +37,7 @@ def process(x, rate, p):
     for w in words:
         if not 0 <= w["start"] <= w["end"] <= duration:
             raise ValueError("Invalid word timing")
+    protected = []
     skip = []
     previous = ""
     last = prior_start = 0
@@ -47,15 +49,25 @@ def process(x, rate, p):
         token = w["text"].lower().strip(".,!?- ")
         filler = token in ("\u00e4h","\u00e4hm","\u00f6hm","uh","um","erm","hm")
         w["suggest"] = filler or bool(token and token == previous)
-        if w.get("cut") or (p.get("fillers") and filler) or (p.get("repeats") and previous == token):
+        if w.get("cut") or (p.get("fillers") and filler) or (p.get("repeats") and token and previous == token):
             skip.append((a,b))
+        else:
+            protected.append((a,b))
         if last and p.get("pauses") and a-last > rate*limit:
             keep = int(rate*limit/2)
             skip.append((last+keep,a-keep))
         previous, last, prior_start = token, max(last, b), a
     keep = np.ones(x.shape[1],dtype=bool)
-    for a,b in skip:
+    merged = []
+    for a,b in sorted(skip):
+        if merged and a <= merged[-1][1]:
+            merged[-1] = (merged[-1][0],max(merged[-1][1],b))
+        else:
+            merged.append((a,b))
+    for a,b in merged:
         keep[a:b] = False
+    for a,b in protected:
+        keep[a:b] = True
     if not keep.any():
         raise ValueError("Keep at least one word")
     y = x[:,keep].copy()

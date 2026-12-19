@@ -55,6 +55,17 @@ pub(super) fn run(audio: &mut [Vec<f32>], rate: u32, slots: &[Slot]) -> Result<(
 
 pub(super) fn apply(channels: &mut [Vec<f32>], range: std::ops::Range<usize>, channel: Option<usize>, rate: u32, p: &Value) -> Result<()> {
     let slots = parse(&p["rack"])?;
+    if let Some(i) = channel
+        && slots.iter().all(|slot| slot.bypass || matches!(slot.id.as_str(), "gain" | "invert"))
+    {
+        let mut audio = [channels[i][range.clone()].to_vec()];
+        run(&mut audio, rate, &slots)?;
+        if audio[0].len() != range.len() {
+            return Err(bad(EDIT, "Rack changed duration"));
+        }
+        channels[i][range].copy_from_slice(&audio[0]);
+        return Ok(());
+    }
     let mut audio: Vec<_> = channels.iter().map(|ch| ch[range.clone()].to_vec()).collect();
     run(&mut audio, rate, &slots)?;
     for (i, (dst, src)) in channels.iter_mut().zip(audio).enumerate() {

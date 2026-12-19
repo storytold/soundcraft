@@ -10,6 +10,11 @@ pub(super) struct Job {
     cancel: Arc<AtomicBool>,
     result: mpsc::Receiver<Result<Prepared, String>>,
 }
+impl Job {
+    pub(super) fn stop(&self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
 impl Drop for Job {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -33,8 +38,10 @@ impl Editor {
             }
         });
         if self.studio.job.is_some() {
-            if ui.button(text("Cancel separation")).clicked() {
-                self.studio.job = None;
+            if ui.button(text("Cancel separation")).clicked()
+                && let Some(job) = &self.studio.job
+            {
+                job.stop();
             }
         } else if ui.button(text("Separate into four tracks")).clicked() {
             if self.studio.neural && crate::control::gesture_pending(app) && std::env::var("SOUNDCRAFT_CONTROL_AUDIO_WORKERS").as_deref() != Ok("1") {
@@ -69,6 +76,7 @@ impl Editor {
                 return;
             }
             Err(_) => self.message = text("Separation interrupted").to_string(),
+            Ok(_) if job.cancel.load(Ordering::Relaxed) => self.message = text("Separation cancelled").to_string(),
             Ok(v) => {
                 self.message = v
                     .and_then(|data| data.install(&mut app.engine).map_err(|e| e.to_string()))

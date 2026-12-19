@@ -5,7 +5,12 @@ use super::{
 };
 impl Editor {
     pub(super) fn arrange(&mut self, ui: &mut Ui, app: &mut SoundApp) {
+        let key = self.params("arrange");
         let lab = &mut self.studio.lab;
+        if lab.config["arrange"]["range"] != key {
+            lab.config["arrange"] = json!({"range":key});
+            lab.reports["arrange"] = serde_json::Value::Null;
+        }
         let p = &mut lab.config["arrange"];
         let seconds = self.selection.len() as f64 / app.engine.session().sample_rate.hz() as f64;
         slider(ui, p, "seconds", "Target seconds", seconds, 0.25, seconds.max(1.) * 4.);
