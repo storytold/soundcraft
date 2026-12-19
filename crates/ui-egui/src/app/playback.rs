@@ -154,6 +154,13 @@ impl SoundApp {
                 crate::localization::text("Cannot record: no MIDI input device is connected (Setup > Playback Engine lists them)").into();
             return;
         };
+        self.begin_recording(takes);
+    }
+
+    /// Start the record pass that captures `takes` (none for a MIDI-only pass): punch in at the
+    /// playhead while playing, or play from the pre-roll into the selection (looped when loop
+    /// recording).
+    fn begin_recording(&mut self, takes: Vec<soundcraft_engine::io::Take>) {
         self.lost_shown = 0;
         self.begin_midi_take();
         if let Some(p) = &self.player {
@@ -182,6 +189,11 @@ impl SoundApp {
         if e.loop_record && !sel.is_empty() && soundcraft_playback::loops(sel) {
             self.record_start = from;
             self.punch = Some(sel);
+            // Armed tracks play their clips through the pre-roll; every round after it is
+            // inside the loop.
+            if let Some(p) = &self.player {
+                p.set_punch(self.punch);
+            }
             self.start_play(from, None, Some(sel));
             self.plan_recording(takes, Some(sel.len()));
         } else {
@@ -670,6 +682,52 @@ mod tests {
         assert_eq!(clips[0].start, 48_000, "the take is trimmed to the punch");
         assert_eq!(clips[0].end(), 96_000, "the take covers the punch");
         let _ = std::fs::remove_file(&take);
+    }
+
+    /// Loop Record plays the armed tracks' clips through the pre-roll, as a punch does: the
+    /// player gets the loop as its punch range, so before the loop starts an armed track with a
+    /// clip there is heard, not silenced (or replaced by its input).
+    #[test]
+    fn an_armed_track_plays_its_clip_through_the_loop_record_pre_roll() {
+        let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, crate::Services::default());
+        app.run("track.new", json!({"count": 1, "format": "mono"})).unwrap();
+        let track = app.engine.session().tracks[0].id;
+        // A quiet clip over the first four seconds, placed as an earlier take.
+        let clip = std::env::temp_dir().join(format!("soundcraft-loop-pre-roll-clip-{}.wav", std::process::id()));
+        let opts = craft_audio::EncodeOptions::new(craft_audio::EncodeFormat::Wav);
+        let buf = craft_audio::AudioBuffer { sample_rate: 48_000, channels: vec![vec![0.001; 192_000]] };
+        std::fs::write(&clip, craft_audio::encode(&buf, &opts).unwrap()).unwrap();
+        app.take_plan = Some(soundcraft_engine::io::Recording {
+            start: 0,
+            pass: None,
+            punch: None,
+            rate: 48_000,
+            takes: vec![soundcraft_engine::io::Take { track, path: clip.clone(), channels: 1 }],
+        });
+        app.engine.transport.recording = true;
+        app.finish_recording();
+        assert_eq!(app.engine.session().track(track).unwrap().clips().len(), 1, "the earlier take is placed");
+        // Loop 3 s..4 s after 2 s of pre-roll, with the track armed and no input open.
+        app.run("mix.record_arm", json!({"tracks": [track], "value": true})).unwrap();
+        app.run("edit.select", json!({"start": 144_000, "end": 192_000})).unwrap();
+        app.run("options.loop_record", json!({"value": true})).unwrap();
+        app.run("options.pre_post_roll", json!({"value": true})).unwrap();
+        app.engine.session_mut().edit.pre_roll = 96_000;
+        app.player = Some(soundcraft_playback::Player::new(app.engine.session_arc()));
+        app.begin_recording(Vec::new());
+        assert_eq!(app.punch, Some(Range { start: 144_000, end: 192_000 }));
+        let player = app.player.as_ref().unwrap();
+        let mut heard = 0.0f32;
+        for _ in 0..50 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+            if player.position() >= 140_000 {
+                break;
+            }
+            heard = heard.max(player.meters().tracks.get(&track).map_or(0.0, |m| m.peak[0]));
+        }
+        player.stop();
+        let _ = std::fs::remove_file(&clip);
+        assert!(heard > 0.000_1, "the armed track's clip is heard in the pre-roll (peak {heard})");
     }
 
     /// A loop recording that placed no clip says why: a take file that could not be read is
