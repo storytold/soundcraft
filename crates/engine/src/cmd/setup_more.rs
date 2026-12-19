@@ -436,16 +436,31 @@ fn offset_setting(e: &mut Engine, p: &Value, key: &str) -> Result<Value> {
 }
 
 fn click_countoff(e: &mut Engine, p: &Value) -> Result<Value> {
+    let note_value = match p.get("note_value") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(value) => {
+            let denominator = value
+                .as_f64()
+                .filter(|v| [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 64.0].contains(v))
+                .ok_or_else(|| bad("setup.click_countoff", "`note_value` must be 1, 2, 4, 8, 16, 32, 64 or null"))?;
+            Some(Some(denominator))
+        }
+    };
     let s = e.session_mut();
     store_value(&mut s.edit, p, "volume_db", "click.volume_db", -60.0, 12.0);
     store_value(&mut s.edit, p, "accent_note", "click.accent_note", 0.0, 127.0);
     store_value(&mut s.edit, p, "normal_note", "click.normal_note", 0.0, 127.0);
     store_value(&mut s.edit, p, "accent_velocity", "click.accent_velocity", 1.0, 127.0);
     store_value(&mut s.edit, p, "normal_velocity", "click.normal_velocity", 1.0, 127.0);
-    if p.get("note_value").is_some_and(Value::is_null) {
-        s.edit.values.remove("click.note_value");
-    } else if let Some(value) = p.get("note_value").and_then(Value::as_u64).filter(|v| [1, 2, 4, 8, 16, 32, 64].contains(v)) {
-        s.edit.values.insert("click.note_value".to_string(), value as f64);
+    match note_value {
+        Some(Some(denominator)) => {
+            s.edit.values.insert("click.note_value".to_string(), denominator);
+        }
+        Some(None) => {
+            s.edit.values.remove("click.note_value");
+        }
+        None => {}
     }
     if let Some(dotted) = p.get("dotted").and_then(Value::as_bool) {
         s.edit.set_flag("click.dotted", dotted);
@@ -754,10 +769,19 @@ mod tests {
         let readback = restored.execute("setup.click_countoff", &json!({})).unwrap();
         assert_eq!(readback["note_value"].as_f64(), Some(4.0));
         assert_eq!(readback["dotted"], true);
-        let unchanged = restored.execute("setup.click_countoff", &json!({"note_value": 3})).unwrap();
-        assert_eq!(unchanged["note_value"].as_f64(), Some(4.0));
+        let changed = restored.execute("setup.click_countoff", &json!({"note_value": 8, "dotted": false})).unwrap();
+        assert_eq!(changed["note_value"].as_f64(), Some(8.0));
+        assert_eq!(restored.execute("setup.click_countoff", &readback).unwrap(), readback);
+
+        for bad_value in [json!(3), json!(4.5), json!("4"), json!(true), json!([]), json!(-4), json!(128)] {
+            let error = restored.execute("setup.click_countoff", &json!({"note_value": bad_value, "dotted": false, "volume_db": -21.0})).unwrap_err();
+            assert!(error.to_string().contains("note_value"), "{error}");
+            assert_eq!(restored.execute("setup.click_countoff", &json!({})).unwrap(), readback);
+        }
+
         let reset = restored.execute("setup.click_countoff", &json!({"note_value": null})).unwrap();
         assert!(reset["note_value"].is_null());
+        assert_eq!(reset["dotted"], true, "resetting the denominator keeps the separate dotted setting");
     }
 
     #[test]
