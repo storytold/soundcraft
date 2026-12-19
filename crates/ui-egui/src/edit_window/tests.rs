@@ -434,6 +434,31 @@ fn center_playhead_selecting_clips_preserves_stopped_playhead_and_scroll() {
     h.state_mut().run("edit.cut", json!({})).unwrap();
     assert!(h.state().engine.session().track(track_id).and_then(|t| t.playlist()).unwrap().clips.is_empty(), "Cut should remove the selected clip");
     assert_eq!(h.state().position(), 480_000, "Cut must not move the stopped Center Playhead");
+
+    // Stale nonempty range from before selecting a new clip in Center mode must not hijack Copy,
+    // and cutting a nonempty range in Center + Shuffle mode must collapse the range before Paste.
+    let (clip_a, clip_b) = {
+        let s = h.state_mut().engine.session_mut();
+        let a = s.new_clip_id();
+        let b = s.new_clip_id();
+        let clips = &mut s.track_mut(track_id).and_then(|t| t.playlist_mut()).unwrap().clips;
+        clips.push(soundcraft_model::Clip::audio(a, "a", soundcraft_model::SourceId(99), 0, 1_000, 1_000));
+        clips.push(soundcraft_model::Clip::audio(b, "b", soundcraft_model::SourceId(99), 0, 2_000, 1_500));
+        (a, b)
+    };
+    h.state_mut().run("edit.select", json!({"tracks": [track_id.0], "start": 1_000, "end": 2_000})).unwrap();
+    h.state_mut().run("edit.select", json!({"clips": [clip_b.0]})).unwrap();
+    h.state_mut().run("edit.copy", json!({})).unwrap();
+    assert_eq!(h.state().engine.clipboard.length, 1_500, "Copy should target newly selected clip B, not stale range A");
+    assert_eq!(h.state().position(), 1_000, "selecting clip B in Center mode keeps the playhead parked at 1_000");
+
+    h.state_mut().run("edit.mode", json!({"mode": "shuffle"})).unwrap();
+    h.state_mut().run("edit.select", json!({"tracks": [track_id.0], "start": 1_000, "end": 2_000})).unwrap();
+    h.state_mut().run("edit.cut", json!({})).unwrap();
+    assert_eq!(h.state().engine.session().edit.selection, Range::point(1_000), "Cut in Center mode must collapse range to its start");
+    h.state_mut().run("edit.paste", json!({})).unwrap();
+    let count = h.state().engine.session().track(track_id).and_then(|t| t.playlist()).unwrap().clips.len();
+    assert_eq!(count, 2, "Shuffle Paste after Center-mode Cut must restore A without replacing shifted clip B ({clip_a:?})");
 }
 
 /// Cancel Zoom Toggle with Zoom Toggle already off keeps the scroll position a pending toggle-off restores.

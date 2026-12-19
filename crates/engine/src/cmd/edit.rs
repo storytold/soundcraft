@@ -251,7 +251,22 @@ fn restore_selection(e: &mut Engine, _: &Value) -> Result<Value> {
 
 fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
     let tracks = tracks_required(e, id, p)?;
-    let range = range_param(e, id, p)?;
+    let mut range = range_param(e, id, p)?;
+    // In Center Playhead mode, clip selection keeps `edit.selection` parked at an insertion point;
+    // when no explicit range params were passed, let Copy/Cut operate on the selected clips' bounds.
+    let explicit_range = p.get("start").is_some() || p.get("end").is_some() || p.get("length").is_some();
+    if range.is_empty() && !explicit_range && e.session().edit.scrolling == "center" && !e.session().edit.selected_clips.is_empty() {
+        let s = e.session();
+        let mut bounds: Option<soundcraft_time::Range> = None;
+        for cid in &s.edit.selected_clips {
+            if let Some((_, clip)) = s.find_clip(*cid) {
+                bounds = Some(bounds.map_or(clip.range(), |r| soundcraft_time::Range::new(r.start.min(clip.start), r.end.max(clip.end()))));
+            }
+        }
+        if let Some(r) = bounds {
+            range = r;
+        }
+    }
     if range.is_empty() {
         return Err(bad(id, "selection is empty"));
     }
@@ -304,9 +319,9 @@ fn cut_copy(e: &mut Engine, p: &Value, cut: bool, id: &str) -> Result<Value> {
             cut_track(s, *t, range, sh, follow);
         }
         retain_existing_clip_selection(s);
-        if s.edit.scrolling != "center" {
-            s.edit.selection = soundcraft_time::Range::point(range.start);
-        }
+        // Collapse any range selection after Cut (avoiding a Shuffle replace on Paste) while
+        // keeping the stopped playhead's start position parked in Center Playhead mode.
+        s.edit.selection = soundcraft_time::Range::point(if s.edit.scrolling == "center" { s.edit.selection.start } else { range.start });
         cb.cut_from = Some(range.start);
     }
     let n: usize = cb.tracks.iter().map(Vec::len).sum();
@@ -513,8 +528,11 @@ fn select_clip_ids(s: &Session, ed: &mut soundcraft_model::EditState, c: Vec<Cli
         }
     }
     if let Some(r) = range {
-        // In tape-style Center Playhead mode, selecting clips keeps the stopped playhead in place.
-        if ed.scrolling != "center" {
+        if ed.scrolling == "center" {
+            // Keep the stopped playhead parked, collapsing any stale nonempty range so Copy/Cut
+            // operates on the newly selected clips rather than a previous selection range.
+            ed.selection = soundcraft_time::Range::point(ed.selection.start);
+        } else {
             ed.selection = r;
         }
         ed.selected_tracks = trs;
