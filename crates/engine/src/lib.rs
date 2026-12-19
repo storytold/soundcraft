@@ -281,6 +281,7 @@ pub struct Engine {
     next_state_gen: u64,
     pub history_limit: usize,
     pub clipboard: Clipboard,
+    pub(crate) wave_copy_generation: u64,
     pub(crate) wave_copy: Option<std::sync::Arc<craft_audio::AudioBuffer>>,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
@@ -446,6 +447,7 @@ impl Engine {
             next_state_gen: 1,
             history_limit: 200,
             clipboard: Clipboard::default(),
+            wave_copy_generation: 0,
             wave_copy: None,
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
@@ -1661,5 +1663,12 @@ mod panic_tests {
         assert_eq!(e.messages, messages);
         assert_eq!(e.transport_requests, requests);
         assert_eq!(e.last_selection, selection);
+    }
+}
+
+impl Engine {
+    /// Revision for requests that can also depend on copied samples.
+    pub fn waveform_revision(&self) -> u64 {
+        self.revision.wrapping_add(self.wave_copy_generation)
     }
 }

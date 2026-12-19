@@ -113,15 +113,18 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
     }
     let Some(mut ed) = app.wave_editor.take() else { return };
     let Some(current) = key(app, ed.clip) else {
-        if ed.import_pending {
-            app.wave_generation = app.wave_generation.wrapping_add(1);
-            ed.import_pending = false;
-        }
+        app.wave_generation = app.wave_generation.wrapping_add(1);
+        ed.import_pending = false;
         app.ui.status = text("Waveform clip is missing or stretched").to_owned();
         app.ui.announcement.clone_from(&app.ui.status);
         app.ui.announcements += 1;
         return;
     };
+    if current == ed.key
+        && let Some((_, clip)) = app.engine.session().find_clip(ed.clip)
+    {
+        ed.timeline_start = clip.start.saturating_add((ed.page * PAGE) as i64);
+    }
     let replaced = current == ed.key && !ed.matches_audio(app);
     if current != ed.key || replaced {
         let start = app.engine.session().find_clip(ed.clip).map_or(0, |(_, c)| c.start);
@@ -129,7 +132,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
         let page = if (0..current.2).contains(&anchor) { anchor as usize / PAGE } else { 0 };
         match Editor::at_page(app, ed.clip, page) {
             Ok(mut fresh) => {
-                if fresh.timeline_start == ed.timeline_start && fresh.audio[0].len() == ed.audio[0].len() && !replaced {
+                if current.0 == ed.key.0 && fresh.timeline_start == ed.timeline_start && fresh.audio[0].len() == ed.audio[0].len() && !replaced {
                     fresh.selection = ed.selection;
                     fresh.view = ed.view;
                     fresh.band = ed.band;
@@ -148,6 +151,7 @@ pub(crate) fn show(app: &mut SoundApp, ctx: &egui::Context) {
                 }
             }
             Err(msg) => {
+                app.wave_generation = app.wave_generation.wrapping_add(1);
                 app.ui.announcement = msg.clone();
                 app.ui.announcements += 1;
                 app.ui.status = msg;
@@ -452,7 +456,7 @@ impl Editor {
                 let r=ui.label(text("File path"));
                 ui.text_edit_singleline(&mut self.path).labelled_by(r.id);
                 #[cfg(target_arch="wasm32")]
-                if ui.button(text("Import file")).clicked(){crate::menus::invoke_menu(app,"file.import_audio","");}
+                if ui.button(text("Import file")).clicked(){app.wave_picker=true;crate::menus::invoke_menu(app,"file.import_audio","");}
                 #[cfg(not(target_arch="wasm32"))]
                 if ui.button(text("Import file")).clicked(){
                     app.wave_generation=app.wave_generation.wrapping_add(1);
