@@ -285,6 +285,8 @@ tracks with embedded packed PCM. When a composition uses embedded audio, its ext
 are unavailable for import. AAF export, OMF import/export and native Pro Tools session (.ptx)
 exchange are unavailable.
 
+Czech (`cs`) is available under `Setup › Appearance › Language` or through `ui.language` with `{"language":"cs"}`, with the same catalog coverage as pt-BR and its own catalog tests (AI-assisted, skimmed by a native speaker, not reviewed line by line).
+
 **Translations:** the Brazilian Portuguese (`pt-BR`) catalog is **100 % complete** for every fixed
 UI string found in the current source — menus, dialogs and buttons, tooltips (including those
 localized inside buttons and toggles), accessibility names, the Edit-window status bar, the
