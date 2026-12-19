@@ -297,7 +297,7 @@ pub(super) fn track_row(app: &mut SoundApp, ui: &mut Ui, id: TrackId, row: Rect,
     }
     // Marker lines go over the lane, a folder's preview included, and under the clips.
     app.edit_layout.marker_lines.draw(&painter, lane);
-    let auto_view = AutoParam::parse(&track.view);
+    let auto_view = super::automation::lane_automation(track);
     // A trim drag draws the lane as the release would leave it: the trimmed clip's preview in
     // place, and in Shuffle an extended clip over the neighbours the release will push along.
     let preview = trim_lane_preview(app, &s, track);

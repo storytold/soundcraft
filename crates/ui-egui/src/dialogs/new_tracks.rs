@@ -16,12 +16,12 @@ const KIND_GROUPS: [&[TrackKind]; 3] = [
     &[TrackKind::Vca, TrackKind::Video],
 ];
 
-/// Every track kind in picker order, each with its group; kinds missing from `KIND_GROUPS`
-/// form a last group so a newly added kind still appears.
+/// Every track kind `track.new` can make, in picker order, each with its group; kinds missing
+/// from `KIND_GROUPS` form a last group so a newly added kind still appears.
 fn picker_kinds() -> impl Iterator<Item = (usize, TrackKind)> {
     let listed = KIND_GROUPS.iter().enumerate().flat_map(|(group, kinds)| kinds.iter().map(move |k| (group, *k)));
     let rest = TrackKind::ALL.into_iter().filter(|k| !KIND_GROUPS.iter().any(|g| g.contains(k))).map(|k| (KIND_GROUPS.len(), k));
-    listed.chain(rest)
+    listed.chain(rest).filter(|(_, k)| soundcraft_engine::cmd::can_create_track(*k))
 }
 
 #[derive(Debug, Clone)]
@@ -420,19 +420,24 @@ mod tests {
         &[TrackKind::Vca, TrackKind::Video],
     ];
 
-    /// Every kind in the expected order: the named groups, then any kind they leave out.
+    /// Kinds a session can hold but New Tracks cannot make yet.
+    const NOT_OFFERED: [TrackKind; 1] = [TrackKind::BasicFolder];
+
+    /// Every offered kind in the expected order: the named groups, then any kind they leave out.
     fn expected_order() -> Vec<TrackKind> {
         let named = EXPECTED_GROUPS.concat();
-        let rest = TrackKind::ALL.into_iter().filter(|k| !named.contains(k));
+        let rest = TrackKind::ALL.into_iter().filter(|k| !named.contains(k) && !NOT_OFFERED.contains(k));
         named.iter().copied().chain(rest).collect()
     }
 
-    /// The kind picker lists every kind exactly once, in the issue's order and groups.
+    /// The kind picker lists every offered kind exactly once, in the issue's order and groups,
+    /// and leaves out the kinds `track.new` refuses.
     #[test]
     fn kind_picker_lists_every_kind_once_in_the_issue_order_and_groups() {
         let listed: Vec<TrackKind> = picker_kinds().map(|(_, k)| k).collect();
         for k in TrackKind::ALL {
-            assert_eq!(listed.iter().filter(|other| **other == k).count(), 1, "{}", k.label());
+            let want = usize::from(!NOT_OFFERED.contains(&k));
+            assert_eq!(listed.iter().filter(|other| **other == k).count(), want, "{}", k.label());
         }
         assert_eq!(listed, expected_order());
 
@@ -459,6 +464,9 @@ mod tests {
         h.get_by_value("Audio Track").click();
         h.run_steps(2);
         let tops: Vec<f32> = EXPECTED_GROUPS.concat().iter().map(|k| h.get_by_role_and_label(Role::Button, k.label()).rect().min.y).collect();
+        for k in NOT_OFFERED {
+            assert!(h.query_by_label(k.label()).is_none(), "{} is not offered yet", k.label());
+        }
         let gaps: Vec<f32> = tops.windows(2).map(|w| w[1] - w[0]).collect();
         assert!(gaps.iter().all(|g| *g > 0.0), "the list follows the order: {tops:?}");
         let boundaries = [EXPECTED_GROUPS[0].len() - 1, EXPECTED_GROUPS[0].len() + EXPECTED_GROUPS[1].len() - 1];

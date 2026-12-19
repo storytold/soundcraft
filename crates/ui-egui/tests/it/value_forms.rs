@@ -102,8 +102,15 @@ fn tempo_change_opens_on_its_value_and_keeps_it_within_the_engine_limits() {
     h.key_press_modifiers(Modifiers::COMMAND, Key::A);
     h.event(Event::Text("5000".into()));
     h.run_steps(2);
+    let before = h.state().engine.session().tempo.tempo_at_tick(0);
     press(&mut h, Key::Enter);
-    // The field clamps what it is given, so the dialog never sends a tempo the engine refuses.
+    // The field clamps what it is given and the Enter that clamped it shows the range alert, so the dialog stays open
+    // and sends nothing yet.
+    assert!(h.state().dialogs.open_name().is_some(), "the Enter that clamped the tempo keeps the dialog open");
+    assert_eq!(h.state().engine.session().tempo.tempo_at_tick(0), before, "nothing is sent while the alert shows");
+    // The next Enter sends the clamped value, so the dialog never sends a tempo the engine refuses.
+    press(&mut h, Key::Enter);
+    assert_eq!(h.state().dialogs.open_name(), None, "Enter on the clamped value closes the dialog");
     let bpm = h.state().engine.session().tempo.tempo_at_tick(0);
     assert!(bpm <= 1000.0 && bpm > 120.0, "the typed tempo is kept within the limit: {bpm}");
 }
