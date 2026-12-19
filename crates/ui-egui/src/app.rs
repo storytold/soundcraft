@@ -85,7 +85,11 @@ impl SoundApp {
             ops: ops_windows::OpsState::default(),
             extra: extra_windows::ExtraState::default(),
             wave_editor: None,
+            wave_transport: 0,
             wave_generation: 0,
+            wave_picker: false,
+            #[cfg(any(windows, unix))]
+            model_setup: None,
             master_delivery: None,
             wave_origin: None,
             palette: palette::PaletteState::default(),
@@ -321,7 +325,7 @@ impl SoundApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
             ctx.request_repaint();
         }
-        if self.synthetic_batch.is_some() {
+        if self.synthetic_batch.is_some() || ctx.data(|d| d.get_temp::<usize>(egui::Id::unique("audio_spot_delivery"))).is_some() {
             // A batch waiting for a settled pass (or the UI pass that would apply it) needs a real
             // UI paint, not just logic ticks: a hidden window runs no layout otherwise.
             ctx.send_viewport_cmd(egui::ViewportCommand::RequestPaintWhileHidden);
@@ -433,13 +437,18 @@ impl SoundApp {
         // the batch pending, and inject the same edit/navigation/cut again next frame.
         let received_synthetic = self.pass_received_synthetic(&ctx);
         shortcuts::clipboard_keys(&ctx, &self.scripted_key_press_indices());
-        // The click has already displaced Clear. Do not send Enter to a
-        // global shortcut while Spot is waiting for the double-click window.
-        if self.dialogs.open.is_none() && ctx.data(|d| d.get_temp::<(f64, u64, u64)>(egui::Id::unique("audio_spot"))).is_some() {
-            ctx.input_mut(|input| input.events.retain(|event| !matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. })));
+        settle_audio_spot(self, &ctx);
+        if ctx.data(|d| d.get_temp::<(f64, u64, u64)>(egui::Id::unique("audio_spot"))).is_some() {
+            // Preserve the indices of other injected events.
+            ctx.input_mut(|input| {
+                for event in &mut input.events {
+                    if matches!(event, egui::Event::Key { key: egui::Key::Enter, pressed: true, .. }) {
+                        *event = egui::Event::MouseMoved(egui::Vec2::ZERO);
+                    }
+                }
+            });
         }
         shortcuts::handle(self, &ctx);
-        settle_audio_spot(self, &ctx);
         let spot_key = egui::Id::unique("audio_spot");
         let ack_key = egui::Id::unique("audio_spot_delivery");
         self.sample_drop_targets.clear();
@@ -517,7 +526,10 @@ impl SoundApp {
                 });
             });
             if ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)).is_some() {
-                ctx.data_mut(|d| d.insert_temp(ack_key, delivered));
+                ctx.data_mut(|d| {
+                    let prior = d.get_temp::<usize>(ack_key).unwrap_or_default();
+                    d.insert_temp(ack_key, prior.saturating_add(delivered));
+                });
             } else {
                 crate::control::synthetic_delivered(self, delivered);
             }
@@ -582,7 +594,8 @@ fn settle_audio_spot(app: &mut SoundApp, ctx: &egui::Context) {
     if let Some((deadline, id, epoch)) = ctx.data(|d| d.get_temp::<(f64, u64, u64)>(spot_key)) {
         let session = app.engine.session();
         let cancel = epoch != app.doc_epoch
-            || app.dialogs.open.is_some()
+            || app.dialogs.open.as_ref().is_some_and(|d| !d.floats())
+            || crate::framework::escape_pressed(ctx)
             || (!app.ui.mix_separate && !matches!(app.ui.window, MainWindow::Edit))
             || !matches!(session.edit.tool, soundcraft_model::Tool::Smart | soundcraft_model::Tool::Grabber)
             || session.edit.edit_mode != soundcraft_model::EditMode::Spot

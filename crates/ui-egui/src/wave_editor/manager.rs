@@ -7,6 +7,7 @@ use std::sync::{
 };
 
 struct Active {
+    publishing: bool,
     output: Option<std::path::PathBuf>,
     flag: Arc<AtomicBool>,
     percent: Arc<AtomicUsize>,
@@ -20,7 +21,7 @@ impl Drop for Active {
 }
 #[derive(Default)]
 pub(super) struct Manager {
-    queue: std::collections::VecDeque<(Value, Arc<soundcraft_model::Session>)>,
+    queue: std::collections::VecDeque<(Value, u64, Arc<soundcraft_model::Session>)>,
     active: Option<Active>,
     selected: Vec<u64>,
     six: bool,
@@ -28,14 +29,14 @@ pub(super) struct Manager {
     whole: bool,
     folder: String,
     warning: String,
-    setup: Option<mpsc::Receiver<Result<(), String>>>,
+
     installed: Option<[bool; 3]>,
 }
 impl Manager {
     pub(super) fn running(&self) -> bool {
-        self.active.is_some() || self.setup.is_some() || !self.queue.is_empty()
+        self.active.is_some() || !self.queue.is_empty()
     }
-    fn setup_ui(&mut self, ui: &mut Ui, msg: &mut String) {
+    fn setup_ui(&mut self, ui: &mut Ui, msg: &mut String, app: &mut SoundApp) {
         let installed = *self.installed.get_or_insert_with(stems::models);
         ui.label(text("Local models. Setup downloads packages and weights. Allow several GB. See docs/audio-tools.md."));
         for (i, (pack, label)) in
@@ -49,17 +50,20 @@ impl Manager {
                 #[cfg(windows)]
                 if ui
                     .add_enabled(
-                        self.setup.is_none() && (i == 0 || installed[0]),
+                        app.model_setup.is_none() && (i == 0 || installed[0]),
                         egui::Button::new(text(if installed[i] { "Check setup" } else { "Install" })),
                     )
                     .clicked()
                 {
                     let (tx, rx) = mpsc::channel();
+                    let scope = soundcraft_engine::file_access::current();
                     match std::thread::Builder::new().spawn(move || {
-                        let _ = tx.send(stems::install_pack(pack).map_err(|e| e.to_string()));
+                        soundcraft_engine::file_access::confine(scope.as_ref(), || {
+                            let _ = tx.send(stems::install_pack(pack).map_err(|e| e.to_string()));
+                        })
                     }) {
                         Ok(_) => {
-                            self.setup = Some(rx);
+                            app.model_setup = Some(rx);
                             ui.ctx().request_repaint();
                         }
                         Err(e) => *msg = e.to_string(),
@@ -84,8 +88,8 @@ impl Editor {
         if !m.warning.is_empty() {
             ui.label(&m.warning);
         }
-        ui.collapsing(text("Local model setup"), |ui| m.setup_ui(ui, &mut self.message));
-        if m.active.is_some() || m.setup.is_some() {
+        ui.collapsing(text("Local model setup"), |ui| m.setup_ui(ui, &mut self.message, app));
+        if m.active.is_some() || app.model_setup.is_some() {
             return;
         }
         ui.checkbox(&mut m.six, text("Six stems including guitar and piano"));
@@ -98,6 +102,7 @@ impl Editor {
         if ui.button(text("Separate current clip")).clicked() {
             ids.push(self.clip.0);
         }
+        let mut whole = m.whole;
         ui.collapsing(text("Queue complete clips"), |ui| {
             for c in app.engine.session().tracks.iter().flat_map(|t| t.clips()).filter(|c| c.is_audio()) {
                 let mut selected = m.selected.contains(&c.id.0);
@@ -110,7 +115,7 @@ impl Editor {
             }
             if ui.add_enabled(!m.selected.is_empty(), egui::Button::new(text("Start batch"))).clicked() {
                 ids = m.selected.clone();
-                m.whole = true;
+                whole = true;
             }
         });
         for id in ids {
@@ -121,28 +126,17 @@ impl Editor {
             params["gpu"] = json!(m.gpu);
             m.warning.clear();
             params["output_folder"] = json!(m.folder);
-            params["whole"] = json!(m.whole);
-            m.queue.push_back((params, app.engine.session_arc()));
+            params["whole"] = json!(whole);
+            m.queue.push_back((params, app.engine.session_serial(), app.engine.session_arc()));
             ui.ctx().request_repaint();
         }
     }
     pub(super) fn poll_manager(&mut self, ui: &mut Ui, app: &mut SoundApp) {
         let m = &mut self.studio.manager;
-        if let Some(rx) = &m.setup {
-            match rx.try_recv() {
-                Err(mpsc::TryRecvError::Empty) => {
-                    ui.spinner();
-                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(250));
-                    return;
-                }
-                Ok(Ok(())) => self.message = text("Setup complete").to_string(),
-                Ok(Err(e)) => self.message = e,
-                Err(_) => self.message = text("Setup interrupted").to_string(),
-            }
-            m.setup = None;
-            m.installed = None;
+        if app.model_setup.is_some() {
+            return;
         }
-        if let Some(active) = m.active.take() {
+        if let Some(mut active) = m.active.take() {
             let percent = active.percent.load(Ordering::Relaxed);
             let elapsed = active.started.elapsed().as_secs();
             if percent > 0 {
@@ -155,8 +149,15 @@ impl Editor {
                 ui.label(crate::localized_format!("First segment, {} s elapsed", elapsed));
             }
             ui.label(crate::localized_format!("Clips waiting {}", m.queue.len()));
-            if ui.button(text("Cancel queue")).clicked() {
+            if !active.publishing && ui.button(text("Cancel queue")).clicked() {
                 m.queue.clear();
+                active.flag.store(true, Ordering::Relaxed);
+            }
+            if active.flag.load(Ordering::Relaxed) {
+                if matches!(active.result.try_recv(), Err(mpsc::TryRecvError::Empty)) {
+                    m.active = Some(active);
+                    ui.ctx().request_repaint_after(std::time::Duration::from_millis(100));
+                }
                 return;
             }
             let result = match active.result.try_recv() {
@@ -166,7 +167,33 @@ impl Editor {
                     return;
                 }
                 Err(_) => Err(text("Processor interrupted").to_string()),
-                Ok(result) => result.and_then(|data| data.install_with_export(&mut app.engine, active.output.as_deref()).map_err(|e| e.to_string())),
+                Ok(Ok(data)) if active.output.is_some() => {
+                    if let Err(err) = data.validate_install(&app.engine) {
+                        m.queue.clear();
+                        self.message = err.to_string();
+                        return;
+                    }
+                    let Some(path) = active.output.take() else { return };
+                    let (tx, rx) = mpsc::channel();
+                    let scope = soundcraft_engine::file_access::current();
+                    match std::thread::Builder::new().spawn(move || {
+                        let published =
+                            soundcraft_engine::file_access::confine(scope.as_ref(), || data.publish_karaoke(&path).map_err(|e| e.to_string()));
+                        if tx.send(published).is_err() {
+                            eprintln!("Check karaoke output after closing: {}", path.display());
+                        }
+                    }) {
+                        Ok(_) => {
+                            active.publishing = true;
+                            active.result = rx;
+                            m.active = Some(active);
+                            ui.ctx().request_repaint();
+                            return;
+                        }
+                        Err(err) => Err(err.to_string()),
+                    }
+                }
+                Ok(result) => result.and_then(|data| data.install(&mut app.engine).map_err(|e| e.to_string())),
             };
             match result {
                 Err(e) => {
@@ -195,7 +222,13 @@ impl Editor {
             self.message = text("Stop recording first").to_string();
             return;
         }
-        if let Some((p, queued)) = m.queue.pop_front() {
+        if let Some((p, queued_serial, queued)) = m.queue.pop_front() {
+            if app.engine.session_serial() != queued_serial {
+                m.queue.clear();
+                self.message = text("Selection or session changed").to_owned();
+                return;
+            }
+            let serial = app.engine.session_serial();
             let source = app.engine.session_arc();
             let id = soundcraft_model::ClipId(p["clip"].as_u64().unwrap_or_default());
             let same = queued.find_clip(id).zip(source.find_clip(id)).is_some_and(|((t, a), (u, b))| {
@@ -217,16 +250,19 @@ impl Editor {
             let id = p["clip"].as_u64().unwrap_or_default();
             let output = (!folder.trim().is_empty()).then(|| std::path::Path::new(&folder).join(format!("karaoke-{id}.wav")));
             let destination = output.clone();
+            let scope = soundcraft_engine::file_access::current();
             match std::thread::Builder::new().spawn(move || {
-                let res = stems::extended(source, p, || cancel.load(Ordering::Relaxed), |v| progress.store(v, Ordering::Relaxed));
-                let res = res.and_then(|data| match destination {
-                    Some(path) if !cancel.load(Ordering::Relaxed) => data.stage_karaoke(&path),
-                    _ => Ok(data),
-                });
-                let _ = tx.send(res.map_err(|e| e.to_string()));
+                soundcraft_engine::file_access::confine(scope.as_ref(), || {
+                    let res = stems::extended(serial, source, p, || cancel.load(Ordering::Relaxed), |v| progress.store(v, Ordering::Relaxed));
+                    let res = res.and_then(|data| match destination {
+                        Some(path) if !cancel.load(Ordering::Relaxed) => data.stage_karaoke(&path),
+                        _ => Ok(data),
+                    });
+                    let _ = tx.send(res.map_err(|e| e.to_string()));
+                })
             }) {
                 Ok(_) => {
-                    m.active = Some(Active { output, flag, percent, started: std::time::Instant::now(), result });
+                    m.active = Some(Active { publishing: false, output, flag, percent, started: std::time::Instant::now(), result });
                     ui.ctx().request_repaint();
                 }
                 Err(e) => {
@@ -236,4 +272,27 @@ impl Editor {
             }
         }
     }
+}
+
+pub(super) fn poll_setup(app: &mut SoundApp, ctx: &egui::Context) {
+    let Some(rx) = &app.model_setup else {
+        return;
+    };
+    let msg = match rx.try_recv() {
+        Err(mpsc::TryRecvError::Empty) => {
+            ctx.request_repaint_after(std::time::Duration::from_millis(250));
+            return;
+        }
+        Ok(Ok(())) => text("Setup complete").to_string(),
+        Ok(Err(err)) => err,
+        Err(_) => text("Setup interrupted").to_string(),
+    };
+    app.model_setup = None;
+    if let Some(editor) = app.wave_editor.as_mut() {
+        editor.studio.manager.installed = None;
+        editor.message.clone_from(&msg);
+    }
+    app.ui.status = msg.clone();
+    app.ui.announcement = msg;
+    app.ui.announcements += 1;
 }

@@ -24,18 +24,21 @@ pub fn save_session(e: &mut Engine, path: &str) -> Result<usize> {
     // Save As reopened managed takes. Only follow the exact handle that was saved.
     let rebound = e.session_arc();
     for (id, media) in &mut e.clipboard.retained_audio {
-        let found = std::iter::once(*id).chain(media.2.iter().map(|(key, _)| *key)).find(|key| saved.pool.get(*key).is_some_and(|a| media.knows(a)));
+        // Only the saved open handle, or a verified alias of it, can
+        // supply this entry. Save As already encoded or compared the
+        // complete managed take before rebinding it to the new file.
+        let found = std::iter::once(*id).chain(media.2.iter().map(|(key, _)| *key)).find(|key| {
+            saved.pool.get(*key).is_some_and(|a| {
+                media.knows(a) || (e.clipboard.audio_detached && !Arc::ptr_eq(a, &media.1) && crate::cmd::waveform::matching_audio(a, &media.1))
+            })
+        });
         if let Some(key) = found
             && let (Some(old), Some(audio)) = (saved.pool.get(key), rebound.pool.get(key))
+            && !Arc::ptr_eq(audio, &media.1)
+            && old.buffer.sample_rate == audio.buffer.sample_rate
+            && soundcraft_mix::source_frames(old) == soundcraft_mix::source_frames(audio)
+            && (Arc::ptr_eq(old, &media.1) || !media.knows(old) || crate::cmd::waveform::matching_audio(old, &media.1))
         {
-            if Arc::ptr_eq(old, audio) {
-                continue;
-            }
-            if !crate::cmd::waveform::matching_audio(old, audio)
-                || (!Arc::ptr_eq(old, &media.1) && !Arc::ptr_eq(audio, &media.1) && !crate::cmd::waveform::matching_audio(old, &media.1))
-            {
-                continue;
-            }
             media.remember(key, old);
             media.remember(key, audio);
             media.1 = Arc::clone(audio);
@@ -621,6 +624,21 @@ mod save_tests {
         }
     }
 
+    #[test]
+    fn save_as_rebinds_a_reopened_clipboard_without_a_paste() {
+        let dir = Scratch::new("reopened-clipboard");
+        let path = long_takes(&dir, 1, 96 * soundcraft_mix::STREAM_BLOCK);
+        let _threshold = StreamThreshold::set(1 << 20);
+        let mut first = reopen(&path);
+        let track = first.session().tracks[0].id;
+        let src = first.session().sources[0].id;
+        first.execute("edit.copy", &serde_json::json!({"tracks":[track.0],"start":0,"end":64})).unwrap();
+        let mut second = reopen(&path);
+        second.clipboard = first.clipboard.clone();
+        second.clipboard.audio_detached = true;
+        save_session(&mut second, &dir.0.join("Copy/Copy.scraft").to_string_lossy()).unwrap();
+        assert!(std::sync::Arc::ptr_eq(&second.clipboard.retained_audio[&src].1, second.session().pool.get(src).unwrap()));
+    }
     #[test]
     fn save_as_moves_a_streamed_take_to_the_saved_copy() {
         let dir = Scratch::new("stream-save-as");

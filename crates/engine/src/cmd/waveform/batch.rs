@@ -103,7 +103,13 @@ pub(super) fn batch(e: &mut Engine, p: &Value) -> Result<Value> {
         && ids
             .iter()
             .filter_map(|v| e.session().find_clip(ClipId(v.as_u64()?)))
-            .filter(|(_, c)| c.is_audio() && c.stretch == 1. && c.source().is_some_and(|id| e.session().pool.get(id).is_some()))
+            .filter(|(_, c)| {
+                c.is_audio()
+                    && c.stretch == 1.
+                    && c.source().and_then(|id| e.session().pool.get(id)).is_some_and(|audio| {
+                        (1..=2).contains(&soundcraft_mix::streamed(audio).map_or_else(|| audio.buffer.channels.len(), |st| st.channels()))
+                    })
+            })
             .map(|(_, c)| c.length)
             .filter(|n| (1..=files::PAGE as i64).contains(n))
             .sum::<i64>()

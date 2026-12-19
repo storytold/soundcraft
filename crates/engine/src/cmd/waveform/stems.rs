@@ -5,6 +5,8 @@ const ID: &str = "clip.wave_stems";
 
 use crate::io::StagedWave as Staged;
 pub struct Prepared {
+    published: Option<(std::path::PathBuf, Option<String>)>,
+    serial: u64,
     source: Arc<Session>,
     params: Value,
     start: i64,
@@ -13,10 +15,10 @@ pub struct Prepared {
     staged: Option<Staged>,
 }
 
-pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
+pub fn prepare(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -> Result<Prepared> {
     #[cfg(any(windows, unix))]
     if params["backend"] == "extended" {
-        return extended(source, params, cancel, |_| {});
+        return extended(serial, source, params, cancel, |_| {});
     }
     if cancel() {
         return Err(bad(ID, "Separation cancelled"));
@@ -35,13 +37,13 @@ pub fn prepare(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool) -
     if cancel() {
         return Err(bad(ID, "Separation cancelled"));
     }
-    Ok(Prepared { staged: None, source, params, start, parts: Vec::from(parts), device: "cpu".into() })
+    Ok(Prepared { published: None, serial, staged: None, source, params, start, parts: Vec::from(parts), device: "cpu".into() })
 }
 impl Prepared {
     pub fn install(self, e: &mut Engine) -> Result<Value> {
         self.install_with_export(e, None)
     }
-    pub fn install_with_export(mut self, e: &mut Engine, output: Option<&std::path::Path>) -> Result<Value> {
+    pub fn validate_install(&self, e: &Engine) -> Result<()> {
         let p = self.params.clone();
         let id = clip_id(&p, ID)?;
         let same = |other: &Session| {
@@ -52,13 +54,25 @@ impl Prepared {
                 && other.find_clip(id).is_some_and(|(t, v)| track == t && c == v)
                 && self.source.pool.get(source).zip(other.pool.get(source)).is_some_and(|(a, b)| Arc::ptr_eq(a, b))
         };
-        if (!Arc::ptr_eq(&self.source, &e.session_arc()) && !same(e.session())) || e.transport.recording {
+        if self.serial != e.session_serial() || (!Arc::ptr_eq(&self.source, &e.session_arc()) && !same(e.session())) || e.transport.recording {
             return Err(bad(ID, "Session changed during separation"));
         }
         if crate::file_access::current().is_some_and(|r| !r.is_local()) {
             return Err(bad(ID, "Start separation locally"));
         }
-        let mut warning = None;
+        Ok(())
+    }
+    pub fn publish_karaoke(mut self, path: &std::path::Path) -> Result<Self> {
+        let temp = self.staged.take().ok_or_else(|| bad(ID, "Missing staged karaoke"))?;
+        self.published = Some((path.to_owned(), temp.publish(path)?));
+        Ok(self)
+    }
+    pub fn install_with_export(mut self, e: &mut Engine, output: Option<&std::path::Path>) -> Result<Value> {
+        self.validate_install(e).map_err(|err| {
+            if let Some((path, _)) = &self.published { bad(ID, format!("Karaoke WAV published at {}. {err}", path.display())) } else { err }
+        })?;
+        let p = self.params.clone();
+        let mut warning = self.published.take().and_then(|(_, w)| w);
         if let Some(path) = output {
             let temp = self.staged.take().ok_or_else(|| bad(ID, "Missing staged karaoke"))?;
             warning = temp.publish(path)?;
@@ -84,7 +98,7 @@ pub(super) fn split(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     let prepared = match e.prepared_stems.take() {
         Some(job) => job,
-        None => prepare(e.session_arc(), p.clone(), synchronous_deadline())?,
+        None => prepare(e.session_serial(), e.session_arc(), p.clone(), synchronous_deadline())?,
     };
     let start = prepared.start;
     let s = e.session_mut();
@@ -144,7 +158,7 @@ pub fn install_pack(pack: &str) -> Result<()> {
 }
 
 #[cfg(any(windows, unix))]
-pub fn extended(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool, progress: impl Fn(usize)) -> Result<Prepared> {
+pub fn extended(serial: u64, source: Arc<Session>, params: Value, cancel: impl Fn() -> bool, progress: impl Fn(usize)) -> Result<Prepared> {
     let (_, clip) = source.find_clip(clip_id(&params, ID)?).ok_or_else(|| bad(ID, "Missing clip"))?;
     let soundcraft_model::ClipContent::Audio { source: src, offset } = clip.content else { return Err(bad(ID, "Audio required")) };
     let media = source.pool.get(src).ok_or_else(|| bad(ID, "Offline media"))?;
@@ -223,7 +237,7 @@ pub fn extended(source: Arc<Session>, params: Value, cancel: impl Fn() -> bool, 
     if cancel() {
         return Err(bad(ID, "Separation cancelled"));
     }
-    Ok(Prepared { staged: None, source, params, start, parts, device })
+    Ok(Prepared { published: None, serial, staged: None, source, params, start, parts, device })
 }
 impl Prepared {
     pub fn stage_karaoke(mut self, path: &std::path::Path) -> Result<Self> {
