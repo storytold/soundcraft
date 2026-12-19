@@ -1104,8 +1104,12 @@ impl TakeWriter<'_> {
     /// the pass and in arrival order, so the take keeps only a note still held at the start.
     /// Before the loop has gone round once, nothing is heard before the start except the
     /// count-off.
+    ///
+    /// Only while nothing is written at or after the start yet: a callback that runs late finds
+    /// its events older than they are, and a release heard after its key would otherwise go
+    /// before it. Once the take has an entry from the start on, [`Self::at`] keeps the order.
     fn placed(&mut self, age: i64) -> Samples {
-        if self.counting || (self.wraps == 0 && self.heard_at(age) < self.record_floor) {
+        if self.counting || (self.wraps == 0 && self.reach < self.record_floor && self.heard_at(age) < self.record_floor) {
             return self.record_floor.saturating_sub(1);
         }
         self.at(age)
