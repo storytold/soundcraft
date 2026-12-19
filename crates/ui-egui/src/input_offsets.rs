@@ -66,6 +66,16 @@ pub(crate) fn sanitized(offsets: &[InputOffset]) -> Vec<InputOffset> {
     kept
 }
 
+/// The input a new range starts on: the one after the highest range, else the lowest input no
+/// range holds; `None` when every input is in a range.
+pub(crate) fn next_free_input(offsets: &[InputOffset]) -> Option<u32> {
+    let after = offsets.iter().map(|o| o.last).max().unwrap_or(0).saturating_add(1);
+    if after <= MAX_INPUT {
+        return Some(after);
+    }
+    (1..=MAX_INPUT).find(|n| !offsets.iter().any(|o| o.covers(*n)))
+}
+
 /// The offset for the input channel `channel` (counted from 0, as the recorder counts them): the
 /// range holding it, or 0.
 pub(crate) fn offset_for(offsets: &[InputOffset], channel: usize) -> i64 {
@@ -137,6 +147,18 @@ mod tests {
         }
         let many: Vec<Value> = (1..=65).map(|n| json!({"first": n, "samples": 1})).collect();
         assert!(parse(&Value::Array(many)).is_err());
+    }
+
+    #[test]
+    fn a_new_range_takes_a_free_input() {
+        assert_eq!(next_free_input(&[]), Some(1));
+        assert_eq!(next_free_input(&[ADAT]), Some(23));
+        // The highest range ends on the last input: the lowest one no range holds.
+        let top = InputOffset { first: MAX_INPUT, last: MAX_INPUT, samples: 0 };
+        assert_eq!(next_free_input(&[top]), Some(1));
+        assert_eq!(next_free_input(&[InputOffset { first: 1, last: 14, samples: 0 }, ADAT, top]), Some(23));
+        let all = InputOffset { first: 1, last: MAX_INPUT, samples: 0 };
+        assert_eq!(next_free_input(&[all]), None);
     }
 
     #[test]

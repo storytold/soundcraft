@@ -1021,7 +1021,7 @@ pub fn io_setup(app: &mut SoundApp, ctx: &egui::Context) {
 /// negative) by a number of samples, kept with this machine's preferences. An edit that would make
 /// two ranges overlap is not taken.
 fn input_offsets(app: &mut SoundApp, ui: &mut egui::Ui) {
-    use crate::input_offsets::{InputOffset, MAX_INPUT, MAX_RANGES, validate};
+    use crate::input_offsets::{InputOffset, MAX_INPUT, MAX_RANGES, next_free_input, validate};
     ui.label(egui::RichText::new(crate::localization::text("Input offsets")).strong());
     ui.label(
         egui::RichText::new(crate::localization::text(
@@ -1031,28 +1031,34 @@ fn input_offsets(app: &mut SoundApp, ui: &mut egui::Ui) {
     );
     let mut rows = app.ui.input_offsets.clone();
     let mut remove = None;
-    egui::Grid::new("input_offsets").num_columns(4).show(ui, |ui| {
-        for (i, row) in rows.iter_mut().enumerate() {
-            let first = ui.add(egui::DragValue::new(&mut row.first).range(1..=MAX_INPUT).prefix(crate::localization::text("In ")));
-            first.accessible_name(crate::localized_format!("Input offset {}: first input", i + 1));
-            let last = ui.add(egui::DragValue::new(&mut row.last).range(row.first..=MAX_INPUT).prefix(crate::localization::text("to In ")));
-            last.accessible_name(crate::localized_format!("Input offset {}: last input", i + 1));
-            ui.horizontal(|ui| {
-                let samples = ui.add(egui::DragValue::new(&mut row.samples).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT));
-                samples.accessible_name(crate::localized_format!("Input offset {}: samples", i + 1));
-                ui.label(crate::localization::text("samples"));
-            });
-            if ui.small_button(crate::localization::text("Remove")).clicked() {
-                remove = Some(i);
+    let mut add = false;
+    // Up to 64 ranges: the list scrolls rather than pushing Add past the window's edge.
+    egui::ScrollArea::vertical().id_salt("input_offsets_scroll").max_height(240.0).show(ui, |ui| {
+        egui::Grid::new("input_offsets").num_columns(4).show(ui, |ui| {
+            for (i, row) in rows.iter_mut().enumerate() {
+                let first = ui.add(egui::DragValue::new(&mut row.first).range(1..=MAX_INPUT).prefix(crate::localization::text("In ")));
+                first.accessible_name(crate::localized_format!("Input offset {}: first input", i + 1));
+                let last = ui.add(egui::DragValue::new(&mut row.last).range(row.first..=MAX_INPUT).prefix(crate::localization::text("to In ")));
+                last.accessible_name(crate::localized_format!("Input offset {}: last input", i + 1));
+                ui.horizontal(|ui| {
+                    let samples = ui.add(egui::DragValue::new(&mut row.samples).range(-RECORD_OFFSET_LIMIT..=RECORD_OFFSET_LIMIT));
+                    samples.accessible_name(crate::localized_format!("Input offset {}: samples", i + 1));
+                    ui.label(crate::localization::text("samples"));
+                });
+                if ui.small_button(crate::localization::text("Remove")).clicked() {
+                    remove = Some(i);
+                }
+                ui.end_row();
             }
-            ui.end_row();
+        });
+        if rows.len() < MAX_RANGES && next_free_input(&rows).is_some() {
+            add = ui.button(crate::localization::text("Add Input Offset")).clicked();
         }
     });
     if let Some(i) = remove {
         rows.remove(i);
     }
-    let next = rows.iter().map(|r| r.last).max().unwrap_or(0).saturating_add(1);
-    if rows.len() < MAX_RANGES && next <= MAX_INPUT && ui.button(crate::localization::text("Add Input Offset")).clicked() {
+    if let Some(next) = next_free_input(&rows).filter(|_| add && rows.len() < MAX_RANGES) {
         rows.push(InputOffset { first: next, last: next, samples: 0 });
     }
     for row in &mut rows {
