@@ -964,6 +964,16 @@ pub fn apply_plugin_with_tail(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_r
 }
 
 fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: usize) -> Vec<Vec<f32>> {
+    render_inner(ch, plugin, sample_rate, out_len, true)
+}
+/// Rack edits must reject invalid samples before the general renderer sanitizes them.
+pub fn render_checked(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32) -> Vec<Vec<f32>> {
+    if max_len(ch) > MAX_OFFLINE_SAMPLES {
+        return Vec::new();
+    }
+    render_inner(ch, plugin, sample_rate, max_len(ch), false)
+}
+fn render_inner(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: usize, sanitize: bool) -> Vec<Vec<f32>> {
     const BLOCK: usize = 1024;
     let sr = sane_sr(sample_rate);
     let channels = ch.len();
@@ -982,13 +992,18 @@ fn render(ch: &[Vec<f32>], plugin: &mut dyn Plugin, sample_rate: f32, out_len: u
             }
         }
         plugin.process(&mut scratch, n);
+        plugin.idle();
+        // A restart invalidates alignment for blocks already produced.
+        if plugin.latency().min(MAX_OFFLINE_SAMPLES) != lat {
+            return Vec::new();
+        }
         for (s, o) in scratch.iter().zip(out.iter_mut()) {
             for (i, v) in s.iter().take(n).enumerate() {
                 let idx = done + i;
                 if idx >= lat
                     && let Some(d) = o.get_mut(idx - lat)
                 {
-                    *d = if v.is_finite() { *v } else { 0.0 };
+                    *d = if !sanitize || v.is_finite() { *v } else { 0.0 };
                 }
             }
         }
