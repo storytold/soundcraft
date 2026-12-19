@@ -255,6 +255,8 @@ pub struct Engine {
     next_state_gen: u64,
     pub history_limit: usize,
     pub clipboard: Clipboard,
+    /// Notes copied in a MIDI clip, starting at tick 0.
+    pub note_clipboard: Vec<soundcraft_midi::Note>,
     pub transport_requests: Vec<TransportRequest>,
     pub transport: TransportStatus,
     /// Document revision at the last stopped bar step that kept its Edit range.
@@ -418,6 +420,7 @@ impl Engine {
             next_state_gen: 1,
             history_limit: 200,
             clipboard: Clipboard::default(),
+            note_clipboard: Vec::new(),
             transport_requests: Vec::new(),
             transport: TransportStatus::default(),
             stopped_bar_step_revision: None,
