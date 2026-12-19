@@ -2307,6 +2307,17 @@ fn read_bundle(bytes: &[u8], limits: BundleLimits) -> Result<(String, std::colle
     .map_err(|error| EngineError::Io(error.to_string()))
 }
 
+/// Whether a record pass would record audio: [`plan_takes`] makes a take for a record-enabled,
+/// active audio track. Any other kind keeps its record button (a basic folder's may come from a
+/// session file) but records no audio, so it does not make the pass an audio one.
+pub fn records_audio(e: &Engine) -> bool {
+    e.session().tracks.iter().any(records_audio_on)
+}
+
+fn records_audio_on(t: &soundcraft_model::Track) -> bool {
+    t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive
+}
+
 /// The record-enabled audio tracks, each with the input channels it records (those its input
 /// route names, "In 3" → 2, wrapped to the device's `input_channels`; with no input,
 /// [`NO_INPUT_CHANNEL`](crate::no_input::NO_INPUT_CHANNEL), which records silence) and a new take file
@@ -2323,7 +2334,7 @@ pub fn plan_takes(e: &Engine, unsaved_dir: &Path, input_channels: usize) -> Resu
     // Names given to tracks earlier in this plan: two names can sanitize alike ("Vox?", "Vox!").
     let mut chosen: Vec<String> = Vec::new();
     let mut plan = Vec::new();
-    for t in s.tracks.iter().filter(|t| t.mixer.record_arm && t.kind == TrackKind::Audio && !t.inactive) {
+    for t in s.tracks.iter().filter(|t| records_audio_on(t)) {
         let first = match &t.mixer.input {
             soundcraft_model::Route::Hardware(h) => crate::no_input::hardware_input_start(h).unwrap_or(0),
             _ => 0,
