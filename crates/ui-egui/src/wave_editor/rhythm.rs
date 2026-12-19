@@ -10,14 +10,19 @@ impl Editor {
     pub(super) fn rhythm_panel(&mut self, ui: &mut Ui, rate: u32) {
         if ui.button(text("Detect rhythm")).clicked() {
             let channels: Vec<_> = self.audio.iter().map(|x| &x[self.selection.clone()]).collect();
+            self.attempts = self.attempts.wrapping_add(1);
             self.rhythm.grid = soundcraft_dsp::spectral_edit::beats::detect(&channels, rate);
             self.rhythm.bar = 1;
             if let Some(g) = &mut self.rhythm.grid {
                 for b in &mut g.beats {
                     *b += self.selection.start;
                 }
-                self.attempts = self.attempts.wrapping_add(1);
-                self.message = crate::localized_format!("{} beats · {} BPM", g.beats.len(), g.bpm.round() as usize);
+
+                self.message = crate::localized_format!(
+                    "{} beats · {} BPM",
+                    g.beats.len() - usize::from(g.beats.last() == Some(&self.selection.end)),
+                    g.bpm.round() as usize
+                );
             } else {
                 self.message = text("No stable pulse. Select several bars.").to_string();
             }
@@ -46,6 +51,8 @@ impl Editor {
         }
         if ui.button(text("Clear beat grid")).clicked() {
             self.rhythm.grid = None;
+            self.message = text("Beat grid cleared").to_owned();
+            self.attempts = self.attempts.wrapping_add(1);
             if self.rhythm.bar_message.take().as_ref() == Some(&self.message) {
                 self.message.clear();
             }
