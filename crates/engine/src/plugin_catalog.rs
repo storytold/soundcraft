@@ -381,6 +381,7 @@ struct PendingMark {
     lineage: Option<String>,
     revision_floor: u64,
     key_revision: Option<u64>,
+    disk_value: bool,
     missing_generation: Option<u64>,
 }
 
@@ -415,7 +416,8 @@ impl PluginMarks {
             return false;
         }
         let key = Self::revision_key(pending.mark, &pending.id);
-        pending.key_revision == marks.mark_revisions.get(&key).copied()
+        // A settings edit can change the visible choice without advancing our revision history.
+        pending.key_revision == marks.mark_revisions.get(&key).copied() && pending.disk_value == marks.has(pending.mark, &pending.id)
     }
 
     fn next_lineage() -> String {
@@ -450,6 +452,7 @@ impl PluginMarks {
             lineage: self.disk.lineage.clone(),
             revision_floor: self.disk.revision_floor,
             key_revision: self.disk.mark_revisions.get(&key).copied(),
+            disk_value: self.disk.has(mark, id),
             missing_generation: self.known_missing.then_some(self.retry_generation),
         }
     }
@@ -1138,6 +1141,32 @@ mod retry_order_tests {
         assert!(!fresh.current().is_favorite("compressor"));
         assert!(fresh.current().is_hidden("room_reverb"));
         assert!(retrying.current().is_favorite("compressor"), "the stale value remains a run-only view for its origin");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn delayed_mark_does_not_replace_a_newer_on_disk_value_with_the_same_revision() {
+        let dir = settings_dir("external-mark-edit");
+        let path = dir.join(PREFS_FILE);
+        let mut settings = versioned_settings();
+        std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        let mut retrying = PluginMarks::new(&dir);
+        defer_mark(&mut retrying, &dir, Mark::Favorite, "compressor", false, "plugins.json.test-blocked-clear");
+        defer_mark(&mut retrying, &dir, Mark::Hidden, "room_reverb", true, "plugins.json.test-blocked-hide");
+
+        // Change only the visible setting, keeping the lineage and per-key revision from the file.
+        {
+            let _lock = SaveLock::take(&dir).unwrap();
+            settings.apply(&(Mark::Favorite, "compressor".into(), true));
+            std::fs::write(&path, serde_json::to_vec(&settings).unwrap()).unwrap();
+        }
+        save(&mut retrying, &dir, &[(Mark::Seen, "vendor:plugin", true)]);
+        let mut fresh = PluginMarks::new(&dir);
+        assert_eq!(fresh.read(true, false), (None, true));
+        assert!(fresh.current().is_favorite("compressor"), "the newer saved choice survives");
+        assert!(fresh.current().is_hidden("room_reverb"), "the unrelated eligible retry still saves");
+        assert!(fresh.current().is_seen("vendor:plugin"), "the current save still completes");
+        assert!(!retrying.current().is_favorite("compressor"), "the stale clear remains a run-only choice");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
