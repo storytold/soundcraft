@@ -382,9 +382,8 @@ fn file_new_starts_from_a_template_picked_by_keyboard() {
 
 #[test]
 fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_arrow_keys() {
-    let dir = std::env::temp_dir().join(format!("sc-ui-template-list-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().to_path_buf();
     let file = dir.join("Hard Techno.scraft");
     let mut maker = soundcraft_engine::Engine::default();
     maker.execute("event.tempo", &json!({"bpm": 150.0, "at": 0})).unwrap();
@@ -412,23 +411,20 @@ fn file_new_lists_the_templates_folder_and_starts_from_the_one_picked_with_the_a
     enter_on(&mut h, "Create");
     assert_eq!(h.state().dialogs.open_name(), None);
     assert!(h.state().engine.session().track_by_name("HT Drums").is_some(), "the picked template's tracks");
-    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]
 fn file_new_says_why_the_templates_folder_cannot_be_read_instead_of_calling_it_empty() {
     // A file where the folder should be cannot be listed on any platform, whoever runs the test.
-    let not_a_folder = std::env::temp_dir().join(format!("sc-ui-templates-file-{}", std::process::id()));
+    let tmp = tempfile::tempdir().unwrap();
+    let not_a_folder = tmp.path().join("Templates");
     std::fs::write(&not_a_folder, b"not a folder").unwrap();
     let mut app = SoundApp::new(soundcraft_engine::Engine::default(), None, Services::default());
     app.dialogs.template_dir = Some(not_a_folder.clone());
     menus::invoke_menu(&mut app, "session.new", "File > New...");
     let h = harness(app);
-    let no_hint = h.query_by_label_contains("are listed here").is_none();
-    let shown = h.query_by_label_contains(&not_a_folder.to_string_lossy()).is_some();
-    let _ = std::fs::remove_file(&not_a_folder);
-    assert!(no_hint, "not the empty-library hint");
-    assert!(shown, "the failure is shown");
+    assert!(h.query_by_label_contains("are listed here").is_none(), "not the empty-library hint");
+    assert!(h.query_by_label_contains(&not_a_folder.to_string_lossy()).is_some(), "the failure is shown");
 }
 
 #[test]
