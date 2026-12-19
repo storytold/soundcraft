@@ -69,6 +69,9 @@ impl SoundApp {
             _ => None,
         };
         let send_history = history_result.map(|result| (result, self.engine.session_arc()));
+        // A send moved or copied onto a used slot can change that slot's pre/post: announce it as
+        // Undo and Redo of the same move do.
+        let transfer_before = (id == "mix.send_transfer").then(|| self.engine.session_arc());
         let before_history = (matches!(id, "edit.undo" | "edit.redo") && self.midi.has_note_interaction()).then(|| self.engine.session_arc());
         let tool_before = (id == "midi.editor_tool").then(|| soundcraft_engine::cmd::MidiEditorTool::current(self.engine.session()));
         match self.engine.execute(id, &params) {
@@ -76,6 +79,9 @@ impl SoundApp {
                 self.dialogs.session_changed(self.engine.session());
                 if let Some((target, before)) = pre_fader_before {
                     self.pending_send_pre_fader.entry(target).or_insert(before);
+                }
+                if let Some(before) = transfer_before {
+                    self.queue_restored_send_pre_fader(&before);
                 }
                 if let Some((result, before)) = send_history
                     && v[result] == true

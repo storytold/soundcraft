@@ -85,7 +85,7 @@ mod exit_hook_tests;
 use app::{automation_step_due, editor_changes, editor_states_due, failed_plugin_status};
 pub use channel_titles::{os_title, os_title_with_section};
 pub use services::Services;
-pub use state::{DragSource, InsertDrag, MainWindow};
+pub use state::{DragSource, InsertDrag, MainWindow, SendDrag};
 pub use track_reorder::DROP_MARKER_WIDTH;
 
 /// The version line this build reports: the app binary sets the compiled identity once at start-up
@@ -674,12 +674,17 @@ pub struct SoundApp {
     last_write_at: Samples,
     /// Plugins changed in their editors whose state the session hasn't taken yet (see `editor_states_due`).
     editor_states: Vec<(TrackId, usize)>,
+    /// Values linked plugin-control edits just gave other group members (see `LinkEchoes`).
+    linked_echoes: app::LinkEchoes,
     /// One editor poll per host raw-input iteration, including a hidden logic-only iteration.
     /// A discarded layout pass must not mistake its already-drained queue for a gesture end.
     editor_poll_due: bool,
     /// Tests supply drained editor reports at the native polling boundary without an audio device.
     #[cfg(test)]
     editor_poll_fixture: Option<EditorPollFixture>,
+    /// Tests stand in for an editor that shows host values: the corrections it was given.
+    #[cfg(test)]
+    editor_corrections: Option<Vec<(TrackId, usize, String, f32)>>,
     pub frame_ms: f32,
     last_frame: Option<f64>,
     last_meter_poll: f64,

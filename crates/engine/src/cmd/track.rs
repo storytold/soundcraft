@@ -20,16 +20,50 @@ pub fn specs() -> Vec<CommandSpec> {
             always,
             new_track
         ),
-        cmd!("track.group", "Group...", ["Track"], Some("Cmd+G"), "{name?, tracks?, edit?: true, mix?: true}", has_selection, group),
+        cmd!(
+            "track.group",
+            "Group...",
+            ["Track"],
+            Some("Cmd+G"),
+            "{name?, tracks?, edit?: true, mix?: true, attributes?: [volume|mute|pan|insert_<a..j>_controls|insert_<a..j>_bypass|send_<a..j>_level|send_<a..j>_mute|send_<a..j>_pan|record|input_monitor|solo|automation_mode], default volume, mute, solo, record}",
+            has_selection,
+            group
+        ),
         cmd!("track.ungroup", "Delete Group", [], None, "{group: id|name}", always, delete_group),
         cmd!("track.group_toggle", "Toggle Group Active", [], None, "{group: id|name}", always, toggle_group),
-        cmd!("track.group_modify", "Modify Group", [], None, "{group: id|name, name?, tracks?, edit?, mix?, color?: [r,g,b]}", always, modify_group),
+        cmd!(
+            "track.group_modify",
+            "Modify Group",
+            [],
+            None,
+            "{group: id|name, name?, tracks?, edit?, mix?, color?: [r,g,b], attributes?: [names] (replaces the linked controls)}",
+            always,
+            modify_group
+        ),
+        cmd!(
+            noundo "track.group_attributes_save_preset",
+            "Save Group Attribute Preset",
+            [],
+            None,
+            "{path, name?, attributes?: [names] | group?: id|name, replace?} — writes the attributes (or the group's) as a preset file; a file holding another preset is kept unless replace is true",
+            always,
+            save_attribute_preset
+        ),
+        cmd!(
+            query "track.group_attributes_load_preset",
+            "Load Group Attribute Preset",
+            [],
+            None,
+            "{path} — reads a preset file and replies with its name and attributes; apply them with track.group or track.group_modify",
+            always,
+            load_attribute_preset
+        ),
         cmd!(
             "track.group_duplicate",
             "Duplicate Group",
             [],
             None,
-            "{group: id|name, name?, tracks?, edit?, mix?} — a new group with the same tracks and settings (or those given) and the next free letter",
+            "{group: id|name, name?, tracks?, edit?, mix?, attributes?: [names]} — a new group with the same tracks and settings (or those given) and the next free letter",
             has_free_group_letter,
             duplicate_group
         ),
@@ -402,6 +436,8 @@ fn new_track_row(e: &mut Engine, p: &Value, inputs: &mut NewTrackInputs) -> Resu
 
 fn group(e: &mut Engine, p: &Value) -> Result<Value> {
     let tracks = tracks_required(e, "track.group", p)?;
+    let attributes = super::mix::attributes_param(p, "track.group")?
+        .unwrap_or_else(|| super::mix::DEFAULT_GROUP_ATTRIBUTES.iter().map(|a| a.to_string()).collect());
     let s = e.session_mut();
     let id = GroupId(s.alloc());
     let letter = free_group_letter(s).unwrap_or('z');
@@ -416,9 +452,9 @@ fn group(e: &mut Engine, p: &Value) -> Result<Value> {
         mix: bool_or(p, "mix", true),
         active: true,
         color,
-        attributes: vec!["volume".into(), "mute".into(), "solo".into(), "record".into()],
+        attributes: attributes.clone(),
     });
-    Ok(json!({"group": id}))
+    Ok(json!({"group": id, "attributes": attributes}))
 }
 
 fn find_group(e: &Engine, p: &Value, cmd: &str) -> Result<GroupId> {
@@ -452,6 +488,7 @@ fn toggle_group(e: &mut Engine, p: &Value) -> Result<Value> {
 fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "track.group_modify";
     let g = find_group(e, p, CMD)?;
+    let attributes = super::mix::attributes_param(p, CMD)?;
     // Absent `tracks` leaves membership alone; present, it replaces it. Only an array counts, so a
     // mistyped param can't silently swap the members for whatever happens to be selected.
     let members = match p.get("tracks") {
@@ -508,7 +545,89 @@ fn modify_group(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     gr.edit = bool_or(p, "edit", gr.edit);
     gr.mix = bool_or(p, "mix", gr.mix);
-    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color}))
+    // Omitted, a group keeps its saved attributes, also any this build does not know.
+    if let Some(a) = attributes {
+        gr.attributes = a;
+    }
+    Ok(json!({"group": g, "name": gr.name, "tracks": gr.members, "edit": gr.edit, "mix": gr.mix, "color": gr.color, "attributes": gr.attributes}))
+}
+
+/// The `format` of a group attribute preset file.
+const ATTRIBUTE_PRESET_FORMAT: &str = "soundcraft-group-attributes";
+/// The preset file version this build writes and reads.
+const ATTRIBUTE_PRESET_VERSION: u64 = 1;
+
+/// Save a group attribute preset: the `attributes` given, or the `group`'s.
+fn save_attribute_preset(e: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.group_attributes_save_preset";
+    let path = str_param(p, "path").filter(|x| !x.trim().is_empty()).ok_or_else(|| bad(CMD, "`path` required"))?.to_string();
+    let attributes = match super::mix::attributes_param(p, CMD)? {
+        Some(a) => a,
+        None if p.get("group").is_some() => {
+            let g = find_group(e, p, CMD)?;
+            let held = e.session().group(g).map(|g| g.attributes.clone()).unwrap_or_default();
+            // A group saved by a newer build can hold names this one can't link; a preset of them
+            // couldn't be loaded again, so refuse them as `attributes` would be refused.
+            super::mix::attributes_param(&json!({"attributes": held}), CMD)?.unwrap_or_default()
+        }
+        None => return Err(bad(CMD, "give `attributes` or `group`")),
+    };
+    let name = str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).map_or_else(
+        || std::path::Path::new(&path).file_stem().map_or_else(|| "Preset".to_string(), |s| s.to_string_lossy().into_owned()),
+        str::to_string,
+    );
+    // Two names can make one file name ("Vox/Lead", "Vox_Lead"): never write over another preset,
+    // a preset of a version this build doesn't write, or a file that is no preset (or can't be
+    // read), unless asked to.
+    // Any file the command could write over counts, even one the read root hides: the check then
+    // can't read it, and it is kept.
+    if !p.get("replace").and_then(Value::as_bool).unwrap_or(false) && crate::io::writable_entry_found(&path) {
+        // A save that stopped partway is put back first, so the preset checked is whole.
+        crate::io::recover_interrupted_save(&path)?;
+        let held = crate::io::read_text(&path)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .filter(|v| v.get("format").and_then(Value::as_str) == Some(ATTRIBUTE_PRESET_FORMAT));
+        let held_name = held.as_ref().and_then(|v| v.get("name").and_then(Value::as_str));
+        let held_version = held.as_ref().and_then(|v| v.get("version").and_then(Value::as_u64));
+        if held_name != Some(name.as_str()) || held_version != Some(ATTRIBUTE_PRESET_VERSION) {
+            let what = match (held_name, held_version) {
+                (Some(n), Some(ATTRIBUTE_PRESET_VERSION)) => format!("the preset `{n}`"),
+                (Some(n), _) => format!("the preset `{n}` in a version this SoundCraft doesn't write"),
+                _ => "a file that is not a preset this SoundCraft reads".to_string(),
+            };
+            return Err(bad(CMD, format!("`{path}` already holds {what}: pass `replace: true` to write over it")));
+        }
+    }
+    let body = json!({"format": ATTRIBUTE_PRESET_FORMAT, "version": ATTRIBUTE_PRESET_VERSION, "name": name, "attributes": attributes});
+    let text = serde_json::to_string_pretty(&body).map_err(|err| crate::EngineError::Io(err.to_string()))?;
+    crate::io::write_file_replacing(&path, text.as_bytes())?;
+    Ok(json!({"path": path, "name": name, "attributes": attributes}))
+}
+
+/// Read a group attribute preset. Names this build can't link are an error that names them, as
+/// they are for `track.group`.
+fn load_attribute_preset(_: &mut Engine, p: &Value) -> Result<Value> {
+    const CMD: &str = "track.group_attributes_load_preset";
+    let path = str_param(p, "path").ok_or_else(|| bad(CMD, "`path` required"))?.to_string();
+    // A save that stopped partway, as when the app quit mid-write, left the old preset beside it.
+    crate::io::recover_interrupted_save(&path)?;
+    let text = crate::io::read_text(&path)?;
+    let v: Value = serde_json::from_str(&text).map_err(|err| crate::EngineError::Io(format!("{path}: {err}")))?;
+    if v.get("format").and_then(Value::as_str) != Some(ATTRIBUTE_PRESET_FORMAT) {
+        return Err(crate::EngineError::Io(format!("{path}: not a group attribute preset")));
+    }
+    match v.get("version").and_then(Value::as_u64) {
+        Some(ATTRIBUTE_PRESET_VERSION) => {}
+        Some(n) if n > ATTRIBUTE_PRESET_VERSION => {
+            return Err(crate::EngineError::Io(format!("{path}: preset version {n} is newer than this SoundCraft reads")));
+        }
+        _ => return Err(crate::EngineError::Io(format!("{path}: the preset has no version this SoundCraft reads"))),
+    }
+    let attributes = super::mix::attributes_param(&json!({"attributes": v.get("attributes").cloned().unwrap_or(Value::Null)}), CMD)?
+        .ok_or_else(|| crate::EngineError::Io(format!("{path}: the preset lists no attributes")))?;
+    let name = v.get("name").and_then(Value::as_str).unwrap_or_default();
+    Ok(json!({"path": path, "name": name, "attributes": attributes}))
 }
 
 fn has_groups(e: &Engine) -> std::result::Result<(), String> {
@@ -554,7 +673,7 @@ pub fn duplicate_group_name(s: &Session, source: &str) -> String {
 
 /// A copy of a group: its tracks, linking, attributes and active state, under the next free letter
 /// and a name no other group has, so `find_group` can still tell them apart. `name`, `tracks`,
-/// `edit` and `mix` replace the copied values, as the Create Group dialog submits them.
+/// `edit`, `mix` and `attributes` replace the copied values, as the Create Group dialog submits them.
 fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     const CMD: &str = "track.group_duplicate";
     let g = find_group(e, p, CMD)?;
@@ -591,6 +710,10 @@ fn duplicate_group(e: &mut Engine, p: &Value) -> Result<Value> {
     }
     copy.edit = bool_or(p, "edit", copy.edit);
     copy.mix = bool_or(p, "mix", copy.mix);
+    // Omitted, the copy keeps the source's attributes, also any this build does not know.
+    if let Some(a) = super::mix::attributes_param(p, CMD)? {
+        copy.attributes = a;
+    }
     let s = e.session_mut();
     let id = GroupId(s.alloc());
     let color = s.next_track_color();

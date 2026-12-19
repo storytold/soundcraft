@@ -17,6 +17,7 @@ mod output;
 mod plugin_menu;
 mod route_context;
 mod routing;
+mod send_drag;
 mod sends;
 mod slots;
 
